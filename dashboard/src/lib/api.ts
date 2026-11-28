@@ -16,6 +16,7 @@ import type {
   RelayMessage,
   RelayResult,
   ReplyToMeta,
+  SpeakerContext,
   ThreadItem,
 } from "../types";
 import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./dropbox";
@@ -294,6 +295,11 @@ export async function sendGroupMessage(input: {
   referenceDropboxPaths?: string[];
   referenceDropboxPathsByRecipient?: Record<string, string[]>;
   replyTo?: ReplyToMeta;
+  /** v10 cross-tag: set when an OpenAI collaborator (not the owner) is the
+   * speaker of this utterance — the edge validates the agent against the
+   * owner registry + conversation participants and enforces the 1-tag chain
+   * discipline on its behalf. */
+  speaker?: SpeakerContext;
 }): Promise<{ error: string | null }> {
   const params: Record<string, unknown> = { prompt: input.prompt };
   if (input.referenceDropboxPaths && input.referenceDropboxPaths.length > 0) {
@@ -308,6 +314,9 @@ export async function sendGroupMessage(input: {
     params,
     owner_name: input.ownerName,
   };
+  if (input.speaker) {
+    body.speaker = input.speaker;
+  }
   if (
     input.referenceDropboxPathsByRecipient &&
     Object.keys(input.referenceDropboxPathsByRecipient).length > 0
@@ -1561,8 +1570,11 @@ function normalizeOpenAIMessage(row: Record<string, unknown>): OpenAIMessage {
     content: String(row.content ?? ""),
     dropbox_paths,
     reply_to: parseReplyTo(row.reply_to),
-    status: row.status === "failed" ? "failed" : "done",
+    // v10 cross-tag: "pending" rows are dispatch requests and must survive
+    // normalization untouched (they render as typing bubbles, never text).
+    status: row.status === "failed" ? "failed" : row.status === "pending" ? "pending" : "done",
     error: typeof row.error === "string" ? row.error : null,
+    turn: typeof row.turn === "number" && Number.isInteger(row.turn) ? row.turn : null,
     created_at: String(row.created_at),
   };
 }
@@ -1574,12 +1586,13 @@ export async function fetchOpenAIMessages(conversationId: string): Promise<{
   let { data, error } = await db
     .from("relay_openai_messages")
     .select(
-      "id,conversation_id,role,agent_ref,agent_name,content,dropbox_paths,reply_to,status,error,created_at",
+      "id,conversation_id,role,agent_ref,agent_name,content,dropbox_paths,reply_to,status,error,turn,created_at",
     )
     .eq("conversation_id", conversationId)
     .order("created_at", { ascending: true })
     .limit(300);
   if (isMissingSchemaColumnError(error)) {
+    // Pre-v10 schema (no turn / dropbox_paths / reply_to columns yet).
     const legacy = await db
       .from("relay_openai_messages")
       .select("id,conversation_id,role,agent_ref,agent_name,content,status,error,created_at")
@@ -1644,4 +1657,291 @@ export async function insertOpenAIMessage(input: {
     data: data ? normalizeOpenAIMessage(data as Record<string, unknown>) : undefined,
     error: error?.message ?? null,
   };
+}
+
+/** v10 cross-tag: flips a pending dispatch-request row to done/failed after
+ * the dashboard dispatched the tagged collaborator. Owner RLS scopes the
+ * update to this owner's own rows. */
+export async function updateOpenAIMessage(
+  id: string,
+  patch: { status: "done" | "failed" | "pending"; content?: string; error?: string | null },
+): Promise<string | null> {
+  if (Object.keys(patch).length === 0) return null;
+  const { error } = await db
+    .from("relay_openai_messages")
+    .update(patch)
+    .eq("id", id);
+  return error?.message ?? null;
+}
+
+/** Atomic dispatch claim for a pending row. PostgREST re-evaluates the WHERE
+ * under the row lock, so with two tabs polling the same conversation exactly
+ * one `update().select()` returns a row — the loser sees 0 and skips. The
+ * 5-minute stale window reclaims claims from a tab that died mid-dispatch
+ * (upstream timeout ceiling is 180s + latency). */
+export async function claimPendingOpenAIMessage(id: string): Promise<boolean> {
+  const staleBefore = new Date(Date.now() - 5 * 60_000).toISOString();
+  const { data, error } = await db
+    .from("relay_openai_messages")
+    .update({ claimed_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("status", "pending")
+    // The ISO value carries colons — double-quote it so PostgREST's or=
+    // parser treats it as one literal, not field:op fragments.
+    .or(`claimed_at.is.null,claimed_at.lt."${staleBefore}"`)
+    .select("id");
+  return !error && (data?.length ?? 0) === 1;
+}
+
+// ---- v1 gateway: API keys & usage analytics (server /api/*, owner JWT) ------
+
+export interface ApiKeyRow {
+  id: string;
+  name: string;
+  prefix: string;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  expires_at: string | null;
+}
+
+export interface CreatedApiKey {
+  id: string;
+  name: string;
+  prefix: string;
+  /** Full secret — returned once at creation, never again. */
+  key: string;
+  created_at: string;
+  expires_at: string | null;
+}
+
+export interface UsageSummaryDay {
+  date: string;
+  requests: number;
+  errors: number;
+  avg_latency_ms: number;
+}
+
+export interface UsageSummaryModel {
+  model: string;
+  requests: number;
+  errors: number;
+}
+
+export interface UsageSummaryKey {
+  key_id: string;
+  key_name: string;
+  requests: number;
+}
+
+export interface UsageSummary {
+  days: UsageSummaryDay[];
+  by_model: UsageSummaryModel[];
+  by_key: UsageSummaryKey[];
+  totals: { requests: number; errors: number; success_rate: number };
+}
+
+export interface RelayUsageDay {
+  date: string;
+  chat: number;
+  image: number;
+  video: number;
+  done: number;
+  failed: number;
+}
+
+export interface RelayUsageSummary {
+  days: RelayUsageDay[];
+}
+
+/** Shared JSON call to the v1 gateway with the owner's Supabase JWT. */
+async function gatewayRequest(
+  url: string,
+  init?: RequestInit,
+): Promise<{ payload: Record<string, unknown> | null; error: string | null }> {
+  const jwt = await getOwnerJwt();
+  if (!jwt) {
+    return { payload: null, error: tNow("api.sessionExpired") };
+  }
+  try {
+    const res = await fetch(url, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+    const payload = await readJsonPayload(res);
+    if (!res.ok) {
+      const errCode = typeof payload?.error === "string" ? payload.error : "";
+      return { payload, error: errCode || `HTTP ${res.status}` };
+    }
+    return { payload, error: null };
+  } catch (err) {
+    return { payload: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function apiKeyFromRow(row: Record<string, unknown>): ApiKeyRow | null {
+  if (typeof row.id !== "string" || typeof row.name !== "string" || typeof row.prefix !== "string") {
+    return null;
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    prefix: row.prefix,
+    created_at: typeof row.created_at === "string" ? row.created_at : "",
+    last_used_at: typeof row.last_used_at === "string" ? row.last_used_at : null,
+    revoked_at: typeof row.revoked_at === "string" ? row.revoked_at : null,
+    expires_at: typeof row.expires_at === "string" ? row.expires_at : null,
+  };
+}
+
+export async function fetchApiKeys(): Promise<{ keys: ApiKeyRow[]; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/keys");
+  if (error) return { keys: [], error };
+  const raw = payload?.keys;
+  if (!Array.isArray(raw)) return { keys: [], error: tNow("api.invalidJson") };
+  const keys: ApiKeyRow[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const row = apiKeyFromRow(item as Record<string, unknown>);
+    if (row) keys.push(row);
+  }
+  return { keys, error: null };
+}
+
+export async function createApiKey(
+  name: string,
+  expiresAt?: string,
+): Promise<{ key: CreatedApiKey | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/keys", {
+    method: "POST",
+    body: JSON.stringify({
+      name,
+      ...(expiresAt ? { expires_at: expiresAt } : {}),
+    }),
+  });
+  if (error) return { key: null, error };
+  if (
+    !payload ||
+    typeof payload.id !== "string" ||
+    typeof payload.name !== "string" ||
+    typeof payload.prefix !== "string" ||
+    typeof payload.key !== "string"
+  ) {
+    return { key: null, error: tNow("api.invalidJson") };
+  }
+  return {
+    key: {
+      id: payload.id,
+      name: payload.name,
+      prefix: payload.prefix,
+      key: payload.key,
+      created_at: typeof payload.created_at === "string" ? payload.created_at : "",
+      expires_at: typeof payload.expires_at === "string" ? payload.expires_at : null,
+    },
+    error: null,
+  };
+}
+
+export async function revokeApiKey(
+  id: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { payload, error } = await gatewayRequest(`/api/keys/${encodeURIComponent(id)}/revoke`, {
+    method: "POST",
+  });
+  if (error) return { ok: false, error };
+  return { ok: payload?.ok === true, error: null };
+}
+
+export async function deleteApiKey(
+  id: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { payload, error } = await gatewayRequest(`/api/keys/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (error) return { ok: false, error };
+  return { ok: payload?.ok === true, error: null };
+}
+
+export async function fetchUsageSummary(
+  days: 7 | 14 | 30,
+): Promise<{ summary: UsageSummary | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(`/api/usage/summary?days=${days}`);
+  if (error) return { summary: null, error };
+  if (!payload || !Array.isArray(payload.days)) {
+    return { summary: null, error: tNow("api.invalidJson") };
+  }
+  const parseDay = (item: unknown): UsageSummaryDay | null => {
+    if (!item || typeof item !== "object") return null;
+    const row = item as Record<string, unknown>;
+    if (typeof row.date !== "string") return null;
+    return {
+      date: row.date,
+      requests: numOr(row.requests, 0),
+      errors: numOr(row.errors, 0),
+      avg_latency_ms: numOr(row.avg_latency_ms, 0),
+    };
+  };
+  const days_ = (payload.days as unknown[])
+    .map(parseDay)
+    .filter((d): d is UsageSummaryDay => d !== null);
+
+  const byModel: UsageSummaryModel[] = Array.isArray(payload.by_model)
+    ? (payload.by_model as unknown[])
+        .filter(
+          (m): m is Record<string, unknown> =>
+            Boolean(m) && typeof m === "object" && typeof (m as Record<string, unknown>).model === "string",
+        )
+        .map((m) => ({
+          model: String(m.model),
+          requests: numOr(m.requests, 0),
+          errors: numOr(m.errors, 0),
+        }))
+    : [];
+
+  const byKey: UsageSummaryKey[] = Array.isArray(payload.by_key)
+    ? (payload.by_key as unknown[])
+        .filter((k): k is Record<string, unknown> => Boolean(k) && typeof k === "object")
+        .map((k) => ({
+          key_id: typeof k.key_id === "string" ? k.key_id : "",
+          key_name: typeof k.key_name === "string" ? k.key_name : "",
+          requests: numOr(k.requests, 0),
+        }))
+    : [];
+
+  const totalsRaw =
+    payload.totals && typeof payload.totals === "object" && !Array.isArray(payload.totals)
+      ? (payload.totals as Record<string, unknown>)
+      : {};
+  const totals = {
+    requests: numOr(totalsRaw.requests, days_.reduce((s, d) => s + d.requests, 0)),
+    errors: numOr(totalsRaw.errors, days_.reduce((s, d) => s + d.errors, 0)),
+    success_rate: numOr(totalsRaw.success_rate, 0),
+  };
+  return { summary: { days: days_, by_model: byModel, by_key: byKey, totals }, error: null };
+}
+
+export async function fetchRelayUsageSummary(
+  days: 7 | 14 | 30,
+): Promise<{ summary: RelayUsageSummary | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(`/api/usage/relay-summary?days=${days}`);
+  if (error) return { summary: null, error };
+  if (!payload || !Array.isArray(payload.days)) {
+    return { summary: null, error: tNow("api.invalidJson") };
+  }
+  const parsed = (payload.days as unknown[])
+    .filter((d): d is Record<string, unknown> => Boolean(d) && typeof d === "object")
+    .map((row) => ({
+      date: typeof row.date === "string" ? row.date : "",
+      chat: numOr(row.chat, 0),
+      image: numOr(row.image, 0),
+      video: numOr(row.video, 0),
+      done: numOr(row.done, 0),
+      failed: numOr(row.failed, 0),
+    }))
+    .filter((d) => d.date !== "");
+  return { summary: { days: parsed }, error: null };
 }

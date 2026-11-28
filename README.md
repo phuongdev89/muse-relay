@@ -101,6 +101,21 @@ Browser (React 18 + Vite 6 + TypeScript SPA — dashboard/)
 
 For full protocol schemas, RLS policies, and `relay_muses` telemetry rules (`setup_done`, `first_connected_at`, `last_claim_at`, `last_result_at`, `token_rotated_at`), see [`docs/architecture.md`](docs/architecture.md).
 
+### API v1 (OpenAI-compatible gateway)
+
+`server/` also exposes an OpenAI-compatible surface under `/v1/*`, authenticated with relay API keys (`sk-relay-…`, managed in Mission Control → API Keys; full key is shown exactly once at creation and stored only as SHA-256):
+
+- `GET /v1/models` — one model per agent: OpenAI agents by name slug (`owned_by: "openai"`), Muses as `muse/<recipient>` (`owned_by: "muse"`).
+- `POST /v1/chat/completions` — OpenAI agents: raw passthrough (SSE `stream: true` supported). Muses: a signed relay job is submitted and polled (≤110 s sync hold); `stream: true` is emulated as a single SSE chunk.
+- `POST /v1/images/generations` — muse with `cap_image` (≤240 s sync hold; `size` maps to `aspect_ratio`; `url` temp links or `b64_json`).
+- `POST /v1/videos/generations` — muse with `cap_video`; async: `202 {id, status:"queued"}`, poll `GET /v1/videos/generations/:id`.
+
+Operational notes:
+
+1. **Deploying behind a reverse proxy**: muse-backed chat/images hold the HTTP request up to 110 s/240 s waiting for the async job. Raise proxy read timeouts accordingly (nginx `proxy_read_timeout`, Cloudflare's 100 s ceiling does not fit image waits) or clients will receive proxy-level 504s while the job still completes.
+2. **Rate limiting is in-memory** (120 req/min/key): limits reset on server restart and are per-process; run a single server instance or front the gateway with an external limiter before scaling horizontally.
+3. Every response carries `X-RateLimit-Limit/Remaining/Reset`; errors use one OpenAI-shaped body (`{"error":{"message","type","code"}}`) across the whole surface, and each request logs one `relay_api_usage` row (visible in Mission Control → Dashboard).
+
 ---
 
 ## Folder Structure

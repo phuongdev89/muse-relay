@@ -12,8 +12,8 @@ import type {
   ProjectAgent,
 } from "../../types";
 import {
-  BotIcon,
   ChevronDownIcon,
+  ChevronLeftIcon,
   ChevronRightIcon,
   LayersIcon,
   LogOutIcon,
@@ -23,6 +23,7 @@ import {
   PlusIcon,
   SearchIcon,
   SettingsIcon,
+  SlidersIcon,
   StarIcon,
   SunIcon,
   XIcon,
@@ -97,6 +98,9 @@ export function Sidebar(props: {
   active: ActiveRoom;
   ownerEmail: string;
   mobileOpen: boolean;
+  /** desktop rail collapse (persisted in App via mr_rail_collapsed) */
+  collapsed: boolean;
+  onToggleCollapse: () => void;
   onCloseMobile: () => void;
   onSwitchRoom: (room: ActiveRoom) => void;
   onAddProject: () => void;
@@ -233,6 +237,17 @@ export function Sidebar(props: {
             <span>Muse Relay</span>
             <span className="brand-pill">Command</span>
           </div>
+          <span className="grow" />
+          <button
+            type="button"
+            className="btn-quiet rail-collapse-btn"
+            onClick={props.onToggleCollapse}
+            aria-expanded={!props.collapsed}
+            title={props.collapsed ? t("sidebar.expandRail") : t("sidebar.collapseRail")}
+            aria-label={props.collapsed ? t("sidebar.expandRail") : t("sidebar.collapseRail")}
+          >
+            {props.collapsed ? <ChevronRightIcon size={14} /> : <ChevronLeftIcon size={14} />}
+          </button>
           <button
             type="button"
             className="btn-quiet rail-close"
@@ -248,6 +263,7 @@ export function Sidebar(props: {
             type="button"
             className={`rail-nav-item${active?.kind === "overview" ? " active" : ""}`}
             onClick={() => selectRoom({ kind: "overview" })}
+            title={t("sidebar.overview")}
           >
             <OverviewIcon size={16} />
             <span className="nm">{t("sidebar.overview")}</span>
@@ -265,8 +281,9 @@ export function Sidebar(props: {
             type="button"
             className={`rail-nav-item${active?.kind === "agents" ? " active" : ""}`}
             onClick={() => selectRoom({ kind: "agents" })}
+            title={t("sidebar.agents")}
           >
-            <BotIcon size={16} />
+            <SlidersIcon size={16} />
             <span className="nm">{t("sidebar.agents")}</span>
           </button>
         </nav>
@@ -347,6 +364,7 @@ export function Sidebar(props: {
                           expandProject(project.id);
                           selectRoom({ kind: "project", projectId: project.id });
                         }}
+                        title={project.name}
                       >
                         <LayersIcon size={14} className="proj-icon" />
                         <span className="nm">
@@ -409,6 +427,7 @@ export function Sidebar(props: {
                                     conversationId: c.id,
                                   })
                                 }
+                                title={c.title}
                               >
                                 <MessageIcon size={12} className="conv-nav-icon" />
                                 <span className="nm">
@@ -512,6 +531,7 @@ export function Sidebar(props: {
                 aria-checked={theme === "dark"}
                 className={`theme-opt${theme === "dark" ? " on" : ""}`}
                 onClick={() => setTheme("dark")}
+                title={t("login.dark")}
               >
                 <MoonIcon size={13} />
                 <span>{t("login.dark")}</span>
@@ -522,6 +542,7 @@ export function Sidebar(props: {
                 aria-checked={theme === "light"}
                 className={`theme-opt${theme === "light" ? " on" : ""}`}
                 onClick={() => setTheme("light")}
+                title={t("login.light")}
               >
                 <SunIcon size={13} />
                 <span>{t("login.light")}</span>

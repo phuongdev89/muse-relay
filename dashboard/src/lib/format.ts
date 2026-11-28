@@ -37,6 +37,14 @@ export function fmtClock(d: Date, lang: Lang = getStoredLang()): string {
   return d.toLocaleTimeString(intlLocale(lang), { ...TIME_OPTS, second: "2-digit" });
 }
 
+/** "2026-11-29" → "29/11" (vi) or "11/29" (en) — compact chart axis labels. */
+export function fmtDayLabel(iso: string, lang: Lang = getStoredLang()): string {
+  const parts = iso.split("-");
+  if (parts.length < 3) return iso;
+  const [, m, d] = parts;
+  return lang === "en" ? `${m}/${d}` : `${d}/${m}`;
+}
+
 // Derived message states beyond the DB's four: a pending row whose claim
 // window already passed will never be claimed, and a processing row whose
 // claim lease expired means the muse went silent — surface both honestly.

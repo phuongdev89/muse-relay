@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { fetchFleetActivity, FLEET_ACTIVITY_PAGE_SIZE } from "../../lib/api";
+import {
+  fetchFleetActivity,
+  fetchRelayUsageSummary,
+  FLEET_ACTIVITY_PAGE_SIZE,
+  type RelayUsageSummary,
+} from "../../lib/api";
 import {
   fmtClock,
+  fmtDayLabel,
   fmtRelativeAge,
   fmtTime,
   initialsOf,
@@ -10,8 +16,9 @@ import {
   summarizeMuseFleet,
   type MuseFleetStatus,
 } from "../../lib/format";
-import { useLang, type I18nKey } from "../../lib/i18n";
+import { tNow, useLang, type I18nKey } from "../../lib/i18n";
 import type { Conversation, FleetActivityItem, Muse } from "../../types";
+import { BarChart, CHART_COLORS, type ChartSeries } from "../common/charts";
 import {
   ActivityIcon,
   ChevronRightIcon,
@@ -53,6 +60,85 @@ function ActionIcon({ action }: { action: string }) {
   if (action === "image") return <ImageIcon size={14} />;
   if (action === "video") return <VideoIcon size={14} />;
   return <MessageIcon size={14} />;
+}
+
+// ---- Relay activity chart card (self-contained loading/error) ---------------
+// Sits above the fleet grid, below the KPI strip; its own fetch never blocks
+// or breaks the overview's overall loading state.
+
+const ACTIVITY_SERIES: ChartSeries[] = [
+  { key: "chat", label: "", color: CHART_COLORS[0] },
+  { key: "image", label: "", color: CHART_COLORS[1] },
+  { key: "video", label: "", color: CHART_COLORS[2] },
+];
+
+function RelayActivityCard() {
+  const { lang, t } = useLang();
+  const [relay, setRelay] = useState<RelayUsageSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const res = await fetchRelayUsageSummary(14);
+      if (!alive) return;
+      setLoading(false);
+      if (res.error) {
+        setError(res.error);
+        return;
+      }
+      setRelay(res.summary);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const series: ChartSeries[] = useMemo(
+    () => [
+      { ...ACTIVITY_SERIES[0], label: t("chart.seriesChat") },
+      { ...ACTIVITY_SERIES[1], label: t("chart.seriesImage") },
+      { ...ACTIVITY_SERIES[2], label: t("chart.seriesVideo") },
+    ],
+    [t],
+  );
+
+  const data = useMemo(
+    () =>
+      (relay?.days ?? []).map((d) => ({
+        label: fmtDayLabel(d.date, lang),
+        values: { chat: d.chat, image: d.image, video: d.video },
+      })),
+    [relay, lang],
+  );
+
+  return (
+    <section className="ov-section" aria-label={t("ov.activityAria")}>
+      <div className="ov-section-head">
+        <div className="ov-section-title">
+          <ActivityIcon size={16} />
+          <h3>{t("ov.activityTitle")}</h3>
+        </div>
+      </div>
+      <div className="chart-card">
+        {loading ? (
+          <div className="chart-skeleton" role="status" aria-label={t("ov.loading")}>
+            <div className="skeleton-line w-70" />
+            <div className="skeleton-line w-40" />
+          </div>
+        ) : error ? (
+          <div className="banner-error" role="alert">
+            <span>{t("ov.activityErr", { err: error })}</span>
+          </div>
+        ) : data.length === 0 ? (
+          <p className="chart-empty">{tNow("console.emptyData")}</p>
+        ) : (
+          <BarChart data={data} series={series} ariaLabel={t("ov.activityAria")} height={180} />
+        )}
+      </div>
+    </section>
+  );
 }
 
 export function OverviewView(props: {
@@ -263,6 +349,9 @@ export function OverviewView(props: {
             <strong className="kpi-value">{showSkeleton ? "—" : kpis.errorOrExpired}</strong>
           </div>
         </div>
+
+        {/* Relay activity chart (14 days) — chat / image / video stacked */}
+        <RelayActivityCard />
 
         {/* Muse Fleet Status Cards */}
         <section className="ov-section" aria-label={t("ov.fleetAria")}>

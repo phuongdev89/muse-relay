@@ -23,7 +23,7 @@ import type {
   ProjectAgent,
 } from "./types";
 import { AddMuseWizard } from "./components/modals/AddMuseWizard";
-import { AgentsAdminView } from "./components/views/AgentsAdminView";
+import { ConsoleView } from "./components/views/ConsoleView";
 import { ConversationRoom } from "./components/views/ConversationRoom";
 import { MenuIcon, PanelRightIcon, StarIcon } from "./components/common/Icons";
 import { InspectorPanel } from "./components/layout/InspectorPanel";
@@ -43,6 +43,7 @@ import { Sidebar } from "./components/layout/Sidebar";
 import { ToastHost, toast } from "./components/common/ui";
 
 const INSPECTOR_KEY = "muse_relay_inspector";
+const RAIL_COLLAPSED_KEY = "mr_rail_collapsed";
 const FLEET_POLL_MS = 10000;
 const USAGE_REPORTS_POLL_MS = 60000;
 
@@ -51,6 +52,14 @@ function readDesktopInspectorPref(): boolean {
     return localStorage.getItem(INSPECTOR_KEY) !== "false";
   } catch {
     return true;
+  }
+}
+
+function readRailCollapsedPref(): boolean {
+  try {
+    return localStorage.getItem(RAIL_COLLAPSED_KEY) === "1";
+  } catch {
+    return false;
   }
 }
 
@@ -124,6 +133,9 @@ export default function App() {
   const [museRefreshTick, setMuseRefreshTick] = useState(0);
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  // Initialized straight from localStorage so the rail never flashes wide on
+  // first paint for users who collapsed it in a previous session.
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => readRailCollapsedPref());
   const [desktopInspectorOpen, setDesktopInspectorOpen] = useState<boolean>(() =>
     readDesktopInspectorPref(),
   );
@@ -314,6 +326,18 @@ export default function App() {
     }
   }
 
+  function toggleRailCollapse() {
+    setRailCollapsed((cur) => {
+      const next = !cur;
+      try {
+        localStorage.setItem(RAIL_COLLAPSED_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }
+
   // ---- muse & openai mutations ---------------------------------------------
 
   function onMuseCreated(muse: Muse) {
@@ -456,7 +480,7 @@ export default function App() {
   const effectiveInspectorOpen = isDesktop ? desktopInspectorOpen : mobileInspectorOpen;
 
   return (
-    <div id="app-view" className="fade">
+    <div id="app-view" className={`fade${railCollapsed ? " rail-collapsed" : ""}`}>
       <Sidebar
         muses={muses}
         projects={projects}
@@ -467,6 +491,8 @@ export default function App() {
         active={active}
         ownerEmail={ownerEmail}
         mobileOpen={mobileNavOpen}
+        collapsed={railCollapsed}
+        onToggleCollapse={toggleRailCollapse}
         onCloseMobile={() => setMobileNavOpen(false)}
         onSwitchRoom={switchRoom}
         onAddProject={() => setProjectWizard({ open: true, project: null })}
@@ -502,7 +528,7 @@ export default function App() {
         <div className="workspace-body">
           <main className="main">
             {active?.kind === "agents" ? (
-              <AgentsAdminView
+              <ConsoleView
                 muses={muses}
                 openaiAgents={openaiAgents}
                 projectAgents={projectAgents}

@@ -1,0 +1,748 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  createApiKey,
+  deleteApiKey,
+  fetchApiKeys,
+  fetchRelayUsageSummary,
+  fetchUsageSummary,
+  revokeApiKey,
+  type ApiKeyRow,
+  type CreatedApiKey,
+  type RelayUsageSummary,
+  type UsageSummary,
+} from "../../lib/api";
+import { fmtDayLabel, fmtRelativeAge, fmtTime, type MuseFleetSummary } from "../../lib/format";
+import { tNow, useLang, type I18nKey } from "../../lib/i18n";
+import type { Muse, OpenAIAgent, ProjectAgent } from "../../types";
+import { BarChart, CHART_COLORS, HBarChart, LineChart, type ChartSeries } from "../common/charts";
+import { CheckIcon, CopyIcon, KeyIcon, PlusIcon, RefreshIcon, TrashIcon } from "../common/Icons";
+import { Chip, ErrorMsg, Modal, copyText, toast } from "../common/ui";
+import { AgentsAdminView } from "./AgentsAdminView";
+
+type ConsoleTab = "dashboard" | "agents" | "keys";
+
+type NumDays = 7 | 14 | 30;
+
+const DAY_OPTIONS: NumDays[] = [7, 14, 30];
+
+const CONSOLE_TABS: { key: ConsoleTab; labelKey: I18nKey }[] = [
+  { key: "dashboard", labelKey: "console.tabDashboard" },
+  { key: "agents", labelKey: "console.tabAgents" },
+  { key: "keys", labelKey: "console.tabKeys" },
+];
+
+/** Mission Control — the admin home. Three tabs: Dashboard (API v1 + relay
+ * usage charts), Agents (the existing AgentsAdminView) and API Keys. The tab
+ * is local state only; the room kind + #/agents hash stay unchanged. */
+export function ConsoleView(props: {
+  muses: Muse[];
+  openaiAgents: OpenAIAgent[];
+  projectAgents: ProjectAgent[];
+  fleetSummary: Map<string, MuseFleetSummary>;
+  inspectorOpen: boolean;
+  onToggleInspector: () => void;
+  onRefresh: () => void;
+  onAddMuse: () => void;
+  onOpenMuseRoom: (recipient: string) => void;
+  onMuseUpdated: (
+    recipient: string,
+    patch: {
+      name?: string;
+      email_owner?: string | null;
+      dropbox_root?: string;
+      cap_chat?: boolean;
+      cap_image?: boolean;
+      cap_video?: boolean;
+    },
+  ) => void;
+  onMuseRotated?: () => void;
+  onMuseDeleted: (recipient: string) => void;
+  onOpenAIChanged: () => void;
+}) {
+  const { t } = useLang();
+  const [tab, setTab] = useState<ConsoleTab>("dashboard");
+
+  return (
+    <section className="console-pane fade" aria-label={t("console.aria")}>
+      <div className="pane-head">
+        <div className="pane-title-group">
+          <h2>{t("console.title")}</h2>
+          <span className="sub">{t("console.sub")}</span>
+        </div>
+      </div>
+
+      <div className="console-tabs filter-bar" role="tablist" aria-label={t("console.tabAria")}>
+        {CONSOLE_TABS.map((entry) => (
+          <button
+            key={entry.key}
+            type="button"
+            role="tab"
+            aria-selected={tab === entry.key}
+            className={`filter-bar-tab${tab === entry.key ? " on" : ""}`}
+            onClick={() => setTab(entry.key)}
+          >
+            <span>{t(entry.labelKey)}</span>
+          </button>
+        ))}
+      </div>
+
+      {tab === "dashboard" && (
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("console.tabDashboard")}>
+          <DashboardTab />
+        </div>
+      )}
+      {tab === "agents" && (
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("console.tabAgents")}>
+          <AgentsAdminView {...props} />
+        </div>
+      )}
+      {tab === "keys" && (
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("console.tabKeys")}>
+          <ApiKeysTab />
+        </div>
+      )}
+    </section>
+  );
+}
+
+// ---- Dashboard tab: usage KPIs + charts -------------------------------------
+
+function dashboardDayData(
+  lang: "vi" | "en",
+  days: { date: string; chat?: number; image?: number; video?: number; requests?: number; errors?: number }[],
+  pick: (row: Record<string, number>) => Record<string, number>,
+): { label: string; values: Record<string, number> }[] {
+  return days.map((d) => ({
+    label: fmtDayLabel(d.date, lang),
+    values: pick(d as unknown as Record<string, number>),
+  }));
+}
+
+function DashboardTab() {
+  const { lang, t } = useLang();
+  const [days, setDays] = useState<NumDays>(14);
+  const [summary, setSummary] = useState<UsageSummary | null>(null);
+  const [relay, setRelay] = useState<RelayUsageSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  const load = useCallback(async (d: NumDays) => {
+    setLoading(true);
+    const [s, r] = await Promise.all([fetchUsageSummary(d), fetchRelayUsageSummary(d)]);
+    if (s.error || r.error) {
+      setError(s.error || r.error || tNow("api.failed"));
+    } else {
+      setError("");
+      setSummary(s.summary);
+      setRelay(r.summary);
+    }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void load(days);
+  }, [days, load]);
+
+  const requestSeries: ChartSeries[] = useMemo(
+    () => [
+      { key: "requests", label: t("chart.seriesRequests"), color: CHART_COLORS[0] },
+      { key: "errors", label: t("chart.seriesErrors"), color: CHART_COLORS[3] },
+    ],
+    [t],
+  );
+  const relaySeries: ChartSeries[] = useMemo(
+    () => [
+      { key: "chat", label: t("chart.seriesChat"), color: CHART_COLORS[0] },
+      { key: "image", label: t("chart.seriesImage"), color: CHART_COLORS[1] },
+      { key: "video", label: t("chart.seriesVideo"), color: CHART_COLORS[2] },
+    ],
+    [t],
+  );
+
+  const requestData = useMemo(
+    () =>
+      summary
+        ? dashboardDayData(lang, summary.days, (row) => ({
+            requests: row.requests ?? 0,
+            errors: row.errors ?? 0,
+          }))
+        : [],
+    [summary, lang],
+  );
+
+  const relayData = useMemo(
+    () =>
+      relay
+        ? dashboardDayData(lang, relay.days, (row) => ({
+            chat: row.chat ?? 0,
+            image: row.image ?? 0,
+            video: row.video ?? 0,
+          }))
+        : [],
+    [relay, lang],
+  );
+
+  const avgLatency = useMemo(() => {
+    if (!summary || summary.days.length === 0) return null;
+    const totalRequests = summary.days.reduce((s, d) => s + d.requests, 0);
+    if (totalRequests <= 0) return null;
+    return Math.round(
+      summary.days.reduce((s, d) => s + d.avg_latency_ms * d.requests, 0) / totalRequests,
+    );
+  }, [summary]);
+
+  return (
+    <div className="overview-scroll">
+      {error && (
+        <div className="banner-error" role="alert">
+          <span>{t("console.loadErr", { err: error })}</span>
+          <button type="button" className="btn-ghost btn-sm" onClick={() => void load(days)}>
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
+
+      <div className="kpi-grid">
+        <div className="kpi-card">
+          <span className="kpi-label">{t("console.kpiRequests")}</span>
+          <strong className="kpi-value">
+            {loading || !summary ? "—" : summary.totals.requests}
+          </strong>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">{t("console.kpiSuccess")}</span>
+          <strong className="kpi-value">
+            {/* server contract: success_rate is a 0–1 ratio (4 decimals) */}
+            {loading || !summary
+              ? "—"
+              : `${Math.round(summary.totals.success_rate * 100)}%`}
+          </strong>
+        </div>
+        <div className="kpi-card kpi-bad">
+          <span className="kpi-label">{t("console.kpiErrors")}</span>
+          <strong className="kpi-value">
+            {loading || !summary ? "—" : summary.totals.errors}
+          </strong>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">{t("console.kpiLatency")}</span>
+          <strong className="kpi-value">
+            {!loading && summary && avgLatency !== null ? (
+              <>
+                {avgLatency} <span className="kpi-unit">{t("console.unitMs")}</span>
+              </>
+            ) : (
+              "—"
+            )}
+          </strong>
+        </div>
+      </div>
+
+      <div className="filter-pills" role="group" aria-label={t("console.daysAria")}>
+        {DAY_OPTIONS.map((option) => (
+          <button
+            key={option}
+            type="button"
+            aria-pressed={days === option}
+            className={`filter-pill${days === option ? " on" : ""}`}
+            onClick={() => setDays(option)}
+          >
+            {t("console.days", { days: option })}
+          </button>
+        ))}
+      </div>
+
+      {!loading && !error && summary && summary.days.length === 0 ? (
+        <div className="ov-empty-card">
+          <p>{t("console.emptyData")}</p>
+        </div>
+      ) : (
+        <>
+          <section className="ov-section" aria-label={t("console.chartRequestsAria")}>
+            <div className="ov-section-head">
+              <div className="ov-section-title">
+                <h3>{t("console.chartRequestsTitle")}</h3>
+              </div>
+            </div>
+            <div className="chart-card">
+              {loading ? (
+                <div className="chart-skeleton">
+                  <div className="skeleton-line w-70" />
+                  <div className="skeleton-line w-40" />
+                </div>
+              ) : (
+                <LineChart
+                  data={requestData}
+                  series={requestSeries}
+                  ariaLabel={t("console.chartRequestsAria")}
+                  area
+                />
+              )}
+            </div>
+          </section>
+
+          <section className="ov-section" aria-label={t("console.chartRelayAria")}>
+            <div className="ov-section-head">
+              <div className="ov-section-title">
+                <h3>{t("console.chartRelayTitle")}</h3>
+              </div>
+            </div>
+            <div className="chart-card">
+              {loading ? (
+                <div className="chart-skeleton">
+                  <div className="skeleton-line w-70" />
+                  <div className="skeleton-line w-40" />
+                </div>
+              ) : (
+                <BarChart
+                  data={relayData}
+                  series={relaySeries}
+                  ariaLabel={t("console.chartRelayAria")}
+                />
+              )}
+            </div>
+          </section>
+
+          <section className="ov-section" aria-label={t("console.chartModelAria")}>
+            <div className="ov-section-head">
+              <div className="ov-section-title">
+                <h3>{t("console.chartModelTitle")}</h3>
+              </div>
+            </div>
+            <div className="chart-card">
+              {loading ? (
+                <div className="chart-skeleton">
+                  <div className="skeleton-line w-70" />
+                  <div className="skeleton-line w-40" />
+                </div>
+              ) : (
+                <HBarChart
+                  data={(summary?.by_model ?? []).map((m) => ({
+                    label: m.model,
+                    value: m.requests,
+                  }))}
+                  ariaLabel={t("console.chartModelAria")}
+                  color={CHART_COLORS[0]}
+                />
+              )}
+            </div>
+          </section>
+
+          <section className="ov-section" aria-label={t("console.byKeyAria")}>
+            <div className="ov-section-head">
+              <div className="ov-section-title">
+                <h3>{t("console.byKeyTitle")}</h3>
+              </div>
+            </div>
+            <div className="chart-card">
+              {!loading && (summary?.by_key ?? []).length === 0 ? (
+                <p className="chart-empty">{t("console.byKeyEmpty")}</p>
+              ) : (
+                <div className="keys-table keys-table-compact" role="table" aria-label={t("console.byKeyAria")}>
+                  <div className="keys-head" role="row">
+                    <span role="columnheader">{t("console.colKey")}</span>
+                    <span role="columnheader" className="keys-num">
+                      {t("console.colRequests")}
+                    </span>
+                  </div>
+                  {(summary?.by_key ?? []).map((row) => (
+                    <div className="keys-row" role="row" key={row.key_id || "deleted"}>
+                      {/* deleted keys ride usage rows with key_id null (FK on
+                       * delete set null) — show an explicit placeholder, never
+                       * an empty cell */}
+                      <span role="cell" className="keys-name">
+                        {row.key_name || row.key_id || t("keys.deletedKey")}
+                      </span>
+                      <span role="cell" className="keys-num">
+                        {row.requests}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---- API Keys tab ------------------------------------------------------------
+
+type KeyStatus = "active" | "revoked" | "expired";
+
+function apiKeyStatus(row: ApiKeyRow): KeyStatus {
+  if (row.revoked_at) return "revoked";
+  if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) return "expired";
+  return "active";
+}
+
+const KEY_CHIP: Record<KeyStatus, { state: string; labelKey: I18nKey }> = {
+  active: { state: "idle", labelKey: "keys.statusActive" },
+  revoked: { state: "failed", labelKey: "keys.statusRevoked" },
+  expired: { state: "expired", labelKey: "keys.statusExpired" },
+};
+
+function ApiKeysTab() {
+  const { lang, t } = useLang();
+  const [keys, setKeys] = useState<ApiKeyRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createdKey, setCreatedKey] = useState<CreatedApiKey | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<ApiKeyRow | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const res = await fetchApiKeys();
+    setLoading(false);
+    if (res.error) {
+      setError(res.error);
+      return;
+    }
+    setError("");
+    // newest first so a fresh key is visible without scrolling
+    setKeys([...res.keys].sort((a, b) => b.created_at.localeCompare(a.created_at)));
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function confirmRevoke(row: ApiKeyRow) {
+    if (busy) return;
+    setBusy(true);
+    const res = await revokeApiKey(row.id);
+    setBusy(false);
+    setRevokingId(null);
+    if (res.error) {
+      toast(t("keys.revokeErr", { err: res.error }));
+      return;
+    }
+    toast(t("keys.revokeOk"));
+    void load();
+  }
+
+  return (
+    <div className="overview-scroll">
+      <div className="pane-actions keys-toolbar">
+        <button type="button" className="btn-ghost btn-sm" onClick={() => void load()}>
+          <RefreshIcon size={14} />
+          <span className="hide-xs">{t("common.refresh")}</span>
+        </button>
+        <span className="grow" />
+        <button type="button" className="btn" onClick={() => setCreateOpen(true)}>
+          <PlusIcon size={14} />
+          <span>{t("keys.newBtn")}</span>
+        </button>
+      </div>
+
+      {error && (
+        <div className="banner-error" role="alert">
+          <span>{t("keys.loadErr", { err: error })}</span>
+          <button type="button" className="btn-ghost btn-sm" onClick={() => void load()}>
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
+
+      {loading ? (
+        <div className="activity-skeletons">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="skeleton-row">
+              <div className="skeleton-line w-30" />
+              <div className="skeleton-line w-70" />
+            </div>
+          ))}
+        </div>
+      ) : !error && keys.length === 0 ? (
+        <div className="ov-empty-card">
+          <p>{t("keys.empty")}</p>
+          <button type="button" className="btn" onClick={() => setCreateOpen(true)}>
+            <PlusIcon size={15} />
+            <span>{t("keys.newBtn")}</span>
+          </button>
+        </div>
+      ) : (
+        !error && (
+          <div className="keys-scroll">
+            <div className="keys-table" role="table" aria-label={t("keys.aria")}>
+              <div className="keys-head" role="row">
+                <span role="columnheader">{t("keys.colName")}</span>
+                <span role="columnheader">{t("keys.colKey")}</span>
+                <span role="columnheader">{t("keys.colCreated")}</span>
+                <span role="columnheader">{t("keys.colLastUsed")}</span>
+                <span role="columnheader">{t("keys.colStatus")}</span>
+                <span role="columnheader" className="keys-head-actions">
+                  {t("keys.colActions")}
+                </span>
+              </div>
+              {keys.map((row) => {
+                const status = apiKeyStatus(row);
+                const chip = KEY_CHIP[status];
+                return (
+                  <div className="keys-row" role="row" key={row.id}>
+                    <span role="cell" className="keys-name" title={row.name}>
+                      {row.name}
+                    </span>
+                    <span role="cell">
+                      <code className="keys-prefix" title={row.prefix}>
+                        {row.prefix}••••••••
+                      </code>
+                    </span>
+                    <span role="cell" className="keys-time">
+                      {fmtTime(row.created_at, lang)}
+                    </span>
+                    <span role="cell" className="keys-time">
+                      {row.last_used_at
+                        ? fmtRelativeAge(row.last_used_at, lang)
+                        : t("keys.neverUsed")}
+                    </span>
+                    <span role="cell">
+                      <Chip state={chip.state} label={t(chip.labelKey)} />
+                    </span>
+                    <span role="cell" className="keys-actions">
+                      {revokingId === row.id ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            disabled={busy}
+                            onClick={() => void confirmRevoke(row)}
+                          >
+                            {t("keys.revokeConfirm")}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            onClick={() => setRevokingId(null)}
+                          >
+                            {t("common.cancel")}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          {status === "active" && (
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              onClick={() => setRevokingId(row.id)}
+                            >
+                              {t("keys.revokeBtn")}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm btn-icon-only danger-text"
+                            aria-label={t("keys.deleteTitle", { name: row.name })}
+                            title={t("keys.deleteTitle", { name: row.name })}
+                            onClick={() => setConfirmDelete(row)}
+                          >
+                            <TrashIcon size={13} />
+                          </button>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )
+      )}
+
+      {createOpen && (
+        <CreateKeyModal
+          onClose={() => setCreateOpen(false)}
+          onCreated={(key) => {
+            setCreateOpen(false);
+            setCreatedKey(key);
+            void load();
+          }}
+        />
+      )}
+
+      {createdKey && (
+        <Modal open onClose={() => setCreatedKey(null)} labelledBy="nk-done-title">
+          <h2 id="nk-done-title">{t("keys.createdTitle")}</h2>
+          <p className="lead">{t("keys.createdLead")}</p>
+          <div className="token-panel">
+            <div className="tp-head">
+              <KeyIcon size={15} />
+              <span>{createdKey.name}</span>
+            </div>
+            <div className="token-row">
+              <code className="token-value">{createdKey.key}</code>
+              <OneTimeCopyButton token={createdKey.key} />
+            </div>
+            <p className="token-note">{t("keys.createdLead")}</p>
+          </div>
+          <div className="actions">
+            <button type="button" className="btn" onClick={() => setCreatedKey(null)}>
+              {t("keys.createdDone")}
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {confirmDelete && (
+        <DeleteKeyModal
+          row={confirmDelete}
+          onClose={() => setConfirmDelete(null)}
+          onDeleted={() => {
+            setConfirmDelete(null);
+            void load();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function OneTimeCopyButton({ token }: { token: string }) {
+  const { t } = useLang();
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      className="btn-ghost btn-copy-token"
+      onClick={() => {
+        void copyText(token, t("keys.copied")).then((ok) => {
+          if (ok) {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1800);
+          }
+        });
+      }}
+    >
+      {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+      <span>{copied ? t("keys.copied") : t("keys.copyBtn")}</span>
+    </button>
+  );
+}
+
+function CreateKeyModal(props: {
+  onClose: () => void;
+  onCreated: (key: CreatedApiKey) => void;
+}) {
+  const { t } = useLang();
+  const [name, setName] = useState("");
+  const [expiry, setExpiry] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const todayIso = useMemo(() => {
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }, []);
+
+  async function submit() {
+    const trimmed = name.trim();
+    if (trimmed.length < 1 || trimmed.length > 64) {
+      setError(t("keys.nameErr"));
+      return;
+    }
+    if (saving) return;
+    setSaving(true);
+    setError("");
+    let expiresAt: string | undefined;
+    if (expiry) {
+      const parsed = new Date(`${expiry}T23:59:59`);
+      expiresAt = Number.isFinite(parsed.getTime()) ? parsed.toISOString() : undefined;
+    }
+    const res = await createApiKey(trimmed, expiresAt);
+    setSaving(false);
+    if (res.error || !res.key) {
+      setError(t("keys.createErr", { err: res.error ?? "" }));
+      return;
+    }
+    toast(t("keys.createdTitle"));
+    props.onCreated(res.key);
+  }
+
+  return (
+    <Modal open onClose={props.onClose} labelledBy="nk-title">
+      <h2 id="nk-title">{t("keys.createTitle")}</h2>
+      <label htmlFor="nk-name">{t("keys.nameLabel")}</label>
+      <input
+        id="nk-name"
+        value={name}
+        maxLength={64}
+        placeholder={t("keys.namePlaceholder")}
+        autoComplete="off"
+        onChange={(e) => setName(e.target.value)}
+      />
+      <label htmlFor="nk-expiry">{t("keys.expiryLabel")}</label>
+      <input
+        id="nk-expiry"
+        type="date"
+        min={todayIso}
+        value={expiry}
+        onChange={(e) => setExpiry(e.target.value)}
+      />
+      <ErrorMsg text={error} />
+      <div className="actions">
+        <button
+          type="button"
+          className={`btn${saving ? " is-loading" : ""}`}
+          disabled={saving}
+          onClick={() => void submit()}
+        >
+          {saving ? t("common.saving") : t("keys.createBtn")}
+        </button>
+        <button type="button" className="btn-ghost" onClick={props.onClose}>
+          {t("common.cancel")}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+function DeleteKeyModal(props: {
+  row: ApiKeyRow;
+  onClose: () => void;
+  onDeleted: () => void;
+}) {
+  const { t } = useLang();
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState("");
+
+  async function remove() {
+    if (deleting) return;
+    setDeleting(true);
+    setError("");
+    const res = await deleteApiKey(props.row.id);
+    setDeleting(false);
+    if (res.error) {
+      setError(t("keys.deleteErr", { err: res.error }));
+      return;
+    }
+    toast(t("keys.deleteOk"));
+    props.onDeleted();
+  }
+
+  return (
+    <Modal open onClose={props.onClose} labelledBy="kd-title">
+      <h2 id="kd-title">{t("keys.deleteTitle", { name: props.row.name })}</h2>
+      <p className="lead">{t("keys.deleteLead")}</p>
+      <ErrorMsg text={error} />
+      <div className="actions">
+        <button
+          type="button"
+          className={`btn btn-danger${deleting ? " is-loading" : ""}`}
+          disabled={deleting}
+          onClick={() => void remove()}
+        >
+          {deleting ? t("common.deleting") : t("keys.deleteConfirm")}
+        </button>
+        <button type="button" className="btn-ghost" onClick={props.onClose}>
+          {t("common.keep")}
+        </button>
+      </div>
+    </Modal>
+  );
+}

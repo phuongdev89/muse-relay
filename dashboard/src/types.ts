@@ -88,7 +88,8 @@ export interface FleetActivityItem {
 export interface GroupPost {
   message_id: string;
   group_id: string;
-  from_kind: "owner" | "muse";
+  /** "openai" = per-target post of a collaborator-speaker fan-out (v10). */
+  from_kind: "owner" | "muse" | "openai";
   from_name: string;
   turn: number;
   batch_id: string;
@@ -179,9 +180,35 @@ export interface OpenAIMessage {
   content: string;
   dropbox_paths?: string[];
   reply_to?: ReplyToMeta | null;
-  status: "done" | "failed";
+  /** "pending" = v10 cross-tag dispatch request (a muse tagged this agent);
+   * the dashboard must dispatch it and update the row to done/failed. */
+  status: "done" | "failed" | "pending";
   error: string | null;
+  /** v10: chain turn the agent will speak at (pending rows only; NULL =
+   * owner-initiated). Feeds the GROUP_TURN_LIMIT anti-loop budget. */
+  turn?: number | null;
+  /** v10 dispatch-claim stamp (see claimPendingOpenAIMessage) — NULL until a
+   * dashboard tab takes the row; reclaimed after 5 minutes of silence. */
+  claimed_at?: string | null;
   created_at: string;
+}
+
+/** v10 cross-tag: identity of the OpenAI collaborator speaking through
+ * submit_message so its reply can fan out to exactly one tagged muse. */
+export interface SpeakerContext {
+  kind: "openai";
+  ref: string;
+  name: string;
+  /** Chain position the agent speaks at (1 = answering the owner's own
+   * utterance). The edge enforces the GROUP_TURN_LIMIT budget on it.
+   * Superseded by pending_message_id: when the dispatch comes from a pending
+   * relay_openai_messages row, the edge reads the authoritative turn from
+   * that row and the client MUST NOT supply one (turn provenance — a buggy
+   * client can no longer reset the chain budget by sending turn:1). */
+  turn?: number;
+  /** Pending row this dispatch answers; the edge resolves the chain turn
+   * from it (status='pending', owner-scoped, conversation-matched). */
+  pending_message_id?: string;
 }
 
 export type ActiveRoom =

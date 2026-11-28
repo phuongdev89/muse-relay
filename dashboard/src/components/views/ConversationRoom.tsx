@@ -7,11 +7,13 @@ import {
   fetchMuseThread,
   fetchOpenAIMessages,
   fetchUsageReports,
+  claimPendingOpenAIMessage,
   insertOpenAIMessage,
   sendGroupMessage,
   sendMessage,
   updateConversationSystemPrompt,
   updateGroupRules,
+  updateOpenAIMessage,
   uploadFileToMuseDropbox,
   type OpenAIChatHistoryTurn,
   type UsageReport,
@@ -765,9 +767,34 @@ export function ConversationRoom(props: {
         });
         if (pendingTypingItem) merged.push(pendingTypingItem);
       } else {
+        const liveName = (m.agent_ref ? oaiByRef.get(m.agent_ref)?.name : undefined) ?? m.agent_name;
+        // v10 cross-tag: a pending row is a dispatch request (a muse tagged
+        // this collaborator) — render the shared typing-dots style and NEVER
+        // bubble text (its content holds the triggering utterance, not a reply).
+        if (m.status === "pending") {
+          merged.push({
+            id: `oai-agent-${m.id}`,
+            sortMs: mMs,
+            side: "muse",
+            who: liveName,
+            dotColor:
+              (m.agent_ref ? participantColorMap.get(`openai:${m.agent_ref}`) : undefined) ??
+              participantColorMap.get(m.agent_name) ??
+              "var(--color-busy)",
+            timeLabel: "",
+            state: "processing",
+            isTyping: true,
+            typingAria: t("convRoom.thinking", { name: liveName }),
+            text: "",
+            isMarkdown: false,
+            paths: [],
+            notes: null,
+            errorText: null,
+          });
+          continue;
+        }
         const failed = m.status === "failed";
         const errText = failed ? m.error || t("convRoom.modelError") : null;
-        const liveName = (m.agent_ref ? oaiByRef.get(m.agent_ref)?.name : undefined) ?? m.agent_name;
         merged.push({
           id: `oai-agent-${m.id}`,
           sortMs: mMs,
@@ -953,6 +980,30 @@ export function ConversationRoom(props: {
     usesSingleMuse,
   ]);
 
+  // v10 cross-tag: mirror of the latest timeline for the pending-dispatch
+  // poller (kept OUT of the poller's effect deps so the effect only fires on
+  // openaiMsgs changes, while still reading fresh history at dispatch time).
+  const unifiedRef = useRef<UnifiedItem[]>([]);
+  unifiedRef.current = unifiedItems;
+  // Dispatch-once guard per row per session: load() re-runs every POLL_MS and
+  // re-fetches the same pending rows — without this Set each poll would
+  // re-dispatch them (and a row stays pending until its update lands).
+  const pendingDispatchedRef = useRef<Set<string>>(new Set());
+
+  // v10 cross-tag (Muse -> OpenAI): pending relay_openai_messages rows are
+  // dispatch requests written by submit_result (muse reply tagged a
+  // collaborator). Only mixed conversations with a bound group ever carry
+  // them; each row is dispatched at most once per session here.
+  useEffect(() => {
+    if (!conversation.group_id || conversation.mode !== "mixed") return;
+    for (const row of openaiMsgs) {
+      if (row.role !== "agent" || row.status !== "pending") continue;
+      if (pendingDispatchedRef.current.has(row.id)) continue;
+      pendingDispatchedRef.current.add(row.id);
+      void claimAndDispatchPending(row);
+    }
+  }, [openaiMsgs, conversation.group_id, conversation.mode]);
+
   // Smart auto-scroll
   useEffect(() => {
     if (loading) return;
@@ -1068,7 +1119,7 @@ export function ConversationRoom(props: {
               error: res.error ?? t("convRoom.noResponse"),
             });
           } else {
-            await insertOpenAIMessage({
+            const saved = await insertOpenAIMessage({
               conversation_id: conversation.id,
               role: "agent",
               agent_ref: target.agent.id,
@@ -1077,14 +1128,139 @@ export function ConversationRoom(props: {
               status: "done",
               error: null,
             });
+            // v10 cross-tag: the collaborator's reply may hand work to exactly
+            // ONE tagged live muse. The edge re-validates the speaker identity
+            // and re-parses mentions authoritatively — this is the transport.
+            if (saved.data && !saved.error) {
+              await fanoutOpenaiReplyToMuse(target.agent.id, target.agent.name, res.content);
+            }
           }
         } finally {
           setInflightOai((cur) => cur.filter((x) => x.reqId !== target.reqId));
-          const { data, error: fetchErr } = await fetchOpenAIMessages(conversation.id);
-          if (!fetchErr) setOpenaiMsgs(data);
+          void refreshOpenaiMsgs();
         }
       }),
     );
+  }
+
+  /** Re-fetches this conversation's relay_openai_messages (guarded against a
+   * conversation switch racing the fetch). */
+  async function refreshOpenaiMsgs() {
+    const { data, error: fetchErr } = await fetchOpenAIMessages(conversation.id);
+    if (convIdRef.current !== conversation.id) return;
+    if (!fetchErr) setOpenaiMsgs(data);
+  }
+
+  // v10 cross-tag (OpenAI -> Muse): scan a collaborator reply for exactly one
+  // tagged LIVE muse and carry the chain on through submit_message with the
+  // speaker identity. 0 or >= 2 tags -> chain stop, mirroring the edge's
+  // parseMentionTargets discipline (1 tag max, @all is owner-only). Best-
+  // effort: a fan-out failure never loses the already-recorded reply.
+  async function fanoutOpenaiReplyToMuse(
+    agentRef: string,
+    agentName: string,
+    reply: string,
+    pendingMessageId?: string,
+  ) {
+    const groupId = conversation.group_id;
+    if (!groupId) return;
+    const liveMuses = museParticipants.filter((p) => museByRef.has(p.ref));
+    const spans = parseMentionSpans(reply, liveMuses.map((p) => p.name));
+    const taggedNames = new Set(
+      spans.filter((s) => !s.all).map((s) => s.name.toLowerCase()),
+    );
+    if (taggedNames.size !== 1) return;
+    const tagName = [...taggedNames][0];
+    const target = liveMuses.find((p) => p.name.toLowerCase() === tagName);
+    if (!target) return;
+    // Mirror the edge's truncateUtterance(3800): submit_message enforces the
+    // 1-4000 prompt constraint and would reject the whole fan-out otherwise.
+    const truncated = reply.length > 3800 ? `${reply.slice(0, 3800)}…` : reply;
+    const { error } = await sendGroupMessage({
+      groupId,
+      prompt: truncated,
+      ownerName: agentName,
+      speaker: pendingMessageId
+        ? // Pending-row dispatch: turn lives on the row, edge reads it there.
+          { kind: "openai", ref: agentRef, name: agentName, pending_message_id: pendingMessageId }
+        : // Owner-utterance reply: fresh chain budget, turn 1.
+          { kind: "openai", ref: agentRef, name: agentName, turn: 1 },
+    });
+    if (error) {
+      console.error("openai cross-tag fanout failed:", error);
+    }
+  }
+
+  // v10 cross-tag (Muse -> OpenAI): pending relay_openai_messages rows are
+  // dispatch requests created by submit_result when a muse reply tagged a
+  // collaborator. `content` holds the triggering utterance (it becomes the
+  // prompt) and `turn` holds the chain position — both enforce the shared
+  // GROUP_TURN_LIMIT budget so the Muse <-> OpenAI loop stays bounded.
+  // claimAndDispatchPending: atomic DB claim FIRST (update where
+  // status='pending' and not freshly claimed — exactly one racing tab wins),
+  // so two windows on the same conversation can never dispatch one row twice.
+  async function claimAndDispatchPending(row: OpenAIMessage) {
+    const claimed = await claimPendingOpenAIMessage(row.id);
+    if (convIdRef.current !== conversation.id) return;
+    if (!claimed) return; // another tab/reload owns this dispatch
+    await dispatchPendingOpenAI(row);
+  }
+
+  async function dispatchPendingOpenAI(row: OpenAIMessage) {
+    const liveAgent = row.agent_ref ? oaiByRef.get(row.agent_ref) : undefined;
+    if (!liveAgent) {
+      await updateOpenAIMessage(row.id, {
+        status: "failed",
+        error: t("convRoom.missingAgentErr", { name: row.agent_name }),
+      });
+      void refreshOpenaiMsgs();
+      return;
+    }
+    const turn = typeof row.turn === "number" && row.turn >= 1 ? row.turn : 1;
+    // Chain budget spent: flip to failed so the row stops rendering as a
+    // typing bubble (the edge would chain-stop the fan-out anyway).
+    if (turn >= GROUP_TURN_LIMIT) {
+      await updateOpenAIMessage(row.id, { status: "failed", error: t("xtag.chainLimit") });
+      void refreshOpenaiMsgs();
+      return;
+    }
+
+    // History = timeline strictly BEFORE the triggering utterance — the
+    // pending row's content IS that utterance and rides as the prompt instead.
+    const cutoffMs = new Date(row.created_at).getTime() - 1500;
+    const multiAgent = conversation.participants.length > 1;
+    const historyTurns: OpenAIChatHistoryTurn[] = unifiedRef.current
+      .filter((u) => u.sortMs < cutoffMs && !u.failed && !u.isTyping && u.text.trim().length > 0)
+      .slice(-16)
+      .map((u) => ({
+        role: u.side === "owner" ? "user" : "assistant",
+        content:
+          u.side === "muse" && multiAgent && u.who ? `[${u.who}]: ${u.text}` : u.text,
+        status: "done",
+      }));
+
+    const res = await callOpenAIChatCompletion(liveAgent, historyTurns, row.content, {
+      conversationId: conversation.id,
+    });
+
+    if (res.error || !res.content) {
+      await updateOpenAIMessage(row.id, {
+        status: "failed",
+        error: res.error ?? t("convRoom.noResponse"),
+      });
+    } else {
+      await updateOpenAIMessage(row.id, {
+        status: "done",
+        content: res.content,
+        error: null,
+      });
+      // Turn provenance: the edge resolves the chain turn from the pending
+      // row itself (owner-scoped, status-checked) — the client never supplies
+      // a mutable number here, so the GROUP_TURN_LIMIT budget can't be reset
+      // by a buggy dashboard state.
+      await fanoutOpenaiReplyToMuse(liveAgent.id, liveAgent.name, res.content, row.id);
+    }
+    void refreshOpenaiMsgs();
   }
 
   const singleMuseAlive = Boolean(singleMuseRef && museByRef.has(singleMuseRef));

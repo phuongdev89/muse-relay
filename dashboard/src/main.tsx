@@ -54,6 +54,24 @@ async function boot() {
   document.documentElement.lang = getStoredLang();
 
   const root = createRoot(document.getElementById("root")!);
+
+  // Dev-only QA harness: ?mock=1 serves fixture data via a fetch intercept —
+  // no login, no Supabase, no backend. import.meta.env.DEV folds to `false` in
+  // the production build, so this branch (and the dynamic import of the whole
+  // dev/MockApp module) is dead-code eliminated and tree-shaken away.
+  if (import.meta.env.DEV && new URLSearchParams(window.location.search).has("mock")) {
+    const { installMockHarness, MockApp } = await import("./dev/MockApp");
+    installMockHarness();
+    await loadRuntimeConfig();
+    initSupabase();
+    root.render(
+      <StrictMode>
+        <MockApp />
+      </StrictMode>,
+    );
+    return;
+  }
+
   try {
     await loadRuntimeConfig();
     initSupabase();

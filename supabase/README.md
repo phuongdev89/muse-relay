@@ -17,7 +17,7 @@ Phạm vi thực thi được khóa cứng: `action` chỉ gồm `chat`, `image`
 
 ## 2. Chạy 10 SQL Migrations
 
-Thư mục [`migrations/`](migrations/) gồm **10 file migration strictly additive** (không bao giờ sửa phá vỡ schema `relay_messages` / `relay_results` mà Nyx đang chạy production). Chạy bằng `npx --yes supabase db push` hoặc dán lần lượt vào **SQL Editor**:
+Thư mục [`migrations/`](migrations/) gồm **17 file migration strictly additive** (không bao giờ sửa phá vỡ schema `relay_messages` / `relay_results` mà Nyx đang chạy production). Chạy bằng `npx --yes supabase db push` hoặc dán lần lượt vào **SQL Editor**:
 
 1. [`20261127000000_relay.sql`](migrations/20261127000000_relay.sql) — tạo `relay_messages`, `relay_results`, index, RLS owner-select, và bucket riêng tư `relay-inputs` cho ảnh tham chiếu.
 2. [`20261127000100_relay_chat.sql`](migrations/20261127000100_relay_chat.sql) — đảm bảo check constraint `action` cho phép `chat`, `image`, `video`.
@@ -29,6 +29,13 @@ Thư mục [`migrations/`](migrations/) gồm **10 file migration strictly addit
 8. [`20261127000600_cleanup_legacy_and_owner_delete.sql`](migrations/20261127000600_cleanup_legacy_and_owner_delete.sql) — cấp quyền `DELETE` cho owner (qua RLS) trên `relay_messages` và `relay_results` để hỗ trợ xóa lịch sử phòng Muse 1:1, đồng thời dọn dữ liệu legacy trước v7 mà vẫn giữ nguyên `relay_muses`.
 9. [`20261127000700_muse_connection_state.sql`](migrations/20261127000700_muse_connection_state.sql) — thêm các cột telemetry `setup_done`, `first_connected_at`, `last_result_at`, `token_rotated_at` vào `relay_muses`, backfill Muse đang chạy, và gắn trigger `trg_relay_muses_connection_state` (`sync_muse_connection_state()`).
 10. `20261127000800_relay_muses_email_owner.sql` — thêm cột metadata `email_owner` trên `relay_muses` để lưu email sở hữu song song với `dropbox_root`.
+11. `20261127000900_relay_muses_caps.sql` — cột điều phối trực tiếp `cap_chat`/`cap_image`/`cap_video` trên `relay_muses` (UI-only routing gates).
+12. `20261128001000_backfill_group_thread_id.sql` — backfill `thread_id` = group_id cho các hàng group chat cũ.
+13. `20261128001100_group_rules.sql` — `relay_groups.rules` (quy chế nhóm sinh lần đầu submit_message) + `relay_group_members.last_seen_at` (cursor unread backfill).
+14. `20261129001200_conv_prompt_attachments_reply.sql` — v10 conversation prompt/attachments/reply.
+15. [`20261129001300_api_v1.sql`](migrations/20261129001300_api_v1.sql) — API v1 gateway: `relay_api_keys` (hash-only, RLS owner) + `relay_api_usage` (metering cho Mission Control → Dashboard).
+16. [`20261129001400_group_openai_cross_tag.sql`](migrations/20261129001400_group_openai_cross_tag.sql) — tag chéo OpenAI↔Muse: `from_kind` nhận `openai`, `relay_openai_messages.status` nhận `pending`, cột `turn` (anti-loop budget).
+17. [`20261129001500_openai_claimed_at.sql`](migrations/20261129001500_openai_claimed_at.sql) — `claimed_at` cho claim dispatch pending chống race 2 tab.
 
 ---
 
