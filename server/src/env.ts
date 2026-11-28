@@ -80,6 +80,7 @@ export interface EnvConfig {
   readonly supabasePublishableKey: string;
   readonly supabaseSecretKey: string | undefined;
   readonly relayOwnerId: string | undefined;
+  readonly relaySigningSecret: string | undefined;
   readonly ownerDisplayName: string;
   readonly ownerDropboxRoot: string;
   readonly dropboxAppKey: string | undefined;
@@ -94,6 +95,7 @@ export const env: EnvConfig = {
   supabasePublishableKey: requiredEnv("SUPABASE_PUBLISHABLE_KEY"),
   supabaseSecretKey: optionalEnv("SUPABASE_SECRET_KEY"),
   relayOwnerId: optionalEnv("RELAY_OWNER_ID"),
+  relaySigningSecret: optionalEnv("RELAY_SIGNING_SECRET"),
   ownerDisplayName: optionalEnv("OWNER_DISPLAY_NAME") ?? "Owner",
   ownerDropboxRoot: normalizeDropboxRoot(
     optionalEnv("OWNER_DROPBOX_ROOT"),

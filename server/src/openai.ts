@@ -74,7 +74,9 @@ interface ChatMessage {
   content: string | ChatContentPart[];
 }
 
-function normalizeChatCompletionsUrl(baseUrl: string): string | null {
+// Exported for the /v1 gateway (server/src/gateway.ts), which forwards to the
+// same OpenAI-compatible upstreams.
+export function normalizeChatCompletionsUrl(baseUrl: string): string | null {
   const clean = baseUrl.trim().replace(/\/+$/, "");
   if (!clean) return null;
   const target = clean.toLowerCase().endsWith("/chat/completions")

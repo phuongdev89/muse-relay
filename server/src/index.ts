@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
+import { mountApiKeys } from "./apikeys.js";
 import { requireOwnerAuth } from "./auth.js";
+import { mountGateway } from "./gateway.js";
 import {
   handleDropboxDistribute,
   handleDropboxTempLink,
@@ -62,6 +64,12 @@ app.post(
 
 app.post("/api/openai/test", requireOwnerAuth, jsonParser, handleOpenAITest);
 app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
+
+// API key management (/api/keys, /api/usage/*) and the OpenAI-compatible /v1
+// gateway — both must be mounted before the /api 404 catch-all below and
+// before the static dashboard fallback.
+mountApiKeys(app);
+mountGateway(app);
 
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "not_found" });
