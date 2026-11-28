@@ -1,4 +1,5 @@
 import {
+  GROUP_TURN_LIMIT,
   adminClient,
   allowedOwnerId,
   buildGroupRules,
@@ -92,6 +93,7 @@ Deno.serve(async (req: Request) => {
         params?: unknown;
         group_id?: unknown;
         owner_name?: unknown;
+        speaker?: unknown;
         reference_dropbox_paths_by_recipient?: unknown;
       }
       | null;
@@ -127,6 +129,117 @@ Deno.serve(async (req: Request) => {
           return jsonResponse({ error: "owner_name must be a string of 1-64 characters" }, 400);
         }
         ownerName = body.owner_name.trim();
+      }
+
+      // ---- v10 cross-tag speaker: an OpenAI collaborator (dispatched by the
+      // owner's own dashboard) may steer the group chain by tagging exactly
+      // ONE muse. The owner JWT still authorizes the call, but the speaker
+      // identity must be a real owner-scoped agent that ALSO participates in
+      // the conversation bound to this group — anything else fails closed
+      // (403 speaker_not_allowed). Discipline mirrors the muse side: parse is
+      // run with the speaker identity so @all is ignored, self-tags drop out
+      // and a multi-mention reply fans out to NOBODY (chain stop).
+      let speaker: { ref: string; name: string; turn: number } | null = null;
+      if (body.speaker !== undefined) {
+        const raw = body.speaker;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          return jsonResponse({ error: "speaker must be an object" }, 400);
+        }
+        const rec = raw as Record<string, unknown>;
+        if (rec["kind"] !== "openai") {
+          return jsonResponse({ error: "speaker.kind must be 'openai'" }, 400);
+        }
+        const ref = typeof rec["ref"] === "string" ? rec["ref"].trim() : "";
+        if (!UUID_RE.test(ref)) {
+          return jsonResponse({ error: "speaker.ref must be an agent UUID" }, 400);
+        }
+        // Turn provenance (review): the client no longer supplies the chain
+        // position for pending-row dispatches. Either it references a real
+        // pending relay_openai_messages row (the edge reads turn + identity
+        // from that row) or it answers the owner's own utterance (turn 1,
+        // the only client-allowed value) — a buggy client can never reset
+        // the GROUP_TURN_LIMIT budget by sending an arbitrary turn.
+        const rawPendingId = rec["pending_message_id"];
+        let pendingRow: { id: unknown; turn: unknown; conversation_id: unknown } | null = null;
+        if (rawPendingId !== undefined && rawPendingId !== null) {
+          const pendingId = typeof rawPendingId === "string" ? rawPendingId.trim() : "";
+          if (!UUID_RE.test(pendingId)) {
+            return jsonResponse({ error: "speaker.pending_message_id must be a message UUID" }, 400);
+          }
+          const { data, error: pendingError } = await adminClient()
+            .from("relay_openai_messages")
+            .select("id,turn,conversation_id")
+            .eq("id", pendingId)
+            .eq("owner_id", user.id)
+            .eq("status", "pending")
+            .maybeSingle();
+          if (pendingError) throw pendingError;
+          if (!data) return jsonResponse({ error: "speaker_not_allowed" }, 403);
+          pendingRow = data;
+        }
+        const rawTurn = rec["turn"] ?? 1;
+        if (
+          typeof rawTurn !== "number" ||
+          !Number.isInteger(rawTurn) ||
+          rawTurn < 1 ||
+          rawTurn > GROUP_TURN_LIMIT
+        ) {
+          return jsonResponse(
+            { error: `speaker.turn must be an integer 1-${GROUP_TURN_LIMIT}` },
+            400,
+          );
+        }
+        if (pendingRow === null && rawTurn !== 1) {
+          // Without a pending row the speaker answers the owner's utterance —
+          // fresh budget, and the number itself is never client policy.
+          return jsonResponse({ error: "speaker.turn must be 1" }, 400);
+        }
+        const { data: agentRow, error: agentError } = await adminClient()
+          .from("relay_agents_openai")
+          .select("id,name")
+          .eq("id", ref)
+          .eq("owner_id", user.id)
+          .maybeSingle();
+        if (agentError) throw agentError;
+        if (!agentRow) return jsonResponse({ error: "speaker_not_allowed" }, 403);
+        const { data: convRow, error: convError } = await adminClient()
+          .from("relay_conversations")
+          .select("id,participants")
+          .eq("group_id", groupId)
+          .eq("owner_id", user.id)
+          .maybeSingle();
+        if (convError) throw convError;
+        const participants = Array.isArray(convRow?.participants)
+          ? convRow.participants
+          : [];
+        const participating = participants.some(
+          (p) =>
+            typeof p === "object" && p !== null &&
+            (p as { kind?: unknown }).kind === "openai" &&
+            typeof (p as { ref?: unknown }).ref === "string" &&
+            (p as { ref: string }).ref === ref,
+        );
+        if (!convRow || !participating) {
+          return jsonResponse({ error: "speaker_not_allowed" }, 403);
+        }
+        // The display name comes from the owner's registry, never the client
+        // body — a spoofed speaker.name cannot rename an agent in the timeline.
+        const speakerName = String(agentRow.name).trim();
+        if (pendingRow !== null) {
+          const pendingConvId = String(pendingRow.conversation_id ?? "");
+          if (pendingConvId !== String(convRow.id)) {
+            return jsonResponse({ error: "speaker_not_allowed" }, 403);
+          }
+        }
+        speaker = {
+          ref,
+          name: speakerName,
+          turn:
+            pendingRow !== null && typeof pendingRow.turn === "number" &&
+            Number.isInteger(pendingRow.turn) && pendingRow.turn >= 1
+              ? pendingRow.turn
+              : 1,
+        };
       }
 
       const validated = validateParams("chat", body.params, user.id);
@@ -187,8 +300,50 @@ Deno.serve(async (req: Request) => {
       }
 
       // Mention routing runs ONLY on rawUtterance so a @Name inside reply_to
-      // excerpt or sender never wakes an unintended agent.
-      const targets = parseMentionTargets(rawUtterance, members ?? [], null);
+      // excerpt or sender never wakes an unintended agent. v10: the speaker
+      // identity (owner-validated above) makes @all a no-op, drops self-tags
+      // and caps non-owner outputs at ONE named target.
+      const targets = parseMentionTargets(
+        rawUtterance,
+        members ?? [],
+        speaker ? speaker.ref : null,
+      );
+
+      if (speaker) {
+        // Chain budget: the collaborator speaks at speaker.turn; its single
+        // tag carries the chain on to speaker.turn + 1 (same accounting as
+        // submit_result's muse chain). At/after GROUP_TURN_LIMIT the budget
+        // is spent — chain stop, nothing fans out (the reply stays visible
+        // through relay_openai_messages; no extra timeline row is written so
+        // buildGroupContext never sees it twice).
+        if (targets.length === 0 || speaker.turn >= GROUP_TURN_LIMIT) {
+          return new Response(
+            JSON.stringify({ group_id: groupId, message_ids: [], status: "recorded" }),
+            { status: 201, headers: { ...corsHeaders, "content-type": "application/json" } },
+          );
+        }
+        const fanout = await fanoutGroupMessage(adminClient(), {
+          groupId,
+          ownerId: user.id,
+          fromKind: "openai",
+          fromName: speaker.name,
+          turn: speaker.turn + 1,
+          // prompt becomes `[<agent name>]: <reply text>` inside the fan-out;
+          // truncate the reply first to respect the 1-4000 prompt constraint.
+          utterance: truncateUtterance(rawUtterance),
+          targets,
+        });
+        return new Response(
+          JSON.stringify({
+            group_id: groupId,
+            message_ids: fanout.messageIds,
+            status: "pending",
+            expires_at: fanout.expiresAt,
+          }),
+          { status: 201, headers: { ...corsHeaders, "content-type": "application/json" } },
+        );
+      }
+
       const replyTo = validated.params.reply_to as ReplyToMeta | undefined;
       const formattedUtterance = prependReplyQuote(rawUtterance, replyTo);
 
@@ -384,3 +539,4 @@ Deno.serve(async (req: Request) => {
     });
   }
 });
+

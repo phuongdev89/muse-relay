@@ -531,13 +531,21 @@ export function validateParams(
 export const GROUP_TURN_LIMIT = 12;
 
 export interface GroupFanoutTarget {
+  /** "muse" fan-outs create relay_messages rows; "openai" fan-outs create a
+   * pending relay_openai_messages dispatch request instead. */
+  kind: "muse" | "openai";
+  /** Muse recipient UUID or OpenAI agent id — the routing key. */
   recipient: string;
   name: string;
 }
 
 export interface GroupMemberLike {
+  /** Routing key: muse recipient UUID, or the OpenAI agent id for entries
+   * with kind = "openai". (Historic field name kept for existing callers.) */
   muse_recipient: string;
   name: string;
+  /** Defaults to "muse" when omitted. */
+  kind?: "muse" | "openai";
 }
 
 export function truncateUtterance(text: string, max = 3800): string {
@@ -557,6 +565,12 @@ export function truncateUtterance(text: string, max = 3800): string {
 // tags one coordinator (or answers the owner with no mention); `@all` inside a
 // muse reply is silently ignored and a multi-mention reply fans out to
 // nobody — both violations stop the chain instead of broadcasting.
+//
+// v10 cross-tag: the roster may also carry OpenAI collaborators (entries with
+// kind = "openai"), so a muse can hand work to one by @Name and a tagged
+// collaborator's own speaker turn enforces the same ONE-tag discipline. The
+// tag count stays 1 across ALL kinds — tagging a muse AND a collaborator in
+// the same output still fans out to nobody.
 export function parseMentionTargets(
   text: string,
   members: GroupMemberLike[],
@@ -567,6 +581,7 @@ export function parseMentionTargets(
 
   const roster = members
     .map((m) => ({
+      kind: m.kind === "openai" ? ("openai" as const) : ("muse" as const),
       recipient: String(m.muse_recipient).toLowerCase(),
       name: String(m.name).trim().toLowerCase(),
     }))
@@ -578,7 +593,10 @@ export function parseMentionTargets(
     ch === undefined || !/[a-z0-9_]/.test(ch);
 
   let wantsAll = false;
-  const picked = new Map<string, string>();
+  const picked = new Map<
+    string,
+    { kind: "muse" | "openai"; recipient: string; name: string }
+  >();
   for (
     let i = lowered.indexOf("@");
     i !== -1;
@@ -586,8 +604,9 @@ export function parseMentionTargets(
   ) {
     const rest = lowered.slice(i + 1, i + 65);
     if (rest.startsWith("all") && isBoundary(lowered[i + 4])) {
-      // Owner-only command: a muse may never broadcast via @all — it must tag
-      // each agent by name (task decomposition over mass pinging).
+      // Owner-only command: a muse (or collaborator) may never broadcast via
+      // @all — it must tag each agent by name (task decomposition over mass
+      // pinging).
       if (speaker === null) wantsAll = true;
       continue;
     }
@@ -596,19 +615,25 @@ export function parseMentionTargets(
         rest.startsWith(member.name) &&
         isBoundary(lowered[i + 1 + member.name.length])
       ) {
-        picked.set(member.recipient, member.name);
+        picked.set(`${member.kind}:${member.recipient}`, member);
         break;
       }
     }
   }
 
-  const targets = wantsAll
+  // Owner @all keeps waking the muse roster only — API collaborators are
+  // woken by the dashboard's own dispatch on untagged owner sends (mixed
+  // mode), so @all stays byte-compatible with pre-v10 groups.
+  const targets: GroupFanoutTarget[] = wantsAll
     ? roster
-    : [...picked].map(([recipient, name]) => ({ recipient, name }));
+      .filter((m) => m.kind === "muse")
+      .map(({ kind, recipient, name }) => ({ kind, recipient, name }))
+    : [...picked.values()];
   const addressed = targets.filter((t) => t.recipient !== speaker);
-  // A muse steers the chain with at most ONE named agent per output: a reply
-  // tagging several agents (or @all) fans out to NOBODY and the chain stops.
-  // The owner stays unrestricted — multi-mention and @all are owner tools.
+  // A non-owner steers the chain with at most ONE named agent per output: a
+  // reply tagging several agents (muse, collaborator, or both — or @all) fans
+  // out to NOBODY and the chain stops. The owner stays unrestricted —
+  // multi-mention and @all are owner tools.
   if (speaker !== null && addressed.length > 1) return [];
   return addressed;
 }
@@ -624,7 +649,7 @@ export async function fanoutGroupMessage(
   opts: {
     groupId: string;
     ownerId: string;
-    fromKind: "owner" | "muse";
+    fromKind: "owner" | "muse" | "openai";
     fromName: string;
     turn: number;
     utterance: string;
@@ -633,6 +658,10 @@ export async function fanoutGroupMessage(
     referenceDropboxPaths?: string[];
     referenceDropboxPathsByRecipient?: Record<string, string[]>;
     replyTo?: ReplyToMeta;
+    // v10 cross-tag: the conversation bound to this group. REQUIRED for openai
+    // targets — their dispatch request is a relay_openai_messages row scoped
+    // to the conversation; without it openai targets are skipped (fail-safe).
+    conversationId?: string;
   },
 ): Promise<{ batchId: string; messageIds: string[]; expiresAt: string }> {
   const batchId = crypto.randomUUID();
@@ -641,9 +670,39 @@ export async function fanoutGroupMessage(
   const expiresAt = new Date(expiresAtUnix * 1000).toISOString();
   const prompt = `[${opts.fromName}]: ${opts.utterance}`;
   const inserted: string[] = [];
+  const openaiInserted: string[] = [];
 
   try {
     for (const target of opts.targets) {
+      // v10 Muse -> OpenAI cross-tag: NO relay_messages / relay_group_posts
+      // row. The pending relay_openai_messages row IS the dispatch request
+      // the owner dashboard polls for; `turn` records the chain position the
+      // agent will speak at (GROUP_TURN_LIMIT budget) and `content` carries
+      // the utterance that tagged it (it becomes the dispatch prompt). The
+      // agent's own reply later overwrites content via the dashboard.
+      if (target.kind === "openai") {
+        if (!opts.conversationId) continue;
+        const agentName = target.name.trim().slice(0, 64);
+        if (agentName.length < 1) continue;
+        const { data: pendingRow, error: pendingError } = await supabase
+          .from("relay_openai_messages")
+          .insert({
+            conversation_id: opts.conversationId,
+            owner_id: opts.ownerId,
+            role: "agent",
+            agent_ref: target.recipient,
+            agent_name: agentName,
+            content: opts.utterance,
+            status: "pending",
+            error: null,
+            turn: opts.turn,
+          })
+          .select("id")
+          .maybeSingle();
+        if (pendingError) throw pendingError;
+        if (pendingRow?.id) openaiInserted.push(String(pendingRow.id));
+        continue;
+      }
       const rawRefs = opts.referenceDropboxPathsByRecipient?.[target.recipient.toLowerCase()] ??
         opts.referenceDropboxPaths ??
         [];
@@ -706,6 +765,12 @@ export async function fanoutGroupMessage(
         .in("message_id", inserted);
       await supabase.from("relay_messages").delete().in("id", inserted);
     }
+    if (openaiInserted.length > 0) {
+      await supabase
+        .from("relay_openai_messages")
+        .delete()
+        .in("id", openaiInserted);
+    }
     throw error;
   }
 
@@ -718,6 +783,10 @@ export async function fanoutGroupMessage(
 // to a muse's FIRST claim in that group and attaches the group utterances the
 // muse has never received as group.history. Wording addresses the muses as
 // "agent" — never "Muse"/"bot" (they believe they are unique).
+// v10: rules are still generated ONCE (only when rules is null/empty), so
+// groups created before the cross-tag deploy keep their old collaborator rule
+// ("cannot @mention") until the owner resets or edits the rules by hand —
+// accepted limitation, cross-tag dispatch works regardless of rules text.
 
 const GROUP_BRIDGE_RULE =
   "- reference_dropbox_paths trong claim nhóm là tài nguyên agent khác chuyển cho bạn qua cầu relay, file nằm trong Dropbox của bạn, tải trực tiếp.";
@@ -745,7 +814,7 @@ export function buildGroupRules(
   ];
   if (extNames.length > 0) {
     lines.push(
-      `- Cộng tác viên API trực tiếp ngoài hệ thống Muse: ${extNames.join(", ")}. Họ phản hồi các tin nhắn không gắn tag của Owner trong hội thoại và không thể @mention để chuyển tiếp cho Muse.`,
+      `- Cộng tác viên API trực tiếp ngoài hệ thống Muse: ${extNames.join(", ")}. Họ có thể tag chính xác một Muse bằng @Tên Muse trong câu trả lời để chuyển tiếp công việc; ngược lại bạn cũng có thể tag cộng tác viên API bằng @Tên của họ để nhờ xử lý. Cùng kỷ luật như mọi agent: mỗi output chỉ tag TỐI ĐA MỘT agent, CẤM dùng @all, cấm tag chính mình — vi phạm thì chuỗi dừng.`,
     );
   }
   return lines.join("\n");

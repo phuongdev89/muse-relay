@@ -9,6 +9,7 @@ import {
   resolveRecipientRoot,
   truncateUtterance,
   validateResultBody,
+  type GroupMemberLike,
 } from "../_shared/relay.ts";
 
 Deno.serve(async (req: Request) => {
@@ -110,35 +111,76 @@ Deno.serve(async (req: Request) => {
             .eq("message_id", result.message_id)
             .maybeSingle();
           if (postError) throw postError;
+          // Chain budget gate (unchanged): a speaker whose own utterance sits
+          // at turn >= GROUP_TURN_LIMIT can no longer steer the chain — this
+          // gate covers BOTH muse targets and the v10 openai targets below.
           if (post && post.turn < GROUP_TURN_LIMIT) {
             const { data: members, error: membersError } = await supabase
               .from("relay_group_members")
               .select("muse_recipient, name")
               .eq("group_id", post.group_id);
             if (membersError) throw membersError;
+            // v10 cross-tag: extend the roster with the OpenAI collaborators
+            // of the conversation bound to this group, so a muse can hand work
+            // to one by @Name. Participants may reference an agent removed
+            // from the registry afterwards — dispatching such a pending row
+            // fails gracefully on the dashboard (missing agent -> failed).
+            const { data: convRow } = await supabase
+              .from("relay_conversations")
+              .select("id,participants")
+              .eq("group_id", post.group_id)
+              .maybeSingle();
+            const openaiMembers: GroupMemberLike[] = (Array.isArray(convRow?.participants)
+              ? convRow.participants
+              : [])
+              .filter(
+                (
+                  p,
+                ): p is { kind: unknown; ref: unknown; name: unknown } =>
+                  typeof p === "object" && p !== null &&
+                  (p as { kind?: unknown }).kind === "openai" &&
+                  typeof (p as { ref?: unknown }).ref === "string" &&
+                  (p as { ref: string }).ref.length > 0 &&
+                  typeof (p as { name?: unknown }).name === "string" &&
+                  (p as { name: string }).name.trim().length > 0,
+              )
+              .map((p) => ({
+                muse_recipient: String(p.ref),
+                name: String(p.name).trim().slice(0, 64),
+                kind: "openai" as const,
+              }));
             const targets = parseMentionTargets(
               replyText,
-              members ?? [],
+              [...(members ?? []), ...openaiMembers],
               muse.recipient,
             );
-            if (targets.length > 0) {
+            // Split by kind: muse targets keep the signed relay_messages +
+            // relay_group_posts flow; openai targets become ONE pending
+            // relay_openai_messages dispatch request each (no timeline row,
+            // NO turn consumed — but `turn` records the position the agent
+            // will speak at: post.turn + 1, so the Muse <-> OpenAI loop
+            // shares this chain's GROUP_TURN_LIMIT budget).
+            const museTargets = targets.filter((t) => t.kind !== "openai");
+            const openaiTargets = targets.filter((t) => t.kind === "openai");
+            if (museTargets.length > 0 || openaiTargets.length > 0) {
               // Best-effort Muse->Muse resource bridge: when a muse replies
               // with output.dropbox_paths (already validated under its own
               // dropboxRoot) and tags one target muse, copy up to 4 files into
               // `<targetRoot><group_id>/<basename>` and pass the copied paths
               // as reference_dropbox_paths. Any copy/lookup failure drops refs
-              // silently so the text fan-out still succeeds.
+              // silently so the text fan-out still succeeds. (Openai-only
+              // tags skip the bridge — collaborators receive text only.)
               const referenceDropboxPaths: string[] = [];
               const rawPaths = result.output["dropbox_paths"];
               if (
-                targets.length === 1 &&
+                museTargets.length === 1 &&
                 Array.isArray(rawPaths) &&
                 rawPaths.length > 0
               ) {
                 try {
                   const targetRoot = await resolveRecipientRoot(
                     supabase,
-                    targets[0].recipient,
+                    museTargets[0].recipient,
                   );
                   if (
                     targetRoot &&
@@ -186,10 +228,11 @@ Deno.serve(async (req: Request) => {
                 fromName: muse.name.slice(0, 64),
                 turn: post.turn + 1,
                 utterance: truncateUtterance(replyText.trim()),
-                targets,
+                targets: [...museTargets, ...openaiTargets],
                 ...(referenceDropboxPaths.length > 0
                   ? { referenceDropboxPaths }
                   : {}),
+                ...(convRow?.id ? { conversationId: convRow.id } : {}),
               });
             }
           }
