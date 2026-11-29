@@ -79,6 +79,9 @@ export interface EnvConfig {
   readonly supabaseUrl: string;
   readonly supabasePublishableKey: string;
   readonly supabaseSecretKey: string | undefined;
+  /** Legacy HS256 JWT secret — optional fallback; the project signs tokens
+   * with its ES256 signing key (verified via JWKS, no secret needed). */
+  readonly supabaseJwtSecret: string | undefined;
   readonly relayOwnerId: string | undefined;
   readonly relaySigningSecret: string | undefined;
   readonly ownerDisplayName: string;
@@ -94,6 +97,7 @@ export const env: EnvConfig = {
   supabaseUrl: normalizeHttpUrl(requiredEnv("SUPABASE_URL"), "SUPABASE_URL"),
   supabasePublishableKey: requiredEnv("SUPABASE_PUBLISHABLE_KEY"),
   supabaseSecretKey: optionalEnv("SUPABASE_SECRET_KEY"),
+  supabaseJwtSecret: optionalEnv("SUPABASE_JWT_SECRET"),
   relayOwnerId: optionalEnv("RELAY_OWNER_ID"),
   relaySigningSecret: optionalEnv("RELAY_SIGNING_SECRET"),
   ownerDisplayName: optionalEnv("OWNER_DISPLAY_NAME") ?? "Owner",

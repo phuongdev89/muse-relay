@@ -15,7 +15,7 @@
 //
 // Every response on /v1 carries per-key rate-limit headers for authenticated
 // callers (a 401 has no key to attribute, so it carries none). Requests are
-// metered into relay_api_usage fire-and-forget via the service role; a metering
+// metered into the local SQLite relay_api_usage (lô 1 DB local); a metering
 // failure is logged but never affects the client response.
 
 import express, {
@@ -30,9 +30,10 @@ import { createHmac, randomUUID } from "node:crypto";
 import {
   buildOpenAIError,
   requireApiKey,
-  serviceRest,
   type ApiKeyContext,
 } from "./apikeys.js";
+import { insertUsageRow } from "./db.js";
+import { serviceRest } from "./supabase.js";
 import {
   downloadDropboxBuffer,
   fetchDropboxTempLink,
@@ -144,27 +145,21 @@ function logUsageRow(
   latencyMs: number,
   entry: UsageEntry,
 ): void {
-  const row = {
-    owner_id: key.owner_id,
-    key_id: key.id,
-    endpoint,
-    model: entry.model,
-    status,
-    latency_ms: Math.max(0, Math.round(latencyMs)),
-    prompt_tokens: entry.prompt_tokens,
-    completion_tokens: entry.completion_tokens,
-    error: status >= 400 ? entry.error : null,
-  };
-  void serviceRest("POST", "relay_api_usage", row, "return=minimal").then(
-    (result) => {
-      if (!result.ok) {
-        console.error(
-          "relay_api_usage insert failed:",
-          result.error ?? result.status,
-        );
-      }
-    },
-  );
+  try {
+    insertUsageRow({
+      ownerId: key.owner_id,
+      keyId: key.id,
+      endpoint,
+      model: entry.model,
+      status,
+      latencyMs: Math.max(0, Math.round(latencyMs)),
+      promptTokens: entry.prompt_tokens,
+      completionTokens: entry.completion_tokens,
+      error: status >= 400 ? entry.error : null,
+    });
+  } catch (err) {
+    console.error("relay_api_usage insert failed:", err);
+  }
 }
 
 function attachUsageLogger(

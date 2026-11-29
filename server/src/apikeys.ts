@@ -1,7 +1,8 @@
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
-import { env } from "./env.js";
+import { db, touchKeyLastUsed } from "./db.js";
+import { serviceRest, serviceRestAllRows } from "./supabase.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -10,9 +11,6 @@ const KEY_SECRET_LENGTH = 40;
 const KEY_PREFIX_LENGTH = 12;
 const USAGE_DAYS = new Set([7, 14, 30]);
 const DEFAULT_USAGE_DAYS = 14;
-const PAGE_SIZE = 1000;
-// Hard stop for pagination — 50k rows is far beyond owner-private volume.
-const PAGE_LIMIT = 50;
 
 const BASE62_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -38,93 +36,6 @@ export function buildOpenAIError(
   code: string,
 ): { error: { message: string; type: string; code: string } } {
   return { error: { message, type, code } };
-}
-
-// ---- service-role PostgREST helpers ----------------------------------------
-// The gateway and key management run outside a browser session, so they use
-// SUPABASE_SECRET_KEY (service role, bypasses RLS) and scope every query by
-// owner_id explicitly. No table names are interpolated from user input.
-
-export interface ServiceRestResult<T> {
-  ok: boolean;
-  status: number;
-  data: T | null;
-  error?: string;
-}
-
-export async function serviceRest<T>(
-  method: "GET" | "POST" | "PATCH" | "DELETE",
-  pathWithQuery: string,
-  body?: unknown,
-  prefer?: string,
-): Promise<ServiceRestResult<T>> {
-  if (!env.supabaseSecretKey) {
-    return { ok: false, status: 503, data: null, error: "service_role_missing" };
-  }
-  const headers: Record<string, string> = {
-    apikey: env.supabaseSecretKey,
-    Authorization: `Bearer ${env.supabaseSecretKey}`,
-    "Content-Type": "application/json",
-    Accept: "application/json",
-  };
-  if (prefer) headers.Prefer = prefer;
-  try {
-    const res = await fetch(`${env.supabaseUrl}/rest/v1/${pathWithQuery}`, {
-      method,
-      headers,
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) {
-      return {
-        ok: false,
-        status: res.status,
-        data: null,
-        error: `supabase_http_${res.status}`,
-      };
-    }
-    if (res.status === 204) return { ok: true, status: 204, data: null };
-    const text = await res.text();
-    if (!text) return { ok: true, status: res.status, data: null };
-    try {
-      return { ok: true, status: res.status, data: JSON.parse(text) as T };
-    } catch {
-      return {
-        ok: false,
-        status: res.status,
-        data: null,
-        error: "supabase_invalid_response",
-      };
-    }
-  } catch (err) {
-    return {
-      ok: false,
-      status: 502,
-      data: null,
-      error: err instanceof Error ? err.message : "supabase_upstream_error",
-    };
-  }
-}
-
-/**
- * GETs every row of a filtered query, following PostgREST offset pagination.
- * Returns null when any page fails so callers can distinguish a partial read.
- */
-export async function serviceRestAllRows<T>(
-  pathWithQuery: string,
-): Promise<T[] | null> {
-  const rows: T[] = [];
-  for (let page = 0; page < PAGE_LIMIT; page++) {
-    const sep = pathWithQuery.includes("?") ? "&" : "?";
-    const result = await serviceRest<T[]>(
-      "GET",
-      `${pathWithQuery}${sep}limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`,
-    );
-    if (!result.ok || !Array.isArray(result.data)) return null;
-    rows.push(...result.data);
-    if (result.data.length < PAGE_SIZE) return rows;
-  }
-  return rows;
 }
 
 // ---- API key secret generation ---------------------------------------------
@@ -174,14 +85,16 @@ interface ApiKeyLookupRow {
 
 /**
  * Authenticates the `/v1` surface with a relay API key (`Authorization: Bearer
- * sk-relay-...`). Looks the presented secret up by SHA-256 via the service
- * role, stamps last_used_at fire-and-forget, and attaches `req.apiKey`.
+ * sk-relay-...`). Looks the presented secret up by SHA-256 in the local SQLite
+ * store (lô 1 DB local — Supabase copy is frozen, snapshot-imported at boot),
+ * stamps last_used_at locally (throttled to one write per key per minute), and
+ * attaches `req.apiKey`.
  */
-export async function requireApiKey(
+export function requireApiKey(
   req: Request,
   res: Response,
   next: NextFunction,
-): Promise<void> {
+): void {
   const match = /^Bearer\s+(.+)$/i.exec((req.headers.authorization ?? "").trim());
   const presented = match?.[1]?.trim();
   if (!presented) {
@@ -197,24 +110,11 @@ export async function requireApiKey(
     return;
   }
 
-  const lookup = await serviceRest<ApiKeyLookupRow[]>(
-    "GET",
-    `relay_api_keys?select=id,owner_id,expires_at&key_hash=eq.${sha256Hex(presented)}&revoked_at=is.null&limit=1`,
-  );
-  if (lookup.error === "service_role_missing") {
-    res
-      .status(503)
-      .json(
-        buildOpenAIError(
-          "API key authentication is unavailable: the server is missing its Supabase service role key.",
-          "api_error",
-          "auth_not_configured",
-        ),
-      );
-    return;
-  }
-  const row =
-    lookup.ok && Array.isArray(lookup.data) ? lookup.data[0] : undefined;
+  const row = db
+    .prepare(
+      "SELECT id, owner_id, expires_at FROM relay_api_keys WHERE key_hash = ? AND revoked_at IS NULL LIMIT 1",
+    )
+    .get(sha256Hex(presented)) as ApiKeyLookupRow | undefined;
   if (!row) {
     res
       .status(401)
@@ -242,10 +142,8 @@ export async function requireApiKey(
 
   req.apiKey = { id: row.id, owner_id: row.owner_id };
 
-  // Fire-and-forget last_used_at stamp — never blocks or fails the request.
-  void serviceRest("PATCH", `relay_api_keys?id=eq.${row.id}`, {
-    last_used_at: new Date().toISOString(),
-  });
+  // Local last_used_at stamp (throttled in db.ts) — never fails the request.
+  touchKeyLastUsed(row.id);
 
   next();
 }
@@ -269,14 +167,13 @@ function paramToString(value: string | string[] | undefined): string {
   return typeof first === "string" ? first : "";
 }
 
-async function keyExists(ownerId: string, keyId: string): Promise<boolean> {
-  const existing = await serviceRest<{ id: string }[]>(
-    "GET",
-    `relay_api_keys?select=id&id=eq.${keyId}&owner_id=eq.${ownerId}&limit=1`,
-  );
-  return Boolean(
-    existing.ok && Array.isArray(existing.data) && existing.data.length > 0,
-  );
+function keyExists(ownerId: string, keyId: string): boolean {
+  const row = db
+    .prepare(
+      "SELECT id FROM relay_api_keys WHERE id = ? AND owner_id = ? LIMIT 1",
+    )
+    .get(keyId, ownerId);
+  return row !== undefined;
 }
 
 async function handleCreateKey(req: Request, res: Response): Promise<void> {
@@ -302,42 +199,36 @@ async function handleCreateKey(req: Request, res: Response): Promise<void> {
   }
 
   const { key, prefix, keyHash } = generateApiKeySecret();
-  const inserted = await serviceRest<ApiKeyFullRow[]>(
-    "POST",
-    "relay_api_keys?select=id,name,prefix,created_at,expires_at",
-    { owner_id: auth.userId, name, prefix, key_hash: keyHash, key_secret: key, expires_at: expiresAt },
-    "return=representation",
-  );
-  const row =
-    inserted.ok && Array.isArray(inserted.data) ? inserted.data[0] : undefined;
-  if (!row) {
-    console.error("api key insert failed:", inserted.error ?? inserted.status);
-    res
-      .status(inserted.error === "service_role_missing" ? 503 : 502)
-      .json({ error: "key_create_failed" });
+  const id = randomUUID();
+  const createdAt = new Date().toISOString();
+  try {
+    db.prepare(
+      "INSERT INTO relay_api_keys (id, owner_id, name, prefix, key_hash, key_secret, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(id, auth.userId, name, prefix, keyHash, key, createdAt, expiresAt);
+  } catch (err) {
+    console.error("api key insert failed:", err);
+    res.status(500).json({ error: "key_create_failed" });
     return;
   }
   // `key` is the full secret — persisted in `key_secret` too, so the owner can
   // re-display it later (owner call 29/11: nothing here is secret from them).
   res.status(201).json({
-    id: row.id,
-    name: row.name,
-    prefix: row.prefix,
+    id,
+    name,
+    prefix,
     key,
-    created_at: row.created_at,
-    expires_at: row.expires_at,
+    created_at: createdAt,
+    expires_at: expiresAt,
   });
 }
 
 async function handleListKeys(req: Request, res: Response): Promise<void> {
   const auth = getOwnerAuth(req);
-  const rows = await serviceRestAllRows<ApiKeyFullRow>(
-    `relay_api_keys?select=id,name,prefix,key_secret,created_at,last_used_at,revoked_at,expires_at&owner_id=eq.${auth.userId}&order=created_at.desc`,
-  );
-  if (!rows) {
-    res.status(502).json({ error: "supabase_lookup_failed" });
-    return;
-  }
+  const rows = db
+    .prepare(
+      "SELECT id, name, prefix, key_secret, created_at, last_used_at, revoked_at, expires_at FROM relay_api_keys WHERE owner_id = ? ORDER BY created_at DESC",
+    )
+    .all(auth.userId) as ApiKeyFullRow[];
   // Plaintext secret rides along as `key` (owner-visible by design — see
   // migration 20261129001600); rows created before that column surface null.
   res.json({
@@ -352,20 +243,17 @@ async function handleRevokeKey(req: Request, res: Response): Promise<void> {
     res.status(400).json({ error: "invalid_id" });
     return;
   }
-  const updated = await serviceRest<{ id: string }[]>(
-    "PATCH",
-    `relay_api_keys?id=eq.${id}&owner_id=eq.${auth.userId}&revoked_at=is.null&select=id`,
-    { revoked_at: new Date().toISOString() },
-    "return=representation",
-  );
-  const rows =
-    updated.ok && Array.isArray(updated.data) ? updated.data.length : 0;
-  if (rows > 0) {
+  const updated = db
+    .prepare(
+      "UPDATE relay_api_keys SET revoked_at = ? WHERE id = ? AND owner_id = ? AND revoked_at IS NULL",
+    )
+    .run(new Date().toISOString(), id, auth.userId);
+  if (Number(updated.changes) > 0) {
     res.json({ ok: true });
     return;
   }
   // Nothing updated: already revoked (idempotent OK) or not owned/missing.
-  if (await keyExists(auth.userId, id)) {
+  if (keyExists(auth.userId, id)) {
     res.json({ ok: true });
     return;
   }
@@ -379,21 +267,17 @@ async function handleDeleteKey(req: Request, res: Response): Promise<void> {
     res.status(400).json({ error: "invalid_id" });
     return;
   }
-  const deleted = await serviceRest<{ id: string }[]>(
-    "DELETE",
-    `relay_api_keys?id=eq.${id}&owner_id=eq.${auth.userId}&select=id`,
-    undefined,
-    "return=representation",
-  );
-  const rows =
-    deleted.ok && Array.isArray(deleted.data) ? deleted.data.length : 0;
-  if (rows > 0) {
-    // Usage rows survive via the FK's on delete set null.
-    res.json({ ok: true });
-    return;
-  }
-  if (await keyExists(auth.userId, id)) {
-    // Deleted concurrently between our two calls — the goal state is reached.
+  // Usage rows keep their history with key_id nulled — mirrors the Supabase
+  // FK's on-delete-set-null the dashboard was built around. Single local
+  // writer, so a 0-change delete simply means the key is not (or no longer)
+  // there.
+  const deleted = db.transaction((keyId: string, ownerId: string) => {
+    db.prepare("UPDATE relay_api_usage SET key_id = NULL WHERE key_id = ?").run(keyId);
+    return db
+      .prepare("DELETE FROM relay_api_keys WHERE id = ? AND owner_id = ?")
+      .run(keyId, ownerId);
+  })(id, auth.userId);
+  if (Number(deleted.changes) > 0) {
     res.json({ ok: true });
     return;
   }
@@ -401,9 +285,10 @@ async function handleDeleteKey(req: Request, res: Response): Promise<void> {
 }
 
 // ---- /api/usage summaries ---------------------------------------------------
-// PostgREST cannot do free-form GROUP BY from the server side and this data is
-// owner-private at small volume, so the window's rows are fetched via the
-// service role and aggregated in Node instead of adding an RPC.
+// relay_api_usage lives in the local SQLite store (lô 1 DB local): the window's
+// rows are selected with bound params and aggregated in Node — no RPC needed.
+// Exception: /api/usage/relay-summary still reads the FROZEN relay_messages
+// queue on Supabase (Muse-facing, never migrates).
 
 interface UsageRow {
   key_id: string | null;
@@ -443,13 +328,11 @@ async function handleUsageSummary(req: Request, res: Response): Promise<void> {
   }
 
   const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
-  const rows = await serviceRestAllRows<UsageRow>(
-    `relay_api_usage?select=key_id,model,status,latency_ms,created_at&owner_id=eq.${auth.userId}&created_at=gte.${encodeURIComponent(sinceIso)}&order=created_at.asc`,
-  );
-  if (!rows) {
-    res.status(502).json({ error: "supabase_lookup_failed" });
-    return;
-  }
+  const rows = db
+    .prepare(
+      "SELECT key_id, model, status, latency_ms, created_at FROM relay_api_usage WHERE owner_id = ? AND created_at >= ? ORDER BY created_at ASC",
+    )
+    .all(auth.userId, sinceIso) as UsageRow[];
 
   const dayList = buildDayList(days);
   interface DayAgg {
@@ -490,12 +373,10 @@ async function handleUsageSummary(req: Request, res: Response): Promise<void> {
 
   // Resolve key display names (usage rows only carry key_id).
   const keyNames = new Map<string, string>();
-  const keyRows = await serviceRestAllRows<{ id: string; name: string }>(
-    `relay_api_keys?select=id,name&owner_id=eq.${auth.userId}`,
-  );
-  if (keyRows) {
-    for (const row of keyRows) keyNames.set(row.id, row.name);
-  }
+  const keyRows = db
+    .prepare("SELECT id, name FROM relay_api_keys WHERE owner_id = ?")
+    .all(auth.userId) as { id: string; name: string }[];
+  for (const row of keyRows) keyNames.set(row.id, row.name);
 
   res.json({
     days: dayList.map((date) => {
@@ -594,11 +475,8 @@ async function handleRelayUsageSummary(
 }
 
 // ---- /api/usage/logs (owner JWT — request history for the dashboard) ---------
-// Same volume rationale as handleUsageSummary: usage data is owner-private and
-// small, so the filtered window is fetched whole via the service role and
-// page-sliced in Node. That also makes `total` exact regardless of limit /
-// offset without a second count query (PostgREST's count=exact would need the
-// Content-Range response header, which serviceRest does not surface).
+// The filtered window is selected whole from local SQLite and page-sliced in
+// Node — `total` stays exact without a second count query.
 
 interface UsageLogRow {
   id: string;
@@ -667,32 +545,30 @@ async function handleUsageLogs(req: Request, res: Response): Promise<void> {
   }
 
   const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
-  let path =
-    `relay_api_usage?select=id,created_at,endpoint,model,status,latency_ms,prompt_tokens,completion_tokens,error,key_id` +
-    `&owner_id=eq.${auth.userId}&created_at=gte.${encodeURIComponent(sinceIso)}` +
-    `&order=created_at.desc`;
-  if (keyId) path += `&key_id=eq.${keyId}`;
-  if (outcome === "error") path += `&status=gte.400`;
-  else if (outcome === "ok") path += `&status=lt.400`;
-
-  const rows = await serviceRestAllRows<UsageLogRow>(path);
-  if (!rows) {
-    res.status(502).json({ error: "supabase_lookup_failed" });
-    return;
+  const conditions = ["owner_id = ?", "created_at >= ?"];
+  const params: (string | number)[] = [auth.userId, sinceIso];
+  if (keyId) {
+    conditions.push("key_id = ?");
+    params.push(keyId);
   }
+  if (outcome === "error") conditions.push("status >= 400");
+  else if (outcome === "ok") conditions.push("status < 400");
 
-  // Resolve key display names: usage rows only carry key_id and PostgREST
-  // cannot join tables from here. Owner key volume is tiny, so all keys are
-  // fetched once and mapped in Node; a deleted key misses the map → key_name
-  // null. A keys fetch failure degrades names to null (same tolerance as
-  // handleUsageSummary) instead of failing the whole history request.
+  const rows = db
+    .prepare(
+      `SELECT id, created_at, endpoint, model, status, latency_ms, prompt_tokens, completion_tokens, error, key_id
+       FROM relay_api_usage WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC`,
+    )
+    .all(...params) as UsageLogRow[];
+
+  // Resolve key display names: usage rows only carry key_id. Owner key volume
+  // is tiny, so all keys are fetched once and mapped in Node; a deleted key
+  // misses the map → key_name null (same tolerance as handleUsageSummary).
   const keyNames = new Map<string, string>();
-  const keyRows = await serviceRestAllRows<{ id: string; name: string }>(
-    `relay_api_keys?select=id,name&owner_id=eq.${auth.userId}`,
-  );
-  if (keyRows) {
-    for (const row of keyRows) keyNames.set(row.id, row.name);
-  }
+  const keyRows = db
+    .prepare("SELECT id, name FROM relay_api_keys WHERE owner_id = ?")
+    .all(auth.userId) as { id: string; name: string }[];
+  for (const row of keyRows) keyNames.set(row.id, row.name);
 
   res.json({
     logs: rows.slice(offset, offset + limit).map((row) => ({

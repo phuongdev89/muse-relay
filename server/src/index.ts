@@ -11,6 +11,7 @@ import {
   handleDropboxUpload,
   isDropboxConfigured,
 } from "./dropbox.js";
+import { startMaintenance, syncFromSupabase } from "./db.js";
 import { env } from "./env.js";
 import { handleOpenAIChat, handleOpenAITest } from "./openai.js";
 
@@ -105,6 +106,12 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   }
   res.status(500).json({ error: "internal_error" });
 });
+
+// Lô 1 DB local: snapshot-import the frozen Supabase keys/usage once per boot
+// (blocking — keys must exist before /v1 traffic), then start the nightly
+// prune + backup loop. Both are failure-tolerant by design.
+await syncFromSupabase();
+startMaintenance();
 
 app.listen(env.port, () => {
   console.log(
