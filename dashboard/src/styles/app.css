@@ -4767,7 +4767,7 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 
 /* ---- v6.2: API Docs tab ---- */
 .docs-pane {
-  max-width: 880px;
+  max-width: none;
   display: flex;
   flex-direction: column;
   gap: var(--space-md);

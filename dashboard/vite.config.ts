@@ -7,6 +7,13 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
+      // /v1 (and the /api family) live on the Express server — without the
+      // /v1 proxy a dev-mode request like /v1/models falls through to the
+      // SPA and renders the dashboard instead of the gateway.
+      "/v1": {
+        target: process.env.VITE_API_ORIGIN || "http://127.0.0.1:3000",
+        changeOrigin: true,
+      },
       "/api": {
         target: process.env.VITE_API_ORIGIN || "http://127.0.0.1:3000",
         changeOrigin: true,
