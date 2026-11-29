@@ -1,3 +1,4 @@
+import { sha256HexPure } from "./sha256";
 import type {
   ActionMode,
   AgentKind,
@@ -32,13 +33,18 @@ export function randomHex(bytes: number): string {
 }
 
 export async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(text),
-  );
-  return [...new Uint8Array(digest)]
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+  // crypto.subtle is SecureContext-only — undefined on plain-http LAN
+  // origins, which made the Add Muse wizard hang forever hashing the token.
+  if (typeof crypto !== "undefined" && typeof crypto.subtle?.digest === "function") {
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(text),
+    );
+    return [...new Uint8Array(digest)]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  return sha256HexPure(text);
 }
 
 async function requireUserId(): Promise<{ userId?: string; error: string | null }> {
@@ -79,7 +85,11 @@ export async function createMuse(row: {
   cap_video?: boolean;
 }): Promise<string | null> {
   const { error } = await db.from("relay_muses").insert(row);
-  return error?.message ?? null;
+  // Any truthy error is a failure — an empty error object (no `message`,
+  // e.g. a non-PostgREST response shape) must NOT read as success, or the
+  // wizard would mint a one-time token for a row that was never inserted.
+  if (error) return error?.message || "relay_muses insert failed";
+  return null;
 }
 
 export async function updateMuse(

@@ -1,5 +1,6 @@
 // Idempotency note: POST /v1/chat/completions (muse path),
-// /v1/images/generations and /v1/videos/generations enqueue a NEW relay job on
+// /v1/images/generations, /v1/images/edits and /v1/videos/generations enqueue
+// a NEW relay job on
 // every call — a client retry therefore runs the generation again instead of
 // resuming the first job. This intentionally matches OpenAI behavior, where
 // retrying a generation endpoint is a fresh billable operation; /v1 does not
@@ -24,6 +25,7 @@ import express, {
   type Response,
   type Router,
 } from "express";
+import multer from "multer";
 import { createHmac, randomUUID } from "node:crypto";
 import {
   buildOpenAIError,
@@ -35,6 +37,8 @@ import {
   downloadDropboxBuffer,
   fetchDropboxTempLink,
   isDropboxConfigured,
+  uploadDropboxBuffer,
+  validateDropboxPath,
 } from "./dropbox.js";
 import { env } from "./env.js";
 
@@ -58,6 +62,20 @@ const MUSE_IMAGE_TIMEOUT_MS = 300_000;
 const POLL_INTERVAL_MS = 1_000;
 const PROMPT_MAX_CHARS = 4000;
 const IMAGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
+// Budget for a source image uploaded to /v1/images/edits (matches the 10 MB
+// per-file limit the endpoint documents; generation's IMAGE_MAX_FILE_BYTES
+// above is the separate download budget for b64_json delivery).
+const IMAGE_EDIT_MAX_FILE_BYTES = 10 * 1024 * 1024;
+// /v1/images/edits stores the caller's source image inside the muse's own
+// Dropbox under this folder — the muse's working material, never deleted.
+const MUSE_API_INPUTS_DIR = "api-inputs";
+const IMAGE_EDIT_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp"]);
+/** Canonical upload extension per accepted image type (jpeg → jpg). */
+const IMAGE_EDIT_EXT_BY_MIME: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+};
 const IMAGE_SIZES = new Set(["1024x1024", "1024x1792", "1792x1024", "1024x1536"]);
 const VIDEO_SIZES = new Set(["720x1280", "1280x720"]);
 // One size map serves both endpoints; each endpoint validates its own subset.
@@ -77,6 +95,8 @@ interface MuseRow {
   cap_chat: boolean | null;
   cap_image: boolean | null;
   cap_video: boolean | null;
+  /** Muse's own Dropbox root — image edits upload caller inputs here. */
+  dropbox_root: string;
   created_at: string;
 }
 
@@ -531,7 +551,7 @@ async function listOwnerMuses(ownerId: string): Promise<MuseRow[] | null> {
     // id.asc tiebreaker: two muses inserted in one transaction share the same
     // now() — without it the slug collision suffix could order differently
     // between /v1/models listing and model resolution.
-    `relay_muses?select=id,recipient,name,cap_chat,cap_image,cap_video,created_at&owner_id=eq.${ownerId}&order=created_at.asc,id.asc`,
+    `relay_muses?select=id,recipient,name,cap_chat,cap_image,cap_video,dropbox_root,created_at&owner_id=eq.${ownerId}&order=created_at.asc,id.asc`,
   );
   return result.ok && Array.isArray(result.data) ? result.data : null;
 }
@@ -542,7 +562,7 @@ async function resolveMuseModel(
 ): Promise<MuseRow | null> {
   const result = await serviceRest<MuseRow[]>(
     "GET",
-    `relay_muses?select=id,recipient,name,cap_chat,cap_image,cap_video,created_at&owner_id=eq.${ownerId}&recipient=eq.${encodeURIComponent(recipient.toLowerCase())}&limit=1`,
+    `relay_muses?select=id,recipient,name,cap_chat,cap_image,cap_video,dropbox_root,created_at&owner_id=eq.${ownerId}&recipient=eq.${encodeURIComponent(recipient.toLowerCase())}&limit=1`,
   );
   const row =
     result.ok && Array.isArray(result.data) ? result.data[0] : undefined;
@@ -773,6 +793,34 @@ async function handleChatCompletions(
   await handleMuseChat(res, key, entry, modelName, body.messages, stream);
 }
 
+/**
+ * Turns the muse job's Dropbox output paths into the OpenAI image `data`
+ * array — shared by /v1/images/generations and /v1/images/edits so both
+ * endpoints deliver byte-identical shapes. Unreadable files become `notes`
+ * entries instead of failing the remaining files.
+ */
+async function deliverImageOutputFiles(
+  paths: string[],
+  responseFormat: "url" | "b64_json",
+  notes: string[],
+): Promise<Array<{ url?: string; b64_json?: string }>> {
+  const data: Array<{ url?: string; b64_json?: string }> = [];
+  for (const path of paths) {
+    try {
+      if (responseFormat === "url") {
+        const link = await fetchDropboxTempLink(path);
+        data.push({ url: link.link });
+      } else {
+        const downloaded = await downloadDropboxBuffer(path, IMAGE_MAX_FILE_BYTES);
+        data.push({ b64_json: downloaded.buffer.toString("base64") });
+      }
+    } catch (err) {
+      notes.push(`${path}: ${dropboxFailureMessage(err)}`);
+    }
+  }
+  return data;
+}
+
 // ---- POST /v1/images/generations ----------------------------------------------
 
 async function handleImagesGenerations(
@@ -930,22 +978,307 @@ async function handleImagesGenerations(
   entry.completion_tokens = estimateTokens(output.paths.join(", "));
   const notes: string[] = [];
   if (output.notes) notes.push(output.notes);
-  const data: Array<{ url?: string; b64_json?: string }> = [];
+  const data = await deliverImageOutputFiles(output.paths, responseFormat, notes);
 
-  for (const path of output.paths) {
-    try {
-      if (responseFormat === "url") {
-        const link = await fetchDropboxTempLink(path);
-        data.push({ url: link.link });
-      } else {
-        const downloaded = await downloadDropboxBuffer(path, IMAGE_MAX_FILE_BYTES);
-        data.push({ b64_json: downloaded.buffer.toString("base64") });
-      }
-    } catch (err) {
-      // One unreadable file is dropped with a note instead of failing the rest.
-      notes.push(`${path}: ${dropboxFailureMessage(err)}`);
-    }
+  if (data.length === 0 && output.paths.length > 0) {
+    sendOpenAIError(
+      res,
+      entry,
+      502,
+      "upstream_error",
+      notes.join("; ") || "No generated files could be delivered.",
+      "api_error",
+    );
+    return;
   }
+
+  res.json({
+    created: Math.floor(Date.now() / 1000),
+    data,
+    ...(notes.length > 0 ? { notes: notes.join("; ") } : {}),
+  });
+}
+
+// ---- POST /v1/images/edits ------------------------------------------------------
+// Multipart is the only way a client sends an image + fields in one request
+// (OpenAI-compatible images/edits shape), and Express 5 ships no multipart
+// parser. Hand-rolling a multipart reader is riskier than the standard
+// dependency, so multer is the single new server dependency: memory storage,
+// at most the `image` + optional `mask` fields, each capped at the 10 MB
+// per-file budget. Multipart failures surface through the router error
+// handler below as normal OpenAI-shaped errors.
+
+const imageEditUpload = multer({
+  storage: multer.memoryStorage(),
+  // fields/parts caps: busboy defaults are Infinity — without them a valid
+  // key could stream unlimited 1MB text fields into memory on this route.
+  limits: { fileSize: IMAGE_EDIT_MAX_FILE_BYTES, files: 2, fields: 10, parts: 12 },
+});
+
+/** First file of a .fields() multipart field (Express 5 / multer object form). */
+function imageEditFile(
+  files: Request["files"],
+  name: string,
+): Express.Multer.File | null {
+  if (!files || Array.isArray(files)) return null;
+  const list = files[name];
+  return list && list.length > 0 ? list[0] ?? null : null;
+}
+
+/**
+ * Canonical upload extension for an accepted image (png/jpg/jpeg/webp).
+ * The declared mimetype wins; the original file name is the fallback so
+ * clients that send a generic mimetype still work. jpeg normalizes to jpg.
+ */
+function imageEditUploadExtension(file: Express.Multer.File): string | null {
+  const mimeExt = IMAGE_EDIT_EXT_BY_MIME[file.mimetype?.toLowerCase() ?? ""] ?? null;
+  if (mimeExt) return mimeExt;
+  const nameExt = (file.originalname ?? "").split(".").pop()?.toLowerCase() ?? "";
+  if (!IMAGE_EDIT_EXTENSIONS.has(nameExt)) return null;
+  return nameExt === "jpeg" ? "jpg" : nameExt;
+}
+
+async function handleImagesEdits(req: Request, res: Response): Promise<void> {
+  const key = req.apiKey as ApiKeyContext;
+  const entry = attachUsageLogger(res, key, "/v1/images/edits");
+
+  // `mask` is rejected LOUDLY before anything else: Muse image jobs have no
+  // mask concept, and silently ignoring it (as some OpenAI SDK defaults would
+  // like) would turn a caller's deliberate edit into a plain generation.
+  if (imageEditFile(req.files, "mask")) {
+    sendOpenAIError(
+      res,
+      entry,
+      400,
+      "mask_not_supported",
+      "'mask' is not supported on /v1/images/edits: muse image jobs have no mask concept. Resend without the mask field.",
+    );
+    return;
+  }
+  const image = imageEditFile(req.files, "image");
+  if (!image || image.size === 0) {
+    sendOpenAIError(
+      res,
+      entry,
+      400,
+      "invalid_image",
+      "Missing required file parameter: 'image' (multipart/form-data).",
+    );
+    return;
+  }
+  const imageExt = imageEditUploadExtension(image);
+  if (!imageExt) {
+    sendOpenAIError(
+      res,
+      entry,
+      400,
+      "invalid_image",
+      "'image' must be a png, jpg, jpeg or webp file (max 10 MB).",
+    );
+    return;
+  }
+
+  const body = (req.body ?? {}) as {
+    model?: unknown;
+    prompt?: unknown;
+    n?: unknown;
+    size?: unknown;
+    response_format?: unknown;
+  };
+
+  const modelName = typeof body.model === "string" ? body.model.trim() : "";
+  if (!modelName) {
+    sendOpenAIError(res, entry, 400, "invalid_model", "Missing required parameter: 'model'.");
+    return;
+  }
+  entry.model = modelName;
+  if (!relayConfigured()) {
+    sendOpenAIError(
+      res,
+      entry,
+      503,
+      "relay_not_configured",
+      "Muse relay is not configured on this server (missing RELAY_SIGNING_SECRET / RELAY_OWNER_ID).",
+      "api_error",
+    );
+    return;
+  }
+  const muse = await resolveMuseByModel(key.owner_id, modelName);
+  if (!muse) {
+    sendOpenAIError(res, entry, 404, "model_not_found", `The model '${modelName}' does not exist.`);
+    return;
+  }
+  if (muse.cap_image !== true) {
+    sendOpenAIError(
+      res,
+      entry,
+      400,
+      "model_not_capable",
+      `The muse behind '${modelName}' does not accept image jobs.`,
+    );
+    return;
+  }
+  const rawPrompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+  if (!rawPrompt) {
+    sendOpenAIError(res, entry, 400, "invalid_prompt", "Missing required parameter: 'prompt'.");
+    return;
+  }
+  const prompt =
+    rawPrompt.length > PROMPT_MAX_CHARS ? rawPrompt.slice(0, PROMPT_MAX_CHARS) : rawPrompt;
+
+  // Multipart fields arrive as strings — parse `n` leniently, validate hard.
+  let count = 1;
+  if (body.n !== undefined && body.n !== null && body.n !== "") {
+    const parsedN = typeof body.n === "number" ? body.n : Number(String(body.n).trim());
+    if (!Number.isInteger(parsedN) || parsedN < 1 || parsedN > 4) {
+      sendOpenAIError(res, entry, 400, "invalid_n", "'n' must be an integer between 1 and 4.");
+      return;
+    }
+    count = parsedN;
+  }
+
+  // OpenAI's default image size (1024x1024) when omitted — same enum as
+  // generations, same aspect_ratio mapping.
+  const size =
+    body.size === undefined || body.size === null || body.size === ""
+      ? "1024x1024"
+      : body.size;
+  if (typeof size !== "string" || !IMAGE_SIZES.has(size)) {
+    sendOpenAIError(
+      res,
+      entry,
+      400,
+      "invalid_size",
+      "'size' must be one of: 1024x1024, 1024x1792, 1792x1024, 1024x1536.",
+    );
+    return;
+  }
+
+  const responseFormat =
+    body.response_format === undefined || body.response_format === null || body.response_format === ""
+      ? "url"
+      : body.response_format;
+  if (responseFormat !== "url" && responseFormat !== "b64_json") {
+    sendOpenAIError(
+      res,
+      entry,
+      400,
+      "invalid_response_format",
+      "'response_format' must be 'url' or 'b64_json'.",
+    );
+    return;
+  }
+
+  // Same fail-fast ordering as generations: without Dropbox neither the input
+  // upload nor the result delivery can work, so never enqueue the job.
+  if (!isDropboxConfigured()) {
+    sendOpenAIError(
+      res,
+      entry,
+      503,
+      "dropbox_not_configured",
+      "Dropbox is not configured on this server; image results cannot be delivered.",
+      "api_error",
+    );
+    return;
+  }
+
+  // The source image goes into the MUSE's own Dropbox (dropbox_root from the
+  // relay_muses row, service-role lookup) under api-inputs/. The file is kept
+  // forever — it is the muse's working material, not a temp file to clean up.
+  const rawRoot = (muse.dropbox_root ?? "").trim();
+  if (!rawRoot.startsWith("/") || rawRoot.includes("..")) {
+    sendOpenAIError(
+      res,
+      entry,
+      502,
+      "upstream_error",
+      `The muse behind '${modelName}' has an invalid Dropbox root configured.`,
+      "api_error",
+    );
+    return;
+  }
+  const destinationPath = `${rawRoot.replace(/\/+$/, "")}/${MUSE_API_INPUTS_DIR}/${randomUUID()}.${imageExt}`;
+  if (!validateDropboxPath(destinationPath)) {
+    sendOpenAIError(
+      res,
+      entry,
+      502,
+      "upstream_error",
+      `The muse behind '${modelName}' has a Dropbox root that makes input paths unaddressable.`,
+      "api_error",
+    );
+    return;
+  }
+
+  let uploaded: { path: string };
+  try {
+    uploaded = await uploadDropboxBuffer(destinationPath, image.buffer);
+    // The 10MB body is dead weight for the rest of the ≤300s poll — drop it.
+    image.buffer = Buffer.alloc(0);
+  } catch (err) {
+    sendOpenAIError(
+      res,
+      entry,
+      502,
+      "image_upload_failed",
+      `Uploading the source image to the muse's Dropbox failed: ${dropboxFailureMessage(err)}`,
+      "api_error",
+    );
+    return;
+  }
+  // Prefer Dropbox's canonical path (autorename could adjust the name); fall
+  // back to the destination we asked for when the response shape surprises us.
+  const referencePath = validateDropboxPath(uploaded.path) ? uploaded.path : destinationPath;
+
+  // Matches validateParams("image", ...) in supabase/functions/_shared/relay.ts
+  // field-for-field (the payload is HMAC-signed, extras cannot be patched in
+  // afterwards) — the uploaded source image rides in as reference_dropbox_paths.
+  const params = {
+    prompt,
+    thread_id: null,
+    aspect_ratio: SIZE_TO_ASPECT_RATIO[size] ?? "1:1",
+    count,
+    reference_storage_paths: [],
+    reference_dropbox_paths: [referencePath],
+  };
+  const job = await insertMuseJob({
+    ownerId: key.owner_id,
+    recipient: muse.recipient,
+    action: "image",
+    params,
+  });
+  if (!job) {
+    sendOpenAIError(res, entry, 502, "relay_error", "Failed to enqueue the muse job.", "api_error");
+    return;
+  }
+  entry.prompt_tokens = estimateTokens(prompt);
+
+  const outcome = await pollMuseResult(job.id, MUSE_IMAGE_TIMEOUT_MS);
+  if (outcome.kind === "timeout") {
+    await deletePendingMuseJob(job.id);
+    sendOpenAIError(
+      res,
+      entry,
+      504,
+      "result_timeout",
+      `Muse did not return a result within ${MUSE_IMAGE_TIMEOUT_MS / 1000}s.`,
+      "api_error",
+    );
+    return;
+  }
+  if (outcome.kind === "failed") {
+    sendOpenAIError(res, entry, 502, "upstream_error", outcome.error, "api_error");
+    return;
+  }
+
+  // Response shape is byte-identical to /v1/images/generations (no `model`
+  // field there either) — one shape per resource across the surface.
+  const output = readResultOutput(outcome.output);
+  entry.completion_tokens = estimateTokens(output.paths.join(", "));
+  const notes: string[] = [];
+  if (output.notes) notes.push(output.notes);
+  const data = await deliverImageOutputFiles(output.paths, responseFormat, notes);
 
   if (data.length === 0 && output.paths.length > 0) {
     sendOpenAIError(
@@ -1485,6 +1818,40 @@ const OPENAPI_DOCUMENT = {
           notes: { type: "string", description: "Present when some files could not be delivered." },
         },
       },
+      ImageEditRequest: {
+        type: "object",
+        required: ["image", "prompt", "model"],
+        properties: {
+          image: {
+            type: "string",
+            format: "binary",
+            description:
+              "Source image to edit: png, jpg, jpeg or webp, at most 10 MB. " +
+              "Uploaded into the muse's Dropbox api-inputs/ folder and kept there.",
+          },
+          mask: {
+            type: "string",
+            format: "binary",
+            description:
+              "NOT supported — always rejected with 400 mask_not_supported " +
+              "(muse image jobs have no mask concept).",
+          },
+          prompt: { type: "string", maxLength: 4000 },
+          model: { type: "string", description: "Muse with cap_image." },
+          n: { type: "integer", minimum: 1, maximum: 4, default: 1 },
+          size: {
+            type: "string",
+            enum: ["1024x1024", "1024x1792", "1792x1024", "1024x1536"],
+            default: "1024x1024",
+            description: "Mapped to the muse job's aspect_ratio.",
+          },
+          response_format: {
+            type: "string",
+            enum: ["url", "b64_json"],
+            default: "url",
+          },
+        },
+      },
       VideoGenerationRequest: {
         type: "object",
         required: ["model", "prompt"],
@@ -1660,6 +2027,39 @@ const OPENAPI_DOCUMENT = {
         },
       },
     },
+    "/v1/images/edits": {
+      post: {
+        operationId: "createImageEdit",
+        summary: "Edit one source image with one muse",
+        description:
+          "OpenAI-compatible multipart edit: requires a muse with cap_image. The source image is " +
+          "uploaded to the muse's Dropbox api-inputs/ folder (kept there — it is the muse's working " +
+          "material) and passed to the image job as a reference. A `mask` field is always rejected " +
+          "with 400 mask_not_supported. Sync hold up to 300s (504 result_timeout beyond); the " +
+          "response shape is identical to /v1/images/generations.",
+        requestBody: {
+          required: true,
+          content: {
+            "multipart/form-data": {
+              schema: { $ref: "#/components/schemas/ImageEditRequest" },
+              encoding: {
+                image: { contentType: "image/png, image/jpeg, image/webp" },
+                mask: { contentType: "image/png, image/jpeg, image/webp" },
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Image edit result",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/ImageGenerationResponse" } },
+            },
+          },
+          default: ERROR_RESPONSE,
+        },
+      },
+    },
     "/v1/videos/generations": {
       post: {
         operationId: "createVideoGeneration",
@@ -1766,6 +2166,33 @@ function handleV1Error(
   res: Response,
   _next: NextFunction,
 ): void {
+  // Multipart failures from the images/edits multer pipeline get the same
+  // OpenAI error shape as every other /v1 response: the 10 MB per-file budget
+  // is a 413 like any other oversized payload, everything else a 400.
+  if (err instanceof multer.MulterError) {
+    if (err.code === "LIMIT_FILE_SIZE") {
+      res
+        .status(413)
+        .json(
+          buildOpenAIError(
+            "A file exceeds the 10 MB per-file limit of /v1/images/edits.",
+            "invalid_request_error",
+            "image_too_large",
+          ),
+        );
+      return;
+    }
+    res
+      .status(400)
+      .json(
+        buildOpenAIError(
+          `Multipart request rejected: ${err.message}`,
+          "invalid_request_error",
+          "invalid_multipart",
+        ),
+      );
+    return;
+  }
   const errObj = err as { type?: unknown; status?: unknown } | null;
   if (errObj?.type === "entity.too.large" || errObj?.status === 413) {
     res
@@ -1802,6 +2229,14 @@ function buildGatewayRouter(): Router {
   v1.get("/models", handleModels);
   v1.post("/chat/completions", jsonParser, handleChatCompletions);
   v1.post("/images/generations", jsonParser, handleImagesGenerations);
+  v1.post(
+    "/images/edits",
+    imageEditUpload.fields([
+      { name: "image", maxCount: 1 },
+      { name: "mask", maxCount: 1 },
+    ]),
+    handleImagesEdits,
+  );
   v1.post("/videos/generations", jsonParser, handleVideosGenerations);
   v1.get("/videos/generations/:id", handleVideoStatus);
   v1.get("/projects", handleProjects);

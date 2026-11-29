@@ -37,6 +37,4 @@ dashboard/dist/
 # ---- server (Node/TypeScript) ----
 server/dist/
 .vite/
-.zcode-site/
-.muse/
 .zcode/

@@ -471,6 +471,60 @@ export async function handleDropboxThumb(
 }
 
 /**
+ * Uploads an in-memory buffer to one absolute Dropbox path via
+ * `files/upload` (mode "add" + autorename). Function-level put-buffer API so
+ * server-side callers (e.g. the /v1 gateway image edits) reuse the shared
+ * token/refresh pipeline instead of round-tripping through the HTTP handler.
+ * Dropbox failures throw `DropboxApiError` (502 + error_summary).
+ */
+export async function uploadDropboxBuffer(
+  destinationPath: string,
+  buffer: Buffer,
+): Promise<{ path: string; name: string; size: number }> {
+  const dbxRes = await callDropboxWithRetry((token) =>
+    fetch("https://content.dropboxapi.com/2/files/upload", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/octet-stream",
+        "Dropbox-API-Arg": dropboxApiArgHeader({
+          path: destinationPath,
+          mode: "add",
+          autorename: true,
+          mute: false,
+        }),
+      },
+      body: new Uint8Array(buffer),
+      signal: AbortSignal.timeout(60_000),
+    }),
+  );
+
+  const rawText = await dbxRes.text();
+  if (!dbxRes.ok) {
+    throw new DropboxApiError(502, parseDropboxErrorSummary(rawText));
+  }
+
+  const uploaded = JSON.parse(rawText) as {
+    path_display?: unknown;
+    path_lower?: unknown;
+    name?: unknown;
+    size?: unknown;
+  };
+
+  return {
+    path:
+      typeof uploaded.path_display === "string"
+        ? uploaded.path_display
+        : typeof uploaded.path_lower === "string"
+          ? uploaded.path_lower
+          : destinationPath,
+    name:
+      typeof uploaded.name === "string" ? uploaded.name : destinationPath.split("/").pop() ?? "file",
+    size: typeof uploaded.size === "number" ? uploaded.size : buffer.length,
+  };
+}
+
+/**
  * `POST /api/dropbox/upload`
  * Streams a raw `application/octet-stream` body into the Muse's Dropbox root.
  */
@@ -552,49 +606,20 @@ export async function handleDropboxUpload(
 
   const rawBuffer = req.body;
   try {
-    const dbxRes = await callDropboxWithRetry((token) =>
-      fetch("https://content.dropboxapi.com/2/files/upload", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/octet-stream",
-          "Dropbox-API-Arg": dropboxApiArgHeader({
-            path: destinationPath,
-            mode: "add",
-            autorename: true,
-            mute: false,
-          }),
-        },
-        body: new Uint8Array(rawBuffer),
-        signal: AbortSignal.timeout(60_000),
-      }),
-    );
-
-    const rawText = await dbxRes.text();
-    if (!dbxRes.ok) {
-      res.status(502).json({ error: parseDropboxErrorSummary(rawText) });
-      return;
-    }
-
-    const uploaded = JSON.parse(rawText) as {
-      path_display?: unknown;
-      path_lower?: unknown;
-      name?: unknown;
-      size?: unknown;
-    };
+    const uploaded = await uploadDropboxBuffer(destinationPath, rawBuffer);
 
     res.json({
-      dropbox_path:
-        typeof uploaded.path_display === "string"
-          ? uploaded.path_display
-          : typeof uploaded.path_lower === "string"
-            ? uploaded.path_lower
-            : destinationPath,
-      name: typeof uploaded.name === "string" ? uploaded.name : safeFileName,
-      size:
-        typeof uploaded.size === "number" ? uploaded.size : rawBuffer.length,
+      dropbox_path: uploaded.path,
+      name: uploaded.name,
+      size: uploaded.size,
     });
   } catch (err) {
+    if (err instanceof DropboxApiError) {
+      // The helper wraps non-OK Dropbox responses as 502 + error_summary —
+      // surfaced verbatim, exactly as this handler did before the extraction.
+      res.status(err.statusCode).json({ error: err.code });
+      return;
+    }
     const code =
       err instanceof Error && err.message === "dropbox_not_configured"
         ? "dropbox_not_configured"

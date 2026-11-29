@@ -106,6 +106,9 @@ export function Sidebar(props: {
   projects: Project[];
   projectAgents: ProjectAgent[];
   conversations: Conversation[];
+  /** conversation ids with fleet activity newer than the stored read cursor
+   * (computed in App via lib/reads.ts); drives the unread dot + bold title */
+  unreadConvIds: Set<string>;
   fleetSummary: Map<string, MuseFleetSummary>;
   /** latest AI-quota report per lowercase recipient (UsageBar source data) */
   usageReports: Map<string, UsageReport>;
@@ -127,6 +130,7 @@ export function Sidebar(props: {
     projects,
     projectAgents,
     conversations,
+    unreadConvIds,
     fleetSummary,
     usageReports,
     active,
@@ -491,11 +495,20 @@ export function Sidebar(props: {
                             const isConvActive =
                               active?.kind === "conversation" &&
                               active.conversationId === c.id;
+                            // Unread dot: accent dot ahead of the name + bold
+                            // title. Independent of the busy job badge (that
+                            // one tracks running jobs; the dot tracks read
+                            // state — both can show at once). The open
+                            // conversation is always read by render time
+                            // (App markRead clears its id from the set).
+                            const isConvUnread = unreadConvIds.has(c.id);
                             return (
                               <button
                                 key={c.id}
                                 type="button"
-                                className={`conv-nav-item${isConvActive ? " active" : ""}`}
+                                className={`conv-nav-item${isConvActive ? " active" : ""}${
+                                  isConvUnread ? " unread" : ""
+                                }`}
                                 onClick={() =>
                                   selectRoom({
                                     kind: "conversation",
@@ -503,8 +516,20 @@ export function Sidebar(props: {
                                     conversationId: c.id,
                                   })
                                 }
-                                title={c.title}
+                                title={
+                                  isConvUnread
+                                    ? `${c.title} — ${t("sidebar.unreadAria")}`
+                                    : c.title
+                                }
+                                aria-label={
+                                  isConvUnread
+                                    ? `${c.title} — ${t("sidebar.unreadAria")}`
+                                    : undefined
+                                }
                               >
+                                {isConvUnread && (
+                                  <span className="conv-unread-dot" aria-hidden="true" />
+                                )}
                                 <MessageIcon size={12} className="conv-nav-icon" />
                                 <span className="nm">
                                   <MarqueeText text={c.title} />

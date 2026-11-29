@@ -51,7 +51,9 @@ export function AddMuseWizard(props: {
     }
     const btn = document.getElementById("wiz-create") as HTMLButtonElement | null;
     const undo = setButtonBusy(btn, t("wiz.creating"));
-
+    // Any throw inside the flow (crypto helpers, DB) must reset the busy
+    // button and surface an error — never leave a spinner that never ends.
+    try {
     const recipient = newUuid();
     const token = randomHex(32);
     const tokenHash = await sha256Hex(token);
@@ -99,6 +101,11 @@ export function AddMuseWizard(props: {
       token_rotated_at: null,
       created_at: new Date().toISOString(),
     });
+    } catch (err) {
+      setError(t("wiz.createErr", { err: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      undo();
+    }
   }
 
   return (

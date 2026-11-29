@@ -109,6 +109,7 @@ For full protocol schemas, RLS policies, and `relay_muses` telemetry rules (`set
 - `GET /v1/openapi.json` — machine-readable OpenAPI 3.1 spec of the whole surface (**no auth**, contains no secrets); source of truth for the in-app docs page.
 - `POST /v1/chat/completions` — chat with one Muse (`cap_chat`): a signed relay job is submitted and polled (sync hold ≤ 300 s, see table below); `stream: true` is emulated as a single SSE chunk + `data: [DONE]`.
 - `POST /v1/images/generations` — muse with `cap_image` (sync hold ≤ 300 s; `size` maps to `aspect_ratio`; `url` temp links or `b64_json`).
+- `POST /v1/images/edits` — OpenAI-compatible **multipart/form-data** edit of one source image through a muse with `cap_image`: fields `image` (required, png/jpg/jpeg/webp ≤ 10 MB), `prompt`, `model`, optional `n` (1–4), `size` (same enum as generations), `response_format` (`url`|`b64_json`, default `url`). The source image is uploaded into the muse's own Dropbox under `api-inputs/` and passed to the image job as a reference — **input files are kept, never deleted** (they are the muse's working material). A `mask` field is **not supported** and is always rejected with `400 mask_not_supported` (muse image jobs have no mask concept) — resend without it. Response shape is identical to images/generations; sync hold ≤ 300 s.
 - `POST /v1/videos/generations` — muse with `cap_video`; async: `202 {id, status:"queued"}`, poll `GET /v1/videos/generations/:id`.
 - `GET /v1/projects` — list the owner's projects (`{"object":"list","data":[{id,name,description,created_at}]}`).
 - `GET /v1/conversations?project_id=<uuid>` — conversations of one project (id is **required**: missing/malformed → `400 invalid_project_id`; unknown/not-owned project → `404 project_not_found`).
@@ -119,6 +120,7 @@ Timeouts (why 300 s: the muse daemon claims pending jobs every ~10–30 s and an
 |---|---|---|
 | `POST /v1/chat/completions` | sync, ≤ 300 s | `504 result_timeout` (still-pending job row cleaned up) |
 | `POST /v1/images/generations` | sync, ≤ 300 s | `504 result_timeout` (same cleanup) |
+| `POST /v1/images/edits` | sync, ≤ 300 s | `504 result_timeout` (same cleanup) |
 | `POST /v1/videos/generations` | async (`202` + poll) | job expires with `relay_messages` (30 min claim window) |
 
 Operational notes:

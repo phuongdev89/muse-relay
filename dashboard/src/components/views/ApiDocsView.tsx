@@ -68,6 +68,19 @@ export function ApiDocsTab() {
         ].join("\n"),
       },
       {
+        id: "docs-ep-edits",
+        titleKey: "docs.epEditsTitle",
+        descKey: "docs.epEditsDesc",
+        curl: [
+          `curl -sS -X POST ${origin}/v1/images/edits \\`,
+          `  -H "${auth}" \\`,
+          `  -F image=@input.png \\`,
+          `  -F 'prompt=make the sky sunset orange' \\`,
+          `  -F model=muse-ngoc \\`,
+          `  -F size=1024x1792`,
+        ].join("\n"),
+      },
+      {
         id: "docs-ep-videos",
         titleKey: "docs.epVideosTitle",
         descKey: "docs.epVideosDesc",

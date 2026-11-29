@@ -168,6 +168,45 @@ function fixtureResult(input: {
 }
 
 export const mockFleetItems: FleetActivityItem[] = [
+  // ---- unread-indicator QA fixtures (sidebar dots) ---------------------------
+  // m-g2: muse reply fanned out to grp-1 (conv-1 & conv-3). Prompt carries the
+  // "[<sender>]: " prefix produced by supabase/functions/_shared/relay.ts
+  // fanoutGroupMessage. This row lands AFTER the 5-minute read baseline the
+  // MockApp seeds, so it lights the unread dot on both conversations.
+  {
+    recipient: mockMuses[0].recipient,
+    threadId: "grp-1",
+    message: fixtureMessage({
+      id: "m-g2",
+      recipient: mockMuses[0].recipient,
+      action: "chat",
+      status: "done",
+      createdMsAgo: 90_000,
+      prompt: "[Muse Ngọc]: Dàn ý tuần 48 đã xong — chủ nhân xem giúp nhé.",
+    }),
+    result: fixtureResult({
+      messageId: "m-g2",
+      ok: true,
+      createdMsAgo: 60_000,
+      text: "Đã soạn 5 phần dàn ý và xuất vào /muse-ngoc/drafts/.",
+    }),
+  },
+  // m-g1: owner utterance in the same group — newer than the read baseline but
+  // skipped by the unread computation (owner prefix = the owner's own writing),
+  // proving the dot is driven solely by the muse reply above.
+  {
+    recipient: mockMuses[1].recipient,
+    threadId: "grp-1",
+    message: fixtureMessage({
+      id: "m-g1",
+      recipient: mockMuses[1].recipient,
+      action: "chat",
+      status: "done",
+      createdMsAgo: 3 * MIN,
+      prompt: "[QA Owner]: Chốt dàn ý tuần 48 giúp mình trước 15h nhé.",
+    }),
+    result: null,
+  },
   {
     recipient: mockMuses[0].recipient,
     threadId: null,

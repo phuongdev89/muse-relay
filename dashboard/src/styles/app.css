@@ -3410,6 +3410,23 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   color: var(--color-accent-strong);
 }
 
+/* Unread conversation marker: accent dot ahead of the name + bold title.
+ * Deliberately independent from the busy job badge — an unread conversation
+ * can also have running jobs and both show at once. --color-accent resolves
+ * to amber (#f59e0b) in dark and #b45309 in light, so the dot keeps contrast
+ * on both themes; the mobile drawer reuses this same component. */
+.conv-unread-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--color-accent);
+}
+
+.conv-nav-item.unread .nm {
+  font-weight: 700;
+}
+
 /* ---- v7 / v8: Agents Admin View (AI Command Center Registry) ---- */
 .admin-pane {
   display: flex;

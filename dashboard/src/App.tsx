@@ -10,8 +10,17 @@ import {
   listProjects,
   type UsageReport,
 } from "./lib/api";
+import { getConfig } from "./lib/config";
 import { summarizeMuseFleet } from "./lib/format";
 import { MC_TAB_LABEL_KEY, tNow, useLang } from "./lib/i18n";
+import {
+  computeUnreadConvIds,
+  getReadCursor,
+  latestConversationActivity,
+  markRead,
+  ownerPromptPrefix,
+  seedBaseline,
+} from "./lib/reads";
 import { db } from "./lib/supabase";
 import type {
   ActiveRoom,
@@ -149,6 +158,11 @@ export default function App() {
     typeof window !== "undefined" ? window.matchMedia("(min-width: 1100px)").matches : true,
   );
   const [threadPaths, setThreadPaths] = useState<string[]>([]);
+  // Sidebar unread dots read their cursors from localStorage (lib/reads.ts).
+  // This counter exists only to re-render App (and re-hand the unread set to
+  // the Sidebar) when a cursor actually advances — markRead itself writes
+  // storage without touching app state.
+  const [readsVersion, setReadsVersion] = useState(0);
 
   useEffect(() => {
     const mqDesktop = window.matchMedia("(min-width: 1100px)");
@@ -286,6 +300,48 @@ export default function App() {
     const t = setInterval(() => void loadUsageReports(), USAGE_REPORTS_POLL_MS);
     return () => clearInterval(t);
   }, [ownerEmail, loadUsageReports]);
+
+  // ---- sidebar unread read-state (client-side, lib/reads.ts) ----------------
+
+  // Group fan-out prompts carry a "[<sender>]: " prefix (fanoutGroupMessage);
+  // utterances with the owner prefix are the owner's own writing and never
+  // count as unread. loadRuntimeConfig() completed before App renders
+  // (main.tsx boot gate), so getConfig() is safe here.
+  const ownerPrefix = useMemo(() => ownerPromptPrefix(getConfig().ownerDisplayName), []);
+
+  // First-boot baseline: conversations loaded without a cursor get "now", so
+  // a fresh browser never paints unread dots for history it has not seen.
+  // Idempotent (only fills missing entries) and writes no app state — no loop.
+  useEffect(() => {
+    if (conversations.length === 0) return;
+    seedBaseline(conversations.map((c) => c.id), new Date().toISOString());
+  }, [conversations]);
+
+  const activeConvId = active?.kind === "conversation" ? active.conversationId : null;
+
+  // While a conversation is open, keep advancing its cursor: on every fleet
+  // refresh, mark it read up to its latest counted activity (or "now" when
+  // the feed page carries nothing for it). Bumping readsVersion only when the
+  // cursor really moved keeps this effect loop-free.
+  useEffect(() => {
+    if (!activeConvId) return;
+    const conv = conversations.find((c) => c.id === activeConvId);
+    if (!conv) return;
+    const latest = latestConversationActivity(fleetItems, conv, ownerPrefix);
+    if (markRead(activeConvId, latest ?? new Date().toISOString())) {
+      setReadsVersion((v) => v + 1);
+    }
+  }, [activeConvId, conversations, fleetItems, ownerPrefix]);
+
+  // Unread set handed to the Sidebar. The open conversation is cleared at
+  // render time too — belt & braces against the 10s poll window before the
+  // markRead effect above runs.
+  const unreadConvIds = useMemo(() => {
+    void readsVersion; // recompute whenever a cursor advances
+    const unread = computeUnreadConvIds(conversations, fleetItems, ownerPrefix, getReadCursor);
+    if (activeConvId) unread.delete(activeConvId);
+    return unread;
+  }, [conversations, fleetItems, ownerPrefix, readsVersion, activeConvId]);
 
   async function logout() {
     await db.auth.signOut();
@@ -491,6 +547,7 @@ export default function App() {
         projects={projects}
         projectAgents={projectAgents}
         conversations={conversations}
+        unreadConvIds={unreadConvIds}
         fleetSummary={fleetSummary}
         usageReports={usageReports}
         active={active}

@@ -24,8 +24,15 @@ import { ConsoleView } from "../components/views/ConsoleView";
 import { ConversationRoom } from "../components/views/ConversationRoom";
 import { MuseRoom } from "../components/views/MuseRoom";
 import { OverviewView } from "../components/views/OverviewView";
+import { getConfig } from "../lib/config";
 import { summarizeMuseFleet } from "../lib/format";
 import { useLang } from "../lib/i18n";
+import {
+  computeUnreadConvIds,
+  getReadCursor,
+  ownerPromptPrefix,
+  seedBaseline,
+} from "../lib/reads";
 import { newUuid } from "../lib/uuid";
 import type { ActiveRoom } from "../types";
 import { parseConsoleTab } from "../types";
@@ -495,6 +502,25 @@ export function MockApp() {
   const fleetSummary = useMemo(() => summarizeMuseFleet(mockMuses, mockFleetItems), []);
   const usageReports = useMemo(() => new Map(mockUsageReports), []);
 
+  // Static read-state for the unread-dot QA capture: baseline every fixture
+  // conversation's cursor 5 minutes back, so the muse group reply (m-g2,
+  // 90s ago) lands AFTER the cursor and lights the dot on conv-1/conv-3 (both
+  // bound to grp-1); the owner utterance fixture (m-g1) is skipped by design.
+  // The mock shell never opens a conversation room, so markRead never fires
+  // here and the dots stay lit — exactly what QA needs to screenshot.
+  const unreadConvIds = useMemo(() => {
+    seedBaseline(
+      mockConversations.map((c) => c.id),
+      new Date(Date.now() - 5 * 60_000).toISOString(),
+    );
+    return computeUnreadConvIds(
+      mockConversations,
+      mockFleetItems,
+      ownerPromptPrefix(getConfig().ownerDisplayName),
+      getReadCursor,
+    );
+  }, []);
+
   if (showBubbles) return <MockBubbles />;
   if (roomSpec) return <MockRoom spec={roomSpec} />;
 
@@ -519,6 +545,7 @@ export function MockApp() {
         projects={mockProjects}
         projectAgents={mockProjectAgents}
         conversations={mockConversations}
+        unreadConvIds={unreadConvIds}
         fleetSummary={fleetSummary}
         usageReports={usageReports}
         active={room}
