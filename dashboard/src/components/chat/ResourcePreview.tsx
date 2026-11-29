@@ -166,8 +166,36 @@ function PlaceholderState({ text, downloadSlot }: { text: string; downloadSlot: 
 }
 
 // ---- video.js player (modal) --------------------------------------------------
+// video.js matches sources by their declared `type` — a URL without a file
+// extension (the /api/dropbox/raw proxy, and Dropbox cd links ending in
+// /file?) is rejected as "no compatible source" before any fetch, so the
+// type is derived from the resource path here.
 
-function VideoJsPlayer({ src, onReady }: { src: string; onReady?: () => void }) {
+const VIDEO_MIME_BY_EXT: Record<string, string> = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+};
+
+function videoMimeOf(path: string): string {
+  const name = path.split("/").pop() ?? "";
+  const dot = name.lastIndexOf(".");
+  const ext = dot === -1 ? "" : name.slice(dot + 1).toLowerCase();
+  return VIDEO_MIME_BY_EXT[ext] ?? "video/mp4";
+}
+
+function VideoJsPlayer({
+  src,
+  path,
+  onReady,
+}: {
+  src: string;
+  path: string;
+  onReady?: () => void;
+}) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<Player | null>(null);
   const onReadyRef = useRef(onReady);
@@ -188,7 +216,7 @@ function VideoJsPlayer({ src, onReady }: { src: string; onReady?: () => void }) 
       controls: true,
       fluid: true,
       preload: "auto",
-      sources: [{ src }],
+      sources: [{ src, type: videoMimeOf(path) }],
     });
     playerRef.current = player;
     player.one("loadeddata", () => onReadyRef.current?.());
@@ -198,7 +226,7 @@ function VideoJsPlayer({ src, onReady }: { src: string; onReady?: () => void }) 
       playerRef.current = null;
       player.dispose();
     };
-  }, [src]);
+  }, [src, path]);
 
   return <div data-vjs-player ref={containerRef} className="res-video-shell" />;
 }
@@ -738,7 +766,13 @@ export function ResourcePreviewBody(p: ResourcePreviewBodyProps) {
     return <ZoomableImage src={link} alt={fileName(p.path)} onReady={() => onReadyRef.current?.()} />;
   }
   if (kind === "video") {
-    return <VideoJsPlayer src={link} onReady={() => onReadyRef.current?.()} />;
+    return (
+      <VideoJsPlayer
+        src={link}
+        path={p.path}
+        onReady={() => onReadyRef.current?.()}
+      />
+    );
   }
   if (kind === "audio") {
     return (

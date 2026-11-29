@@ -1,3 +1,5 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { Readable } from "node:stream";
 import type { Request, Response } from "express";
 import { getOwnerAuth } from "./auth.js";
 import { env } from "./env.js";
@@ -347,6 +349,147 @@ export async function downloadDropboxBuffer(
  * `POST /api/dropbox/temp-link`
  * Exchanges a validated Dropbox path for a short-lived temporary download link.
  */
+// ---- raw media proxy (GET /api/dropbox/raw) ---------------------------------
+// The dashboard's preview modal loads media straight from Dropbox cd links.
+// That breaks in the browser this owner actually uses: the in-app browser
+// sandbox never reaches Dropbox (a local stub answers instead — observed 404
+// SimpleHTTP), while server-side fetches of the same link return the bytes.
+// Same lesson as the old serve.py raw=1 pipeline: Dropbox bytes must flow
+// through the server. Temp links are minted per authenticated call and the
+// raw URL is HMAC-signed + short-lived so the query can ride <img>/<video>
+// src (those cannot send Authorization headers).
+
+const RAW_TOKEN_TTL_SEC = 4 * 3600;
+const RAW_TOKEN_LEEWAY_SEC = 30;
+
+function rawSigningKey(): string {
+  return env.relaySigningSecret ?? env.supabaseSecretKey ?? "";
+}
+
+function signRawPath(pathValue: string, expUnix: number): string {
+  return createHmac("sha256", rawSigningKey())
+    .update(`dropbox-raw-v1|${pathValue}|${expUnix}`)
+    .digest("hex");
+}
+
+function buildRawProxyUrl(pathValue: string): string | null {
+  if (!rawSigningKey()) return null;
+  const exp = Math.floor(Date.now() / 1000) + RAW_TOKEN_TTL_SEC;
+  const sig = signRawPath(pathValue, exp);
+  return `/api/dropbox/raw?path=${encodeURIComponent(pathValue)}&exp=${exp}&sig=${sig}`;
+}
+
+// Temp links stay valid ~4h on Dropbox's side; reusing one per path for 30
+// minutes keeps seek-driven Range requests from hammering get_temporary_link.
+const RAW_LINK_CACHE_MAX = 200;
+const RAW_LINK_TTL_MS = 30 * 60_000;
+const rawLinkCache = new Map<string, { link: string; expiresAtMs: number }>();
+
+async function cachedTempLink(pathValue: string): Promise<string> {
+  const cached = rawLinkCache.get(pathValue);
+  if (cached && Date.now() < cached.expiresAtMs) {
+    rawLinkCache.delete(pathValue);
+    rawLinkCache.set(pathValue, cached); // refresh LRU position
+    return cached.link;
+  }
+  const result = await fetchDropboxTempLink(pathValue);
+  rawLinkCache.set(pathValue, {
+    link: result.link,
+    expiresAtMs: Date.now() + RAW_LINK_TTL_MS,
+  });
+  while (rawLinkCache.size > RAW_LINK_CACHE_MAX) {
+    const oldest = rawLinkCache.keys().next().value;
+    if (oldest === undefined) break;
+    rawLinkCache.delete(oldest);
+  }
+  return result.link;
+}
+
+/**
+ * `GET /api/dropbox/raw?path&exp&sig`
+ * Streams a Dropbox file's bytes through the server for same-origin preview
+ * (<img>/<video>/<audio>/fetch). Auth is the HMAC query token minted by
+ * handleDropboxTempLink — media elements cannot send Authorization headers.
+ * Range requests pass through so video seeking works.
+ */
+export async function handleDropboxRaw(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  const pathValue = validateDropboxPath(req.query.path);
+  const expUnix = Number(req.query.exp);
+  const sig = typeof req.query.sig === "string" ? req.query.sig : "";
+  if (!pathValue || !Number.isInteger(expUnix) || !sig) {
+    res.status(400).json({ error: "invalid_request" });
+    return;
+  }
+  if (!rawSigningKey()) {
+    res.status(503).json({ error: "raw_proxy_unavailable" });
+    return;
+  }
+  if (expUnix + RAW_TOKEN_LEEWAY_SEC < Math.floor(Date.now() / 1000)) {
+    res.status(403).json({ error: "expired_token" });
+    return;
+  }
+  const expected = Buffer.from(signRawPath(pathValue, expUnix), "hex");
+  const presented = Buffer.from(sig, "hex");
+  if (expected.length !== presented.length || !timingSafeEqual(expected, presented)) {
+    res.status(403).json({ error: "bad_signature" });
+    return;
+  }
+
+  let link: string;
+  try {
+    link = await cachedTempLink(pathValue);
+  } catch (err) {
+    if (err instanceof DropboxApiError) {
+      res.status(err.statusCode).json({ error: err.code });
+      return;
+    }
+    res.status(502).json({ error: "dropbox_temp_link_failed" });
+    return;
+  }
+
+  const controller = new AbortController();
+  res.on("close", () => controller.abort());
+  let upstream: Awaited<ReturnType<typeof fetch>>;
+  try {
+    upstream = await fetch(link, {
+      headers: req.headers.range ? { Range: req.headers.range } : {},
+      signal: controller.signal,
+    });
+  } catch {
+    res.status(502).json({ error: "dropbox_fetch_failed" });
+    return;
+  }
+  if (!upstream.ok) {
+    res.status(upstream.status === 404 ? 404 : 502).json({ error: "dropbox_fetch_failed" });
+    return;
+  }
+
+  res.status(upstream.status); // 200 or 206 for Range passthrough
+  const contentType = upstream.headers.get("content-type");
+  const contentLength = upstream.headers.get("content-length");
+  const contentRange = upstream.headers.get("content-range");
+  if (contentType) res.setHeader("Content-Type", contentType);
+  if (contentLength) res.setHeader("Content-Length", contentLength);
+  if (contentRange) res.setHeader("Content-Range", contentRange);
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("Cache-Control", "private, max-age=300");
+
+  if (!upstream.body) {
+    res.end();
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    Readable.fromWeb(upstream.body as unknown as import("node:stream/web").ReadableStream)
+      .on("error", () => resolve())
+      .pipe(res)
+      .on("finish", resolve)
+      .on("error", resolve);
+  });
+}
+
 export async function handleDropboxTempLink(
   req: Request,
   res: Response,
@@ -366,7 +509,10 @@ export async function handleDropboxTempLink(
 
   try {
     const result = await fetchDropboxTempLink(pathValue);
-    res.json(result);
+    // Same-origin proxy URL for the browser (<img>/<video> can't send auth
+    // headers, and direct cd-link loads fail in this owner's browser).
+    const proxy = buildRawProxyUrl(pathValue);
+    res.json(proxy ? { ...result, proxy } : result);
   } catch (err) {
     if (err instanceof DropboxApiError) {
       res.status(err.statusCode).json({ error: err.code });

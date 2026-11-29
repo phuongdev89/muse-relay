@@ -448,8 +448,16 @@ export function getDropboxTempLink(path: string): Promise<DropboxTempLinkResult>
         };
       }
 
+      // Prefer the server-proxied URL when provided: direct Dropbox cd links
+      // fail to load in the browser the owner previews with (sandboxed IAB
+      // returns a local stub instead of Dropbox bytes); the proxy also dodges
+      // CORS for pdf/text fetch. Same-origin, HMAC-signed, 4h TTL.
+      const proxied =
+        typeof payload.proxy === "string" && payload.proxy
+          ? payload.proxy
+          : null;
       const res: DropboxTempLinkResult = {
-        link: payload.link,
+        link: proxied ?? payload.link,
         name: typeof payload.name === "string" ? payload.name : undefined,
         size: typeof payload.size === "number" ? payload.size : null,
         path: typeof payload.path === "string" ? payload.path : key,

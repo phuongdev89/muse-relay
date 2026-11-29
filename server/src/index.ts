@@ -6,6 +6,7 @@ import { requireOwnerAuth } from "./auth.js";
 import { mountGateway } from "./gateway.js";
 import {
   handleDropboxDistribute,
+  handleDropboxRaw,
   handleDropboxTempLink,
   handleDropboxThumb,
   handleDropboxUpload,
@@ -31,6 +32,10 @@ app.get("/api/config", (_req, res) => {
     dropboxConfigured: isDropboxConfigured(),
   });
 });
+
+// Signed-token raw media proxy — <img>/<video> src cannot send auth headers,
+// so this GET authenticates via the HMAC query minted by the temp-link call.
+app.get("/api/dropbox/raw", handleDropboxRaw);
 
 // Raw binary upload must run before JSON body parsing so octet-stream stays a Buffer.
 app.post(
