@@ -1,13 +1,18 @@
 // API Docs — Mission Control "docs" tab. Static reference for the owner's
 // API v1 gateway (Dev A contract): muse-only models (model id = Muse name
 // slug), Bearer key auth, 120 req/min/key. Every curl uses the REAL page
-// origin so a copy from LAN http works verbatim, and copies ride the shared
-// copyText helper (execCommand fallback → TRUE-copy on non-secure contexts).
-import { useMemo } from "react";
+// origin so a copy from LAN http works verbatim, copies ride the shared
+// copyText helper (execCommand fallback → TRUE-copy on non-secure contexts),
+// and the owner's newest active key is injected into the header line and
+// every curl — keys are not hidden from the only person who can open this
+// UI (owner call 29/11), so a copy is ready to run as-is.
+import { useEffect, useMemo, useState } from "react";
+import { fetchApiKeys } from "../../lib/api";
 import { useLang, type I18nKey } from "../../lib/i18n";
 import { CopyIcon } from "../common/Icons";
 import { copyText } from "../common/ui";
 
+// Shown until the owner creates a key.
 const KEY_PLACEHOLDER = "sk-relay-YOUR_KEY";
 
 interface EndpointDoc {
@@ -23,7 +28,27 @@ export function ApiDocsTab() {
   const origin = useMemo(() => window.location.origin, []);
   const baseUrl = `${origin}/v1`;
   const aliasUrl = `${origin}/api/v1`;
-  const auth = `Authorization: Bearer ${KEY_PLACEHOLDER}`;
+  // Newest active key, injected verbatim so the header line and every curl
+  // below are copy-and-run. Placeholder until the owner creates a key.
+  const [secret, setSecret] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void fetchApiKeys().then((res) => {
+      if (!alive) return;
+      const now = Date.now();
+      const active = res.keys.find(
+        (k) =>
+          k.key !== null &&
+          !k.revoked_at &&
+          (!k.expires_at || Date.parse(k.expires_at) > now),
+      );
+      setSecret(active?.key ?? null);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const auth = `Authorization: Bearer ${secret ?? KEY_PLACEHOLDER}`;
 
   const endpoints: EndpointDoc[] = useMemo(
     () => [
@@ -102,6 +127,89 @@ export function ApiDocsTab() {
         ].join("\n"),
       },
       {
+        id: "docs-ep-video-edits",
+        titleKey: "docs.epVideoEditsTitle",
+        descKey: "docs.epVideoEditsDesc",
+        curl: [
+          `# 1) kick off — video tham chiếu (tối đa 2 file, ≤ 50 MB/file)`,
+          `curl -sS -X POST ${origin}/v1/videos/edits \\`,
+          `  -H "${auth}" \\`,
+          `  -F video=@reference.mp4 \\`,
+          `  -F 'prompt=rewrite this clip with sunset lighting' \\`,
+          `  -F model=muse-binh \\`,
+          `  -F seconds=8 \\`,
+          `  -F size=720x1280`,
+          ``,
+          `# 2) poll — same status endpoint as videos/generations`,
+          `curl -sS -H "${auth}" \\`,
+          `  ${origin}/v1/videos/generations/<id>`,
+        ].join("\n"),
+      },
+      {
+        id: "docs-ep-project-crud",
+        titleKey: "docs.epProjectCrudTitle",
+        descKey: "docs.epProjectCrudDesc",
+        curl: [
+          `# create`,
+          `curl -sS -X POST ${origin}/v1/projects \\`,
+          `  -H "${auth}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '{"name": "Campaign X", "description": "Mô tả ngắn"}'`,
+          ``,
+          `# update`,
+          `curl -sS -X PATCH ${origin}/v1/projects/<project-uuid> \\`,
+          `  -H "${auth}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '{"description": "Mô tả mới"}'`,
+          ``,
+          `# delete (conversations trong project bị xoá theo)`,
+          `curl -sS -X DELETE ${origin}/v1/projects/<project-uuid> \\`,
+          `  -H "${auth}"`,
+        ].join("\n"),
+      },
+      {
+        id: "docs-ep-conv-crud",
+        titleKey: "docs.epConvCrudTitle",
+        descKey: "docs.epConvCrudDesc",
+        curl: [
+          `# create — 1 model → muse_single, 2+ models → muse_group`,
+          `curl -sS -X POST ${origin}/v1/conversations \\`,
+          `  -H "${auth}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '{`,
+          `    "project_id": "<project-uuid>",`,
+          `    "title": "Kế hoạch tuần",`,
+          `    "models": ["muse-ngoc", "muse-binh"]`,
+          `  }'`,
+          ``,
+          `# update title / system prompt`,
+          `curl -sS -X PATCH ${origin}/v1/conversations/<conv-uuid> \\`,
+          `  -H "${auth}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '{"title": "Tên mới"}'`,
+          ``,
+          `# delete (xoá cả group + tin nhắn liên quan)`,
+          `curl -sS -X DELETE ${origin}/v1/conversations/<conv-uuid> \\`,
+          `  -H "${auth}"`,
+        ].join("\n"),
+      },
+      {
+        id: "docs-ep-conv-chat",
+        titleKey: "docs.epConvChatTitle",
+        descKey: "docs.epConvChatDesc",
+        curl: [
+          `# gửi tin vào conversation — 1 Muse: trả lời ngay (≤ 300s)`,
+          `curl -sS -X POST ${origin}/v1/conversations/<conv-uuid>/messages \\`,
+          `  -H "${auth}" \\`,
+          `  -H "Content-Type: application/json" \\`,
+          `  -d '{"content": "Chốt giúp mình việc tuần này nhé"}'`,
+          ``,
+          `# group nhiều Muse: nhắc @Tên (hoặc @all) — trả 202 + poll:`,
+          `curl -sS -H "${auth}" \\`,
+          `  ${origin}/v1/conversations/<conv-uuid>/messages`,
+        ].join("\n"),
+      },
+      {
         id: "docs-ep-projects",
         titleKey: "docs.epProjectsTitle",
         descKey: "docs.epProjectsDesc",
@@ -134,11 +242,6 @@ export function ApiDocsTab() {
 
   return (
     <div className="overview-scroll docs-pane">
-      <header className="docs-head">
-        <h3>{t("docs.title")}</h3>
-        <span className="sub">{t("docs.sub")}</span>
-      </header>
-
       <section className="ov-section docs-section" aria-label={t("docs.quickTitle")}>
         <div className="ov-section-head">
           <div className="ov-section-title">

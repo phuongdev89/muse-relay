@@ -4732,7 +4732,7 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 .keys-row {
   display: grid;
   grid-template-columns:
-    minmax(7rem, 1.3fr) minmax(6.5rem, 1fr) minmax(4.6rem, 0.8fr)
+    minmax(7rem, 1.3fr) minmax(9rem, 1.4fr) minmax(4.6rem, 0.8fr)
     minmax(4.6rem, 0.8fr) auto minmax(8rem, auto);
   gap: 0.5rem;
   align-items: center;
@@ -4766,6 +4766,16 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   color: var(--color-ink-2);
   overflow-wrap: anywhere;
 }
+.keys-keycell {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.keys-keycell .keys-prefix {
+  flex: 1;
+  min-width: 0;
+}
 .keys-time {
   color: var(--color-ink-2);
   font-size: var(--text-xs);
@@ -4789,19 +4799,6 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   flex-direction: column;
   gap: var(--space-md);
   padding-bottom: var(--space-lg);
-}
-.docs-head {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.docs-head h3 {
-  margin: 0;
-  font-size: var(--text-md);
-}
-.docs-head .sub {
-  color: var(--color-ink-3);
-  font-size: var(--text-xs);
 }
 .docs-steps {
   margin: 0;
@@ -4867,20 +4864,6 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 }
 
 /* ---- v6.2: Request History tab ---- */
-.logs-head {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-bottom: var(--space-sm);
-}
-.logs-head h3 {
-  margin: 0;
-  font-size: var(--text-md);
-}
-.logs-head .sub {
-  color: var(--color-ink-3);
-  font-size: var(--text-xs);
-}
 .logs-filter {
   display: flex;
   align-items: center;

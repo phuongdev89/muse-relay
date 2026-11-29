@@ -25,6 +25,17 @@ type NumDays = 7 | 14 | 30;
 
 const DAY_OPTIONS: NumDays[] = [7, 14, 30];
 
+/** One pane-head per tab: the header carries the function's own title (the
+ * same label the sidebar submenu uses), not a fixed "Mission Control" banner.
+ * Agents gets a dynamic sub (fleet counts), the rest a static one. */
+const TAB_HEAD: Record<ConsoleTab, { titleKey: I18nKey; subKey: I18nKey }> = {
+  dashboard: { titleKey: "mc.tabDashboard", subKey: "mc.tabDashboardSub" },
+  agents: { titleKey: "mc.tabAgents", subKey: "agents.sub" },
+  keys: { titleKey: "mc.tabKeys", subKey: "keys.sub" },
+  docs: { titleKey: "mc.tabDocs", subKey: "docs.sub" },
+  logs: { titleKey: "mc.tabLogs", subKey: "logs.sub" },
+};
+
 /** Mission Control — the admin home. One section per room, selected by the
  * sidebar submenu (prop `tab`); the old in-page tab bar is gone. Sections:
  * Dashboard (usage charts) · Agents · API Keys · API Docs · Request History. */
@@ -56,13 +67,18 @@ export function ConsoleView(props: {
 }) {
   const { t } = useLang();
   const { tab, ...restProps } = props;
+  const head = TAB_HEAD[tab];
 
   return (
     <section className="console-pane fade" aria-label={t("console.aria")}>
       <div className="pane-head">
         <div className="pane-title-group">
-          <h2>{t("console.title")}</h2>
-          <span className="sub">{t("console.sub")}</span>
+          <h2>{t(head.titleKey)}</h2>
+          <span className="sub">
+            {tab === "agents"
+              ? t("agents.sub", { muses: props.muses.length, openai: props.openaiAgents.length })
+              : t(head.subKey)}
+          </span>
         </div>
       </div>
 
@@ -473,15 +489,27 @@ function ApiKeysTab() {
               {keys.map((row) => {
                 const status = apiKeyStatus(row);
                 const chip = KEY_CHIP[status];
+                const secret = row.key;
                 return (
                   <div className="keys-row" role="row" key={row.id}>
                     <span role="cell" className="keys-name" title={row.name}>
                       {row.name}
                     </span>
-                    <span role="cell">
-                      <code className="keys-prefix" title={row.prefix}>
-                        {row.prefix}••••••••
+                    <span role="cell" className="keys-keycell">
+                      <code className="keys-prefix" title={secret ?? row.prefix}>
+                        {secret ?? `${row.prefix}••••••••`}
                       </code>
+                      {secret && (
+                        <button
+                          type="button"
+                          className="btn-quiet btn-icon-copy"
+                          aria-label={t("keys.copyBtn")}
+                          title={t("keys.copyBtn")}
+                          onClick={() => void copyText(secret, t("keys.copied"))}
+                        >
+                          <CopyIcon size={12} />
+                        </button>
+                      )}
                     </span>
                     <span role="cell" className="keys-time">
                       {fmtTime(row.created_at, lang)}
@@ -564,7 +592,7 @@ function ApiKeysTab() {
               <KeyIcon size={15} />
               <span>{createdKey.name}</span>
             </div>
-            <OneTimeKeyRow token={createdKey.key} />
+            <KeySecretRow token={createdKey.key} />
             <p className="token-note">{t("keys.createdLead")}</p>
           </div>
           <div className="actions">
@@ -589,11 +617,11 @@ function ApiKeysTab() {
   );
 }
 
-/** One-time API key row: full-secret code + copy button. Copy failures (the
- * owner hits this on non-secure LAN http) MUST be surfaced: the success state
- * only flips on a real `true` from copyText, and a "Select key" affordance
+/** Full API key secret row: code + copy button. Copy failures (the owner
+ * hits this on non-secure LAN http) MUST be surfaced: the success state only
+ * flips on a real `true` from copyText, and a "Select key" affordance
  * appears so the key can be copied manually. */
-function OneTimeKeyRow({ token }: { token: string }) {
+function KeySecretRow({ token }: { token: string }) {
   const { t } = useLang();
   const [copied, setCopied] = useState(false);
   const [failed, setFailed] = useState(false);

@@ -202,13 +202,15 @@ export function installMockHarness(): void {
           name,
           prefix,
           created_at: new Date().toISOString(),
+          key: `${prefix}.${mockHex(24)}`,
           last_used_at: null,
           revoked_at: null,
           expires_at: expiresAt,
         };
         keys = [created, ...keys];
-        // contract: the full secret rides on the 201 body, shown exactly once
-        return respond({ ...created, key: `${prefix}.${mockHex(24)}` }, 201);
+        // contract: the full secret rides on the 201 body — and stays visible
+        // in the list (owner call: keys are never re-hidden)
+        return respond({ ...created }, 201);
       }
     }
 

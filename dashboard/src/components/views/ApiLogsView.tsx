@@ -92,11 +92,6 @@ export function ApiLogsTab() {
 
   return (
     <div className="overview-scroll">
-      <header className="logs-head">
-        <h3>{t("logs.title")}</h3>
-        <span className="sub">{t("logs.sub")}</span>
-      </header>
-
       <div className="filter-bar logs-filter" role="group" aria-label={t("logs.filtersAria")}>
         <div className="filter-pills" role="group" aria-label={t("console.daysAria")}>
           {DAY_OPTIONS.map((option) => (

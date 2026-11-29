@@ -146,7 +146,9 @@ function randomBase62(length: number): string {
   return out.join("");
 }
 
-/** `sk-relay-` + 40 base62 chars; only the SHA-256 hash is ever persisted. */
+/** `sk-relay-` + 40 base62 chars. The SHA-256 hash drives auth lookups; the
+ * plaintext is also persisted in `key_secret` (owner-visible by design — see
+ * migration 20261129001600) so the dashboard can re-display it any time. */
 export function generateApiKeySecret(): {
   key: string;
   prefix: string;
@@ -254,6 +256,7 @@ interface ApiKeyFullRow {
   id: string;
   name: string;
   prefix: string;
+  key_secret?: string | null;
   created_at: string;
   last_used_at: string | null;
   revoked_at: string | null;
@@ -302,7 +305,7 @@ async function handleCreateKey(req: Request, res: Response): Promise<void> {
   const inserted = await serviceRest<ApiKeyFullRow[]>(
     "POST",
     "relay_api_keys?select=id,name,prefix,created_at,expires_at",
-    { owner_id: auth.userId, name, prefix, key_hash: keyHash, expires_at: expiresAt },
+    { owner_id: auth.userId, name, prefix, key_hash: keyHash, key_secret: key, expires_at: expiresAt },
     "return=representation",
   );
   const row =
@@ -314,7 +317,8 @@ async function handleCreateKey(req: Request, res: Response): Promise<void> {
       .json({ error: "key_create_failed" });
     return;
   }
-  // `key` is the full secret — returned exactly once, never stored plaintext.
+  // `key` is the full secret — persisted in `key_secret` too, so the owner can
+  // re-display it later (owner call 29/11: nothing here is secret from them).
   res.status(201).json({
     id: row.id,
     name: row.name,
@@ -328,14 +332,17 @@ async function handleCreateKey(req: Request, res: Response): Promise<void> {
 async function handleListKeys(req: Request, res: Response): Promise<void> {
   const auth = getOwnerAuth(req);
   const rows = await serviceRestAllRows<ApiKeyFullRow>(
-    `relay_api_keys?select=id,name,prefix,created_at,last_used_at,revoked_at,expires_at&owner_id=eq.${auth.userId}&order=created_at.desc`,
+    `relay_api_keys?select=id,name,prefix,key_secret,created_at,last_used_at,revoked_at,expires_at&owner_id=eq.${auth.userId}&order=created_at.desc`,
   );
   if (!rows) {
     res.status(502).json({ error: "supabase_lookup_failed" });
     return;
   }
-  // Select list matches the contract field-for-field — no key/hash ever leaves.
-  res.json({ keys: rows });
+  // Plaintext secret rides along as `key` (owner-visible by design — see
+  // migration 20261129001600); rows created before that column surface null.
+  res.json({
+    keys: rows.map(({ key_secret, ...row }) => ({ ...row, key: key_secret ?? null })),
+  });
 }
 
 async function handleRevokeKey(req: Request, res: Response): Promise<void> {

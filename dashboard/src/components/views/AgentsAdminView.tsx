@@ -46,12 +46,6 @@ interface ConnectionTestState {
   error?: string;
 }
 
-function maskApiKey(key: string): string {
-  const trimmed = key.trim();
-  if (trimmed.length <= 8) return "••••••••";
-  return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
-}
-
 function truncateUuid(uuid: string): string {
   if (uuid.length <= 14) return uuid;
   return `${uuid.slice(0, 8)}…${uuid.slice(-4)}`;
@@ -251,15 +245,8 @@ export function AgentsAdminView(props: {
 
   return (
     <section className="admin-pane fade" aria-label={t("agents.aria")}>
-      <div className="pane-head">
-        <div className="pane-title-group">
-          <h2>{t("agents.title")}</h2>
-          <span className="sub">
-            {t("agents.sub", { muses: muses.length, openai: openaiAgents.length })}
-          </span>
-        </div>
-        <span className="grow" />
-        <div className="pane-actions">
+      <div className="overview-scroll">
+        <div className="pane-actions keys-toolbar">
           <button
             type="button"
             className="btn-ghost"
@@ -270,6 +257,7 @@ export function AgentsAdminView(props: {
             <RefreshIcon size={14} />
             <span className="hide-xs">{t("common.refresh")}</span>
           </button>
+          <span className="grow" />
           <button
             type="button"
             className={`btn-ghost btn-inspector-toggle${props.inspectorOpen ? " active" : ""}`}
@@ -282,9 +270,6 @@ export function AgentsAdminView(props: {
             <span className="hide-xs">{t("common.details")}</span>
           </button>
         </div>
-      </div>
-
-      <div className="overview-scroll">
         {/* Top 4-Card Fleet Summary Strip */}
         <div className="admin-kpi-grid">
           <div className="admin-kpi-card">
@@ -725,7 +710,20 @@ export function AgentsAdminView(props: {
 
                           <div className="agent-meta-pair">
                             <span className="agent-meta-k">{t("agents.metaApiKey")}</span>
-                            <code className="agent-meta-code">{maskApiKey(a.api_key)}</code>
+                            <span className="agent-meta-copy-wrap">
+                              <code className="agent-meta-code" title={a.api_key}>
+                                {a.api_key}
+                              </code>
+                              <button
+                                type="button"
+                                className="btn-quiet btn-icon-copy"
+                                aria-label={t("keys.copyBtn")}
+                                title={t("keys.copyBtn")}
+                                onClick={() => copyText(a.api_key, t("keys.copied"))}
+                              >
+                                <CopyIcon size={12} />
+                              </button>
+                            </span>
                           </div>
 
                           <div className="agent-meta-pair">

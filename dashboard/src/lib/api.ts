@@ -1709,6 +1709,7 @@ export interface ApiKeyRow {
   id: string;
   name: string;
   prefix: string;
+  key: string | null;
   created_at: string;
   last_used_at: string | null;
   revoked_at: string | null;
@@ -1801,6 +1802,7 @@ function apiKeyFromRow(row: Record<string, unknown>): ApiKeyRow | null {
     id: row.id,
     name: row.name,
     prefix: row.prefix,
+    key: typeof row.key === "string" ? row.key : null,
     created_at: typeof row.created_at === "string" ? row.created_at : "",
     last_used_at: typeof row.last_used_at === "string" ? row.last_used_at : null,
     revoked_at: typeof row.revoked_at === "string" ? row.revoked_at : null,
