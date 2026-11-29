@@ -1945,3 +1945,78 @@ export async function fetchRelayUsageSummary(
     .filter((d) => d.date !== "");
   return { summary: { days: parsed }, error: null };
 }
+
+// ---- request history (GET /api/usage/logs — server contract, frozen) --------
+// Params: days=7|14|30, key_id=<uuid> (400 invalid_key_id when malformed),
+// outcome=ok|error (400 invalid_outcome otherwise), limit, offset.
+// Response: { logs: [...], total } — key_name can be null (e.g. fetch keys
+// unavailable), key_id null for deleted keys.
+
+export interface UsageLogRow {
+  id: string;
+  created_at: string;
+  endpoint: string;
+  model: string;
+  status: number;
+  latency_ms: number;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  error: string | null;
+  key_id: string | null;
+  key_name: string | null;
+}
+
+export interface UsageLogsPage {
+  logs: UsageLogRow[];
+  total: number;
+}
+
+export interface UsageLogsParams {
+  days?: 7 | 14 | 30;
+  keyId?: string;
+  outcome?: "ok" | "error";
+  limit?: number;
+  offset?: number;
+}
+
+function parseUsageLogRow(item: unknown): UsageLogRow | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const row = item as Record<string, unknown>;
+  if (typeof row.id !== "string" || typeof row.created_at !== "string") return null;
+  if (typeof row.endpoint !== "string") return null;
+  const status = numOr(row.status, NaN);
+  if (!Number.isFinite(status)) return null;
+  return {
+    id: row.id,
+    created_at: row.created_at,
+    endpoint: row.endpoint,
+    model: typeof row.model === "string" ? row.model : "",
+    status,
+    latency_ms: numOr(row.latency_ms, 0),
+    prompt_tokens: typeof row.prompt_tokens === "number" ? row.prompt_tokens : null,
+    completion_tokens: typeof row.completion_tokens === "number" ? row.completion_tokens : null,
+    error: typeof row.error === "string" && row.error.length > 0 ? row.error : null,
+    key_id: typeof row.key_id === "string" && row.key_id.length > 0 ? row.key_id : null,
+    key_name: typeof row.key_name === "string" && row.key_name.length > 0 ? row.key_name : null,
+  };
+}
+
+export async function fetchUsageLogs(
+  params: UsageLogsParams = {},
+): Promise<{ data: UsageLogsPage | null; error: string | null }> {
+  const qs = new URLSearchParams();
+  qs.set("days", String(params.days ?? 14));
+  if (params.keyId) qs.set("key_id", params.keyId);
+  if (params.outcome) qs.set("outcome", params.outcome);
+  qs.set("limit", String(params.limit ?? 50));
+  qs.set("offset", String(params.offset ?? 0));
+  const { payload, error } = await gatewayRequest(`/api/usage/logs?${qs.toString()}`);
+  if (error) return { data: null, error };
+  if (!payload || !Array.isArray(payload.logs)) {
+    return { data: null, error: tNow("api.invalidJson") };
+  }
+  const logs = (payload.logs as unknown[])
+    .map(parseUsageLogRow)
+    .filter((row): row is UsageLogRow => row !== null);
+  return { data: { logs, total: numOr(payload.total, logs.length) }, error: null };
+}

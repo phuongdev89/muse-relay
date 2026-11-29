@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { MAX_ATTACH_FILES, mergeAttachmentFiles } from "../../lib/dropbox";
 import { fmtFileSize } from "../../lib/format";
 import { useLang } from "../../lib/i18n";
-import { splitMentionSegments } from "../../lib/mentions";
+import { parseMentionSpans, splitMentionSegments } from "../../lib/mentions";
 import type { ActionMode, MessageParams, ReplyToMeta } from "../../types";
 import {
   ChevronDownIcon,
@@ -43,6 +43,10 @@ export function Composer(props: {
   disabledBanner?: ReactNode;
   /** relay-group member names offered as @mention chips (@all always included) */
   mentionNames?: string[];
+  /** muse_group rooms: a send without any @mention fans out to ZERO members
+   * server-side (v8 group rules) — a silent no-op. When set, submit() blocks
+   * with an inline i18n error and keeps the text for editing. */
+  requireMention?: boolean;
   /** active parent message being replied to */
   replyTo?: ReplyToMeta | null;
   onCancelReply?: () => void;
@@ -347,6 +351,14 @@ export function Composer(props: {
       setError(built);
       return;
     }
+    // Group rule enforcement: zero @mention in a muse_group room would fan out
+    // to nobody — nothing appears in the thread and nothing errors (the exact
+    // "nhấn enter không thấy gì xảy ra" group complaint). Keep the text so the
+    // owner can tag and resend.
+    if (props.requireMention && parseMentionSpans(prompt, props.mentionNames ?? []).length === 0) {
+      setError(t("composer.noMentionErr"));
+      return;
+    }
     const filesSnapshot = [...attachedFiles];
     const modeSnapshot = mode;
 
@@ -432,7 +444,46 @@ export function Composer(props: {
             onScroll={syncMirror}
             onKeyDown={(e) => {
               if (disabled) return;
-              if (mentionOpen && !e.nativeEvent.isComposing) {
+              // DEV-only diagnostic (owner QA on Windows): one line per keydown
+              // exposing exactly what the OS reports (key/code/keyCode/
+              // isComposing) so a remaining Enter mismatch can be compared
+              // against the log. Tree-shaken out of production builds.
+              if (import.meta.env.DEV) {
+                console.info(
+                  "[composer-keydown]",
+                  JSON.stringify({
+                    key: e.key,
+                    code: e.code,
+                    keyCode: e.keyCode,
+                    isComposing: e.nativeEvent.isComposing,
+                  }),
+                );
+              }
+              // Battle-tested IME guard (owner Enter-bug fix): a REAL IME
+              // composition-confirm Enter is always reported with keyCode 229
+              // ("processed by the IME"), while several Windows input paths
+              // (dictation Win+H, touch-keyboard word-flow, quirky drivers)
+              // misreport isComposing=true on plain typing Enters whose
+              // keyCode is a genuine 13. So the swallow signal is the keycode,
+              // never isComposing alone: block 229 unconditionally, keep
+              // composing-claimed keydowns that carry no real Enter keycode
+              // blocked too, but NEVER swallow a genuine Enter-13 (or any
+              // unset-keycode synthetic event) just because isComposing says
+              // so — that swallowed every Enter on the owner's machine while
+              // the Send button (click path) kept working.
+              //
+              // Known platform boundaries (accepted tradeoff): Safari fires
+              // compositionend BEFORE the commit-Enter keydown, so a Safari
+              // IME commit can send alongside the commit (pre-existing
+              // behaviour, not a regression); Firefox < 65 and some Android
+              // IMEs report isComposing=true WITH keyCode 13 on the commit,
+              // which this rule sends — the rare double-send is cheaper than
+              // the owner's bug (Enter never sending at all).
+              const keyCode = typeof e.keyCode === "number" ? e.keyCode : 0;
+              const isImeProcess =
+                keyCode === 229 ||
+                (e.nativeEvent.isComposing && keyCode !== 13 && keyCode !== 0);
+              if (mentionOpen && !isImeProcess) {
                 const n = mention.matches.length;
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
@@ -460,7 +511,15 @@ export function Composer(props: {
                 props.onCancelReply?.();
                 return;
               }
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              // Enter matches every key-value variant (standard "Enter",
+              // "NumpadEnter", exotic layouts/drivers that misreport e.key —
+              // caught by keyCode 13) instead of trusting e.key alone.
+              const isEnterKey =
+                e.key === "Enter" ||
+                e.code === "Enter" ||
+                e.code === "NumpadEnter" ||
+                keyCode === 13;
+              if (isEnterKey && !e.shiftKey && !isImeProcess) {
                 e.preventDefault();
                 submit();
               }

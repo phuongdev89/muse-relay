@@ -211,10 +211,31 @@ export interface SpeakerContext {
   pending_message_id?: string;
 }
 
+/** Mission Control sub-tabs — one room per section, driven by the sidebar
+ * submenu (no in-page tab bar). "dashboard" = usage charts home. */
+export type ConsoleTab = "dashboard" | "agents" | "keys" | "docs" | "logs";
+
+/** Sidebar submenu order (Dashboard | Agents | API Keys | API Docs | History). */
+export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "keys", "docs", "logs"];
+
 export type ActiveRoom =
   | { kind: "overview" }
-  | { kind: "agents" }
+  | { kind: "agents"; tab: ConsoleTab }
   | { kind: "project"; projectId: string }
   | { kind: "conversation"; projectId: string; conversationId: string }
   | { kind: "muse"; recipient: string }
   | null;
+
+/** Valid Mission Control hash fragments: "#/agents" (legacy → dashboard),
+ * "#/agents/keys", "#/agents/docs", "#/agents/logs", … */
+export function parseConsoleTab(raw: string | undefined): ConsoleTab {
+  switch (raw) {
+    case "agents":
+    case "keys":
+    case "docs":
+    case "logs":
+      return raw;
+    default:
+      return "dashboard";
+  }
+}

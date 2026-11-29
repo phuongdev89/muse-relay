@@ -14,17 +14,21 @@
 //   2. MockApp(): renders the app shell directly with fixture data —
 //      Sidebar + ConsoleView (Mission Control) + OverviewView — bypassing
 //      App.tsx's login/boot flow entirely.
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { ApiKeyRow } from "../lib/api";
 import { MessageBubble } from "../components/chat/MessageBubble";
 import { MenuIcon, StarIcon } from "../components/common/Icons";
 import { Sidebar } from "../components/layout/Sidebar";
 import { ToastHost } from "../components/common/ui";
 import { ConsoleView } from "../components/views/ConsoleView";
+import { ConversationRoom } from "../components/views/ConversationRoom";
+import { MuseRoom } from "../components/views/MuseRoom";
 import { OverviewView } from "../components/views/OverviewView";
 import { summarizeMuseFleet } from "../lib/format";
 import { useLang } from "../lib/i18n";
+import { newUuid } from "../lib/uuid";
 import type { ActiveRoom } from "../types";
+import { parseConsoleTab } from "../types";
 import {
   MOCK_OWNER_EMAIL,
   MOCK_SUPABASE_URL,
@@ -44,6 +48,57 @@ function mockHex(bytes: number): string {
   return [...crypto.getRandomValues(new Uint8Array(bytes))]
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+/** Deterministic /api/usage/logs fixture (request history tab). `days` bounds
+ * row timestamps; volumes are stable so pagination asserts don't flake. */
+function buildMockUsageLogs(days: number): Array<{
+  id: string;
+  created_at: string;
+  endpoint: string;
+  model: string;
+  status: number;
+  latency_ms: number;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  error: string | null;
+  key_id: string | null;
+  key_name: string | null;
+}> {
+  const endpoints = [
+    "/v1/models",
+    "/v1/chat/completions",
+    "/v1/images/generations",
+    "/v1/videos/generations",
+    "/v1/projects",
+    "/v1/conversations",
+  ];
+  const models = ["muse-ngoc", "muse-binh", "gpt-4o-mini"];
+  const rows: ReturnType<typeof buildMockUsageLogs> = [];
+  const spanMs = days * 24 * 60 * 60 * 1000;
+  for (let i = 0; i < 57; i++) {
+    const status = i % 9 === 4 ? 429 : i % 13 === 7 ? 500 : 200;
+    const keyIdx = i % 3;
+    rows.push({
+      id: `log-${String(i + 1).padStart(3, "0")}`,
+      created_at: new Date(Date.now() - Math.round((spanMs * (i + 1)) / 58)).toISOString(),
+      endpoint: endpoints[i % endpoints.length],
+      model: models[i % models.length],
+      status,
+      latency_ms: 120 + ((i * 83) % 1400),
+      prompt_tokens: status < 400 ? 18 + ((i * 31) % 400) : null,
+      completion_tokens: status < 400 ? 40 + ((i * 57) % 900) : null,
+      error:
+        status === 429
+          ? "rate_limited: 120 req/min/key"
+          : status === 500
+            ? "upstream muse unreachable"
+            : null,
+      key_id: keyIdx === 2 ? null : mockApiKeys[keyIdx].id,
+      key_name: keyIdx === 2 ? null : mockApiKeys[keyIdx].name,
+    });
+  }
+  return rows;
 }
 
 /** Seeds the localStorage session key derived from the mock Supabase URL so
@@ -81,6 +136,12 @@ function seedMockSupabaseSession(): void {
 export function installMockHarness(): void {
   seedMockSupabaseSession();
   let keys: ApiKeyRow[] = [...mockApiKeys];
+
+  // QA send log: every intercepted submit_message edge call lands here so the
+  // Enter-repro script can assert "did the send actually happen" without a
+  // backend. window.__sendLog = [{at, kind, ...payload}]
+  const sendLog: Record<string, unknown>[] = [];
+  (window as unknown as { __sendLog: Record<string, unknown>[] }).__sendLog = sendLog;
 
   const respond = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), {
@@ -130,7 +191,7 @@ export function installMockHarness(): void {
         }
         const prefix = `mrk_${mockHex(2)}`;
         const created: ApiKeyRow = {
-          id: crypto.randomUUID(),
+          id: newUuid(),
           name,
           prefix,
           created_at: new Date().toISOString(),
@@ -161,9 +222,169 @@ export function installMockHarness(): void {
     if (path === "/api/usage/summary") return respond(mockUsageSummary(daysParam));
     if (path === "/api/usage/relay-summary") return respond(mockRelaySummary(daysParam));
 
-    // supabase REST, dropbox proxy, unknown routes — every one misses on purpose
+    // ---- /api/usage/logs (request history, Dev A contract) --------------------
+    if (path === "/api/usage/logs") {
+      const parsed = new URL(url, window.location.origin);
+      const keyId = parsed.searchParams.get("key_id");
+      const outcome = parsed.searchParams.get("outcome");
+      if (keyId && !/^[0-9a-fA-F-]{36}$/.test(keyId)) {
+        return respond({ error: "invalid_key_id" }, 400);
+      }
+      if (outcome && outcome !== "ok" && outcome !== "error") {
+        return respond({ error: "invalid_outcome" }, 400);
+      }
+      const limit = Math.min(200, Math.max(1, Number(parsed.searchParams.get("limit") ?? 50)));
+      const offset = Math.max(0, Number(parsed.searchParams.get("offset") ?? 0));
+      const all = buildMockUsageLogs(daysParam);
+      const filtered = all.filter((row) => {
+        if (keyId && row.key_id !== keyId) return false;
+        if (outcome === "ok" && row.status >= 400) return false;
+        if (outcome === "error" && row.status < 400) return false;
+        return true;
+      });
+      return respond({ logs: filtered.slice(offset, offset + limit), total: filtered.length });
+    }
+
+    // ---- QA Enter-repro: the submit_message edge (direct + group fan-out) ----
+    if (path === "/functions/v1/submit_message" && method === "POST") {
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      } catch {
+        // unparseable — still log a stub so the repro can see the attempt
+      }
+      const params = (body.params ?? {}) as Record<string, unknown>;
+      sendLog.push({
+        at: new Date().toISOString(),
+        kind: body.group_id ? "group" : "direct",
+        group_id: body.group_id ?? null,
+        recipient: body.recipient ?? null,
+        action: body.action ?? null,
+        prompt: params.prompt ?? "",
+        owner_name: body.owner_name ?? null,
+      });
+      if (body.group_id) return respond({ ok: true });
+      return respond({
+        message_id: `mock-${mockHex(12)}`,
+        expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+      });
+    }
+
+    // GoTrue /user — requireUserId() needs it before any owner-scoped insert
+    if (path === "/auth/v1/user" && method === "GET") {
+      return respond({
+        id: "mock-owner-user",
+        aud: "authenticated",
+        role: "authenticated",
+        email: MOCK_OWNER_EMAIL,
+        email_confirmed_at: new Date().toISOString(),
+        app_metadata: { provider: "email", providers: ["email"] },
+        user_metadata: {},
+        identities: [],
+        created_at: new Date().toISOString(),
+      });
+    }
+
+    // PostgREST surface: reads return empty threads (clean rooms), inserts on
+    // relay_openai_messages echo a saved row so mixed sends land visibly.
+    const restMatch = path.match(/^\/rest\/v1\/([A-Za-z_]+)$/);
+    if (restMatch) {
+      const table = restMatch[1];
+      if (method === "POST" && table === "relay_openai_messages") {
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        } catch {
+          // fall through with empty body
+        }
+        const single = Array.isArray(body) ? (body[0] ?? {}) : body;
+        const row: Record<string, unknown> = {
+          id: `mock-oai-${mockHex(10)}`,
+          conversation_id: String(single.conversation_id ?? "conv-3"),
+          role: single.role === "agent" ? "agent" : "owner",
+          agent_ref: single.agent_ref ?? null,
+          agent_name: String(single.agent_name ?? ""),
+          content: String(single.content ?? ""),
+          dropbox_paths: [],
+          reply_to: single.reply_to ?? null,
+          status: single.status === "failed" ? "failed" : "done",
+          error: single.error ?? null,
+          turn: null,
+          claimed_at: null,
+          created_at: new Date().toISOString(),
+        };
+        return respond([row], 201);
+      }
+      if (method === "GET") {
+        if (table === "relay_group_members") {
+          return respond(
+            mockMuses.map((m) => ({ muse_recipient: m.recipient, name: m.name })),
+          );
+        }
+        if (table === "relay_groups") return respond([{ rules: null }]);
+        if (table === "relay_muses") {
+          return respond(mockMuses.map((m) => ({ recipient: m.recipient, name: m.name })));
+        }
+        // threads / posts / results / messages / agents / projects … → empty set
+        return respond([]);
+      }
+    }
+
+    // supabase REST writes (other tables), dropbox proxy, unknown routes —
+    // every one misses on purpose
     return respond({ error: "mock-harness: route not implemented" }, 404);
   }) as typeof window.fetch;
+}
+
+/** QA Enter-repro room mount (?mock=1&room=<spec>): renders the REAL room
+ * components against fixture data — spec "conv-1" (muse_group), "conv-3"
+ * (mixed, bound to grp-1) or "muse:<recipient>" (direct 1:1). Sends are
+ * intercepted by installMockHarness and logged to window.__sendLog. */
+function MockRoom({ spec }: { spec: string }) {
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const conversation = mockConversations.find((c) => c.id === spec) ?? null;
+  const muse =
+    spec.startsWith("muse:")
+      ? mockMuses.find((m) => m.recipient === spec.slice(5)) ?? null
+      : null;
+
+  if (conversation) {
+    return (
+      <main className="main">
+        <ConversationRoom
+          project={mockProjects[0]}
+          conversation={conversation}
+          muses={mockMuses}
+          openaiAgents={mockOpenAIAgents}
+          inspectorOpen={inspectorOpen}
+          onToggleInspector={() => setInspectorOpen((cur) => !cur)}
+          onPathsChange={() => undefined}
+          onConversationDeleted={() => undefined}
+          onMessageSent={() => undefined}
+        />
+      </main>
+    );
+  }
+  if (muse) {
+    return (
+      <main className="main">
+        <MuseRoom
+          muse={muse}
+          inspectorOpen={inspectorOpen}
+          onToggleInspector={() => setInspectorOpen((cur) => !cur)}
+          onOpenAction={() => undefined}
+          onPathsChange={() => undefined}
+        />
+      </main>
+    );
+  }
+  return (
+    <main className="main">
+      <div className="ov-empty-card">
+        <p>Unknown mock room: {spec}</p>
+      </div>
+    </main>
+  );
 }
 
 /** QA fixture: message bubbles with verbose notes so the i18n'd Verbose
@@ -220,7 +441,18 @@ export function MockApp() {
     () => new URLSearchParams(window.location.search).has("bubbles"),
     [],
   );
-  const [active, setActive] = useState<ActiveRoom>({ kind: "overview" });
+  // ?mock=1&room=<spec> mounts the real ConversationRoom / MuseRoom against
+  // fixtures for the Enter-send repro (see MockRoom below).
+  const roomSpec = useMemo(
+    () => new URLSearchParams(window.location.search).get("room") ?? "",
+    [],
+  );
+  const [active, setActive] = useState<ActiveRoom>(() => {
+    // Mirror App.tsx hash routing so QA can verify #/agents/<tab> deep links.
+    const parts = window.location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+    if (parts[0] === "agents") return { kind: "agents", tab: parseConsoleTab(parts[1]) };
+    return { kind: "overview" };
+  });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const { t } = useLang();
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -245,16 +477,40 @@ export function MockApp() {
       return next;
     });
 
+  // Mirror App.tsx back/forward handling so QA can drive the room via hash.
+  useEffect(() => {
+    const apply = () => {
+      const parts = window.location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+      if (parts[0] === "agents") setActive({ kind: "agents", tab: parseConsoleTab(parts[1]) });
+      else setActive({ kind: "overview" });
+    };
+    window.addEventListener("hashchange", apply);
+    window.addEventListener("popstate", apply);
+    return () => {
+      window.removeEventListener("hashchange", apply);
+      window.removeEventListener("popstate", apply);
+    };
+  }, []);
+
   const fleetSummary = useMemo(() => summarizeMuseFleet(mockMuses, mockFleetItems), []);
   const usageReports = useMemo(() => new Map(mockUsageReports), []);
 
   if (showBubbles) return <MockBubbles />;
+  if (roomSpec) return <MockRoom spec={roomSpec} />;
 
-  // QA shell only exposes the two admin surfaces; project/muse rooms clamp
-  // back to the overview (they need the full App boot flow to be meaningful).
-  const room: ActiveRoom = active?.kind === "agents" ? { kind: "agents" } : { kind: "overview" };
-  const switchRoom = (next: ActiveRoom) =>
-    setActive(next && next.kind === "agents" ? { kind: "agents" } : { kind: "overview" });
+  // QA shell only exposes the admin surfaces; project/muse rooms clamp back
+  // to the overview (they need the full App boot flow to be meaningful).
+  const room: ActiveRoom =
+    active?.kind === "agents" ? { kind: "agents", tab: active.tab } : { kind: "overview" };
+  const switchRoom = (next: ActiveRoom) => {
+    if (next && next.kind === "agents") {
+      setActive({ kind: "agents", tab: next.tab });
+      const hash = next.tab === "dashboard" ? "#/agents" : `#/agents/${next.tab}`;
+      if (window.location.hash !== hash) history.pushState(null, "", hash);
+    } else {
+      setActive({ kind: "overview" });
+    }
+  };
 
   return (
     <div id="app-view" className={`fade${railCollapsed ? " rail-collapsed" : ""}`}>
@@ -297,6 +553,7 @@ export function MockApp() {
         <main className="main">
           {room.kind === "agents" ? (
             <ConsoleView
+              tab={room.tab}
               muses={mockMuses}
               openaiAgents={mockOpenAIAgents}
               projectAgents={mockProjectAgents}

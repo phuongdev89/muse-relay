@@ -115,6 +115,20 @@ export const mockConversations: Conversation[] = [
     ],
     created_at: iso(2 * 24 * HOUR),
   },
+  // QA Enter-repro room (?mock=1&room=conv-3): mixed conversation bound to the
+  // same relay group, so group fan-out sends and the mention rules apply.
+  {
+    id: "conv-3",
+    project_id: "proj-1",
+    title: "QA Mixed nhóm (repro Enter)",
+    mode: "mixed",
+    group_id: "grp-1",
+    participants: [
+      { kind: "muse", ref: mockMuses[0].recipient, name: mockMuses[0].name },
+      { kind: "openai", ref: mockOpenAIAgents[0].id, name: mockOpenAIAgents[0].name },
+    ],
+    created_at: iso(1 * 24 * HOUR),
+  },
 ];
 
 function fixtureMessage(input: {
@@ -256,7 +270,7 @@ export const mockUsageReports: [string, UsageReport][] = [
 
 export const mockApiKeys: ApiKeyRow[] = [
   {
-    id: "key-1",
+    id: "9f1c2b3e-4a5d-4c6e-8f70-1a2b3c4d5e01",
     name: "CI Deploy",
     prefix: "mrk_a1b2",
     created_at: iso(2 * 24 * HOUR),
@@ -265,7 +279,7 @@ export const mockApiKeys: ApiKeyRow[] = [
     expires_at: null,
   },
   {
-    id: "key-2",
+    id: "9f1c2b3e-4a5d-4c6e-8f70-1a2b3c4d5e02",
     name: "Analytics Bot",
     prefix: "mrk_c3d4",
     created_at: iso(9 * 24 * HOUR),
@@ -274,7 +288,7 @@ export const mockApiKeys: ApiKeyRow[] = [
     expires_at: null,
   },
   {
-    id: "key-3",
+    id: "9f1c2b3e-4a5d-4c6e-8f70-1a2b3c4d5e03",
     name: "Legacy Script",
     prefix: "mrk_e5f6",
     created_at: iso(40 * 24 * HOUR),
@@ -324,9 +338,9 @@ export function mockUsageSummary(days: number): UsageSummary {
       errors: Math.max(1, Math.round(errors * m.share)),
     })),
     by_key: [
-      { key_id: "key-1", key_name: "CI Deploy", requests: Math.round(requests * 0.62) },
-      { key_id: "key-3", key_name: "Legacy Script", requests: Math.round(requests * 0.25) },
-      { key_id: "key-4", key_name: "QA harness key", requests: Math.round(requests * 0.13) },
+      { key_id: "9f1c2b3e-4a5d-4c6e-8f70-1a2b3c4d5e01", key_name: "CI Deploy", requests: Math.round(requests * 0.62) },
+      { key_id: "9f1c2b3e-4a5d-4c6e-8f70-1a2b3c4d5e03", key_name: "Legacy Script", requests: Math.round(requests * 0.25) },
+      { key_id: "9f1c2b3e-4a5d-4c6e-8f70-1a2b3c4d5e04", key_name: "QA harness key", requests: Math.round(requests * 0.13) },
     ],
     totals: {
       requests,

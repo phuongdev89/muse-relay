@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { createMuse, randomHex, sha256Hex } from "../../lib/api";
 import { emailToRoot } from "../../lib/dropbox";
+import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
 import { buildInstructions } from "../../lib/instructions";
 import { db } from "../../lib/supabase";
@@ -51,7 +52,7 @@ export function AddMuseWizard(props: {
     const btn = document.getElementById("wiz-create") as HTMLButtonElement | null;
     const undo = setButtonBusy(btn, t("wiz.creating"));
 
-    const recipient = crypto.randomUUID();
+    const recipient = newUuid();
     const token = randomHex(32);
     const tokenHash = await sha256Hex(token);
     const { data: { user } } = await db.auth.getUser();

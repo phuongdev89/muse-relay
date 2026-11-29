@@ -19,6 +19,7 @@ import {
   type UsageReport,
 } from "../../lib/api";
 import { getConfig } from "../../lib/config";
+import { newUuid } from "../../lib/uuid";
 import {
   buildReplyToMeta,
   MAX_ATTACH_FILES,
@@ -1050,7 +1051,7 @@ export function ConversationRoom(props: {
     activeReplyTo?: ReplyToMeta,
   ) {
     const targets = openaiParticipants.map((p) => ({
-      reqId: crypto.randomUUID(),
+      reqId: newUuid(),
       ref: p.ref,
       name: oaiByRef.get(p.ref)?.name ?? p.name,
       agent: oaiByRef.get(p.ref) ?? null,
@@ -1640,7 +1641,7 @@ export function ConversationRoom(props: {
   }
 
   function handleSend(action: ActionMode, params: MessageParams, files: File[]) {
-    const tempId = crypto.randomUUID();
+    const tempId = newUuid();
     const sentAt = Date.now();
     const prompt = params.prompt ?? "";
     const priorSnapshot = [...unifiedItems];
@@ -2154,6 +2155,11 @@ export function ConversationRoom(props: {
         files={attachedFiles}
         onFilesChange={setAttachedFiles}
         mentionNames={composerMentionNames}
+        // muse_group only: a zero-mention send fans out to NOBODY server-side
+        // (v8 mention rules) — block it in the composer with an inline error
+        // and keep the text. Mixed rooms without a @tag still dispatch to the
+        // OpenAI side (owner bubble appears), so they keep sending.
+        requireMention={conversation.mode === "muse_group"}
         replyTo={replyTo}
         onCancelReply={() => setReplyTo(null)}
         focusSignal={replyFocusTick}

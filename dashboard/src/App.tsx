@@ -11,7 +11,7 @@ import {
   type UsageReport,
 } from "./lib/api";
 import { summarizeMuseFleet } from "./lib/format";
-import { tNow, useLang } from "./lib/i18n";
+import { MC_TAB_LABEL_KEY, tNow, useLang } from "./lib/i18n";
 import { db } from "./lib/supabase";
 import type {
   ActiveRoom,
@@ -22,6 +22,7 @@ import type {
   Project,
   ProjectAgent,
 } from "./types";
+import { parseConsoleTab } from "./types";
 import { AddMuseWizard } from "./components/modals/AddMuseWizard";
 import { ConsoleView } from "./components/views/ConsoleView";
 import { ConversationRoom } from "./components/views/ConversationRoom";
@@ -72,7 +73,11 @@ function readRailCollapsedPref(): boolean {
 
 function roomToHash(room: ActiveRoom): string {
   if (!room || room.kind === "overview") return "#/overview";
-  if (room.kind === "agents") return "#/agents";
+  if (room.kind === "agents") {
+    // dashboard keeps the legacy bare fragment so old "#/agents" links stay
+    // alive; every other tab appends its slug ("#/agents/keys", …).
+    return room.tab === "dashboard" ? "#/agents" : `#/agents/${room.tab}`;
+  }
   if (room.kind === "conversation") {
     return `#/project/${room.projectId}/conv/${room.conversationId}`;
   }
@@ -82,7 +87,7 @@ function roomToHash(room: ActiveRoom): string {
 
 function hashToRoom(hash: string): ActiveRoom {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-  if (parts[0] === "agents") return { kind: "agents" };
+  if (parts[0] === "agents") return { kind: "agents", tab: parseConsoleTab(parts[1]) };
   if (parts[0] === "muse" && parts[1]) {
     return { kind: "muse", recipient: parts[1] };
   }
@@ -468,7 +473,7 @@ export default function App() {
 
   const mobileTitle =
     active?.kind === "agents"
-      ? t("app.navAdmin")
+      ? t(MC_TAB_LABEL_KEY[active.tab])
       : activeConversation
         ? activeConversation.title
         : activeProject
@@ -529,6 +534,7 @@ export default function App() {
           <main className="main">
             {active?.kind === "agents" ? (
               <ConsoleView
+                tab={active.tab}
                 muses={muses}
                 openaiAgents={openaiAgents}
                 projectAgents={projectAgents}

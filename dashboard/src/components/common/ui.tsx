@@ -164,13 +164,62 @@ export function setButtonBusy(
   };
 }
 
-export async function copyText(text: string, note?: string): Promise<boolean> {
+/** Clipboard fallback for non-secure contexts (LAN http://, e.g. the owner
+ * testing http://192.168.x.x:45180) where `navigator.clipboard` is undefined,
+ * and for transient write failures (permission denial, focus loss). Copies via
+ * a hidden offscreen textarea + document.execCommand("copy") — still allowed
+ * on non-secure origins inside a user gesture. Returns a REAL boolean: callers
+ * must never toast success unless this is true. */
+function legacyCopyText(text: string): boolean {
+  let ta: HTMLTextAreaElement | null = null;
   try {
-    await navigator.clipboard.writeText(text);
-    toast(note ?? tNow("common.copied"));
-    return true;
+    ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.setAttribute("aria-hidden", "true");
+    // Offscreen but rendered & focusable — display:none breaks selection.
+    ta.style.position = "fixed";
+    ta.style.top = "-1000px";
+    ta.style.left = "-1000px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    // Preserve the user's current selection (e.g. text they were highlighting).
+    const sel = document.getSelection();
+    const savedRange = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    if (savedRange && sel) {
+      sel.removeAllRanges();
+      sel.addRange(savedRange);
+    }
+    return ok;
   } catch {
-    toast(tNow("common.copyFailed"));
     return false;
+  } finally {
+    if (ta) ta.remove();
   }
+}
+
+export async function copyText(text: string, note?: string): Promise<boolean> {
+  // 1) Async Clipboard API — secure contexts only.
+  let apiOk = false;
+  try {
+    if (typeof navigator.clipboard?.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      apiOk = true;
+    }
+  } catch {
+    apiOk = false;
+  }
+  // 2) execCommand fallback — non-secure contexts (LAN http), denied
+  //    permissions, or any transient failure of (1).
+  const ok = apiOk || legacyCopyText(text);
+  if (ok) {
+    toast(note ?? tNow("common.copied"));
+  } else {
+    toast(tNow("common.copyFailed"));
+  }
+  return ok;
 }

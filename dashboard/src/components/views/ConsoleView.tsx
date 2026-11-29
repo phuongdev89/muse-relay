@@ -13,28 +13,23 @@ import {
 } from "../../lib/api";
 import { fmtDayLabel, fmtRelativeAge, fmtTime, type MuseFleetSummary } from "../../lib/format";
 import { tNow, useLang, type I18nKey } from "../../lib/i18n";
-import type { Muse, OpenAIAgent, ProjectAgent } from "../../types";
+import type { ConsoleTab, Muse, OpenAIAgent, ProjectAgent } from "../../types";
 import { BarChart, CHART_COLORS, HBarChart, LineChart, type ChartSeries } from "../common/charts";
 import { CheckIcon, CopyIcon, KeyIcon, PlusIcon, RefreshIcon, TrashIcon } from "../common/Icons";
 import { Chip, ErrorMsg, Modal, copyText, toast } from "../common/ui";
 import { AgentsAdminView } from "./AgentsAdminView";
-
-type ConsoleTab = "dashboard" | "agents" | "keys";
+import { ApiDocsTab } from "./ApiDocsView";
+import { ApiLogsTab } from "./ApiLogsView";
 
 type NumDays = 7 | 14 | 30;
 
 const DAY_OPTIONS: NumDays[] = [7, 14, 30];
 
-const CONSOLE_TABS: { key: ConsoleTab; labelKey: I18nKey }[] = [
-  { key: "dashboard", labelKey: "console.tabDashboard" },
-  { key: "agents", labelKey: "console.tabAgents" },
-  { key: "keys", labelKey: "console.tabKeys" },
-];
-
-/** Mission Control — the admin home. Three tabs: Dashboard (API v1 + relay
- * usage charts), Agents (the existing AgentsAdminView) and API Keys. The tab
- * is local state only; the room kind + #/agents hash stay unchanged. */
+/** Mission Control — the admin home. One section per room, selected by the
+ * sidebar submenu (prop `tab`); the old in-page tab bar is gone. Sections:
+ * Dashboard (usage charts) · Agents · API Keys · API Docs · Request History. */
 export function ConsoleView(props: {
+  tab: ConsoleTab;
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
   projectAgents: ProjectAgent[];
@@ -60,7 +55,7 @@ export function ConsoleView(props: {
   onOpenAIChanged: () => void;
 }) {
   const { t } = useLang();
-  const [tab, setTab] = useState<ConsoleTab>("dashboard");
+  const { tab, ...restProps } = props;
 
   return (
     <section className="console-pane fade" aria-label={t("console.aria")}>
@@ -71,34 +66,29 @@ export function ConsoleView(props: {
         </div>
       </div>
 
-      <div className="console-tabs filter-bar" role="tablist" aria-label={t("console.tabAria")}>
-        {CONSOLE_TABS.map((entry) => (
-          <button
-            key={entry.key}
-            type="button"
-            role="tab"
-            aria-selected={tab === entry.key}
-            className={`filter-bar-tab${tab === entry.key ? " on" : ""}`}
-            onClick={() => setTab(entry.key)}
-          >
-            <span>{t(entry.labelKey)}</span>
-          </button>
-        ))}
-      </div>
-
       {tab === "dashboard" && (
-        <div className="console-tab-panel" role="tabpanel" aria-label={t("console.tabDashboard")}>
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabDashboard")}>
           <DashboardTab />
         </div>
       )}
       {tab === "agents" && (
-        <div className="console-tab-panel" role="tabpanel" aria-label={t("console.tabAgents")}>
-          <AgentsAdminView {...props} />
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabAgents")}>
+          <AgentsAdminView {...restProps} />
         </div>
       )}
       {tab === "keys" && (
-        <div className="console-tab-panel" role="tabpanel" aria-label={t("console.tabKeys")}>
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabKeys")}>
           <ApiKeysTab />
+        </div>
+      )}
+      {tab === "docs" && (
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabDocs")}>
+          <ApiDocsTab />
+        </div>
+      )}
+      {tab === "logs" && (
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabLogs")}>
+          <ApiLogsTab />
         </div>
       )}
     </section>
@@ -574,10 +564,7 @@ function ApiKeysTab() {
               <KeyIcon size={15} />
               <span>{createdKey.name}</span>
             </div>
-            <div className="token-row">
-              <code className="token-value">{createdKey.key}</code>
-              <OneTimeCopyButton token={createdKey.key} />
-            </div>
+            <OneTimeKeyRow token={createdKey.key} />
             <p className="token-note">{t("keys.createdLead")}</p>
           </div>
           <div className="actions">
@@ -602,25 +589,58 @@ function ApiKeysTab() {
   );
 }
 
-function OneTimeCopyButton({ token }: { token: string }) {
+/** One-time API key row: full-secret code + copy button. Copy failures (the
+ * owner hits this on non-secure LAN http) MUST be surfaced: the success state
+ * only flips on a real `true` from copyText, and a "Select key" affordance
+ * appears so the key can be copied manually. */
+function OneTimeKeyRow({ token }: { token: string }) {
   const { t } = useLang();
   const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  function selectKeyManually() {
+    const code = document.getElementById("onetime-key-value");
+    if (!code) return;
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(code);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  }
+
   return (
-    <button
-      type="button"
-      className="btn-ghost btn-copy-token"
-      onClick={() => {
-        void copyText(token, t("keys.copied")).then((ok) => {
-          if (ok) {
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1800);
-          }
-        });
-      }}
-    >
-      {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-      <span>{copied ? t("keys.copied") : t("keys.copyBtn")}</span>
-    </button>
+    <div>
+      <div className="token-row">
+        <code id="onetime-key-value" className="token-value">{token}</code>
+        <button
+          type="button"
+          className="btn-ghost btn-copy-token"
+          onClick={() => {
+            void copyText(token, t("keys.copied")).then((ok) => {
+              if (ok) {
+                setFailed(false);
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1800);
+              } else {
+                setCopied(false);
+                setFailed(true);
+              }
+            });
+          }}
+        >
+          {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+          <span>{copied ? t("keys.copied") : t("keys.copyBtn")}</span>
+        </button>
+      </div>
+      {failed && (
+        <div role="alert">
+          <ErrorMsg text={t("keys.copyErr")} />
+          <button type="button" className="btn-ghost btn-sm" onClick={selectKeyManually}>
+            <span>{t("keys.selectKeyBtn")}</span>
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 

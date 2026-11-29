@@ -1,9 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
+import type { ConsoleTab } from "../types";
 
 export type Lang = "vi" | "en";
 
 const STORAGE_KEY = "muse_relay_lang";
 const LANG_EVENT = "muse-lang-change";
+
+/** Sidebar submenu / mobile-title labels per Mission Control tab. */
+export const MC_TAB_LABEL_KEY: Record<ConsoleTab, I18nKey> = {
+  dashboard: "mc.tabDashboard",
+  agents: "mc.tabAgents",
+  keys: "mc.tabKeys",
+  docs: "mc.tabDocs",
+  logs: "mc.tabLogs",
+};
 
 const VI = {
   // Common
@@ -303,6 +313,72 @@ const VI = {
   "console.loadErr": "Không tải được số liệu sử dụng: {err}",
   "console.emptyData": "Chưa có dữ liệu sử dụng trong khoảng thời gian này.",
 
+  // Mission Control submenu (sidebar) — v6.2 redesign
+  "mc.expandAria": "Mở rộng menu Trung Tâm Điều Phối",
+  "mc.collapseAria": "Thu gọn menu Trung Tâm Điều Phối",
+  "mc.tabDashboard": "Dashboard",
+  "mc.tabAgents": "Agent",
+  "mc.tabKeys": "API Keys",
+  "mc.tabDocs": "API Docs",
+  "mc.tabLogs": "Lịch sử",
+  "mc.aria": "Menu Trung Tâm Điều Phối",
+
+  // API Docs tab
+  "docs.aria": "Tài liệu API v1",
+  "docs.title": "API Docs",
+  "docs.sub": "Hướng dẫn gọi API v1 của Muse Relay — REST, xác thực Bearer key.",
+  "docs.quickTitle": "Bắt đầu nhanh (3 bước)",
+  "docs.step1": "Tạo API key ở mục API Keys (sidebar). Key đầy đủ chỉ hiện một lần — lưu ngay.",
+  "docs.step2": "Alias tương đương (cùng hành vi): {alias}",
+  "docs.step3": "Gắn header vào mỗi request: Authorization: Bearer sk-relay-…",
+  "docs.baseLabel": "Base URL",
+  "docs.authLabel": "Xác thực",
+  "docs.rateLimit": "Giới hạn tần suất: 120 request/phút/key (vượt limit trả HTTP 429).",
+  "docs.openapiLead": "Toàn bộ endpoint được mô tả máy đọc được (OpenAPI 3) tại",
+  "docs.openapiLink": "openapi.json",
+  "docs.openapiAria": "Mở OpenAPI spec trong tab mới",
+  "docs.epModelsTitle": "GET /v1/models — danh sách Muse",
+  "docs.epModelsDesc": "Liệt kê các Muse khả dụng dạng “model”. Model id là slug của tên Muse (vd: muse-ngoc).",
+  "docs.epChatTitle": "POST /v1/chat/completions — chat với 1 Muse",
+  "docs.epChatDesc": "Gửi hội thoại tới đúng 1 Muse (model = slug tên Muse, chỉ hỗ trợ Muse). stream=true trả stream giả lập 1 chunk; timeout 300s.",
+  "docs.epImagesTitle": "POST /v1/images/generations — tạo ảnh",
+  "docs.epImagesDesc": "Tạo ảnh qua Muse có cap_image. Timeout 300s.",
+  "docs.epVideosTitle": "POST /v1/videos/generations — tạo video",
+  "docs.epVideosDesc": "Tạo video (bất đồng bộ): nhận 202 kèm id, rồi poll GET /v1/videos/generations/{id} tới khi hoàn tất. Timeout 300s.",
+  "docs.epProjectsTitle": "GET /v1/projects — danh sách Project",
+  "docs.epProjectsDesc": "Liệt kê các Project của owner.",
+  "docs.epConvsTitle": "GET /v1/conversations — danh sách hội thoại",
+  "docs.epConvsDesc": "Liệt kê hội thoại; lọc theo project: ?project_id=<uuid>.",
+  "docs.epOpenapiTitle": "GET /v1/openapi.json — mô tả API",
+  "docs.epOpenapiDesc": "Contract OpenAPI 3 đầy đủ — bấm link để mở tab mới.",
+  "docs.copyCurl": "Copy curl",
+  "docs.curlAria": "Copy ví dụ curl cho {name}",
+
+  // Request history tab (/api/usage/logs)
+  "logs.aria": "Lịch sử request API",
+  "logs.title": "Lịch sử request",
+  "logs.sub": "Mọi request gọi API v1 của owner — lọc theo key và kết quả.",
+  "logs.filtersAria": "Bộ lọc lịch sử request",
+  "logs.keyAll": "Tất cả key",
+  "logs.keyAria": "Lọc theo API key",
+  "logs.outcomeAll": "Tất cả",
+  "logs.outcomeOk": "Thành công",
+  "logs.outcomeErr": "Lỗi",
+  "logs.colTime": "Thời gian",
+  "logs.colKey": "Key",
+  "logs.colEndpoint": "Endpoint",
+  "logs.colModel": "Model",
+  "logs.colStatus": "Trạng thái",
+  "logs.colLatency": "Trễ",
+  "logs.colError": "Lỗi",
+  "logs.empty": "Chưa có request nào khớp bộ lọc này.",
+  "logs.loadErr": "Không tải được lịch sử request: {err}",
+  "logs.tableAria": "Bảng lịch sử request API",
+  "logs.pagePrev": "Trang trước",
+  "logs.pageNext": "Trang sau",
+  "logs.pageOf": "{from}–{to} / {total}",
+  "logs.unknownKey": "(không rõ key)",
+
   // API keys management
   "keys.aria": "Quản trị API key",
   "keys.sub": "Khóa truy cập API v1 của owner — tạo, thu hồi, xoá.",
@@ -341,6 +417,8 @@ const VI = {
   "keys.deleteConfirm": "Xoá key",
   "keys.neverUsed": "chưa dùng",
   "keys.deletedKey": "Key đã xoá",
+  "keys.copyErr": "Copy thất bại — trình duyệt chặn clipboard (truy cập qua LAN http không bảo mật). Bấm \"Chọn toàn bộ key\" rồi Ctrl+C thủ công.",
+  "keys.selectKeyBtn": "Chọn toàn bộ key",
 
   // Chart labels
   "chart.seriesChat": "Chat",
@@ -392,6 +470,7 @@ const VI = {
   "composer.fileSizeErr": "Tệp \"{name}\" vượt quá giới hạn 50 MB (hoặc rỗng).",
   "composer.attachedFallback": "Đính kèm tệp: {names}",
   "composer.videoMaxFilesErr": "Chế độ Video chỉ hỗ trợ tối đa 2 tệp tham chiếu.",
+  "composer.noMentionErr": "Chưa có @mention — quy chế nhóm: không @ai thì không agent nào nhận tin. Hãy tag @Tên hoặc @all (các chip bên dưới khung soạn).",
 
   "museRoom.aria": "Phòng {name}",
   "museRoom.loadErr": "lỗi tải: {err}",
@@ -1040,6 +1119,72 @@ const EN: Record<I18nKey, string> = {
   "console.loadErr": "Failed to load usage data: {err}",
   "console.emptyData": "No usage data in this time range yet.",
 
+  // Mission Control submenu (sidebar) — v6.2 redesign
+  "mc.expandAria": "Expand Mission Control menu",
+  "mc.collapseAria": "Collapse Mission Control menu",
+  "mc.tabDashboard": "Dashboard",
+  "mc.tabAgents": "Agents",
+  "mc.tabKeys": "API Keys",
+  "mc.tabDocs": "API Docs",
+  "mc.tabLogs": "Request History",
+  "mc.aria": "Mission Control menu",
+
+  // API Docs tab
+  "docs.aria": "API v1 documentation",
+  "docs.title": "API Docs",
+  "docs.sub": "How to call the Muse Relay v1 API — REST with Bearer key auth.",
+  "docs.quickTitle": "Quickstart (3 steps)",
+  "docs.step1": "Create an API key under API Keys (sidebar). The full secret is shown once — save it now.",
+  "docs.step2": "Equivalent alias (same behavior): {alias}",
+  "docs.step3": "Attach this header to every request: Authorization: Bearer sk-relay-…",
+  "docs.baseLabel": "Base URL",
+  "docs.authLabel": "Authentication",
+  "docs.rateLimit": "Rate limit: 120 requests/minute/key (HTTP 429 when exceeded).",
+  "docs.openapiLead": "Every endpoint is described in a machine-readable OpenAPI 3 spec at",
+  "docs.openapiLink": "openapi.json",
+  "docs.openapiAria": "Open the OpenAPI spec in a new tab",
+  "docs.epModelsTitle": "GET /v1/models — list Muses",
+  "docs.epModelsDesc": "Lists available Muses as “models”. The model id is the slug of the Muse name (e.g. muse-ngoc).",
+  "docs.epChatTitle": "POST /v1/chat/completions — chat with one Muse",
+  "docs.epChatDesc": "Sends a conversation to exactly one Muse (model = Muse name slug, Muse-only). stream=true returns a simulated single chunk; timeout 300s.",
+  "docs.epImagesTitle": "POST /v1/images/generations — create images",
+  "docs.epImagesDesc": "Generates images via a Muse with cap_image. Timeout 300s.",
+  "docs.epVideosTitle": "POST /v1/videos/generations — create videos",
+  "docs.epVideosDesc": "Video generation (async): returns 202 + id, then poll GET /v1/videos/generations/{id} until finished. Timeout 300s.",
+  "docs.epProjectsTitle": "GET /v1/projects — list Projects",
+  "docs.epProjectsDesc": "Lists the owner's Projects.",
+  "docs.epConvsTitle": "GET /v1/conversations — list conversations",
+  "docs.epConvsDesc": "Lists conversations; filter by project: ?project_id=<uuid>.",
+  "docs.epOpenapiTitle": "GET /v1/openapi.json — API description",
+  "docs.epOpenapiDesc": "The full OpenAPI 3 contract — click the link to open a new tab.",
+  "docs.copyCurl": "Copy curl",
+  "docs.curlAria": "Copy the curl example for {name}",
+
+  // Request history tab (/api/usage/logs)
+  "logs.aria": "API request history",
+  "logs.title": "Request history",
+  "logs.sub": "Every owner API v1 request — filter by key and outcome.",
+  "logs.filtersAria": "Request history filters",
+  "logs.keyAll": "All keys",
+  "logs.keyAria": "Filter by API key",
+  "logs.outcomeAll": "All",
+  "logs.outcomeOk": "Success",
+  "logs.outcomeErr": "Error",
+  "logs.colTime": "Time",
+  "logs.colKey": "Key",
+  "logs.colEndpoint": "Endpoint",
+  "logs.colModel": "Model",
+  "logs.colStatus": "Status",
+  "logs.colLatency": "Latency",
+  "logs.colError": "Error",
+  "logs.empty": "No requests match this filter yet.",
+  "logs.loadErr": "Failed to load request history: {err}",
+  "logs.tableAria": "API request history table",
+  "logs.pagePrev": "Previous page",
+  "logs.pageNext": "Next page",
+  "logs.pageOf": "{from}–{to} / {total}",
+  "logs.unknownKey": "(unknown key)",
+
   // API keys management
   "keys.aria": "API key management",
   "keys.sub": "Owner API v1 access keys — create, revoke, delete.",
@@ -1078,6 +1223,8 @@ const EN: Record<I18nKey, string> = {
   "keys.deleteConfirm": "Delete key",
   "keys.neverUsed": "never used",
   "keys.deletedKey": "Deleted key",
+  "keys.copyErr": "Copy failed — the browser blocked clipboard access (non-secure LAN http). Use \"Select key\" then press Ctrl+C manually.",
+  "keys.selectKeyBtn": "Select key",
 
   // Chart labels
   "chart.seriesChat": "Chat",
@@ -1129,6 +1276,7 @@ const EN: Record<I18nKey, string> = {
   "composer.fileSizeErr": "File \"{name}\" exceeds the 50 MB limit (or is empty).",
   "composer.attachedFallback": "Attached files: {names}",
   "composer.videoMaxFilesErr": "Video mode supports at most 2 reference files.",
+  "composer.noMentionErr": "No @mention — group rules: with no @mention no agent receives the message. Tag @Name or @all (the chips below the composer).",
 
   "museRoom.aria": "Room {name}",
   "museRoom.loadErr": "load error: {err}",

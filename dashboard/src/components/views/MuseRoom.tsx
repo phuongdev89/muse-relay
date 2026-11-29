@@ -15,6 +15,7 @@ import {
   stripReplyPrefix,
 } from "../../lib/dropbox";
 import { fmtClock, fmtTime, museConnectionInfo, ownerState, paramsSummary } from "../../lib/format";
+import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
 import type { ActionMode, MessageParams, Muse, ReplyToMeta, ThreadItem } from "../../types";
 import { Composer } from "../chat/Composer";
@@ -326,7 +327,7 @@ export function MuseRoom(props: {
   }
 
   function handleSend(action: ActionMode, params: MessageParams, files: File[]) {
-    const tempId = crypto.randomUUID();
+    const tempId = newUuid();
     const sentAt = Date.now();
     const promptText = params.prompt ?? "";
     forceScrollRef.current = true;

@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
 import { type UsageReport } from "../../lib/api";
 import { museConnectionInfo, museEmailOf, type MuseFleetSummary } from "../../lib/format";
-import { useLang, type I18nKey } from "../../lib/i18n";
+import { MC_TAB_LABEL_KEY, useLang, type I18nKey } from "../../lib/i18n";
 import { useTheme } from "../../lib/theme";
 import type {
   ActiveRoom,
+  ConsoleTab,
   Conversation,
   ConversationMode,
   Muse,
   Project,
   ProjectAgent,
 } from "../../types";
+import { MC_TABS } from "../../types";
 import {
   ChevronDownIcon,
   ChevronLeftIcon,
@@ -38,6 +40,18 @@ const CONV_MODE_SHORT_KEY: Record<ConversationMode, I18nKey> = {
   openai: "convModeShort.openai",
   mixed: "convModeShort.mixed",
 };
+
+/** Mission Control submenu expansion persists across sessions ("1"/"0"), read
+ * in the state initializer so the first paint never flashes. */
+const MC_EXPANDED_KEY = "mr_mc_expanded";
+
+function readMcExpandedPref(): boolean {
+  try {
+    return localStorage.getItem(MC_EXPANDED_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
 
 /** Small SVG progress ring showing a muse's remaining AI quota (tone-colored
  * like UsageBar). Replaces the dot-live / "Live" badge in direct channels. */
@@ -123,8 +137,35 @@ export function Sidebar(props: {
 
   const [query, setQuery] = useState("");
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set());
+  const [mcExpanded, setMcExpanded] = useState<boolean>(() => readMcExpandedPref());
   const { theme, setTheme } = useTheme();
   const { lang, t } = useLang();
+
+  const activeMcTab: ConsoleTab | null = active?.kind === "agents" ? active.tab : null;
+
+  function toggleMcExpanded() {
+    setMcExpanded((cur) => {
+      const next = !cur;
+      try {
+        localStorage.setItem(MC_EXPANDED_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }
+
+  function expandMc() {
+    setMcExpanded((cur) => {
+      if (cur) return cur;
+      try {
+        localStorage.setItem(MC_EXPANDED_KEY, "1");
+      } catch {
+        // ignore
+      }
+      return true;
+    });
+  }
 
   useEffect(() => {
     if (!mobileOpen) return;
@@ -277,15 +318,50 @@ export function Sidebar(props: {
             )}
           </button>
 
-          <button
-            type="button"
-            className={`rail-nav-item${active?.kind === "agents" ? " active" : ""}`}
-            onClick={() => selectRoom({ kind: "agents" })}
-            title={t("sidebar.agents")}
-          >
-            <SlidersIcon size={16} />
-            <span className="nm">{t("sidebar.agents")}</span>
-          </button>
+          {/* Mission Control — expandable node (same chevron pattern as the
+           * project tree) with one sub-item per section; the in-page tab bar
+           * is gone, the sidebar drives the room entirely. */}
+          <div className="proj-node">
+            <div className={`proj-head${activeMcTab ? " active" : ""}`}>
+              <button
+                type="button"
+                className="proj-chevron"
+                aria-expanded={mcExpanded}
+                aria-label={mcExpanded ? t("mc.collapseAria") : t("mc.expandAria")}
+                title={mcExpanded ? t("mc.collapseAria") : t("mc.expandAria")}
+                onClick={toggleMcExpanded}
+              >
+                {mcExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+              </button>
+              <button
+                type="button"
+                className="proj-link"
+                onClick={() => {
+                  expandMc();
+                  selectRoom({ kind: "agents", tab: activeMcTab ?? "dashboard" });
+                }}
+                title={t("sidebar.agents")}
+              >
+                <SlidersIcon size={14} className="proj-icon" />
+                <span className="nm">{t("sidebar.agents")}</span>
+              </button>
+            </div>
+            {mcExpanded && (
+              <div className="proj-convs" role="group" aria-label={t("mc.aria")}>
+                {MC_TABS.map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    className={`conv-nav-item${activeMcTab === tab ? " active" : ""}`}
+                    onClick={() => selectRoom({ kind: "agents", tab })}
+                    title={t(MC_TAB_LABEL_KEY[tab])}
+                  >
+                    <span className="nm">{t(MC_TAB_LABEL_KEY[tab])}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </nav>
 
         <div className="rail-search">
