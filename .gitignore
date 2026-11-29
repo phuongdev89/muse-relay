@@ -16,6 +16,12 @@ nohup.out
 muse_cursor.json
 .scratch/
 
+# ---- machine-local tooling state (never commit) ----
+# .muse/ = muse-chat gateway channel config (contains a gateway api_key)
+# .zcode-site/ = ZCode Sites deploy staging cache
+.muse/
+.zcode-site/
+
 # ---- Supabase CLI ----
 supabase/.temp/
 
@@ -31,3 +37,6 @@ dashboard/dist/
 # ---- server (Node/TypeScript) ----
 server/dist/
 .vite/
+.zcode-site/
+.muse/
+.zcode/
