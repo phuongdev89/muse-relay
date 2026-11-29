@@ -74,9 +74,10 @@ interface ChatMessage {
   content: string | ChatContentPart[];
 }
 
-// Exported for the /v1 gateway (server/src/gateway.ts), which forwards to the
-// same OpenAI-compatible upstreams.
-export function normalizeChatCompletionsUrl(baseUrl: string): string | null {
+// Module-private: used by the /api/openai/{test,chat} dashboard proxies below.
+// The /v1 gateway no longer calls OpenAI-compatible upstreams (muse-only
+// surface), so this is no longer exported.
+function normalizeChatCompletionsUrl(baseUrl: string): string | null {
   const clean = baseUrl.trim().replace(/\/+$/, "");
   if (!clean) return null;
   const target = clean.toLowerCase().endsWith("/chat/completions")

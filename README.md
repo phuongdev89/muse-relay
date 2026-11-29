@@ -103,17 +103,29 @@ For full protocol schemas, RLS policies, and `relay_muses` telemetry rules (`set
 
 ### API v1 (OpenAI-compatible gateway)
 
-`server/` also exposes an OpenAI-compatible surface under `/v1/*`, authenticated with relay API keys (`sk-relay-…`, managed in Mission Control → API Keys; full key is shown exactly once at creation and stored only as SHA-256):
+`server/` exposes a **Muse-only, OpenAI-compatible** surface at `/v1/*`, with a full **alias at `/api/v1/*`** (habit left over from the old serve.py — same handlers, same per-key rate-limit bucket). Authenticated with relay API keys (`sk-relay-…`, managed in Mission Control → API Keys; full key is shown exactly once at creation and stored only as SHA-256). The purpose of the surface is to use Muse like any OpenAI-compatible model:
 
-- `GET /v1/models` — one model per agent: OpenAI agents by name slug (`owned_by: "openai"`), Muses as `muse/<recipient>` (`owned_by: "muse"`).
-- `POST /v1/chat/completions` — OpenAI agents: raw passthrough (SSE `stream: true` supported). Muses: a signed relay job is submitted and polled (≤110 s sync hold); `stream: true` is emulated as a single SSE chunk.
-- `POST /v1/images/generations` — muse with `cap_image` (≤240 s sync hold; `size` maps to `aspect_ratio`; `url` temp links or `b64_json`).
+- `GET /v1/models` — one model per **configured Muse**: model id = slug of the muse name (e.g. `sol-writer`, `paint-pro`; lowercase, non-alnum → `-`; name collisions append `-<4 id chars>` to the later muse by `created_at` order), `owned_by: "muse"`. The legacy `muse/<recipient>` form is no longer listed but stays accepted as a compatibility alias on every generation endpoint.
+- `GET /v1/openapi.json` — machine-readable OpenAPI 3.1 spec of the whole surface (**no auth**, contains no secrets); source of truth for the in-app docs page.
+- `POST /v1/chat/completions` — chat with one Muse (`cap_chat`): a signed relay job is submitted and polled (sync hold ≤ 300 s, see table below); `stream: true` is emulated as a single SSE chunk + `data: [DONE]`.
+- `POST /v1/images/generations` — muse with `cap_image` (sync hold ≤ 300 s; `size` maps to `aspect_ratio`; `url` temp links or `b64_json`).
 - `POST /v1/videos/generations` — muse with `cap_video`; async: `202 {id, status:"queued"}`, poll `GET /v1/videos/generations/:id`.
+- `GET /v1/projects` — list the owner's projects (`{"object":"list","data":[{id,name,description,created_at}]}`).
+- `GET /v1/conversations?project_id=<uuid>` — conversations of one project (id is **required**: missing/malformed → `400 invalid_project_id`; unknown/not-owned project → `404 project_not_found`).
+
+Timeouts (why 300 s: the muse daemon claims pending jobs every ~10–30 s and an LLM/image generation itself runs 30–180 s, while `relay_messages` rows expire after 30 min — 300 s is the safe sync-hold ceiling):
+
+| Endpoint | Mode | Beyond the hold |
+|---|---|---|
+| `POST /v1/chat/completions` | sync, ≤ 300 s | `504 result_timeout` (still-pending job row cleaned up) |
+| `POST /v1/images/generations` | sync, ≤ 300 s | `504 result_timeout` (same cleanup) |
+| `POST /v1/videos/generations` | async (`202` + poll) | job expires with `relay_messages` (30 min claim window) |
 
 Operational notes:
 
-1. **Deploying behind a reverse proxy**: muse-backed chat/images hold the HTTP request up to 110 s/240 s waiting for the async job. Raise proxy read timeouts accordingly (nginx `proxy_read_timeout`, Cloudflare's 100 s ceiling does not fit image waits) or clients will receive proxy-level 504s while the job still completes.
+1. **Deploying behind a reverse proxy**: muse-backed chat/images hold the HTTP request up to 300 s waiting for the async job. Raise proxy read timeouts accordingly (nginx `proxy_read_timeout` ≥ 300 s; Cloudflare's 100 s ceiling does not fit muse waits) or clients will receive proxy-level 504s while the job still completes.
 2. **Rate limiting is in-memory** (120 req/min/key): limits reset on server restart and are per-process; run a single server instance or front the gateway with an external limiter before scaling horizontally.
+3. **Request history for the dashboard**: `GET /api/usage/logs` (owner JWT) returns raw usage rows for the Lịch sử request page — `?days=7|14|30` (default 14), `?key_id=<uuid>`, `?outcome=ok|error`, `?limit=1..200` (default 50), `?offset>=0`; invalid values → `400 invalid_days` / `invalid_key_id` / `invalid_outcome` / `invalid_limit` / `invalid_offset`. Response: `{logs:[{id,created_at,endpoint,model,status,latency_ms,prompt_tokens,completion_tokens,error,key_id,key_name}], total}` ordered `created_at` DESC; `total` counts all matching rows regardless of limit/offset; `key_name` is `null` for a deleted key.
 3. Every response carries `X-RateLimit-Limit/Remaining/Reset`; errors use one OpenAI-shaped body (`{"error":{"message","type","code"}}`) across the whole surface, and each request logs one `relay_api_usage` row (visible in Mission Control → Dashboard).
 
 ---

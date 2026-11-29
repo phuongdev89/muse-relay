@@ -586,6 +586,116 @@ async function handleRelayUsageSummary(
   });
 }
 
+// ---- /api/usage/logs (owner JWT — request history for the dashboard) ---------
+// Same volume rationale as handleUsageSummary: usage data is owner-private and
+// small, so the filtered window is fetched whole via the service role and
+// page-sliced in Node. That also makes `total` exact regardless of limit /
+// offset without a second count query (PostgREST's count=exact would need the
+// Content-Range response header, which serviceRest does not surface).
+
+interface UsageLogRow {
+  id: string;
+  created_at: string;
+  endpoint: string;
+  model: string | null;
+  status: number;
+  latency_ms: number;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  error: string | null;
+  key_id: string | null;
+}
+
+/** First string of an Express 5 query value (string | string[] | ParsedQs). */
+function queryParamString(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && typeof value[0] === "string") return value[0];
+  return null;
+}
+
+/**
+ * Parses an integer query param with inclusive bounds; missing/"" returns the
+ * default. Returns null when the value is not an integer within bounds.
+ */
+function parseIntBounded(
+  raw: unknown,
+  min: number,
+  max: number | null,
+  fallback: number,
+): number | null {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < min) return null;
+  if (max !== null && parsed > max) return null;
+  return parsed;
+}
+
+async function handleUsageLogs(req: Request, res: Response): Promise<void> {
+  const auth = getOwnerAuth(req);
+
+  const days = parseDays(req.query.days);
+  if (days === null) {
+    res.status(400).json({ error: "invalid_days" });
+    return;
+  }
+  const limit = parseIntBounded(req.query.limit, 1, 200, 50);
+  if (limit === null) {
+    res.status(400).json({ error: "invalid_limit" });
+    return;
+  }
+  const offset = parseIntBounded(req.query.offset, 0, null, 0);
+  if (offset === null) {
+    res.status(400).json({ error: "invalid_offset" });
+    return;
+  }
+  const keyId = queryParamString(req.query.key_id)?.trim() ?? "";
+  if (keyId && !UUID_RE.test(keyId)) {
+    res.status(400).json({ error: "invalid_key_id" });
+    return;
+  }
+  const outcome = queryParamString(req.query.outcome)?.trim() ?? "";
+  if (outcome && outcome !== "ok" && outcome !== "error") {
+    res.status(400).json({ error: "invalid_outcome" });
+    return;
+  }
+
+  const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
+  let path =
+    `relay_api_usage?select=id,created_at,endpoint,model,status,latency_ms,prompt_tokens,completion_tokens,error,key_id` +
+    `&owner_id=eq.${auth.userId}&created_at=gte.${encodeURIComponent(sinceIso)}` +
+    `&order=created_at.desc`;
+  if (keyId) path += `&key_id=eq.${keyId}`;
+  if (outcome === "error") path += `&status=gte.400`;
+  else if (outcome === "ok") path += `&status=lt.400`;
+
+  const rows = await serviceRestAllRows<UsageLogRow>(path);
+  if (!rows) {
+    res.status(502).json({ error: "supabase_lookup_failed" });
+    return;
+  }
+
+  // Resolve key display names: usage rows only carry key_id and PostgREST
+  // cannot join tables from here. Owner key volume is tiny, so all keys are
+  // fetched once and mapped in Node; a deleted key misses the map → key_name
+  // null. A keys fetch failure degrades names to null (same tolerance as
+  // handleUsageSummary) instead of failing the whole history request.
+  const keyNames = new Map<string, string>();
+  const keyRows = await serviceRestAllRows<{ id: string; name: string }>(
+    `relay_api_keys?select=id,name&owner_id=eq.${auth.userId}`,
+  );
+  if (keyRows) {
+    for (const row of keyRows) keyNames.set(row.id, row.name);
+  }
+
+  res.json({
+    logs: rows.slice(offset, offset + limit).map((row) => ({
+      ...row,
+      key_name: row.key_id ? (keyNames.get(row.key_id) ?? null) : null,
+    })),
+    total: rows.length,
+  });
+}
+
 /** Mounts the API-key management + usage endpoints (owner JWT auth). */
 export function mountApiKeys(app: Express): void {
   const jsonParser = express.json({ limit: "2mb" });
@@ -595,4 +705,5 @@ export function mountApiKeys(app: Express): void {
   app.delete("/api/keys/:id", requireOwnerAuth, handleDeleteKey);
   app.get("/api/usage/summary", requireOwnerAuth, handleUsageSummary);
   app.get("/api/usage/relay-summary", requireOwnerAuth, handleRelayUsageSummary);
+  app.get("/api/usage/logs", requireOwnerAuth, handleUsageLogs);
 }

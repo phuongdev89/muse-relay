@@ -5,6 +5,13 @@
 // retrying a generation endpoint is a fresh billable operation; /v1 does not
 // offer an idempotency-key mechanism yet.
 //
+// The gateway is MUSE-ONLY: every model id is one configured muse (name slug,
+// legacy `muse/<recipient>` still accepted as an alias). OpenAI-agent
+// passthrough was removed — calling the upstream directly is faster than
+// relaying it through here. The router is mounted at /v1 and at the /api/v1
+// alias (owner habit from the old serve.py); both share one rate-limit bucket
+// per key and one usage-label space.
+//
 // Every response on /v1 carries per-key rate-limit headers for authenticated
 // callers (a 401 has no key to attribute, so it carries none). Requests are
 // metered into relay_api_usage fire-and-forget via the service role; a metering
@@ -15,10 +22,9 @@ import express, {
   type NextFunction,
   type Request,
   type Response,
+  type Router,
 } from "express";
 import { createHmac, randomUUID } from "node:crypto";
-import { Readable } from "node:stream";
-import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
 import {
   buildOpenAIError,
   requireApiKey,
@@ -31,14 +37,24 @@ import {
   isDropboxConfigured,
 } from "./dropbox.js";
 import { env } from "./env.js";
-import { normalizeChatCompletionsUrl } from "./openai.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// /api/v1 is a full alias of /v1 (see mountGateway) — same router instance.
+const GATEWAY_MOUNT_PATHS = ["/v1", "/api/v1"] as const;
 const RATE_LIMIT_PER_MINUTE = 120;
-const UPSTREAM_TIMEOUT_MS = 180_000;
-const MUSE_CHAT_TIMEOUT_MS = 110_000;
-const MUSE_IMAGE_TIMEOUT_MS = 240_000;
+// Sync-hold ceilings for muse-backed chat/images. Sizing rationale: the muse
+// daemon claims pending jobs at a ~10-30s cadence and the LLM/image generation
+// itself runs 30-180s, so 300s (5 min) covers claim wait + generation with
+// headroom on both phases; relay_messages rows expire after 30 minutes, which
+// makes 300s a safe ceiling that never waits on a job whose row is already
+// gone. Past the ceiling the request returns 504 result_timeout and the
+// still-pending job row is cleaned up (the muse may still finish it; the
+// result is simply not delivered to this caller). Video stays async (202 +
+// status polling) because renders take minutes — far beyond any sane HTTP
+// sync hold.
+const MUSE_CHAT_TIMEOUT_MS = 300_000;
+const MUSE_IMAGE_TIMEOUT_MS = 300_000;
 const POLL_INTERVAL_MS = 1_000;
 const PROMPT_MAX_CHARS = 4000;
 const IMAGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
@@ -53,15 +69,6 @@ const SIZE_TO_ASPECT_RATIO: Record<string, string> = {
   "720x1280": "9:16",
   "1280x720": "16:9",
 };
-
-interface AgentRow {
-  id: string;
-  name: string;
-  base_url: string;
-  model: string;
-  api_key: string;
-  created_at: string;
-}
 
 interface MuseRow {
   id: string;
@@ -214,10 +221,15 @@ function applyRateLimitHeaders(res: Response, result: RateLimitResult): void {
   res.setHeader("X-RateLimit-Reset", String(result.resetEpochSec));
 }
 
-/** Collapses uuid path segments to ":id" so usage rows group by route shape. */
+/**
+ * Collapses uuid path segments to ":id" so usage rows group by route shape.
+ * Both mount points (/v1 and the /api/v1 alias) are normalized to /v1 so usage
+ * rows aggregate per surface, never per alias.
+ */
 function endpointLabel(baseUrl: string, path: string): string {
+  const base = baseUrl === "/api/v1" ? "/v1" : baseUrl;
   const segments = path.split("/").map((seg) => (UUID_RE.test(seg) ? ":id" : seg));
-  return `${baseUrl}${segments.join("/")}`;
+  return `${base}${segments.join("/")}`;
 }
 
 function rateLimitByKey(req: Request, res: Response, next: NextFunction): void {
@@ -470,99 +482,56 @@ function dropboxFailureMessage(err: unknown): string {
   return err instanceof Error && err.message ? err.message : "dropbox_request_failed";
 }
 
-function parseUsageFromPayload(rawText: string): {
-  prompt_tokens: number | null;
-  completion_tokens: number | null;
-} {
-  try {
-    const parsed = JSON.parse(rawText) as {
-      usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
-    };
-    return {
-      prompt_tokens:
-        typeof parsed?.usage?.prompt_tokens === "number"
-          ? parsed.usage.prompt_tokens
-          : null,
-      completion_tokens:
-        typeof parsed?.usage?.completion_tokens === "number"
-          ? parsed.usage.completion_tokens
-          : null,
-    };
-  } catch {
-    return { prompt_tokens: null, completion_tokens: null };
-  }
-}
-
-function describeUpstreamFailure(err: unknown): string {
-  if (
-    err instanceof Error &&
-    (err.name === "TimeoutError" || err.name === "AbortError")
-  ) {
-    return `Upstream timed out after ${UPSTREAM_TIMEOUT_MS / 1000}s.`;
-  }
-  return err instanceof Error
-    ? `Upstream request failed: ${err.message}`
-    : "Upstream request failed.";
-}
-
 // ---- model resolution --------------------------------------------------------
+// The /v1 surface is MUSE-ONLY: every model id is one configured muse. The
+// primary id form is the slug of the muse name (gateway-standard ids like
+// `gpt-6.1-sol`); the legacy `muse/<recipient>` form from the first rollout
+// stays accepted as a compatibility alias on every generation endpoint, so
+// clients written against the pre-slug surface keep working.
 
-/** OpenAI agent model id = slug of the agent name (non-alnum → "-", trimmed). */
-function slugifyAgentName(name: string, agentId: string): string {
+/** Muse model id = slug of the muse name (lowercase, non-alnum → "-", trimmed).
+ * A name with no alnum characters falls back to `muse-<first 8 id chars>`. */
+function slugifyMuseName(name: string, museId: string): string {
   const slug = name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  return slug || `agent-${agentId.slice(0, 8)}`;
+  return slug || `muse-${museId.slice(0, 8)}`;
 }
 
 /**
- * Model-id map for a set of agents: name slug → agent, with collision
- * suffixing. Two agents sharing a name would otherwise resolve to the same
- * model id (both in /v1/models and in chat routing) — later agents (by
- * created_at order) get a short id suffix so every id stays unique and
- * deterministic on both sides of the surface.
+ * Model-id map for a set of muses: name slug → muse, with collision suffixing.
+ * Two muses sharing a name would otherwise resolve to the same model id (both
+ * in /v1/models and in generation routing) — later muses (rows must be ordered
+ * by created_at asc, which listOwnerMuses guarantees) get a short id suffix so
+ * every id stays unique and deterministic on both sides of the surface. The
+ * theoretically possible double collision (a suffixed slug taken by another
+ * muse's name) extends the id prefix instead of overwriting, so no muse is
+ * ever hidden from the listing.
  */
-function agentSlugMap<T extends { id: string; name: string }>(
-  rows: T[],
-): Map<string, T> {
-  const map = new Map<string, T>();
+function museSlugMap(rows: MuseRow[]): Map<string, MuseRow> {
+  const map = new Map<string, MuseRow>();
   for (const row of rows) {
-    let slug = slugifyAgentName(row.name, row.id);
-    if (map.has(slug)) {
-      slug = `${slug}-${row.id.slice(0, 4)}`;
+    const base = slugifyMuseName(row.name, row.id);
+    let slug = base;
+    if (map.has(slug)) slug = `${base}-${row.id.slice(0, 4)}`;
+    let cut = 4;
+    while (map.has(slug) && cut < row.id.length) {
+      cut = Math.min(cut + 4, row.id.length);
+      slug = `${base}-${row.id.slice(0, cut)}`;
     }
     map.set(slug, row);
   }
   return map;
 }
 
-async function listOwnerAgents(ownerId: string): Promise<AgentRow[] | null> {
-  const result = await serviceRest<AgentRow[]>(
-    "GET",
-    `relay_agents_openai?select=id,name,base_url,model,api_key,created_at&owner_id=eq.${ownerId}&order=created_at.asc`,
-  );
-  return result.ok && Array.isArray(result.data) ? result.data : null;
-}
-
-/** /v1/models listing only — no upstream credentials in the SELECT (the
- * endpoint never needs base_url/model/api_key; data minimization). */
-async function listOwnerAgentSummaries(
-  ownerId: string,
-): Promise<{ id: string; name: string; created_at: string }[] | null> {
-  const result = await serviceRest<
-    { id: string; name: string; created_at: string }[]
-  >(
-    "GET",
-    `relay_agents_openai?select=id,name,created_at&owner_id=eq.${ownerId}&order=created_at.asc`,
-  );
-  return result.ok && Array.isArray(result.data) ? result.data : null;
-}
-
 async function listOwnerMuses(ownerId: string): Promise<MuseRow[] | null> {
   const result = await serviceRest<MuseRow[]>(
     "GET",
-    `relay_muses?select=id,recipient,name,cap_chat,cap_image,cap_video,created_at&owner_id=eq.${ownerId}&order=created_at.asc`,
+    // id.asc tiebreaker: two muses inserted in one transaction share the same
+    // now() — without it the slug collision suffix could order differently
+    // between /v1/models listing and model resolution.
+    `relay_muses?select=id,recipient,name,cap_chat,cap_image,cap_video,created_at&owner_id=eq.${ownerId}&order=created_at.asc,id.asc`,
   );
   return result.ok && Array.isArray(result.data) ? result.data : null;
 }
@@ -580,6 +549,26 @@ async function resolveMuseModel(
   return row ?? null;
 }
 
+/**
+ * Resolves a client-supplied model name to a muse. Primary form: name slug as
+ * listed by GET /v1/models (same museSlugMap collision algorithm, so listed
+ * ids resolve identically). Compatibility alias: `muse/<recipient>` from the
+ * pre-slug rollout — kept working for existing clients, not listed anymore.
+ * Returns null when the model is unknown (or the muse lookup failed, which
+ * callers surface as 404 model_not_found, matching the previous behavior).
+ */
+async function resolveMuseByModel(
+  ownerId: string,
+  modelName: string,
+): Promise<MuseRow | null> {
+  if (modelName.startsWith("muse/")) {
+    return resolveMuseModel(ownerId, modelName.slice("muse/".length));
+  }
+  const muses = await listOwnerMuses(ownerId);
+  if (!muses) return null;
+  return museSlugMap(muses).get(modelName) ?? null;
+}
+
 function modelCreatedUnix(createdAt: string): number {
   const parsed = Math.floor(Date.parse(createdAt) / 1000);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
@@ -590,30 +579,22 @@ function modelCreatedUnix(createdAt: string): number {
 async function handleModels(req: Request, res: Response): Promise<void> {
   const key = req.apiKey as ApiKeyContext;
   const entry = attachUsageLogger(res, key, "/v1/models");
-  const [agents, muses] = await Promise.all([
-    listOwnerAgentSummaries(key.owner_id),
-    listOwnerMuses(key.owner_id),
-  ]);
-  if (!agents || !muses) {
+  const muses = await listOwnerMuses(key.owner_id);
+  if (!muses) {
     sendOpenAIError(res, entry, 502, "upstream_error", "Failed to list models.", "api_error");
     return;
   }
+  // Listing derives from museSlugMap keys, so the ids shown here are exactly
+  // the ids the generation endpoints resolve (collision suffixes included).
+  // Map iteration order is insertion order — created_at asc, deterministic.
   res.json({
     object: "list",
-    data: [
-      ...agents.map((agent) => ({
-        id: slugifyAgentName(agent.name, agent.id),
-        object: "model",
-        created: modelCreatedUnix(agent.created_at),
-        owned_by: "openai",
-      })),
-      ...muses.map((muse) => ({
-        id: `muse/${muse.recipient}`,
-        object: "model",
-        created: modelCreatedUnix(muse.created_at),
-        owned_by: "muse",
-      })),
-    ],
+    data: [...museSlugMap(muses).entries()].map(([slug, muse]) => ({
+      id: slug,
+      object: "model",
+      created: modelCreatedUnix(muse.created_at),
+      owned_by: "muse",
+    })),
   });
 }
 
@@ -646,10 +627,7 @@ async function handleMuseChat(
     );
     return;
   }
-  const muse = await resolveMuseModel(
-    key.owner_id,
-    modelName.slice("muse/".length),
-  );
+  const muse = await resolveMuseByModel(key.owner_id, modelName);
   if (!muse) {
     sendOpenAIError(res, entry, 404, "model_not_found", `The model '${modelName}' does not exist.`);
     return;
@@ -789,94 +767,10 @@ async function handleChatCompletions(
   }
   const stream = body.stream === true;
 
-  if (modelName.startsWith("muse/")) {
-    await handleMuseChat(res, key, entry, modelName, body.messages, stream);
-    return;
-  }
-
-  // OpenAI-compatible agent: raw passthrough — the client body (minus the
-  // resolved upstream model name) is forwarded untouched and no system prompt
-  // is prepended. Same collision-suffixed slug map as /v1/models, so ids
-  // listed there resolve identically here.
-  const agents = await listOwnerAgents(key.owner_id);
-  const agent = agents ? agentSlugMap(agents).get(modelName) : undefined;
-  if (!agent) {
-    sendOpenAIError(res, entry, 404, "model_not_found", `The model '${modelName}' does not exist.`);
-    return;
-  }
-  const targetUrl = normalizeChatCompletionsUrl(agent.base_url);
-  if (!targetUrl) {
-    sendOpenAIError(res, entry, 502, "upstream_error", "Agent has an invalid base_url.", "api_error");
-    return;
-  }
-
-  const payload = { ...(body as Record<string, unknown>), model: agent.model };
-  let upstream: globalThis.Response;
-  try {
-    upstream = await fetch(targetUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${agent.api_key}`,
-      },
-      body: JSON.stringify(payload),
-      // Covers connect + response; for SSE it also caps total stream time.
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    });
-  } catch (err) {
-    sendOpenAIError(res, entry, 502, "upstream_error", describeUpstreamFailure(err), "api_error");
-    return;
-  }
-
-  if (stream) {
-    if (!upstream.ok || !upstream.body) {
-      const snippet = (await upstream.text().catch(() => "")).trim().slice(0, 180);
-      sendOpenAIError(
-        res,
-        entry,
-        502,
-        "upstream_error",
-        `HTTP ${upstream.status}: ${snippet}`.trim(),
-        "api_error",
-      );
-      return;
-    }
-    // SSE passthrough: relay upstream chunks verbatim (including the final
-    // `data: [DONE]`) without parsing or rewriting them. A client disconnect
-    // cancels the upstream body so generation stops for a dead reader
-    // instead of streaming into the void until the timeout ceiling.
-    res.status(upstream.status);
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache");
-    res.setHeader("Connection", "keep-alive");
-    res.flushHeaders();
-    req.on("close", () => {
-      void upstream.body?.cancel().catch(() => {});
-    });
-    Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream<Uint8Array>)
-      .on("error", () => res.end())
-      .pipe(res);
-    return;
-  }
-
-  const rawText = await upstream.text();
-  if (!upstream.ok) {
-    sendOpenAIError(
-      res,
-      entry,
-      502,
-      "upstream_error",
-      `HTTP ${upstream.status}: ${rawText.trim().slice(0, 180)}`.trim(),
-      "api_error",
-    );
-    return;
-  }
-  // Usage is extracted best-effort for metering; the client gets the upstream
-  // body untouched.
-  const usage = parseUsageFromPayload(rawText);
-  entry.prompt_tokens = usage.prompt_tokens;
-  entry.completion_tokens = usage.completion_tokens;
-  res.status(upstream.status).type("application/json").send(rawText);
+  // Muse-only chat: every model resolves to a configured muse and runs as a
+  // signed relay job (submit + poll). The former OpenAI-agent passthrough was
+  // removed — direct upstream calls are faster than relaying them here.
+  await handleMuseChat(res, key, entry, modelName, body.messages, stream);
 }
 
 // ---- POST /v1/images/generations ----------------------------------------------
@@ -901,16 +795,6 @@ async function handleImagesGenerations(
     return;
   }
   entry.model = modelName;
-  if (!modelName.startsWith("muse/")) {
-    sendOpenAIError(
-      res,
-      entry,
-      404,
-      "model_not_found",
-      `The model '${modelName}' does not support image generation.`,
-    );
-    return;
-  }
   if (!relayConfigured()) {
     sendOpenAIError(
       res,
@@ -922,10 +806,7 @@ async function handleImagesGenerations(
     );
     return;
   }
-  const muse = await resolveMuseModel(
-    key.owner_id,
-    modelName.slice("muse/".length),
-  );
+  const muse = await resolveMuseByModel(key.owner_id, modelName);
   if (!muse) {
     sendOpenAIError(res, entry, 404, "model_not_found", `The model '${modelName}' does not exist.`);
     return;
@@ -1106,16 +987,6 @@ async function handleVideosGenerations(
     return;
   }
   entry.model = modelName;
-  if (!modelName.startsWith("muse/")) {
-    sendOpenAIError(
-      res,
-      entry,
-      404,
-      "model_not_found",
-      `The model '${modelName}' does not support video generation.`,
-    );
-    return;
-  }
   if (!relayConfigured()) {
     sendOpenAIError(
       res,
@@ -1127,10 +998,7 @@ async function handleVideosGenerations(
     );
     return;
   }
-  const muse = await resolveMuseModel(
-    key.owner_id,
-    modelName.slice("muse/".length),
-  );
+  const muse = await resolveMuseByModel(key.owner_id, modelName);
   if (!muse) {
     sendOpenAIError(res, entry, 404, "model_not_found", `The model '${modelName}' does not exist.`);
     return;
@@ -1332,6 +1200,558 @@ async function handleVideoStatus(req: Request, res: Response): Promise<void> {
   });
 }
 
+// ---- GET /v1/projects + GET /v1/conversations -----------------------------------
+// Owner-scoped listing endpoints over the same API-key auth, rate limiter and
+// usage metering as the generation surface (model/tokens stay null — nothing
+// generative happens here).
+
+interface ProjectRow {
+  id: string;
+  name: string;
+  description: string;
+  created_at: string;
+}
+
+interface ConversationRow {
+  id: string;
+  project_id: string;
+  title: string;
+  mode: string;
+  /** jsonb array of {kind, ref, name} — returned exactly as stored. */
+  participants: unknown;
+  group_id: string | null;
+  created_at: string;
+}
+
+/** First string from an Express 5 query value (string | string[] | ParsedQs). */
+function queryParamToString(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && typeof value[0] === "string") return value[0];
+  return null;
+}
+
+async function handleProjects(req: Request, res: Response): Promise<void> {
+  const key = req.apiKey as ApiKeyContext;
+  const entry = attachUsageLogger(res, key, "/v1/projects");
+  const result = await serviceRest<ProjectRow[]>(
+    "GET",
+    `relay_projects?select=id,name,description,created_at&owner_id=eq.${key.owner_id}&order=created_at.asc`,
+  );
+  if (!result.ok || !Array.isArray(result.data)) {
+    sendOpenAIError(res, entry, 502, "upstream_error", "Failed to list projects.", "api_error");
+    return;
+  }
+  res.json({ object: "list", data: result.data });
+}
+
+async function handleConversations(req: Request, res: Response): Promise<void> {
+  const key = req.apiKey as ApiKeyContext;
+  const entry = attachUsageLogger(res, key, "/v1/conversations");
+  // project_id is REQUIRED — conversations are always listed inside one project.
+  const projectId = queryParamToString(req.query.project_id)?.trim() ?? "";
+  if (!UUID_RE.test(projectId)) {
+    sendOpenAIError(
+      res,
+      entry,
+      400,
+      "invalid_project_id",
+      "A valid 'project_id' query parameter (UUID) is required.",
+    );
+    return;
+  }
+  // 404 (not an empty list) when the project is missing or owned by someone
+  // else — the caller passed a bad reference, not a valid empty project.
+  const project = await serviceRest<{ id: string }[]>(
+    "GET",
+    `relay_projects?select=id&id=eq.${projectId}&owner_id=eq.${key.owner_id}&limit=1`,
+  );
+  if (!project.ok) {
+    sendOpenAIError(res, entry, 502, "upstream_error", "Failed to load the project.", "api_error");
+    return;
+  }
+  if (!Array.isArray(project.data) || project.data.length === 0) {
+    sendOpenAIError(res, entry, 404, "project_not_found", `The project '${projectId}' does not exist.`);
+    return;
+  }
+  const result = await serviceRest<ConversationRow[]>(
+    "GET",
+    `relay_conversations?select=id,project_id,title,mode,participants,group_id,created_at&project_id=eq.${projectId}&owner_id=eq.${key.owner_id}&order=created_at.asc`,
+  );
+  if (!result.ok || !Array.isArray(result.data)) {
+    sendOpenAIError(res, entry, 502, "upstream_error", "Failed to list conversations.", "api_error");
+    return;
+  }
+  res.json({ object: "list", data: result.data });
+}
+
+// ---- GET /v1/openapi.json (public, unauthenticated) ------------------------------
+// Machine-readable source of truth for the /v1 surface — the docs page in the
+// app renders from this. Public by design: it contains no secrets and no
+// per-owner data, so its route sits BEFORE requireApiKey in the router. Keep
+// this const in sync with the handlers above; it lives in this file so drift
+// shows up in review of the same diff.
+
+/** Shared error response for every /v1 operation — one shape, no exceptions.
+ * 429 additionally carries Retry-After (noted per info.description). */
+const ERROR_RESPONSE = {
+  description: "Error — see the Error schema and info.description for codes",
+  content: {
+    "application/json": { schema: { $ref: "#/components/schemas/Error" } },
+  },
+};
+
+const OPENAPI_DOCUMENT = {
+  openapi: "3.1.0",
+  info: {
+    title: "Muse Relay API v1",
+    version: "1.0.0",
+    description:
+      "OpenAI-compatible gateway over Muse Relay. Every model is one configured muse; " +
+      "model ids are name slugs as listed by GET /v1/models (the legacy `muse/<recipient>` " +
+      "form is still accepted as a compatibility alias on the generation endpoints). " +
+      "All endpoints are also mounted under the `/api/v1` alias — same handlers and the " +
+      "same per-key rate-limit bucket. " +
+      "Auth: `Authorization: Bearer sk-relay-…` (Mission Control → API Keys). " +
+      "Errors always use one shape: {\"error\": {\"message\", \"type\", \"code\"}}. " +
+      "Rate limit: 120 req/min/key (in-memory token bucket); authenticated responses carry " +
+      "X-RateLimit-Limit/Remaining/Reset, and a breach returns 429 with Retry-After. " +
+      "Timeouts: chat and images hold the request up to 300s (muse claim ~10-30s + " +
+      "generation 30-180s; relay_messages expire after 30 min) and return 504 result_timeout " +
+      "beyond that; video generation is async (202 + status polling).",
+  },
+  servers: [{ url: "/" }],
+  security: [{ bearerAuth: [] }],
+  components: {
+    securitySchemes: {
+      bearerAuth: {
+        type: "http",
+        scheme: "bearer",
+        description:
+          "Relay API key (`sk-relay-…`), created in Mission Control → API Keys.",
+      },
+    },
+    schemas: {
+      Error: {
+        type: "object",
+        required: ["error"],
+        properties: {
+          error: {
+            type: "object",
+            required: ["message", "type", "code"],
+            properties: {
+              message: { type: "string" },
+              type: {
+                type: "string",
+                enum: ["invalid_request_error", "api_error", "rate_limit_error"],
+              },
+              code: { type: "string" },
+            },
+          },
+        },
+      },
+      Model: {
+        type: "object",
+        required: ["id", "object", "created", "owned_by"],
+        properties: {
+          id: { type: "string", description: "Slug of the muse name." },
+          object: { type: "string", const: "model" },
+          created: { type: "integer", description: "Unix epoch seconds." },
+          owned_by: { type: "string", const: "muse" },
+        },
+      },
+      ModelList: {
+        type: "object",
+        required: ["object", "data"],
+        properties: {
+          object: { type: "string", const: "list" },
+          data: { type: "array", items: { $ref: "#/components/schemas/Model" } },
+        },
+      },
+      ChatCompletionRequest: {
+        type: "object",
+        required: ["model", "messages"],
+        properties: {
+          model: {
+            type: "string",
+            description: "Muse model id from GET /v1/models (slug, or legacy muse/<recipient>).",
+          },
+          messages: {
+            type: "array",
+            items: {
+              type: "object",
+              required: ["role", "content"],
+              properties: {
+                role: { type: "string" },
+                content: {
+                  oneOf: [
+                    { type: "string" },
+                    {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          type: { type: "string" },
+                          text: { type: "string" },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+            description:
+              "The last user message's text becomes the muse prompt (max 4000 chars).",
+          },
+          stream: {
+            type: "boolean",
+            default: false,
+            description:
+              "Emulated: a single SSE chunk with the full content, then `data: [DONE]`.",
+          },
+        },
+      },
+      ChatCompletionResponse: {
+        type: "object",
+        required: ["id", "object", "created", "model", "choices"],
+        properties: {
+          id: { type: "string" },
+          object: { type: "string", const: "chat.completion" },
+          created: { type: "integer" },
+          model: { type: "string" },
+          choices: {
+            type: "array",
+            items: {
+              type: "object",
+              required: ["index", "message", "finish_reason"],
+              properties: {
+                index: { type: "integer" },
+                message: {
+                  type: "object",
+                  required: ["role", "content"],
+                  properties: {
+                    role: { type: "string", const: "assistant" },
+                    content: { type: "string" },
+                  },
+                },
+                finish_reason: { type: "string", const: "stop" },
+              },
+            },
+          },
+          usage: {
+            type: "object",
+            properties: {
+              prompt_tokens: { type: "integer" },
+              completion_tokens: { type: "integer" },
+              total_tokens: { type: "integer" },
+            },
+          },
+        },
+      },
+      ImageGenerationRequest: {
+        type: "object",
+        required: ["model", "prompt"],
+        properties: {
+          model: { type: "string", description: "Muse with cap_image." },
+          prompt: { type: "string", maxLength: 4000 },
+          n: { type: "integer", minimum: 1, maximum: 4, default: 1 },
+          size: {
+            type: "string",
+            enum: ["1024x1024", "1024x1792", "1792x1024", "1024x1536"],
+            default: "1024x1024",
+            description: "Mapped to the muse job's aspect_ratio.",
+          },
+          response_format: {
+            type: "string",
+            enum: ["url", "b64_json"],
+            default: "url",
+          },
+        },
+      },
+      ImageGenerationResponse: {
+        type: "object",
+        required: ["created", "data"],
+        properties: {
+          created: { type: "integer" },
+          data: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                url: { type: "string", description: "Temp Dropbox link (url format)." },
+                b64_json: { type: "string" },
+              },
+            },
+          },
+          notes: { type: "string", description: "Present when some files could not be delivered." },
+        },
+      },
+      VideoGenerationRequest: {
+        type: "object",
+        required: ["model", "prompt"],
+        properties: {
+          model: { type: "string", description: "Muse with cap_video." },
+          prompt: { type: "string", maxLength: 4000 },
+          seconds: { type: "integer", minimum: 5, maximum: 10, default: 8 },
+          size: {
+            type: "string",
+            enum: ["720x1280", "1280x720"],
+            default: "720x1280",
+          },
+        },
+      },
+      VideoGenerationJob: {
+        type: "object",
+        required: ["id", "object", "status", "created_at"],
+        properties: {
+          id: { type: "string", format: "uuid" },
+          object: { type: "string", const: "video.generation" },
+          status: { type: "string", const: "queued" },
+          created_at: { type: "string", format: "date-time" },
+        },
+      },
+      VideoGenerationStatus: {
+        type: "object",
+        required: ["id", "status", "created_at", "result", "error"],
+        properties: {
+          id: { type: "string", format: "uuid" },
+          status: {
+            type: "string",
+            enum: ["queued", "processing", "done", "failed"],
+          },
+          created_at: { type: "string", format: "date-time" },
+          result: {
+            oneOf: [
+              {
+                type: "object",
+                required: ["urls"],
+                properties: {
+                  urls: {
+                    type: "array",
+                    items: { type: "string", description: "Temp Dropbox link." },
+                  },
+                },
+              },
+              { type: "null" },
+            ],
+          },
+          error: { type: ["string", "null"] },
+        },
+      },
+      Project: {
+        type: "object",
+        required: ["id", "name", "description", "created_at"],
+        properties: {
+          id: { type: "string", format: "uuid" },
+          name: { type: "string" },
+          description: { type: "string" },
+          created_at: { type: "string", format: "date-time" },
+        },
+      },
+      ProjectList: {
+        type: "object",
+        required: ["object", "data"],
+        properties: {
+          object: { type: "string", const: "list" },
+          data: { type: "array", items: { $ref: "#/components/schemas/Project" } },
+        },
+      },
+      ConversationParticipant: {
+        type: "object",
+        required: ["kind", "ref", "name"],
+        properties: {
+          kind: { type: "string", enum: ["muse", "openai"] },
+          ref: { type: "string" },
+          name: { type: "string" },
+        },
+      },
+      Conversation: {
+        type: "object",
+        required: ["id", "project_id", "title", "mode", "participants", "group_id", "created_at"],
+        properties: {
+          id: { type: "string", format: "uuid" },
+          project_id: { type: "string", format: "uuid" },
+          title: { type: "string" },
+          mode: {
+            type: "string",
+            enum: ["muse_single", "muse_group", "openai", "mixed"],
+          },
+          participants: {
+            type: "array",
+            items: { $ref: "#/components/schemas/ConversationParticipant" },
+          },
+          group_id: { type: ["string", "null"], format: "uuid" },
+          created_at: { type: "string", format: "date-time" },
+        },
+      },
+      ConversationList: {
+        type: "object",
+        required: ["object", "data"],
+        properties: {
+          object: { type: "string", const: "list" },
+          data: { type: "array", items: { $ref: "#/components/schemas/Conversation" } },
+        },
+      },
+    },
+  },
+  paths: {
+    "/v1/models": {
+      get: {
+        operationId: "listModels",
+        summary: "List configured muses as gateway-standard models",
+        description:
+          "One model per muse owned by the key's owner, ordered created_at asc; id = slug of " +
+          "the muse name (name collisions append `-<4 id chars>` to the later muse).",
+        responses: {
+          "200": {
+            description: "OK",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/ModelList" } },
+            },
+          },
+          default: ERROR_RESPONSE,
+        },
+      },
+    },
+    "/v1/chat/completions": {
+      post: {
+        operationId: "createChatCompletion",
+        summary: "Chat with one muse",
+        description:
+          "Requires a muse with cap_chat. Submits a signed relay job and holds the request up " +
+          "to 300s (504 result_timeout beyond); stream:true is emulated as one SSE chunk + [DONE].",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": { schema: { $ref: "#/components/schemas/ChatCompletionRequest" } },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Chat completion",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/ChatCompletionResponse" } },
+            },
+          },
+          default: ERROR_RESPONSE,
+        },
+      },
+    },
+    "/v1/images/generations": {
+      post: {
+        operationId: "createImageGeneration",
+        summary: "Generate images with one muse",
+        description:
+          "Requires a muse with cap_image. Sync hold up to 300s (504 result_timeout beyond); " +
+          "files are delivered from the muse's Dropbox outputs.",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": { schema: { $ref: "#/components/schemas/ImageGenerationRequest" } },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Image generation result",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/ImageGenerationResponse" } },
+            },
+          },
+          default: ERROR_RESPONSE,
+        },
+      },
+    },
+    "/v1/videos/generations": {
+      post: {
+        operationId: "createVideoGeneration",
+        summary: "Start an async video generation",
+        description:
+          "Requires a muse with cap_video. Returns 202 immediately; poll " +
+          "GET /v1/videos/generations/{id} until done/failed (job expires with relay_messages, 30 min).",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": { schema: { $ref: "#/components/schemas/VideoGenerationRequest" } },
+          },
+        },
+        responses: {
+          "202": {
+            description: "Job queued",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/VideoGenerationJob" } },
+            },
+          },
+          default: ERROR_RESPONSE,
+        },
+      },
+    },
+    "/v1/videos/generations/{id}": {
+      get: {
+        operationId: "getVideoGeneration",
+        summary: "Poll a video generation job",
+        parameters: [
+          {
+            name: "id",
+            in: "path",
+            required: true,
+            schema: { type: "string", format: "uuid" },
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Job status",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/VideoGenerationStatus" } },
+            },
+          },
+          default: ERROR_RESPONSE,
+        },
+      },
+    },
+    "/v1/projects": {
+      get: {
+        operationId: "listProjects",
+        summary: "List the owner's projects",
+        description: "Ordered created_at asc.",
+        responses: {
+          "200": {
+            description: "OK",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/ProjectList" } },
+            },
+          },
+          default: ERROR_RESPONSE,
+        },
+      },
+    },
+    "/v1/conversations": {
+      get: {
+        operationId: "listConversations",
+        summary: "List conversations inside one project",
+        description:
+          "project_id is required. 400 invalid_project_id when missing/malformed; " +
+          "404 project_not_found when the project does not exist or is not owned by the key's owner.",
+        parameters: [
+          {
+            name: "project_id",
+            in: "query",
+            required: true,
+            schema: { type: "string", format: "uuid" },
+          },
+        ],
+        responses: {
+          "200": {
+            description: "OK",
+            content: {
+              "application/json": { schema: { $ref: "#/components/schemas/ConversationList" } },
+            },
+          },
+          default: ERROR_RESPONSE,
+        },
+      },
+    },
+  },
+};
+
 // ---- router + catch-alls --------------------------------------------------------
 
 function handleV1NotFound(_req: Request, res: Response): void {
@@ -1364,9 +1784,17 @@ function handleV1Error(
     .json(buildOpenAIError("Internal server error.", "api_error", "internal_error"));
 }
 
-/** Mounts the OpenAI-compatible /v1 gateway (API key auth + rate limits). */
-export function mountGateway(app: Express): void {
+/**
+ * Builds the /v1 router. GET /openapi.json sits BEFORE auth — the spec is a
+ * public, secret-free document (no usage row either: there is no key to
+ * attribute the request to). Everything after requireApiKey is keyed.
+ */
+function buildGatewayRouter(): Router {
   const v1 = express.Router();
+  v1.get("/openapi.json", (_req, res) => {
+    res.json(OPENAPI_DOCUMENT);
+  });
+
   v1.use(requireApiKey);
   v1.use(rateLimitByKey);
 
@@ -1376,10 +1804,26 @@ export function mountGateway(app: Express): void {
   v1.post("/images/generations", jsonParser, handleImagesGenerations);
   v1.post("/videos/generations", jsonParser, handleVideosGenerations);
   v1.get("/videos/generations/:id", handleVideoStatus);
+  v1.get("/projects", handleProjects);
+  v1.get("/conversations", handleConversations);
 
   v1.use(handleV1NotFound);
   // Router-scoped error handler: JSON parse failures and oversized payloads get
   // the same OpenAI error shape as every other /v1 response.
   v1.use(handleV1Error);
-  app.use("/v1", v1);
+  return v1;
+}
+
+/**
+ * Mounts the OpenAI-compatible muse gateway at /v1 and the /api/v1 alias
+ * (owners coming from the old serve.py's /api/v1 habit). Both mounts share one
+ * router instance — same handlers, and the rate-limit bucket is keyed by API
+ * key id, so a key's budget is shared across the two aliases. Must be called
+ * before the /api 404 catch-all in index.ts.
+ */
+export function mountGateway(app: Express): void {
+  const v1 = buildGatewayRouter();
+  for (const basePath of GATEWAY_MOUNT_PATHS) {
+    app.use(basePath, v1);
+  }
 }
