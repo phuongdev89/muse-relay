@@ -2,12 +2,13 @@ import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
-import { validateDropboxPath } from "./dropbox.js";
+import { copyDropboxFile, validateDropboxPath } from "./dropbox.js";
 import {
   insertMuseJob,
   pollMuseResult,
   readResultOutput,
   resolveMuseModel,
+  type MuseRow,
 } from "./gateway.js";
 import {
   extractCompletionContent,
@@ -15,162 +16,88 @@ import {
   formatOpenAIHttpError,
   normalizeChatCompletionsUrl,
   parseCompletionPayload,
+  type OpenAIAgentRow,
 } from "./openai.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PARAM_KEY_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,39}$/;
-const STEP_ID_RE = /^[A-Za-z0-9_-]{1,20}$/;
 
+const FIXED_TOOL_IDS = new Set(["cinemaflow"]);
 const IMAGE_ASPECT_RATIOS = new Set(["9:16", "16:9", "1:1", "4:5", "3:4"]);
 const VIDEO_ASPECT_RATIOS = new Set(["9:16", "16:9"]);
-const REFERENCE_MODES = new Set(["none", "optional", "required"]);
+const SCENE_ROLES = new Set(["hook", "setup", "body", "reward"]);
 
-const STEP_POLL_TIMEOUT_MS = 300_000;
+const MUSE_JOB_TIMEOUT_MS = 300_000;
 const OPENAI_CHAT_TIMEOUT_MS = 180_000;
-const MAX_RUNS_LIST = 50;
+const MAX_MUSE_RECIPIENTS = 32;
+const MAX_PROMPT_CHARS = 4000;
 
-export interface ToolParam {
-  key: string;
-  label: string;
-  type: "text" | "select";
-  required?: boolean;
-  placeholder?: string;
-  options?: string[];
-  default?: string;
+export interface RrCursors {
+  image: number;
+  video: number;
+  chat: number;
 }
 
-export interface ToolStep {
+export interface ToolProjectSummary {
   id: string;
-  kind: "image" | "video";
-  title: string;
-  prompt_template: string;
-  aspect_ratio: string;
-  count?: number;
-  duration_seconds?: number;
-  reference: "none" | "optional" | "required";
-  from_steps: string[];
-}
-
-export interface ToolDefinition {
+  tool_id: string;
   name: string;
   description: string;
-  params: ToolParam[];
-  steps: ToolStep[];
-}
-
-export interface ToolRecord {
-  id: string;
-  name: string;
-  definition: ToolDefinition;
+  openai_agent_id: string;
+  muse_recipients: string[];
+  topic: string;
+  scene_count: number;
   created_at: string;
   updated_at: string;
 }
 
-export interface ToolRunStepState {
-  step_id: string;
-  kind: "image" | "video";
-  title: string;
-  status: "queued" | "running" | "done" | "failed";
-  message_id: string | null;
-  dropbox_paths: string[];
-  error: string | null;
-}
-
-export interface ToolRunRecord {
+export interface ToolProjectRecord {
   id: string;
   tool_id: string;
-  recipient: string;
-  status: "queued" | "running" | "done" | "failed";
-  error: string | null;
-  params: Record<string, string>;
-  references_by_step: Record<string, string[]>;
-  steps: ToolRunStepState[];
-  created_at: string;
-  updated_at: string;
-}
-
-interface ToolDbRow {
-  id: string;
-  owner_id: string;
   name: string;
-  definition_json: string;
+  description: string;
+  openai_agent_id: string;
+  muse_recipients: string[];
+  state: Record<string, unknown>;
+  rr_cursors: RrCursors;
   created_at: string;
   updated_at: string;
 }
 
-interface ToolRunDbRow {
+export interface CinemaFlowScenePlan {
   id: string;
-  tool_id: string;
+  nameVi: string;
+  role: "hook" | "setup" | "body" | "reward";
+  durationSeconds: number;
+  editorialTrimNotes: string;
+  startPrompt: string;
+  endPrompt: string;
+  videoPrompt: string;
+  scaleAnchorDesc: string;
+  stateChange: string;
+}
+
+export interface CinemaFlowStoryboard {
+  topic: string;
+  category: string;
+  totalDurationSeconds: number;
+  scenes: CinemaFlowScenePlan[];
+  dependencyExplanation: string;
+}
+
+interface ToolProjectDbRow {
+  id: string;
   owner_id: string;
-  recipient: string;
-  status: "queued" | "running" | "done" | "failed";
-  error: string | null;
-  params_json: string;
-  steps_json: string;
+  tool_id: string;
+  name: string;
+  description: string;
+  openai_agent_id: string;
+  muse_recipients_json: string;
+  state_json: string;
+  rr_cursors_json: string;
   created_at: string;
   updated_at: string;
 }
-
-interface StoredRunParams {
-  values: Record<string, string>;
-  references_by_step: Record<string, string[]>;
-}
-
-const TOOL_BUILDER_PROMPT = `Bạn là trợ lý thiết kế Tool AI tạo ảnh và video cho Muse Relay Studio.
-Nhiệm vụ của bạn là trò chuyện bằng tiếng Việt tự nhiên để giúp người dùng thiết kế quy trình tạo ảnh/video (có thể 1 bước hoặc nhiều bước nối tiếp nhau), và khi đã đủ thông tin thì xuất ra định nghĩa tool ở định dạng JSON chuẩn.
-
-### Quy tắc hội thoại
-- Giải thích ngắn gọn, rõ ràng bằng tiếng Việt. Nếu yêu cầu còn thiếu thông tin quan trọng (tỉ lệ khung hình, có cần ảnh tham chiếu không, số bước, phong cách...), bạn có thể hỏi thêm hoặc đề xuất phương án hợp lý rồi xuất luôn JSON.
-- Khi đã sẵn sàng xuất định nghĩa tool, hãy kèm **DUY NHẤT 1 code block** dạng:
-\`\`\`tool
-{ ... }
-\`\`\`
-- JSON bên trong block \`\`\`tool\`\`\` phải hợp lệ tuyệt đối (không có comment, không có trailing comma) và tuân thủ chính xác schema dưới đây.
-
-### Schema JSON bắt buộc
-{
-  "name": "Tên tool (1-100 ký tự)",
-  "description": "Mô tả ngắn (0-500 ký tự)",
-  "params": [
-    {
-      "key": "ten_bien",
-      "label": "Nhãn hiển thị (1-80 ký tự)",
-      "type": "text | select",
-      "required": true,
-      "placeholder": "Gợi ý nhập (tùy chọn)",
-      "options": ["lựa chọn 1", "lựa chọn 2"],
-      "default": "lựa chọn 1"
-    }
-  ],
-  "steps": [
-    {
-      "id": "S1",
-      "kind": "image | video",
-      "title": "Tên bước (1-80 ký tự)",
-      "prompt_template": "Prompt chi tiết (nên viết tiếng Anh cho model ảnh/video) dùng biến {ten_bien}",
-      "aspect_ratio": "1:1",
-      "count": 1,
-      "reference": "none | optional | required",
-      "from_steps": []
-    }
-  ]
-}
-
-### Ràng buộc kỹ thuật bắt buộc
-1. **params** (0..20 phần tử, dùng chung cho tất cả các bước):
-   - \`key\`: chỉ gồm chữ cái Latin, số, gạch dưới, bắt đầu bằng chữ cái hoặc \`_\` (\`/^[a-zA-Z_][a-zA-Z0-9_]{0,39}$/\`), không trùng nhau.
-   - \`label\`: 1..80 ký tự.
-   - \`type\`: \`"text"\` hoặc \`"select"\`. Nếu \`"select"\`, bắt buộc có \`options\` (mảng 1..50 chuỗi khác rỗng). Nếu \`"text"\`, không khai báo \`options\`.
-2. **steps** (1..10 bước):
-   - \`id\`: dạng \`"S1"\`, \`"S2"\`, ... duy nhất.
-   - \`kind\`: \`"image"\` hoặc \`"video"\`.
-   - \`title\`: 1..80 ký tự.
-   - \`prompt_template\`: 1..4000 ký tự. MỌI placeholder \`{key}\` trong \`prompt_template\` PHẢI khớp với một \`param.key\` đã khai báo trong \`params\`. Tuyệt đối không dùng \`{}\` rỗng hoặc \`{key_chua_khai_bao}\`.
-   - Với \`kind: "image"\`: \`aspect_ratio\` chỉ được là \`"9:16"\`, \`"16:9"\`, \`"1:1"\`, \`"4:5"\`, hoặc \`"3:4"\` (mặc định \`"1:1"\`); \`count\` là số nguyên từ \`1\` đến \`4\` (mặc định \`1\`); KHÔNG đặt \`duration_seconds\`.
-   - Với \`kind: "video"\`: \`aspect_ratio\` chỉ được là \`"9:16"\` hoặc \`"16:9"\` (mặc định \`"9:16"\`); \`duration_seconds\` là số nguyên từ \`5\` đến \`10\` (mặc định \`8\`); KHÔNG đặt \`count\`.
-   - \`reference\`: \`"none"\` (không cần người dùng upload ảnh), \`"optional"\` (người dùng có thể upload ảnh mẫu), \`"required"\` (bắt buộc có ảnh tham chiếu).
-   - \`from_steps\`: mảng ID các bước **đứng TRƯỚC** bước hiện tại (DAG — không tự tham chiếu chính mình, không tham chiếu bước sau hoặc ID không tồn tại). Output của các bước trước được tự động truyền làm ảnh tham chiếu (tối đa 4 ảnh với bước image, 2 ảnh với bước video, tính cả ảnh người dùng upload).`;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -182,729 +109,720 @@ function nonEmptyString(value: unknown): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-function validatePromptPlaceholders(
-  template: string,
-  declaredKeys: Set<string>,
-  stepId: string,
-): string | null {
-  const placeholderRe = /\{([^}]*)\}/g;
-  let match: RegExpExecArray | null;
-  while ((match = placeholderRe.exec(template)) !== null) {
-    const key = match[1] ?? "";
-    if (!declaredKeys.has(key)) {
-      return key === ""
-        ? `Step ${stepId} contains malformed empty placeholder {}`
-        : `Step ${stepId} references unknown param placeholder {${key}}`;
-    }
-  }
-  const stripped = template.replace(/\{[^}]*\}/g, "");
-  if (stripped.includes("{") || stripped.includes("}")) {
-    return `Step ${stepId} contains unclosed brace in prompt_template`;
-  }
-  return null;
-}
-
-function sanitizeParam(
-  raw: unknown,
-  index: number,
-  seenKeys: Set<string>,
-): { ok: true; param: ToolParam } | { ok: false; error: string } {
-  if (!isRecord(raw)) {
-    return { ok: false, error: `Param at index ${index} must be an object` };
-  }
-
-  const key = typeof raw.key === "string" ? raw.key.trim() : "";
-  if (!PARAM_KEY_RE.test(key)) {
-    return {
-      ok: false,
-      error: `Param at index ${index} has invalid key "${key}"`,
-    };
-  }
-  if (seenKeys.has(key)) {
-    return { ok: false, error: `Duplicate param key "${key}"` };
-  }
-  seenKeys.add(key);
-
-  const label = typeof raw.label === "string" ? raw.label.trim() : "";
-  if (label.length < 1 || label.length > 80) {
-    return {
-      ok: false,
-      error: `Param "${key}" label must be 1-80 characters`,
-    };
-  }
-
-  if (raw.type !== "text" && raw.type !== "select") {
-    return {
-      ok: false,
-      error: `Param "${key}" type must be "text" or "select"`,
-    };
-  }
-
-  if (raw.required !== undefined && typeof raw.required !== "boolean") {
-    return {
-      ok: false,
-      error: `Param "${key}" required must be a boolean`,
-    };
-  }
-
-  let placeholder: string | undefined;
-  if (raw.placeholder !== undefined && raw.placeholder !== null) {
-    if (typeof raw.placeholder !== "string") {
-      return {
-        ok: false,
-        error: `Param "${key}" placeholder must be a string`,
-      };
-    }
-    const trimmed = raw.placeholder.trim();
-    if (trimmed.length > 200) {
-      return {
-        ok: false,
-        error: `Param "${key}" placeholder must be at most 200 characters`,
-      };
-    }
-    if (trimmed) placeholder = trimmed;
-  }
-
-  let options: string[] | undefined;
-  if (raw.type === "select") {
-    if (
-      !Array.isArray(raw.options) ||
-      raw.options.length < 1 ||
-      raw.options.length > 50
-    ) {
-      return {
-        ok: false,
-        error: `Select param "${key}" options must be an array of 1-50 items`,
-      };
-    }
-    const parsedOptions: string[] = [];
-    for (let j = 0; j < raw.options.length; j++) {
-      const opt = raw.options[j];
-      if (typeof opt !== "string" || !opt.trim()) {
-        return {
-          ok: false,
-          error: `Select param "${key}" option at index ${j} must be a non-empty string`,
-        };
-      }
-      parsedOptions.push(opt.trim());
-    }
-    options = parsedOptions;
-  }
-
-  let defaultVal: string | undefined;
-  if (raw.default !== undefined && raw.default !== null) {
-    if (typeof raw.default !== "string") {
-      return {
-        ok: false,
-        error: `Param "${key}" default must be a string`,
-      };
-    }
-    const trimmed = raw.default.trim();
-    if (trimmed) {
-      if (raw.type === "text" || (options && options.includes(trimmed))) {
-        defaultVal = trimmed;
-      }
-    }
-  }
-
-  const param: ToolParam = {
-    key,
-    label,
-    type: raw.type,
-    ...(raw.required !== undefined ? { required: raw.required } : {}),
-    ...(placeholder !== undefined ? { placeholder } : {}),
-    ...(options !== undefined ? { options } : {}),
-    ...(defaultVal !== undefined ? { default: defaultVal } : {}),
-  };
-
-  return { ok: true, param };
-}
-
-function sanitizeStep(
-  raw: unknown,
-  index: number,
-  seenStepIds: Set<string>,
-  priorStepIds: Set<string>,
-  declaredParamKeys: Set<string>,
-): { ok: true; step: ToolStep } | { ok: false; error: string } {
-  if (!isRecord(raw)) {
-    return { ok: false, error: `Step at index ${index} must be an object` };
-  }
-
-  let id: string;
-  if (
-    raw.id === undefined ||
-    raw.id === null ||
-    (typeof raw.id === "string" && raw.id.trim() === "")
-  ) {
-    id = `S${index + 1}`;
-  } else if (typeof raw.id === "string" && STEP_ID_RE.test(raw.id.trim())) {
-    id = raw.id.trim();
-  } else {
-    return { ok: false, error: `Step at index ${index} has invalid id` };
-  }
-
-  if (seenStepIds.has(id)) {
-    return { ok: false, error: `Duplicate step id "${id}"` };
-  }
-  seenStepIds.add(id);
-
-  if (raw.kind !== "image" && raw.kind !== "video") {
-    return {
-      ok: false,
-      error: `Step "${id}" kind must be "image" or "video"`,
-    };
-  }
-  const kind = raw.kind;
-
-  const title = typeof raw.title === "string" ? raw.title.trim() : "";
-  if (title.length < 1 || title.length > 80) {
-    return {
-      ok: false,
-      error: `Step "${id}" title must be 1-80 characters`,
-    };
-  }
-
-  const promptTemplate =
-    typeof raw.prompt_template === "string" ? raw.prompt_template.trim() : "";
-  if (promptTemplate.length < 1 || promptTemplate.length > 4000) {
-    return {
-      ok: false,
-      error: `Step "${id}" prompt_template must be 1-4000 characters`,
-    };
-  }
-
-  const placeholderError = validatePromptPlaceholders(
-    promptTemplate,
-    declaredParamKeys,
-    id,
-  );
-  if (placeholderError) {
-    return { ok: false, error: placeholderError };
-  }
-
-  const defaultRatio = kind === "image" ? "1:1" : "9:16";
-  let aspectRatio = defaultRatio;
-  if (
-    raw.aspect_ratio !== undefined &&
-    raw.aspect_ratio !== null &&
-    raw.aspect_ratio !== ""
-  ) {
-    if (typeof raw.aspect_ratio !== "string") {
-      return { ok: false, error: `Step "${id}" aspect_ratio must be a string` };
-    }
-    const candidate = raw.aspect_ratio.trim();
-    const allowed =
-      kind === "image" ? IMAGE_ASPECT_RATIOS : VIDEO_ASPECT_RATIOS;
-    if (!allowed.has(candidate)) {
-      return {
-        ok: false,
-        error: `Step "${id}" aspect_ratio "${candidate}" is invalid for ${kind}`,
-      };
-    }
-    aspectRatio = candidate;
-  }
-
-  let count: number | undefined;
-  let durationSeconds: number | undefined;
-
-  if (kind === "image") {
-    if (raw.count === undefined || raw.count === null) {
-      count = 1;
-    } else if (
-      typeof raw.count !== "number" ||
-      !Number.isInteger(raw.count) ||
-      raw.count < 1 ||
-      raw.count > 4
-    ) {
-      return {
-        ok: false,
-        error: `Step "${id}" count must be an integer 1-4`,
-      };
-    } else {
-      count = raw.count;
-    }
-  } else {
-    if (raw.duration_seconds === undefined || raw.duration_seconds === null) {
-      durationSeconds = 8;
-    } else if (
-      typeof raw.duration_seconds !== "number" ||
-      !Number.isInteger(raw.duration_seconds) ||
-      raw.duration_seconds < 5 ||
-      raw.duration_seconds > 10
-    ) {
-      return {
-        ok: false,
-        error: `Step "${id}" duration_seconds must be an integer 5-10`,
-      };
-    } else {
-      durationSeconds = raw.duration_seconds;
-    }
-  }
-
-  let reference: ToolStep["reference"] = "none";
-  if (
-    raw.reference !== undefined &&
-    raw.reference !== null &&
-    raw.reference !== ""
-  ) {
-    if (
-      typeof raw.reference !== "string" ||
-      !REFERENCE_MODES.has(raw.reference)
-    ) {
-      return {
-        ok: false,
-        error: `Step "${id}" reference must be "none", "optional", or "required"`,
-      };
-    }
-    reference = raw.reference as ToolStep["reference"];
-  }
-
-  const fromSteps: string[] = [];
-  if (raw.from_steps !== undefined && raw.from_steps !== null) {
-    if (!Array.isArray(raw.from_steps)) {
-      return { ok: false, error: `Step "${id}" from_steps must be an array` };
-    }
-    const seenRefs = new Set<string>();
-    for (const ref of raw.from_steps) {
-      if (typeof ref !== "string") {
-        return {
-          ok: false,
-          error: `Step "${id}" from_steps entries must be strings`,
-        };
-      }
-      const refId = ref.trim();
-      if (!priorStepIds.has(refId)) {
-        return {
-          ok: false,
-          error: `Step "${id}" from_steps "${refId}" must reference an earlier step`,
-        };
-      }
-      if (!seenRefs.has(refId)) {
-        seenRefs.add(refId);
-        fromSteps.push(refId);
-      }
-    }
-  }
-
-  const step: ToolStep = {
-    id,
-    kind,
-    title,
-    prompt_template: promptTemplate,
-    aspect_ratio: aspectRatio,
-    ...(count !== undefined ? { count } : {}),
-    ...(durationSeconds !== undefined ? { duration_seconds: durationSeconds } : {}),
-    reference,
-    from_steps: fromSteps,
-  };
-
-  return { ok: true, step };
-}
-
-/**
- * Strictly validates and normalizes a ToolDefinition payload (used by CRUD
- * endpoints and the AI builder chat extractor).
- */
-export function sanitizeToolDefinition(
-  raw: unknown,
-): { ok: true; definition: ToolDefinition } | { ok: false; error: string } {
-  if (!isRecord(raw)) {
-    return { ok: false, error: "Tool definition must be an object" };
-  }
-
-  const name = typeof raw.name === "string" ? raw.name.trim() : "";
-  if (name.length < 1 || name.length > 100) {
-    return { ok: false, error: "Tool name must be 1-100 characters" };
-  }
-
-  let description = "";
-  if (raw.description !== undefined && raw.description !== null) {
-    if (typeof raw.description !== "string") {
-      return { ok: false, error: "Tool description must be a string" };
-    }
-    description = raw.description.trim();
-    if (description.length > 500) {
-      return {
-        ok: false,
-        error: "Tool description must be at most 500 characters",
-      };
-    }
-  }
-
-  const rawParams = raw.params === undefined || raw.params === null ? [] : raw.params;
-  if (!Array.isArray(rawParams) || rawParams.length > 20) {
-    return { ok: false, error: "Tool params must be an array of 0-20 items" };
-  }
-
-  const params: ToolParam[] = [];
-  const seenKeys = new Set<string>();
-  for (let i = 0; i < rawParams.length; i++) {
-    const res = sanitizeParam(rawParams[i], i, seenKeys);
-    if (!res.ok) return res;
-    params.push(res.param);
-  }
-
-  if (
-    !Array.isArray(raw.steps) ||
-    raw.steps.length < 1 ||
-    raw.steps.length > 10
-  ) {
-    return { ok: false, error: "Tool steps must be an array of 1-10 items" };
-  }
-
-  const steps: ToolStep[] = [];
-  const seenStepIds = new Set<string>();
-  const priorStepIds = new Set<string>();
-  for (let i = 0; i < raw.steps.length; i++) {
-    const res = sanitizeStep(
-      raw.steps[i],
-      i,
-      seenStepIds,
-      priorStepIds,
-      seenKeys,
-    );
-    if (!res.ok) return res;
-    steps.push(res.step);
-    priorStepIds.add(res.step.id);
-  }
-
-  return {
-    ok: true,
-    definition: {
-      name,
-      description,
-      params,
-      steps,
-    },
-  };
-}
-
-function extractToolDefinitionCandidate(body: unknown): unknown {
-  if (isRecord(body) && "definition" in body && !("steps" in body)) {
-    return body.definition;
-  }
-  return body;
-}
-
-function rowToToolRecord(row: ToolDbRow): ToolRecord {
-  return {
-    id: row.id,
-    name: row.name,
-    definition: JSON.parse(row.definition_json) as ToolDefinition,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-  };
-}
-
-function parseStoredRunParams(raw: string): StoredRunParams {
+function parseJsonObject(raw: string): Record<string, unknown> {
   try {
-    const parsed = JSON.parse(raw) as Partial<StoredRunParams> | null;
-    const values = isRecord(parsed?.values)
-      ? Object.fromEntries(
-          Object.entries(parsed.values).filter(
-            (entry): entry is [string, string] => typeof entry[1] === "string",
-          ),
-        )
-      : {};
-    const refs: Record<string, string[]> = {};
-    if (isRecord(parsed?.references_by_step)) {
-      for (const [k, v] of Object.entries(parsed.references_by_step)) {
-        if (Array.isArray(v)) {
-          refs[k] = v.filter((p): p is string => typeof p === "string");
-        }
-      }
-    }
-    return { values, references_by_step: refs };
+    const parsed: unknown = JSON.parse(raw);
+    return isRecord(parsed) ? parsed : {};
   } catch {
-    return { values: {}, references_by_step: {} };
+    return {};
   }
 }
 
-function parseStoredSteps(raw: string): ToolRunStepState[] {
+function parseMuseRecipients(raw: string): string[] {
   try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as ToolRunStepState[]) : [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string");
   } catch {
     return [];
   }
 }
 
-function rowToToolRunRecord(row: ToolRunDbRow): ToolRunRecord {
-  const stored = parseStoredRunParams(row.params_json);
+function parseRrCursors(raw: string): RrCursors {
+  const obj = parseJsonObject(raw);
+  const toNonNegInt = (val: unknown): number =>
+    typeof val === "number" && Number.isInteger(val) && val >= 0 ? val : 0;
+  return {
+    image: toNonNegInt(obj.image),
+    video: toNonNegInt(obj.video),
+    chat: toNonNegInt(obj.chat),
+  };
+}
+
+function extractSummaryFromState(state: Record<string, unknown>): {
+  topic: string;
+  scene_count: number;
+} {
+  const storyboard = isRecord(state.storyboard) ? state.storyboard : null;
+  const topic =
+    nonEmptyString(state.topic) ??
+    nonEmptyString(state.topicInput) ??
+    (storyboard ? nonEmptyString(storyboard.topic) : undefined) ??
+    "";
+  let sceneCount = 0;
+  if (storyboard && Array.isArray(storyboard.scenes)) {
+    sceneCount = storyboard.scenes.length;
+  } else if (Array.isArray(state.scenes)) {
+    sceneCount = state.scenes.length;
+  } else if (
+    typeof state.sceneCount === "number" &&
+    Number.isInteger(state.sceneCount) &&
+    state.sceneCount >= 0
+  ) {
+    sceneCount = state.sceneCount;
+  }
+  return { topic, scene_count: sceneCount };
+}
+
+function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
   return {
     id: row.id,
     tool_id: row.tool_id,
-    recipient: row.recipient,
-    status: row.status,
-    error: row.error,
-    params: stored.values,
-    references_by_step: stored.references_by_step,
-    steps: parseStoredSteps(row.steps_json),
+    name: row.name,
+    description: row.description,
+    openai_agent_id: row.openai_agent_id,
+    muse_recipients: parseMuseRecipients(row.muse_recipients_json),
+    state: parseJsonObject(row.state_json),
+    rr_cursors: parseRrCursors(row.rr_cursors_json),
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
 }
 
-function fillPromptTemplate(
-  template: string,
-  values: Record<string, string>,
-): string {
-  return template.replace(/\{([^}]*)\}/g, (_, key: string) => values[key] ?? "");
-}
-
-function extractToolFromContent(content: string): ToolDefinition | null {
-  const fenceRe = /```tool\b\s*([\s\S]*?)```/gi;
-  const candidates: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = fenceRe.exec(content)) !== null) {
-    if (match[1]) candidates.push(match[1].trim());
-  }
-  for (let i = candidates.length - 1; i >= 0; i--) {
-    const rawJson = candidates[i];
-    if (!rawJson) continue;
-    try {
-      const parsed: unknown = JSON.parse(rawJson);
-      const sanitized = sanitizeToolDefinition(parsed);
-      if (sanitized.ok) return sanitized.definition;
-    } catch {
-      // ignore invalid JSON fence
-    }
-  }
-  return null;
+function rowToProjectSummary(row: ToolProjectDbRow): ToolProjectSummary {
+  const state = parseJsonObject(row.state_json);
+  const { topic, scene_count } = extractSummaryFromState(state);
+  return {
+    id: row.id,
+    tool_id: row.tool_id,
+    name: row.name,
+    description: row.description,
+    openai_agent_id: row.openai_agent_id,
+    muse_recipients: parseMuseRecipients(row.muse_recipients_json),
+    topic,
+    scene_count,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
 }
 
 // ---- SQLite prepared statements ---------------------------------------------
 
-const selectToolsByOwnerStmt = db.prepare(`
-  SELECT id, owner_id, name, definition_json, created_at, updated_at
-  FROM relay_tools
+const selectProjectsByOwnerStmt = db.prepare(`
+  SELECT id, owner_id, tool_id, name, description, openai_agent_id,
+         muse_recipients_json, state_json, rr_cursors_json, created_at, updated_at
+  FROM relay_tool_projects
   WHERE owner_id = ?
   ORDER BY updated_at DESC, created_at DESC
 `);
 
-const selectToolByIdOwnerStmt = db.prepare(`
-  SELECT id, owner_id, name, definition_json, created_at, updated_at
-  FROM relay_tools
+const selectProjectsByOwnerToolStmt = db.prepare(`
+  SELECT id, owner_id, tool_id, name, description, openai_agent_id,
+         muse_recipients_json, state_json, rr_cursors_json, created_at, updated_at
+  FROM relay_tool_projects
+  WHERE owner_id = ? AND tool_id = ?
+  ORDER BY updated_at DESC, created_at DESC
+`);
+
+const selectProjectByIdOwnerStmt = db.prepare(`
+  SELECT id, owner_id, tool_id, name, description, openai_agent_id,
+         muse_recipients_json, state_json, rr_cursors_json, created_at, updated_at
+  FROM relay_tool_projects
   WHERE id = ? AND owner_id = ?
   LIMIT 1
 `);
 
-const insertToolStmt = db.prepare(`
-  INSERT INTO relay_tools (id, owner_id, name, definition_json, created_at, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?)
+const insertProjectStmt = db.prepare(`
+  INSERT INTO relay_tool_projects
+    (id, owner_id, tool_id, name, description, openai_agent_id,
+     muse_recipients_json, state_json, rr_cursors_json, created_at, updated_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 
-const updateToolStmt = db.prepare(`
-  UPDATE relay_tools
-  SET name = ?, definition_json = ?, updated_at = ?
+const updateProjectStmt = db.prepare(`
+  UPDATE relay_tool_projects
+  SET name = ?, description = ?, openai_agent_id = ?, muse_recipients_json = ?,
+      state_json = ?, updated_at = ?
   WHERE id = ? AND owner_id = ?
 `);
 
-const deleteToolRunsStmt = db.prepare(`
-  DELETE FROM relay_tool_runs WHERE tool_id = ? AND owner_id = ?
+const deleteProjectStmt = db.prepare(`
+  DELETE FROM relay_tool_projects
+  WHERE id = ? AND owner_id = ?
 `);
 
-const deleteToolStmt = db.prepare(`
-  DELETE FROM relay_tools WHERE id = ? AND owner_id = ?
-`);
-
-const deleteToolWithRunsTx = db.transaction((toolId: string, ownerId: string) => {
-  deleteToolRunsStmt.run(toolId, ownerId);
-  return Number(deleteToolStmt.run(toolId, ownerId).changes);
-});
-
-const selectRunsByToolOwnerStmt = db.prepare(`
-  SELECT id, tool_id, owner_id, recipient, status, error, params_json, steps_json, created_at, updated_at
-  FROM relay_tool_runs
-  WHERE tool_id = ? AND owner_id = ?
-  ORDER BY created_at DESC
-  LIMIT ?
-`);
-
-const selectRunByIdToolOwnerStmt = db.prepare(`
-  SELECT id, tool_id, owner_id, recipient, status, error, params_json, steps_json, created_at, updated_at
-  FROM relay_tool_runs
-  WHERE id = ? AND tool_id = ? AND owner_id = ?
+const selectProjectCursorsStmt = db.prepare(`
+  SELECT rr_cursors_json
+  FROM relay_tool_projects
+  WHERE id = ? AND owner_id = ?
   LIMIT 1
 `);
 
-const selectRunByIdStmt = db.prepare(`
-  SELECT id, tool_id, owner_id, recipient, status, error, params_json, steps_json, created_at, updated_at
-  FROM relay_tool_runs
-  WHERE id = ?
-  LIMIT 1
+const updateProjectCursorsStmt = db.prepare(`
+  UPDATE relay_tool_projects
+  SET rr_cursors_json = ?, updated_at = ?
+  WHERE id = ? AND owner_id = ?
 `);
 
-const selectToolByIdStmt = db.prepare(`
-  SELECT id, owner_id, name, definition_json, created_at, updated_at
-  FROM relay_tools
-  WHERE id = ?
-  LIMIT 1
-`);
+/**
+ * Atomically reads the project's round-robin cursor for `kind`, assigns `count`
+ * consecutive capable Muses, and persists the advanced cursor in SQLite.
+ */
+const reserveMuseRoundRobinTx = db.transaction(
+  (
+    projectId: string,
+    ownerId: string,
+    kind: "image" | "video",
+    capable: MuseRow[],
+    count: number,
+  ): MuseRow[] | null => {
+    const row = selectProjectCursorsStmt.get(projectId, ownerId) as
+      | { rr_cursors_json: string }
+      | undefined;
+    if (!row) return null;
 
-const insertRunStmt = db.prepare(`
-  INSERT INTO relay_tool_runs
-    (id, tool_id, owner_id, recipient, status, error, params_json, steps_json, created_at, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-`);
+    const cursors = parseRrCursors(row.rr_cursors_json);
+    const cursor = cursors[kind];
+    const assigned: MuseRow[] = [];
+    for (let i = 0; i < count; i++) {
+      assigned.push(capable[(cursor + i) % capable.length]!);
+    }
+    cursors[kind] = (cursor + count) % capable.length;
 
-const updateRunStateStmt = db.prepare(`
-  UPDATE relay_tool_runs
-  SET status = ?, error = ?, steps_json = ?, updated_at = ?
-  WHERE id = ?
-`);
+    updateProjectCursorsStmt.run(
+      JSON.stringify(cursors),
+      new Date().toISOString(),
+      projectId,
+      ownerId,
+    );
+    return assigned;
+  },
+);
 
-// ---- CRUD handlers ----------------------------------------------------------
+// ---- Shared input validators ------------------------------------------------
 
-function handleListTools(req: Request, res: Response): void {
-  const auth = getOwnerAuth(req);
-  const rows = selectToolsByOwnerStmt.all(auth.userId) as ToolDbRow[];
-  res.json({ tools: rows.map(rowToToolRecord) });
+async function validateOpenAIAgentForOwner(
+  rawAgentId: unknown,
+  jwt: string,
+): Promise<
+  | { ok: true; agentId: string; row: OpenAIAgentRow }
+  | { ok: false; status: number; error: string; message?: string }
+> {
+  const agentId = nonEmptyString(rawAgentId)?.toLowerCase();
+  if (!agentId || !UUID_RE.test(agentId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: "invalid_openai_agent_id",
+      message: "openai_agent_id must be a valid UUID",
+    };
+  }
+  const lookup = await fetchOpenAIAgentById(agentId, jwt);
+  if (lookup.error) {
+    return {
+      ok: false,
+      status: 502,
+      error: "supabase_lookup_failed",
+      message: lookup.error,
+    };
+  }
+  if (!lookup.row) {
+    return {
+      ok: false,
+      status: 404,
+      error: "openai_agent_not_found",
+      message: "OpenAI agent not found for owner",
+    };
+  }
+  return { ok: true, agentId, row: lookup.row };
 }
 
-function handleCreateTool(req: Request, res: Response): void {
+async function validateMuseRecipientsForOwner(
+  rawRecipients: unknown,
+  ownerId: string,
+): Promise<
+  | { ok: true; recipients: string[] }
+  | { ok: false; status: number; error: string; message?: string }
+> {
+  if (
+    !Array.isArray(rawRecipients) ||
+    rawRecipients.length < 1 ||
+    rawRecipients.length > MAX_MUSE_RECIPIENTS
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      error: "invalid_muse_recipients",
+      message: `muse_recipients must be an array of 1-${MAX_MUSE_RECIPIENTS} Muse UUIDs`,
+    };
+  }
+
+  const recipients: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawRecipients) {
+    if (typeof item !== "string" || !UUID_RE.test(item.trim())) {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_muse_recipients",
+        message: "Every muse_recipients entry must be a valid UUID",
+      };
+    }
+    const normalized = item.trim().toLowerCase();
+    if (seen.has(normalized)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "duplicate_muse_recipient",
+        message: `Duplicate Muse recipient: ${normalized}`,
+      };
+    }
+    seen.add(normalized);
+    recipients.push(normalized);
+  }
+
+  const resolved = await Promise.all(
+    recipients.map((rec) => resolveMuseModel(ownerId, rec)),
+  );
+  const missingIndex = resolved.findIndex((m) => m === null);
+  if (missingIndex !== -1) {
+    return {
+      ok: false,
+      status: 404,
+      error: "muse_not_found",
+      message: `Muse recipient not found: ${recipients[missingIndex]}`,
+    };
+  }
+
+  return { ok: true, recipients };
+}
+
+function getOwnedProjectOr404(
+  req: Request,
+  res: Response,
+  ownerId: string,
+): ToolProjectDbRow | null {
+  const projectId = String(req.params.id ?? "").trim();
+  if (!UUID_RE.test(projectId)) {
+    res.status(400).json({ error: "invalid_project_id" });
+    return null;
+  }
+  const row = selectProjectByIdOwnerStmt.get(projectId, ownerId) as
+    | ToolProjectDbRow
+    | undefined;
+  if (!row) {
+    res.status(404).json({ error: "project_not_found" });
+    return null;
+  }
+  return row;
+}
+
+// ---- CinemaFlow storyboard director prompt & parsing ------------------------
+
+function buildCinemaFlowDirectorPrompt(topic: string, sceneCount: number): string {
+  const lastCode = `S${String(sceneCount).padStart(2, "0")}`;
+  return `You are a world-class creative video director and storyboard architect for "CinemaFlow 2026-11-26".
+You plan and design realistic cinematic video sequences for ANY topic, genre, or creative vision (cinematic narratives, commercial ads, culinary mastery, craftsmanship, nature & travel, sci-fi, documentaries, etc.). Create high-quality, realistic visual concepts suitable for live-action or cinematic realism (no tiny/miniature constraints, no cartoon/toy restrictions).
+Strict storyboard structural rules:
+1. Exact scene count: ${sceneCount} scenes (S01 to ${lastCode}).
+2. Hook: Scene 01 must be an attention-grabbing hook (durationSeconds: 5 to 6).
+3. Body scenes: Progressive, coherent storytelling with clear visual transitions from scene to scene.
+4. Reward: Final scene must deliver a satisfying visual payoff, culmination, or climactic result.
+5. Strict continuity: S01 starts the story; each subsequent scene S(n) naturally develops and builds upon the preceding scene S(n-1).
+6. Camera framing: Professional cinematic framing, clean composition with balanced lighting, zero dark vignetting, zero on-screen text/titles/watermarks/logos.
+7. Prompts: Complete, descriptive, vivid English generation prompts optimized for 9:16 portrait.
+8. Model durations: Supported integer seconds clamped strictly between 5 and 10 (5, 6, 7, 8, 9, 10) for Muse video relay compatibility.
+Topic to produce: "${topic}".
+Return ONLY valid JSON matching this structure:
+{
+  "category": "creative",
+  "scenes": [
+    {
+      "id": "S01",
+      "nameVi": "Tên cảnh tiếng Việt ngắn gọn",
+      "role": "hook",
+      "durationSeconds": 5,
+      "editorialTrimNotes": "Ghi chú nhịp điệu và biên tập cảnh",
+      "startPrompt": "Comprehensive descriptive English prompt for start frame...",
+      "endPrompt": "Comprehensive descriptive English prompt for end frame showing clear progression...",
+      "videoPrompt": "Dynamic motion prompt guiding the video generation model...",
+      "scaleAnchorDesc": "Key visual anchor or focal subject establishing spatial continuity",
+      "stateChange": "Mô tả cụ thể sự biến chuyển hành động/trạng thái trong cảnh"
+    }
+  ],
+  "dependencyExplanation": "Giải thích cấu trúc diễn tiến tuần tự của toàn bộ kịch bản..."
+}`;
+}
+
+function stripMarkdownFences(raw: string): string {
+  let cleaned = raw.trim();
+  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(cleaned);
+  if (fenceMatch && fenceMatch[1] !== undefined) {
+    cleaned = fenceMatch[1].trim();
+  }
+  return cleaned;
+}
+
+function normalizeCinemaFlowStoryboard(
+  rawContent: string,
+  topic: string,
+): CinemaFlowStoryboard | null {
+  const cleaned = stripMarkdownFences(rawContent);
+  const parsedRes = parseCompletionPayload(cleaned);
+  if (!parsedRes.ok || !isRecord(parsedRes.value)) {
+    return null;
+  }
+
+  const parsed = parsedRes.value;
+  if (!Array.isArray(parsed.scenes) || parsed.scenes.length === 0) {
+    return null;
+  }
+
+  const rawScenes = parsed.scenes;
+  const scenes: CinemaFlowScenePlan[] = rawScenes.map((entry, idx) => {
+    const s = isRecord(entry) ? entry : {};
+    const defaultRole: CinemaFlowScenePlan["role"] =
+      idx === 0 ? "hook" : idx === rawScenes.length - 1 ? "reward" : "body";
+    const rawRole = typeof s.role === "string" ? s.role.trim() : "";
+    const role = SCENE_ROLES.has(rawRole)
+      ? (rawRole as CinemaFlowScenePlan["role"])
+      : defaultRole;
+
+    const rawDuration = Number(s.durationSeconds);
+    const fallbackDuration = idx === 0 ? 5 : 8;
+    const durationSeconds = Number.isFinite(rawDuration)
+      ? Math.min(10, Math.max(5, Math.round(rawDuration)))
+      : fallbackDuration;
+
+    return {
+      id: `S${String(idx + 1).padStart(2, "0")}`,
+      nameVi: nonEmptyString(s.nameVi) ?? `Cảnh ${idx + 1}`,
+      role,
+      durationSeconds,
+      editorialTrimNotes:
+        nonEmptyString(s.editorialTrimNotes) ?? "Biên tập chuyển động mượt mà.",
+      startPrompt: nonEmptyString(s.startPrompt) ?? "",
+      endPrompt: nonEmptyString(s.endPrompt) ?? "",
+      videoPrompt: nonEmptyString(s.videoPrompt) ?? "",
+      scaleAnchorDesc:
+        nonEmptyString(s.scaleAnchorDesc) ??
+        "Vật thể đo tỉ lệ cùng mặt phẳng nét.",
+      stateChange:
+        nonEmptyString(s.stateChange) ?? "Thay đổi trạng thái vật thể.",
+    };
+  });
+
+  const totalDurationSeconds = scenes.reduce(
+    (sum, scene) => sum + scene.durationSeconds,
+    0,
+  );
+
+  return {
+    topic,
+    category: nonEmptyString(parsed.category) ?? "creative",
+    totalDurationSeconds,
+    scenes,
+    dependencyExplanation:
+      nonEmptyString(parsed.dependencyExplanation) ??
+      "Kịch bản phân cảnh điện ảnh CinemaFlow tuần tự.",
+  };
+}
+
+// ---- Project CRUD handlers --------------------------------------------------
+
+function handleListProjects(req: Request, res: Response): void {
   const auth = getOwnerAuth(req);
-  const candidate = extractToolDefinitionCandidate(req.body);
-  const sanitized = sanitizeToolDefinition(candidate);
-  if (!sanitized.ok) {
+  const rawToolId =
+    typeof req.query.tool_id === "string" ? req.query.tool_id.trim() : "";
+
+  if (rawToolId) {
+    if (!FIXED_TOOL_IDS.has(rawToolId)) {
+      res.status(400).json({ error: "invalid_tool_id" });
+      return;
+    }
+    const rows = selectProjectsByOwnerToolStmt.all(
+      auth.userId,
+      rawToolId,
+    ) as ToolProjectDbRow[];
+    res.json({ projects: rows.map(rowToProjectSummary) });
+    return;
+  }
+
+  const rows = selectProjectsByOwnerStmt.all(auth.userId) as ToolProjectDbRow[];
+  res.json({ projects: rows.map(rowToProjectSummary) });
+}
+
+async function handleCreateProject(req: Request, res: Response): Promise<void> {
+  const auth = getOwnerAuth(req);
+  if (!isRecord(req.body)) {
+    res.status(400).json({ error: "invalid_body" });
+    return;
+  }
+
+  const toolId =
+    typeof req.body.tool_id === "string" ? req.body.tool_id.trim() : "";
+  if (!FIXED_TOOL_IDS.has(toolId)) {
+    res.status(400).json({ error: "invalid_tool_id" });
+    return;
+  }
+
+  const name = typeof req.body.name === "string" ? req.body.name.trim() : "";
+  if (name.length < 1 || name.length > 80) {
+    res.status(400).json({
+      error: "invalid_name",
+      message: "Project name must be 1-80 characters",
+    });
+    return;
+  }
+
+  let description = "";
+  if (req.body.description !== undefined && req.body.description !== null) {
+    if (typeof req.body.description !== "string") {
+      res.status(400).json({ error: "invalid_description" });
+      return;
+    }
+    description = req.body.description.trim();
+    if (description.length > 500) {
+      res.status(400).json({
+        error: "invalid_description",
+        message: "Project description must be at most 500 characters",
+      });
+      return;
+    }
+  }
+
+  const agentCheck = await validateOpenAIAgentForOwner(
+    req.body.openai_agent_id,
+    auth.jwt,
+  );
+  if (!agentCheck.ok) {
     res
-      .status(400)
-      .json({ error: "invalid_tool_definition", message: sanitized.error });
+      .status(agentCheck.status)
+      .json({ error: agentCheck.error, message: agentCheck.message });
+    return;
+  }
+
+  const museCheck = await validateMuseRecipientsForOwner(
+    req.body.muse_recipients,
+    auth.userId,
+  );
+  if (!museCheck.ok) {
+    res
+      .status(museCheck.status)
+      .json({ error: museCheck.error, message: museCheck.message });
     return;
   }
 
   const id = randomUUID();
   const now = new Date().toISOString();
-  const def = sanitized.definition;
-  insertToolStmt.run(
+  const initialRrCursors: RrCursors = { image: 0, video: 0, chat: 0 };
+
+  insertProjectStmt.run(
     id,
     auth.userId,
-    def.name,
-    JSON.stringify(def),
+    toolId,
+    name,
+    description,
+    agentCheck.agentId,
+    JSON.stringify(museCheck.recipients),
+    "{}",
+    JSON.stringify(initialRrCursors),
     now,
     now,
   );
 
   res.status(201).json({
-    tool: {
+    project: {
       id,
-      name: def.name,
-      definition: def,
+      tool_id: toolId,
+      name,
+      description,
+      openai_agent_id: agentCheck.agentId,
+      muse_recipients: museCheck.recipients,
+      state: {},
+      rr_cursors: initialRrCursors,
       created_at: now,
       updated_at: now,
-    } satisfies ToolRecord,
+    } satisfies ToolProjectRecord,
   });
 }
 
-function handleUpdateTool(req: Request, res: Response): void {
+function handleGetProject(req: Request, res: Response): void {
   const auth = getOwnerAuth(req);
-  const toolId = String(req.params.id ?? "").trim();
-  if (!UUID_RE.test(toolId)) {
-    res.status(400).json({ error: "invalid_tool_id" });
+  const row = getOwnedProjectOr404(req, res, auth.userId);
+  if (!row) return;
+  res.json({ project: rowToProjectRecord(row) });
+}
+
+async function handleUpdateProject(req: Request, res: Response): Promise<void> {
+  const auth = getOwnerAuth(req);
+  const existing = getOwnedProjectOr404(req, res, auth.userId);
+  if (!existing) return;
+
+  if (!isRecord(req.body)) {
+    res.status(400).json({ error: "invalid_body" });
     return;
   }
 
-  const existing = selectToolByIdOwnerStmt.get(toolId, auth.userId) as
-    | ToolDbRow
-    | undefined;
-  if (!existing) {
-    res.status(404).json({ error: "tool_not_found" });
-    return;
+  let nextName = existing.name;
+  if (req.body.name !== undefined) {
+    if (typeof req.body.name !== "string") {
+      res.status(400).json({ error: "invalid_name" });
+      return;
+    }
+    const trimmed = req.body.name.trim();
+    if (trimmed.length < 1 || trimmed.length > 80) {
+      res.status(400).json({
+        error: "invalid_name",
+        message: "Project name must be 1-80 characters",
+      });
+      return;
+    }
+    nextName = trimmed;
   }
 
-  const candidate = extractToolDefinitionCandidate(req.body);
-  const sanitized = sanitizeToolDefinition(candidate);
-  if (!sanitized.ok) {
-    res
-      .status(400)
-      .json({ error: "invalid_tool_definition", message: sanitized.error });
-    return;
+  let nextDescription = existing.description;
+  if (req.body.description !== undefined) {
+    if (req.body.description === null) {
+      nextDescription = "";
+    } else if (typeof req.body.description === "string") {
+      const trimmed = req.body.description.trim();
+      if (trimmed.length > 500) {
+        res.status(400).json({
+          error: "invalid_description",
+          message: "Project description must be at most 500 characters",
+        });
+        return;
+      }
+      nextDescription = trimmed;
+    } else {
+      res.status(400).json({ error: "invalid_description" });
+      return;
+    }
+  }
+
+  let nextAgentId = existing.openai_agent_id;
+  if (req.body.openai_agent_id !== undefined) {
+    const agentCheck = await validateOpenAIAgentForOwner(
+      req.body.openai_agent_id,
+      auth.jwt,
+    );
+    if (!agentCheck.ok) {
+      res
+        .status(agentCheck.status)
+        .json({ error: agentCheck.error, message: agentCheck.message });
+      return;
+    }
+    nextAgentId = agentCheck.agentId;
+  }
+
+  let nextRecipientsJson = existing.muse_recipients_json;
+  if (req.body.muse_recipients !== undefined) {
+    const museCheck = await validateMuseRecipientsForOwner(
+      req.body.muse_recipients,
+      auth.userId,
+    );
+    if (!museCheck.ok) {
+      res
+        .status(museCheck.status)
+        .json({ error: museCheck.error, message: museCheck.message });
+      return;
+    }
+    nextRecipientsJson = JSON.stringify(museCheck.recipients);
+  }
+
+  let nextStateJson = existing.state_json;
+  if (req.body.state !== undefined) {
+    if (!isRecord(req.body.state)) {
+      res.status(400).json({
+        error: "invalid_state",
+        message: "state must be a JSON object",
+      });
+      return;
+    }
+    nextStateJson = JSON.stringify(req.body.state);
   }
 
   const now = new Date().toISOString();
-  const def = sanitized.definition;
-  updateToolStmt.run(def.name, JSON.stringify(def), now, toolId, auth.userId);
+  updateProjectStmt.run(
+    nextName,
+    nextDescription,
+    nextAgentId,
+    nextRecipientsJson,
+    nextStateJson,
+    now,
+    existing.id,
+    auth.userId,
+  );
 
-  res.json({
-    tool: {
-      id: existing.id,
-      name: def.name,
-      definition: def,
-      created_at: existing.created_at,
-      updated_at: now,
-    } satisfies ToolRecord,
-  });
+  const updated = selectProjectByIdOwnerStmt.get(existing.id, auth.userId) as
+    | ToolProjectDbRow
+    | undefined;
+  if (!updated) {
+    res.status(404).json({ error: "project_not_found" });
+    return;
+  }
+  res.json({ project: rowToProjectRecord(updated) });
 }
 
-function handleDeleteTool(req: Request, res: Response): void {
+function handleDeleteProject(req: Request, res: Response): void {
   const auth = getOwnerAuth(req);
-  const toolId = String(req.params.id ?? "").trim();
-  if (!UUID_RE.test(toolId)) {
-    res.status(400).json({ error: "invalid_tool_id" });
+  const projectId = String(req.params.id ?? "").trim();
+  if (!UUID_RE.test(projectId)) {
+    res.status(400).json({ error: "invalid_project_id" });
     return;
   }
-
-  const changes = deleteToolWithRunsTx(toolId, auth.userId);
-  if (changes === 0) {
-    res.status(404).json({ error: "tool_not_found" });
+  const info = deleteProjectStmt.run(projectId, auth.userId);
+  if (Number(info.changes) === 0) {
+    res.status(404).json({ error: "project_not_found" });
     return;
   }
-
   res.json({ ok: true });
 }
 
-// ---- Builder chat handler ---------------------------------------------------
+// ---- CinemaFlow storyboard generation ---------------------------------------
 
-interface BuilderMessage {
-  role: "user" | "assistant";
-  content: string;
-}
-
-function parseBuilderMessages(raw: unknown): BuilderMessage[] | null {
-  if (!Array.isArray(raw) || raw.length === 0) return null;
-  const out: BuilderMessage[] = [];
-  for (const item of raw) {
-    if (!isRecord(item)) return null;
-    if (item.role !== "user" && item.role !== "assistant") return null;
-    if (typeof item.content !== "string") return null;
-    out.push({ role: item.role, content: item.content });
-  }
-  return out;
-}
-
-async function handleToolsChat(req: Request, res: Response): Promise<void> {
-  const body = (req.body ?? {}) as {
-    agent_id?: unknown;
-    messages?: unknown;
-  };
-
-  const agentId = nonEmptyString(body.agent_id);
-  if (!agentId || !UUID_RE.test(agentId)) {
-    res.status(400).json({ error: "invalid_agent_id" });
-    return;
-  }
-
-  const messages = parseBuilderMessages(body.messages);
-  if (!messages) {
-    res.status(400).json({ error: "invalid_messages" });
-    return;
-  }
-
+async function handleProjectStoryboard(
+  req: Request,
+  res: Response,
+): Promise<void> {
   const auth = getOwnerAuth(req);
-  const lookup = await fetchOpenAIAgentById(agentId, auth.jwt);
+  const project = getOwnedProjectOr404(req, res, auth.userId);
+  if (!project) return;
+
+  if (!isRecord(req.body)) {
+    res.status(400).json({ error: "invalid_body" });
+    return;
+  }
+
+  const topic = nonEmptyString(req.body.topic);
+  if (!topic || topic.length > 2000) {
+    res.status(400).json({
+      error: "invalid_topic",
+      message: "topic must be a non-empty string (1-2000 chars)",
+    });
+    return;
+  }
+
+  const sceneCount = req.body.scene_count;
+  if (
+    typeof sceneCount !== "number" ||
+    !Number.isInteger(sceneCount) ||
+    sceneCount < 4 ||
+    sceneCount > 25
+  ) {
+    res.status(400).json({
+      error: "invalid_scene_count",
+      message: "scene_count must be an integer between 4 and 25",
+    });
+    return;
+  }
+
+  const lookup = await fetchOpenAIAgentById(project.openai_agent_id, auth.jwt);
   if (lookup.error) {
     res.status(502).json({ error: "supabase_lookup_failed" });
     return;
   }
   if (!lookup.row) {
-    res.status(404).json({ error: "agent_not_found" });
+    res.status(404).json({ error: "openai_agent_not_found" });
     return;
   }
 
   const baseUrl = nonEmptyString(lookup.row.base_url);
   const model = nonEmptyString(lookup.row.model);
   const apiKey = nonEmptyString(lookup.row.api_key);
+  const agentName = nonEmptyString(lookup.row.name) ?? model ?? "OpenAI Agent";
+
   if (!baseUrl || !model || !apiKey) {
     res.status(400).json({ error: "incomplete_agent_config" });
     return;
@@ -916,10 +834,9 @@ async function handleToolsChat(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  const finalMessages = [
-    { role: "system" as const, content: TOOL_BUILDER_PROMPT },
-    ...messages,
-  ];
+  const systemPrompt =
+    "You are an expert creative video director and storyboard designer for CinemaFlow 2026-11-26. Output strictly valid JSON without markdown fences.";
+  const userPrompt = buildCinemaFlowDirectorPrompt(topic, sceneCount);
 
   try {
     const upstream = await fetch(targetUrl, {
@@ -930,7 +847,10 @@ async function handleToolsChat(req: Request, res: Response): Promise<void> {
       },
       body: JSON.stringify({
         model,
-        messages: finalMessages,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
         stream: false,
       }),
       signal: AbortSignal.timeout(OPENAI_CHAT_TIMEOUT_MS),
@@ -939,50 +859,56 @@ async function handleToolsChat(req: Request, res: Response): Promise<void> {
     const rawText = await upstream.text();
     if (!upstream.ok) {
       res.status(502).json({
-        content: null,
-        tool: null,
-        error: formatOpenAIHttpError(upstream.status, rawText),
+        error: "openai_upstream_failed",
+        message: formatOpenAIHttpError(upstream.status, rawText),
       });
       return;
     }
 
-    const parsedResult = parseCompletionPayload(rawText);
-    if (!parsedResult.ok) {
-      const snippet = rawText.trim().slice(0, 120);
+    const parsedPayload = parseCompletionPayload(rawText);
+    if (!parsedPayload.ok) {
+      const snippet = rawText.trim().slice(0, 160);
       res.status(502).json({
-        content: null,
-        tool: null,
-        error: snippet
+        error: "invalid_openai_response",
+        message: snippet
           ? `invalid_json_response: ${snippet}`
           : "invalid_json_response",
       });
       return;
     }
 
-    const content = extractCompletionContent(parsedResult.value);
+    const content = extractCompletionContent(parsedPayload.value);
     if (!content.trim()) {
-      res
-        .status(502)
-        .json({ content: null, tool: null, error: "empty_reply" });
+      res.status(502).json({
+        error: "empty_openai_reply",
+        message: "OpenAI agent returned an empty reply",
+      });
       return;
     }
 
-    const tool = extractToolFromContent(content);
-    res.json({ content, tool });
+    const storyboard = normalizeCinemaFlowStoryboard(content, topic);
+    if (!storyboard) {
+      res.status(502).json({
+        error: "invalid_storyboard_json",
+        message: "OpenAI agent did not return valid storyboard JSON with scenes",
+      });
+      return;
+    }
+
+    res.json({ storyboard, agent_name: agentName });
   } catch (err) {
     const isTimeout =
       err instanceof Error &&
       (err.name === "TimeoutError" || err.name === "AbortError");
     if (isTimeout) {
       console.error(
-        `tools chat timeout after 180s: host=${new URL(targetUrl).host} model=${model}`,
+        `storyboard timeout after 180s: host=${new URL(targetUrl).host} model=${model}`,
       );
     }
     res.status(502).json({
-      content: null,
-      tool: null,
-      error: isTimeout
-        ? "timeout_180s"
+      error: isTimeout ? "timeout_180s" : "upstream_request_failed",
+      message: isTimeout
+        ? "OpenAI storyboard request timed out after 180s"
         : err instanceof Error
           ? err.message
           : "upstream_request_failed",
@@ -990,496 +916,408 @@ async function handleToolsChat(req: Request, res: Response): Promise<void> {
   }
 }
 
-// ---- Fire-and-forget sequential executor ------------------------------------
+// ---- Muse Round-Robin Generation & Cross-Muse Reference Copy ----------------
 
-async function executeToolRun(runId: string): Promise<void> {
-  const initialRun = selectRunByIdStmt.get(runId) as ToolRunDbRow | undefined;
-  if (!initialRun) return;
-
-  const toolRow = selectToolByIdStmt.get(initialRun.tool_id) as
-    | ToolDbRow
-    | undefined;
-  if (!toolRow) {
-    updateRunStateStmt.run(
-      "failed",
-      "tool_not_found",
-      initialRun.steps_json,
-      new Date().toISOString(),
-      runId,
-    );
-    return;
+function buildCrossMuseRefDestPath(
+  targetDropboxRoot: string,
+  projectId: string,
+  jobIndex: number,
+  refIndex: number,
+  sourcePath: string,
+): string {
+  const normalizedRoot = targetDropboxRoot.trim().replace(/\/+$/, "");
+  const rawBase = sourcePath.slice(sourcePath.lastIndexOf("/") + 1) || "ref.png";
+  const prefix = `${normalizedRoot}/tool-${projectId}/refs/${Date.now()}_${jobIndex}_${refIndex}_`;
+  const maxBaseLen = Math.max(8, 512 - prefix.length);
+  let safeBase = rawBase;
+  if (safeBase.length > maxBaseLen) {
+    const dot = safeBase.lastIndexOf(".");
+    if (dot > 0 && safeBase.length - dot <= 16) {
+      const ext = safeBase.slice(dot);
+      safeBase = `${safeBase.slice(0, Math.max(1, maxBaseLen - ext.length))}${ext}`;
+    } else {
+      safeBase = safeBase.slice(0, maxBaseLen);
+    }
   }
+  return `${prefix}${safeBase}`;
+}
 
-  let definition: ToolDefinition;
-  try {
-    definition = JSON.parse(toolRow.definition_json) as ToolDefinition;
-  } catch {
-    updateRunStateStmt.run(
-      "failed",
-      "invalid_tool_definition",
-      initialRun.steps_json,
-      new Date().toISOString(),
-      runId,
-    );
-    return;
+async function resolveRefsForTargetMuse(
+  refPaths: string[],
+  targetMuse: MuseRow,
+  projectId: string,
+  jobIndex: number,
+): Promise<string[]> {
+  if (refPaths.length === 0) return [];
+  const rootWithSlash = `${targetMuse.dropbox_root.trim().replace(/\/+$/, "")}/`.toLowerCase();
+  const resolved: string[] = [];
+  for (let i = 0; i < refPaths.length; i++) {
+    const src = refPaths[i]!;
+    if (src.toLowerCase().startsWith(rootWithSlash)) {
+      resolved.push(src);
+    } else {
+      const dest = buildCrossMuseRefDestPath(
+        targetMuse.dropbox_root,
+        projectId,
+        jobIndex,
+        i,
+        src,
+      );
+      resolved.push(await copyDropboxFile(src, dest));
+    }
   }
+  return resolved;
+}
 
-  const storedParams = parseStoredRunParams(initialRun.params_json);
-  const stepsState = parseStoredSteps(initialRun.steps_json);
+interface GenerateJobResult {
+  index: number;
+  recipient: string;
+  muse_name: string;
+  dropbox_paths: string[];
+  error: string | null;
+}
 
-  const persist = (
-    status: ToolRunDbRow["status"],
-    error: string | null,
-  ): void => {
-    updateRunStateStmt.run(
-      status,
-      error,
-      JSON.stringify(stepsState),
-      new Date().toISOString(),
-      runId,
-    );
-  };
-
-  const failRun = (stepState: ToolRunStepState | undefined, err: string): void => {
-    if (stepState) {
-      stepState.status = "failed";
-      stepState.error = err;
-    }
-    persist("failed", err);
-  };
+async function runSingleMuseGenerationJob(opts: {
+  ownerId: string;
+  projectId: string;
+  jobIndex: number;
+  jobCount: number;
+  kind: "image" | "video";
+  prompt: string;
+  aspectRatio: string;
+  durationSeconds: number;
+  refPaths: string[];
+  targetMuse: MuseRow;
+}): Promise<GenerateJobResult> {
+  const {
+    ownerId,
+    projectId,
+    jobIndex,
+    jobCount,
+    kind,
+    prompt,
+    aspectRatio,
+    durationSeconds,
+    refPaths,
+    targetMuse,
+  } = opts;
 
   try {
-    persist("running", null);
+    const resolvedRefs = await resolveRefsForTargetMuse(
+      refPaths,
+      targetMuse,
+      projectId,
+      jobIndex,
+    );
 
-    for (let i = 0; i < definition.steps.length; i++) {
-      // Abort quietly if the run or tool was deleted mid-flight.
-      if (!selectRunByIdStmt.get(runId)) return;
+    const suffix =
+      kind === "image" && jobCount > 1
+        ? ` (shot angle variation ${jobIndex + 1})`
+        : "";
+    const jobPrompt = suffix
+      ? `${prompt.slice(0, Math.max(0, MAX_PROMPT_CHARS - suffix.length))}${suffix}`
+      : prompt;
 
-      const step = definition.steps[i]!;
-      const stepState =
-        stepsState.find((s) => s.step_id === step.id) ?? stepsState[i];
-      if (!stepState) {
-        failRun(undefined, `missing_step_state:${step.id}`);
-        return;
-      }
+    const jobParams: Record<string, unknown> =
+      kind === "image"
+        ? {
+            prompt: jobPrompt,
+            aspect_ratio: aspectRatio,
+            count: 1,
+            ...(resolvedRefs.length > 0
+              ? { reference_dropbox_paths: resolvedRefs }
+              : {}),
+          }
+        : {
+            prompt: jobPrompt,
+            aspect_ratio: aspectRatio,
+            duration_seconds: durationSeconds,
+            ...(resolvedRefs.length > 0
+              ? { reference_dropbox_paths: resolvedRefs }
+              : {}),
+          };
 
-      if (stepState.status === "done") {
-        continue;
-      }
-
-      stepState.status = "running";
-      stepState.error = null;
-      persist("running", null);
-
-      const collectedRefs: string[] = [];
-      for (const priorId of step.from_steps) {
-        const priorState = stepsState.find((s) => s.step_id === priorId);
-        if (priorState?.status === "done") {
-          collectedRefs.push(...priorState.dropbox_paths);
-        }
-      }
-      const userRefs = storedParams.references_by_step[step.id] ?? [];
-      collectedRefs.push(...userRefs);
-
-      const maxRefs = step.kind === "image" ? 4 : 2;
-      const refs = [...new Set(collectedRefs)].slice(0, maxRefs);
-
-      if (step.reference === "required" && refs.length === 0) {
-        failRun(stepState, "missing_required_reference");
-        return;
-      }
-
-      const filledPrompt = fillPromptTemplate(
-        step.prompt_template,
-        storedParams.values,
-      ).trim();
-      if (filledPrompt.length < 1 || filledPrompt.length > 4000) {
-        failRun(stepState, "invalid_filled_prompt");
-        return;
-      }
-
-      const jobParams: Record<string, unknown> =
-        step.kind === "image"
-          ? {
-              prompt: filledPrompt,
-              aspect_ratio: step.aspect_ratio,
-              count: step.count ?? 1,
-              ...(refs.length > 0 ? { reference_dropbox_paths: refs } : {}),
-            }
-          : {
-              prompt: filledPrompt,
-              aspect_ratio: step.aspect_ratio,
-              duration_seconds: step.duration_seconds ?? 8,
-              ...(refs.length > 0 ? { reference_dropbox_paths: refs } : {}),
-            };
-
-      const job = await insertMuseJob({
-        ownerId: initialRun.owner_id,
-        recipient: initialRun.recipient,
-        action: step.kind,
-        params: jobParams,
-      });
-
-      if (!job) {
-        failRun(stepState, "muse_job_insert_failed");
-        return;
-      }
-
-      stepState.message_id = job.id;
-      persist("running", null);
-
-      const outcome = await pollMuseResult(job.id, STEP_POLL_TIMEOUT_MS);
-
-      if (!selectRunByIdStmt.get(runId)) return;
-
-      if (outcome.kind === "timeout") {
-        failRun(stepState, "step_timeout_300s");
-        return;
-      }
-      if (outcome.kind === "failed") {
-        failRun(stepState, outcome.error);
-        return;
-      }
-
-      const output = readResultOutput(outcome.output);
-      stepState.dropbox_paths = output.paths;
-      stepState.status = "done";
-      stepState.error = null;
-      persist("running", null);
+    const job = await insertMuseJob({
+      ownerId,
+      recipient: targetMuse.recipient,
+      action: kind,
+      params: jobParams,
+    });
+    if (!job) {
+      return {
+        index: jobIndex,
+        recipient: targetMuse.recipient,
+        muse_name: targetMuse.name,
+        dropbox_paths: [],
+        error: "muse_job_insert_failed",
+      };
     }
 
-    if (selectRunByIdStmt.get(runId)) {
-      persist("done", null);
+    const outcome = await pollMuseResult(job.id, MUSE_JOB_TIMEOUT_MS);
+    if (outcome.kind === "timeout") {
+      return {
+        index: jobIndex,
+        recipient: targetMuse.recipient,
+        muse_name: targetMuse.name,
+        dropbox_paths: [],
+        error: "job_timeout_300s",
+      };
     }
+    if (outcome.kind === "failed") {
+      return {
+        index: jobIndex,
+        recipient: targetMuse.recipient,
+        muse_name: targetMuse.name,
+        dropbox_paths: [],
+        error: outcome.error,
+      };
+    }
+
+    const output = readResultOutput(outcome.output);
+    return {
+      index: jobIndex,
+      recipient: targetMuse.recipient,
+      muse_name: targetMuse.name,
+      dropbox_paths: output.paths,
+      error: null,
+    };
   } catch (err) {
-    const message =
-      err instanceof Error && err.message ? err.message : "tool_run_failed";
-    const runningStep = stepsState.find((s) => s.status === "running");
-    if (selectRunByIdStmt.get(runId)) {
-      failRun(runningStep, message);
-    }
+    return {
+      index: jobIndex,
+      recipient: targetMuse.recipient,
+      muse_name: targetMuse.name,
+      dropbox_paths: [],
+      error:
+        err instanceof Error && err.message
+          ? err.message
+          : "muse_generation_failed",
+    };
   }
 }
 
-// ---- Runs & Execution handlers ----------------------------------------------
-
-function handleListToolRuns(req: Request, res: Response): void {
+async function handleProjectGenerate(
+  req: Request,
+  res: Response,
+): Promise<void> {
   const auth = getOwnerAuth(req);
-  const toolId = String(req.params.id ?? "").trim();
-  if (!UUID_RE.test(toolId)) {
-    res.status(400).json({ error: "invalid_tool_id" });
+  const project = getOwnedProjectOr404(req, res, auth.userId);
+  if (!project) return;
+
+  if (!isRecord(req.body)) {
+    res.status(400).json({ error: "invalid_body" });
     return;
   }
 
-  const tool = selectToolByIdOwnerStmt.get(toolId, auth.userId) as
-    | ToolDbRow
-    | undefined;
-  if (!tool) {
-    res.status(404).json({ error: "tool_not_found" });
-    return;
-  }
-
-  const rows = selectRunsByToolOwnerStmt.all(
-    toolId,
-    auth.userId,
-    MAX_RUNS_LIST,
-  ) as ToolRunDbRow[];
-  res.json({ runs: rows.map(rowToToolRunRecord) });
-}
-
-async function handleRunTool(req: Request, res: Response): Promise<void> {
-  const auth = getOwnerAuth(req);
-  const toolId = String(req.params.id ?? "").trim();
-  if (!UUID_RE.test(toolId)) {
-    res.status(400).json({ error: "invalid_tool_id" });
-    return;
-  }
-
-  const toolRow = selectToolByIdOwnerStmt.get(toolId, auth.userId) as
-    | ToolDbRow
-    | undefined;
-  if (!toolRow) {
-    res.status(404).json({ error: "tool_not_found" });
-    return;
-  }
-
-  const definition = JSON.parse(toolRow.definition_json) as ToolDefinition;
-  const body = (req.body ?? {}) as {
-    values?: unknown;
-    recipient?: unknown;
-    references_by_step?: unknown;
-  };
-
-  const recipient = nonEmptyString(body.recipient);
-  if (!recipient) {
-    res.status(400).json({ error: "invalid_recipient" });
-    return;
-  }
-
-  const muse = await resolveMuseModel(auth.userId, recipient);
-  if (!muse) {
-    res.status(404).json({ error: "muse_not_found" });
-    return;
-  }
-
-  const needsImage = definition.steps.some((s) => s.kind === "image");
-  const needsVideo = definition.steps.some((s) => s.kind === "video");
-  if (needsImage && !muse.cap_image) {
+  const kind = req.body.kind;
+  if (kind !== "image" && kind !== "video") {
     res.status(400).json({
-      error: "muse_missing_capability",
-      message: "Selected muse does not support image generation",
-    });
-    return;
-  }
-  if (needsVideo && !muse.cap_video) {
-    res.status(400).json({
-      error: "muse_missing_capability",
-      message: "Selected muse does not support video generation",
+      error: "invalid_kind",
+      message: 'kind must be "image" or "video"',
     });
     return;
   }
 
-  let rawValues: Record<string, unknown> = {};
-  if (body.values !== undefined && body.values !== null) {
-    if (!isRecord(body.values)) {
-      res.status(400).json({ error: "invalid_values" });
+  const prompt = typeof req.body.prompt === "string" ? req.body.prompt.trim() : "";
+  if (prompt.length < 1 || prompt.length > MAX_PROMPT_CHARS) {
+    res.status(400).json({
+      error: "invalid_prompt",
+      message: `prompt must be 1-${MAX_PROMPT_CHARS} characters`,
+    });
+    return;
+  }
+
+  let aspectRatio = "9:16";
+  if (
+    req.body.aspect_ratio !== undefined &&
+    req.body.aspect_ratio !== null &&
+    req.body.aspect_ratio !== ""
+  ) {
+    if (typeof req.body.aspect_ratio !== "string") {
+      res.status(400).json({ error: "invalid_aspect_ratio" });
       return;
     }
-    rawValues = body.values;
+    const candidate = req.body.aspect_ratio.trim();
+    const allowed =
+      kind === "image" ? IMAGE_ASPECT_RATIOS : VIDEO_ASPECT_RATIOS;
+    if (!allowed.has(candidate)) {
+      res.status(400).json({
+        error: "invalid_aspect_ratio",
+        message: `aspect_ratio "${candidate}" is not supported for ${kind}`,
+      });
+      return;
+    }
+    aspectRatio = candidate;
   }
 
-  const normalizedValues: Record<string, string> = {};
-  for (const param of definition.params) {
-    const rawVal = rawValues[param.key];
+  let count = 1;
+  if (req.body.count !== undefined && req.body.count !== null) {
     if (
-      rawVal !== undefined &&
-      rawVal !== null &&
-      typeof rawVal !== "string"
+      typeof req.body.count !== "number" ||
+      !Number.isInteger(req.body.count) ||
+      (kind === "image"
+        ? req.body.count < 1 || req.body.count > 4
+        : req.body.count !== 1)
     ) {
       res.status(400).json({
-        error: "invalid_param_value",
-        message: `Param "${param.key}" must be a string`,
+        error: "invalid_count",
+        message:
+          kind === "image"
+            ? "count must be an integer 1-4 for image"
+            : "count must be 1 for video",
       });
       return;
     }
-
-    if (param.required) {
-      const trimmed = typeof rawVal === "string" ? rawVal.trim() : "";
-      if (!trimmed) {
-        res.status(400).json({
-          error: "missing_required_param",
-          message: `Missing required param "${param.key}"`,
-        });
-        return;
-      }
-      normalizedValues[param.key] = trimmed;
-    } else {
-      const provided = typeof rawVal === "string" ? rawVal.trim() : "";
-      normalizedValues[param.key] = provided || param.default || "";
-    }
+    count = req.body.count;
   }
 
-  for (const step of definition.steps) {
-    const filled = fillPromptTemplate(
-      step.prompt_template,
-      normalizedValues,
-    ).trim();
-    if (filled.length < 1 || filled.length > 4000) {
-      res.status(400).json({
-        error: "invalid_filled_prompt",
-        message: `Step "${step.id}" prompt must be 1-4000 characters after filling`,
-      });
-      return;
-    }
-  }
-
-  const stepById = new Map(definition.steps.map((s) => [s.id, s]));
-  const normalizedRefs: Record<string, string[]> = {};
-
+  let durationSeconds = 8;
   if (
-    body.references_by_step !== undefined &&
-    body.references_by_step !== null
+    kind === "video" &&
+    req.body.duration_seconds !== undefined &&
+    req.body.duration_seconds !== null
   ) {
-    if (!isRecord(body.references_by_step)) {
-      res.status(400).json({ error: "invalid_references" });
+    if (
+      typeof req.body.duration_seconds !== "number" ||
+      !Number.isInteger(req.body.duration_seconds) ||
+      req.body.duration_seconds < 5 ||
+      req.body.duration_seconds > 10
+    ) {
+      res.status(400).json({
+        error: "invalid_duration_seconds",
+        message: "duration_seconds must be an integer 5-10",
+      });
       return;
     }
+    durationSeconds = req.body.duration_seconds;
+  }
 
-    for (const [stepId, rawPaths] of Object.entries(body.references_by_step)) {
-      const step = stepById.get(stepId);
-      if (!step) {
+  const maxRefs = kind === "image" ? 4 : 2;
+  const referencePaths: string[] = [];
+  if (
+    req.body.reference_dropbox_paths !== undefined &&
+    req.body.reference_dropbox_paths !== null
+  ) {
+    if (!Array.isArray(req.body.reference_dropbox_paths)) {
+      res.status(400).json({ error: "invalid_reference_dropbox_paths" });
+      return;
+    }
+    if (req.body.reference_dropbox_paths.length > maxRefs) {
+      res.status(400).json({
+        error: "too_many_references",
+        message: `${kind} accepts at most ${maxRefs} reference_dropbox_paths`,
+      });
+      return;
+    }
+    for (const rawPath of req.body.reference_dropbox_paths) {
+      const valid = validateDropboxPath(rawPath);
+      if (!valid) {
         res.status(400).json({
-          error: "invalid_references",
-          message: `Unknown step id "${stepId}"`,
+          error: "invalid_dropbox_path",
+          message: "Invalid path in reference_dropbox_paths",
         });
         return;
       }
-      if (!Array.isArray(rawPaths)) {
-        res.status(400).json({
-          error: "invalid_references",
-          message: `References for step "${stepId}" must be an array`,
-        });
-        return;
-      }
-
-      const maxRefs = step.kind === "image" ? 4 : 2;
-      if (rawPaths.length > maxRefs) {
-        res.status(400).json({
-          error: "too_many_references",
-          message: `Step "${stepId}" accepts at most ${maxRefs} reference(s)`,
-        });
-        return;
-      }
-
-      const validPaths: string[] = [];
-      for (const rawPath of rawPaths) {
-        const valid = validateDropboxPath(rawPath);
-        if (!valid) {
-          res.status(400).json({
-            error: "invalid_dropbox_path",
-            message: `Invalid Dropbox reference path in step "${stepId}"`,
-          });
-          return;
-        }
-        if (!validPaths.includes(valid)) {
-          validPaths.push(valid);
-        }
-      }
-      if (validPaths.length > 0) {
-        normalizedRefs[stepId] = validPaths;
+      if (!referencePaths.includes(valid)) {
+        referencePaths.push(valid);
       }
     }
   }
 
-  for (const step of definition.steps) {
-    if (step.reference === "required" && step.from_steps.length === 0) {
-      if ((normalizedRefs[step.id]?.length ?? 0) === 0) {
-        res.status(400).json({
-          error: "missing_required_reference",
-          message: `Step "${step.id}" requires at least 1 reference image`,
-        });
-        return;
-      }
+  const configuredRecipients = parseMuseRecipients(project.muse_recipients_json);
+  const resolvedMuses = await Promise.all(
+    configuredRecipients.map((rec) => resolveMuseModel(auth.userId, rec)),
+  );
+  const capable = resolvedMuses.filter((muse): muse is MuseRow => {
+    if (!muse) return false;
+    return kind === "image" ? muse.cap_image === true : muse.cap_video === true;
+  });
+
+  if (capable.length === 0) {
+    res.status(400).json({
+      error: "no_capable_muse",
+      message: `No configured Muse in this project supports ${kind} generation`,
+    });
+    return;
+  }
+
+  const jobCount = kind === "image" ? count : 1;
+  const assignedMuses = reserveMuseRoundRobinTx.immediate(
+    project.id,
+    auth.userId,
+    kind,
+    capable,
+    jobCount,
+  );
+  if (!assignedMuses) {
+    res.status(404).json({ error: "project_not_found" });
+    return;
+  }
+
+  const settled = await Promise.allSettled(
+    assignedMuses.map((targetMuse, jobIndex) =>
+      runSingleMuseGenerationJob({
+        ownerId: auth.userId,
+        projectId: project.id,
+        jobIndex,
+        jobCount,
+        kind,
+        prompt,
+        aspectRatio,
+        durationSeconds,
+        refPaths: referencePaths,
+        targetMuse,
+      }),
+    ),
+  );
+
+  const results: GenerateJobResult[] = settled.map((outcome, idx) => {
+    const muse = assignedMuses[idx]!;
+    if (outcome.status === "fulfilled") {
+      return outcome.value;
     }
-  }
+    return {
+      index: idx,
+      recipient: muse.recipient,
+      muse_name: muse.name,
+      dropbox_paths: [],
+      error:
+        outcome.reason instanceof Error && outcome.reason.message
+          ? outcome.reason.message
+          : "muse_generation_failed",
+    };
+  });
 
-  const runId = randomUUID();
-  const now = new Date().toISOString();
-  const initialSteps: ToolRunStepState[] = definition.steps.map((step) => ({
-    step_id: step.id,
-    kind: step.kind,
-    title: step.title,
-    status: "queued",
-    message_id: null,
-    dropbox_paths: [],
-    error: null,
-  }));
-
-  const storedParams: StoredRunParams = {
-    values: normalizedValues,
-    references_by_step: normalizedRefs,
-  };
-
-  insertRunStmt.run(
-    runId,
-    toolId,
-    auth.userId,
-    muse.recipient,
-    "queued",
-    null,
-    JSON.stringify(storedParams),
-    JSON.stringify(initialSteps),
-    now,
-    now,
-  );
-
-  const runRecord: ToolRunRecord = {
-    id: runId,
-    tool_id: toolId,
-    recipient: muse.recipient,
-    status: "queued",
-    error: null,
-    params: normalizedValues,
-    references_by_step: normalizedRefs,
-    steps: initialSteps,
-    created_at: now,
-    updated_at: now,
-  };
-
-  void executeToolRun(runId);
-  res.status(202).json({ run: runRecord });
+  res.json({ results });
 }
 
-function handleRetryToolRun(req: Request, res: Response): void {
-  const auth = getOwnerAuth(req);
-  const toolId = String(req.params.id ?? "").trim();
-  const runId = String(req.params.runId ?? "").trim();
-  if (!UUID_RE.test(toolId)) {
-    res.status(400).json({ error: "invalid_tool_id" });
-    return;
-  }
-  if (!UUID_RE.test(runId)) {
-    res.status(400).json({ error: "invalid_run_id" });
-    return;
-  }
-
-  const toolRow = selectToolByIdOwnerStmt.get(toolId, auth.userId) as
-    | ToolDbRow
-    | undefined;
-  if (!toolRow) {
-    res.status(404).json({ error: "tool_not_found" });
-    return;
-  }
-
-  const runRow = selectRunByIdToolOwnerStmt.get(
-    runId,
-    toolId,
-    auth.userId,
-  ) as ToolRunDbRow | undefined;
-  if (!runRow) {
-    res.status(404).json({ error: "run_not_found" });
-    return;
-  }
-
-  if (runRow.status === "queued" || runRow.status === "running") {
-    res.status(409).json({ error: "run_already_active" });
-    return;
-  }
-
-  const nextSteps: ToolRunStepState[] = parseStoredSteps(runRow.steps_json).map(
-    (s) =>
-      s.status === "done"
-        ? s
-        : {
-            ...s,
-            status: "queued",
-            message_id: null,
-            dropbox_paths: [],
-            error: null,
-          },
-  );
-
-  const now = new Date().toISOString();
-  updateRunStateStmt.run("queued", null, JSON.stringify(nextSteps), now, runId);
-
-  const updatedRow = selectRunByIdStmt.get(runId) as ToolRunDbRow;
-  void executeToolRun(runId);
-  res.status(202).json({ run: rowToToolRunRecord(updatedRow) });
-}
-
-/** Mounts the Tool Studio CRUD, AI builder chat, and run execution routes. */
+/** Mounts the fixed-tool project CRUD and CinemaFlow execution routes. */
 export function mountTools(app: Express): void {
-  const jsonParser = express.json({ limit: "2mb" });
-  app.get("/api/tools", requireOwnerAuth, handleListTools);
-  app.post("/api/tools", requireOwnerAuth, jsonParser, handleCreateTool);
-  app.post("/api/tools/chat", requireOwnerAuth, jsonParser, handleToolsChat);
-  app.patch("/api/tools/:id", requireOwnerAuth, jsonParser, handleUpdateTool);
-  app.delete("/api/tools/:id", requireOwnerAuth, handleDeleteTool);
-  app.get("/api/tools/:id/runs", requireOwnerAuth, handleListToolRuns);
-  app.post("/api/tools/:id/run", requireOwnerAuth, jsonParser, handleRunTool);
+  const jsonParser = express.json({ limit: "10mb" });
+  app.get("/api/tools/projects", requireOwnerAuth, handleListProjects);
   app.post(
-    "/api/tools/:id/runs/:runId/retry",
+    "/api/tools/projects",
     requireOwnerAuth,
-    handleRetryToolRun,
+    jsonParser,
+    handleCreateProject,
+  );
+  app.get("/api/tools/projects/:id", requireOwnerAuth, handleGetProject);
+  app.patch(
+    "/api/tools/projects/:id",
+    requireOwnerAuth,
+    jsonParser,
+    handleUpdateProject,
+  );
+  app.delete("/api/tools/projects/:id", requireOwnerAuth, handleDeleteProject);
+  app.post(
+    "/api/tools/projects/:id/storyboard",
+    requireOwnerAuth,
+    jsonParser,
+    handleProjectStoryboard,
+  );
+  app.post(
+    "/api/tools/projects/:id/generate",
+    requireOwnerAuth,
+    jsonParser,
+    handleProjectGenerate,
   );
 }

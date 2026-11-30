@@ -90,6 +90,7 @@ export interface EnvConfig {
   readonly dropboxAppSecret: string | undefined;
   readonly dropboxRefreshToken: string | undefined;
   readonly dropboxAccessToken: string | undefined;
+  readonly patchPublicKey: string | undefined;
   readonly patchPrivateKey: string | undefined;
   readonly patchPrivateKeyPath: string;
 }
@@ -112,6 +113,7 @@ export const env: EnvConfig = {
   dropboxAppSecret: optionalEnv("DROPBOX_APP_SECRET"),
   dropboxRefreshToken: optionalEnv("DROPBOX_REFRESH_TOKEN"),
   dropboxAccessToken: optionalEnv("DROPBOX_ACCESS_TOKEN"),
+  patchPublicKey: optionalEnv("PATCH_PUBLIC_KEY"),
   patchPrivateKey: optionalEnv("PATCH_PRIVATE_KEY"),
   patchPrivateKeyPath: path.resolve(
     optionalEnv("PATCH_PRIVATE_KEY_PATH") ??

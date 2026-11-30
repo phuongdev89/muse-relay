@@ -13,6 +13,7 @@ import {
 import { getConfig } from "./lib/config";
 import { summarizeMuseFleet } from "./lib/format";
 import { MC_TAB_LABEL_KEY, tNow, useLang } from "./lib/i18n";
+import { DEFAULT_STUDIO_TOOL_ID, findStudioTool } from "./lib/studioTools";
 import {
   computeUnreadConvIds,
   getReadCursor,
@@ -83,7 +84,7 @@ function readRailCollapsedPref(): boolean {
 
 function roomToHash(room: ActiveRoom): string {
   if (!room || room.kind === "overview") return "#/overview";
-  if (room.kind === "studio") return "#/studio";
+  if (room.kind === "studio") return `#/studio/${room.toolId || DEFAULT_STUDIO_TOOL_ID}`;
   if (room.kind === "agents") {
     // dashboard keeps the legacy bare fragment so old "#/agents" links stay
     // alive; every other tab appends its slug ("#/agents/keys", …).
@@ -98,7 +99,9 @@ function roomToHash(room: ActiveRoom): string {
 
 function hashToRoom(hash: string): ActiveRoom {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-  if (parts[0] === "studio") return { kind: "studio" };
+  if (parts[0] === "studio") {
+    return { kind: "studio", toolId: findStudioTool(parts[1]).id };
+  }
   if (parts[0] === "agents") return { kind: "agents", tab: parseConsoleTab(parts[1]) };
   if (parts[0] === "muse" && parts[1]) {
     return { kind: "muse", recipient: parts[1] };
@@ -252,7 +255,11 @@ export default function App() {
       ]);
       // Restore the room encoded in the URL hash (F5 / pasted link). Invalid
       // ids fall back to the overview via App's render guards.
-      setActive((cur) => cur ?? hashToRoom(window.location.hash));
+      const restored = hashToRoom(window.location.hash);
+      if (restored?.kind === "studio") {
+        setRailCollapsed(true);
+      }
+      setActive((cur) => cur ?? restored);
     },
     [
       loadMuses,
@@ -268,7 +275,13 @@ export default function App() {
   // Back/forward + manual hash edits drive the active room (switchRoom's
   // pushState does not fire these events, so no echo loop).
   useEffect(() => {
-    const apply = () => setActive(hashToRoom(window.location.hash));
+    const apply = () => {
+      const next = hashToRoom(window.location.hash);
+      setActive(next);
+      if (next?.kind === "studio") {
+        setRailCollapsed(true);
+      }
+    };
     window.addEventListener("hashchange", apply);
     window.addEventListener("popstate", apply);
     return () => {
@@ -368,6 +381,9 @@ export default function App() {
     setActive(room);
     setMuseDialog(null);
     setThreadPaths([]);
+    if (room?.kind === "studio") {
+      setRailCollapsed(true);
+    }
     const hash = roomToHash(room);
     if (window.location.hash !== hash) {
       history.pushState(null, "", hash);
@@ -532,7 +548,7 @@ export default function App() {
 
   const mobileTitle =
     active?.kind === "studio"
-      ? t("studio.title")
+      ? findStudioTool(active.toolId).name
       : active?.kind === "agents"
         ? t(MC_TAB_LABEL_KEY[active.tab])
         : activeConversation
@@ -596,6 +612,7 @@ export default function App() {
           <main className="main">
             {active?.kind === "studio" ? (
               <StudioView
+                toolId={active.toolId}
                 muses={muses}
                 openaiAgents={openaiAgents}
                 inspectorOpen={effectiveInspectorOpen}

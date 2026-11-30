@@ -90,6 +90,22 @@ db.exec(`
     ON relay_tool_runs(tool_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_relay_tool_runs_owner
     ON relay_tool_runs(owner_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS relay_tool_projects (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    tool_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    openai_agent_id TEXT NOT NULL,
+    muse_recipients_json TEXT NOT NULL,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    rr_cursors_json TEXT NOT NULL DEFAULT '{"image":0,"video":0,"chat":0}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_relay_tool_projects_owner_tool
+    ON relay_tool_projects(owner_id, tool_id, updated_at DESC);
 `);
 
 /**

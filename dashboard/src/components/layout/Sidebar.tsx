@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { type UsageReport } from "../../lib/api";
 import { museConnectionInfo, museEmailOf, type MuseFleetSummary } from "../../lib/format";
 import { MC_TAB_LABEL_KEY, useLang, type I18nKey } from "../../lib/i18n";
+import { DEFAULT_STUDIO_TOOL_ID, STUDIO_TOOLS } from "../../lib/studioTools";
 import { useTheme } from "../../lib/theme";
 import type {
   ActiveRoom,
@@ -45,10 +46,19 @@ const CONV_MODE_SHORT_KEY: Record<ConversationMode, I18nKey> = {
 /** Mission Control submenu expansion persists across sessions ("1"/"0"), read
  * in the state initializer so the first paint never flashes. */
 const MC_EXPANDED_KEY = "mr_mc_expanded";
+const STUDIO_EXPANDED_KEY = "mr_studio_expanded";
 
 function readMcExpandedPref(): boolean {
   try {
     return localStorage.getItem(MC_EXPANDED_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function readStudioExpandedPref(): boolean {
+  try {
+    return localStorage.getItem(STUDIO_EXPANDED_KEY) !== "0";
   } catch {
     return true;
   }
@@ -143,10 +153,12 @@ export function Sidebar(props: {
   const [query, setQuery] = useState("");
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set());
   const [mcExpanded, setMcExpanded] = useState<boolean>(() => readMcExpandedPref());
+  const [studioExpanded, setStudioExpanded] = useState<boolean>(() => readStudioExpandedPref());
   const { theme, setTheme } = useTheme();
   const { lang, t } = useLang();
 
   const activeMcTab: ConsoleTab | null = active?.kind === "agents" ? active.tab : null;
+  const activeStudioToolId: string | null = active?.kind === "studio" ? active.toolId : null;
 
   function toggleMcExpanded() {
     setMcExpanded((cur) => {
@@ -165,6 +177,30 @@ export function Sidebar(props: {
       if (cur) return cur;
       try {
         localStorage.setItem(MC_EXPANDED_KEY, "1");
+      } catch {
+        // ignore
+      }
+      return true;
+    });
+  }
+
+  function toggleStudioExpanded() {
+    setStudioExpanded((cur) => {
+      const next = !cur;
+      try {
+        localStorage.setItem(STUDIO_EXPANDED_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }
+
+  function expandStudio() {
+    setStudioExpanded((cur) => {
+      if (cur) return cur;
+      try {
+        localStorage.setItem(STUDIO_EXPANDED_KEY, "1");
       } catch {
         // ignore
       }
@@ -368,15 +404,51 @@ export function Sidebar(props: {
             )}
           </div>
 
-          <button
-            type="button"
-            className={`rail-nav-item${active?.kind === "studio" ? " active" : ""}`}
-            onClick={() => selectRoom({ kind: "studio" })}
-            title={t("sidebar.studio")}
-          >
-            <WandIcon size={16} />
-            <span className="nm">{t("sidebar.studio")}</span>
-          </button>
+          <div className="proj-node">
+            <div className={`proj-head${activeStudioToolId ? " active" : ""}`}>
+              <button
+                type="button"
+                className="proj-chevron"
+                aria-expanded={studioExpanded}
+                aria-label={studioExpanded ? t("studio.collapseAria") : t("studio.expandAria")}
+                title={studioExpanded ? t("studio.collapseAria") : t("studio.expandAria")}
+                onClick={toggleStudioExpanded}
+              >
+                {studioExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+              </button>
+              <button
+                type="button"
+                className="proj-link"
+                onClick={() => {
+                  expandStudio();
+                  selectRoom({
+                    kind: "studio",
+                    toolId: activeStudioToolId ?? DEFAULT_STUDIO_TOOL_ID,
+                  });
+                }}
+                title={t("sidebar.studio")}
+              >
+                <WandIcon size={14} className="proj-icon" />
+                <span className="nm">{t("sidebar.studio")}</span>
+              </button>
+            </div>
+            {studioExpanded && (
+              <div className="proj-convs" role="group" aria-label={t("studio.aria")}>
+                {STUDIO_TOOLS.map((tool) => (
+                  <button
+                    key={tool.id}
+                    type="button"
+                    className={`conv-nav-item${activeStudioToolId === tool.id ? " active" : ""}`}
+                    onClick={() => selectRoom({ kind: "studio", toolId: tool.id })}
+                    title={tool.name}
+                  >
+                    <span className="nm">{tool.name}</span>
+                    <span className="conv-nav-hint">{tool.versionBadge}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </nav>
 
         <div className="rail-search">

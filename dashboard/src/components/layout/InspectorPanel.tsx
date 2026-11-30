@@ -9,6 +9,7 @@ import {
   type MuseFleetSummary,
 } from "../../lib/format";
 import { useLang, type I18nKey } from "../../lib/i18n";
+import { findStudioTool, studioToolDescription } from "../../lib/studioTools";
 import type {
   ActiveRoom,
   Conversation,
@@ -148,7 +149,7 @@ export function InspectorPanel(props: {
 
         <div className="inspector-body">
           {active?.kind === "studio" ? (
-            <StudioInspector />
+            <StudioInspector toolId={active.toolId} />
           ) : active?.kind === "agents" ? (
             <AgentsInspector musesCount={props.musesCount} openaiCount={props.openaiCount} />
           ) : conversation && project ? (
@@ -191,8 +192,9 @@ export function InspectorPanel(props: {
   );
 }
 
-function StudioInspector() {
-  const { t } = useLang();
+function StudioInspector({ toolId }: { toolId: string }) {
+  const { lang, t } = useLang();
+  const tool = findStudioTool(toolId);
   return (
     <>
       <div className="insp-card insp-identity">
@@ -200,9 +202,17 @@ function StudioInspector() {
           <WandIcon size={18} />
         </span>
         <div className="insp-identity-info">
-          <strong className="insp-name">{t("insp.studioHeaderTitle")}</strong>
-          <span className="insp-sub">{t("insp.studioHeaderSub")}</span>
+          <strong className="insp-name">
+            {t("insp.studioHeaderTitle", { name: tool.name })}
+          </strong>
+          <span className="insp-sub">
+            {t("insp.studioHeaderSub", { version: tool.versionBadge })}
+          </span>
         </div>
+      </div>
+
+      <div className="insp-section">
+        <div className="insp-note-box">{studioToolDescription(tool, lang)}</div>
       </div>
 
       <div className="insp-section">

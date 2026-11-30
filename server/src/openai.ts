@@ -45,6 +45,7 @@ const TEXT_EXTS = new Set([
 ]);
 
 export interface OpenAIAgentRow {
+  name?: unknown;
   base_url?: unknown;
   model?: unknown;
   api_key?: unknown;
@@ -193,7 +194,7 @@ export async function fetchOpenAIAgentById(
   jwt: string,
 ): Promise<{ row: OpenAIAgentRow | null; status: number; error?: string }> {
   const query =
-    `relay_agents_openai?select=base_url,model,api_key,system_prompt` +
+    `relay_agents_openai?select=name,base_url,model,api_key,system_prompt` +
     `&id=eq.${encodeURIComponent(agentId)}`;
   const res = await supabaseRestSelectSingle<OpenAIAgentRow>(query, jwt);
   return { row: res.data, status: res.status, error: res.error };

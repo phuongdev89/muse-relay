@@ -109,34 +109,60 @@ function parsePrivateKeyMaterial(raw: string): KeyObject | null {
 }
 
 function loadSigningKey(): SigningKeyInfo | null {
+  if (env.patchPrivateKey) {
+    try {
+      const key = parsePrivateKeyMaterial(env.patchPrivateKey);
+      if (key) {
+        const derivedPub = deriveRawPublicB64(key);
+        if (env.patchPublicKey) {
+          const expectedBytes = Buffer.from(env.patchPublicKey.trim(), "base64");
+          const derivedBytes = Buffer.from(derivedPub, "base64");
+          if (expectedBytes.length !== 32 || !expectedBytes.equals(derivedBytes)) {
+            console.error(
+              "[patches] PATCH_PUBLIC_KEY disagrees with public key derived from PATCH_PRIVATE_KEY; refusing mismatched signing key",
+            );
+            return null;
+          }
+        }
+        return {
+          privateKey: key,
+          publicKeyBase64: derivedPub,
+          source: "env",
+        };
+      }
+      console.warn(
+        "[patches] PATCH_PRIVATE_KEY in .env could not be parsed as Ed25519; falling back to pem file",
+      );
+    } catch {
+      console.warn(
+        "[patches] PATCH_PRIVATE_KEY in .env failed to load; falling back to pem file",
+      );
+    }
+  }
   try {
     if (fs.existsSync(env.patchPrivateKeyPath)) {
       const pem = fs.readFileSync(env.patchPrivateKeyPath, "utf8");
       const key = parsePrivateKeyMaterial(pem);
       if (key) {
+        const derivedPub = deriveRawPublicB64(key);
+        if (env.patchPublicKey) {
+          const expectedBytes = Buffer.from(env.patchPublicKey.trim(), "base64");
+          const derivedBytes = Buffer.from(derivedPub, "base64");
+          if (expectedBytes.length !== 32 || !expectedBytes.equals(derivedBytes)) {
+            console.warn(
+              "[patches] PATCH_PUBLIC_KEY disagrees with public key derived from patchPrivateKeyPath",
+            );
+          }
+        }
         return {
           privateKey: key,
-          publicKeyBase64: deriveRawPublicB64(key),
+          publicKeyBase64: derivedPub,
           source: "pem_file",
         };
       }
     }
   } catch {
-    // fall through to env fallback
-  }
-  if (env.patchPrivateKey) {
-    try {
-      const key = parsePrivateKeyMaterial(env.patchPrivateKey);
-      if (key) {
-        return {
-          privateKey: key,
-          publicKeyBase64: deriveRawPublicB64(key),
-          source: "env",
-        };
-      }
-    } catch {
-      return null;
-    }
+    // ignore file read/parse failures
   }
   return null;
 }

@@ -226,7 +226,7 @@ export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "migrations", "keys
 
 export type ActiveRoom =
   | { kind: "overview" }
-  | { kind: "studio" }
+  | { kind: "studio"; toolId: string }
   | { kind: "agents"; tab: ConsoleTab }
   | { kind: "project"; projectId: string }
   | { kind: "conversation"; projectId: string; conversationId: string }
@@ -248,68 +248,98 @@ export function parseConsoleTab(raw: string | undefined): ConsoleTab {
   }
 }
 
-// ---- Tool Studio ------------------------------------------------------------
+// ---- Tool Studio Projects & CinemaFlow -------------------------------------
 
-export type ToolParamType = "text" | "select";
-export type ToolStepKind = "image" | "video";
-export type ToolStepReferenceMode = "none" | "optional" | "required";
+export type CinemaFlowSceneRole = "hook" | "setup" | "body" | "reward";
 
-export interface ToolParam {
-  key: string;
-  label: string;
-  type: ToolParamType;
-  required?: boolean;
-  placeholder?: string;
-  options?: string[];
-  default?: string;
-}
-
-export interface ToolStep {
+export interface CinemaFlowScenePlan {
   id: string;
-  kind: ToolStepKind;
-  title: string;
-  prompt_template: string;
-  aspect_ratio: string;
-  count?: number;
-  duration_seconds?: number;
-  reference: ToolStepReferenceMode;
-  from_steps: string[];
+  nameVi: string;
+  role: CinemaFlowSceneRole;
+  durationSeconds: number;
+  editorialTrimNotes: string;
+  startPrompt: string;
+  endPrompt: string;
+  videoPrompt: string;
+  reusesStartFromSceneEnd?: string;
+  isMasterStart?: boolean;
+  scaleAnchorDesc: string;
+  stateChange: string;
 }
 
-export interface ToolDefinition {
-  name: string;
-  description: string;
-  params: ToolParam[];
-  steps: ToolStep[];
+export interface CinemaFlowStoryboard {
+  topic: string;
+  category: string;
+  totalDurationSeconds: number;
+  scenes: CinemaFlowScenePlan[];
+  dependencyExplanation: string;
 }
 
-export interface ToolRecord {
+export interface CinemaFlowMediaRef {
   id: string;
-  name: string;
-  definition: ToolDefinition;
-  created_at: string;
-  updated_at: string;
+  dropbox_path: string;
+  muse_recipient?: string;
+  muse_name?: string;
+  created_at?: string;
 }
 
-export interface ToolRunStepState {
-  step_id: string;
-  kind: ToolStepKind;
-  title: string;
-  status: "queued" | "running" | "done" | "failed";
-  message_id: string | null;
-  dropbox_paths: string[];
-  error: string | null;
+export interface CinemaFlowFrameState {
+  prompt: string;
+  candidates: CinemaFlowMediaRef[];
+  selected: CinemaFlowMediaRef | null;
+  isGenerating?: boolean;
+  isUploading?: boolean;
+  error?: string | null;
+  isExactVisualReuse?: boolean;
 }
 
-export interface ToolRunRecord {
+export interface CinemaFlowVideoState {
+  dropbox_path: string | null;
+  muse_recipient?: string;
+  muse_name?: string;
+  isRendering?: boolean;
+  error?: string | null;
+  lastRenderDuration?: number;
+  customVideoPrompt?: string;
+}
+
+export interface CinemaFlowSceneState {
+  plan: CinemaFlowScenePlan;
+  startFrame: CinemaFlowFrameState;
+  endFrame: CinemaFlowFrameState;
+  video: CinemaFlowVideoState;
+}
+
+export interface CinemaFlowNodePosition {
+  x: number;
+  y: number;
+}
+
+export interface CinemaFlowProjectState {
+  version?: string;
+  topicInput: string;
+  sceneCount: number;
+  aspectRatio: string;
+  genCountPerNode: number;
+  defaultVideoDuration: number;
+  autoSequential: boolean;
+  autoReuseImages: boolean;
+  characterImages: CinemaFlowMediaRef[];
+  storyboard: CinemaFlowStoryboard | null;
+  scenes: CinemaFlowSceneState[];
+  nodePositions: Record<string, CinemaFlowNodePosition>;
+}
+
+export interface ToolProject {
   id: string;
   tool_id: string;
-  recipient: string;
-  status: "queued" | "running" | "done" | "failed";
-  error: string | null;
-  params: Record<string, string>;
-  references_by_step?: Record<string, string[]>;
-  steps: ToolRunStepState[];
+  name: string;
+  description: string;
+  openai_agent_id: string;
+  muse_recipients: string[];
+  state: CinemaFlowProjectState | Record<string, unknown> | null;
+  topic?: string;
+  scene_count?: number;
   created_at: string;
   updated_at: string;
 }

@@ -775,6 +775,57 @@ export async function handleDropboxUpload(
 }
 
 /**
+ * Copies a file within Dropbox using `files/copy_v2` (with `autorename: true`)
+ * and returns the resulting display path. Throws `DropboxApiError` on invalid
+ * paths, missing config, or Dropbox API failures.
+ */
+export async function copyDropboxFile(
+  fromPath: string,
+  toPath: string,
+): Promise<string> {
+  const validFrom = validateDropboxPath(fromPath);
+  const validTo = validateDropboxPath(toPath);
+  if (!validFrom || !validTo) {
+    throw new DropboxApiError(400, "invalid_path");
+  }
+  if (!isDropboxConfigured()) {
+    throw new DropboxApiError(503, "dropbox_not_configured");
+  }
+
+  const dbxRes = await callDropboxWithRetry((token) =>
+    fetch("https://api.dropboxapi.com/2/files/copy_v2", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from_path: validFrom,
+        to_path: validTo,
+        autorename: true,
+      }),
+      signal: AbortSignal.timeout(30_000),
+    }),
+  );
+
+  const rawText = await dbxRes.text();
+  if (!dbxRes.ok) {
+    const summary = parseDropboxErrorSummary(rawText);
+    const status = summary.includes("not_found") ? 404 : 502;
+    throw new DropboxApiError(status, summary);
+  }
+
+  const parsed = JSON.parse(rawText) as {
+    metadata?: { path_display?: unknown; path_lower?: unknown };
+  };
+  return typeof parsed.metadata?.path_display === "string"
+    ? parsed.metadata.path_display
+    : typeof parsed.metadata?.path_lower === "string"
+      ? parsed.metadata.path_lower
+      : validTo;
+}
+
+/**
  * `POST /api/dropbox/distribute`
  * Copies 1-4 owner-uploaded Dropbox files into each target Muse's Dropbox root
  * under `<targetRoot>/<folder>/<basename>` and returns `paths_by_recipient`.
@@ -888,43 +939,16 @@ export async function handleDropboxDistribute(
           res.status(400).json({ error: "destination_path_too_long" });
           return;
         }
-        const dbxRes = await callDropboxWithRetry((token) =>
-          fetch("https://api.dropboxapi.com/2/files/copy_v2", {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              from_path: sourcePath,
-              to_path: toPath,
-              autorename: true,
-            }),
-            signal: AbortSignal.timeout(30_000),
-          }),
-        );
-        const rawText = await dbxRes.text();
-        if (!dbxRes.ok) {
-          const summary = parseDropboxErrorSummary(rawText);
-          const status = summary.includes("not_found") ? 404 : 502;
-          res.status(status).json({ error: summary });
-          return;
-        }
-        const parsed = JSON.parse(rawText) as {
-          metadata?: { path_display?: unknown; path_lower?: unknown };
-        };
-        const copiedPath =
-          typeof parsed.metadata?.path_display === "string"
-            ? parsed.metadata.path_display
-            : typeof parsed.metadata?.path_lower === "string"
-              ? parsed.metadata.path_lower
-              : toPath;
-        copiedList.push(copiedPath);
+        copiedList.push(await copyDropboxFile(sourcePath, toPath));
       }
       pathsByRecipient[recipient] = copiedList;
     }
     res.json({ paths_by_recipient: pathsByRecipient });
   } catch (err) {
+    if (err instanceof DropboxApiError) {
+      res.status(err.statusCode).json({ error: err.code });
+      return;
+    }
     const code =
       err instanceof Error && err.message === "dropbox_not_configured"
         ? "dropbox_not_configured"

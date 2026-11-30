@@ -1,6 +1,10 @@
 import { sha256HexPure } from "./sha256";
 import type {
   AgentKind,
+  CinemaFlowProjectState,
+  CinemaFlowScenePlan,
+  CinemaFlowSceneRole,
+  CinemaFlowStoryboard,
   Conversation,
   ConversationMode,
   ConversationParticipant,
@@ -23,12 +27,7 @@ import type {
   ReplyToMeta,
   SpeakerContext,
   ThreadItem,
-  ToolDefinition,
-  ToolParam,
-  ToolRecord,
-  ToolRunRecord,
-  ToolRunStepState,
-  ToolStep,
+  ToolProject,
 } from "../types";
 import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./dropbox";
 import { ownerState, type OwnerState } from "./format";
@@ -2149,283 +2148,308 @@ export async function fetchUsageLogs(
   return { data: { logs, total: numOr(payload.total, logs.length) }, error: null };
 }
 
-// ---- Tool Studio (/api/tools*, owner JWT) ----------------------------------
+// ---- Tool Studio Projects (/api/tools/projects*, owner JWT) ----------------
 
-function parseToolParam(raw: unknown): ToolParam | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  if (typeof r.key !== "string" || typeof r.label !== "string") return null;
-  const type = r.type === "select" ? "select" : "text";
-  return {
-    key: r.key,
-    label: r.label,
-    type,
-    required: typeof r.required === "boolean" ? r.required : undefined,
-    placeholder: typeof r.placeholder === "string" ? r.placeholder : undefined,
-    options: Array.isArray(r.options)
-      ? r.options.filter((o): o is string => typeof o === "string")
-      : undefined,
-    default: typeof r.default === "string" ? r.default : undefined,
-  };
-}
-
-function parseToolStep(raw: unknown): ToolStep | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  if (
-    typeof r.id !== "string" ||
-    typeof r.title !== "string" ||
-    typeof r.prompt_template !== "string"
-  ) {
+function parseToolProjectState(raw: unknown): Record<string, unknown> | CinemaFlowProjectState | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as CinemaFlowProjectState;
+      }
+    } catch {
+      return null;
+    }
     return null;
   }
-  const kind = r.kind === "video" ? "video" : "image";
-  const reference =
-    r.reference === "required" || r.reference === "optional" ? r.reference : "none";
-  return {
-    id: r.id,
-    kind,
-    title: r.title,
-    prompt_template: r.prompt_template,
-    aspect_ratio: typeof r.aspect_ratio === "string" ? r.aspect_ratio : "1:1",
-    count: typeof r.count === "number" ? r.count : undefined,
-    duration_seconds:
-      typeof r.duration_seconds === "number" ? r.duration_seconds : undefined,
-    reference,
-    from_steps: Array.isArray(r.from_steps)
-      ? r.from_steps.filter((s): s is string => typeof s === "string")
-      : [],
-  };
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as CinemaFlowProjectState;
+  }
+  return null;
 }
 
-function parseToolDefinition(raw: unknown): ToolDefinition | null {
+function parseToolProject(raw: unknown): ToolProject | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
-  if (typeof r.name !== "string" || !Array.isArray(r.steps)) return null;
-  const params = Array.isArray(r.params)
-    ? r.params.map(parseToolParam).filter((p): p is ToolParam => p !== null)
+  if (typeof r.id !== "string" || typeof r.name !== "string") return null;
+  const rawRecipients = r.muse_recipients;
+  const museRecipients = Array.isArray(rawRecipients)
+    ? rawRecipients.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
     : [];
-  const steps = r.steps
-    .map(parseToolStep)
-    .filter((s): s is ToolStep => s !== null);
   return {
+    id: r.id,
+    tool_id: typeof r.tool_id === "string" ? r.tool_id : "cinemaflow",
     name: r.name,
     description: typeof r.description === "string" ? r.description : "",
-    params,
-    steps,
-  };
-}
-
-function parseToolRecord(raw: unknown): ToolRecord | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  const def = parseToolDefinition(r.definition);
-  if (typeof r.id !== "string" || typeof r.name !== "string" || !def) return null;
-  return {
-    id: r.id,
-    name: r.name,
-    definition: def,
+    openai_agent_id: typeof r.openai_agent_id === "string" ? r.openai_agent_id : "",
+    muse_recipients: museRecipients,
+    state: parseToolProjectState(r.state ?? r.state_json),
+    topic: typeof r.topic === "string" ? r.topic : undefined,
+    scene_count:
+      typeof r.scene_count === "number" && Number.isFinite(r.scene_count)
+        ? r.scene_count
+        : undefined,
     created_at: typeof r.created_at === "string" ? r.created_at : "",
     updated_at: typeof r.updated_at === "string" ? r.updated_at : "",
   };
 }
 
-function parseToolRunStepState(raw: unknown): ToolRunStepState | null {
+function normalizeSceneRole(raw: unknown, idx: number, total: number): CinemaFlowSceneRole {
+  if (raw === "hook" || raw === "setup" || raw === "body" || raw === "reward") {
+    return raw;
+  }
+  if (idx === 0) return "hook";
+  if (idx === 1) return "setup";
+  if (idx === total - 1) return "reward";
+  return "body";
+}
+
+function parseCinemaFlowStoryboard(raw: unknown, fallbackTopic = ""): CinemaFlowStoryboard | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
-  if (typeof r.step_id !== "string") return null;
-  const status =
-    r.status === "running" || r.status === "done" || r.status === "failed"
-      ? r.status
-      : "queued";
+  if (!Array.isArray(r.scenes) || r.scenes.length === 0) return null;
+  const total = r.scenes.length;
+  const scenes: CinemaFlowScenePlan[] = [];
+  for (let idx = 0; idx < total; idx++) {
+    const item = r.scenes[idx];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const s = item as Record<string, unknown>;
+    const dur =
+      typeof s.durationSeconds === "number" && Number.isFinite(s.durationSeconds)
+        ? Math.max(5, Math.min(10, Math.round(s.durationSeconds)))
+        : idx === 0
+          ? 5
+          : 8;
+    scenes.push({
+      id: typeof s.id === "string" && s.id.trim() ? s.id.trim() : `S${String(idx + 1).padStart(2, "0")}`,
+      nameVi: typeof s.nameVi === "string" && s.nameVi.trim() ? s.nameVi.trim() : `Cảnh ${idx + 1}`,
+      role: normalizeSceneRole(s.role, idx, total),
+      durationSeconds: dur,
+      editorialTrimNotes: typeof s.editorialTrimNotes === "string" ? s.editorialTrimNotes : "",
+      startPrompt: typeof s.startPrompt === "string" ? s.startPrompt : "",
+      endPrompt: typeof s.endPrompt === "string" ? s.endPrompt : "",
+      videoPrompt: typeof s.videoPrompt === "string" ? s.videoPrompt : "",
+      ...(typeof s.reusesStartFromSceneEnd === "string"
+        ? { reusesStartFromSceneEnd: s.reusesStartFromSceneEnd }
+        : {}),
+      ...(typeof s.isMasterStart === "boolean" ? { isMasterStart: s.isMasterStart } : {}),
+      scaleAnchorDesc: typeof s.scaleAnchorDesc === "string" ? s.scaleAnchorDesc : "",
+      stateChange: typeof s.stateChange === "string" ? s.stateChange : "",
+    });
+  }
+  if (scenes.length === 0) return null;
+  const totalDurationSeconds =
+    typeof r.totalDurationSeconds === "number" && Number.isFinite(r.totalDurationSeconds)
+      ? r.totalDurationSeconds
+      : scenes.reduce((acc, s) => acc + s.durationSeconds, 0);
   return {
-    step_id: r.step_id,
-    kind: r.kind === "video" ? "video" : "image",
-    title: typeof r.title === "string" ? r.title : r.step_id,
-    status,
-    message_id: typeof r.message_id === "string" ? r.message_id : null,
-    dropbox_paths: Array.isArray(r.dropbox_paths)
-      ? r.dropbox_paths.filter((p): p is string => typeof p === "string")
-      : [],
-    error: typeof r.error === "string" && r.error.length > 0 ? r.error : null,
+    topic: typeof r.topic === "string" && r.topic.trim() ? r.topic : fallbackTopic,
+    category: typeof r.category === "string" && r.category.trim() ? r.category : "creative",
+    totalDurationSeconds,
+    scenes,
+    dependencyExplanation:
+      typeof r.dependencyExplanation === "string" ? r.dependencyExplanation : "",
   };
 }
 
-function parseToolRunRecord(raw: unknown): ToolRunRecord | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  if (typeof r.id !== "string" || typeof r.tool_id !== "string") return null;
-  const status =
-    r.status === "running" || r.status === "done" || r.status === "failed"
-      ? r.status
-      : "queued";
-  const params: Record<string, string> = {};
-  if (r.params && typeof r.params === "object" && !Array.isArray(r.params)) {
-    for (const [k, v] of Object.entries(r.params as Record<string, unknown>)) {
-      if (typeof v === "string") params[k] = v;
-      else if (v != null) params[k] = String(v);
-    }
-  }
-  let referencesByStep: Record<string, string[]> | undefined;
-  if (
-    r.references_by_step &&
-    typeof r.references_by_step === "object" &&
-    !Array.isArray(r.references_by_step)
-  ) {
-    referencesByStep = {};
-    for (const [k, v] of Object.entries(
-      r.references_by_step as Record<string, unknown>,
-    )) {
-      if (Array.isArray(v)) {
-        referencesByStep[k] = v.filter((p): p is string => typeof p === "string");
-      }
-    }
-  }
-  const steps = Array.isArray(r.steps)
-    ? r.steps
-        .map(parseToolRunStepState)
-        .filter((s): s is ToolRunStepState => s !== null)
-    : [];
-  return {
-    id: r.id,
-    tool_id: r.tool_id,
-    recipient: typeof r.recipient === "string" ? r.recipient : "",
-    status,
-    error: typeof r.error === "string" && r.error.length > 0 ? r.error : null,
-    params,
-    ...(referencesByStep ? { references_by_step: referencesByStep } : {}),
-    steps,
-    created_at: typeof r.created_at === "string" ? r.created_at : "",
-    updated_at: typeof r.updated_at === "string" ? r.updated_at : "",
-  };
-}
-
-export async function listTools(): Promise<{
-  tools: ToolRecord[];
-  error: string | null;
-}> {
-  const { payload, error } = await gatewayRequest("/api/tools");
-  if (error) return { tools: [], error };
-  if (!payload || !Array.isArray(payload.tools)) {
-    return { tools: [], error: tNow("api.invalidJson") };
-  }
-  const tools = (payload.tools as unknown[])
-    .map(parseToolRecord)
-    .filter((t): t is ToolRecord => t !== null);
-  return { tools, error: null };
-}
-
-export async function createTool(
-  definition: ToolDefinition,
-): Promise<{ tool: ToolRecord | null; error: string | null }> {
-  const { payload, error } = await gatewayRequest("/api/tools", {
-    method: "POST",
-    body: JSON.stringify({ definition }),
-  });
-  if (error) return { tool: null, error };
-  const tool = parseToolRecord(payload?.tool ?? payload);
-  if (!tool) return { tool: null, error: tNow("api.invalidJson") };
-  return { tool, error: null };
-}
-
-export async function updateTool(
-  id: string,
-  definition: ToolDefinition,
-): Promise<{ tool: ToolRecord | null; error: string | null }> {
+export async function listToolProjects(
+  toolId: string,
+): Promise<{ projects: ToolProject[]; error: string | null }> {
   const { payload, error } = await gatewayRequest(
-    `/api/tools/${encodeURIComponent(id)}`,
+    `/api/tools/projects?tool_id=${encodeURIComponent(toolId)}`,
+  );
+  if (error) return { projects: [], error };
+  const rawList = Array.isArray(payload?.projects)
+    ? payload.projects
+    : Array.isArray(payload)
+      ? (payload as unknown[])
+      : null;
+  if (!rawList) return { projects: [], error: tNow("api.invalidJson") };
+  const projects = rawList
+    .map(parseToolProject)
+    .filter((p): p is ToolProject => p !== null);
+  return { projects, error: null };
+}
+
+export async function createToolProject(input: {
+  tool_id: string;
+  name: string;
+  description: string;
+  openai_agent_id: string;
+  muse_recipients: string[];
+}): Promise<{ project: ToolProject | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/tools/projects", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { project: null, error };
+  const project = parseToolProject(payload?.project ?? payload);
+  if (!project) return { project: null, error: tNow("api.invalidJson") };
+  return { project, error: null };
+}
+
+export async function getToolProject(
+  id: string,
+): Promise<{ project: ToolProject | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(id)}`,
+  );
+  if (error) return { project: null, error };
+  const project = parseToolProject(payload?.project ?? payload);
+  if (!project) return { project: null, error: tNow("api.invalidJson") };
+  return { project, error: null };
+}
+
+export async function updateToolProject(
+  id: string,
+  patch: {
+    name?: string;
+    description?: string;
+    openai_agent_id?: string;
+    muse_recipients?: string[];
+    state?: CinemaFlowProjectState | Record<string, unknown>;
+  },
+): Promise<{ project: ToolProject | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(id)}`,
     {
       method: "PATCH",
-      body: JSON.stringify({ definition }),
+      body: JSON.stringify(patch),
     },
   );
-  if (error) return { tool: null, error };
-  const tool = parseToolRecord(payload?.tool ?? payload);
-  if (!tool) return { tool: null, error: tNow("api.invalidJson") };
-  return { tool, error: null };
+  if (error) return { project: null, error };
+  const project = parseToolProject(payload?.project ?? payload);
+  if (!project) return { project: null, error: tNow("api.invalidJson") };
+  return { project, error: null };
 }
 
-export async function deleteTool(
+export async function deleteToolProject(
   id: string,
 ): Promise<{ ok: boolean; error: string | null }> {
   const { payload, error } = await gatewayRequest(
-    `/api/tools/${encodeURIComponent(id)}`,
+    `/api/tools/projects/${encodeURIComponent(id)}`,
     { method: "DELETE" },
   );
   if (error) return { ok: false, error };
   return { ok: payload?.ok !== false, error: null };
 }
 
-export async function toolBuilderChat(input: {
-  agent_id: string;
-  messages: Array<{ role: "user" | "assistant"; content: string }>;
-}): Promise<{
-  content: string | null;
-  tool: ToolDefinition | null;
-  error: string | null;
-}> {
-  const { payload, error } = await gatewayRequest("/api/tools/chat", {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
-  if (error) return { content: null, tool: null, error };
-  const content = typeof payload?.content === "string" ? payload.content : null;
-  const tool = payload?.tool ? parseToolDefinition(payload.tool) : null;
-  if (content === null && !tool) {
-    return { content: null, tool: null, error: tNow("api.invalidJson") };
-  }
-  return { content, tool, error: null };
-}
-
-export async function runTool(
-  toolId: string,
-  input: {
-    values: Record<string, string>;
-    recipient: string;
-    references_by_step?: Record<string, string[]>;
-  },
-): Promise<{ run: ToolRunRecord | null; error: string | null }> {
+export async function generateToolStoryboard(
+  projectId: string,
+  input: { topic: string; scene_count: number },
+): Promise<{ storyboard: CinemaFlowStoryboard | null; error: string | null }> {
   const { payload, error } = await gatewayRequest(
-    `/api/tools/${encodeURIComponent(toolId)}/run`,
+    `/api/tools/projects/${encodeURIComponent(projectId)}/storyboard`,
     {
       method: "POST",
       body: JSON.stringify(input),
     },
   );
-  if (error) return { run: null, error };
-  const run = parseToolRunRecord(payload?.run ?? payload);
-  if (!run) return { run: null, error: tNow("api.invalidJson") };
-  return { run, error: null };
+  if (error) return { storyboard: null, error };
+  const storyboard = parseCinemaFlowStoryboard(payload?.storyboard ?? payload, input.topic);
+  if (!storyboard) return { storyboard: null, error: tNow("api.invalidJson") };
+  return { storyboard, error: null };
 }
 
-export async function retryToolRun(
-  toolId: string,
-  runId: string,
-): Promise<{ run: ToolRunRecord | null; error: string | null }> {
-  const { payload, error } = await gatewayRequest(
-    `/api/tools/${encodeURIComponent(toolId)}/runs/${encodeURIComponent(runId)}/retry`,
-    { method: "POST" },
-  );
-  if (error) return { run: null, error };
-  const run = parseToolRunRecord(payload?.run ?? payload);
-  if (!run) return { run: null, error: tNow("api.invalidJson") };
-  return { run, error: null };
+export interface ToolGeneratedMediaItem {
+  dropbox_path: string;
+  muse_recipient?: string;
+  muse_name?: string;
 }
 
-export async function fetchToolRuns(
-  toolId: string,
-): Promise<{ runs: ToolRunRecord[]; error: string | null }> {
+export async function generateToolMedia(
+  projectId: string,
+  input: {
+    kind: "image" | "video";
+    prompt: string;
+    aspect_ratio?: string;
+    count?: number;
+    duration_seconds?: number;
+    reference_dropbox_paths?: string[];
+  },
+): Promise<{
+  items: ToolGeneratedMediaItem[];
+  dropbox_paths: string[];
+  muse_recipient?: string;
+  muse_name?: string;
+  notes?: string | null;
+  error: string | null;
+}> {
   const { payload, error } = await gatewayRequest(
-    `/api/tools/${encodeURIComponent(toolId)}/runs`,
+    `/api/tools/projects/${encodeURIComponent(projectId)}/generate`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
   );
-  if (error) return { runs: [], error };
-  if (!payload || !Array.isArray(payload.runs)) {
-    return { runs: [], error: tNow("api.invalidJson") };
+  if (error) return { items: [], dropbox_paths: [], error };
+
+  const items: ToolGeneratedMediaItem[] = [];
+  const dropbox_paths: string[] = [];
+  const jobErrors: string[] = [];
+
+  if (Array.isArray(payload?.results)) {
+    for (const rawItem of payload.results as unknown[]) {
+      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+      const entry = rawItem as Record<string, unknown>;
+      const museRecipient =
+        typeof entry.recipient === "string" && entry.recipient.trim()
+          ? entry.recipient.trim()
+          : undefined;
+      const museName =
+        typeof entry.muse_name === "string" && entry.muse_name.trim()
+          ? entry.muse_name.trim()
+          : undefined;
+      const paths = Array.isArray(entry.dropbox_paths)
+        ? entry.dropbox_paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+        : [];
+      for (const p of paths) {
+        items.push({
+          dropbox_path: p,
+          muse_recipient: museRecipient,
+          muse_name: museName,
+        });
+        dropbox_paths.push(p);
+      }
+      if (typeof entry.error === "string" && entry.error.trim()) {
+        jobErrors.push(museName ? `${museName}: ${entry.error.trim()}` : entry.error.trim());
+      }
+    }
+  } else {
+    const rawPaths = payload?.dropbox_paths ?? payload?.paths;
+    const flatPaths = Array.isArray(rawPaths)
+      ? rawPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+      : [];
+    const fallbackRecipient =
+      typeof payload?.muse_recipient === "string" ? payload.muse_recipient : undefined;
+    const fallbackName =
+      typeof payload?.muse_name === "string" ? payload.muse_name : undefined;
+    for (const p of flatPaths) {
+      items.push({
+        dropbox_path: p,
+        muse_recipient: fallbackRecipient,
+        muse_name: fallbackName,
+      });
+      dropbox_paths.push(p);
+    }
   }
-  const runs = (payload.runs as unknown[])
-    .map(parseToolRunRecord)
-    .filter((r): r is ToolRunRecord => r !== null);
-  return { runs, error: null };
+
+  const notes =
+    typeof payload?.notes === "string"
+      ? payload.notes
+      : items.length > 0 && jobErrors.length > 0
+        ? jobErrors.join("; ")
+        : null;
+
+  return {
+    items,
+    dropbox_paths,
+    muse_recipient: items[0]?.muse_recipient,
+    muse_name: items[0]?.muse_name,
+    notes,
+    error: items.length === 0 ? jobErrors[0] ?? tNow("api.invalidJson") : null,
+  };
 }
 
 // ---- Fleet Patch Migrations ------------------------------------------------
