@@ -7,9 +7,6 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from "react";
-import videojs from "video.js";
-import type Player from "video.js/dist/types/player";
-import "video.js/dist/video-js.css";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { fileName } from "../../lib/dropbox";
@@ -165,70 +162,36 @@ function PlaceholderState({ text, downloadSlot }: { text: string; downloadSlot: 
   );
 }
 
-// ---- video.js player (modal) --------------------------------------------------
-// video.js matches sources by their declared `type` — a URL without a file
-// extension (the /api/dropbox/raw proxy, and Dropbox cd links ending in
-// /file?) is rejected as "no compatible source" before any fetch, so the
-// type is derived from the resource path here.
+// ---- modal video player -------------------------------------------------------
+// Native <video>, NOT video.js: the video.js skin mis-lays-out its tech
+// element in the sandboxed browser this owner previews with (skin box renders
+// black while the frames paint outside it — verified side-by-side 30/11),
+// which read as a blank modal. The plain element paints correctly everywhere
+// and is what the resource cards already use. Opens muted + autoplaying (the
+// gallery opens on an explicit click, mirroring the hover-preview behavior);
+// the native controls expose unmute/seek/fullscreen.
 
-const VIDEO_MIME_BY_EXT: Record<string, string> = {
-  mp4: "video/mp4",
-  m4v: "video/mp4",
-  webm: "video/webm",
-  mov: "video/quicktime",
-  mkv: "video/x-matroska",
-  avi: "video/x-msvideo",
-};
-
-function videoMimeOf(path: string): string {
-  const name = path.split("/").pop() ?? "";
-  const dot = name.lastIndexOf(".");
-  const ext = dot === -1 ? "" : name.slice(dot + 1).toLowerCase();
-  return VIDEO_MIME_BY_EXT[ext] ?? "video/mp4";
-}
-
-function VideoJsPlayer({
-  src,
-  path,
-  onReady,
-}: {
-  src: string;
-  path: string;
-  onReady?: () => void;
-}) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const playerRef = useRef<Player | null>(null);
+function ModalVideoPlayer({ src, onReady }: { src: string; onReady?: () => void }) {
   const onReadyRef = useRef(onReady);
   useEffect(() => {
     onReadyRef.current = onReady;
   });
 
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-    // video.js dispose() removes the player element from the DOM, so a fresh
-    // <video> is created per mount (StrictMode- and navigation-safe).
-    const videoEl = document.createElement("video");
-    videoEl.className = "video-js";
-    container.appendChild(videoEl);
-
-    const player = videojs(videoEl, {
-      controls: true,
-      fluid: true,
-      preload: "auto",
-      sources: [{ src, type: videoMimeOf(path) }],
-    });
-    playerRef.current = player;
-    player.one("loadeddata", () => onReadyRef.current?.());
-    if (player.readyState() >= 2) onReadyRef.current?.();
-
-    return () => {
-      playerRef.current = null;
-      player.dispose();
-    };
-  }, [src, path]);
-
-  return <div data-vjs-player ref={containerRef} className="res-video-shell" />;
+  return (
+    <div className="res-video-shell">
+      <video
+        controls
+        autoPlay
+        muted
+        playsInline
+        preload="auto"
+        src={src}
+        onLoadedData={() => onReadyRef.current?.()}
+        onCanPlay={() => onReadyRef.current?.()}
+        onError={() => onReadyRef.current?.()}
+      />
+    </div>
+  );
 }
 
 // ---- zoomable image (click / wheel / drag-pan / double-click) ------------------
@@ -766,13 +729,7 @@ export function ResourcePreviewBody(p: ResourcePreviewBodyProps) {
     return <ZoomableImage src={link} alt={fileName(p.path)} onReady={() => onReadyRef.current?.()} />;
   }
   if (kind === "video") {
-    return (
-      <VideoJsPlayer
-        src={link}
-        path={p.path}
-        onReady={() => onReadyRef.current?.()}
-      />
-    );
+    return <ModalVideoPlayer src={link} onReady={() => onReadyRef.current?.()} />;
   }
   if (kind === "audio") {
     return (

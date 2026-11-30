@@ -1927,14 +1927,17 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
 }
 .res-video-shell { width: 100%; min-width: 0; }
-.res-video-shell .video-js {
+.res-video-shell video {
+  display: block;
+  width: auto;
   max-width: 86vw;
   max-height: 86vh;
+  margin: 0 auto;
   border-radius: 12px;
-  overflow: hidden;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35), 0 24px 64px rgba(0, 0, 0, 0.55);
+  object-fit: contain;
+  background: #000;
 }
-.res-video-shell .video-js video { object-fit: contain; }
 .res-pdf-frame {
   width: min(86vw, 60rem);
   height: calc(86vh - 2rem);
@@ -3178,7 +3181,7 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   .res-lightbox-nav { width: 2.75rem; height: 2.75rem; }
   .res-img-frame { max-width: 94vw; max-height: 86dvh; }
   .res-img-frame img { max-width: 94vw; max-height: 86dvh; }
-  .res-video-shell .video-js { max-height: 86dvh; }
+  .res-video-shell video { max-height: 86dvh; }
   .res-pdf-frame { height: calc(86dvh - 2rem); }
   .res-code-view { max-height: calc(86dvh - 2rem); }
   .res-md-preview { max-height: calc(86dvh - 2rem); }
