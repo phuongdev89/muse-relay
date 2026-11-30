@@ -37,7 +37,7 @@ Deno.serve(async (req: Request) => {
 
     const { data: patch, error: patchError } = await admin
       .from("relay_patches")
-      .select("id, owner_id, recipient, semver, version_seq, status, claim_id, claim_expires_at")
+      .select("id, owner_id, recipient, semver, version_seq, migration_seq, status, claim_id, claim_expires_at")
       .eq("id", parsed.patch_id)
       .maybeSingle();
 
@@ -103,7 +103,9 @@ Deno.serve(async (req: Request) => {
           Number.isInteger(parsed.result["patch_seq"]) &&
           parsed.result["patch_seq"] >= 0
             ? parsed.result["patch_seq"]
-            : Number(patch.version_seq);
+            : typeof patch.migration_seq === "number" && Number.isInteger(patch.migration_seq)
+              ? patch.migration_seq
+              : Number(patch.version_seq);
         const musePatch: Record<string, unknown> = {
           relay_version: nextVersion,
           patch_seq: nextSeq,

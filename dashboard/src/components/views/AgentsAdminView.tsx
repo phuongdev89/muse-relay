@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  fetchCommandStates,
   fetchUsageReports,
   sendUsageRequest,
   sendVersionRequest,
   testOpenAIAgentConnection,
+  type RelayCommandKind,
+  type RelayCommandState,
   type UsageReport,
 } from "../../lib/api";
 import {
@@ -121,53 +124,164 @@ export function AgentsAdminView(props: {
 
   // v9 AI usage quota reports, keyed by lowercase muse recipient.
   const [usageReports, setUsageReports] = useState<Map<string, UsageReport>>(new Map());
-  // Single delayed refetch after a manual "Gửi /usage" press (the muse polls
-  // every ~10s, so ~15s later its done result should be visible).
-  const usageRefetchTimerRef = useRef<number | null>(null);
+  // Latest /usage & /version command states per lowercase muse recipient.
+  const [commandStates, setCommandStates] = useState<
+    Map<string, Partial<Record<RelayCommandKind, RelayCommandState>>>
+  >(new Map());
+  const [optimisticCommands, setOptimisticCommands] = useState<
+    Record<string, { phase: "submitting" | "pending"; sentAtMs: number }>
+  >({});
+  const optimisticRef = useRef(optimisticCommands);
+  optimisticRef.current = optimisticCommands;
+  const submittingCommandsRef = useRef<Set<string>>(new Set());
+  const prevActiveRef = useRef<Set<string>>(new Set());
+  const onRefreshRef = useRef(props.onRefresh);
+  onRefreshRef.current = props.onRefresh;
 
   const loadUsage = useCallback(async () => {
     const { reports, error } = await fetchUsageReports();
     if (!error) setUsageReports(reports);
   }, []);
 
-  useEffect(() => {
-    void loadUsage();
-    const tmr = setInterval(() => void loadUsage(), 15000);
-    return () => {
-      clearInterval(tmr);
-      if (usageRefetchTimerRef.current !== null) {
-        window.clearTimeout(usageRefetchTimerRef.current);
-        usageRefetchTimerRef.current = null;
+  const loadCommandStates = useCallback(async () => {
+    const { states, error } = await fetchCommandStates();
+    if (error) return;
+    setCommandStates(states);
+
+    const nextActive = new Set<string>();
+    let usageCompleted = false;
+    let versionCompleted = false;
+
+    for (const [recipientKey, cmds] of states.entries()) {
+      for (const cmd of ["usage", "version"] as const) {
+        const st = cmds[cmd]?.status;
+        const k = `${recipientKey}:${cmd}`;
+        if (st === "pending" || st === "processing") {
+          nextActive.add(k);
+        } else if (prevActiveRef.current.has(k) && st === "done") {
+          if (cmd === "usage") usageCompleted = true;
+          if (cmd === "version") versionCompleted = true;
+        }
       }
-    };
+    }
+
+    const now = Date.now();
+    const toDrop = new Set<string>();
+    for (const [k, entry] of Object.entries(optimisticRef.current)) {
+      if (entry.phase !== "pending") continue;
+      const sep = k.lastIndexOf(":");
+      const r = sep >= 0 ? k.slice(0, sep) : k;
+      const c = (sep >= 0 ? k.slice(sep + 1) : "usage") as RelayCommandKind;
+      const row = states.get(r)?.[c];
+      const rowMs = row?.createdAt ? Date.parse(row.createdAt) : NaN;
+      const confirmedActive = row?.status === "pending" || row?.status === "processing";
+      const confirmedNewDone = Number.isFinite(rowMs) && rowMs >= entry.sentAtMs - 5000;
+      const timedOut = now - entry.sentAtMs > 30_000;
+      if (confirmedNewDone && row?.status === "done") {
+        if (c === "usage") usageCompleted = true;
+        if (c === "version") versionCompleted = true;
+      }
+      if (confirmedActive || confirmedNewDone || timedOut) {
+        toDrop.add(k);
+      }
+    }
+
+    if (toDrop.size > 0) {
+      setOptimisticCommands((cur) => {
+        let changed = false;
+        const next = { ...cur };
+        for (const k of toDrop) {
+          if (k in next) {
+            delete next[k];
+            changed = true;
+          }
+        }
+        return changed ? next : cur;
+      });
+    }
+
+    prevActiveRef.current = nextActive;
+    if (usageCompleted) void loadUsage();
+    if (versionCompleted) onRefreshRef.current();
   }, [loadUsage]);
 
-  async function requestUsage(recipient: string) {
-    const { error } = await sendUsageRequest(recipient);
-    if (error) {
-      toast(t("common.errorPrefix", { err: error }));
-      return;
+  const hasActiveCommand = useMemo(() => {
+    if (Object.keys(optimisticCommands).length > 0) return true;
+    for (const cmds of commandStates.values()) {
+      if (
+        cmds.usage?.status === "pending" ||
+        cmds.usage?.status === "processing" ||
+        cmds.version?.status === "pending" ||
+        cmds.version?.status === "processing"
+      ) {
+        return true;
+      }
     }
-    toast(t("usage.sent"));
-    if (usageRefetchTimerRef.current !== null) {
-      window.clearTimeout(usageRefetchTimerRef.current);
-    }
-    usageRefetchTimerRef.current = window.setTimeout(() => {
-      usageRefetchTimerRef.current = null;
-      void loadUsage();
-    }, 15000);
+    return false;
+  }, [commandStates, optimisticCommands]);
+
+  useEffect(() => {
+    void loadUsage();
+    void loadCommandStates();
+  }, [loadUsage, loadCommandStates]);
+
+  useEffect(() => {
+    const intervalMs = hasActiveCommand ? 3500 : 15000;
+    const tmr = window.setInterval(() => {
+      void loadCommandStates();
+      if (!hasActiveCommand) void loadUsage();
+    }, intervalMs);
+    return () => window.clearInterval(tmr);
+  }, [hasActiveCommand, loadCommandStates, loadUsage]);
+
+  function getCommandBusyState(
+    recipient: string,
+    cmd: RelayCommandKind,
+  ): "submitting" | "pending" | "processing" | null {
+    const key = recipient.toLowerCase();
+    const keyCmd = `${key}:${cmd}`;
+    const opt = optimisticCommands[keyCmd];
+    if (opt) return opt.phase;
+    const st = commandStates.get(key)?.[cmd]?.status;
+    if (st === "pending" || st === "processing") return st;
+    return null;
   }
 
-  async function requestVersion(recipient: string) {
-    const { error } = await sendVersionRequest(recipient);
+  async function requestCommand(recipient: string, cmd: RelayCommandKind) {
+    const key = recipient.toLowerCase();
+    const keyCmd = `${key}:${cmd}`;
+    if (submittingCommandsRef.current.has(keyCmd)) return;
+    if (getCommandBusyState(recipient, cmd)) return;
+
+    submittingCommandsRef.current.add(keyCmd);
+    setOptimisticCommands((cur) => ({
+      ...cur,
+      [keyCmd]: { phase: "submitting", sentAtMs: Date.now() },
+    }));
+
+    const { error } =
+      cmd === "usage"
+        ? await sendUsageRequest(recipient)
+        : await sendVersionRequest(recipient);
+
+    submittingCommandsRef.current.delete(keyCmd);
+
     if (error) {
+      setOptimisticCommands((cur) => {
+        const next = { ...cur };
+        delete next[keyCmd];
+        return next;
+      });
       toast(t("common.errorPrefix", { err: error }));
       return;
     }
-    toast(t("version.sent"));
-    window.setTimeout(() => {
-      props.onRefresh();
-    }, 12000);
+
+    setOptimisticCommands((cur) => ({
+      ...cur,
+      [keyCmd]: { phase: "pending", sentAtMs: Date.now() },
+    }));
+    toast(t(cmd === "usage" ? "usage.sent" : "version.sent"));
+    void loadCommandStates();
   }
 
   // Count how many projects each agent is assigned to
@@ -221,7 +335,6 @@ export function AgentsAdminView(props: {
       (m) =>
         m.name.toLowerCase().includes(q) ||
         m.recipient.toLowerCase().includes(q) ||
-        m.dropbox_root.toLowerCase().includes(q) ||
         (m.email_owner ?? "").toLowerCase().includes(q),
     );
   }, [muses, filter, q]);
@@ -462,6 +575,9 @@ export function AgentsAdminView(props: {
                             ? "bad"
                             : "wait";
 
+                    const versionBusy = getCommandBusyState(m.recipient, "version");
+                    const usageBusy = getCommandBusyState(m.recipient, "usage");
+
                     return (
                       <article
                         key={m.recipient}
@@ -488,7 +604,7 @@ export function AgentsAdminView(props: {
                                 <span className="agent-kind-tag muse">Muse Relay</span>
                                 {m.relay_version && (
                                   <span
-                                    className="agent-kind-tag openai"
+                                    className="agent-version-tag"
                                     title={m.version_checked_at ? fmtTime(m.version_checked_at, lang) : undefined}
                                   >
                                     {`v${m.relay_version}${m.patch_seq != null ? ` #${m.patch_seq}` : ""}`}
@@ -554,13 +670,6 @@ export function AgentsAdminView(props: {
                         <div className="agent-meta-block">
                           <div className="agent-meta-grid">
                             <div className="agent-meta-pair">
-                              <span className="agent-meta-k">{t("agents.metaDropbox")}</span>
-                              <code className="agent-meta-code" title={m.dropbox_root || "/"}>
-                                {m.dropbox_root || "/"}
-                              </code>
-                            </div>
-
-                            <div className="agent-meta-pair">
                               <span className="agent-meta-k">{t("agents.metaEmail")}</span>
                               <span className="agent-meta-v" title={m.email_owner ?? undefined}>
                                 {m.email_owner || t("common.none")}
@@ -625,25 +734,46 @@ export function AgentsAdminView(props: {
                         <div className="agent-usage-row">
                           <div className="agent-usage-head">
                             <span className="agent-usage-title">{t("usage.title")}</span>
-                            <div className="agent-sub-tags">
+                            <div className="agent-probe-actions">
                               <button
                                 type="button"
-                                className="btn-ghost btn-sm agent-usage-btn"
-                                onClick={() => void requestVersion(m.recipient)}
-                                title={t("version.check")}
+                                className={`btn-ghost btn-sm agent-probe-btn${versionBusy ? " is-busy" : ""}`}
+                                disabled={Boolean(versionBusy)}
+                                aria-busy={Boolean(versionBusy)}
+                                onClick={() => void requestCommand(m.recipient, "version")}
+                                title={versionBusy ? t("version.lockedHint") : t("version.check")}
                                 aria-label={`${t("version.check")} — ${m.name}`}
                               >
-                                <span>{t("version.check")}</span>
+                                {versionBusy && <span className="probe-dot" aria-hidden="true" />}
+                                <span>
+                                  {versionBusy === "processing"
+                                    ? t("version.processing")
+                                    : versionBusy
+                                      ? t("version.pending")
+                                      : t("version.check")}
+                                </span>
                               </button>
                               <button
                                 type="button"
-                                className="btn-ghost btn-sm agent-usage-btn"
-                                onClick={() => void requestUsage(m.recipient)}
-                                title={t("usage.send")}
+                                className={`btn-ghost btn-sm agent-probe-btn${usageBusy ? " is-busy" : ""}`}
+                                disabled={Boolean(usageBusy)}
+                                aria-busy={Boolean(usageBusy)}
+                                onClick={() => void requestCommand(m.recipient, "usage")}
+                                title={usageBusy ? t("usage.lockedHint") : t("usage.send")}
                                 aria-label={`${t("usage.send")} — ${m.name}`}
                               >
-                                <ActivityIcon size={13} />
-                                <span>{t("usage.send")}</span>
+                                {usageBusy ? (
+                                  <span className="probe-dot" aria-hidden="true" />
+                                ) : (
+                                  <ActivityIcon size={13} />
+                                )}
+                                <span>
+                                  {usageBusy === "processing"
+                                    ? t("usage.processing")
+                                    : usageBusy
+                                      ? t("usage.pending")
+                                      : t("usage.send")}
+                                </span>
                               </button>
                             </div>
                           </div>
@@ -653,47 +783,51 @@ export function AgentsAdminView(props: {
                         </div>
 
                         <div className="agent-card-actions">
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm agent-btn-primary"
-                            onClick={() => props.onOpenMuseRoom(m.recipient)}
-                          >
-                            <MessageIcon size={13} />
-                            <span>{t("agents.openDirectRoom")}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm"
-                            onClick={() => setMuseAction({ muse: m, kind: "edit" })}
-                          >
-                            <EditIcon size={13} />
-                            <span>{t("agents.edit")}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm"
-                            onClick={() => setMuseAction({ muse: m, kind: "rotate" })}
-                          >
-                            <KeyIcon size={13} />
-                            <span>{t("agents.rotate")}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm"
-                            onClick={() => setMuseAction({ muse: m, kind: "rotatePatch" })}
-                          >
-                            <KeyIcon size={13} />
-                            <span>{t("agents.rotatePatch")}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm btn-icon-only danger-text"
-                            aria-label={t("agents.deleteMuseAria", { name: m.name })}
-                            title={t("agents.deleteMuseAria", { name: m.name })}
-                            onClick={() => setMuseAction({ muse: m, kind: "delete" })}
-                          >
-                            <TrashIcon size={13} />
-                          </button>
+                          <div className="agent-card-actions-row">
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm agent-btn-primary"
+                              onClick={() => props.onOpenMuseRoom(m.recipient)}
+                            >
+                              <MessageIcon size={13} />
+                              <span>{t("agents.openDirectRoom")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              onClick={() => setMuseAction({ muse: m, kind: "edit" })}
+                            >
+                              <EditIcon size={13} />
+                              <span>{t("agents.edit")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm btn-icon-only danger-text"
+                              aria-label={t("agents.deleteMuseAria", { name: m.name })}
+                              title={t("agents.deleteMuseAria", { name: m.name })}
+                              onClick={() => setMuseAction({ muse: m, kind: "delete" })}
+                            >
+                              <TrashIcon size={13} />
+                            </button>
+                          </div>
+                          <div className="agent-token-actions">
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              onClick={() => setMuseAction({ muse: m, kind: "rotate" })}
+                            >
+                              <KeyIcon size={13} />
+                              <span>{t("agents.rotate")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              onClick={() => setMuseAction({ muse: m, kind: "rotatePatch" })}
+                            >
+                              <KeyIcon size={13} />
+                              <span>{t("agents.rotatePatch")}</span>
+                            </button>
+                          </div>
                         </div>
                       </article>
                     );
@@ -752,40 +886,24 @@ export function AgentsAdminView(props: {
                           </div>
                         </div>
 
-                        <div className="agent-meta-grid">
-                          <div className="agent-meta-pair span-2">
-                            <span className="agent-meta-k">{t("agents.metaEndpoint")}</span>
-                            <code className="agent-meta-code" title={a.base_url}>
-                              {a.base_url}
-                            </code>
-                          </div>
-
-                          <div className="agent-meta-pair">
-                            <span className="agent-meta-k">{t("agents.metaApiKey")}</span>
-                            <span className="agent-meta-copy-wrap">
-                              <code className="agent-meta-code" title={a.api_key}>
-                                {a.api_key}
+                        <div className="agent-meta-block">
+                          <div className="agent-meta-grid">
+                            <div className="agent-meta-pair span-2">
+                              <span className="agent-meta-k">{t("agents.metaEndpoint")}</span>
+                              <code className="agent-meta-code" title={a.base_url}>
+                                {a.base_url}
                               </code>
-                              <button
-                                type="button"
-                                className="btn-quiet btn-icon-copy"
-                                aria-label={t("keys.copyBtn")}
-                                title={t("keys.copyBtn")}
-                                onClick={() => copyText(a.api_key, t("keys.copied"))}
-                              >
-                                <CopyIcon size={12} />
-                              </button>
-                            </span>
-                          </div>
+                            </div>
 
-                          <div className="agent-meta-pair">
-                            <span className="agent-meta-k">{t("agents.metaProjects")}</span>
-                            <span className="agent-meta-v">
-                              {t("agents.projectsValue", {
-                                count: pCount,
-                                date: fmtTime(a.created_at, lang),
-                              })}
-                            </span>
+                            <div className="agent-meta-pair span-2">
+                              <span className="agent-meta-k">{t("agents.metaProjects")}</span>
+                              <span className="agent-meta-v">
+                                {t("agents.projectsValue", {
+                                  count: pCount,
+                                  date: fmtTime(a.created_at, lang),
+                                })}
+                              </span>
+                            </div>
                           </div>
                         </div>
 
@@ -818,34 +936,36 @@ export function AgentsAdminView(props: {
                         )}
 
                         <div className="agent-card-actions">
-                          <button
-                            type="button"
-                            className={`btn-ghost btn-sm agent-btn-primary${testState?.testing ? " is-loading" : ""}`}
-                            disabled={testState?.testing}
-                            onClick={() => void runConnectionTest(a)}
-                          >
-                            <PlugIcon size={13} />
-                            <span>
-                              {testState?.testing ? t("agents.testTesting") : t("agents.testBtn")}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm"
-                            onClick={() => setOaiModal({ open: true, agent: a })}
-                          >
-                            <EditIcon size={13} />
-                            <span>{t("common.edit")}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm btn-icon-only danger-text"
-                            aria-label={t("agents.deleteOpenAIAria", { name: a.name })}
-                            title={t("agents.deleteOpenAIAria", { name: a.name })}
-                            onClick={() => setOaiDelete(a)}
-                          >
-                            <TrashIcon size={13} />
-                          </button>
+                          <div className="agent-card-actions-row">
+                            <button
+                              type="button"
+                              className={`btn-ghost btn-sm agent-btn-primary${testState?.testing ? " is-loading" : ""}`}
+                              disabled={testState?.testing}
+                              onClick={() => void runConnectionTest(a)}
+                            >
+                              <PlugIcon size={13} />
+                              <span>
+                                {testState?.testing ? t("agents.testTesting") : t("agents.testBtn")}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              onClick={() => setOaiModal({ open: true, agent: a })}
+                            >
+                              <EditIcon size={13} />
+                              <span>{t("common.edit")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm btn-icon-only danger-text"
+                              aria-label={t("agents.deleteOpenAIAria", { name: a.name })}
+                              title={t("agents.deleteOpenAIAria", { name: a.name })}
+                              onClick={() => setOaiDelete(a)}
+                            >
+                              <TrashIcon size={13} />
+                            </button>
+                          </div>
                         </div>
                       </article>
                     );

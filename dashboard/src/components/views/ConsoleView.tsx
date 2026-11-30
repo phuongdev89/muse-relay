@@ -20,6 +20,7 @@ import { Chip, ErrorMsg, Modal, copyText, toast } from "../common/ui";
 import { AgentsAdminView } from "./AgentsAdminView";
 import { ApiDocsTab } from "./ApiDocsView";
 import { ApiLogsTab } from "./ApiLogsView";
+import { MigrationsView } from "./MigrationsView";
 
 type NumDays = 7 | 14 | 30;
 
@@ -31,6 +32,7 @@ const DAY_OPTIONS: NumDays[] = [7, 14, 30];
 const TAB_HEAD: Record<ConsoleTab, { titleKey: I18nKey; subKey: I18nKey }> = {
   dashboard: { titleKey: "mc.tabDashboard", subKey: "mc.tabDashboardSub" },
   agents: { titleKey: "mc.tabAgents", subKey: "agents.sub" },
+  migrations: { titleKey: "mc.tabMigrations", subKey: "mc.tabMigrationsSub" },
   keys: { titleKey: "mc.tabKeys", subKey: "keys.sub" },
   docs: { titleKey: "mc.tabDocs", subKey: "docs.sub" },
   logs: { titleKey: "mc.tabLogs", subKey: "logs.sub" },
@@ -90,6 +92,11 @@ export function ConsoleView(props: {
       {tab === "agents" && (
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabAgents")}>
           <AgentsAdminView {...restProps} />
+        </div>
+      )}
+      {tab === "migrations" && (
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabMigrations")}>
+          <MigrationsView onFleetChanged={props.onRefresh} />
         </div>
       )}
       {tab === "keys" && (

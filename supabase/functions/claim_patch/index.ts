@@ -106,15 +106,35 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    // 3. Query oldest valid pending patches for this Muse.
+    // 3. Enforce single-file sequential migration execution: never claim another
+    // patch while one is still processing for this Muse.
+    let activeProcessingQuery = admin
+      .from("relay_patches")
+      .select("id")
+      .eq("recipient", muse.recipient)
+      .eq("status", "processing")
+      .limit(1);
+    if (allowedOwner) {
+      activeProcessingQuery = activeProcessingQuery.eq("owner_id", allowedOwner);
+    }
+    const { data: activeProcessing, error: activeProcError } = await activeProcessingQuery;
+    if (activeProcError) {
+      return jsonResponse({ error: "db_error", detail: activeProcError.message }, 500);
+    }
+    if (activeProcessing && activeProcessing.length > 0) {
+      return jsonResponse({ patch: null });
+    }
+
+    // 4. Query oldest valid pending patches in strict migration order.
     let candidateQuery = admin
       .from("relay_patches")
       .select(
-        "id, owner_id, recipient, version_seq, semver, direction, target_patch_seq, target_semver, manifest, signature, artifact_path, artifact_sha256, attempts",
+        "id, owner_id, recipient, version_seq, migration_id, migration_seq, semver, direction, target_patch_seq, target_semver, manifest, signature, artifact_path, artifact_sha256, attempts",
       )
       .eq("recipient", muse.recipient)
       .eq("status", "pending")
       .gt("expires_at", nowIso)
+      .order("migration_seq", { ascending: true, nullsFirst: false })
       .order("version_seq", { ascending: true })
       .limit(5);
     if (allowedOwner) {
@@ -126,7 +146,60 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: "db_error", detail: fetchError.message }, 500);
     }
 
+    // Check if an un-recovered failed migration sits earlier in the sequence.
+    let failedMigrationSeq: number | null = null;
+    if ((candidates ?? []).some((c) => typeof c.migration_seq === "number")) {
+      let failedQuery = admin
+        .from("relay_patches")
+        .select("migration_id, migration_seq")
+        .eq("recipient", muse.recipient)
+        .eq("status", "failed")
+        .not("migration_seq", "is", null)
+        .order("migration_seq", { ascending: true })
+        .limit(20);
+      if (allowedOwner) {
+        failedQuery = failedQuery.eq("owner_id", allowedOwner);
+      }
+      const { data: failedRows } = await failedQuery;
+      if (failedRows && failedRows.length > 0) {
+        let appliedQuery = admin
+          .from("relay_patches")
+          .select("migration_id")
+          .eq("recipient", muse.recipient)
+          .eq("status", "applied")
+          .not("migration_id", "is", null);
+        if (allowedOwner) {
+          appliedQuery = appliedQuery.eq("owner_id", allowedOwner);
+        }
+        const { data: appliedRows } = await appliedQuery;
+        const appliedIds = new Set(
+          (appliedRows ?? [])
+            .map((r) => (typeof r.migration_id === "string" ? r.migration_id : ""))
+            .filter(Boolean),
+        );
+        for (const f of failedRows) {
+          const mid = typeof f.migration_id === "string" ? f.migration_id : "";
+          const mseq = typeof f.migration_seq === "number" ? f.migration_seq : null;
+          if (mseq !== null && (!mid || !appliedIds.has(mid))) {
+            failedMigrationSeq = mseq;
+            break;
+          }
+        }
+      }
+    }
+
     for (const candidate of candidates ?? []) {
+      if (
+        failedMigrationSeq !== null &&
+        typeof candidate.migration_seq === "number" &&
+        candidate.migration_seq > failedMigrationSeq
+      ) {
+        return jsonResponse({
+          patch: null,
+          blocked_by_migration_seq: failedMigrationSeq,
+        });
+      }
+
       let validManifestRecipient: string | null = null;
       let sigOk = false;
       try {
@@ -170,7 +243,7 @@ Deno.serve(async (req: Request) => {
         .eq("id", candidate.id)
         .eq("status", "pending")
         .select(
-          "id, claim_id, version_seq, semver, direction, target_patch_seq, target_semver, manifest, signature, artifact_path, artifact_sha256, claim_expires_at, attempts",
+          "id, claim_id, version_seq, migration_id, migration_seq, semver, direction, target_patch_seq, target_semver, manifest, signature, artifact_path, artifact_sha256, claim_expires_at, attempts",
         )
         .maybeSingle();
 
@@ -191,6 +264,8 @@ Deno.serve(async (req: Request) => {
           id: claimed.id,
           claim_id: claimed.claim_id,
           version_seq: claimed.version_seq,
+          migration_id: claimed.migration_id ?? null,
+          migration_seq: claimed.migration_seq ?? null,
           semver: claimed.semver,
           direction: claimed.direction,
           target_patch_seq: claimed.target_patch_seq,

@@ -31,6 +31,7 @@ BƯỚC 2 — ENDPOINTS (POST, JSON)
   + claim_patch: POST ${supabaseUrl}/functions/v1/claim_patch (Headers: x-patch-token: <PATCH_TOKEN từ vault>, Content-Type: application/json; Body: {})
   + submit_patch_result: POST ${supabaseUrl}/functions/v1/submit_patch_result (Headers: x-patch-token: <PATCH_TOKEN từ vault>, Content-Type: application/json)
   + Xác minh chữ ký Ed25519 từ owner trước khi áp dụng; không dùng RELAY_TOKEN cho kênh vá và ngược lại.
+  + Chạy lần lượt theo migration_seq / version_seq; nếu operation có type="apply_prompt", thực hiện đúng chỉ dẫn trong op.prompt theo direction (upgrade/downgrade/rollback) & semver rồi báo kết quả qua submit_patch_result.
 
 BƯỚC 3 — PHÍA MUSE TỰ DỰNG (CONNECTOR, HOOK, CRON)
 - Custom connector custom.supabase-relay với helper relay.py có lệnh claim và submit-result:

@@ -219,10 +219,10 @@ export interface SpeakerContext {
 
 /** Mission Control sub-tabs — one room per section, driven by the sidebar
  * submenu (no in-page tab bar). "dashboard" = usage charts home. */
-export type ConsoleTab = "dashboard" | "agents" | "keys" | "docs" | "logs";
+export type ConsoleTab = "dashboard" | "agents" | "migrations" | "keys" | "docs" | "logs";
 
-/** Sidebar submenu order (Dashboard | Agents | API Keys | API Docs | History). */
-export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "keys", "docs", "logs"];
+/** Sidebar submenu order (Dashboard | Agents | Migrations | API Keys | API Docs | History). */
+export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "migrations", "keys", "docs", "logs"];
 
 export type ActiveRoom =
   | { kind: "overview" }
@@ -234,10 +234,11 @@ export type ActiveRoom =
   | null;
 
 /** Valid Mission Control hash fragments: "#/agents" (legacy → dashboard),
- * "#/agents/keys", "#/agents/docs", "#/agents/logs", … */
+ * "#/agents/migrations", "#/agents/keys", "#/agents/docs", "#/agents/logs", … */
 export function parseConsoleTab(raw: string | undefined): ConsoleTab {
   switch (raw) {
     case "agents":
+    case "migrations":
     case "keys":
     case "docs":
     case "logs":
@@ -311,4 +312,62 @@ export interface ToolRunRecord {
   steps: ToolRunStepState[];
   created_at: string;
   updated_at: string;
+}
+
+// ---- Fleet Migrations (relay_patches) --------------------------------------
+
+export type PatchDirection = "upgrade" | "downgrade" | "rollback";
+
+export interface RelayMigration {
+  id: string;
+  seq: number;
+  semver: string;
+  direction: PatchDirection;
+  target_migration_seq: number | null;
+  target_semver: string | null;
+  prompt: string;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface MigrationMuseStatus {
+  recipient: string;
+  name: string;
+  relay_version: string | null;
+  patch_seq: number | null;
+  has_patch_token: boolean;
+  version_checked_at: string | null;
+  last_claim_at: string | null;
+}
+
+export interface MigrationPatchRun {
+  patch_id: string;
+  recipient: string;
+  migration_id: string;
+  migration_seq: number;
+  version_seq: number;
+  semver: string;
+  direction: PatchDirection;
+  status: "pending" | "processing" | "applied" | "failed";
+  error: string | null;
+  expires_at: string;
+  claimed_at: string | null;
+  completed_at: string | null;
+  attempts: number;
+  created_at: string;
+}
+
+export interface MigrationOverview {
+  migrations: RelayMigration[];
+  muses: MigrationMuseStatus[];
+  runs: MigrationPatchRun[];
+  signingReady: boolean;
+  publicKeyBase64: string | null;
+}
+
+export interface MigrationSyncSummary {
+  queued: number;
+  skippedNoToken: string[];
+  failedBlocked: string[];
+  errors: string[];
 }

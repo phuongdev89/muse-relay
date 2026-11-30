@@ -205,6 +205,20 @@ function validateOperation(op: unknown, index: number): void {
     return;
   }
 
+  if (type === "apply_prompt") {
+    rejectUnknownKeys(op, ["type", "prompt", "notes"]);
+    const prompt = op["prompt"];
+    if (typeof prompt !== "string" || prompt.trim().length < 1 || prompt.length > 20_000) {
+      throw new Error(`operations[${index}].prompt must be 1-20000 characters`);
+    }
+    if (op["notes"] !== undefined && op["notes"] !== null) {
+      if (typeof op["notes"] !== "string" || op["notes"].length > 500) {
+        throw new Error(`operations[${index}].notes must be a string of at most 500 characters`);
+      }
+    }
+    return;
+  }
+
   if (type === "rollback") {
     rejectUnknownKeys(op, ["type", "target_patch_seq", "target_semver"]);
     const hasSeq = op["target_patch_seq"] !== undefined && op["target_patch_seq"] !== null;

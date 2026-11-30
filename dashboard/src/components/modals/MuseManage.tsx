@@ -6,6 +6,7 @@ import {
   rotateMusePatchToken,
   rotateMuseToken,
   sha256Hex,
+  syncFleetMigrations,
   updateMuse,
 } from "../../lib/api";
 import { isValidDropboxRoot, isValidMuseEmail } from "../../lib/dropbox";
@@ -277,6 +278,7 @@ export function RotateDialog(props: {
     }
     setToken(newToken);
     setPhase("done");
+    if (isPatch) void syncFleetMigrations();
     props.onRotated();
     toast(t(isPatch ? "mm.rotatePatchOk" : "mm.rotateOk"));
   }

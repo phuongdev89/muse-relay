@@ -8,13 +8,17 @@ import type {
   GroupBubble,
   GroupPost,
   MessageParams,
+  MigrationOverview,
+  MigrationSyncSummary,
   Muse,
   OpenAIAgent,
   OpenAIMessage,
+  PatchDirection,
   Project,
   ProjectAgent,
   RelayMessage,
   RelayMessageAction,
+  RelayMigration,
   RelayResult,
   ReplyToMeta,
   SpeakerContext,
@@ -27,6 +31,7 @@ import type {
   ToolStep,
 } from "../types";
 import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./dropbox";
+import { ownerState, type OwnerState } from "./format";
 import { tNow } from "./i18n";
 import { db } from "./supabase";
 
@@ -860,6 +865,60 @@ export async function fetchUsageReports(): Promise<{
   } catch (err) {
     return {
       reports,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export type RelayCommandKind = "usage" | "version";
+
+export interface RelayCommandState {
+  command: RelayCommandKind;
+  status: OwnerState;
+  createdAt: string;
+}
+
+/** Latest `usage` and `version` command row per lowercase muse recipient.
+ * Used to disable re-sending until the previous command is done/failed (or
+ * expired so an offline muse never permanently locks the control). */
+export async function fetchCommandStates(): Promise<{
+  states: Map<string, Partial<Record<RelayCommandKind, RelayCommandState>>>;
+  error: string | null;
+}> {
+  const states = new Map<string, Partial<Record<RelayCommandKind, RelayCommandState>>>();
+  try {
+    const msgs = await db
+      .from("relay_messages")
+      .select("id,recipient,status,params,created_at,expires_at,claim_expires_at")
+      .eq("action", "command")
+      .order("created_at", { ascending: false })
+      .limit(300);
+    if (msgs.error) return { states, error: msgs.error.message };
+    for (const row of msgs.data ?? []) {
+      const recipient = typeof row.recipient === "string" ? row.recipient.toLowerCase() : "";
+      if (!recipient) continue;
+      const cmdRaw = (row.params as { command?: unknown } | null)?.command;
+      if (cmdRaw !== "usage" && cmdRaw !== "version") continue;
+      let entry = states.get(recipient);
+      if (!entry) {
+        entry = {};
+        states.set(recipient, entry);
+      }
+      if (entry[cmdRaw]) continue;
+      entry[cmdRaw] = {
+        command: cmdRaw,
+        status: ownerState(
+          String(row.status ?? "pending"),
+          typeof row.expires_at === "string" ? row.expires_at : null,
+          typeof row.claim_expires_at === "string" ? row.claim_expires_at : null,
+        ),
+        createdAt: String(row.created_at ?? ""),
+      };
+    }
+    return { states, error: null };
+  } catch (err) {
+    return {
+      states,
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -2367,4 +2426,87 @@ export async function fetchToolRuns(
     .map(parseToolRunRecord)
     .filter((r): r is ToolRunRecord => r !== null);
   return { runs, error: null };
+}
+
+// ---- Fleet Patch Migrations ------------------------------------------------
+
+export async function fetchMigrationOverview(): Promise<{
+  overview: MigrationOverview | null;
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest("/api/patches/migrations");
+  if (error) return { overview: null, error };
+  if (
+    !payload ||
+    !Array.isArray(payload.migrations) ||
+    !Array.isArray(payload.muses) ||
+    !Array.isArray(payload.runs)
+  ) {
+    return { overview: null, error: tNow("api.invalidJson") };
+  }
+  return {
+    overview: {
+      migrations: payload.migrations as RelayMigration[],
+      muses: payload.muses as MigrationOverview["muses"],
+      runs: payload.runs as MigrationOverview["runs"],
+      signingReady: Boolean(payload.signingReady),
+      publicKeyBase64:
+        typeof payload.publicKeyBase64 === "string" ? payload.publicKeyBase64 : null,
+    },
+    error: null,
+  };
+}
+
+export async function createAndDispatchMigration(input: {
+  semver: string;
+  direction: PatchDirection;
+  prompt: string;
+  notes?: string;
+  target_migration_seq?: number | null;
+  target_semver?: string | null;
+}): Promise<{
+  migration: RelayMigration | null;
+  sync: MigrationSyncSummary | null;
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest("/api/patches/migrations", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { migration: null, sync: null, error };
+  return {
+    migration: (payload?.migration as RelayMigration | undefined) ?? null,
+    sync: (payload?.sync as MigrationSyncSummary | undefined) ?? null,
+    error: null,
+  };
+}
+
+export async function syncFleetMigrations(): Promise<{
+  sync: MigrationSyncSummary | null;
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest("/api/patches/sync", {
+    method: "POST",
+  });
+  if (error) return { sync: null, error };
+  return {
+    sync: (payload?.sync as MigrationSyncSummary | undefined) ?? null,
+    error: null,
+  };
+}
+
+export async function retryMigrationPatch(input: {
+  migration_id: string;
+  recipient?: string;
+}): Promise<{ queued: number; errors: string[]; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/patches/retry", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { queued: 0, errors: [], error };
+  return {
+    queued: typeof payload?.queued === "number" ? payload.queued : 0,
+    errors: Array.isArray(payload?.errors) ? (payload.errors as string[]) : [],
+    error: null,
+  };
 }

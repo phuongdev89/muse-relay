@@ -35,7 +35,7 @@ import {
 } from "../lib/reads";
 import { newUuid } from "../lib/uuid";
 import type { ActiveRoom } from "../types";
-import { parseConsoleTab } from "../types";
+import { parseConsoleTab, type MigrationPatchRun, type RelayMigration } from "../types";
 import {
   MOCK_OWNER_EMAIL,
   MOCK_SUPABASE_URL,
@@ -150,6 +150,54 @@ export function installMockHarness(): void {
   const sendLog: Record<string, unknown>[] = [];
   (window as unknown as { __sendLog: Record<string, unknown>[] }).__sendLog = sendLog;
 
+  let mockMigrations: RelayMigration[] = [
+    {
+      id: "mig-1",
+      seq: 1,
+      semver: "1.1.0",
+      direction: "upgrade",
+      target_migration_seq: null,
+      target_semver: null,
+      prompt: "Cập nhật relay.py hỗ trợ /version và header X-Relay-Version.",
+      notes: "Thêm tracking phiên bản",
+      created_at: new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
+    },
+  ];
+  let mockPatchRuns: MigrationPatchRun[] = [
+    {
+      patch_id: "pat-1",
+      recipient: mockMuses[0].recipient,
+      migration_id: "mig-1",
+      migration_seq: 1,
+      version_seq: 1,
+      semver: "1.1.0",
+      direction: "upgrade",
+      status: "applied",
+      error: null,
+      expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+      claimed_at: new Date(Date.now() - 100 * 60_000).toISOString(),
+      completed_at: new Date(Date.now() - 99 * 60_000).toISOString(),
+      attempts: 1,
+      created_at: new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
+    },
+    {
+      patch_id: "pat-2",
+      recipient: mockMuses[1].recipient,
+      migration_id: "mig-1",
+      migration_seq: 1,
+      version_seq: 1,
+      semver: "1.1.0",
+      direction: "upgrade",
+      status: "pending",
+      error: null,
+      expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+      claimed_at: null,
+      completed_at: null,
+      attempts: 0,
+      created_at: new Date(Date.now() - 2 * 60 * 60_000).toISOString(),
+    },
+  ];
+
   const respond = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), {
       status,
@@ -230,6 +278,83 @@ export function installMockHarness(): void {
 
     if (path === "/api/usage/summary") return respond(mockUsageSummary(daysParam));
     if (path === "/api/usage/relay-summary") return respond(mockRelaySummary(daysParam));
+
+    if (path === "/api/patches/migrations") {
+      if (method === "GET") {
+        return respond({
+          migrations: [...mockMigrations].sort((a, b) => b.seq - a.seq),
+          muses: mockMuses.map((m, idx) => ({
+            recipient: m.recipient,
+            name: m.name,
+            relay_version: idx === 0 ? "1.1.0" : "1.0.0",
+            patch_seq: idx === 0 ? 1 : 0,
+            has_patch_token: true,
+            version_checked_at: m.last_claim_at,
+            last_claim_at: m.last_claim_at,
+          })),
+          runs: mockPatchRuns,
+          signingReady: true,
+          publicKeyBase64: "bW9jay1lZDI1NTE5LXB1YmtleS0zMmJ5dGVzMDAwMDAwMDA=",
+        });
+      }
+      if (method === "POST") {
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        } catch {
+          // ignore
+        }
+        const seq = (mockMigrations[mockMigrations.length - 1]?.seq ?? 0) + 1;
+        const mig = {
+          id: `mig-${seq}`,
+          seq,
+          semver: String(body.semver ?? "1.2.0"),
+          direction: (body.direction as "upgrade" | "downgrade" | "rollback") ?? "upgrade",
+          target_migration_seq:
+            typeof body.target_migration_seq === "number" ? body.target_migration_seq : null,
+          target_semver: typeof body.target_semver === "string" ? body.target_semver : null,
+          prompt: String(body.prompt ?? ""),
+          notes: typeof body.notes === "string" ? body.notes : null,
+          created_at: new Date().toISOString(),
+        };
+        mockMigrations = [...mockMigrations, mig];
+        let queued = 0;
+        for (const m of mockMuses) {
+          mockPatchRuns = [
+            ...mockPatchRuns,
+            {
+              patch_id: `pat-${seq}-${m.recipient.slice(0, 4)}`,
+              recipient: m.recipient,
+              migration_id: mig.id,
+              migration_seq: seq,
+              version_seq: seq,
+              semver: mig.semver,
+              direction: mig.direction,
+              status: "pending",
+              error: null,
+              expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+              claimed_at: null,
+              completed_at: null,
+              attempts: 0,
+              created_at: new Date().toISOString(),
+            },
+          ];
+          queued++;
+        }
+        return respond({
+          migration: mig,
+          sync: { queued, skippedNoToken: [], failedBlocked: [], errors: [] },
+        }, 201);
+      }
+    }
+
+    if (path === "/api/patches/sync" && method === "POST") {
+      return respond({ sync: { queued: 0, skippedNoToken: [], failedBlocked: [], errors: [] } });
+    }
+
+    if (path === "/api/patches/retry" && method === "POST") {
+      return respond({ queued: 1, errors: [] });
+    }
 
     // ---- /api/usage/logs (request history, Dev A contract) --------------------
     if (path === "/api/usage/logs") {
