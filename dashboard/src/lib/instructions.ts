@@ -27,6 +27,10 @@ BƯỚC 2 — ENDPOINTS (POST, JSON)
   Body: {} -> trả {"message": null} nếu hàng đợi trống.
 - submit_result: POST ${supabaseUrl}/functions/v1/submit_result
   Headers: x-relay-token: <RELAY_TOKEN từ vault>, Content-Type: application/json
+- Kênh vá bảo trì tùy chọn (chỉ dùng khi owner cấp PATCH_TOKEN trong vault và PATCH_OWNER_PUBLIC_KEY):
+  + claim_patch: POST ${supabaseUrl}/functions/v1/claim_patch (Headers: x-patch-token: <PATCH_TOKEN từ vault>, Content-Type: application/json; Body: {})
+  + submit_patch_result: POST ${supabaseUrl}/functions/v1/submit_patch_result (Headers: x-patch-token: <PATCH_TOKEN từ vault>, Content-Type: application/json)
+  + Xác minh chữ ký Ed25519 từ owner trước khi áp dụng; không dùng RELAY_TOKEN cho kênh vá và ngược lại.
 
 BƯỚC 3 — PHÍA MUSE TỰ DỰNG (CONNECTOR, HOOK, CRON)
 - Custom connector custom.supabase-relay với helper relay.py có lệnh claim và submit-result:

@@ -59,7 +59,7 @@ export function MuseRoom(props: {
   muse: Muse;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
-  onOpenAction: (action: "edit" | "rotate" | "delete" | "clear") => void;
+  onOpenAction: (action: "edit" | "rotate" | "rotatePatch" | "delete" | "clear") => void;
   onPathsChange: (paths: string[]) => void;
   onMessageSent?: () => void;
   refreshTrigger?: number;
@@ -514,6 +514,7 @@ export function MuseRoom(props: {
           <MuseManageMenu
             onEdit={() => props.onOpenAction("edit")}
             onRotate={() => props.onOpenAction("rotate")}
+            onRotatePatch={() => props.onOpenAction("rotatePatch")}
             onDelete={() => props.onOpenAction("delete")}
           />
           <button

@@ -140,6 +140,17 @@ export async function rotateMuseToken(
   return error?.message ?? null;
 }
 
+export async function rotateMusePatchToken(
+  recipient: string,
+  patchTokenHash: string,
+): Promise<string | null> {
+  const { error } = await db
+    .from("relay_muses")
+    .update({ patch_token_hash: patchTokenHash })
+    .eq("recipient", recipient);
+  return error?.message ?? null;
+}
+
 async function deleteProjectAgentByRef(
   agentKind: AgentKind,
   agentRef: string,

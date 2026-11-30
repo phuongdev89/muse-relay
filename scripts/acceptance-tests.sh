@@ -1140,6 +1140,215 @@ SUBD=$(curl -s -m 20 -o "$TMP_DIR/at11" -w '%{http_code}' -X POST "$BASE/functio
 MSG_D=$(cat "$TMP_DIR/at11" | jqpy "import json,sys; print(json.load(sys.stdin).get('message_id',''))")
 [ "$SUBD" = "201" ] && [ -n "$MSG_D" ] && ok "T11 rich chat -> 201" || bad "T11 got $SUBD: $(head -c 200 "$TMP_DIR/at11")"
 
+echo "== T-PATCH: Ed25519 maintenance patch channel =="
+c=$(curl -s -m 20 -o "$TMP_DIR/atp1a" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch" -H 'content-type: application/json' -d '{}')
+[ "$c" = "401" ] && ok "T-PATCH-a1 submit_patch no-auth -> 401" || bad "T-PATCH-a1 got $c: $(head -c 120 "$TMP_DIR/atp1a")"
+c=$(curl -s -m 20 -o "$TMP_DIR/atp1b" -w '%{http_code}' -X POST "$BASE/functions/v1/claim_patch" -H 'content-type: application/json' -d '{}')
+[ "$c" = "401" ] && ok "T-PATCH-a2 claim_patch no-token -> 401" || bad "T-PATCH-a2 got $c: $(head -c 120 "$TMP_DIR/atp1b")"
+c=$(curl -s -m 20 -o "$TMP_DIR/atp1c" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch_result" -H 'content-type: application/json' -d '{}')
+[ "$c" = "401" ] && ok "T-PATCH-a3 submit_patch_result no-token -> 401" || bad "T-PATCH-a3 got $c: $(head -c 120 "$TMP_DIR/atp1c")"
+
+PM_REC=$(python -I -c "import uuid; print(uuid.uuid4())")
+PM_RELAY_TOKEN=$(python -I -c "import secrets; print(secrets.token_hex(32))")
+PM_PATCH_TOKEN=$(python -I -c "import secrets; print(secrets.token_hex(32))")
+export PM_RELAY_TOKEN PM_PATCH_TOKEN
+PM_RELAY_HASH=$(python -I -c "import hashlib,os; print(hashlib.sha256(os.environ['PM_RELAY_TOKEN'].encode()).hexdigest())")
+PM_PATCH_HASH=$(python -I -c "import hashlib,os; print(hashlib.sha256(os.environ['PM_PATCH_TOKEN'].encode()).hexdigest())")
+PM_BODY="$TMP_DIR/acceptance-pm-muse.json"
+printf '{"owner_id":"%s","recipient":"%s","name":"Acceptance Patch Muse","token_hash":"%s","patch_token_hash":"%s","dropbox_root":"/acceptance-patch/","relay_version":"1.0.0","patch_seq":0}' \
+  "$RELAY_OWNER_ID" "$PM_REC" "$PM_RELAY_HASH" "$PM_PATCH_HASH" > "$PM_BODY"
+PMC=$(curl -s -m 20 -o "$TMP_DIR/atpm_reg" -w '%{http_code}' -X POST "$BASE/rest/v1/relay_muses" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -H 'Prefer: return=minimal' -d @"$PM_BODY")
+rm -f "$PM_BODY"
+[ "$PMC" = "201" ] && ok "T-PATCH-reg registered test muse with patch_token_hash" || bad "T-PATCH-reg got $PMC: $(head -c 150 "$TMP_DIR/atpm_reg")"
+
+# x-relay-token must NEVER authenticate claim_patch (separate credential channel)
+c=$(curl -s -m 20 -o "$TMP_DIR/atp_iso" -w '%{http_code}' -X POST "$BASE/functions/v1/claim_patch" \
+  -H "x-relay-token: $PM_RELAY_TOKEN" -H 'content-type: application/json' -d '{}')
+[ "$c" = "401" ] && ok "T-PATCH-b x-relay-token rejected by claim_patch -> 401" || bad "T-PATCH-b got $c"
+
+# Float rejected by client sign-patch.py AND server submit_patch
+python3 - "$PM_REC" > "$TMP_DIR/pm_float.json" <<'PYEOF'
+import datetime, json, sys, uuid
+now = datetime.datetime.now(datetime.timezone.utc)
+print(json.dumps({
+    "patch_id": str(uuid.uuid4()),
+    "recipient_id": sys.argv[1],
+    "version_seq": 1,
+    "semver": "1.1.0",
+    "direction": "upgrade",
+    "issued_at": now.isoformat(),
+    "expires_at": (now + datetime.timedelta(hours=2)).isoformat(),
+    "nonce": "nonce_float_test_01",
+    "operations": [{"type": "replace_text", "path": "relay.py", "old_text": "a", "new_text": "b", "expected_count": 1.5}],
+    "artifact_sha256": None,
+}))
+PYEOF
+if python3 scripts/sign-patch.py sign --private-key data/owner_patch_private.pem --manifest "$TMP_DIR/pm_float.json" --out "$TMP_DIR/pm_float_signed.json" 2>/dev/null; then
+  bad "T-PATCH-c1 sign-patch.py accepted float"
+else
+  ok "T-PATCH-c1 sign-patch.py rejected float"
+fi
+python3 - "$TMP_DIR/pm_float.json" > "$TMP_DIR/pm_float_req.json" <<'PYEOF'
+import base64, json, sys
+m = json.load(open(sys.argv[1]))
+print(json.dumps({"manifest": m, "signature": base64.b64encode(b"\x01" * 64).decode()}))
+PYEOF
+c=$(curl -s -m 20 -o "$TMP_DIR/atp_flt" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -d @"$TMP_DIR/pm_float_req.json")
+[ "$c" = "400" ] && ok "T-PATCH-c2 server rejected float in manifest -> 400" || bad "T-PATCH-c2 got $c: $(head -c 150 "$TMP_DIR/atp_flt")"
+
+# Helper to build signed patch manifest JSON via python3 scripts/sign-patch.py
+make_signed_patch() {
+  local rec="$1" seq="$2" ver="$3" dir="$4" out="$5" tseq="${6:-}" tver="${7:-}" ops="${8:-}"
+  python3 - "$rec" "$seq" "$ver" "$dir" "$TMP_DIR/pm_raw.json" "$tseq" "$tver" "$ops" <<'PYEOF'
+import datetime, json, sys, uuid
+rec, seq, ver, dir_, raw_path, tseq, tver, ops_json = sys.argv[1:9]
+now = datetime.datetime.now(datetime.timezone.utc)
+m = {
+    "patch_id": str(uuid.uuid4()),
+    "recipient_id": rec,
+    "version_seq": int(seq),
+    "semver": ver,
+    "direction": dir_,
+    "issued_at": now.isoformat(),
+    "expires_at": (now + datetime.timedelta(hours=4)).isoformat(),
+    "nonce": f"nonce_{uuid.uuid4().hex[:16]}",
+    "operations": json.loads(ops_json) if ops_json else [{"type": "run_test", "suite": "smoke"}],
+    "artifact_sha256": None,
+}
+if tseq:
+    m["target_patch_seq"] = int(tseq)
+if tver:
+    m["target_semver"] = tver
+with open(raw_path, "w", encoding="utf-8") as f:
+    json.dump(m, f)
+PYEOF
+  python3 scripts/sign-patch.py sign --private-key data/owner_patch_private.pem --manifest "$TMP_DIR/pm_raw.json" --out "$out" > /dev/null
+}
+
+# Bad signature -> 403 invalid_signature
+make_signed_patch "$PM_REC" 1 "1.1.0" "upgrade" "$TMP_DIR/pm1_signed.json"
+python3 - "$TMP_DIR/pm1_signed.json" > "$TMP_DIR/pm1_badsig.json" <<'PYEOF'
+import base64, json, sys
+d = json.load(open(sys.argv[1]))
+raw = bytearray(base64.b64decode(d["signature"]))
+raw[0] ^= 0xff
+d["signature"] = base64.b64encode(bytes(raw)).decode()
+print(json.dumps(d))
+PYEOF
+c=$(curl -s -m 20 -o "$TMP_DIR/atp_bsig" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -d @"$TMP_DIR/pm1_badsig.json")
+[ "$c" = "403" ] && ok "T-PATCH-d tampered Ed25519 signature -> 403" || bad "T-PATCH-d got $c: $(head -c 150 "$TMP_DIR/atp_bsig")"
+
+# Unknown recipient -> 403 recipient_mismatch
+make_signed_patch "00000000-0000-4000-8000-000000000000" 1 "1.1.0" "upgrade" "$TMP_DIR/pm_foreign.json"
+c=$(curl -s -m 20 -o "$TMP_DIR/atp_for" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -d @"$TMP_DIR/pm_foreign.json")
+[ "$c" = "403" ] && ok "T-PATCH-e foreign recipient -> 403" || bad "T-PATCH-e got $c: $(head -c 150 "$TMP_DIR/atp_for")"
+
+# Submit signed upgrade (seq 1 -> 1.1.0), claim_patch, submit_patch_result
+c=$(curl -s -m 20 -o "$TMP_DIR/atp_sub1" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -d @"$TMP_DIR/pm1_signed.json")
+PM1_ID=$(cat "$TMP_DIR/atp_sub1" | jqpy "import json,sys; print(json.load(sys.stdin).get('id',''))")
+[ "$c" = "201" ] && [ -n "$PM1_ID" ] && ok "T-PATCH-f submit signed upgrade (1.1.0, seq 1) -> 201" || bad "T-PATCH-f got $c: $(head -c 150 "$TMP_DIR/atp_sub1")"
+
+CL1=$(curl -s -m 20 -X POST "$BASE/functions/v1/claim_patch" -H "x-patch-token: $PM_PATCH_TOKEN" -H 'content-type: application/json' -d '{}')
+CL1_ID=$(echo "$CL1" | jqpy "import json,sys; p=(json.load(sys.stdin).get('patch') or {}); print(p.get('id',''))")
+CL1_CLAIM=$(echo "$CL1" | jqpy "import json,sys; p=(json.load(sys.stdin).get('patch') or {}); print(p.get('claim_id',''))")
+CL1_DIR=$(echo "$CL1" | jqpy "import json,sys; p=(json.load(sys.stdin).get('patch') or {}); print(p.get('direction',''))")
+[ "$CL1_ID" = "$PM1_ID" ] && [ -n "$CL1_CLAIM" ] && [ "$CL1_DIR" = "upgrade" ] && ok "T-PATCH-g1 claim_patch acquired seq 1 upgrade" || bad "T-PATCH-g1 cl=$CL1"
+
+CL_EMPTY=$(curl -s -m 20 -X POST "$BASE/functions/v1/claim_patch" -H "x-patch-token: $PM_PATCH_TOKEN" -H 'content-type: application/json' -d '{}' | jqpy "import json,sys; print(json.load(sys.stdin).get('patch'))")
+[ "$CL_EMPTY" = "None" ] && ok "T-PATCH-g2 second claim_patch while processing -> null" || bad "T-PATCH-g2 got $CL_EMPTY"
+
+c=$(curl -s -m 20 -o "$TMP_DIR/atp_res1" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch_result" \
+  -H "x-patch-token: $PM_PATCH_TOKEN" -H 'content-type: application/json' \
+  -d "{\"patch_id\":\"$PM1_ID\",\"claim_id\":\"$CL1_CLAIM\",\"status\":\"applied\",\"result\":{\"semver\":\"1.1.0\",\"patch_seq\":1}}")
+PM_MUSE_STATE=$(curl -s -m 20 "$BASE/rest/v1/relay_muses?select=relay_version,patch_seq&recipient=eq.$PM_REC" \
+  -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" \
+  | jqpy "import json,sys; r=json.load(sys.stdin)[0]; print(r.get('relay_version'), r.get('patch_seq'))")
+[ "$c" = "201" ] && [ "$PM_MUSE_STATE" = "1.1.0 1" ] && ok "T-PATCH-h submit_patch_result applied -> 201 + relay_muses synced (1.1.0 1)" || bad "T-PATCH-h c=$c muse='$PM_MUSE_STATE' body=$(head -c 120 "$TMP_DIR/atp_res1")"
+
+# Stale version_seq replay -> 409; invalid upgrade/downgrade semver -> 400
+make_signed_patch "$PM_REC" 1 "1.2.0" "upgrade" "$TMP_DIR/pm_replay.json"
+c=$(curl -s -m 20 -o "$TMP_DIR/atp_rep" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -d @"$TMP_DIR/pm_replay.json")
+[ "$c" = "409" ] && ok "T-PATCH-i stale version_seq -> 409 version_seq_stale" || bad "T-PATCH-i got $c: $(head -c 150 "$TMP_DIR/atp_rep")"
+
+make_signed_patch "$PM_REC" 2 "1.0.5" "upgrade" "$TMP_DIR/pm_badup.json"
+c=$(curl -s -m 20 -o "$TMP_DIR/atp_bup" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -d @"$TMP_DIR/pm_badup.json")
+[ "$c" = "400" ] && ok "T-PATCH-j1 upgrade with lower semver -> 400" || bad "T-PATCH-j1 got $c"
+
+make_signed_patch "$PM_REC" 2 "1.2.0" "downgrade" "$TMP_DIR/pm_baddown.json"
+c=$(curl -s -m 20 -o "$TMP_DIR/atp_bdn" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -d @"$TMP_DIR/pm_baddown.json")
+[ "$c" = "400" ] && ok "T-PATCH-j2 downgrade with higher semver -> 400" || bad "T-PATCH-j2 got $c"
+
+# Valid downgrade (seq 2 -> 1.0.5) & rollback (seq 3 -> 1.0.0)
+make_signed_patch "$PM_REC" 2 "1.0.5" "downgrade" "$TMP_DIR/pm2_down.json"
+c=$(curl -s -m 20 -o "$TMP_DIR/atp_sub2" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -d @"$TMP_DIR/pm2_down.json")
+CL2=$(curl -s -m 20 -X POST "$BASE/functions/v1/claim_patch" -H "x-patch-token: $PM_PATCH_TOKEN" -H 'content-type: application/json' -d '{}')
+CL2_ID=$(echo "$CL2" | jqpy "import json,sys; p=(json.load(sys.stdin).get('patch') or {}); print(p.get('id',''))")
+CL2_CLAIM=$(echo "$CL2" | jqpy "import json,sys; p=(json.load(sys.stdin).get('patch') or {}); print(p.get('claim_id',''))")
+c2=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch_result" \
+  -H "x-patch-token: $PM_PATCH_TOKEN" -H 'content-type: application/json' \
+  -d "{\"patch_id\":\"$CL2_ID\",\"claim_id\":\"$CL2_CLAIM\",\"status\":\"applied\",\"result\":{\"semver\":\"1.0.5\",\"patch_seq\":2}}")
+[ "$c" = "201" ] && [ "$c2" = "201" ] && ok "T-PATCH-k1 downgrade patch submitted, claimed, applied" || bad "T-PATCH-k1 sub=$c res=$c2"
+
+make_signed_patch "$PM_REC" 3 "1.0.0" "rollback" "$TMP_DIR/pm3_rb.json" "0" "1.0.0" '[{"type":"rollback","target_patch_seq":0,"target_semver":"1.0.0"}]'
+c=$(curl -s -m 20 -o "$TMP_DIR/atp_sub3" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -d @"$TMP_DIR/pm3_rb.json")
+CL3=$(curl -s -m 20 -X POST "$BASE/functions/v1/claim_patch" -H "x-patch-token: $PM_PATCH_TOKEN" -H 'content-type: application/json' -d '{}')
+CL3_ID=$(echo "$CL3" | jqpy "import json,sys; p=(json.load(sys.stdin).get('patch') or {}); print(p.get('id',''))")
+CL3_CLAIM=$(echo "$CL3" | jqpy "import json,sys; p=(json.load(sys.stdin).get('patch') or {}); print(p.get('claim_id',''))")
+c2=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST "$BASE/functions/v1/submit_patch_result" \
+  -H "x-patch-token: $PM_PATCH_TOKEN" -H 'content-type: application/json' \
+  -d "{\"patch_id\":\"$CL3_ID\",\"claim_id\":\"$CL3_CLAIM\",\"status\":\"applied\",\"result\":{\"semver\":\"1.0.0\",\"patch_seq\":3}}")
+PM_MUSE_RB=$(curl -s -m 20 "$BASE/rest/v1/relay_muses?select=relay_version,patch_seq&recipient=eq.$PM_REC" \
+  -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" \
+  | jqpy "import json,sys; r=json.load(sys.stdin)[0]; print(r.get('relay_version'), r.get('patch_seq'))")
+[ "$c" = "201" ] && [ "$c2" = "201" ] && [ "$PM_MUSE_RB" = "1.0.0 3" ] && ok "T-PATCH-k2 rollback patch applied -> relay_muses (1.0.0 3)" || bad "T-PATCH-k2 sub=$c res=$c2 muse='$PM_MUSE_RB'"
+
+# Expired pending row -> swept to failed on claim_patch
+make_signed_patch "$PM_REC" 4 "1.0.1" "upgrade" "$TMP_DIR/pm4_exp.json"
+PM4_EXP_ID=$(curl -s -m 20 -X POST "$BASE/functions/v1/submit_patch" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -d @"$TMP_DIR/pm4_exp.json" \
+  | jqpy "import json,sys; print(json.load(sys.stdin).get('id',''))")
+curl -s -m 20 -X PATCH "$BASE/rest/v1/relay_patches?id=eq.$PM4_EXP_ID" \
+  -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" -H 'content-type: application/json' \
+  -d '{"expires_at":"2020-01-01T00:00:00Z"}' > /dev/null
+CL4=$(curl -s -m 20 -X POST "$BASE/functions/v1/claim_patch" -H "x-patch-token: $PM_PATCH_TOKEN" -H 'content-type: application/json' -d '{}' | jqpy "import json,sys; print(json.load(sys.stdin).get('patch'))")
+PM4_ST=$(curl -s -m 20 "$BASE/rest/v1/relay_patches?select=status&id=eq.$PM4_EXP_ID" \
+  -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" | jqpy "import json,sys; print(json.load(sys.stdin)[0]['status'])")
+[ "$CL4" = "None" ] && [ "$PM4_ST" = "failed" ] && ok "T-PATCH-l expired pending swept to failed" || bad "T-PATCH-l cl=$CL4 status=$PM4_ST"
+
+# Stale processing lease -> reclaimed up to 3 attempts, then failed at 3
+make_signed_patch "$PM_REC" 5 "1.0.2" "upgrade" "$TMP_DIR/pm5_rec.json"
+PM5_ID=$(curl -s -m 20 -X POST "$BASE/functions/v1/submit_patch" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' -d @"$TMP_DIR/pm5_rec.json" \
+  | jqpy "import json,sys; print(json.load(sys.stdin).get('id',''))")
+curl -s -m 20 -X PATCH "$BASE/rest/v1/relay_patches?id=eq.$PM5_ID" \
+  -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" -H 'content-type: application/json' \
+  -d '{"status":"processing","claim_id":"11111111-1111-4111-8111-111111111111","claim_expires_at":"2020-01-01T00:00:00Z","attempts":1}' > /dev/null
+CL5=$(curl -s -m 20 -X POST "$BASE/functions/v1/claim_patch" -H "x-patch-token: $PM_PATCH_TOKEN" -H 'content-type: application/json' -d '{}')
+CL5_ATT=$(echo "$CL5" | jqpy "import json,sys; p=(json.load(sys.stdin).get('patch') or {}); print(p.get('attempts',''))")
+[ "$CL5_ATT" = "2" ] && ok "T-PATCH-m1 stale processing reclaimed (attempts=2)" || bad "T-PATCH-m1 cl=$CL5"
+curl -s -m 20 -X PATCH "$BASE/rest/v1/relay_patches?id=eq.$PM5_ID" \
+  -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" -H 'content-type: application/json' \
+  -d '{"status":"processing","claim_expires_at":"2020-01-01T00:00:00Z","attempts":3}' > /dev/null
+CL5_END=$(curl -s -m 20 -X POST "$BASE/functions/v1/claim_patch" -H "x-patch-token: $PM_PATCH_TOKEN" -H 'content-type: application/json' -d '{}' | jqpy "import json,sys; print(json.load(sys.stdin).get('patch'))")
+PM5_ST=$(curl -s -m 20 "$BASE/rest/v1/relay_patches?select=status&id=eq.$PM5_ID" \
+  -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" | jqpy "import json,sys; print(json.load(sys.stdin)[0]['status'])")
+[ "$CL5_END" = "None" ] && [ "$PM5_ST" = "failed" ] && ok "T-PATCH-m2 processing >=3 attempts failed" || bad "T-PATCH-m2 cl=$CL5_END status=$PM5_ST"
+
+echo "== cleanup T-PATCH rows =="
+curl -s -m 20 -X DELETE "$BASE/rest/v1/relay_patches?recipient=eq.$PM_REC" -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" -H "Prefer: return=minimal" > /dev/null
+curl -s -m 20 -X DELETE "$BASE/rest/v1/relay_muses?recipient=eq.$PM_REC" -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" -H "Prefer: return=minimal" > /dev/null
+echo "== end T-PATCH =="
+
 echo "== cleanup test rows =="
 curl -s -m 20 -X DELETE "$BASE/rest/v1/relay_messages?id=eq.$MSG_A" -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" > /dev/null
 curl -s -m 20 -X DELETE "$BASE/rest/v1/relay_messages?id=eq.$MSG_B" -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" > /dev/null

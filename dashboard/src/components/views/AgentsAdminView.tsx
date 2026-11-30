@@ -106,7 +106,7 @@ export function AgentsAdminView(props: {
   // Muse dialogs
   const [museAction, setMuseAction] = useState<{
     muse: Muse;
-    kind: "edit" | "rotate" | "delete";
+    kind: "edit" | "rotate" | "rotatePatch" | "delete";
   } | null>(null);
 
   // OpenAI dialogs
@@ -679,6 +679,14 @@ export function AgentsAdminView(props: {
                           </button>
                           <button
                             type="button"
+                            className="btn-ghost btn-sm"
+                            onClick={() => setMuseAction({ muse: m, kind: "rotatePatch" })}
+                          >
+                            <KeyIcon size={13} />
+                            <span>{t("agents.rotatePatch")}</span>
+                          </button>
+                          <button
+                            type="button"
                             className="btn-ghost btn-sm btn-icon-only danger-text"
                             aria-label={t("agents.deleteMuseAria", { name: m.name })}
                             title={t("agents.deleteMuseAria", { name: m.name })}
@@ -859,9 +867,10 @@ export function AgentsAdminView(props: {
           }}
         />
       )}
-      {museAction?.kind === "rotate" && (
+      {(museAction?.kind === "rotate" || museAction?.kind === "rotatePatch") && (
         <RotateDialog
           muse={museAction.muse}
+          mode={museAction.kind === "rotatePatch" ? "patch" : "relay"}
           onClose={() => setMuseAction(null)}
           onRotated={() => props.onMuseRotated?.()}
         />

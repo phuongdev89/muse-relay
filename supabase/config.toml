@@ -13,3 +13,12 @@ verify_jwt = false
 
 [functions.submit_result]
 verify_jwt = false
+
+[functions.submit_patch]
+verify_jwt = true
+
+[functions.claim_patch]
+verify_jwt = false
+
+[functions.submit_patch_result]
+verify_jwt = false

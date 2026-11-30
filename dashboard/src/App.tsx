@@ -144,9 +144,9 @@ export default function App() {
     project: Project | null;
   }>({ open: false, project: null });
   const [newConvProject, setNewConvProject] = useState<Project | null>(null);
-  const [museDialog, setMuseDialog] = useState<"edit" | "rotate" | "delete" | "clear" | null>(
-    null,
-  );
+  const [museDialog, setMuseDialog] = useState<
+    "edit" | "rotate" | "rotatePatch" | "delete" | "clear" | null
+  >(null);
   const [museRefreshTick, setMuseRefreshTick] = useState(0);
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -741,9 +741,10 @@ export default function App() {
           onUpdated={onMuseUpdated}
         />
       )}
-      {activeMuse && museDialog === "rotate" && (
+      {activeMuse && (museDialog === "rotate" || museDialog === "rotatePatch") && (
         <RotateDialog
           muse={activeMuse}
+          mode={museDialog === "rotatePatch" ? "patch" : "relay"}
           onClose={() => setMuseDialog(null)}
           onRotated={() => void loadMuses()}
         />
