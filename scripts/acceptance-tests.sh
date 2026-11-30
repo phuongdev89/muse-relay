@@ -967,6 +967,29 @@ UCCMD_BADP=$(curl -s -m 20 -o "$TMP_DIR/atuce2" -w '%{http_code}' -X POST "$BASE
   -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' \
   -d "{\"recipient\":\"$LG_REC\",\"action\":\"command\",\"params\":{\"command\":\"usage\",\"prompt\":\"other\"}}")
 [ "$UCCMD_BAD" = "400" ] && [ "$UCCMD_BADP" = "400" ] && ok "T-UCe action='command' bad params -> 400" || bad "T-UCe got bad=$UCCMD_BAD badp=$UCCMD_BADP"
+
+# T-UCf: X-Relay-Version/X-Patch-Seq heartbeat headers + command='version' persist onto relay_muses
+VER_HDR_CODE=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST "$BASE/functions/v1/claim_message" \
+  -H "x-relay-token: $LG_TOKEN" -H "x-relay-version: 1.1.0" -H "x-patch-seq: 1" \
+  -H 'content-type: application/json' -d '{}')
+VER_HDR_MUSE=$(curl -s -m 20 "$BASE/rest/v1/relay_muses?select=relay_version,patch_seq&recipient=eq.$LG_REC" \
+  -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY")
+VER_HDR_OK=$(echo "$VER_HDR_MUSE" | jqpy "import json,sys; rows=json.load(sys.stdin); print(len(rows)==1 and rows[0].get('relay_version')=='1.1.0' and rows[0].get('patch_seq')==1)")
+
+UCVER_SUB=$(curl -s -m 20 -o "$TMP_DIR/atucf" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_message" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' \
+  -d "{\"recipient\":\"$LG_REC\",\"action\":\"command\",\"params\":{\"command\":\"version\",\"prompt\":\"/version\"}}")
+UCVER_ID=$(cat "$TMP_DIR/atucf" | jqpy "import json,sys; print(json.load(sys.stdin).get('message_id',''))")
+UCVER_CLAIM=$(curl -s -m 20 -X POST "$BASE/functions/v1/claim_message" -H "x-relay-token: $LG_TOKEN" -H 'content-type: application/json' -d '{}')
+UCVER_CID=$(echo "$UCVER_CLAIM" | jqpy "import json,sys; m=(json.load(sys.stdin).get('message') or {}); print(m.get('claim_id','') if m.get('id')=='$UCVER_ID' and m.get('action')=='command' else '')")
+UCVER_DONE=$(curl -s -m 20 -o "$TMP_DIR/atucf_d" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_result" \
+  -H "x-relay-token: $LG_TOKEN" -H 'content-type: application/json' \
+  -d "{\"message_id\":\"$UCVER_ID\",\"claim_id\":\"$UCVER_CID\",\"status\":\"done\",\"output\":{\"dropbox_paths\":[],\"notes\":null,\"text\":\"{\\\"command\\\":\\\"version\\\",\\\"semver\\\":\\\"1.1.1\\\",\\\"patch_seq\\\":2,\\\"features\\\":{\\\"no_dropbox_delete\\\":true},\\\"code_sha256\\\":\\\"abcdef0123456789abcdef0123456789\\\"}\"}}")
+VER_CMD_MUSE=$(curl -s -m 20 "$BASE/rest/v1/relay_muses?select=relay_version,patch_seq,relay_features,relay_code_sha256&recipient=eq.$LG_REC" \
+  -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY")
+VER_CMD_OK=$(echo "$VER_CMD_MUSE" | jqpy "import json,sys; rows=json.load(sys.stdin); r=rows[0] if rows else {}; print(r.get('relay_version')=='1.1.1' and r.get('patch_seq')==2 and (r.get('relay_features') or {}).get('no_dropbox_delete') is True and r.get('relay_code_sha256')=='abcdef0123456789abcdef0123456789')")
+[ "$VER_HDR_CODE" = "200" ] && [ "$VER_HDR_OK" = "True" ] && [ "$UCVER_SUB" = "201" ] && [ -n "$UCVER_CID" ] && [ "$UCVER_DONE" = "200" ] && [ "$VER_CMD_OK" = "True" ] && ok "T-UCf heartbeat headers + command='version' update relay_muses" || bad "T-UCf hdr=$VER_HDR_CODE/$VER_HDR_OK sub=$UCVER_SUB cid=$UCVER_CID done=$UCVER_DONE muse=$VER_CMD_MUSE"
+curl -s -m 20 -X DELETE "$BASE/rest/v1/relay_messages?id=eq.$UCVER_ID" -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" -H "Prefer: return=minimal" > /dev/null
 echo "== end T-UC =="
 
 echo "== T2: signed submit -> 201 + message_id + pending row =="

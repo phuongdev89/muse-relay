@@ -42,10 +42,32 @@ Deno.serve(async (req: Request) => {
     // muse hook claims every 10s with a 10-minute watchdog claim as backstop,
     // so a fresh last_claim_at on relay_muses reads as "live"). Best-effort:
     // never block an actual claim on a heartbeat write failure.
+    const rawVerHeader = req.headers.get("x-relay-version")?.trim() ?? "";
+    const headerVersion = /^[0-9A-Za-z._+-]{1,64}$/.test(rawVerHeader)
+      ? rawVerHeader
+      : null;
+    const rawSeqHeader = req.headers.get("x-patch-seq")?.trim() ?? "";
+    const parsedSeq = /^\d{1,7}$/.test(rawSeqHeader) ? Number(rawSeqHeader) : NaN;
+    const headerPatchSeq = Number.isInteger(parsedSeq) && parsedSeq >= 0
+      ? parsedSeq
+      : null;
+
     const nowIso = new Date().toISOString();
+    const heartbeatUpdate: Record<string, unknown> = {
+      last_claim_at: nowIso,
+      setup_done: true,
+    };
+    if (headerVersion !== null && headerVersion !== muse.relayVersion) {
+      heartbeatUpdate.relay_version = headerVersion;
+      heartbeatUpdate.version_checked_at = nowIso;
+    }
+    if (headerPatchSeq !== null && headerPatchSeq !== muse.patchSeq) {
+      heartbeatUpdate.patch_seq = headerPatchSeq;
+      heartbeatUpdate.version_checked_at = nowIso;
+    }
     await supabase
       .from("relay_muses")
-      .update({ last_claim_at: nowIso, setup_done: true })
+      .update(heartbeatUpdate)
       .eq("id", muse.id);
 
     let query = supabase

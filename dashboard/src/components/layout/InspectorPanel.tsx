@@ -572,6 +572,33 @@ function MuseInspector(props: {
         )}
 
         <div className="insp-kv">
+          <span className="insp-k">{t("insp.relayVersion")}</span>
+          <span className="insp-v">
+            {muse.relay_version
+              ? `v${muse.relay_version}${muse.patch_seq != null ? ` (seq ${muse.patch_seq})` : ""}`
+              : t("version.unknown")}
+          </span>
+        </div>
+
+        {muse.version_checked_at && (
+          <div className="insp-kv">
+            <span className="insp-k">{t("insp.versionChecked")}</span>
+            <span className="insp-v">
+              {fmtTime(muse.version_checked_at, lang)} · {fmtRelativeAge(muse.version_checked_at, lang)}
+            </span>
+          </div>
+        )}
+
+        {muse.relay_code_sha256 && (
+          <div className="insp-kv">
+            <span className="insp-k">{t("insp.codeSha256")}</span>
+            <code className="insp-code" title={muse.relay_code_sha256}>
+              {muse.relay_code_sha256.slice(0, 16)}…
+            </code>
+          </div>
+        )}
+
+        <div className="insp-kv">
           <span className="insp-k">{t("insp.createdDate")}</span>
           <span className="insp-v">{fmtTime(muse.created_at, lang)}</span>
         </div>

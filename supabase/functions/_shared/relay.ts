@@ -158,6 +158,8 @@ export interface ResolvedMuse {
   recipient: string;
   name: string;
   dropboxRoot: string;
+  relayVersion: string | null;
+  patchSeq: number | null;
 }
 
 // Resolve the presented x-relay-token to exactly one muse via the
@@ -172,7 +174,7 @@ export async function resolveMuse(req: Request): Promise<ResolvedMuse | null> {
   const tokenHash = await sha256Hex(presented);
   const { data: row, error: lookupError } = await adminClient()
     .from("relay_muses")
-    .select("id, recipient, name, dropbox_root")
+    .select("id, recipient, name, dropbox_root, relay_version, patch_seq")
     .eq("token_hash", tokenHash)
     .maybeSingle();
   if (lookupError || !row) return null;
@@ -181,6 +183,10 @@ export async function resolveMuse(req: Request): Promise<ResolvedMuse | null> {
     recipient: String(row.recipient).toLowerCase(),
     name: String(row.name),
     dropboxRoot: String(row.dropbox_root),
+    relayVersion: typeof row.relay_version === "string" ? row.relay_version : null,
+    patchSeq: typeof row.patch_seq === "number" && Number.isInteger(row.patch_seq)
+      ? row.patch_seq
+      : null,
   };
 }
 
@@ -295,13 +301,22 @@ function readThreadId(params: Record<string, unknown>): string | null {
   return value;
 }
 
-// Machine commands ride the same chat params (e.g. the /usage quota check).
-// Only the exact value "usage" is whitelisted so a stray client field can
-// never smuggle arbitrary directives to the muses.
-function readUsageCommand(params: Record<string, unknown>): string | undefined {
+// Machine commands ride action='command' (or legacy chat params.command='usage').
+// Only explicitly whitelisted command names are accepted.
+function readCommand(
+  params: Record<string, unknown>,
+  allowed: readonly string[],
+): string | undefined {
   if (params["command"] === undefined) return undefined;
-  if (params["command"] !== "usage") throw new Error("command must be 'usage'");
-  return "usage";
+  const val = params["command"];
+  if (typeof val !== "string" || !allowed.includes(val)) {
+    throw new Error(`command must be ${allowed.map((c) => `'${c}'`).join(" or ")}`);
+  }
+  return val;
+}
+
+function readUsageCommand(params: Record<string, unknown>): string | undefined {
+  return readCommand(params, ["usage"]);
 }
 
 function readReferencePaths(
@@ -421,12 +436,13 @@ export function validateParams(
 
   if (action === "command") {
     rejectUnknownKeys(params, ["command", "prompt", "thread_id"]);
-    const command = readUsageCommand(params);
-    if (!command) throw new Error("command must be 'usage'");
+    const command = readCommand(params, ["usage", "version"]);
+    if (!command) throw new Error("command must be 'usage' or 'version'");
+    const expectedPrompt = `/${command}`;
     const prompt =
-      params["prompt"] === undefined ? `/${command}` : readPrompt(params);
-    if (prompt !== "/usage") {
-      throw new Error("prompt must be '/usage'");
+      params["prompt"] === undefined ? expectedPrompt : readPrompt(params);
+    if (prompt !== expectedPrompt) {
+      throw new Error(`prompt must be '${expectedPrompt}'`);
     }
     return {
       action,

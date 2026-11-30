@@ -12,6 +12,7 @@ import {
   sendGroupMessage,
   sendMessage,
   sendUsageRequest,
+  sendVersionRequest,
   updateConversationSystemPrompt,
   updateGroupRules,
   updateOpenAIMessage,
@@ -1642,23 +1643,27 @@ export function ConversationRoom(props: {
   }
 
   function handleSend(action: ActionMode, params: MessageParams, files: File[]) {
+    const trimmedPrompt = (params.prompt ?? "").trim();
     if (
       conversation.mode === "muse_single" &&
       singleMuseRef &&
       action === "chat" &&
       files.length === 0 &&
-      (params.prompt ?? "").trim() === "/usage"
+      (trimmedPrompt === "/usage" || trimmedPrompt === "/version")
     ) {
+      const isVersion = trimmedPrompt === "/version";
       const targetConvId = conversation.id;
       const targetMuseRef = singleMuseRef;
       void (async () => {
-        const { error } = await sendUsageRequest(targetMuseRef);
+        const { error } = isVersion
+          ? await sendVersionRequest(targetMuseRef)
+          : await sendUsageRequest(targetMuseRef);
         if (convIdRef.current !== targetConvId) return;
         if (error) {
           toast(t("common.errorPrefix", { err: error }));
           return;
         }
-        toast(t("usage.sent"));
+        toast(t(isVersion ? "version.sent" : "usage.sent"));
         window.setTimeout(() => {
           if (convIdRef.current === targetConvId) void load();
         }, 12_000);

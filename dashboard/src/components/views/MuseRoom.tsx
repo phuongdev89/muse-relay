@@ -4,6 +4,7 @@ import {
   fetchUsageReports,
   sendMessage,
   sendUsageRequest,
+  sendVersionRequest,
   uploadFileToMuseDropbox,
   type UsageReport,
 } from "../../lib/api";
@@ -328,19 +329,25 @@ export function MuseRoom(props: {
   }
 
   function handleSend(action: ActionMode, params: MessageParams, files: File[]) {
-    if (action === "chat" && files.length === 0 && (params.prompt ?? "").trim() === "/usage") {
+    const trimmedPrompt = (params.prompt ?? "").trim();
+    if (action === "chat" && files.length === 0 && (trimmedPrompt === "/usage" || trimmedPrompt === "/version")) {
+      const isVersion = trimmedPrompt === "/version";
       const targetRecipient = muse.recipient;
       void (async () => {
-        const { error } = await sendUsageRequest(targetRecipient);
+        const { error } = isVersion
+          ? await sendVersionRequest(targetRecipient)
+          : await sendUsageRequest(targetRecipient);
         if (recipientRef.current !== targetRecipient) return;
         if (error) {
           toast(t("common.errorPrefix", { err: error }));
           return;
         }
-        toast(t("usage.sent"));
-        window.setTimeout(() => {
-          if (recipientRef.current === targetRecipient) void loadUsage();
-        }, 12_000);
+        toast(t(isVersion ? "version.sent" : "usage.sent"));
+        if (!isVersion) {
+          window.setTimeout(() => {
+            if (recipientRef.current === targetRecipient) void loadUsage();
+          }, 12_000);
+        }
       })();
       return;
     }

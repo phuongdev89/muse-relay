@@ -831,6 +831,15 @@ const VI = {
   "usage.additional": "Token bổ sung: còn {remaining} · đã dùng {used}%",
   "usage.checkedAgo": "Kiểm tra {age}",
 
+  // v12 relay version tracking (/version)
+  "version.check": "Gửi /version",
+  "version.sent": "Đã gửi yêu cầu kiểm tra phiên bản",
+  "version.unknown": "chưa rõ",
+  "agents.metaVersion": "Phiên bản",
+  "insp.relayVersion": "Phiên bản relay",
+  "insp.codeSha256": "SHA-256 mã nguồn",
+  "insp.versionChecked": "Kiểm tra phiên bản",
+
   // Tool Studio Inspector
   "insp.titleStudio": "Hướng dẫn Tool Studio",
   "insp.studioHeaderTitle": "Tool Studio (Pipeline ảnh & video)",
@@ -1757,6 +1766,15 @@ const EN: Record<I18nKey, string> = {
   "usage.resetAt": "Resets {time}",
   "usage.additional": "Additional tokens: {remaining} left · {used}% used",
   "usage.checkedAgo": "Checked {age}",
+
+  // v12 relay version tracking (/version)
+  "version.check": "Send /version",
+  "version.sent": "Version check requested",
+  "version.unknown": "unknown",
+  "agents.metaVersion": "Version",
+  "insp.relayVersion": "Relay version",
+  "insp.codeSha256": "Code SHA-256",
+  "insp.versionChecked": "Version checked",
 
   // Tool Studio Inspector
   "insp.titleStudio": "Tool Studio Guide",

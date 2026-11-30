@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchUsageReports,
   sendUsageRequest,
+  sendVersionRequest,
   testOpenAIAgentConnection,
   type UsageReport,
 } from "../../lib/api";
@@ -155,6 +156,18 @@ export function AgentsAdminView(props: {
       usageRefetchTimerRef.current = null;
       void loadUsage();
     }, 15000);
+  }
+
+  async function requestVersion(recipient: string) {
+    const { error } = await sendVersionRequest(recipient);
+    if (error) {
+      toast(t("common.errorPrefix", { err: error }));
+      return;
+    }
+    toast(t("version.sent"));
+    window.setTimeout(() => {
+      props.onRefresh();
+    }, 12000);
   }
 
   // Count how many projects each agent is assigned to
@@ -473,6 +486,14 @@ export function AgentsAdminView(props: {
                               </strong>
                               <div className="agent-sub-tags">
                                 <span className="agent-kind-tag muse">Muse Relay</span>
+                                {m.relay_version && (
+                                  <span
+                                    className="agent-kind-tag openai"
+                                    title={m.version_checked_at ? fmtTime(m.version_checked_at, lang) : undefined}
+                                  >
+                                    {`v${m.relay_version}${m.patch_seq != null ? ` #${m.patch_seq}` : ""}`}
+                                  </span>
+                                )}
                                 {activeCount > 0 && (
                                   <span className="agent-job-pill">
                                     {t("ov.runningJobs", { count: activeCount })}
@@ -573,6 +594,18 @@ export function AgentsAdminView(props: {
                                 })}
                               </span>
                             </div>
+
+                            <div className="agent-meta-pair">
+                              <span className="agent-meta-k">{t("agents.metaVersion")}</span>
+                              <span
+                                className="agent-meta-v"
+                                title={m.relay_code_sha256 ? `sha256: ${m.relay_code_sha256}` : undefined}
+                              >
+                                {m.relay_version
+                                  ? `v${m.relay_version}${m.patch_seq != null ? ` (seq ${m.patch_seq})` : ""}`
+                                  : t("version.unknown")}
+                              </span>
+                            </div>
                           </div>
 
                           {m.last_result_at && (
@@ -588,20 +621,31 @@ export function AgentsAdminView(props: {
                           )}
                         </div>
 
-                        {/* v9 AI usage quota ("hạn mức") + manual /usage probe */}
+                        {/* v9 AI usage quota ("hạn mức") + manual /usage & /version probes */}
                         <div className="agent-usage-row">
                           <div className="agent-usage-head">
                             <span className="agent-usage-title">{t("usage.title")}</span>
-                            <button
-                              type="button"
-                              className="btn-ghost btn-sm agent-usage-btn"
-                              onClick={() => void requestUsage(m.recipient)}
-                              title={t("usage.send")}
-                              aria-label={`${t("usage.send")} — ${m.name}`}
-                            >
-                              <ActivityIcon size={13} />
-                              <span>{t("usage.send")}</span>
-                            </button>
+                            <div className="agent-sub-tags">
+                              <button
+                                type="button"
+                                className="btn-ghost btn-sm agent-usage-btn"
+                                onClick={() => void requestVersion(m.recipient)}
+                                title={t("version.check")}
+                                aria-label={`${t("version.check")} — ${m.name}`}
+                              >
+                                <span>{t("version.check")}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-ghost btn-sm agent-usage-btn"
+                                onClick={() => void requestUsage(m.recipient)}
+                                title={t("usage.send")}
+                                aria-label={`${t("usage.send")} — ${m.name}`}
+                              >
+                                <ActivityIcon size={13} />
+                                <span>{t("usage.send")}</span>
+                              </button>
+                            </div>
                           </div>
                           <UsageBar
                             report={usageReports.get(m.recipient.toLowerCase()) ?? null}

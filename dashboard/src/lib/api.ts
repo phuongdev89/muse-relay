@@ -73,7 +73,7 @@ export async function listMuses(): Promise<{ data: Muse[]; error: string | null 
   const { data, error } = await db
     .from("relay_muses")
     .select(
-      "recipient,name,dropbox_root,email_owner,cap_chat,cap_image,cap_video,setup_done,first_connected_at,last_claim_at,last_result_at,token_rotated_at,created_at",
+      "recipient,name,dropbox_root,email_owner,cap_chat,cap_image,cap_video,setup_done,first_connected_at,last_claim_at,last_result_at,token_rotated_at,relay_version,patch_seq,relay_features,relay_code_sha256,version_checked_at,created_at",
     )
     .order("created_at", { ascending: true });
   return { data: (data ?? []) as Muse[], error: error?.message ?? null };
@@ -859,6 +859,14 @@ export async function sendUsageRequest(recipient: string) {
     recipient,
     action: "command",
     params: { command: "usage", prompt: "/usage" },
+  });
+}
+
+export async function sendVersionRequest(recipient: string) {
+  return sendMessage({
+    recipient,
+    action: "command",
+    params: { command: "version", prompt: "/version" },
   });
 }
 

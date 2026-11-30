@@ -28,7 +28,7 @@ Deno.serve(async (req: Request) => {
 
     const { data: message, error: selectError } = await supabase
       .from("relay_messages")
-      .select("id, owner_id, recipient, action, status, claim_id, claim_expires_at")
+      .select("id, owner_id, recipient, action, params, status, claim_id, claim_expires_at")
       .eq("id", result.message_id)
       .maybeSingle();
     if (selectError) throw selectError;
@@ -101,10 +101,53 @@ Deno.serve(async (req: Request) => {
       .eq("status", "processing");
     if (updateError) throw updateError;
 
-    // Best-effort stamp of last_result_at on relay_muses (never fail result submission).
+    // Best-effort stamp of last_result_at (and version metadata when replying
+    // to command='version') on relay_muses — never fail result submission.
+    const nowIso = new Date().toISOString();
+    const museUpdate: Record<string, unknown> = { last_result_at: nowIso };
+    const msgParams = (message.params && typeof message.params === "object")
+      ? (message.params as Record<string, unknown>)
+      : {};
+    if (
+      result.status === "done" &&
+      message.action === "command" &&
+      msgParams["command"] === "version"
+    ) {
+      try {
+        const rawJson = (typeof result.output["text"] === "string" && result.output["text"].trim())
+          ? result.output["text"].trim()
+          : (typeof result.output["notes"] === "string" ? result.output["notes"].trim() : "");
+        const parsed = rawJson ? JSON.parse(rawJson) as Record<string, unknown> : null;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const verRaw = parsed["semver"] ?? parsed["relay_version"] ?? parsed["version"];
+          if (typeof verRaw === "string" && /^[0-9A-Za-z._+-]{1,64}$/.test(verRaw.trim())) {
+            museUpdate.relay_version = verRaw.trim();
+          }
+          const seqRaw = parsed["patch_seq"];
+          if (typeof seqRaw === "number" && Number.isInteger(seqRaw) && seqRaw >= 0) {
+            museUpdate.patch_seq = seqRaw;
+          }
+          if (parsed["features"] !== undefined && parsed["features"] !== null && typeof parsed["features"] === "object") {
+            museUpdate.relay_features = parsed["features"];
+          }
+          const shaRaw = parsed["code_sha256"] ?? parsed["sha256"];
+          if (typeof shaRaw === "string" && /^[0-9a-f]{16,128}$/i.test(shaRaw.trim())) {
+            museUpdate.relay_code_sha256 = shaRaw.trim().toLowerCase();
+          }
+          const checkedRaw = parsed["checked_at"];
+          museUpdate.version_checked_at = (
+            typeof checkedRaw === "string" && !Number.isNaN(Date.parse(checkedRaw))
+          )
+            ? checkedRaw
+            : nowIso;
+        }
+      } catch {
+        // Invalid JSON in version reply — keep last_result_at stamp intact.
+      }
+    }
     await supabase
       .from("relay_muses")
-      .update({ last_result_at: new Date().toISOString() })
+      .update(museUpdate)
       .eq("id", muse.id);
 
     // ---- v8 group chain (mention-routed): a completed group `chat` is only

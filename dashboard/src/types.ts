@@ -20,6 +20,11 @@ export interface Muse {
   last_claim_at: string | null;
   last_result_at: string | null;
   token_rotated_at: string | null;
+  relay_version?: string | null;
+  patch_seq?: number | null;
+  relay_features?: Record<string, unknown> | string[] | null;
+  relay_code_sha256?: string | null;
+  version_checked_at?: string | null;
   created_at: string;
 }
 
