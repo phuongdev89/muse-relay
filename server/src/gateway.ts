@@ -99,6 +99,33 @@ export interface MuseRow {
   /** Muse's own Dropbox root — image edits upload caller inputs here. */
   dropbox_root: string;
   created_at: string;
+  setup_done?: boolean | null;
+  last_claim_at?: string | null;
+  token_rotated_at?: string | null;
+}
+
+const MUSE_LIVE_WINDOW_MS = 3 * 60_000;
+
+/**
+ * Returns true when a Muse has a fresh poll heartbeat within 3 minutes and is
+ * not awaiting reconnection after a token rotation (matches dashboard `live` state).
+ */
+export function isMuseLive(
+  muse: Pick<MuseRow, "setup_done" | "last_claim_at" | "token_rotated_at">,
+  nowMs = Date.now(),
+): boolean {
+  if (!muse.setup_done && !muse.last_claim_at) return false;
+  const rotatedMs = muse.token_rotated_at ? Date.parse(muse.token_rotated_at) : NaN;
+  const claimMs = muse.last_claim_at ? Date.parse(muse.last_claim_at) : NaN;
+  if (
+    muse.token_rotated_at &&
+    Number.isFinite(rotatedMs) &&
+    (!muse.last_claim_at || !Number.isFinite(claimMs) || rotatedMs > claimMs)
+  ) {
+    return false;
+  }
+  if (!Number.isFinite(claimMs)) return false;
+  return Math.max(0, nowMs - claimMs) <= MUSE_LIVE_WINDOW_MS;
 }
 
 interface RelayResultRow {
@@ -376,18 +403,36 @@ export type PollOutcome =
   | { kind: "failed"; error: string }
   | { kind: "timeout" };
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /** Polls relay_results for the job's terminal state once per second. */
 export async function pollMuseResult(
   messageId: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<PollOutcome> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    await sleep(POLL_INTERVAL_MS);
+    if (signal?.aborted) {
+      return { kind: "failed", error: "client_disconnected" };
+    }
+    await sleep(POLL_INTERVAL_MS, signal);
+    if (signal?.aborted) {
+      return { kind: "failed", error: "client_disconnected" };
+    }
     const found = await serviceRest<RelayResultRow[]>(
       "GET",
       `relay_results?select=status,output,error&message_id=eq.${messageId}&limit=1`,
@@ -546,7 +591,7 @@ async function listOwnerMuses(ownerId: string): Promise<MuseRow[] | null> {
     // id.asc tiebreaker: two muses inserted in one transaction share the same
     // now() — without it the slug collision suffix could order differently
     // between /v1/models listing and model resolution.
-    `relay_muses?select=id,recipient,name,cap_chat,cap_image,cap_video,dropbox_root,created_at&owner_id=eq.${ownerId}&order=created_at.asc,id.asc`,
+    `relay_muses?select=id,recipient,name,cap_chat,cap_image,cap_video,dropbox_root,created_at,setup_done,last_claim_at,token_rotated_at&owner_id=eq.${ownerId}&order=created_at.asc,id.asc`,
   );
   return result.ok && Array.isArray(result.data) ? result.data : null;
 }
@@ -557,7 +602,7 @@ export async function resolveMuseModel(
 ): Promise<MuseRow | null> {
   const result = await serviceRest<MuseRow[]>(
     "GET",
-    `relay_muses?select=id,recipient,name,cap_chat,cap_image,cap_video,dropbox_root,created_at&owner_id=eq.${ownerId}&recipient=eq.${encodeURIComponent(recipient.toLowerCase())}&limit=1`,
+    `relay_muses?select=id,recipient,name,cap_chat,cap_image,cap_video,dropbox_root,created_at,setup_done,last_claim_at,token_rotated_at&owner_id=eq.${ownerId}&recipient=eq.${encodeURIComponent(recipient.toLowerCase())}&limit=1`,
   );
   const row =
     result.ok && Array.isArray(result.data) ? result.data[0] : undefined;

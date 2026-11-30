@@ -29,9 +29,16 @@ export function ToolProjectModal(props: {
     return openaiAgents[0]?.id ?? "";
   });
   const [selectedMuses, setSelectedMuses] = useState<Set<string>>(() => {
-    const validRecipients = new Set(muses.map((m) => m.recipient));
+    const validByLower = new Map(
+      muses.map((m) => [m.recipient.trim().toLowerCase(), m.recipient]),
+    );
     if (project?.muse_recipients?.length) {
-      return new Set(project.muse_recipients.filter((r) => validRecipients.has(r)));
+      const matched: string[] = [];
+      for (const r of project.muse_recipients) {
+        const canonical = validByLower.get(r.trim().toLowerCase());
+        if (canonical) matched.push(canonical);
+      }
+      return new Set(matched);
     }
     return new Set();
   });

@@ -38,3 +38,4 @@ dashboard/dist/
 server/dist/
 .vite/
 .zcode/
+graphify-out/

@@ -107,6 +107,7 @@ if (hasStaticDashboard) {
 }
 
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (res.headersSent) return;
   const errObj = err as { type?: unknown; status?: unknown } | null;
   if (errObj?.type === "entity.too.large" || errObj?.status === 413) {
     res.status(413).json({ error: "payload_too_large" });

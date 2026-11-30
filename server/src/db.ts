@@ -100,13 +100,47 @@ db.exec(`
     openai_agent_id TEXT NOT NULL,
     muse_recipients_json TEXT NOT NULL,
     state_json TEXT NOT NULL DEFAULT '{}',
+    state_revision INTEGER NOT NULL DEFAULT 0,
     rr_cursors_json TEXT NOT NULL DEFAULT '{"image":0,"video":0,"chat":0}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_relay_tool_projects_owner_tool
     ON relay_tool_projects(owner_id, tool_id, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS relay_tool_generation_jobs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    scene_index INTEGER NOT NULL,
+    node_type TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    expected_count INTEGER NOT NULL DEFAULT 1,
+    results_json TEXT NOT NULL DEFAULT '[]',
+    jobs_meta_json TEXT NOT NULL DEFAULT '[]',
+    last_state_revision INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_relay_tool_gen_jobs_proj_status
+    ON relay_tool_generation_jobs(project_id, status, created_at DESC);
 `);
+
+function ensureColumn(table: string, column: string, definitionSql: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definitionSql}`);
+  }
+}
+
+ensureColumn("relay_tool_projects", "state_revision", "INTEGER NOT NULL DEFAULT 0");
+ensureColumn(
+  "relay_tool_generation_jobs",
+  "last_state_revision",
+  "INTEGER NOT NULL DEFAULT 0",
+);
 
 /**
  * Marks any leftover queued/running tool runs as failed on startup so
@@ -121,9 +155,29 @@ export function failStaleToolRuns(): number {
   return Number(res.changes);
 }
 
+/**
+ * Marks any leftover running generation jobs as failed on startup so
+ * jobs interrupted by a server crash or restart never remain stuck as running.
+ */
+export function failStaleGenerationJobs(): number {
+  const res = db
+    .prepare(
+      "UPDATE relay_tool_generation_jobs SET status = 'failed', error = 'server_restarted', updated_at = ? WHERE status = 'running'",
+    )
+    .run(new Date().toISOString());
+  return Number(res.changes);
+}
+
 const staleToolRuns = failStaleToolRuns();
 if (staleToolRuns > 0) {
   console.warn(`[db] marked ${staleToolRuns} interrupted tool run(s) as failed`);
+}
+
+const staleGenerationJobs = failStaleGenerationJobs();
+if (staleGenerationJobs > 0) {
+  console.warn(
+    `[db] marked ${staleGenerationJobs} interrupted generation job(s) as failed`,
+  );
 }
 
 // ---- usage insert (gateway metering, replaces the relay_api_usage POST) -----

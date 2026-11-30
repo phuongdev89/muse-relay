@@ -2073,7 +2073,7 @@ export function ConversationRoom(props: {
               notes={it.notes}
               replyTo={it.replyTo}
               onReply={
-                !it.isTyping && !it.id.startsWith("opt-")
+                !it.isTyping && !it.id.startsWith("opt-") && !it.retryTempId
                   ? () =>
                       startReply(
                         it.who ?? ownerDisplayName,
@@ -2083,22 +2083,9 @@ export function ConversationRoom(props: {
                       )
                   : undefined
               }
+              onRetry={it.retryTempId ? () => retrySend(it.retryTempId!) : undefined}
               footer={it.footer}
               statusText={it.statusText}
-              after={
-                it.retryTempId ? (
-                  <div className="bubble-retry-row">
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm bubble-retry-btn"
-                      onClick={() => retrySend(it.retryTempId!)}
-                    >
-                      <RefreshIcon size={12} />
-                      <span>{t("common.retry")}</span>
-                    </button>
-                  </div>
-                ) : undefined
-              }
             >
               {it.paths.length > 0 && <ResourceCards paths={it.paths} />}
               {it.refPaths && it.refPaths.length > 0 && (

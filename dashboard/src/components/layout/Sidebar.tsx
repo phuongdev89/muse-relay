@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { type UsageReport } from "../../lib/api";
 import { museConnectionInfo, museEmailOf, type MuseFleetSummary } from "../../lib/format";
 import { MC_TAB_LABEL_KEY, useLang, type I18nKey } from "../../lib/i18n";
@@ -153,12 +153,30 @@ export function Sidebar(props: {
   const [query, setQuery] = useState("");
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set());
   const [mcExpanded, setMcExpanded] = useState<boolean>(() => readMcExpandedPref());
+  const [mcFlyoutOpen, setMcFlyoutOpen] = useState(false);
+  const mcNode = useRef<HTMLDivElement>(null);
+  const mcFlyoutTrigger = useRef<HTMLButtonElement>(null);
   const [studioExpanded, setStudioExpanded] = useState<boolean>(() => readStudioExpandedPref());
   const { theme, setTheme } = useTheme();
   const { lang, t } = useLang();
 
   const activeMcTab: ConsoleTab | null = active?.kind === "agents" ? active.tab : null;
   const activeStudioToolId: string | null = active?.kind === "studio" ? active.toolId : null;
+
+  useEffect(() => {
+    if (!props.collapsed) setMcFlyoutOpen(false);
+  }, [props.collapsed]);
+
+  useEffect(() => {
+    if (!mcFlyoutOpen) return;
+    function dismissOutside(event: PointerEvent) {
+      if (event.target instanceof Node && !mcNode.current?.contains(event.target)) {
+        setMcFlyoutOpen(false);
+      }
+    }
+    document.addEventListener("pointerdown", dismissOutside);
+    return () => document.removeEventListener("pointerdown", dismissOutside);
+  }, [mcFlyoutOpen]);
 
   function toggleMcExpanded() {
     setMcExpanded((cur) => {
@@ -362,7 +380,22 @@ export function Sidebar(props: {
           {/* Mission Control — expandable node (same chevron pattern as the
            * project tree) with one sub-item per section; the in-page tab bar
            * is gone, the sidebar drives the room entirely. */}
-          <div className="proj-node">
+          <div
+            className="proj-node mc-node"
+            ref={mcNode}
+            onPointerLeave={() => {
+              if (!mcNode.current?.querySelector(".proj-convs :focus")) setMcFlyoutOpen(false);
+            }}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) setMcFlyoutOpen(false);
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || !mcFlyoutOpen) return;
+              setMcFlyoutOpen(false);
+              mcFlyoutTrigger.current?.focus();
+              event.stopPropagation();
+            }}
+          >
             <div className={`proj-head${activeMcTab ? " active" : ""}`}>
               <button
                 type="button"
@@ -376,7 +409,7 @@ export function Sidebar(props: {
               </button>
               <button
                 type="button"
-                className="proj-link"
+                className="proj-link mc-inline-trigger"
                 onClick={() => {
                   expandMc();
                   selectRoom({ kind: "agents", tab: activeMcTab ?? "dashboard" });
@@ -386,9 +419,27 @@ export function Sidebar(props: {
                 <SlidersIcon size={14} className="proj-icon" />
                 <span className="nm">{t("sidebar.agents")}</span>
               </button>
+              <button
+                type="button"
+                ref={mcFlyoutTrigger}
+                className="proj-link mc-flyout-trigger"
+                aria-label={t("sidebar.agents")}
+                aria-expanded={mcFlyoutOpen}
+                title={t("sidebar.agents")}
+                onPointerEnter={(event) => {
+                  if (event.pointerType === "mouse") setMcFlyoutOpen(true);
+                }}
+                onClick={() => setMcFlyoutOpen(true)}
+              >
+                <SlidersIcon size={14} className="proj-icon" />
+              </button>
             </div>
-            {mcExpanded && (
-              <div className="proj-convs" role="group" aria-label={t("mc.aria")}>
+            {(mcExpanded || mcFlyoutOpen) && (
+              <div
+                className={`proj-convs${mcExpanded ? " mc-inline-open" : ""}${mcFlyoutOpen ? " mc-flyout-open" : ""}`}
+                role="group"
+                aria-label={t("mc.aria")}
+              >
                 {MC_TABS.map((tab) => {
                   const isTabActive =
                     activeMcTab === tab ||
@@ -399,7 +450,11 @@ export function Sidebar(props: {
                       key={tab}
                       type="button"
                       className={`conv-nav-item${isTabActive ? " active" : ""}`}
-                      onClick={() => selectRoom({ kind: "agents", tab })}
+                      onClick={() => {
+                        if (mcFlyoutOpen) mcFlyoutTrigger.current?.focus();
+                        setMcFlyoutOpen(false);
+                        selectRoom({ kind: "agents", tab });
+                      }}
                       title={t(MC_TAB_LABEL_KEY[tab])}
                     >
                       <span className="nm">{t(MC_TAB_LABEL_KEY[tab])}</span>
@@ -659,6 +714,7 @@ export function Sidebar(props: {
                 const isMuseActive =
                   active?.kind === "muse" && active.recipient === m.recipient;
                 const conn = museConnectionInfo(m, lang);
+                const isStandby = conn.state === "standby";
                 const summary = fleetSummary.get(m.recipient);
                 const activeJobs = summary?.activeCount ?? 0;
                 const email = museEmailOf(m);
@@ -672,9 +728,19 @@ export function Sidebar(props: {
                     onClick={() => selectRoom({ kind: "muse", recipient: m.recipient })}
                     title={`${m.name}${email ? ` (${email})` : ""} · ${conn.label} (${conn.detail})`}
                   >
-                    {/* quota progress ring when a report exists; nothing
-                     * otherwise (no dot per owner — name aligns from left) */}
-                    {report ? <QuotaRing report={report} museName={m.name} /> : null}
+                    {(report || activeJobs > 0 || isStandby) && (
+                      <span className={`room-quota${report ? "" : " room-quota-no-report"}${isStandby ? " state-standby" : ""}`}>
+                        {report && <QuotaRing report={report} museName={m.name} />}
+                        {activeJobs > 0 && (
+                          <span
+                            className="room-quota-jobs"
+                            aria-label={t("sidebar.activeJobsTitle", { count: activeJobs })}
+                          >
+                            {activeJobs}
+                          </span>
+                        )}
+                      </span>
+                    )}
                     <span className="room-meta">
                       <span className="nm">
                         <MarqueeText text={m.name} />

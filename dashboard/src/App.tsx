@@ -84,7 +84,12 @@ function readRailCollapsedPref(): boolean {
 
 function roomToHash(room: ActiveRoom): string {
   if (!room || room.kind === "overview") return "#/overview";
-  if (room.kind === "studio") return `#/studio/${room.toolId || DEFAULT_STUDIO_TOOL_ID}`;
+  if (room.kind === "studio") {
+    const tool = room.toolId || DEFAULT_STUDIO_TOOL_ID;
+    return room.projectId
+      ? `#/studio/${tool}/${encodeURIComponent(room.projectId)}`
+      : `#/studio/${tool}`;
+  }
   if (room.kind === "agents") {
     // dashboard keeps the legacy bare fragment so old "#/agents" links stay
     // alive; every other tab appends its slug ("#/agents/keys", …).
@@ -100,7 +105,16 @@ function roomToHash(room: ActiveRoom): string {
 function hashToRoom(hash: string): ActiveRoom {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   if (parts[0] === "studio") {
-    return { kind: "studio", toolId: findStudioTool(parts[1]).id };
+    const toolId = findStudioTool(parts[1]).id;
+    let projectId: string | undefined;
+    if (parts[2]) {
+      try {
+        projectId = decodeURIComponent(parts[2]);
+      } catch {
+        projectId = parts[2];
+      }
+    }
+    return projectId ? { kind: "studio", toolId, projectId } : { kind: "studio", toolId };
   }
   if (parts[0] === "agents") return { kind: "agents", tab: parseConsoleTab(parts[1]) };
   if (parts[0] === "muse" && parts[1]) {
@@ -380,7 +394,7 @@ export default function App() {
     setThreadPaths([]);
   }
 
-  function switchRoom(room: ActiveRoom) {
+  function switchRoom(room: ActiveRoom, opts?: { replace?: boolean }) {
     setActive(room);
     setMuseDialog(null);
     setThreadPaths([]);
@@ -389,7 +403,11 @@ export default function App() {
     }
     const hash = roomToHash(room);
     if (window.location.hash !== hash) {
-      history.pushState(null, "", hash);
+      if (opts?.replace) {
+        history.replaceState(null, "", hash);
+      } else {
+        history.pushState(null, "", hash);
+      }
     }
   }
 
@@ -616,10 +634,21 @@ export default function App() {
             {active?.kind === "studio" ? (
               <StudioView
                 toolId={active.toolId}
+                projectId={active.projectId ?? null}
                 muses={muses}
                 openaiAgents={openaiAgents}
                 inspectorOpen={effectiveInspectorOpen}
                 onToggleInspector={toggleInspector}
+                onSelectProject={(projectId, opts) =>
+                  switchRoom(
+                    {
+                      kind: "studio",
+                      toolId: active.toolId,
+                      ...(projectId ? { projectId } : {}),
+                    },
+                    opts,
+                  )
+                }
                 onOpenAgentsTab={() => switchRoom({ kind: "agents", tab: "agents" })}
               />
             ) : active?.kind === "agents" ? (

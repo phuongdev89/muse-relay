@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { deleteToolProject, getToolProject, listToolProjects } from "../../lib/api";
 import { fmtRelativeAge, fmtTime } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
@@ -53,14 +53,24 @@ function extractProjectSummary(project: ToolProject): {
 
 export function StudioView(props: {
   toolId: string;
+  projectId?: string | null;
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
   inspectorOpen: boolean;
   onToggleInspector: () => void;
+  onSelectProject?: (projectId: string | null, opts?: { replace?: boolean }) => void;
   onOpenAgentsTab: () => void;
 }) {
-  const { toolId, muses, openaiAgents, inspectorOpen, onToggleInspector, onOpenAgentsTab } =
-    props;
+  const {
+    toolId,
+    projectId = null,
+    muses,
+    openaiAgents,
+    inspectorOpen,
+    onToggleInspector,
+    onSelectProject,
+    onOpenAgentsTab,
+  } = props;
   const { lang, t } = useLang();
   const tool = useMemo(() => findStudioTool(toolId), [toolId]);
 
@@ -69,6 +79,16 @@ export function StudioView(props: {
   const [error, setError] = useState("");
   const [activeProject, setActiveProject] = useState<ToolProject | null>(null);
   const [openingId, setOpeningId] = useState<string | null>(null);
+  const [deepLinkLoading, setDeepLinkLoading] = useState<boolean>(() => Boolean(projectId));
+  const [failedDeepLinkId, setFailedDeepLinkId] = useState<string | null>(null);
+
+  const activeProjectRef = useRef<ToolProject | null>(activeProject);
+  activeProjectRef.current = activeProject;
+  const projectIdRef = useRef<string | null>(projectId);
+  projectIdRef.current = projectId;
+  const openRequestIdRef = useRef<string | null>(null);
+  const onSelectProjectRef = useRef(onSelectProject);
+  onSelectProjectRef.current = onSelectProject;
 
   const [modalState, setModalState] = useState<{
     open: boolean;
@@ -105,19 +125,56 @@ export function StudioView(props: {
   }, [tool.id]);
 
   useEffect(() => {
-    setActiveProject(null);
     void loadProjects();
   }, [loadProjects]);
 
+  useEffect(() => {
+    if (!projectId) {
+      openRequestIdRef.current = null;
+      setActiveProject(null);
+      setDeepLinkLoading(false);
+      setFailedDeepLinkId(null);
+      return;
+    }
+    if (activeProjectRef.current?.id === projectId) {
+      setDeepLinkLoading(false);
+      setFailedDeepLinkId(null);
+      return;
+    }
+    let cancelled = false;
+    setDeepLinkLoading(true);
+    setFailedDeepLinkId(null);
+    void getToolProject(projectId).then((res) => {
+      if (cancelled) return;
+      setDeepLinkLoading(false);
+      if (res.error || !res.project) {
+        setFailedDeepLinkId(projectId);
+        toast(res.error || tNow("api.failed"));
+        onSelectProjectRef.current?.(null, { replace: true });
+        return;
+      }
+      activeProjectRef.current = res.project;
+      setActiveProject(res.project);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
+
   async function handleOpenProject(proj: ToolProject) {
+    openRequestIdRef.current = proj.id;
     setOpeningId(proj.id);
     const res = await getToolProject(proj.id);
+    if (openRequestIdRef.current !== proj.id) return;
     setOpeningId(null);
     if (res.error || !res.project) {
       toast(res.error || tNow("api.failed"));
       return;
     }
+    if (projectIdRef.current && projectIdRef.current !== res.project.id) return;
+    activeProjectRef.current = res.project;
     setActiveProject(res.project);
+    onSelectProjectRef.current?.(res.project.id);
   }
 
   function handleProjectSaved(saved: ToolProject, isNew: boolean) {
@@ -126,7 +183,11 @@ export function StudioView(props: {
       return [saved, ...rest];
     });
     if (activeProject?.id === saved.id || isNew) {
+      activeProjectRef.current = saved;
       setActiveProject(saved);
+    }
+    if (isNew) {
+      onSelectProjectRef.current?.(saved.id);
     }
   }
 
@@ -142,8 +203,11 @@ export function StudioView(props: {
     }
     const removed = deleteTarget;
     setProjects((cur) => cur.filter((p) => p.id !== removed.id));
-    if (activeProject?.id === removed.id) {
+    if (activeProject?.id === removed.id || projectId === removed.id) {
+      openRequestIdRef.current = null;
+      activeProjectRef.current = null;
       setActiveProject(null);
+      onSelectProjectRef.current?.(null);
     }
     setDeleteTarget(null);
     toast(t("studio.deletedToast", { name: removed.name }));
@@ -162,21 +226,48 @@ export function StudioView(props: {
     />
   ) : null;
 
-  if (activeProject) {
+  const canRenderActiveCanvas = Boolean(
+    activeProject && (!projectId || activeProject.id === projectId),
+  );
+
+  if (
+    !canRenderActiveCanvas &&
+    (deepLinkLoading || (Boolean(projectId) && failedDeepLinkId !== projectId))
+  ) {
+    return (
+      <section className="studio-pane" aria-label={t("studio.aria")}>
+        <div className="studio-history-scroll">
+          <div className="ov-empty-card">
+            <p>{t("studio.loadingProjects")}</p>
+          </div>
+        </div>
+        {modalNode}
+      </section>
+    );
+  }
+
+  if (canRenderActiveCanvas && activeProject) {
     return (
       <section className="studio-pane studio-canvas-mode" aria-label={tool.name}>
         <CinemaFlowCanvas
+          key={activeProject.id}
           project={activeProject}
           muses={muses}
           openaiAgents={openaiAgents}
           inspectorOpen={inspectorOpen}
           onToggleInspector={onToggleInspector}
           onBack={() => {
+            openRequestIdRef.current = null;
+            activeProjectRef.current = null;
             setActiveProject(null);
+            onSelectProjectRef.current?.(null);
             void loadProjects();
           }}
           onEditAgents={() => setModalState({ open: true, project: activeProject })}
           onProjectUpdated={(updated) => {
+            if (activeProjectRef.current?.id !== updated.id) return;
+            if (projectIdRef.current && projectIdRef.current !== updated.id) return;
+            activeProjectRef.current = updated;
             setActiveProject(updated);
             setProjects((cur) =>
               cur.map((p) => (p.id === updated.id ? updated : p)),

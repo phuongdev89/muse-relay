@@ -490,6 +490,9 @@ input[type="checkbox"] { width: auto; accent-color: var(--color-accent); }
 /* Direct-channel quota progress ring (replaces dot-live / "Live" badge).
  * Tone classes reuse the UsageBar quota thresholds. */
 .quota-ring { flex: none; }
+.room-quota { display: grid; flex: none; place-items: center; }
+.room-quota-no-report,
+.room-quota-jobs { display: none; }
 .quota-ring .quota-ring-track { stroke: var(--color-rule-strong); }
 .quota-ring.tone-ok .quota-ring-fill { stroke: var(--color-ok); }
 .quota-ring.tone-warn .quota-ring-fill { stroke: var(--color-wait); }
@@ -5102,6 +5105,9 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 }
 
 /* ---- Rail Collapse (desktop only; mobile drawer is never affected) ---- */
+.mc-node .mc-flyout-trigger,
+.mc-node .proj-convs:not(.mc-inline-open) { display: none; }
+
 .rail-collapse-btn {
   display: none;
   padding: 0.3rem;
@@ -5152,7 +5158,70 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
     padding-inline: 0.35rem;
   }
   #app-view.rail-collapsed .room { padding-inline: 0.4rem; }
-  #app-view.rail-collapsed .theme-toggle { justify-content: center; }
+  #app-view.rail-collapsed .mc-node {
+    position: relative;
+    z-index: 20;
+  }
+  #app-view.rail-collapsed .mc-inline-trigger { display: none; }
+  #app-view.rail-collapsed .mc-flyout-trigger { display: flex; }
+  #app-view.rail-collapsed .mc-node .mc-flyout-open {
+    display: flex;
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline-start: 100%;
+    min-width: 10rem;
+    width: max-content;
+    margin: 0;
+    padding: 0.25rem;
+    border: 1px solid var(--color-rule);
+    border-radius: 10px;
+    background: var(--color-paper);
+    box-shadow: var(--shadow-float);
+  }
+  #app-view.rail-collapsed .room-quota {
+    display: grid;
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+  #app-view.rail-collapsed .room-quota-no-report {
+    border: 2px solid var(--color-rule-strong);
+    border-radius: 50%;
+  }
+  #app-view.rail-collapsed .room-quota-no-report.state-standby {
+    border-color: var(--color-busy);
+  }
+  #app-view.rail-collapsed .room-quota.state-standby .quota-ring-track {
+    stroke: var(--color-busy);
+    opacity: 0.45;
+  }
+  #app-view.rail-collapsed .room-quota.state-standby .quota-ring-fill {
+    stroke: var(--color-busy);
+  }
+  #app-view.rail-collapsed .quota-ring {
+    grid-area: 1 / 1;
+    width: 100%;
+    height: 100%;
+  }
+  #app-view.rail-collapsed .room-quota-jobs {
+    display: block;
+    grid-area: 1 / 1;
+    color: var(--color-ink);
+    font-size: 0.625rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+  #app-view.rail-collapsed .rail-controls-row { gap: 0; }
+  #app-view.rail-collapsed .theme-toggle {
+    width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    justify-content: center;
+    overflow: hidden;
+  }
+  #app-view.rail-collapsed .theme-opt {
+    min-width: 0;
+    padding-inline: 0;
+  }
   #app-view.rail-collapsed .owner-chip { justify-content: center; }
 }
 

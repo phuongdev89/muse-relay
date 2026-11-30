@@ -24,6 +24,7 @@ import { ConsoleView } from "../components/views/ConsoleView";
 import { ConversationRoom } from "../components/views/ConversationRoom";
 import { MuseRoom } from "../components/views/MuseRoom";
 import { OverviewView } from "../components/views/OverviewView";
+import { StudioView } from "../components/views/StudioView";
 import { getConfig } from "../lib/config";
 import { summarizeMuseFleet } from "../lib/format";
 import { useLang } from "../lib/i18n";
@@ -34,7 +35,7 @@ import {
   seedBaseline,
 } from "../lib/reads";
 import { newUuid } from "../lib/uuid";
-import type { ActiveRoom } from "../types";
+import type { ActiveRoom, CinemaFlowProjectState, ToolProject } from "../types";
 import { parseConsoleTab, type MigrationPatchRun, type RelayMigration } from "../types";
 import {
   MOCK_OWNER_EMAIL,
@@ -139,11 +140,211 @@ function seedMockSupabaseSession(): void {
   }
 }
 
+function makeMockSvgDataUrl(label: string, bg = "#1e293b", accent = "#f59e0b"): string {
+  const safe = label.replace(/[<>&"']/g, "");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="420" viewBox="0 0 320 420"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bg}"/><stop offset="100%" stop-color="#0f172a"/></linearGradient></defs><rect width="320" height="420" rx="16" fill="url(#g)"/><circle cx="160" cy="170" r="64" fill="${accent}" fill-opacity="0.22" stroke="${accent}" stroke-width="3"/><text x="160" y="176" text-anchor="middle" fill="#f8fafc" font-family="monospace" font-size="18" font-weight="700">${safe}</text><text x="160" y="275" text-anchor="middle" fill="#94a3b8" font-family="sans-serif" font-size="13">CinemaFlow QA Mock</text></svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+function buildMockCinemaFlowProject(): ToolProject {
+  const state: CinemaFlowProjectState = {
+    version: "2026-11-26",
+    topicInput: "Golden artisan pancakes — QA layout check",
+    sceneCount: 3,
+    aspectRatio: "9:16",
+    genCountPerNode: 4,
+    defaultVideoDuration: 6,
+    autoSequential: false,
+    autoReuseImages: true,
+    characterImages: [],
+    storyboard: {
+      topic: "Golden artisan pancakes — QA layout check",
+      category: "culinary",
+      totalDurationSeconds: 17,
+      dependencyExplanation: "S01 -> S02 -> S03",
+      scenes: [
+        {
+          id: "S01",
+          nameVi: "Pancake mở màn",
+          role: "hook",
+          durationSeconds: 5,
+          editorialTrimNotes: "",
+          startPrompt: "Golden pancake stack on ceramic plate",
+          endPrompt: "Maple syrup drizzled over pancake stack",
+          videoPrompt: "Slow motion maple syrup cascade over fluffy pancakes",
+          scaleAnchorDesc: "Plate diameter 24cm",
+          stateChange: "Dry stack → Syruped stack",
+        },
+        {
+          id: "S02",
+          nameVi: "Rót bột vào chảo",
+          role: "setup",
+          durationSeconds: 6,
+          editorialTrimNotes: "",
+          startPrompt: "Melted butter in gourmet skillet",
+          endPrompt: "Three golden pancakes bubbling in pan",
+          videoPrompt: "Ladle pours smooth batter forming circular discs",
+          scaleAnchorDesc: "Skillet 28cm",
+          stateChange: "Butter → Cooking batter",
+        },
+        {
+          id: "S03",
+          nameVi: "Lật bánh & thưởng thức",
+          role: "reward",
+          durationSeconds: 6,
+          editorialTrimNotes: "",
+          startPrompt: "Spatula sliding under toasted pancake",
+          endPrompt: "Plated stack garnished with berries",
+          videoPrompt: "Chef flips pancake and plates with berries",
+          scaleAnchorDesc: "Fork & plate",
+          stateChange: "In skillet → Plated reward",
+        },
+      ],
+    },
+    scenes: [
+      {
+        plan: {
+          id: "S01",
+          nameVi: "Pancake mở màn",
+          role: "hook",
+          durationSeconds: 5,
+          editorialTrimNotes: "",
+          startPrompt: "Golden pancake stack on ceramic plate",
+          endPrompt: "Maple syrup drizzled over pancake stack",
+          videoPrompt: "Slow motion maple syrup cascade over fluffy pancakes",
+          scaleAnchorDesc: "Plate diameter 24cm",
+          stateChange: "Dry stack → Syruped stack",
+        },
+        startFrame: {
+          prompt: "Golden pancake stack on ceramic plate",
+          candidates: [],
+          selected: {
+            id: "qa-s1-start",
+            dropbox_path: "/mock/S01_START.png",
+            muse_name: mockMuses[0].name,
+          },
+        },
+        endFrame: {
+          prompt: "Maple syrup drizzled over pancake stack",
+          candidates: [],
+          selected: {
+            id: "qa-s1-end",
+            dropbox_path: "/mock/S01_END.png",
+            muse_name: mockMuses[1].name,
+          },
+        },
+        video: {
+          dropbox_path: "/mock/S01_VIDEO.mp4",
+          muse_name: mockMuses[1].name,
+          lastRenderDuration: 5,
+          customVideoPrompt: "Slow motion maple syrup cascade over fluffy pancakes",
+        },
+      },
+      {
+        plan: {
+          id: "S02",
+          nameVi: "Rót bột vào chảo",
+          role: "setup",
+          durationSeconds: 6,
+          editorialTrimNotes: "",
+          startPrompt: "Melted butter in gourmet skillet",
+          endPrompt: "Three golden pancakes bubbling in pan",
+          videoPrompt: "Ladle pours smooth batter forming circular discs",
+          scaleAnchorDesc: "Skillet 28cm",
+          stateChange: "Butter → Cooking batter",
+        },
+        startFrame: {
+          prompt: "Melted butter in gourmet skillet",
+          candidates: [],
+          selected: {
+            id: "qa-s2-start",
+            dropbox_path: "/mock/S02_START.png",
+            muse_name: mockMuses[0].name,
+          },
+        },
+        endFrame: {
+          prompt: "Three golden pancakes bubbling in pan",
+          candidates: [
+            {
+              id: "qa-s2-c1",
+              dropbox_path: "/mock/S02_CAND_1.png",
+              muse_name: mockMuses[0].name,
+            },
+            {
+              id: "qa-s2-c2",
+              dropbox_path: "/mock/S02_CAND_2.png",
+              muse_name: mockMuses[1].name,
+            },
+          ],
+          selected: null,
+        },
+        video: {
+          dropbox_path: null,
+          customVideoPrompt: "Ladle pours smooth batter forming circular discs",
+        },
+      },
+      {
+        plan: {
+          id: "S03",
+          nameVi: "Lật bánh & thưởng thức",
+          role: "reward",
+          durationSeconds: 6,
+          editorialTrimNotes: "",
+          startPrompt: "Spatula sliding under toasted pancake",
+          endPrompt: "Plated stack garnished with berries",
+          videoPrompt: "Chef flips pancake and plates with berries",
+          scaleAnchorDesc: "Fork & plate",
+          stateChange: "In skillet → Plated reward",
+        },
+        startFrame: {
+          prompt: "Spatula sliding under toasted pancake",
+          candidates: [],
+          selected: null,
+        },
+        endFrame: {
+          prompt: "Plated stack garnished with berries",
+          candidates: [],
+          selected: null,
+        },
+        video: {
+          dropbox_path: null,
+          customVideoPrompt: "Chef flips pancake and plates with berries",
+        },
+      },
+    ],
+    nodePositions: {},
+    imageEdges: [
+      { id: "qa-img-0", from: "start_0", to: "end_0" },
+      { id: "qa-img-1", from: "end_0", to: "start_1" },
+      { id: "qa-img-2", from: "start_1", to: "end_1" },
+      { id: "qa-img-3", from: "end_1", to: "start_2" },
+      { id: "qa-img-4", from: "start_2", to: "end_2" },
+    ],
+    videoEdges: [{ id: "qa-vid-0-1", from: "video_0", to: "video_1" }],
+  };
+
+  return {
+    id: "cf-mock-1",
+    tool_id: "cinemaflow",
+    name: "CinemaFlow QA Demo",
+    description: "Mock 3-scene workflow for visual node-height and edge QA",
+    openai_agent_id: mockOpenAIAgents[0].id,
+    muse_recipients: mockMuses.map((m) => m.recipient),
+    state,
+    topic: state.topicInput,
+    scene_count: 3,
+    state_revision: 1,
+    created_at: new Date(Date.now() - 3600_000).toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+}
+
 /** Installs the fetch intercept covering the v1 gateway surface. */
 export function installMockHarness(): void {
   seedMockSupabaseSession();
   let keys: ApiKeyRow[] = [...mockApiKeys];
   let mockMuseRows = [...mockMuses];
+  let mockToolProjects: ToolProject[] = [buildMockCinemaFlowProject()];
 
   // QA send log: every intercepted submit_message edge call lands here so the
   // Enter-repro script can assert "did the send actually happen" without a
@@ -399,6 +600,131 @@ export function installMockHarness(): void {
       return respond({ queued: 1, errors: [] });
     }
 
+    // ---- Mock Dropbox thumb & temp-link (inline SVG data URLs for QA) -------
+    if (path === "/api/dropbox/thumb" && method === "POST") {
+      let mediaPath = "/mock/image.png";
+      try {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { path?: unknown };
+        if (typeof body.path === "string" && body.path) mediaPath = body.path;
+      } catch {
+        // default path
+      }
+      const label = mediaPath.split("/").pop()?.replace(/\.[^.]+$/, "") || "MOCK";
+      const svgUrl = makeMockSvgDataUrl(label);
+      const svgText = decodeURIComponent(svgUrl.replace(/^data:image\/svg\+xml;utf8,/, ""));
+      return new Response(new Blob([svgText], { type: "image/svg+xml" }), {
+        status: 200,
+        headers: { "Content-Type": "image/svg+xml" },
+      });
+    }
+
+    if (path === "/api/dropbox/temp-link" && method === "POST") {
+      let mediaPath = "/mock/image.png";
+      try {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { path?: unknown };
+        if (typeof body.path === "string" && body.path) mediaPath = body.path;
+      } catch {
+        // default path
+      }
+      const name = mediaPath.split("/").pop() || "mock.png";
+      const label = name.replace(/\.[^.]+$/, "");
+      return respond({
+        link: makeMockSvgDataUrl(label, "#0f172a", "#38bdf8"),
+        name,
+        path: mediaPath,
+      });
+    }
+
+    // ---- Mock Tool Studio Projects (/api/tools/projects*) --------------------
+    if (path === "/api/tools/projects") {
+      if (method === "GET") return respond({ projects: mockToolProjects });
+      if (method === "POST") {
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        } catch {
+          // ignore
+        }
+        const created: ToolProject = {
+          id: `cf-${mockHex(4)}`,
+          tool_id: typeof body.tool_id === "string" ? body.tool_id : "cinemaflow",
+          name: typeof body.name === "string" ? body.name : "New CinemaFlow Project",
+          description: typeof body.description === "string" ? body.description : "",
+          openai_agent_id:
+            typeof body.openai_agent_id === "string"
+              ? body.openai_agent_id
+              : mockOpenAIAgents[0].id,
+          muse_recipients: Array.isArray(body.muse_recipients)
+            ? (body.muse_recipients as string[])
+            : mockMuses.map((m) => m.recipient),
+          state: null,
+          state_revision: 0,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        mockToolProjects = [created, ...mockToolProjects];
+        return respond({ project: created }, 201);
+      }
+    }
+
+    const toolProjMatch = path.match(/^\/api\/tools\/projects\/([^/]+)$/);
+    if (toolProjMatch) {
+      const projId = decodeURIComponent(toolProjMatch[1]);
+      if (method === "GET") {
+        const found = mockToolProjects.find((p) => p.id === projId);
+        return found
+          ? respond({ project: found, active_jobs: [] })
+          : respond({ error: "not_found" }, 404);
+      }
+      if (method === "PATCH") {
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        } catch {
+          // ignore
+        }
+        mockToolProjects = mockToolProjects.map((p) =>
+          p.id === projId
+            ? {
+                ...p,
+                ...(body.state !== undefined
+                  ? { state: body.state as ToolProject["state"] }
+                  : {}),
+                state_revision: (p.state_revision ?? 0) + 1,
+                updated_at: new Date().toISOString(),
+              }
+            : p,
+        );
+        const updated = mockToolProjects.find((p) => p.id === projId);
+        return updated ? respond({ project: updated }) : respond({ error: "not_found" }, 404);
+      }
+      if (method === "DELETE") {
+        mockToolProjects = mockToolProjects.filter((p) => p.id !== projId);
+        return respond({ ok: true });
+      }
+    }
+
+    const toolJobsMatch = path.match(/^\/api\/tools\/projects\/([^/]+)\/jobs$/);
+    if (toolJobsMatch && method === "GET") {
+      const projId = decodeURIComponent(toolJobsMatch[1]);
+      const found = mockToolProjects.find((p) => p.id === projId) ?? null;
+      return respond({ jobs: [], project: found });
+    }
+
+    const toolJobsCancelAllMatch = path.match(
+      /^\/api\/tools\/projects\/([^/]+)\/jobs\/cancel-all$/,
+    );
+    if (toolJobsCancelAllMatch && method === "POST") {
+      return respond({ ok: true });
+    }
+
+    const toolJobCancelMatch = path.match(
+      /^\/api\/tools\/projects\/([^/]+)\/jobs\/([^/]+)\/cancel$/,
+    );
+    if (toolJobCancelMatch && method === "POST") {
+      return respond({ ok: true });
+    }
+
     // ---- /api/usage/logs (request history, Dev A contract) --------------------
     if (path === "/api/usage/logs") {
       const parsed = new URL(url, window.location.origin);
@@ -610,6 +936,24 @@ function MockBubbles() {
   );
 }
 
+function parseMockRoomFromHash(hash: string): ActiveRoom {
+  const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+  if (parts[0] === "agents") return { kind: "agents", tab: parseConsoleTab(parts[1]) };
+  if (parts[0] === "studio") {
+    const toolId = parts[1] || "cinemaflow";
+    let projectId: string | undefined;
+    if (parts[2]) {
+      try {
+        projectId = decodeURIComponent(parts[2]);
+      } catch {
+        projectId = parts[2];
+      }
+    }
+    return projectId ? { kind: "studio", toolId, projectId } : { kind: "studio", toolId };
+  }
+  return { kind: "overview" };
+}
+
 /** Minimal app shell with fixture data — Sidebar + Mission Control + Overview. */
 export function MockApp() {
   // Bubbles fixture view (?mock=1&bubbles=1): Verbose-toggle i18n evidence.
@@ -624,12 +968,10 @@ export function MockApp() {
     () => new URLSearchParams(window.location.search).get("room") ?? "",
     [],
   );
-  const [active, setActive] = useState<ActiveRoom>(() => {
-    // Mirror App.tsx hash routing so QA can verify #/agents/<tab> deep links.
-    const parts = window.location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-    if (parts[0] === "agents") return { kind: "agents", tab: parseConsoleTab(parts[1]) };
-    return { kind: "overview" };
-  });
+  const [active, setActive] = useState<ActiveRoom>(() =>
+    // Mirror App.tsx hash routing so QA can verify #/agents/<tab> and #/studio/<toolId>/<projectId> deep links.
+    parseMockRoomFromHash(window.location.hash),
+  );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const { t } = useLang();
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -657,9 +999,7 @@ export function MockApp() {
   // Mirror App.tsx back/forward handling so QA can drive the room via hash.
   useEffect(() => {
     const apply = () => {
-      const parts = window.location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-      if (parts[0] === "agents") setActive({ kind: "agents", tab: parseConsoleTab(parts[1]) });
-      else setActive({ kind: "overview" });
+      setActive(parseMockRoomFromHash(window.location.hash));
     };
     window.addEventListener("hashchange", apply);
     window.addEventListener("popstate", apply);
@@ -694,15 +1034,38 @@ export function MockApp() {
   if (showBubbles) return <MockBubbles />;
   if (roomSpec) return <MockRoom spec={roomSpec} />;
 
-  // QA shell only exposes the admin surfaces; project/muse rooms clamp back
-  // to the overview (they need the full App boot flow to be meaningful).
+  // QA shell exposes overview, admin surfaces, and Tool Studio (#/studio/cinemaflow/<projectId>).
   const room: ActiveRoom =
-    active?.kind === "agents" ? { kind: "agents", tab: active.tab } : { kind: "overview" };
-  const switchRoom = (next: ActiveRoom) => {
+    active?.kind === "agents"
+      ? { kind: "agents", tab: active.tab }
+      : active?.kind === "studio"
+        ? {
+            kind: "studio",
+            toolId: active.toolId,
+            ...(active.projectId ? { projectId: active.projectId } : {}),
+          }
+        : { kind: "overview" };
+  const switchRoom = (next: ActiveRoom, opts?: { replace?: boolean }) => {
     if (next && next.kind === "agents") {
       setActive({ kind: "agents", tab: next.tab });
       const hash = next.tab === "dashboard" ? "#/agents" : `#/agents/${next.tab}`;
-      if (window.location.hash !== hash) history.pushState(null, "", hash);
+      if (window.location.hash !== hash) {
+        if (opts?.replace) history.replaceState(null, "", hash);
+        else history.pushState(null, "", hash);
+      }
+    } else if (next && next.kind === "studio") {
+      setActive({
+        kind: "studio",
+        toolId: next.toolId,
+        ...(next.projectId ? { projectId: next.projectId } : {}),
+      });
+      const hash = next.projectId
+        ? `#/studio/${next.toolId}/${encodeURIComponent(next.projectId)}`
+        : `#/studio/${next.toolId}`;
+      if (window.location.hash !== hash) {
+        if (opts?.replace) history.replaceState(null, "", hash);
+        else history.pushState(null, "", hash);
+      }
     } else {
       setActive({ kind: "overview" });
     }
@@ -748,7 +1111,27 @@ export function MockApp() {
           </div>
         </header>
         <main className="main">
-          {room.kind === "agents" ? (
+          {room.kind === "studio" ? (
+            <StudioView
+              toolId={room.toolId}
+              projectId={room.projectId ?? null}
+              muses={mockMuses}
+              openaiAgents={mockOpenAIAgents}
+              inspectorOpen={inspectorOpen}
+              onToggleInspector={() => setInspectorOpen((cur) => !cur)}
+              onSelectProject={(projectId, opts) =>
+                switchRoom(
+                  {
+                    kind: "studio",
+                    toolId: room.toolId,
+                    ...(projectId ? { projectId } : {}),
+                  },
+                  opts,
+                )
+              }
+              onOpenAgentsTab={() => switchRoom({ kind: "agents", tab: "agents" })}
+            />
+          ) : room.kind === "agents" ? (
             <ConsoleView
               tab={room.tab}
               muses={mockMuses}

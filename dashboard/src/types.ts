@@ -227,7 +227,7 @@ export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "keys", "logs"];
 
 export type ActiveRoom =
   | { kind: "overview" }
-  | { kind: "studio"; toolId: string }
+  | { kind: "studio"; toolId: string; projectId?: string }
   | { kind: "agents"; tab: ConsoleTab }
   | { kind: "project"; projectId: string }
   | { kind: "conversation"; projectId: string; conversationId: string }
@@ -296,6 +296,7 @@ export interface CinemaFlowFrameState {
 
 export interface CinemaFlowVideoState {
   dropbox_path: string | null;
+  candidates?: CinemaFlowMediaRef[];
   muse_recipient?: string;
   muse_name?: string;
   isRendering?: boolean;
@@ -316,12 +317,20 @@ export interface CinemaFlowNodePosition {
   y: number;
 }
 
+export interface CinemaFlowEdge {
+  id: string;
+  from: string;
+  to: string;
+}
+
 export interface CinemaFlowProjectState {
   version?: string;
   topicInput: string;
   sceneCount: number;
   aspectRatio: string;
   genCountPerNode: number;
+  videoAspectRatio?: string;
+  videoGenCountPerNode?: number;
   defaultVideoDuration: number;
   autoSequential: boolean;
   autoReuseImages: boolean;
@@ -329,6 +338,30 @@ export interface CinemaFlowProjectState {
   storyboard: CinemaFlowStoryboard | null;
   scenes: CinemaFlowSceneState[];
   nodePositions: Record<string, CinemaFlowNodePosition>;
+  imageEdges?: CinemaFlowEdge[];
+  videoEdges?: CinemaFlowEdge[];
+}
+
+export interface ToolGenerationJob {
+  id: string;
+  project_id: string;
+  scene_index: number;
+  node_type: "start" | "end" | "video";
+  kind: "image" | "video";
+  status: "running" | "done" | "failed" | "cancelled";
+  expected_count: number;
+  jobs: { index: number; recipient: string; muse_name: string }[];
+  results: {
+    index: number;
+    recipient: string;
+    muse_name: string;
+    dropbox_paths: string[];
+    error: string | null;
+  }[];
+  error: string | null;
+  last_state_revision?: number;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface ToolProject {
@@ -341,6 +374,8 @@ export interface ToolProject {
   state: CinemaFlowProjectState | Record<string, unknown> | null;
   topic?: string;
   scene_count?: number;
+  state_revision?: number;
+  active_jobs?: ToolGenerationJob[];
   created_at: string;
   updated_at: string;
 }

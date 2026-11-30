@@ -27,6 +27,7 @@ import type {
   ReplyToMeta,
   SpeakerContext,
   ThreadItem,
+  ToolGenerationJob,
   ToolProject,
 } from "../types";
 import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./dropbox";
@@ -2181,7 +2182,79 @@ function parseToolProjectState(raw: unknown): Record<string, unknown> | CinemaFl
   return null;
 }
 
-function parseToolProject(raw: unknown): ToolProject | null {
+function parseToolGenerationJob(raw: unknown): ToolGenerationJob | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.id !== "string" || !r.id) return null;
+  const nodeType = r.node_type;
+  if (nodeType !== "start" && nodeType !== "end" && nodeType !== "video") return null;
+  const kind = r.kind === "video" ? "video" : "image";
+  const status =
+    r.status === "running" ||
+    r.status === "done" ||
+    r.status === "failed" ||
+    r.status === "cancelled"
+      ? r.status
+      : "running";
+  const rawJobs = Array.isArray(r.jobs)
+    ? r.jobs
+    : Array.isArray(r.jobs_meta)
+      ? r.jobs_meta
+      : [];
+  const jobs = rawJobs
+    .filter((j): j is Record<string, unknown> => Boolean(j) && typeof j === "object")
+    .map((j, idx) => ({
+      index: typeof j.index === "number" && Number.isFinite(j.index) ? j.index : idx,
+      recipient: typeof j.recipient === "string" ? j.recipient : "",
+      muse_name: typeof j.muse_name === "string" ? j.muse_name : "",
+    }));
+  const results = Array.isArray(r.results)
+    ? r.results
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+        .map((item, idx) => ({
+          index:
+            typeof item.index === "number" && Number.isFinite(item.index) ? item.index : idx,
+          recipient: typeof item.recipient === "string" ? item.recipient : "",
+          muse_name: typeof item.muse_name === "string" ? item.muse_name : "",
+          dropbox_paths: Array.isArray(item.dropbox_paths)
+            ? item.dropbox_paths.filter(
+                (p): p is string => typeof p === "string" && p.trim().length > 0,
+              )
+            : [],
+          error: typeof item.error === "string" && item.error.trim() ? item.error.trim() : null,
+        }))
+    : [];
+  return {
+    id: r.id,
+    project_id: typeof r.project_id === "string" ? r.project_id : "",
+    scene_index:
+      typeof r.scene_index === "number" && Number.isFinite(r.scene_index) ? r.scene_index : 0,
+    node_type: nodeType,
+    kind,
+    status,
+    expected_count:
+      typeof r.expected_count === "number" && Number.isFinite(r.expected_count)
+        ? r.expected_count
+        : Math.max(1, jobs.length),
+    jobs,
+    results,
+    error: typeof r.error === "string" && r.error.trim() ? r.error.trim() : null,
+    ...(typeof r.last_state_revision === "number" && Number.isFinite(r.last_state_revision)
+      ? { last_state_revision: r.last_state_revision }
+      : {}),
+    created_at: typeof r.created_at === "string" ? r.created_at : "",
+    updated_at: typeof r.updated_at === "string" ? r.updated_at : "",
+  };
+}
+
+function parseToolGenerationJobs(raw: unknown): ToolGenerationJob[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map(parseToolGenerationJob)
+    .filter((j): j is ToolGenerationJob => j !== null);
+}
+
+function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   if (typeof r.id !== "string" || typeof r.name !== "string") return null;
@@ -2189,6 +2262,11 @@ function parseToolProject(raw: unknown): ToolProject | null {
   const museRecipients = Array.isArray(rawRecipients)
     ? rawRecipients.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
     : [];
+  const rawActiveJobs = Array.isArray(activeJobsRaw)
+    ? activeJobsRaw
+    : Array.isArray(r.active_jobs)
+      ? r.active_jobs
+      : undefined;
   return {
     id: r.id,
     tool_id: typeof r.tool_id === "string" ? r.tool_id : "cinemaflow",
@@ -2202,6 +2280,10 @@ function parseToolProject(raw: unknown): ToolProject | null {
       typeof r.scene_count === "number" && Number.isFinite(r.scene_count)
         ? r.scene_count
         : undefined,
+    ...(typeof r.state_revision === "number" && Number.isFinite(r.state_revision)
+      ? { state_revision: r.state_revision }
+      : {}),
+    ...(rawActiveJobs !== undefined ? { active_jobs: parseToolGenerationJobs(rawActiveJobs) } : {}),
     created_at: typeof r.created_at === "string" ? r.created_at : "",
     updated_at: typeof r.updated_at === "string" ? r.updated_at : "",
   };
@@ -2308,7 +2390,7 @@ export async function getToolProject(
     `/api/tools/projects/${encodeURIComponent(id)}`,
   );
   if (error) return { project: null, error };
-  const project = parseToolProject(payload?.project ?? payload);
+  const project = parseToolProject(payload?.project ?? payload, payload?.active_jobs);
   if (!project) return { project: null, error: tNow("api.invalidJson") };
   return { project, error: null };
 }
@@ -2321,6 +2403,8 @@ export async function updateToolProject(
     openai_agent_id?: string;
     muse_recipients?: string[];
     state?: CinemaFlowProjectState | Record<string, unknown>;
+    base_updated_at?: string;
+    base_state_revision?: number;
   },
 ): Promise<{ project: ToolProject | null; error: string | null }> {
   const { payload, error } = await gatewayRequest(
@@ -2331,7 +2415,7 @@ export async function updateToolProject(
     },
   );
   if (error) return { project: null, error };
-  const project = parseToolProject(payload?.project ?? payload);
+  const project = parseToolProject(payload?.project ?? payload, payload?.active_jobs);
   if (!project) return { project: null, error: tNow("api.invalidJson") };
   return { project, error: null };
 }
@@ -2349,7 +2433,7 @@ export async function deleteToolProject(
 
 export async function generateToolStoryboard(
   projectId: string,
-  input: { topic: string; scene_count: number },
+  input: { topic: string; scene_count: number; aspect_ratio?: string },
 ): Promise<{ storyboard: CinemaFlowStoryboard | null; error: string | null }> {
   const { payload, error } = await gatewayRequest(
     `/api/tools/projects/${encodeURIComponent(projectId)}/storyboard`,
@@ -2370,63 +2454,126 @@ export interface ToolGeneratedMediaItem {
   muse_name?: string;
 }
 
-export async function generateToolMedia(
-  projectId: string,
-  input: {
-    kind: "image" | "video";
-    prompt: string;
-    aspect_ratio?: string;
-    count?: number;
-    duration_seconds?: number;
-    reference_dropbox_paths?: string[];
-  },
-): Promise<{
+export interface ToolGenerateMediaInput {
+  kind: "image" | "video";
+  prompt: string;
+  aspect_ratio?: string;
+  count?: number;
+  duration_seconds?: number;
+  reference_dropbox_paths?: string[];
+  target?: { scene_index: number; node_type: "start" | "end" | "video" };
+}
+
+export interface ToolGenerateMediaResult {
+  job_id?: string;
+  updated_at?: string;
+  state_revision?: number;
+  stream_incomplete?: boolean;
   items: ToolGeneratedMediaItem[];
   dropbox_paths: string[];
   muse_recipient?: string;
   muse_name?: string;
   notes?: string | null;
   error: string | null;
-}> {
-  const { payload, error } = await gatewayRequest(
-    `/api/tools/projects/${encodeURIComponent(projectId)}/generate`,
-    {
-      method: "POST",
-      body: JSON.stringify(input),
-    },
-  );
-  if (error) return { items: [], dropbox_paths: [], error };
+}
 
+export interface ToolStreamStartedJob {
+  index: number;
+  recipient: string;
+  muse_name: string;
+}
+
+export interface ToolStreamResultItem {
+  index: number;
+  recipient: string;
+  muse_name: string;
+  dropbox_paths: string[];
+  error: string | null;
+  updated_at?: string;
+  state_revision?: number;
+}
+
+export interface ToolStreamDoneMeta {
+  job_id?: string;
+  updated_at?: string;
+  state_revision?: number;
+}
+
+export interface GenerateToolMediaStreamCallbacks {
+  onStarted?: (jobs: ToolStreamStartedJob[], jobId?: string) => void;
+  onResult?: (item: ToolStreamResultItem) => void;
+  onDone?: (meta: ToolStreamDoneMeta) => void;
+  signal?: AbortSignal;
+}
+
+function extractGatewayError(payload: Record<string, unknown> | null, status: number): string {
+  const errMsg =
+    typeof payload?.message === "string" && payload.message.trim()
+      ? payload.message.trim()
+      : "";
+  const errCode =
+    typeof payload?.error === "string" && payload.error.trim() ? payload.error.trim() : "";
+  return errMsg || errCode || `HTTP ${status}`;
+}
+
+function appendGenerateResultEntry(
+  rawEntry: unknown,
+  items: ToolGeneratedMediaItem[],
+  dropboxPaths: string[],
+  jobErrors: string[],
+): ToolStreamResultItem | null {
+  if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return null;
+  const entry = rawEntry as Record<string, unknown>;
+  const recipient =
+    typeof entry.recipient === "string" && entry.recipient.trim() ? entry.recipient.trim() : "";
+  const museName =
+    typeof entry.muse_name === "string" && entry.muse_name.trim() ? entry.muse_name.trim() : "";
+  const paths = Array.isArray(entry.dropbox_paths)
+    ? entry.dropbox_paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    : [];
+  const itemErr =
+    typeof entry.error === "string" && entry.error.trim() ? entry.error.trim() : null;
+
+  for (const p of paths) {
+    items.push({
+      dropbox_path: p,
+      muse_recipient: recipient || undefined,
+      muse_name: museName || undefined,
+    });
+    dropboxPaths.push(p);
+  }
+  if (itemErr) {
+    jobErrors.push(museName ? `${museName}: ${itemErr}` : itemErr);
+  }
+
+  const updatedAt =
+    typeof entry.updated_at === "string" && entry.updated_at.trim()
+      ? entry.updated_at.trim()
+      : undefined;
+  const stateRevision =
+    typeof entry.state_revision === "number" && Number.isFinite(entry.state_revision)
+      ? entry.state_revision
+      : undefined;
+
+  return {
+    index: typeof entry.index === "number" && Number.isFinite(entry.index) ? entry.index : 0,
+    recipient,
+    muse_name: museName,
+    dropbox_paths: paths,
+    error: itemErr,
+    ...(updatedAt ? { updated_at: updatedAt } : {}),
+    ...(stateRevision !== undefined ? { state_revision: stateRevision } : {}),
+  };
+}
+
+function parseToolGeneratePayload(payload: Record<string, unknown> | null): ToolGenerateMediaResult {
   const items: ToolGeneratedMediaItem[] = [];
   const dropbox_paths: string[] = [];
   const jobErrors: string[] = [];
 
   if (Array.isArray(payload?.results)) {
     for (const rawItem of payload.results as unknown[]) {
-      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
-      const entry = rawItem as Record<string, unknown>;
-      const museRecipient =
-        typeof entry.recipient === "string" && entry.recipient.trim()
-          ? entry.recipient.trim()
-          : undefined;
-      const museName =
-        typeof entry.muse_name === "string" && entry.muse_name.trim()
-          ? entry.muse_name.trim()
-          : undefined;
-      const paths = Array.isArray(entry.dropbox_paths)
-        ? entry.dropbox_paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-        : [];
-      for (const p of paths) {
-        items.push({
-          dropbox_path: p,
-          muse_recipient: museRecipient,
-          muse_name: museName,
-        });
-        dropbox_paths.push(p);
-      }
-      if (typeof entry.error === "string" && entry.error.trim()) {
-        jobErrors.push(museName ? `${museName}: ${entry.error.trim()}` : entry.error.trim());
-      }
+      appendGenerateResultEntry(rawItem, items, dropbox_paths, jobErrors);
     }
   } else {
     const rawPaths = payload?.dropbox_paths ?? payload?.paths;
@@ -2454,7 +2601,23 @@ export async function generateToolMedia(
         ? jobErrors.join("; ")
         : null;
 
+  const jobId =
+    typeof payload?.job_id === "string" && payload.job_id.trim()
+      ? payload.job_id.trim()
+      : undefined;
+  const updatedAt =
+    typeof payload?.updated_at === "string" && payload.updated_at.trim()
+      ? payload.updated_at.trim()
+      : undefined;
+  const stateRevision =
+    typeof payload?.state_revision === "number" && Number.isFinite(payload.state_revision)
+      ? payload.state_revision
+      : undefined;
+
   return {
+    ...(jobId ? { job_id: jobId } : {}),
+    ...(updatedAt ? { updated_at: updatedAt } : {}),
+    ...(stateRevision !== undefined ? { state_revision: stateRevision } : {}),
     items,
     dropbox_paths,
     muse_recipient: items[0]?.muse_recipient,
@@ -2462,6 +2625,288 @@ export async function generateToolMedia(
     notes,
     error: items.length === 0 ? jobErrors[0] ?? tNow("api.invalidJson") : null,
   };
+}
+
+export async function generateToolMedia(
+  projectId: string,
+  input: ToolGenerateMediaInput,
+): Promise<ToolGenerateMediaResult> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/generate`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+  if (error) return { items: [], dropbox_paths: [], error };
+  return parseToolGeneratePayload(payload);
+}
+
+/** Streams tool media generation via SSE (with clean JSON/error fallback). */
+export async function generateToolMediaStream(
+  projectId: string,
+  input: ToolGenerateMediaInput,
+  callbacks?: GenerateToolMediaStreamCallbacks,
+): Promise<ToolGenerateMediaResult> {
+  const jwt = await getOwnerJwt();
+  if (!jwt) {
+    return { items: [], dropbox_paths: [], error: tNow("api.sessionExpired") };
+  }
+
+  let jobId: string | undefined;
+  try {
+    const res = await fetch(
+      `/api/tools/projects/${encodeURIComponent(projectId)}/generate`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${jwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ...input, stream: true }),
+        signal: callbacks?.signal,
+      },
+    );
+
+    const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+    if (!res.ok || !contentType.includes("text/event-stream")) {
+      const payload = await readJsonPayload(res);
+      if (!res.ok) {
+        return {
+          items: [],
+          dropbox_paths: [],
+          error: extractGatewayError(payload, res.status),
+        };
+      }
+      return parseToolGeneratePayload(payload);
+    }
+
+    if (!res.body) {
+      return { items: [], dropbox_paths: [], error: tNow("api.invalidJson") };
+    }
+
+    const items: ToolGeneratedMediaItem[] = [];
+    const dropbox_paths: string[] = [];
+    const jobErrors: string[] = [];
+    let latestUpdatedAt: string | undefined;
+    let latestStateRevision: number | undefined;
+    let streamError: string | null = null;
+    let doneNotes: string | null = null;
+    let sawResultEvent = false;
+    let sawDoneEvent = false;
+    let sawErrorEvent = false;
+
+    const recordMeta = (obj: { updated_at?: unknown; state_revision?: unknown }) => {
+      if (typeof obj.state_revision === "number" && Number.isFinite(obj.state_revision)) {
+        if (latestStateRevision === undefined || obj.state_revision >= latestStateRevision) {
+          latestStateRevision = obj.state_revision;
+          if (typeof obj.updated_at === "string" && obj.updated_at.trim()) {
+            latestUpdatedAt = obj.updated_at.trim();
+          }
+        }
+      } else if (
+        latestStateRevision === undefined &&
+        typeof obj.updated_at === "string" &&
+        obj.updated_at.trim()
+      ) {
+        latestUpdatedAt = obj.updated_at.trim();
+      }
+    };
+
+    const processSseFrame = (rawFrame: string) => {
+      const trimmed = rawFrame.trim();
+      if (!trimmed) return;
+      let eventName = "message";
+      const dataLines: string[] = [];
+      for (const line of rawFrame.split("\n")) {
+        if (!line || line.startsWith(":")) continue;
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          const val = line.slice(5);
+          dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
+        }
+      }
+      if (dataLines.length === 0) return;
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(dataLines.join("\n"));
+      } catch {
+        return;
+      }
+
+      if (eventName === "started") {
+        const startedObj =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : null;
+        if (startedObj && typeof startedObj.job_id === "string" && startedObj.job_id.trim()) {
+          jobId = startedObj.job_id.trim();
+        }
+        const rawJobs = Array.isArray(parsed)
+          ? parsed
+          : startedObj && Array.isArray(startedObj.jobs)
+            ? startedObj.jobs
+            : [];
+        const jobs: ToolStreamStartedJob[] = rawJobs
+          .filter((j): j is Record<string, unknown> => Boolean(j) && typeof j === "object")
+          .map((j, idx) => ({
+            index: typeof j.index === "number" && Number.isFinite(j.index) ? j.index : idx,
+            recipient: typeof j.recipient === "string" ? j.recipient : "",
+            muse_name: typeof j.muse_name === "string" ? j.muse_name : "",
+          }));
+        callbacks?.onStarted?.(jobs, jobId);
+        return;
+      }
+
+      if (eventName === "result") {
+        sawResultEvent = true;
+        const item = appendGenerateResultEntry(parsed, items, dropbox_paths, jobErrors);
+        if (item) {
+          recordMeta(item);
+          callbacks?.onResult?.(item);
+        }
+        return;
+      }
+
+      if (eventName === "done" && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        sawDoneEvent = true;
+        const obj = parsed as Record<string, unknown>;
+        if (!jobId && typeof obj.job_id === "string" && obj.job_id.trim()) {
+          jobId = obj.job_id.trim();
+        }
+        recordMeta(obj);
+        if (typeof obj.notes === "string") {
+          doneNotes = obj.notes;
+        }
+        if (typeof obj.error === "string" && obj.error.trim()) {
+          streamError = obj.error.trim();
+        }
+        if (!sawResultEvent && Array.isArray(obj.results)) {
+          for (const entry of obj.results) {
+            const item = appendGenerateResultEntry(entry, items, dropbox_paths, jobErrors);
+            if (item) {
+              recordMeta(item);
+              callbacks?.onResult?.(item);
+            }
+          }
+        }
+        callbacks?.onDone?.({
+          ...(jobId ? { job_id: jobId } : {}),
+          ...(latestUpdatedAt ? { updated_at: latestUpdatedAt } : {}),
+          ...(latestStateRevision !== undefined ? { state_revision: latestStateRevision } : {}),
+        });
+        return;
+      }
+
+      if (eventName === "error" && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        sawErrorEvent = true;
+        const obj = parsed as Record<string, unknown>;
+        const msg = extractGatewayError(obj, res.status);
+        if (msg) streamError = msg;
+      }
+    };
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() ?? "";
+        for (const frame of frames) {
+          processSseFrame(frame);
+        }
+      }
+      if (done) break;
+    }
+
+    buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
+    if (buffer.trim()) {
+      for (const frame of buffer.split("\n\n")) {
+        processSseFrame(frame);
+      }
+    }
+
+    const streamIncomplete =
+      !sawDoneEvent && !sawErrorEvent && !callbacks?.signal?.aborted;
+
+    const notes =
+      doneNotes ??
+      (items.length > 0 && jobErrors.length > 0
+        ? jobErrors.join("; ")
+        : !sawDoneEvent && items.length > 0
+          ? "SSE stream closed before done event"
+          : null);
+
+    return {
+      ...(jobId ? { job_id: jobId } : {}),
+      ...(latestUpdatedAt ? { updated_at: latestUpdatedAt } : {}),
+      ...(latestStateRevision !== undefined ? { state_revision: latestStateRevision } : {}),
+      ...(streamIncomplete ? { stream_incomplete: true } : {}),
+      items,
+      dropbox_paths,
+      muse_recipient: items[0]?.muse_recipient,
+      muse_name: items[0]?.muse_name,
+      notes,
+      error:
+        items.length === 0 ? streamError ?? jobErrors[0] ?? tNow("api.invalidJson") : null,
+    };
+  } catch (err) {
+    return {
+      ...(jobId ? { job_id: jobId } : {}),
+      ...(!callbacks?.signal?.aborted && jobId ? { stream_incomplete: true } : {}),
+      items: [],
+      dropbox_paths: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function fetchToolProjectJobs(
+  projectId: string,
+  ids?: string[],
+): Promise<{ jobs: ToolGenerationJob[]; project: ToolProject | null; error: string | null }> {
+  const query =
+    ids && ids.length > 0 ? `?ids=${encodeURIComponent(ids.join(","))}` : "";
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/jobs${query}`,
+  );
+  if (error) return { jobs: [], project: null, error };
+  const jobs = parseToolGenerationJobs(
+    payload?.jobs ?? (Array.isArray(payload) ? payload : []),
+  );
+  const project = payload?.project
+    ? parseToolProject(payload.project, payload?.active_jobs)
+    : null;
+  return { jobs, project, error: null };
+}
+
+export async function cancelToolProjectJob(
+  projectId: string,
+  jobId: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: "POST" },
+  );
+  if (error) return { ok: false, error };
+  return { ok: payload?.ok !== false, error: null };
+}
+
+export async function cancelAllToolProjectJobs(
+  projectId: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/jobs/cancel-all`,
+    { method: "POST" },
+  );
+  if (error) return { ok: false, error };
+  return { ok: payload?.ok !== false, error: null };
 }
 
 // ---- Fleet Patch Migrations ------------------------------------------------
