@@ -201,6 +201,198 @@ export async function fetchOpenAIAgentById(
 }
 
 /**
+ * Calls an OpenAI-compatible `/chat/completions` endpoint with `stream: true`,
+ * safely buffering UTF-8 chunks and SSE lines so partial JSON frames or
+ * multi-byte characters never break, and resetting the idle timeout on each
+ * received chunk. Falls back to non-streaming JSON parsing if the upstream
+ * responds with `application/json` instead of `text/event-stream`.
+ */
+export async function fetchOpenAIChatStreamed(opts: {
+  targetUrl: string;
+  apiKey: string;
+  model: string;
+  messages: ChatMessage[];
+  idleTimeoutMs?: number;
+}): Promise<
+  | { ok: true; content: string }
+  | { ok: false; error: string; message: string; isTimeout?: boolean }
+> {
+  const idleTimeoutMs = opts.idleTimeoutMs ?? 180_000;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const resetTimer = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      controller.abort(new DOMException("Stream idle timeout", "TimeoutError"));
+    }, idleTimeoutMs);
+  };
+
+  resetTimer();
+  try {
+    const upstream = await fetch(opts.targetUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${opts.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: opts.model,
+        messages: opts.messages,
+        stream: true,
+      }),
+      signal: controller.signal,
+    });
+
+    if (!upstream.ok) {
+      const rawText = await upstream.text();
+      return {
+        ok: false,
+        error: "openai_upstream_failed",
+        message: formatOpenAIHttpError(upstream.status, rawText),
+      };
+    }
+
+    const contentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
+    if (!contentType.includes("text/event-stream") || !upstream.body) {
+      const rawText = await upstream.text();
+      const parsedResult = parseCompletionPayload(rawText);
+      if (!parsedResult.ok) {
+        const snippet = rawText.trim().slice(0, 160);
+        return {
+          ok: false,
+          error: "invalid_openai_response",
+          message: snippet
+            ? `invalid_json_response: ${snippet}`
+            : "invalid_json_response",
+        };
+      }
+      const content = extractCompletionContent(parsedResult.value);
+      if (!content.trim()) {
+        return {
+          ok: false,
+          error: "empty_openai_reply",
+          message: "OpenAI agent returned an empty reply",
+        };
+      }
+      return { ok: true, content };
+    }
+
+    const reader = upstream.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    const parts: string[] = [];
+
+    const processLine = (line: string): { done: boolean; err?: string } => {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith(":")) return { done: false };
+      if (!trimmed.startsWith("data:")) return { done: false };
+      const dataStr = trimmed.slice(5).trim();
+      if (!dataStr) return { done: false };
+      if (dataStr === "[DONE]") return { done: true };
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(dataStr);
+      } catch {
+        return { done: false };
+      }
+
+      if (parsed && typeof parsed === "object") {
+        const obj = parsed as Record<string, unknown>;
+        if (obj.error) {
+          const errMsg =
+            typeof obj.error === "string"
+              ? obj.error
+              : typeof (obj.error as Record<string, unknown>).message === "string"
+                ? String((obj.error as Record<string, unknown>).message)
+                : JSON.stringify(obj.error);
+          return { done: true, err: errMsg };
+        }
+        const choices = Array.isArray(obj.choices) ? obj.choices : [];
+        const first = choices[0] as Record<string, unknown> | undefined;
+        if (first) {
+          const delta = first.delta as Record<string, unknown> | undefined;
+          const deltaContent = delta?.content;
+          if (typeof deltaContent === "string") {
+            parts.push(deltaContent);
+          } else {
+            const msg = first.message as Record<string, unknown> | undefined;
+            if (typeof msg?.content === "string") {
+              parts.push(msg.content);
+            }
+          }
+        }
+      }
+      return { done: false };
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      resetTimer();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const resLine = processLine(line);
+        if (resLine.err) {
+          return {
+            ok: false,
+            error: "openai_upstream_failed",
+            message: resLine.err,
+          };
+        }
+        if (resLine.done) {
+          await reader.cancel().catch(() => {});
+          buffer = "";
+          break;
+        }
+      }
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const line of buffer.split(/\r?\n/)) {
+        const resLine = processLine(line);
+        if (resLine.err) {
+          return {
+            ok: false,
+            error: "openai_upstream_failed",
+            message: resLine.err,
+          };
+        }
+      }
+    }
+
+    const content = parts.join("");
+    if (!content.trim()) {
+      return {
+        ok: false,
+        error: "empty_openai_reply",
+        message: "OpenAI agent returned an empty reply",
+      };
+    }
+    return { ok: true, content };
+  } catch (err) {
+    const isTimeout =
+      err instanceof Error &&
+      (err.name === "TimeoutError" || err.name === "AbortError");
+    return {
+      ok: false,
+      isTimeout,
+      error: isTimeout ? "timeout_180s" : "upstream_request_failed",
+      message: isTimeout
+        ? `OpenAI request timed out after ${Math.round(idleTimeoutMs / 1000)}s of inactivity`
+        : err instanceof Error
+          ? err.message
+          : "upstream_request_failed",
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
  * `POST /api/openai/test`
  * Tests connectivity to an OpenAI-compatible `/chat/completions` endpoint from
  * the backend server (avoiding browser CORS limits and never exposing API keys).
@@ -659,66 +851,30 @@ export async function handleOpenAIChat(
     ? [{ role: "system", content: combinedSystemPrompt }, ...hydratedMessages]
     : hydratedMessages;
 
-  try {
-    const upstream = await fetch(targetUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages: finalMessages,
-        stream: false,
-      }),
-      signal: AbortSignal.timeout(180_000),
-    });
+  const result = await fetchOpenAIChatStreamed({
+    targetUrl,
+    apiKey,
+    model,
+    messages: finalMessages,
+    idleTimeoutMs: 180_000,
+  });
 
-    const rawText = await upstream.text();
-    if (!upstream.ok) {
-      res.status(502).json({
-        content: null,
-        error: formatOpenAIHttpError(upstream.status, rawText),
-      });
-      return;
-    }
-
-    const parsedResult = parseCompletionPayload(rawText);
-    if (!parsedResult.ok) {
-      const snippet = rawText.trim().slice(0, 120);
-      res.status(502).json({
-        content: null,
-        error: snippet
-          ? `invalid_json_response: ${snippet}`
-          : "invalid_json_response",
-      });
-      return;
-    }
-    const parsed = parsedResult.value;
-
-    const content = extractCompletionContent(parsed);
-    if (!content.trim()) {
-      res.status(502).json({ content: null, error: "empty_reply" });
-      return;
-    }
-
-    res.json({ content, error: null });
-  } catch (err) {
-    const isTimeout =
-      err instanceof Error &&
-      (err.name === "TimeoutError" || err.name === "AbortError");
-    if (isTimeout) {
+  if (!result.ok) {
+    if (result.isTimeout) {
       console.error(
         `openai chat timeout after 180s: host=${new URL(targetUrl).host} model=${model}`,
       );
     }
     res.status(502).json({
       content: null,
-      error: isTimeout
+      error: result.isTimeout
         ? "timeout_180s"
-        : err instanceof Error
-          ? err.message
-          : "upstream_request_failed",
+        : result.error === "empty_openai_reply"
+          ? "empty_reply"
+          : result.message,
     });
+    return;
   }
+
+  res.json({ content: result.content, error: null });
 }
