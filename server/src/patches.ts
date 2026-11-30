@@ -40,6 +40,7 @@ interface MusePatchTargetRow {
   name: string;
   relay_version: string | null;
   patch_seq: number | null;
+  token_hash: string | null;
   patch_token_hash: string | null;
   version_checked_at: string | null;
   last_claim_at: string | null;
@@ -167,6 +168,14 @@ function loadSigningKey(): SigningKeyInfo | null {
   return null;
 }
 
+/**
+ * Returns the shared Ed25519 public verifying key (raw 32 bytes, base64) used
+ * by Muses to verify signed patch manifests, or null when unconfigured.
+ */
+export function getPatchPublicKey(): string | null {
+  return loadSigningKey()?.publicKeyBase64 ?? env.patchPublicKey ?? null;
+}
+
 function assertIntegersOnly(value: unknown, pathLabel = "manifest"): void {
   if (typeof value === "number") {
     if (!Number.isFinite(value) || !Number.isInteger(value)) {
@@ -287,7 +296,7 @@ async function loadOwnerFleetPatchState(ownerId: string): Promise<{
       `relay_migrations?select=id,owner_id,seq,semver,direction,target_migration_seq,target_semver,prompt,notes,created_at&owner_id=eq.${encodedOwner}&order=seq.asc`,
     ),
     serviceRestAllRows<MusePatchTargetRow>(
-      `relay_muses?select=recipient,name,relay_version,patch_seq,patch_token_hash,version_checked_at,last_claim_at&owner_id=eq.${encodedOwner}&order=created_at.asc`,
+      `relay_muses?select=recipient,name,relay_version,patch_seq,token_hash,patch_token_hash,version_checked_at,last_claim_at&owner_id=eq.${encodedOwner}&order=created_at.asc`,
     ),
     serviceRestAllRows<PatchRow>(
       `relay_patches?select=id,owner_id,recipient,version_seq,migration_id,migration_seq,semver,direction,status,expires_at,claimed_at,completed_at,attempts,created_at&owner_id=eq.${encodedOwner}&order=version_seq.asc`,
@@ -349,7 +358,7 @@ async function runSyncMigrationsForOwner(ownerId: string): Promise<SyncSummary> 
   const nowMs = Date.now();
   for (const muse of state.muses) {
     const rec = muse.recipient.toLowerCase();
-    if (!muse.patch_token_hash) {
+    if (!muse.patch_token_hash && !muse.token_hash) {
       summary.skippedNoToken.push(muse.name);
       continue;
     }
@@ -463,7 +472,7 @@ function buildMigrationOverviewResponse(
     name: m.name,
     relay_version: m.relay_version,
     patch_seq: m.patch_seq,
-    has_patch_token: Boolean(m.patch_token_hash),
+    has_patch_token: Boolean(m.patch_token_hash || m.token_hash),
     version_checked_at: m.version_checked_at,
     last_claim_at: m.last_claim_at,
   }));
@@ -682,7 +691,7 @@ export function mountPatches(app: Express): void {
       let queued = 0;
       const errors: string[] = [];
       for (const muse of targets) {
-        if (!muse.patch_token_hash) continue;
+        if (!muse.patch_token_hash && !muse.token_hash) continue;
         const rec = muse.recipient.toLowerCase();
         const musePatches = state.patches.filter((p) => p.recipient.toLowerCase() === rec);
         const maxSeq = musePatches.reduce((acc, p) => Math.max(acc, p.version_seq), 0);

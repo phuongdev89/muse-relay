@@ -15,7 +15,7 @@ import {
 import { startMaintenance, syncFromSupabase } from "./db.js";
 import { env } from "./env.js";
 import { handleOpenAIChat, handleOpenAITest } from "./openai.js";
-import { mountPatches, startPatchSyncLoop } from "./patches.js";
+import { getPatchPublicKey, mountPatches, startPatchSyncLoop } from "./patches.js";
 import { mountTools } from "./tools.js";
 
 const app = express();
@@ -32,6 +32,7 @@ app.get("/api/config", (_req, res) => {
     supabasePublishableKey: env.supabasePublishableKey,
     ownerDisplayName: env.ownerDisplayName,
     dropboxConfigured: isDropboxConfigured(),
+    patchPublicKey: getPatchPublicKey(),
   });
 });
 

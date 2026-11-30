@@ -705,7 +705,17 @@ input[type="checkbox"] { width: auto; accent-color: var(--color-accent); }
 .pane-head h2 { margin: 0; font-size: var(--text-xl); letter-spacing: -0.02em; line-height: 1.2; overflow-wrap: anywhere; }
 .pane-head .sub { color: var(--color-ink-3); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .pane-head .grow { flex: 1; }
-.pane-actions { display: flex; align-items: center; gap: var(--space-2xs); flex-wrap: wrap; }
+.pane-actions,
+.pane-head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  flex-wrap: wrap;
+}
+.pane-head-actions {
+  margin-left: auto;
+  justify-content: flex-end;
+}
 
 /* Dropdown menu */
 .menu-anchor { position: relative; }
@@ -2688,8 +2698,129 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 }
 .dialog .actions { display: flex; gap: var(--space-2xs); margin-top: var(--space-md); flex-wrap: wrap; }
 .steps { display: flex; gap: var(--space-2xs); margin-bottom: var(--space-md); }
-.steps span { height: 4px; border-radius: var(--radius-pill); flex: 1; background: var(--color-paper-3); }
+.steps span { height: 4px; border-radius: var(--radius-pill); flex: 1; background: var(--color-paper-3); transition: background var(--dur-fast) var(--ease-out); }
 .steps span.on { background: var(--color-accent); }
+
+/* 3-Step Add Muse Wizard */
+.wiz-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  margin-bottom: var(--space-2xs);
+}
+.wiz-step-badge {
+  flex: none;
+  font: 600 0.7rem var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  padding: 0.16rem 0.55rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+  border: 1px solid var(--color-accent-border);
+}
+.wiz-guide-grid {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+.wiz-guide-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.85rem 1rem;
+  border-radius: 12px;
+  background: var(--color-paper-3);
+  border: 1px solid var(--color-rule);
+}
+.wiz-guide-head {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--color-accent-strong);
+}
+.wiz-guide-head h3 {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+.wiz-guide-desc {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--color-ink-2);
+}
+.wiz-copy-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.wiz-copy-label {
+  font: 600 0.65rem var(--font-display);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-ink-3);
+}
+.wiz-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.wiz-copy-code {
+  flex: 1;
+  min-width: 10rem;
+  font: 500 var(--text-xs) var(--font-mono);
+  padding: 0.42rem 0.65rem;
+  border-radius: 8px;
+  background: var(--color-input);
+  border: 1px solid var(--color-rule-strong);
+  color: var(--color-ink);
+  word-break: break-all;
+  user-select: all;
+}
+.wiz-guide-note {
+  margin: 0.1rem 0 0;
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--color-ink-3);
+}
+.wiz-perm-list {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--color-ink-2);
+}
+.wiz-inline-code {
+  font: 500 0.72rem var(--font-mono);
+  padding: 0.08rem 0.36rem;
+  border-radius: 6px;
+  background: var(--color-input);
+  border: 1px solid var(--color-rule);
+  color: var(--color-accent-strong);
+}
+.wiz-contract-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  flex-wrap: wrap;
+  margin-top: var(--space-xs);
+}
+.wiz-contract-head label {
+  margin: 0;
+}
+.wiz-contract-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  flex-wrap: wrap;
+}
 
 .check-list { display: flex; flex-direction: column; gap: 2px; max-height: 14rem; overflow-y: auto; }
 .check-item {
@@ -3113,6 +3244,7 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 
   .pane-head { gap: var(--space-2xs); padding-bottom: var(--space-xs); margin-bottom: var(--space-xs); }
   .pane-head h2 { font-size: var(--text-lg); }
+  .pane-head-actions { margin-left: 0; justify-content: flex-start; width: 100%; }
   .hide-xs { display: none; }
 
   /* 16px controls: iOS Safari force-zooms focused inputs set below 16px */
@@ -4004,10 +4136,7 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 
 .agent-card-actions {
   margin-top: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 0.42rem;
-  padding-top: 0.72rem;
+  padding-top: 0.65rem;
   border-top: 1px solid var(--color-rule);
 }
 
@@ -4015,23 +4144,13 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.4rem;
-}
-
-.agent-token-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.4rem;
-}
-
-.agent-token-actions .btn-ghost {
-  justify-content: center;
-  color: var(--color-ink-2);
+  gap: 0.35rem;
 }
 
 .agent-btn-primary {
   flex: 1 1 auto;
-  min-width: 7.5rem;
+  min-width: 6.25rem;
+  justify-content: center;
 }
 
 .btn-icon-only {

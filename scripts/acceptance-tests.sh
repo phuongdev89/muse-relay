@@ -1162,10 +1162,10 @@ PMC=$(curl -s -m 20 -o "$TMP_DIR/atpm_reg" -w '%{http_code}' -X POST "$BASE/rest
 rm -f "$PM_BODY"
 [ "$PMC" = "201" ] && ok "T-PATCH-reg registered test muse with patch_token_hash" || bad "T-PATCH-reg got $PMC: $(head -c 150 "$TMP_DIR/atpm_reg")"
 
-# x-relay-token must NEVER authenticate claim_patch (separate credential channel)
+# Invalid/unknown x-relay-token must be rejected by claim_patch -> 401
 c=$(curl -s -m 20 -o "$TMP_DIR/atp_iso" -w '%{http_code}' -X POST "$BASE/functions/v1/claim_patch" \
-  -H "x-relay-token: $PM_RELAY_TOKEN" -H 'content-type: application/json' -d '{}')
-[ "$c" = "401" ] && ok "T-PATCH-b x-relay-token rejected by claim_patch -> 401" || bad "T-PATCH-b got $c"
+  -H "x-relay-token: invalid_patch_token_0000" -H 'content-type: application/json' -d '{}')
+[ "$c" = "401" ] && ok "T-PATCH-b invalid x-relay-token rejected by claim_patch -> 401" || bad "T-PATCH-b got $c"
 
 # Float rejected by client sign-patch.py AND server submit_patch
 python3 - "$PM_REC" > "$TMP_DIR/pm_float.json" <<'PYEOF'

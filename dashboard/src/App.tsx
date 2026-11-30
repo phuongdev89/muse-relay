@@ -148,7 +148,7 @@ export default function App() {
   }>({ open: false, project: null });
   const [newConvProject, setNewConvProject] = useState<Project | null>(null);
   const [museDialog, setMuseDialog] = useState<
-    "edit" | "rotate" | "rotatePatch" | "delete" | "clear" | null
+    "edit" | "rotate" | "delete" | "clear" | null
   >(null);
   const [museRefreshTick, setMuseRefreshTick] = useState(0);
 
@@ -628,6 +628,7 @@ export default function App() {
                 fleetSummary={fleetSummary}
                 inspectorOpen={effectiveInspectorOpen}
                 onToggleInspector={toggleInspector}
+                onSwitchTab={(tab) => switchRoom({ kind: "agents", tab })}
                 onRefresh={() => {
                   void loadMuses();
                   void loadOpenAIAgents();
@@ -758,10 +759,9 @@ export default function App() {
           onUpdated={onMuseUpdated}
         />
       )}
-      {activeMuse && (museDialog === "rotate" || museDialog === "rotatePatch") && (
+      {activeMuse && museDialog === "rotate" && (
         <RotateDialog
           muse={activeMuse}
-          mode={museDialog === "rotatePatch" ? "patch" : "relay"}
           onClose={() => setMuseDialog(null)}
           onRotated={() => void loadMuses()}
         />
@@ -786,7 +786,11 @@ export default function App() {
       )}
 
       {showMuseWizard && (
-        <AddMuseWizard onClose={() => setShowMuseWizard(false)} onCreated={onMuseCreated} />
+        <AddMuseWizard
+          ownerEmail={ownerEmail}
+          onClose={() => setShowMuseWizard(false)}
+          onCreated={onMuseCreated}
+        />
       )}
       {projectWizard.open && (
         <ProjectWizard

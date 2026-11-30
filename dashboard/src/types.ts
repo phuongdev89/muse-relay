@@ -221,8 +221,9 @@ export interface SpeakerContext {
  * submenu (no in-page tab bar). "dashboard" = usage charts home. */
 export type ConsoleTab = "dashboard" | "agents" | "migrations" | "keys" | "docs" | "logs";
 
-/** Sidebar submenu order (Dashboard | Agents | Migrations | API Keys | API Docs | History). */
-export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "migrations", "keys", "docs", "logs"];
+/** Sidebar submenu order (Dashboard | Agents | API Keys | API Docs | History).
+ * Migrations lives under the Agents page header ("#/agents/migrations"). */
+export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "keys", "docs", "logs"];
 
 export type ActiveRoom =
   | { kind: "overview" }

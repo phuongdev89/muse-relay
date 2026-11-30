@@ -3,6 +3,7 @@ export interface RuntimeConfig {
   supabasePublishableKey: string;
   ownerDisplayName: string;
   dropboxConfigured: boolean;
+  patchPublicKey: string | null;
 }
 
 let runtimeConfig: RuntimeConfig | null = null;
@@ -45,11 +46,17 @@ export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
       ? data.ownerDisplayName.trim()
       : "Owner";
 
+  const patchPublicKey =
+    typeof data.patchPublicKey === "string" && data.patchPublicKey.trim()
+      ? data.patchPublicKey.trim()
+      : null;
+
   runtimeConfig = {
     supabaseUrl,
     supabasePublishableKey,
     ownerDisplayName,
     dropboxConfigured: Boolean(data.dropboxConfigured),
+    patchPublicKey,
   };
 
   return runtimeConfig;

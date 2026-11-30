@@ -3,10 +3,8 @@ import {
   clearMuseThread,
   deleteMuse,
   randomHex,
-  rotateMusePatchToken,
   rotateMuseToken,
   sha256Hex,
-  syncFleetMigrations,
   updateMuse,
 } from "../../lib/api";
 import { isValidDropboxRoot, isValidMuseEmail } from "../../lib/dropbox";
@@ -22,7 +20,6 @@ import { ErrorMsg, Modal, setButtonBusy, toast } from "../common/ui";
 export function MuseManageMenu(props: {
   onEdit: () => void;
   onRotate: () => void;
-  onRotatePatch?: () => void;
   onDelete: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -81,19 +78,6 @@ export function MuseManageMenu(props: {
             <KeyIcon size={14} />
             <span>{t("mm.rotate")}</span>
           </button>
-          {props.onRotatePatch && (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setOpen(false);
-                props.onRotatePatch?.();
-              }}
-            >
-              <KeyIcon size={14} />
-              <span>{t("mm.rotatePatch")}</span>
-            </button>
-          )}
           <button
             type="button"
             role="menuitem"
@@ -253,11 +237,9 @@ export function EditDialog(props: {
 
 export function RotateDialog(props: {
   muse: Muse;
-  mode?: "relay" | "patch";
   onClose: () => void;
   onRotated: () => void;
 }) {
-  const isPatch = props.mode === "patch";
   const [phase, setPhase] = useState<"confirm" | "done">("confirm");
   const [token, setToken] = useState("");
   const [error, setError] = useState("");
@@ -268,9 +250,7 @@ export function RotateDialog(props: {
     const undo = setButtonBusy(btn, t("mm.rotateBusy"));
     const newToken = randomHex(32);
     const hash = await sha256Hex(newToken);
-    const err = isPatch
-      ? await rotateMusePatchToken(props.muse.recipient, hash)
-      : await rotateMuseToken(props.muse.recipient, hash);
+    const err = await rotateMuseToken(props.muse.recipient, hash);
     undo();
     if (err) {
       setError(t("mm.rotateErr", { err }));
@@ -278,9 +258,8 @@ export function RotateDialog(props: {
     }
     setToken(newToken);
     setPhase("done");
-    if (isPatch) void syncFleetMigrations();
     props.onRotated();
-    toast(t(isPatch ? "mm.rotatePatchOk" : "mm.rotateOk"));
+    toast(t("mm.rotateOk"));
   }
 
   return (
@@ -292,10 +271,8 @@ export function RotateDialog(props: {
     >
       {phase === "confirm" ? (
         <>
-          <h2 id="ro-title">
-            {t(isPatch ? "mm.rotatePatchTitle" : "mm.rotateTitle", { name: props.muse.name })}
-          </h2>
-          <p className="lead">{t(isPatch ? "mm.rotatePatchLead" : "mm.rotateLead")}</p>
+          <h2 id="ro-title">{t("mm.rotateTitle", { name: props.muse.name })}</h2>
+          <p className="lead">{t("mm.rotateLead")}</p>
           <ErrorMsg text={error} />
           <div className="actions">
             <button id="rotate-btn" className="btn" onClick={rotate}>{t("mm.rotateBtn")}</button>
@@ -305,11 +282,7 @@ export function RotateDialog(props: {
       ) : (
         <>
           <h2 id="ro-title">{t("mm.rotateDoneTitle")}</h2>
-          <p className="lead">
-            {t(isPatch ? "mm.rotatePatchDoneLead" : "mm.rotateDoneLead", {
-              name: props.muse.name,
-            })}
-          </p>
+          <p className="lead">{t("mm.rotateDoneLead", { name: props.muse.name })}</p>
           <TokenPanel token={token} />
           <div className="actions">
             <button className="btn" onClick={props.onClose}>{t("mm.rotateDoneBtn")}</button>

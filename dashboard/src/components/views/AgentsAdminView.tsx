@@ -26,10 +26,8 @@ import {
   EditIcon,
   KeyIcon,
   MessageIcon,
-  PanelRightIcon,
   PlugIcon,
   PlusIcon,
-  RefreshIcon,
   SearchIcon,
   StarIcon,
   TrashIcon,
@@ -81,10 +79,9 @@ export function AgentsAdminView(props: {
   openaiAgents: OpenAIAgent[];
   projectAgents: ProjectAgent[];
   fleetSummary: Map<string, MuseFleetSummary>;
-  inspectorOpen: boolean;
-  onToggleInspector: () => void;
   onRefresh: () => void;
   onAddMuse: () => void;
+  onAddOpenAI?: () => void;
   onOpenMuseRoom: (recipient: string) => void;
   onMuseUpdated: (
     recipient: string,
@@ -109,7 +106,7 @@ export function AgentsAdminView(props: {
   // Muse dialogs
   const [museAction, setMuseAction] = useState<{
     muse: Muse;
-    kind: "edit" | "rotate" | "rotatePatch" | "delete";
+    kind: "edit" | "rotate" | "delete";
   } | null>(null);
 
   // OpenAI dialogs
@@ -372,30 +369,6 @@ export function AgentsAdminView(props: {
   return (
     <section className="admin-pane fade" aria-label={t("agents.aria")}>
       <div className="overview-scroll">
-        <div className="pane-actions keys-toolbar">
-          <button
-            type="button"
-            className="btn-ghost"
-            onClick={props.onRefresh}
-            title={t("common.refresh")}
-            aria-label={t("common.refresh")}
-          >
-            <RefreshIcon size={14} />
-            <span className="hide-xs">{t("common.refresh")}</span>
-          </button>
-          <span className="grow" />
-          <button
-            type="button"
-            className={`btn-ghost btn-inspector-toggle${props.inspectorOpen ? " active" : ""}`}
-            onClick={props.onToggleInspector}
-            aria-pressed={props.inspectorOpen}
-            title={t("common.toggleInspector")}
-            aria-label={t("common.toggleInspector")}
-          >
-            <PanelRightIcon size={15} />
-            <span className="hide-xs">{t("common.details")}</span>
-          </button>
-        </div>
         {/* Top 4-Card Fleet Summary Strip */}
         <div className="admin-kpi-grid">
           <div className="admin-kpi-card">
@@ -490,21 +463,6 @@ export function AgentsAdminView(props: {
               </button>
             )}
           </div>
-
-          <div className="admin-toolbar-actions">
-            <button type="button" className="btn-ghost" onClick={props.onAddMuse}>
-              <PlusIcon size={14} />
-              <span>{t("agents.addMuse")}</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => setOaiModal({ open: true, agent: null })}
-            >
-              <PlusIcon size={14} />
-              <span>{t("agents.addOpenAI")}</span>
-            </button>
-          </div>
         </div>
 
         {visibleCount === 0 ? (
@@ -519,7 +477,11 @@ export function AgentsAdminView(props: {
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => setOaiModal({ open: true, agent: null })}
+                  onClick={() =>
+                    props.onAddOpenAI
+                      ? props.onAddOpenAI()
+                      : setOaiModal({ open: true, agent: null })
+                  }
                 >
                   <PlusIcon size={14} />
                   <span>{t("agents.addOpenAI")}</span>
@@ -802,17 +764,6 @@ export function AgentsAdminView(props: {
                             </button>
                             <button
                               type="button"
-                              className="btn-ghost btn-sm btn-icon-only danger-text"
-                              aria-label={t("agents.deleteMuseAria", { name: m.name })}
-                              title={t("agents.deleteMuseAria", { name: m.name })}
-                              onClick={() => setMuseAction({ muse: m, kind: "delete" })}
-                            >
-                              <TrashIcon size={13} />
-                            </button>
-                          </div>
-                          <div className="agent-token-actions">
-                            <button
-                              type="button"
                               className="btn-ghost btn-sm"
                               onClick={() => setMuseAction({ muse: m, kind: "rotate" })}
                             >
@@ -821,11 +772,12 @@ export function AgentsAdminView(props: {
                             </button>
                             <button
                               type="button"
-                              className="btn-ghost btn-sm"
-                              onClick={() => setMuseAction({ muse: m, kind: "rotatePatch" })}
+                              className="btn-ghost btn-sm btn-icon-only danger-text"
+                              aria-label={t("agents.deleteMuseAria", { name: m.name })}
+                              title={t("agents.deleteMuseAria", { name: m.name })}
+                              onClick={() => setMuseAction({ muse: m, kind: "delete" })}
                             >
-                              <KeyIcon size={13} />
-                              <span>{t("agents.rotatePatch")}</span>
+                              <TrashIcon size={13} />
                             </button>
                           </div>
                         </div>
@@ -987,10 +939,9 @@ export function AgentsAdminView(props: {
           }}
         />
       )}
-      {(museAction?.kind === "rotate" || museAction?.kind === "rotatePatch") && (
+      {museAction?.kind === "rotate" && (
         <RotateDialog
           muse={museAction.muse}
-          mode={museAction.kind === "rotatePatch" ? "patch" : "relay"}
           onClose={() => setMuseAction(null)}
           onRotated={() => props.onMuseRotated?.()}
         />

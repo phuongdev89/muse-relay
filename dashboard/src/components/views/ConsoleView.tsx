@@ -15,8 +15,19 @@ import { fmtDayLabel, fmtRelativeAge, fmtTime, type MuseFleetSummary } from "../
 import { tNow, useLang, type I18nKey } from "../../lib/i18n";
 import type { ConsoleTab, Muse, OpenAIAgent, ProjectAgent } from "../../types";
 import { BarChart, CHART_COLORS, HBarChart, LineChart, type ChartSeries } from "../common/charts";
-import { CheckIcon, CopyIcon, KeyIcon, PlusIcon, RefreshIcon, TrashIcon } from "../common/Icons";
+import {
+  CheckIcon,
+  ChevronLeftIcon,
+  CopyIcon,
+  KeyIcon,
+  PanelRightIcon,
+  PlusIcon,
+  RefreshIcon,
+  TrashIcon,
+  WrenchIcon,
+} from "../common/Icons";
 import { Chip, ErrorMsg, Modal, copyText, toast } from "../common/ui";
+import { OpenAIAgentModal } from "../modals/OpenAIAgentModal";
 import { AgentsAdminView } from "./AgentsAdminView";
 import { ApiDocsTab } from "./ApiDocsView";
 import { ApiLogsTab } from "./ApiLogsView";
@@ -49,6 +60,7 @@ export function ConsoleView(props: {
   fleetSummary: Map<string, MuseFleetSummary>;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
+  onSwitchTab: (tab: ConsoleTab) => void;
   onRefresh: () => void;
   onAddMuse: () => void;
   onOpenMuseRoom: (recipient: string) => void;
@@ -68,7 +80,8 @@ export function ConsoleView(props: {
   onOpenAIChanged: () => void;
 }) {
   const { t } = useLang();
-  const { tab, ...restProps } = props;
+  const { tab, onSwitchTab, inspectorOpen, onToggleInspector, ...restProps } = props;
+  const [oaiCreateOpen, setOaiCreateOpen] = useState(false);
   const head = TAB_HEAD[tab];
 
   return (
@@ -82,6 +95,67 @@ export function ConsoleView(props: {
               : t(head.subKey)}
           </span>
         </div>
+        {(tab === "agents" || tab === "migrations") && (
+          <>
+            <span className="grow" />
+            <div className="pane-head-actions">
+              {tab === "agents" ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => onSwitchTab("migrations")}
+                  >
+                    <WrenchIcon size={14} />
+                    <span>{t("agents.patchesBtn")}</span>
+                  </button>
+                  <button type="button" className="btn-ghost" onClick={props.onAddMuse}>
+                    <PlusIcon size={14} />
+                    <span>{t("agents.addMuse")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setOaiCreateOpen(true)}
+                  >
+                    <PlusIcon size={14} />
+                    <span>{t("agents.addOpenAI")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={props.onRefresh}
+                    title={t("common.refresh")}
+                    aria-label={t("common.refresh")}
+                  >
+                    <RefreshIcon size={14} />
+                    <span className="hide-xs">{t("common.refresh")}</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => onSwitchTab("agents")}
+                >
+                  <ChevronLeftIcon size={14} />
+                  <span>{t("mig.backToAgents")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className={`btn-ghost btn-inspector-toggle${inspectorOpen ? " active" : ""}`}
+                onClick={onToggleInspector}
+                aria-pressed={inspectorOpen}
+                title={t("common.toggleInspector")}
+                aria-label={t("common.toggleInspector")}
+              >
+                <PanelRightIcon size={15} />
+                <span className="hide-xs">{t("common.details")}</span>
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
       {tab === "dashboard" && (
@@ -91,7 +165,7 @@ export function ConsoleView(props: {
       )}
       {tab === "agents" && (
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabAgents")}>
-          <AgentsAdminView {...restProps} />
+          <AgentsAdminView {...restProps} onAddOpenAI={() => setOaiCreateOpen(true)} />
         </div>
       )}
       {tab === "migrations" && (
@@ -113,6 +187,14 @@ export function ConsoleView(props: {
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabLogs")}>
           <ApiLogsTab />
         </div>
+      )}
+
+      {tab === "agents" && oaiCreateOpen && (
+        <OpenAIAgentModal
+          agent={null}
+          onClose={() => setOaiCreateOpen(false)}
+          onSaved={() => props.onOpenAIChanged()}
+        />
       )}
     </section>
   );

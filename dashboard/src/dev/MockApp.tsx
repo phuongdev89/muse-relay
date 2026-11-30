@@ -226,6 +226,7 @@ export function installMockHarness(): void {
         supabasePublishableKey: "mock-anon-key",
         ownerDisplayName: "QA Owner",
         dropboxConfigured: true,
+        patchPublicKey: "bW9jay1lZDI1NTE5LXB1YmtleS0zMmJ5dGVzMDAwMDAwMDA=",
       });
     }
 
@@ -714,6 +715,7 @@ export function MockApp() {
               fleetSummary={fleetSummary}
               inspectorOpen={inspectorOpen}
               onToggleInspector={() => setInspectorOpen((cur) => !cur)}
+              onSwitchTab={(tab) => switchRoom({ kind: "agents", tab })}
               onRefresh={() => undefined}
               onAddMuse={() => undefined}
               onOpenMuseRoom={() => switchRoom({ kind: "overview" })}

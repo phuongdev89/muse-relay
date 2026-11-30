@@ -389,17 +389,21 @@ export function Sidebar(props: {
             </div>
             {mcExpanded && (
               <div className="proj-convs" role="group" aria-label={t("mc.aria")}>
-                {MC_TABS.map((tab) => (
-                  <button
-                    key={tab}
-                    type="button"
-                    className={`conv-nav-item${activeMcTab === tab ? " active" : ""}`}
-                    onClick={() => selectRoom({ kind: "agents", tab })}
-                    title={t(MC_TAB_LABEL_KEY[tab])}
-                  >
-                    <span className="nm">{t(MC_TAB_LABEL_KEY[tab])}</span>
-                  </button>
-                ))}
+                {MC_TABS.map((tab) => {
+                  const isTabActive =
+                    activeMcTab === tab || (tab === "agents" && activeMcTab === "migrations");
+                  return (
+                    <button
+                      key={tab}
+                      type="button"
+                      className={`conv-nav-item${isTabActive ? " active" : ""}`}
+                      onClick={() => selectRoom({ kind: "agents", tab })}
+                      title={t(MC_TAB_LABEL_KEY[tab])}
+                    >
+                      <span className="nm">{t(MC_TAB_LABEL_KEY[tab])}</span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>

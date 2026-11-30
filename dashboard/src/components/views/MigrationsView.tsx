@@ -117,8 +117,6 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
     const runs = overview?.runs ?? [];
     const totalMig = migrations.length;
     const latest = migrations[0] ?? null;
-    const noTokenCount = muses.filter((m) => !m.has_patch_token).length;
-    const readyTokenCount = muses.length - noTokenCount;
     const activeRuns = runs.filter(
       (r) => r.status === "pending" || r.status === "processing",
     ).length;
@@ -138,8 +136,6 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
       totalMig,
       latest,
       totalMuses: muses.length,
-      readyTokenCount,
-      noTokenCount,
       upToDate,
       activeRuns,
       failedRuns,
@@ -313,10 +309,8 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
     if (!run) {
       return {
         doneCount,
-        tone: muse.has_patch_token ? "wait" : "muted",
-        statusText: muse.has_patch_token
-          ? t("mig.museStepUnqueued", { seq: mig.seq })
-          : t("mig.tokenMissing"),
+        tone: "wait",
+        statusText: t("mig.museStepUnqueued", { seq: mig.seq }),
         blockedRun: null,
       };
     }
@@ -406,11 +400,10 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
           </div>
           <div className="admin-kpi-card tone-wait">
             <span className="admin-kpi-label">{t("mig.kpiAttention")}</span>
-            <strong className="admin-kpi-value">{stats.failedRuns + stats.noTokenCount}</strong>
+            <strong className="admin-kpi-value">{stats.failedRuns}</strong>
             <span className="admin-kpi-sub">
               {t("mig.kpiAttentionSub", {
                 failed: stats.failedRuns,
-                noToken: stats.noTokenCount,
               })}
             </span>
           </div>
@@ -538,12 +531,7 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
 
           <div className="mig-form-foot">
             <span className="mig-target-note">
-              {t("mig.targetFleetNote", { ready: stats.readyTokenCount })}{" "}
-              {stats.noTokenCount > 0 && (
-                <span className="mig-warn-inline">
-                  {t("mig.targetNoTokenWarn", { count: stats.noTokenCount })}
-                </span>
-              )}
+              {t("mig.targetFleetNote", { total: stats.totalMuses })}
             </span>
             <button
               type="submit"
@@ -581,8 +569,8 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
                             : t("version.unknown")}
                         </span>
                       </div>
-                      <span className={`mig-token-pill ${muse.has_patch_token ? "ok" : "missing"}`}>
-                        {muse.has_patch_token ? t("mig.tokenReady") : t("mig.tokenMissing")}
+                      <span className="mig-token-pill ok">
+                        {t("mig.authReady")}
                       </span>
                     </div>
 
@@ -657,7 +645,7 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
                       </div>
                       <div className="mig-history-meta">
                         <span className="mig-applied-count">
-                          {`${appliedCount}/${stats.readyTokenCount} ${t("mig.statusApplied").toLowerCase()}`}
+                          {`${appliedCount}/${stats.totalMuses} ${t("mig.statusApplied").toLowerCase()}`}
                         </span>
                         <span className="mig-time" title={fmtTime(mig.created_at, lang)}>
                           {fmtRelativeAge(mig.created_at, lang)}

@@ -97,19 +97,32 @@ function requiredEnv(name: string): string {
 }
 
 /**
- * Authenticates a Muse for the maintenance patch channel using `x-patch-token`
- * matched against `relay_muses.patch_token_hash`. Fail-closed: `x-relay-token`
- * is never accepted here, and missing/unknown hashes return null (401).
+ * Authenticates a Muse for the maintenance patch channel using `x-relay-token`
+ * (matched against `relay_muses.token_hash`) or legacy `x-patch-token`
+ * (matched against `relay_muses.patch_token_hash`). Fail-closed: missing or
+ * unknown tokens return null (401).
  */
 export async function resolvePatchMuse(req: Request): Promise<ResolvedPatchMuse | null> {
-  const presented = req.headers.get("x-patch-token");
-  if (!presented) return null;
+  const patchToken = req.headers.get("x-patch-token");
+  const relayToken = req.headers.get("x-relay-token");
+
+  let column: "patch_token_hash" | "token_hash";
+  let presented: string;
+  if (patchToken) {
+    column = "patch_token_hash";
+    presented = patchToken;
+  } else if (relayToken) {
+    column = "token_hash";
+    presented = relayToken;
+  } else {
+    return null;
+  }
 
   const tokenHash = await sha256Hex(presented);
   const { data: row, error: lookupError } = await adminClient()
     .from("relay_muses")
     .select("id, recipient, name, relay_version, patch_seq")
-    .eq("patch_token_hash", tokenHash)
+    .eq(column, tokenHash)
     .maybeSingle();
   if (lookupError || !row) return null;
   return {

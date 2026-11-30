@@ -2,18 +2,20 @@
 
 # Muse Relay
 
-> Asynchronous command center and Supabase relay connecting an owner dashboard with distributed Muse AI agents (each isolated to its own Dropbox root) and OpenAI-compatible endpoints.
+> Asynchronous command center, OpenAI-compatible Muse gateway, Tool Studio, and signed Ed25519 maintenance relay connecting an owner dashboard with distributed Muse AI agents (each isolated to its own Dropbox root) and OpenAI-compatible endpoints.
 
-Muse Relay lets a single authenticated owner dispatch `chat`, `image`, and `video` jobs to independent Muse agents, organize agents into **Projects & Conversations**, preview or upload files directly to each Muse's Dropbox root, and chat with OpenAI-compatible `/chat/completions` endpoints. The stack pairs a Supabase relay backend (Auth, Postgres, Storage, and 3 Deno Edge Functions) with a **Node.js (>= 20.11) + Express 5 + TypeScript** backend (`server/`) and a **React 18 + Vite 6 + TypeScript** SPA (`dashboard/`).
+Muse Relay lets a single authenticated owner dispatch `chat`, `image`, `video`, and `command` (`/usage`, `/version`) jobs to independent Muse agents, organize agents into **Projects & Conversations** (1:1, `@mention` Muse groups, OpenAI collaborators, or mixed cross-tag workflows), direct multi-scene video productions in **Tool Studio (CinemaFlow)**, expose Muses over an OpenAI-compatible **`/v1/*`** gateway, and push Ed25519-signed prompt migrations across the fleet.
+
+The stack combines a Supabase relay backend (Auth, Postgres, Storage, and 6 Deno Edge Functions) with a **Node.js (>= 20.11) + Express 5 + TypeScript** server with local SQLite (`data/relay.db`) (`server/`) and a **React 18 + Vite 6 + TypeScript** SPA (`dashboard/`).
 
 ---
 
 ## Quick Start
 
-> **Prerequisites**: **Node.js >= 20.11** (required for `import.meta.dirname` in `server/`), **npm**, a **Supabase project**, and on Windows **Git Bash + Python 3** for `.sh` scripts. See the full [Setup Guide](docs/setup-guide.md) for step-by-step instructions.
+> **Prerequisites**: **Node.js >= 20.11** (required for `import.meta.dirname` in `server/`), **npm**, **Python 3** (with `cryptography` for `scripts/sign-patch.py`), a **Supabase project**, and on Windows **Git Bash** to run `.sh` scripts. See the full [Setup Guide](docs/setup-guide.md) for step-by-step instructions.
 
 ```bash
-# 1. Configure environment variables (14 vars, see .env.example)
+# 1. Configure environment variables (see .env.example)
 cp .env.example .env
 
 # 2. Install dependencies for both server/ and dashboard/
@@ -26,109 +28,167 @@ npm run typecheck
 npm run dev
 ```
 
-For **production** (compiles `server/dist/` and `dashboard/dist/`, then serves `/api/*` and the built SPA on one port `PORT`, default `3000`):
+> **npm 12+ note (`allowScripts`)**: Both [`server/package.json`](server/package.json) and [`dashboard/package.json`](dashboard/package.json) declare `allowScripts` (`better-sqlite3@12.4.1`, `esbuild@0.28.2`, and `esbuild@0.25.12`) so native addons and binaries build during install. If native modules ever need rebuilding manually on a new Node version or OS, run `npm --prefix server rebuild better-sqlite3`.
+
+For **production** (compiles `server/dist/` and `dashboard/dist/`, then serves `/api/*`, `/v1/*`, `/api/v1/*`, and the built SPA on `PORT`, default `3000`):
 
 ```bash
 npm run build
 npm start
 ```
 
-Deploy Supabase migrations & Edge Functions, then run the 69-assertion live acceptance suite:
+Deploy Supabase migrations & Edge Functions, generate Ed25519 patch keys, and run the live acceptance suite:
 
 ```bash
-npx --yes supabase db push            # applies all 11 migrations (000000..01100); see note below
-bash scripts/deploy-functions.sh      # deploys submit_message, claim_message, submit_result
-bash scripts/acceptance-tests.sh      # expects RESULT: PASS=69 FAIL=0
+# Apply individual additive SQL migrations via Management API (requires SUPABASE_ACCESS_TOKEN)
+bash scripts/apply-migration.sh supabase/migrations/<file>.sql
+
+# Deploy all 6 Edge Functions (submit_message, claim_message, submit_result, submit_patch, claim_patch, submit_patch_result)
+bash scripts/deploy-functions.sh
+
+# Generate Ed25519 owner patch keys into .env (PATCH_PUBLIC_KEY & PATCH_PRIVATE_KEY)
+python scripts/sign-patch.py keygen
+
+# Run live acceptance test suite
+bash scripts/acceptance-tests.sh
 ```
 
-> Note: the remote project tracks no CLI migration history (migrations were
-> applied via the Management API), so `db push` would replay every migration.
-> Apply new migrations individually (they are additive + idempotent); rollback
-> for the group-rules migration lives in `scripts/rollback-group-rules.sql`.
+> **Migration note**: The remote project tracks no Supabase CLI migration history when migrations are applied through the Management API, so `supabase db push` would attempt to replay every file. Use `scripts/apply-migration.sh` to apply new additive migrations individually; rollback SQL for `20261128001100_group_rules.sql` lives in [`scripts/rollback-group-rules.sql`](scripts/rollback-group-rules.sql).
 
 ---
 
-## Why `server/` Exists
+## Environment Configuration (`.env.example`)
 
-All browser-sensitive configuration, Dropbox transfers, OpenAI proxy calls, and production static hosting run through [`server/`](server/src/index.ts):
+Copy [`.env.example`](.env.example) to `.env` and fill in the required groups:
 
-1. **Runtime `.env` configuration (`GET /api/config`)**: Loads `.env` at runtime and exposes `{ supabaseUrl, supabasePublishableKey, ownerDisplayName, dropboxConfigured }` with `Cache-Control: no-store`. [`dashboard/src/lib/config.ts`](dashboard/src/lib/config.ts) (`loadRuntimeConfig`) fetches this before initializing Supabase, so `dashboard/dist/` contains **zero hardcoded Supabase URLs or keys**.
-2. **Direct Dropbox proxy (`POST /api/dropbox/temp-link`, `POST /api/dropbox/upload`)**: Authenticated by the owner's Supabase JWT (`requireOwnerAuth`), `server/` calls Dropbox API directly using credentials in `.env`. Uploads accept up to **50 MB** raw `application/octet-stream` payloads and write directly under the target Muse's `dropbox_root` (`0` Supabase egress, replacing the removed `dropbox_proxy` Edge Function).
-3. **Server-side OpenAI proxy (`POST /api/openai/test`, `POST /api/openai/chat`)**: Verifies the owner's JWT, queries `relay_agents_openai` through Supabase PostgREST with owner RLS, prepends `system_prompt` server-side, and forwards requests to `/chat/completions` from Node (avoiding browser CORS limits and keeping API keys out of browser chat payloads).
-4. **Single-port production serving**: When `dashboard/dist/index.html` exists, `server/` serves both `/api/*` and the built React SPA on `PORT` (default `3000`). In dev, [`dashboard/vite.config.ts`](dashboard/vite.config.ts) proxies `/api` to `VITE_API_ORIGIN` (default `http://127.0.0.1:3000`).
+| Group | Variables | Purpose |
+|---|---|---|
+| **Supabase** | `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `SUPABASE_JWT_SECRET` (optional HS256 fallback; ES256 verifies via JWKS), `RELAY_DB_PATH` (optional local SQLite path, default `data/relay.db`), `SUPABASE_ACCESS_TOKEN` (CLI/deploy only) | Connects `server/`, `dashboard/` (via `/api/config`), and deploy scripts to Supabase and local SQLite |
+| **Owner** | `RELAY_OWNER_ID` | Single authenticated owner UUID allowlist enforced on JWTs |
+| **Signing Secret** | `RELAY_SIGNING_SECRET` | HMAC-SHA256 secret used to sign `relay_messages` at submission and verify at claim |
+| **Muse Credentials** | `RELAY_TOKEN`, `RELAY_RECIPIENT_ID` | Nyx/test-Muse credential & recipient UUID used by `scripts/acceptance-tests.sh` |
+| **Server & Dropbox** | `PORT` (default `3000`), `OWNER_DISPLAY_NAME` (default `Owner`), `DROPBOX_APP_KEY`, `DROPBOX_APP_SECRET`, `DROPBOX_REFRESH_TOKEN`, `DROPBOX_ACCESS_TOKEN`, `OWNER_DROPBOX_ROOT` (default `/owner/`) | Express server port, owner display prefix, and direct Dropbox OAuth/API proxy (0 Supabase egress) |
+| **Ed25519 Patch Keys** | `PATCH_PUBLIC_KEY`, `PATCH_PRIVATE_KEY` | Ed25519 verifying public key (32-byte raw base64, exposed to onboarding via `/api/config`) and PKCS8 private signing key (also supports `PATCH_PRIVATE_KEY_PATH`, default `data/owner_patch_private.pem`) |
 
 ---
 
-## Architecture & Invariants
+## Architecture & Routes
 
 ```text
 Browser (React 18 + Vite 6 + TypeScript SPA — dashboard/)
-    ├──► Express 5 Server (Node.js >= 20.11 + TypeScript — server/)
-    │      ├─ GET  /api/health             Liveness check
-    │      ├─ GET  /api/config             Runtime config from .env (Cache-Control: no-store)
-    │      ├─ POST /api/dropbox/temp-link  Owner JWT → Dropbox temporary link (0 Supabase egress)
-    │      ├─ POST /api/dropbox/upload     Owner JWT → raw binary ≤50 MB to Muse dropbox_root
-    │      ├─ POST /api/openai/test        Owner JWT → server-side /chat/completions probe
-    │      ├─ POST /api/openai/chat        Owner JWT → RLS lookup + server-side /chat/completions
-    │      └─ GET  /*                      Serves dashboard/dist/ static SPA in production
+    ├──► Express 5 Server (Node.js >= 20.11 + TypeScript — server/) + SQLite (data/relay.db)
+    │      ├─ Health & Config:   GET /api/health, GET /api/config (includes patchPublicKey)
+    │      ├─ Dropbox Proxy:     GET /api/dropbox/raw, POST /api/dropbox/{upload,temp-link,thumb,distribute}
+    │      ├─ OpenAI Proxy:      POST /api/openai/{test,chat}
+    │      ├─ Tool Studio:       GET/POST/PATCH/DELETE /api/tools/projects*, /storyboard, /generate
+    │      ├─ Patch Migrations:  GET/POST /api/patches/migrations, POST /api/patches/{sync,retry}
+    │      ├─ Keys & Usage:      GET/POST/DELETE /api/keys*, GET /api/usage/{summary,relay-summary,logs}
+    │      ├─ Muse API Gateway:  /v1/* and /api/v1/* (OpenAI-compatible, Bearer sk-relay-...)
+    │      └─ Production SPA:    GET /* (serves dashboard/dist/)
     │
-    └──► Supabase (Auth + Postgres + Storage + 3 Deno Edge Functions)
-           ├─ Supabase Auth (owner email/password; public sign-ups disabled)
-           ├─ Owner-only RLS PostgREST reads/writes
-           └─ submit_message (verify_jwt = true; verifies owner allowlist, signs HMAC-SHA256)
-                │
-                ▼
-         Supabase Postgres (10 strictly additive migrations)
-           ├─ relay_messages / relay_results (production-frozen for Nyx)
-           ├─ relay_muses (SHA-256 token_hash registry, fail-closed, live telemetry)
-           ├─ relay_groups / relay_group_members / relay_group_posts (v6 group fan-out)
-           └─ relay_agents_openai / relay_projects / relay_project_agents /
-              relay_conversations / relay_openai_messages (v7 projects & conversations)
-                │
-                ▼
-         Muse ×N
-           ├─ claim_message (x-relay-token → SHA-256 in relay_muses; stamps last_claim_at & setup_done)
-           ├─ Executes job → writes outputs under its assigned Dropbox root
-           └─ submit_result (validates claim lease + dropbox_root prefix; stamps last_result_at)
+    └──► Supabase (Auth + Postgres + Storage + 6 Deno Edge Functions)
+           ├─ Owner Edge Functions (verify_jwt = true):  submit_message, submit_patch
+           ├─ Muse Edge Functions  (x-relay-token):      claim_message, submit_result, claim_patch, submit_patch_result
+           └─ Postgres (22 additive SQL migrations, RLS owner-only)
 ```
 
-### Invariant Principles
+### Express 5 Routes (`server/src/`)
 
-1. **Nyx is production-frozen** — Never alter `relay_messages` or `relay_results` in breaking ways; all schema changes must be strictly additive and verified with `bash scripts/acceptance-tests.sh` (`PASS=69 FAIL=0`).
-2. **No privileged Muse (fail-closed)** — All Muse auth resolves `sha256(x-relay-token)` against `relay_muses`. Any miss or lookup error returns `401` with no fallback. Every `submit_message` must target an explicit `recipient` UUID or `group_id`.
-3. **`RELAY_TOKEN` stays in the Muse's Secure Vault** — Never send tokens through chat, logs, or files; the dashboard displays them once during creation (`AddMuseWizard.tsx`) or rotation (`MuseManage.tsx`).
-4. **Minimal Edge Function secrets; runtime `.env` on `server/`** — Edge Functions use only `RELAY_SIGNING_SECRET` and `RELAY_OWNER_ID`. Dropbox and server settings live exclusively in the root `.env` read by `server/`.
+- **Core**:
+  - `GET /api/health` — Liveness probe (`{ ok: true }`).
+  - `GET /api/config` — Loads `.env` at runtime (`Cache-Control: no-store`) and returns `{ supabaseUrl, supabasePublishableKey, ownerDisplayName, dropboxConfigured, patchPublicKey }` so `dashboard/dist/` embeds zero secrets.
+- **Dropbox Proxy (`server/src/dropbox.ts`)**:
+  - `GET /api/dropbox/raw` — Signed-token raw media proxy (`<img>`/`<video>` streaming).
+  - `POST /api/dropbox/upload` — Owner JWT; raw `application/octet-stream` up to **50 MB** written under the Muse's `dropbox_root`.
+  - `POST /api/dropbox/temp-link`, `POST /api/dropbox/thumb`, `POST /api/dropbox/distribute` — Owner JWT; temporary download links, thumbnails, and cross-Muse Dropbox file copies.
+- **OpenAI Proxy (`server/src/openai.ts`)**:
+  - `POST /api/openai/test`, `POST /api/openai/chat` — Owner JWT; RLS lookup of `relay_agents_openai`, prepends `system_prompt`, and calls upstream `/chat/completions` server-side.
+- **Tool Studio (`server/src/tools.ts`)**:
+  - `GET /api/tools/projects`, `POST /api/tools/projects`, `GET /api/tools/projects/:id`, `PATCH /api/tools/projects/:id`, `DELETE /api/tools/projects/:id`
+  - `POST /api/tools/projects/:id/storyboard` — Generates a 4–25 scene CinemaFlow JSON storyboard via the project's OpenAI agent.
+  - `POST /api/tools/projects/:id/generate` — Dispatches `image` (`count` 1–4) or `video` (`duration_seconds` 5–10) jobs using capability-filtered atomic round-robin Muse rotation, automatically copying cross-Muse `reference_dropbox_paths` when needed.
+- **Maintenance Patch Migrations (`server/src/patches.ts`)**:
+  - `GET /api/patches/migrations`, `POST /api/patches/migrations`, `POST /api/patches/sync`, `POST /api/patches/retry` — Signs Ed25519 manifests from `.env` (`PATCH_PRIVATE_KEY` / `PATCH_PUBLIC_KEY`, or PEM fallback) and queues sequential migrations across all registered Muses (plus a 60 s background sync loop `startPatchSyncLoop()`).
+- **API Keys & Usage (`server/src/apikeys.ts`)**:
+  - `POST /api/keys`, `GET /api/keys`, `POST /api/keys/:id/revoke`, `DELETE /api/keys/:id`
+  - `GET /api/usage/summary`, `GET /api/usage/relay-summary`, `GET /api/usage/logs` (`days=7|14|30`, `key_id`, `outcome=ok|error`, `limit=1..200`, `offset`).
+- **OpenAI-Compatible Muse Gateway (`server/src/gateway.ts` — `/v1/*` and `/api/v1/*`)**:
+  - `GET /v1/openapi.json` — Unauthenticated OpenAPI 3.1 spec.
+  - `GET /v1/models` — Lists configured Muses by name slug (`muse/<recipient>` accepted as legacy alias).
+  - `POST /v1/chat/completions`, `POST /v1/images/generations`, `POST /v1/images/edits` (multipart ≤ 10 MB, no mask), `POST /v1/videos/generations`, `POST /v1/videos/edits`, `GET /v1/videos/generations/:id`.
+  - `GET/POST /v1/projects`, `PATCH/DELETE /v1/projects/:id`, `GET/POST /v1/conversations`, `PATCH/DELETE /v1/conversations/:id`, `GET/POST /v1/conversations/:id/messages`.
+  - Authenticated via `Authorization: Bearer sk-relay-...`, in-memory rate limit `120 req/min/key`, sync holds up to `300 s` for chat/image.
 
-For full protocol schemas, RLS policies, and `relay_muses` telemetry rules (`setup_done`, `first_connected_at`, `last_claim_at`, `last_result_at`, `token_rotated_at`), see [`docs/architecture.md`](docs/architecture.md).
+### Local SQLite (`data/relay.db` — `server/src/db.ts`)
 
-### API v1 (OpenAI-compatible gateway)
+`server/` persists server-private state in SQLite (`WAL` mode, 90-day usage pruning, and nightly snapshots to `data/backups/` keeping 14 backups):
 
-`server/` exposes a **Muse-only, OpenAI-compatible** surface at `/v1/*`, with a full **alias at `/api/v1/*`** (habit left over from the old serve.py — same handlers, same per-key rate-limit bucket). Authenticated with relay API keys (`sk-relay-…`, managed in Mission Control → API Keys; full key is shown exactly once at creation and stored only as SHA-256). The purpose of the surface is to use Muse like any OpenAI-compatible model:
+- `relay_api_keys` (snapshot-imported from Supabase at boot, stores SHA-256 `key_hash` + owner-visible `key_secret`)
+- `relay_api_usage` (metered `/v1/*` request telemetry)
+- `relay_tools`, `relay_tool_runs`, `relay_tool_projects` (Tool Studio projects, serialized state JSON, and atomic `rr_cursors_json` per capability)
 
-- `GET /v1/models` — one model per **configured Muse**: model id = slug of the muse name (e.g. `sol-writer`, `paint-pro`; lowercase, non-alnum → `-`; name collisions append `-<4 id chars>` to the later muse by `created_at` order), `owned_by: "muse"`. The legacy `muse/<recipient>` form is no longer listed but stays accepted as a compatibility alias on every generation endpoint.
-- `GET /v1/openapi.json` — machine-readable OpenAPI 3.1 spec of the whole surface (**no auth**, contains no secrets); source of truth for the in-app docs page.
-- `POST /v1/chat/completions` — chat with one Muse (`cap_chat`): a signed relay job is submitted and polled (sync hold ≤ 300 s, see table below); `stream: true` is emulated as a single SSE chunk + `data: [DONE]`.
-- `POST /v1/images/generations` — muse with `cap_image` (sync hold ≤ 300 s; `size` maps to `aspect_ratio`; `url` temp links or `b64_json`).
-- `POST /v1/images/edits` — OpenAI-compatible **multipart/form-data** edit of one source image through a muse with `cap_image`: fields `image` (required, png/jpg/jpeg/webp ≤ 10 MB), `prompt`, `model`, optional `n` (1–4), `size` (same enum as generations), `response_format` (`url`|`b64_json`, default `url`). The source image is uploaded into the muse's own Dropbox under `api-inputs/` and passed to the image job as a reference — **input files are kept, never deleted** (they are the muse's working material). A `mask` field is **not supported** and is always rejected with `400 mask_not_supported` (muse image jobs have no mask concept) — resend without it. Response shape is identical to images/generations; sync hold ≤ 300 s.
-- `POST /v1/videos/generations` — muse with `cap_video`; async: `202 {id, status:"queued"}`, poll `GET /v1/videos/generations/:id`.
-- `GET /v1/projects` — list the owner's projects (`{"object":"list","data":[{id,name,description,created_at}]}`).
-- `GET /v1/conversations?project_id=<uuid>` — conversations of one project (id is **required**: missing/malformed → `400 invalid_project_id`; unknown/not-owned project → `404 project_not_found`).
+### Supabase Edge Functions & Migrations (`supabase/`)
 
-Timeouts (why 300 s: the muse daemon claims pending jobs every ~10–30 s and an LLM/image generation itself runs 30–180 s, while `relay_messages` rows expire after 30 min — 300 s is the safe sync-hold ceiling):
+- **6 Active Edge Functions**:
+  - `submit_message` (`verify_jwt = true`) — Owner submission (direct recipient or `@mention` group fan-out, HMAC-SHA256 signed).
+  - `claim_message` (`verify_jwt = false`, `x-relay-token`) — Muse queue claim, stamps `setup_done`, `last_claim_at`, and realtime `X-Relay-Version` / `X-Patch-Seq` telemetry.
+  - `submit_result` (`verify_jwt = false`, `x-relay-token`) — Validates claim lease & `dropbox_root` prefix, records `/usage` & `/version` replies, and fans out `@mention` group chains + Dropbox bridge copies.
+  - `submit_patch` (`verify_jwt = true`) — Verifies Ed25519 manifest signature and inserts into `relay_patches`.
+  - `claim_patch` (`verify_jwt = false`, `x-relay-token` or legacy `x-patch-token`) — Enforces sequential migration order and Ed25519 signature verification before leasing a patch.
+  - `submit_patch_result` (`verify_jwt = false`, `x-relay-token` or legacy `x-patch-token`) — Records patch outcome (`applied` / `failed`) and syncs `relay_version`, `patch_seq`, and `relay_code_sha256` on `relay_muses`.
+- **22 Additive SQL Migrations** (`supabase/migrations/20261127000000_relay.sql` → `20261130002000_relay_migrations.sql`):
+  - `relay_messages`, `relay_results` (production-frozen for Nyx), `relay_muses` (SHA-256 `token_hash`, caps, heartbeat & version telemetry), `relay_groups` / `relay_group_members` / `relay_group_posts`, `relay_agents_openai` / `relay_projects` / `relay_project_agents` / `relay_conversations` / `relay_openai_messages`, `relay_api_keys` / `relay_api_usage` (frozen Supabase copies), `relay_patches` / `relay_patch_results`, and `relay_migrations`.
 
-| Endpoint | Mode | Beyond the hold |
-|---|---|---|
-| `POST /v1/chat/completions` | sync, ≤ 300 s | `504 result_timeout` (still-pending job row cleaned up) |
-| `POST /v1/images/generations` | sync, ≤ 300 s | `504 result_timeout` (same cleanup) |
-| `POST /v1/images/edits` | sync, ≤ 300 s | `504 result_timeout` (same cleanup) |
-| `POST /v1/videos/generations` | async (`202` + poll) | job expires with `relay_messages` (30 min claim window) |
+---
 
-Operational notes:
+## Dashboard Capabilities (`dashboard/`)
 
-1. **Deploying behind a reverse proxy**: muse-backed chat/images hold the HTTP request up to 300 s waiting for the async job. Raise proxy read timeouts accordingly (nginx `proxy_read_timeout` ≥ 300 s; Cloudflare's 100 s ceiling does not fit muse waits) or clients will receive proxy-level 504s while the job still completes.
-2. **Rate limiting is in-memory** (120 req/min/key): limits reset on server restart and are per-process; run a single server instance or front the gateway with an external limiter before scaling horizontally.
-3. **Request history for the dashboard**: `GET /api/usage/logs` (owner JWT) returns raw usage rows for the Lịch sử request page — `?days=7|14|30` (default 14), `?key_id=<uuid>`, `?outcome=ok|error`, `?limit=1..200` (default 50), `?offset>=0`; invalid values → `400 invalid_days` / `invalid_key_id` / `invalid_outcome` / `invalid_limit` / `invalid_offset`. Response: `{logs:[{id,created_at,endpoint,model,status,latency_ms,prompt_tokens,completion_tokens,error,key_id,key_name}], total}` ordered `created_at` DESC; `total` counts all matching rows regardless of limit/offset; `key_name` is `null` for a deleted key.
-3. Every response carries `X-RateLimit-Limit/Remaining/Reset`; errors use one OpenAI-shaped body (`{"error":{"message","type","code"}}`) across the whole surface, and each request logs one `relay_api_usage` row (visible in Mission Control → Dashboard).
+### Mission Control
+
+- **Dashboard**: KPI totals, daily request/error line chart, Muse relay action breakdown (`chat`, `image`, `video`), top models, and per-key request counts (`7 | 14 | 30` days).
+- **Agents**:
+  - Fleet KPI strip, search/filter bar (`All | Muse Relay | OpenAI Compatible`), and **`Patches` (`Bản vá`)** button in the page header (`.pane-head`) opening `MigrationsView` (kept out of the sidebar submenu while keeping `Agents` highlighted).
+  - **3-Step Add Muse Wizard (`AddMuseWizard.tsx`)**:
+    1. **Identity & Capabilities**: Name, Muse owner email (auto-derives `/<email>/`), and routing capabilities (`chat`, `image`, `video`).
+    2. **Dropbox Shared Folder Guide**: One-click copy for folder name (`<email>`), full root (`/<email>/`), owner share target, `Can edit` share permission, and Dropbox OAuth scopes (`files.metadata.read`, `files.content.read`, `files.content.write`).
+    3. **Canonical Onboarding Instructions & Token**: Top-mounted instruction prompt (`RELAY_VERSION="1.1.1"`, `X-Relay-Version` / `X-Patch-Seq`, `/version` JSON contract, `PATCH_OWNER_PUBLIC_KEY` from `/api/config`, unified `x-relay-token` patch auth) with **Copy** and **Download `.md`**, plus the one-time **`RELAY_TOKEN`** `TokenPanel` at the bottom (modal stays non-dismissable via Escape/backdrop in Step 3).
+  - **OpenAI-Compatible Agents**: Add/edit `/chat/completions` endpoints and run live latency/connection probes.
+  - **Muse Probes**: Trigger `/usage` (AI quota bar + sidebar progress ring) and `/version` (semver, `patch_seq`, `code_sha256`) directly from Muse cards or `/usage` / `/version` in 1:1 chat.
+- **API Keys**: Create, view/copy, revoke, and delete `sk-relay-...` keys.
+- **API Docs**: Copy-ready `curl` examples pre-filled with your current origin and active API key.
+- **Request History**: Paginated `/api/usage/logs` table filtered by day window, API key, and outcome (`ok` / `error`).
+
+### Tool Studio
+
+- **Fixed-Tool Parent Menu**: `Tool Studio` in `Sidebar.tsx` lists registered tools (`CinemaFlow`) and automatically collapses the desktop sidebar (`railCollapsed`) upon entry so the canvas gets maximum horizontal space.
+- **Per-Tool Project History (`StudioView.tsx`)**: Displays saved projects, topic/scene summary, assigned OpenAI agent, and participating Muses with capability tags.
+- **Mandatory Agent Validation (`ToolProjectModal.tsx`)**: Every project requires **1 OpenAI Agent** (storyboard director) and **>= 1 Muse** (media workers), warning if selected Muses lack `cap_image` or `cap_video`.
+- **Capability-Based Round-Robin Rotation**: Generating **x1 / x2 / x3 / x4** frame candidates or videos distributes jobs atomically across capable Muses in the project (`cap_image` for frames, `cap_video` for clips) and copies cross-Muse references automatically.
+- **CinemaFlow (`CinemaFlowCanvas.tsx`)**: Top-to-Bottom genealogy storyboard canvas with global image/video config nodes, up to 2 character reference images, AI storyboard planning + JSON import/export, per-scene branch/start/end/video nodes, exact visual continuity reuse (`S(n-1)` End Frame → `S(n)` Start Frame), and auto-sequential / batch video rendering.
+
+---
+
+## Ed25519 Maintenance Patch Channel & `scripts/sign-patch.py`
+
+All Muses authenticate to the maintenance patch channel (`claim_patch` / `submit_patch_result`) using their existing **`RELAY_TOKEN`** (`x-relay-token`, no separate per-Muse `PATCH_TOKEN` required) and verify every manifest signature using the shared Ed25519 **`PATCH_OWNER_PUBLIC_KEY`** (`PATCH_PUBLIC_KEY`).
+
+[`scripts/sign-patch.py`](scripts/sign-patch.py) manages `.env`-backed Ed25519 keys (`PATCH_PUBLIC_KEY` and `PATCH_PRIVATE_KEY`) and enforces canonical sorted-key, integer-only JSON serialization matching [`supabase/functions/_shared/patch.ts`](supabase/functions/_shared/patch.ts) byte-for-byte:
+
+```bash
+# Generate Ed25519 keypair into .env and print the Muse update prompt
+python scripts/sign-patch.py keygen [--force] [--out-private data/owner_patch_private.pem]
+
+# Print the raw 32-byte base64 public key + Muse update prompt from .env
+python scripts/sign-patch.py public
+
+# Sign a manifest JSON file -> {manifest, signature} + Muse update prompt
+python scripts/sign-patch.py sign --manifest path/to/manifest.json [--out signed.json]
+
+# Verify a manifest JSON file against PATCH_PUBLIC_KEY (from .env or --public-key)
+python scripts/sign-patch.py verify --manifest path/to/manifest.json --signature "<base64>"
+```
+
+Each `keygen`, `public`, and `sign` run outputs a ready-to-send **Muse Public Key Update Prompt** (`PATCH_OWNER_PUBLIC_KEY=<base64>`) for updating existing Muses' Secure Vaults when keys are first provisioned or rotated.
 
 ---
 
@@ -136,58 +196,121 @@ Operational notes:
 
 ```text
 package.json                       Root scripts: install:all, dev, build, start, typecheck
-.env.example                       Annotated template for all 14 environment variables
+.env.example                       Annotated template for Supabase, Owner, Signing, Muse, Dropbox & Patch env vars
+README.md                          Project documentation (English)
+README.vi.md                       Project documentation (Tiếng Việt)
 docs/
   ├─ README.md                     Documentation index (EN + VI)
-  ├─ setup-guide.md                Full setup, deployment, dashboard & troubleshooting guide (EN)
-  ├─ setup-guide.vi.md             Full setup, deployment, dashboard & troubleshooting guide (VI)
+  ├─ setup-guide.md                Setup, deployment, dashboard & troubleshooting guide (EN)
+  ├─ setup-guide.vi.md             Setup, deployment, dashboard & troubleshooting guide (VI)
   ├─ architecture.md               Architecture, schemas, Edge Function contracts & security invariants
-  └─ examples/submit-example.ts    TypeScript client example invoking submit_message
+  ├─ examples/
+  │  └─ submit-example.ts          TypeScript client example invoking submit_message
+  └─ muse-handbook/
+     ├─ chapter-1.md               Owner-side Muse architecture & invariants dossier (EN)
+     ├─ chapter-1.vi.md            Owner-side Muse architecture & invariants dossier (VI)
+     ├─ chapter-2.md               Owner-side Muse field notes & casebook (EN)
+     └─ chapter-2.vi.md            Owner-side Muse field notes & casebook (VI)
 server/                            Node.js (>= 20.11) + Express 5 + TypeScript backend
-  ├─ package.json                  Scripts: dev (tsx watch), typecheck, build (tsc), start
+  ├─ package.json                  Scripts: dev, typecheck, build, start (+ allowScripts for better-sqlite3 & esbuild)
   ├─ tsconfig.json                 TypeScript NodeNext config (src/ → dist/)
   └─ src/
-     ├─ index.ts                   Express app, /api/* routes, 50 MB raw upload parser, static SPA
-     ├─ env.ts                     Runtime .env loader and validator
+     ├─ index.ts                   Express 5 app, /api/health, /api/config, /api/dropbox/*, /api/openai/*, static SPA
+     ├─ env.ts                     Runtime .env loader, URL/Dropbox root validators & Patch key paths
      ├─ auth.ts                    requireOwnerAuth middleware (Supabase JWT + RELAY_OWNER_ID)
-     ├─ dropbox.ts                 OAuth refresh-token cache + /api/dropbox/{temp-link,upload}
+     ├─ db.ts                      Local SQLite store (data/relay.db), boot backfill, 90d pruning & nightly backups
+     ├─ dropbox.ts                 Dropbox OAuth refresh cache + raw/upload/temp-link/thumb/distribute handlers
      ├─ openai.ts                  /api/openai/{test,chat} proxy (RLS lookup + system_prompt)
-     └─ supabase.ts                supabaseRestSelectSingle helper using owner JWT + RLS
-dashboard/                         React 18 + Vite 6 + TypeScript frontend SPA
+     ├─ tools.ts                   /api/tools/projects* CRUD, storyboard director & round-robin Muse generation
+     ├─ patches.ts                 /api/patches/* Ed25519 migration signing, fleet sync loop & retry endpoints
+     ├─ apikeys.ts                 /api/keys* CRUD + /api/usage/{summary,relay-summary,logs}
+     ├─ gateway.ts                 /v1/* and /api/v1/* OpenAI-compatible Muse gateway + /v1/openapi.json
+     └─ supabase.ts                Supabase PostgREST helpers (owner JWT RLS & service role)
+dashboard/                         React 18 + Vite 6 + TypeScript SPA (EN/VI, Dark/Light)
   ├─ index.html                    Entrypoint with pre-paint theme & language boot script
-  ├─ package.json                  Scripts: dev, build (tsc --noEmit && vite build), preview
+  ├─ package.json                  Scripts: dev, typecheck, build, preview (+ allowScripts for esbuild)
+  ├─ tsconfig.json                 Frontend TypeScript config
   ├─ vite.config.ts                Dev server proxy (/api → VITE_API_ORIGIN or http://127.0.0.1:3000)
   └─ src/
      ├─ main.tsx                   Calls loadRuntimeConfig() and initSupabase() before mount
-     ├─ App.tsx                    Root state, auth session, 10s fleet polling, room routing
-     ├─ types.ts                   Shared domain types matching the Supabase schema
+     ├─ App.tsx                    Root state, hash routing, auto-collapsing studio rail, 10s fleet polling
+     ├─ types.ts                   Shared domain types (Muses, Projects, CinemaFlow, Migrations, ConsoleTab)
+     ├─ vite-env.d.ts              Vite environment type declarations
      ├─ lib/
-     │  ├─ api.ts                  Supabase REST, Edge Functions, /api/dropbox/* & /api/openai/* clients
-     │  ├─ config.ts               Fetches runtime config from GET /api/config (no-store)
-     │  ├─ dropbox.ts              Dropbox root normalization (/email/), 50 MB / 4-file helpers
+     │  ├─ api.ts                  Supabase REST, Edge Functions, /api/{dropbox,openai,tools,patches,keys,usage}
+     │  ├─ config.ts               Fetches runtime config (incl. patchPublicKey) from GET /api/config
+     │  ├─ dropbox.ts              Dropbox root normalization (/email/), file kind & size helpers
      │  ├─ format.ts               ownerState, summarizeMuseFleet, museConnectionInfo telemetry
      │  ├─ i18n.ts                 EN/VI translation dictionary & hook (localStorage: muse_relay_lang)
-     │  ├─ instructions.ts         Canonical onboarding prompt builder for new Muses
+     │  ├─ instructions.ts         Canonical v1.1.1 onboarding instruction builder for new Muses
+     │  ├─ mentions.ts             @mention parsing & highlight helpers for group chats
+     │  ├─ reads.ts                Local read-cursor tracking for unread conversation dots
+     │  ├─ sha256.ts               Browser SHA-256 helper
+     │  ├─ studioTools.ts          Fixed Tool Studio registry (CinemaFlow metadata)
      │  ├─ supabase.ts             Lazy-initialized Supabase browser client
-     │  └─ theme.ts                Dark/Light theme state hook (localStorage: muse_relay_theme)
+     │  ├─ theme.ts                Dark/Light theme state hook (localStorage: muse_relay_theme)
+     │  └─ uuid.ts                 Client UUID v4 generator
      ├─ components/
-     │  ├─ common/                 Icons.tsx, TokenPanel.tsx, ui.tsx
-     │  ├─ layout/                 LoginView.tsx, Sidebar.tsx, InspectorPanel.tsx
-     │  ├─ chat/                   Composer.tsx, MarkdownBody.tsx, MessageBubble.tsx
-     │  ├─ views/                  OverviewView.tsx, AgentsAdminView.tsx, ProjectView.tsx,
-     │  │                          MuseRoom.tsx, ConversationRoom.tsx
-     │  └─ modals/                 AddMuseWizard.tsx, MuseManage.tsx, OpenAIAgentModal.tsx,
-     │                             ProjectWizard.tsx, NewConversationModal.tsx
-     └─ styles/                    tokens.css (Dark/Light tokens) + app.css
+     │  ├─ chat/
+     │  │  ├─ Composer.tsx         Multi-mode composer (chat/image/video, attachments, reply quote)
+     │  │  ├─ MarkdownBody.tsx     Markdown message renderer
+     │  │  ├─ MessageBubble.tsx    Owner/Muse chat bubble, resource cards & URL previews
+     │  │  ├─ ResourcePreview.tsx  Dropbox image/video/document preview modal & inline cards
+     │  │  ├─ UsageBar.tsx         AI quota usage bar
+     │  │  └─ previewKind.ts       Media preview type classifier
+     │  ├─ common/
+     │  │  ├─ CapsPicker.tsx       Muse capability toggle pills (chat/image/video)
+     │  │  ├─ Icons.tsx            SVG icon components
+     │  │  ├─ MarqueeText.tsx      Overflowing label marquee helper
+     │  │  ├─ TokenPanel.tsx       One-time RELAY_TOKEN display & copy panel
+     │  │  ├─ charts.tsx           LineChart, BarChart & HBarChart components
+     │  │  └─ ui.tsx               Modal, Chip, ErrorMsg, LangToggle, ToastHost & copyText
+     │  ├─ layout/
+     │  │  ├─ InspectorPanel.tsx   Context-aware right inspector drawer
+     │  │  ├─ LoginView.tsx        Owner Supabase sign-in view
+     │  │  └─ Sidebar.tsx          Left navigation rail (Overview, Mission Control, Tool Studio, Projects, Muses)
+     │  ├─ modals/
+     │  │  ├─ AddMuseWizard.tsx    3-step Muse onboarding wizard (Identity → Dropbox guide → Instructions & Token)
+     │  │  ├─ MuseManage.tsx       Edit Muse, rotate RELAY_TOKEN, clear history & delete dialogs
+     │  │  ├─ NewConversationModal.tsx Create 1:1 / Muse Group / OpenAI / Mixed conversations
+     │  │  ├─ OpenAIAgentModal.tsx Create/edit OpenAI-compatible agent dialog
+     │  │  ├─ ProjectWizard.tsx    Create/edit conversation project dialog
+     │  │  └─ ToolProjectModal.tsx Create/edit Tool Studio project (1 OpenAI + >=1 Muse validation)
+     │  └─ views/
+     │     ├─ AgentsAdminView.tsx  Muse & OpenAI agent cards, KPIs, /usage & /version probes
+     │     ├─ ApiDocsView.tsx      Live curl reference for /v1/* endpoints
+     │     ├─ ApiLogsView.tsx      Paginated /api/usage/logs viewer
+     │     ├─ CinemaFlowCanvas.tsx Genealogy storyboard canvas, x1-x4 generation & auto-sequential runner
+     │     ├─ CinemaFlowCanvas.css Canvas node, edge & toolbar styles
+     │     ├─ ConsoleView.tsx      Mission Control container (Dashboard, Agents + Patches header, Keys, Docs, Logs)
+     │     ├─ ConversationRoom.tsx Group / OpenAI / Mixed conversation timeline & cross-tag dispatcher
+     │     ├─ MigrationsView.tsx   Ed25519 fleet migration publisher, progress cards & history
+     │     ├─ MuseRoom.tsx         Direct 1:1 Muse chat room with drag-drop Dropbox uploads
+     │     ├─ OverviewView.tsx     Fleet overview & recent activity feed
+     │     ├─ ProjectView.tsx      Project workspace & conversation list
+     │     ├─ StudioView.tsx       Tool Studio project history & canvas launcher
+     │     └─ StudioView.css       Tool Studio grid & modal styles
+     ├─ dev/
+     │  ├─ MockApp.tsx             Offline mock UI harness for QA
+     │  └─ fixtures.ts             Mock fixtures for MockApp
+     └─ styles/
+        ├─ tokens.css              Dark/Light design tokens
+        └─ app.css                 Global application styles
 supabase/
-  ├─ config.toml                   JWT verification flags (submit_message=true; claim/result=false)
-  ├─ README.md                     Detailed Vietnamese backend spec (migrations, contracts, ops)
-  ├─ functions/                    3 active Edge Functions (dropbox_proxy removed → server/)
-  │  ├─ _shared/relay.ts           HMAC-SHA256 signing, SHA-256 lookup, validation, group fan-out
-  │  ├─ submit_message/index.ts    Owner submission (direct recipient or group_id)
-  │  ├─ claim_message/index.ts     Muse poll/claim (validates x-relay-token, stamps heartbeat)
-  │  └─ submit_result/index.ts     Muse completion (validates lease + dropbox_root, group fan-out)
-  └─ migrations/                   11 strictly additive SQL migrations:
+  ├─ config.toml                   JWT flags (submit_message & submit_patch=true; claim/result=false)
+  ├─ README.md                     Detailed Vietnamese Supabase specification
+  ├─ functions/
+  │  ├─ _shared/
+  │  │  ├─ dropbox.ts              Edge Dropbox copy bridge helper
+  │  │  ├─ patch.ts                Ed25519 canonical verification & x-relay-token patch auth
+  │  │  └─ relay.ts                HMAC-SHA256 signing, SHA-256 lookup, validation & group fan-out
+  │  ├─ submit_message/index.ts    Owner message submission (direct or group fan-out)
+  │  ├─ claim_message/index.ts     Muse poll/claim + X-Relay-Version / X-Patch-Seq heartbeat
+  │  ├─ submit_result/index.ts     Muse completion + /version & /usage capture + group chain routing
+  │  ├─ submit_patch/index.ts      Signed Ed25519 patch submission
+  │  ├─ claim_patch/index.ts       Sequential Muse patch claim
+  │  └─ submit_patch_result/index.ts Patch result recording & Muse version sync
+  └─ migrations/                   22 strictly additive SQL migrations:
      ├─ 20261127000000_relay.sql
      ├─ 20261127000100_relay_chat.sql
      ├─ 20261127000200_recipient_hash.sql
@@ -200,11 +323,22 @@ supabase/
      ├─ 20261127000800_relay_muses_email_owner.sql
      ├─ 20261127000900_relay_muses_caps.sql
      ├─ 20261128001000_backfill_group_thread_id.sql
-     └─ 20261128001100_group_rules.sql
+     ├─ 20261128001100_group_rules.sql
+     ├─ 20261129001200_conv_prompt_attachments_reply.sql
+     ├─ 20261129001300_api_v1.sql
+     ├─ 20261129001400_group_openai_cross_tag.sql
+     ├─ 20261129001500_openai_claimed_at.sql
+     ├─ 20261129001600_api_key_secret.sql
+     ├─ 20261130001700_relay_action_command.sql
+     ├─ 20261130001800_relay_muses_version.sql
+     ├─ 20261130001900_relay_patches.sql
+     └─ 20261130002000_relay_migrations.sql
 scripts/
-  ├─ deploy-functions.sh           Deploys submit_message, claim_message, submit_result using .env
-  ├─ rollback-group-rules.sql      Reverse of migration 20261128001100 (drop the 2 v9 columns)
-  └─ acceptance-tests.sh           Live 69-assertion acceptance suite using isolated temp directory
+  ├─ acceptance-tests.sh           Live end-to-end acceptance test suite
+  ├─ apply-migration.sh            Applies one SQL migration via Supabase Management API
+  ├─ deploy-functions.sh           Deploys all 6 Edge Functions using .env
+  ├─ rollback-group-rules.sql      Reverse of migration 20261128001100
+  └─ sign-patch.py                 Ed25519 keygen, public, sign & verify CLI backed by .env
 ```
 
 ---
@@ -216,4 +350,4 @@ scripts/
 - [`docs/architecture.md`](docs/architecture.md) — System architecture, Express routes, React modules, Supabase schema/RLS, Muse contracts, and telemetry.
 - [`supabase/README.md`](supabase/README.md) — Detailed Vietnamese Supabase schema, Muse contract, and operations spec.
 - [`docs/examples/submit-example.ts`](docs/examples/submit-example.ts) — Client example for `submit_message`.
-- [`.env.example`](.env.example) — Annotated template for all 14 environment variables.
+- [`.env.example`](.env.example) — Annotated environment variable template.
