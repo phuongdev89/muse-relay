@@ -3,6 +3,7 @@ import {
   fetchMuseThread,
   fetchUsageReports,
   sendMessage,
+  sendUsageRequest,
   uploadFileToMuseDropbox,
   type UsageReport,
 } from "../../lib/api";
@@ -327,6 +328,23 @@ export function MuseRoom(props: {
   }
 
   function handleSend(action: ActionMode, params: MessageParams, files: File[]) {
+    if (action === "chat" && files.length === 0 && (params.prompt ?? "").trim() === "/usage") {
+      const targetRecipient = muse.recipient;
+      void (async () => {
+        const { error } = await sendUsageRequest(targetRecipient);
+        if (recipientRef.current !== targetRecipient) return;
+        if (error) {
+          toast(t("common.errorPrefix", { err: error }));
+          return;
+        }
+        toast(t("usage.sent"));
+        window.setTimeout(() => {
+          if (recipientRef.current === targetRecipient) void loadUsage();
+        }, 12_000);
+      })();
+      return;
+    }
+
     const tempId = newUuid();
     const sentAt = Date.now();
     const promptText = params.prompt ?? "";

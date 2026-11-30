@@ -136,4 +136,4 @@ Kết quả bắt buộc: `RESULT: PASS=53 FAIL=0` (bao gồm các khối xác t
 - Lease xử lý (`claim_expires_at`) là **30 phút**; quá hạn khi `submit_result` trả `409 claim_expired` (Muse cần `claim_message` lại để lấy `claim_id` mới).
 - Ảnh tham chiếu tải lên bucket `relay-inputs` theo đường dẫn `<owner-uuid>/...`; `claim_message` cấp `reference_signed_urls` có hạn 1 giờ.
 - File đính kèm upload từ Dashboard đi qua `POST /api/dropbox/upload` trên `server/` (giới hạn 50 MB/file, tối đa 4 file/lần) trực tiếp lên Dropbox root của Muse mà không qua Supabase Storage hay Edge Functions.
-- Mọi tài nguyên do Muse tạo được lưu local tại `uploads/Relay/<thread_id>/` và tải lên `${dropbox_root}<thread_id>/`; bản làm việc local xóa ngay sau khi `submit_result` thành công, bản local trong Files Management và bản trên Dropbox xóa sau **24 giờ**.
+- Mọi tài nguyên do Muse tạo được lưu local tại `uploads/Relay/<thread_id>/` và tải lên `${dropbox_root}<thread_id>/`; bản làm việc local xóa ngay sau khi `submit_result` thành công, bản local trong Files Management xóa sau **24 giờ** (không xóa file trên Dropbox — việc giữ/xóa Dropbox do backend tập trung xử lý).

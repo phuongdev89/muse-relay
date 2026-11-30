@@ -135,7 +135,7 @@ export function summarizeMuseFleet(
   for (const item of fleetItems) {
     const entry = map.get(item.recipient);
     if (!entry) continue;
-    if (!entry.latest) entry.latest = item;
+    if (!entry.latest && item.message.action !== "command") entry.latest = item;
 
     const st = ownerState(
       item.message.status,

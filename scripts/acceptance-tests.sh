@@ -5,7 +5,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
-set -a; . ./.env; set +a
+set -a; . <(tr -d '\r' < ./.env); set +a
 BASE="$SUPABASE_URL"
 PASS=0; FAIL=0
 ok(){ echo "PASS: $1"; PASS=$((PASS+1)); }
@@ -940,6 +940,33 @@ UCG_OK=$(echo "$UCGROW" | jqpy "import json,sys; rows=json.load(sys.stdin); p=(r
 curl -s -m 20 -X DELETE "$BASE/rest/v1/relay_messages?recipient=eq.$LG_REC" -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" -H "Prefer: return=minimal" > /dev/null
 curl -s -m 20 -X DELETE "$BASE/rest/v1/relay_messages?recipient=eq.$RELAY_OWNER_ID&params->>thread_id=eq.$UC_GID" -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" -H "Prefer: return=minimal" > /dev/null
 curl -s -m 20 -X DELETE "$BASE/rest/v1/relay_groups?id=eq.$UC_GID" -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" -H "Prefer: return=minimal" > /dev/null
+
+# T-UCd: dedicated action='command' submit -> claim -> empty result rejected (400) -> JSON-only output.text result accepted (200)
+UCCMD_SUB=$(curl -s -m 20 -o "$TMP_DIR/atucd" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_message" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' \
+  -d "{\"recipient\":\"$LG_REC\",\"action\":\"command\",\"params\":{\"command\":\"usage\",\"prompt\":\"/usage\"}}")
+UCCMD_ID=$(cat "$TMP_DIR/atucd" | jqpy "import json,sys; print(json.load(sys.stdin).get('message_id',''))")
+UCCMD_ROW=$(curl -s -m 20 "$BASE/rest/v1/relay_messages?select=action,params&id=eq.$UCCMD_ID" -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY")
+UCCMD_OK=$(echo "$UCCMD_ROW" | jqpy "import json,sys; rows=json.load(sys.stdin); print(len(rows)==1 and rows[0].get('action')=='command' and (rows[0].get('params') or {}).get('command')=='usage')")
+UCCMD_CLAIM=$(curl -s -m 20 -X POST "$BASE/functions/v1/claim_message" -H "x-relay-token: $LG_TOKEN" -H 'content-type: application/json' -d '{}')
+UCCMD_CID=$(echo "$UCCMD_CLAIM" | jqpy "import json,sys; m=(json.load(sys.stdin).get('message') or {}); print(m.get('claim_id','') if m.get('id')=='$UCCMD_ID' and m.get('action')=='command' else '')")
+UCCMD_EMPTY=$(curl -s -m 20 -o "$TMP_DIR/atucd_e" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_result" \
+  -H "x-relay-token: $LG_TOKEN" -H 'content-type: application/json' \
+  -d "{\"message_id\":\"$UCCMD_ID\",\"claim_id\":\"$UCCMD_CID\",\"status\":\"done\",\"output\":{\"dropbox_paths\":[],\"notes\":null,\"text\":null}}")
+UCCMD_DONE=$(curl -s -m 20 -o "$TMP_DIR/atucd_d" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_result" \
+  -H "x-relay-token: $LG_TOKEN" -H 'content-type: application/json' \
+  -d "{\"message_id\":\"$UCCMD_ID\",\"claim_id\":\"$UCCMD_CID\",\"status\":\"done\",\"output\":{\"dropbox_paths\":[],\"notes\":null,\"text\":\"{\\\"command\\\":\\\"usage\\\",\\\"weekly_used_percent\\\":12}\"}}")
+[ "$UCCMD_SUB" = "201" ] && [ "$UCCMD_OK" = "True" ] && [ -n "$UCCMD_CID" ] && [ "$UCCMD_EMPTY" = "400" ] && [ "$UCCMD_DONE" = "200" ] && ok "T-UCd action='command' submit/claim/JSON-only result -> 200" || bad "T-UCd sub=$UCCMD_SUB ok=$UCCMD_OK cid=$UCCMD_CID empty=$UCCMD_EMPTY done=$UCCMD_DONE"
+curl -s -m 20 -X DELETE "$BASE/rest/v1/relay_messages?id=eq.$UCCMD_ID" -H "apikey: $SUPABASE_SECRET_KEY" -H "Authorization: Bearer $SUPABASE_SECRET_KEY" -H "Prefer: return=minimal" > /dev/null
+
+# T-UCe: action='command' missing command or invalid prompt -> 400
+UCCMD_BAD=$(curl -s -m 20 -o "$TMP_DIR/atuce" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_message" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' \
+  -d "{\"recipient\":\"$LG_REC\",\"action\":\"command\",\"params\":{\"prompt\":\"/usage\"}}")
+UCCMD_BADP=$(curl -s -m 20 -o "$TMP_DIR/atuce2" -w '%{http_code}' -X POST "$BASE/functions/v1/submit_message" \
+  -H "authorization: Bearer $JWT" -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H 'content-type: application/json' \
+  -d "{\"recipient\":\"$LG_REC\",\"action\":\"command\",\"params\":{\"command\":\"usage\",\"prompt\":\"other\"}}")
+[ "$UCCMD_BAD" = "400" ] && [ "$UCCMD_BADP" = "400" ] && ok "T-UCe action='command' bad params -> 400" || bad "T-UCe got bad=$UCCMD_BAD badp=$UCCMD_BADP"
 echo "== end T-UC =="
 
 echo "== T2: signed submit -> 201 + message_id + pending row =="

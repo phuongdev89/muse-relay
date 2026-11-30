@@ -133,6 +133,7 @@ export function latestConversationActivity(
     const threadId = item.threadId;
     if (!threadId) continue; // direct-channel row — not conversation traffic
     if (threadId !== conv.id && threadId !== conv.group_id) continue;
+    if (item.message?.action === "command") continue;
     if (isOwnerUtterance(item.message?.params?.prompt, ownerPrefix)) continue;
     const ts = item.message?.created_at;
     if (!ts) continue;

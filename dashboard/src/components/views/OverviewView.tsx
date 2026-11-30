@@ -59,6 +59,7 @@ const FLEET_STATUS_CHIP: Record<MuseFleetStatus, string> = {
 function ActionIcon({ action }: { action: string }) {
   if (action === "image") return <ImageIcon size={14} />;
   if (action === "video") return <VideoIcon size={14} />;
+  if (action === "command") return <ActivityIcon size={14} />;
   return <MessageIcon size={14} />;
 }
 
@@ -494,6 +495,7 @@ export function OverviewView(props: {
                   st === "failed"
                     ? item.result?.error
                     : item.result?.output?.text ||
+                      (item.message.action === "command" ? item.result?.output?.notes : null) ||
                       (item.result?.output?.dropbox_paths?.length
                         ? t("ov.dropboxFilesCount", {
                             count: item.result.output.dropbox_paths.length,

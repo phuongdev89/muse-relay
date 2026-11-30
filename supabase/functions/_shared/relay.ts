@@ -416,8 +416,27 @@ export function validateParams(
   action: unknown,
   params: unknown,
   ownerId: string,
-): { action: "chat" | "image" | "video"; params: Record<string, unknown> } {
+): { action: "chat" | "image" | "video" | "command"; params: Record<string, unknown> } {
   if (!isRecord(params)) throw new Error("params must be an object");
+
+  if (action === "command") {
+    rejectUnknownKeys(params, ["command", "prompt", "thread_id"]);
+    const command = readUsageCommand(params);
+    if (!command) throw new Error("command must be 'usage'");
+    const prompt =
+      params["prompt"] === undefined ? `/${command}` : readPrompt(params);
+    if (prompt !== "/usage") {
+      throw new Error("prompt must be '/usage'");
+    }
+    return {
+      action,
+      params: {
+        command,
+        prompt,
+        thread_id: readThreadId(params),
+      },
+    };
+  }
 
   if (action === "chat") {
     rejectUnknownKeys(params, [
@@ -519,7 +538,7 @@ export function validateParams(
     };
   }
 
-  throw new Error("action must be 'chat', 'image' or 'video'");
+  throw new Error("action must be 'chat', 'image', 'video' or 'command'");
 }
 
 // ---- v6 group chat -------------------------------------------------------

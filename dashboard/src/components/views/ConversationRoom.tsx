@@ -11,6 +11,7 @@ import {
   insertOpenAIMessage,
   sendGroupMessage,
   sendMessage,
+  sendUsageRequest,
   updateConversationSystemPrompt,
   updateGroupRules,
   updateOpenAIMessage,
@@ -1641,6 +1642,30 @@ export function ConversationRoom(props: {
   }
 
   function handleSend(action: ActionMode, params: MessageParams, files: File[]) {
+    if (
+      conversation.mode === "muse_single" &&
+      singleMuseRef &&
+      action === "chat" &&
+      files.length === 0 &&
+      (params.prompt ?? "").trim() === "/usage"
+    ) {
+      const targetConvId = conversation.id;
+      const targetMuseRef = singleMuseRef;
+      void (async () => {
+        const { error } = await sendUsageRequest(targetMuseRef);
+        if (convIdRef.current !== targetConvId) return;
+        if (error) {
+          toast(t("common.errorPrefix", { err: error }));
+          return;
+        }
+        toast(t("usage.sent"));
+        window.setTimeout(() => {
+          if (convIdRef.current === targetConvId) void load();
+        }, 12_000);
+      })();
+      return;
+    }
+
     const tempId = newUuid();
     const sentAt = Date.now();
     const prompt = params.prompt ?? "";

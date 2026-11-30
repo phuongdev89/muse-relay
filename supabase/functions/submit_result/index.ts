@@ -51,6 +51,20 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: "chat result text is required" }, 400);
       }
     }
+    if (result.status === "done" && message.action === "command") {
+      const text = typeof result.output["text"] === "string"
+        ? result.output["text"].trim()
+        : "";
+      const notes = typeof result.output["notes"] === "string"
+        ? result.output["notes"].trim()
+        : "";
+      if (!text && !notes) {
+        return jsonResponse(
+          { error: "command result output text or notes is required" },
+          400,
+        );
+      }
+    }
     if (
       result.status === "done" &&
       (message.action === "image" || message.action === "video")

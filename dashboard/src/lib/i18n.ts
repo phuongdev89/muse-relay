@@ -696,7 +696,7 @@ const VI = {
   "insp.ovStep3Body": "Chọn đúng các Agent trong Project — hệ thống tự chạy 1:1, Nhóm Muse, OpenAI hoặc Hỗn hợp đa mô hình.",
   "insp.ovDropboxTitle": "Quy ước Dropbox & Lưu trữ",
   "insp.ovDropboxLine": "Mỗi Muse có một thư mục gốc riêng dạng",
-  "insp.ovDropboxNote": "Tên file tài nguyên bắt đầu bằng yyyy-mm-dd_hh-mm-ss_<slug> (giờ Asia/Bangkok). Bản local và bản Dropbox được dọn sau 24 giờ.",
+  "insp.ovDropboxNote": "Tên file tài nguyên bắt đầu bằng yyyy-mm-dd_hh-mm-ss_<slug> (giờ Asia/Bangkok). Bản local phía agent tự dọn sau 24 giờ; file trên Dropbox do backend tập trung quản lý.",
 
   // AddMuseWizard
   "wiz.title": "Thêm Muse mới",
@@ -1623,7 +1623,7 @@ const EN: Record<I18nKey, string> = {
   "insp.ovStep3Body": "Pick Agents from the Project — runs 1:1, Muse Group, OpenAI, or Mixed multi-model automatically.",
   "insp.ovDropboxTitle": "Dropbox & Retention Policy",
   "insp.ovDropboxLine": "Each Muse owns a dedicated root folder formatted as",
-  "insp.ovDropboxNote": "Resource filenames start with yyyy-mm-dd_hh-mm-ss_<slug> (Asia/Bangkok time). Local and Dropbox copies are cleaned up after 24 hours.",
+  "insp.ovDropboxNote": "Resource filenames start with yyyy-mm-dd_hh-mm-ss_<slug> (Asia/Bangkok time). Agent-side local copies are cleaned up after 24 hours; Dropbox files are managed centrally by the backend.",
 
   // AddMuseWizard
   "wiz.title": "Add New Muse",

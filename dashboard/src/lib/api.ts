@@ -1,6 +1,5 @@
 import { sha256HexPure } from "./sha256";
 import type {
-  ActionMode,
   AgentKind,
   Conversation,
   ConversationMode,
@@ -15,6 +14,7 @@ import type {
   Project,
   ProjectAgent,
   RelayMessage,
+  RelayMessageAction,
   RelayResult,
   ReplyToMeta,
   SpeakerContext,
@@ -291,7 +291,7 @@ async function extractFunctionError(
 
 export async function sendMessage(input: {
   recipient: string;
-  action: ActionMode;
+  action: RelayMessageAction;
   params: MessageParams;
 }): Promise<{ data: { message_id: string; expires_at: string } | null; error: string | null }> {
   const { data, error } = await db.functions.invoke("submit_message", {
@@ -614,7 +614,8 @@ export async function fetchMuseThread(
   let query = db
     .from("relay_messages")
     .select("id,recipient,action,params,status,attempts,created_at,expires_at,claim_expires_at")
-    .eq("recipient", recipient);
+    .eq("recipient", recipient)
+    .neq("action", "command");
 
   if (threadId) {
     query = query.eq("params->>thread_id", threadId);
@@ -754,11 +755,18 @@ function parseTextJsonBlock(raw: string): UsageNotesPayload | null {
 }
 
 function numOr(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
 }
 
 function strOr(value: unknown, fallback: string): string {
-  return typeof value === "string" ? value : fallback;
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return fallback;
 }
 
 /** Validates the payload (numeric weekly_used_percent 0–100 required). */
@@ -818,9 +826,13 @@ export async function fetchUsageReports(): Promise<{
       if (!msg || !msg.recipient) continue;
       const result = r as RelayResult;
       const resultAt = result.created_at || msg.created_at;
+      const notesRaw = result.output?.notes ?? "";
+      const textRaw = result.output?.text ?? "";
       const parsed =
-        parseNotesJson(result.output?.notes ?? "") ??
-        parseTextJsonBlock(result.output?.text ?? "");
+        parseNotesJson(notesRaw) ??
+        parseTextJsonBlock(notesRaw) ??
+        parseNotesJson(textRaw) ??
+        parseTextJsonBlock(textRaw);
       if (!parsed) continue;
       const report = toUsageReport(parsed, resultAt);
       if (!report) continue;
@@ -845,7 +857,7 @@ export async function fetchUsageReports(): Promise<{
 export async function sendUsageRequest(recipient: string) {
   return sendMessage({
     recipient,
-    action: "chat",
+    action: "command",
     params: { command: "usage", prompt: "/usage" },
   });
 }
@@ -931,7 +943,7 @@ export async function fetchGroupThread(groupId: string): Promise<{
     { data: results, error: re },
     { data: museRows },
   ] = await Promise.all([
-    db.from("relay_messages").select("id,recipient,status,params,created_at").in("id", ids),
+    db.from("relay_messages").select("id,recipient,action,status,params,created_at").in("id", ids),
     db.from("relay_results").select("message_id,status,output,error,created_at").in("message_id", ids),
     db.from("relay_muses").select("recipient,name"),
   ]);
@@ -947,10 +959,15 @@ export async function fetchGroupThread(groupId: string): Promise<{
   type MsgRow = {
     id: string;
     recipient: string;
+    action?: string;
     status: string;
     params: { prompt?: string; reference_dropbox_paths?: unknown; reply_to?: unknown };
   };
-  const msgMap = new Map<string, MsgRow>((msgs ?? []).map((m) => [m.id, m as MsgRow]));
+  const msgMap = new Map<string, MsgRow>(
+    (msgs ?? [])
+      .filter((m) => (m as MsgRow).action !== "command")
+      .map((m) => [m.id, m as MsgRow]),
+  );
   const resMap = new Map<string, RelayResult>((results ?? []).map((r) => [r.message_id, r as RelayResult]));
 
   const bubbles: GroupBubble[] = [];

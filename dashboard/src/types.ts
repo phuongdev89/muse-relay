@@ -3,6 +3,7 @@
 // treat every field here as read-only contract.
 
 export type ActionMode = "chat" | "image" | "video";
+export type RelayMessageAction = ActionMode | "command";
 export type MessageStatus = "pending" | "processing" | "done" | "failed";
 
 export interface Muse {
@@ -46,7 +47,7 @@ export interface MessageParams {
 export interface RelayMessage {
   id: string;
   recipient?: string;
-  action: ActionMode;
+  action: RelayMessageAction;
   params: MessageParams;
   status: MessageStatus;
   attempts: number;
