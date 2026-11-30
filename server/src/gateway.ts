@@ -89,7 +89,7 @@ const SIZE_TO_ASPECT_RATIO: Record<string, string> = {
   "1280x720": "16:9",
 };
 
-interface MuseRow {
+export interface MuseRow {
   id: string;
   recipient: string;
   name: string;
@@ -328,7 +328,7 @@ function relayConfigured(): boolean {
  * Inserts a signed pending row into relay_messages via the service role.
  * Returns the row id plus the DB created_at, or null when unconfigured/failed.
  */
-async function insertMuseJob(opts: {
+export async function insertMuseJob(opts: {
   ownerId: string;
   recipient: string;
   action: "chat" | "image" | "video";
@@ -371,7 +371,7 @@ async function insertMuseJob(opts: {
   return row ? { id: row.id, created_at: row.created_at } : null;
 }
 
-type PollOutcome =
+export type PollOutcome =
   | { kind: "done"; output: Record<string, unknown> }
   | { kind: "failed"; error: string }
   | { kind: "timeout" };
@@ -381,7 +381,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 /** Polls relay_results for the job's terminal state once per second. */
-async function pollMuseResult(
+export async function pollMuseResult(
   messageId: string,
   timeoutMs: number,
 ): Promise<PollOutcome> {
@@ -475,7 +475,7 @@ function buildMusePrompt(messages: unknown[]): string | null {
     : prompt;
 }
 
-function readResultOutput(raw: Record<string, unknown>): {
+export function readResultOutput(raw: Record<string, unknown>): {
   text: string;
   paths: string[];
   notes: string | null;
@@ -551,7 +551,7 @@ async function listOwnerMuses(ownerId: string): Promise<MuseRow[] | null> {
   return result.ok && Array.isArray(result.data) ? result.data : null;
 }
 
-async function resolveMuseModel(
+export async function resolveMuseModel(
   ownerId: string,
   recipient: string,
 ): Promise<MuseRow | null> {

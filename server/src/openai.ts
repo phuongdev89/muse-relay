@@ -44,7 +44,7 @@ const TEXT_EXTS = new Set([
   ".log",
 ]);
 
-interface OpenAIAgentRow {
+export interface OpenAIAgentRow {
   base_url?: unknown;
   model?: unknown;
   api_key?: unknown;
@@ -74,10 +74,7 @@ interface ChatMessage {
   content: string | ChatContentPart[];
 }
 
-// Module-private: used by the /api/openai/{test,chat} dashboard proxies below.
-// The /v1 gateway no longer calls OpenAI-compatible upstreams (muse-only
-// surface), so this is no longer exported.
-function normalizeChatCompletionsUrl(baseUrl: string): string | null {
+export function normalizeChatCompletionsUrl(baseUrl: string): string | null {
   const clean = baseUrl.trim().replace(/\/+$/, "");
   if (!clean) return null;
   const target = clean.toLowerCase().endsWith("/chat/completions")
@@ -94,7 +91,7 @@ function normalizeChatCompletionsUrl(baseUrl: string): string | null {
   }
 }
 
-function extractCompletionContent(payload: unknown): string {
+export function extractCompletionContent(payload: unknown): string {
   if (!payload || typeof payload !== "object") return "";
   const choices = (payload as { choices?: unknown }).choices;
   if (!Array.isArray(choices) || choices.length === 0) return "";
@@ -121,7 +118,7 @@ function hasValidChoices(payload: unknown): boolean {
   return Array.isArray(choices) && choices.length > 0;
 }
 
-function formatOpenAIHttpError(status: number, bodyText: string): string {
+export function formatOpenAIHttpError(status: number, bodyText: string): string {
   try {
     const parsed = JSON.parse(bodyText) as {
       error?: { message?: unknown };
@@ -153,7 +150,7 @@ function nonEmptyString(value: unknown): string | undefined {
  * otherwise-valid JSON object, which breaks plain JSON.parse — so fall back to
  * extracting the first balanced `{...}` object from the raw text.
  */
-function parseCompletionPayload(
+export function parseCompletionPayload(
   rawText: string,
 ): { ok: true; value: unknown } | { ok: false } {
   const cleaned = rawText.replace(/^\uFEFF/, "").trim();
@@ -191,7 +188,7 @@ function parseCompletionPayload(
   return { ok: false };
 }
 
-async function fetchOpenAIAgentById(
+export async function fetchOpenAIAgentById(
   agentId: string,
   jwt: string,
 ): Promise<{ row: OpenAIAgentRow | null; status: number; error?: string }> {

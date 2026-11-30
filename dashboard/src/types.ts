@@ -220,6 +220,7 @@ export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "keys", "docs", "lo
 
 export type ActiveRoom =
   | { kind: "overview" }
+  | { kind: "studio" }
   | { kind: "agents"; tab: ConsoleTab }
   | { kind: "project"; projectId: string }
   | { kind: "conversation"; projectId: string; conversationId: string }
@@ -238,4 +239,70 @@ export function parseConsoleTab(raw: string | undefined): ConsoleTab {
     default:
       return "dashboard";
   }
+}
+
+// ---- Tool Studio ------------------------------------------------------------
+
+export type ToolParamType = "text" | "select";
+export type ToolStepKind = "image" | "video";
+export type ToolStepReferenceMode = "none" | "optional" | "required";
+
+export interface ToolParam {
+  key: string;
+  label: string;
+  type: ToolParamType;
+  required?: boolean;
+  placeholder?: string;
+  options?: string[];
+  default?: string;
+}
+
+export interface ToolStep {
+  id: string;
+  kind: ToolStepKind;
+  title: string;
+  prompt_template: string;
+  aspect_ratio: string;
+  count?: number;
+  duration_seconds?: number;
+  reference: ToolStepReferenceMode;
+  from_steps: string[];
+}
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  params: ToolParam[];
+  steps: ToolStep[];
+}
+
+export interface ToolRecord {
+  id: string;
+  name: string;
+  definition: ToolDefinition;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ToolRunStepState {
+  step_id: string;
+  kind: ToolStepKind;
+  title: string;
+  status: "queued" | "running" | "done" | "failed";
+  message_id: string | null;
+  dropbox_paths: string[];
+  error: string | null;
+}
+
+export interface ToolRunRecord {
+  id: string;
+  tool_id: string;
+  recipient: string;
+  status: "queued" | "running" | "done" | "failed";
+  error: string | null;
+  params: Record<string, string>;
+  references_by_step?: Record<string, string[]>;
+  steps: ToolRunStepState[];
+  created_at: string;
+  updated_at: string;
 }

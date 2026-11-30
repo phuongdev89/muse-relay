@@ -62,7 +62,53 @@ db.exec(`
     ON relay_api_usage(owner_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_relay_api_usage_key
     ON relay_api_usage(key_id);
+
+  CREATE TABLE IF NOT EXISTS relay_tools (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    definition_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_relay_tools_owner
+    ON relay_tools(owner_id, updated_at);
+
+  CREATE TABLE IF NOT EXISTS relay_tool_runs (
+    id TEXT PRIMARY KEY,
+    tool_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    params_json TEXT NOT NULL,
+    steps_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_relay_tool_runs_tool
+    ON relay_tool_runs(tool_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_relay_tool_runs_owner
+    ON relay_tool_runs(owner_id, created_at);
 `);
+
+/**
+ * Marks any leftover queued/running tool runs as failed on startup so
+ * runs interrupted by a server crash or restart never remain stuck forever.
+ */
+export function failStaleToolRuns(): number {
+  const res = db
+    .prepare(
+      "UPDATE relay_tool_runs SET status = 'failed', error = 'server_restarted', updated_at = ? WHERE status IN ('queued', 'running')",
+    )
+    .run(new Date().toISOString());
+  return Number(res.changes);
+}
+
+const staleToolRuns = failStaleToolRuns();
+if (staleToolRuns > 0) {
+  console.warn(`[db] marked ${staleToolRuns} interrupted tool run(s) as failed`);
+}
 
 // ---- usage insert (gateway metering, replaces the relay_api_usage POST) -----
 

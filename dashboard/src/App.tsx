@@ -50,6 +50,7 @@ import { OverviewView } from "./components/views/OverviewView";
 import { ProjectView } from "./components/views/ProjectView";
 import { ProjectWizard } from "./components/modals/ProjectWizard";
 import { Sidebar } from "./components/layout/Sidebar";
+import { StudioView } from "./components/views/StudioView";
 import { ToastHost, toast } from "./components/common/ui";
 
 const INSPECTOR_KEY = "muse_relay_inspector";
@@ -82,6 +83,7 @@ function readRailCollapsedPref(): boolean {
 
 function roomToHash(room: ActiveRoom): string {
   if (!room || room.kind === "overview") return "#/overview";
+  if (room.kind === "studio") return "#/studio";
   if (room.kind === "agents") {
     // dashboard keeps the legacy bare fragment so old "#/agents" links stay
     // alive; every other tab appends its slug ("#/agents/keys", …).
@@ -96,6 +98,7 @@ function roomToHash(room: ActiveRoom): string {
 
 function hashToRoom(hash: string): ActiveRoom {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+  if (parts[0] === "studio") return { kind: "studio" };
   if (parts[0] === "agents") return { kind: "agents", tab: parseConsoleTab(parts[1]) };
   if (parts[0] === "muse" && parts[1]) {
     return { kind: "muse", recipient: parts[1] };
@@ -528,15 +531,17 @@ export default function App() {
       : null;
 
   const mobileTitle =
-    active?.kind === "agents"
-      ? t(MC_TAB_LABEL_KEY[active.tab])
-      : activeConversation
-        ? activeConversation.title
-        : activeProject
-          ? activeProject.name
-          : activeMuse
-            ? activeMuse.name
-            : t("app.navOverview");
+    active?.kind === "studio"
+      ? t("studio.title")
+      : active?.kind === "agents"
+        ? t(MC_TAB_LABEL_KEY[active.tab])
+        : activeConversation
+          ? activeConversation.title
+          : activeProject
+            ? activeProject.name
+            : activeMuse
+              ? activeMuse.name
+              : t("app.navOverview");
 
   const effectiveInspectorOpen = isDesktop ? desktopInspectorOpen : mobileInspectorOpen;
 
@@ -589,7 +594,15 @@ export default function App() {
 
         <div className="workspace-body">
           <main className="main">
-            {active?.kind === "agents" ? (
+            {active?.kind === "studio" ? (
+              <StudioView
+                muses={muses}
+                openaiAgents={openaiAgents}
+                inspectorOpen={effectiveInspectorOpen}
+                onToggleInspector={toggleInspector}
+                onOpenAgentsTab={() => switchRoom({ kind: "agents", tab: "agents" })}
+              />
+            ) : active?.kind === "agents" ? (
               <ConsoleView
                 tab={active.tab}
                 muses={muses}

@@ -19,6 +19,12 @@ import type {
   ReplyToMeta,
   SpeakerContext,
   ThreadItem,
+  ToolDefinition,
+  ToolParam,
+  ToolRecord,
+  ToolRunRecord,
+  ToolRunStepState,
+  ToolStep,
 } from "../types";
 import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./dropbox";
 import { tNow } from "./i18n";
@@ -1793,8 +1799,15 @@ async function gatewayRequest(
     });
     const payload = await readJsonPayload(res);
     if (!res.ok) {
-      const errCode = typeof payload?.error === "string" ? payload.error : "";
-      return { payload, error: errCode || `HTTP ${res.status}` };
+      const errMsg =
+        typeof payload?.message === "string" && payload.message.trim()
+          ? payload.message.trim()
+          : "";
+      const errCode =
+        typeof payload?.error === "string" && payload.error.trim()
+          ? payload.error.trim()
+          : "";
+      return { payload, error: errMsg || errCode || `HTTP ${res.status}` };
     }
     return { payload, error: null };
   } catch (err) {
@@ -2039,4 +2052,283 @@ export async function fetchUsageLogs(
     .map(parseUsageLogRow)
     .filter((row): row is UsageLogRow => row !== null);
   return { data: { logs, total: numOr(payload.total, logs.length) }, error: null };
+}
+
+// ---- Tool Studio (/api/tools*, owner JWT) ----------------------------------
+
+function parseToolParam(raw: unknown): ToolParam | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.key !== "string" || typeof r.label !== "string") return null;
+  const type = r.type === "select" ? "select" : "text";
+  return {
+    key: r.key,
+    label: r.label,
+    type,
+    required: typeof r.required === "boolean" ? r.required : undefined,
+    placeholder: typeof r.placeholder === "string" ? r.placeholder : undefined,
+    options: Array.isArray(r.options)
+      ? r.options.filter((o): o is string => typeof o === "string")
+      : undefined,
+    default: typeof r.default === "string" ? r.default : undefined,
+  };
+}
+
+function parseToolStep(raw: unknown): ToolStep | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.id !== "string" ||
+    typeof r.title !== "string" ||
+    typeof r.prompt_template !== "string"
+  ) {
+    return null;
+  }
+  const kind = r.kind === "video" ? "video" : "image";
+  const reference =
+    r.reference === "required" || r.reference === "optional" ? r.reference : "none";
+  return {
+    id: r.id,
+    kind,
+    title: r.title,
+    prompt_template: r.prompt_template,
+    aspect_ratio: typeof r.aspect_ratio === "string" ? r.aspect_ratio : "1:1",
+    count: typeof r.count === "number" ? r.count : undefined,
+    duration_seconds:
+      typeof r.duration_seconds === "number" ? r.duration_seconds : undefined,
+    reference,
+    from_steps: Array.isArray(r.from_steps)
+      ? r.from_steps.filter((s): s is string => typeof s === "string")
+      : [],
+  };
+}
+
+function parseToolDefinition(raw: unknown): ToolDefinition | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.name !== "string" || !Array.isArray(r.steps)) return null;
+  const params = Array.isArray(r.params)
+    ? r.params.map(parseToolParam).filter((p): p is ToolParam => p !== null)
+    : [];
+  const steps = r.steps
+    .map(parseToolStep)
+    .filter((s): s is ToolStep => s !== null);
+  return {
+    name: r.name,
+    description: typeof r.description === "string" ? r.description : "",
+    params,
+    steps,
+  };
+}
+
+function parseToolRecord(raw: unknown): ToolRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const def = parseToolDefinition(r.definition);
+  if (typeof r.id !== "string" || typeof r.name !== "string" || !def) return null;
+  return {
+    id: r.id,
+    name: r.name,
+    definition: def,
+    created_at: typeof r.created_at === "string" ? r.created_at : "",
+    updated_at: typeof r.updated_at === "string" ? r.updated_at : "",
+  };
+}
+
+function parseToolRunStepState(raw: unknown): ToolRunStepState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.step_id !== "string") return null;
+  const status =
+    r.status === "running" || r.status === "done" || r.status === "failed"
+      ? r.status
+      : "queued";
+  return {
+    step_id: r.step_id,
+    kind: r.kind === "video" ? "video" : "image",
+    title: typeof r.title === "string" ? r.title : r.step_id,
+    status,
+    message_id: typeof r.message_id === "string" ? r.message_id : null,
+    dropbox_paths: Array.isArray(r.dropbox_paths)
+      ? r.dropbox_paths.filter((p): p is string => typeof p === "string")
+      : [],
+    error: typeof r.error === "string" && r.error.length > 0 ? r.error : null,
+  };
+}
+
+function parseToolRunRecord(raw: unknown): ToolRunRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.id !== "string" || typeof r.tool_id !== "string") return null;
+  const status =
+    r.status === "running" || r.status === "done" || r.status === "failed"
+      ? r.status
+      : "queued";
+  const params: Record<string, string> = {};
+  if (r.params && typeof r.params === "object" && !Array.isArray(r.params)) {
+    for (const [k, v] of Object.entries(r.params as Record<string, unknown>)) {
+      if (typeof v === "string") params[k] = v;
+      else if (v != null) params[k] = String(v);
+    }
+  }
+  let referencesByStep: Record<string, string[]> | undefined;
+  if (
+    r.references_by_step &&
+    typeof r.references_by_step === "object" &&
+    !Array.isArray(r.references_by_step)
+  ) {
+    referencesByStep = {};
+    for (const [k, v] of Object.entries(
+      r.references_by_step as Record<string, unknown>,
+    )) {
+      if (Array.isArray(v)) {
+        referencesByStep[k] = v.filter((p): p is string => typeof p === "string");
+      }
+    }
+  }
+  const steps = Array.isArray(r.steps)
+    ? r.steps
+        .map(parseToolRunStepState)
+        .filter((s): s is ToolRunStepState => s !== null)
+    : [];
+  return {
+    id: r.id,
+    tool_id: r.tool_id,
+    recipient: typeof r.recipient === "string" ? r.recipient : "",
+    status,
+    error: typeof r.error === "string" && r.error.length > 0 ? r.error : null,
+    params,
+    ...(referencesByStep ? { references_by_step: referencesByStep } : {}),
+    steps,
+    created_at: typeof r.created_at === "string" ? r.created_at : "",
+    updated_at: typeof r.updated_at === "string" ? r.updated_at : "",
+  };
+}
+
+export async function listTools(): Promise<{
+  tools: ToolRecord[];
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest("/api/tools");
+  if (error) return { tools: [], error };
+  if (!payload || !Array.isArray(payload.tools)) {
+    return { tools: [], error: tNow("api.invalidJson") };
+  }
+  const tools = (payload.tools as unknown[])
+    .map(parseToolRecord)
+    .filter((t): t is ToolRecord => t !== null);
+  return { tools, error: null };
+}
+
+export async function createTool(
+  definition: ToolDefinition,
+): Promise<{ tool: ToolRecord | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/tools", {
+    method: "POST",
+    body: JSON.stringify({ definition }),
+  });
+  if (error) return { tool: null, error };
+  const tool = parseToolRecord(payload?.tool ?? payload);
+  if (!tool) return { tool: null, error: tNow("api.invalidJson") };
+  return { tool, error: null };
+}
+
+export async function updateTool(
+  id: string,
+  definition: ToolDefinition,
+): Promise<{ tool: ToolRecord | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ definition }),
+    },
+  );
+  if (error) return { tool: null, error };
+  const tool = parseToolRecord(payload?.tool ?? payload);
+  if (!tool) return { tool: null, error: tNow("api.invalidJson") };
+  return { tool, error: null };
+}
+
+export async function deleteTool(
+  id: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+  if (error) return { ok: false, error };
+  return { ok: payload?.ok !== false, error: null };
+}
+
+export async function toolBuilderChat(input: {
+  agent_id: string;
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
+}): Promise<{
+  content: string | null;
+  tool: ToolDefinition | null;
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest("/api/tools/chat", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { content: null, tool: null, error };
+  const content = typeof payload?.content === "string" ? payload.content : null;
+  const tool = payload?.tool ? parseToolDefinition(payload.tool) : null;
+  if (content === null && !tool) {
+    return { content: null, tool: null, error: tNow("api.invalidJson") };
+  }
+  return { content, tool, error: null };
+}
+
+export async function runTool(
+  toolId: string,
+  input: {
+    values: Record<string, string>;
+    recipient: string;
+    references_by_step?: Record<string, string[]>;
+  },
+): Promise<{ run: ToolRunRecord | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/${encodeURIComponent(toolId)}/run`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+  if (error) return { run: null, error };
+  const run = parseToolRunRecord(payload?.run ?? payload);
+  if (!run) return { run: null, error: tNow("api.invalidJson") };
+  return { run, error: null };
+}
+
+export async function retryToolRun(
+  toolId: string,
+  runId: string,
+): Promise<{ run: ToolRunRecord | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/${encodeURIComponent(toolId)}/runs/${encodeURIComponent(runId)}/retry`,
+    { method: "POST" },
+  );
+  if (error) return { run: null, error };
+  const run = parseToolRunRecord(payload?.run ?? payload);
+  if (!run) return { run: null, error: tNow("api.invalidJson") };
+  return { run, error: null };
+}
+
+export async function fetchToolRuns(
+  toolId: string,
+): Promise<{ runs: ToolRunRecord[]; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/${encodeURIComponent(toolId)}/runs`,
+  );
+  if (error) return { runs: [], error };
+  if (!payload || !Array.isArray(payload.runs)) {
+    return { runs: [], error: tNow("api.invalidJson") };
+  }
+  const runs = (payload.runs as unknown[])
+    .map(parseToolRunRecord)
+    .filter((r): r is ToolRunRecord => r !== null);
+  return { runs, error: null };
 }

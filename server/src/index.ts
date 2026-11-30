@@ -15,6 +15,7 @@ import {
 import { startMaintenance, syncFromSupabase } from "./db.js";
 import { env } from "./env.js";
 import { handleOpenAIChat, handleOpenAITest } from "./openai.js";
+import { mountTools } from "./tools.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -70,6 +71,7 @@ app.post(
 
 app.post("/api/openai/test", requireOwnerAuth, jsonParser, handleOpenAITest);
 app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
+mountTools(app);
 
 // API key management (/api/keys, /api/usage/*) and the OpenAI-compatible /v1
 // gateway — both must be mounted before the /api 404 catch-all below and

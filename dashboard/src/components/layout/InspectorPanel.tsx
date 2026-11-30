@@ -30,6 +30,7 @@ import {
   ResourceKindIcon,
   SettingsIcon,
   TrashIcon,
+  WandIcon,
   XIcon,
 } from "../common/Icons";
 import { Chip, copyText } from "../common/ui";
@@ -111,15 +112,17 @@ export function InspectorPanel(props: {
   const panelClass = `inspector${desktopOpen ? " desktop-open" : " desktop-closed"}${mobileOpen ? " mobile-open" : ""}`;
 
   const title =
-    active?.kind === "agents"
-      ? t("insp.titleAgents")
-      : conversation
-        ? t("insp.titleConv")
-        : project && active?.kind === "project"
-          ? t("insp.titleProj")
-          : muse
-            ? t("insp.titleMuse")
-            : t("insp.titleOverview");
+    active?.kind === "studio"
+      ? t("insp.titleStudio")
+      : active?.kind === "agents"
+        ? t("insp.titleAgents")
+        : conversation
+          ? t("insp.titleConv")
+          : project && active?.kind === "project"
+            ? t("insp.titleProj")
+            : muse
+              ? t("insp.titleMuse")
+              : t("insp.titleOverview");
 
   return (
     <>
@@ -144,7 +147,9 @@ export function InspectorPanel(props: {
         </div>
 
         <div className="inspector-body">
-          {active?.kind === "agents" ? (
+          {active?.kind === "studio" ? (
+            <StudioInspector />
+          ) : active?.kind === "agents" ? (
             <AgentsInspector musesCount={props.musesCount} openaiCount={props.openaiCount} />
           ) : conversation && project ? (
             <ConversationInspector
@@ -182,6 +187,38 @@ export function InspectorPanel(props: {
           )}
         </div>
       </aside>
+    </>
+  );
+}
+
+function StudioInspector() {
+  const { t } = useLang();
+  return (
+    <>
+      <div className="insp-card insp-identity">
+        <span className="avatar-monogram lg group">
+          <WandIcon size={18} />
+        </span>
+        <div className="insp-identity-info">
+          <strong className="insp-name">{t("insp.studioHeaderTitle")}</strong>
+          <span className="insp-sub">{t("insp.studioHeaderSub")}</span>
+        </div>
+      </div>
+
+      <div className="insp-section">
+        <span className="insp-label">{t("insp.ovGuideTitle")}</span>
+        <ol className="insp-guide-list">
+          <li>
+            <strong>{t("insp.studioStep1Title")}</strong> {t("insp.studioStep1Body")}
+          </li>
+          <li>
+            <strong>{t("insp.studioStep2Title")}</strong> {t("insp.studioStep2Body")}
+          </li>
+          <li>
+            <strong>{t("insp.studioStep3Title")}</strong> {t("insp.studioStep3Body")}
+          </li>
+        </ol>
+      </div>
     </>
   );
 }

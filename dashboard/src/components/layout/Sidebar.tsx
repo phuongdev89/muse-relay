@@ -28,6 +28,7 @@ import {
   SlidersIcon,
   StarIcon,
   SunIcon,
+  WandIcon,
   XIcon,
 } from "../common/Icons";
 import { usageTone } from "../chat/UsageBar";
@@ -366,6 +367,16 @@ export function Sidebar(props: {
               </div>
             )}
           </div>
+
+          <button
+            type="button"
+            className={`rail-nav-item${active?.kind === "studio" ? " active" : ""}`}
+            onClick={() => selectRoom({ kind: "studio" })}
+            title={t("sidebar.studio")}
+          >
+            <WandIcon size={16} />
+            <span className="nm">{t("sidebar.studio")}</span>
+          </button>
         </nav>
 
         <div className="rail-search">

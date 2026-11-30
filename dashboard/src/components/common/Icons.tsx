@@ -441,6 +441,23 @@ export function ExternalLinkIcon({ size = 13, className, style }: IconProps) {
   );
 }
 
+export function WandIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M15 4V2M15 16v-2M8 9h2M20 9h2M17.8 11.8L19 13M17.8 6.2L19 5M3 21l9-9M12.2 6.2L11 5" />
+    </svg>
+  );
+}
+
+export function UploadIcon({ size = 14, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <path d="M17 8l-5-5-5 5M12 3v12" />
+    </svg>
+  );
+}
+
 export function ResourceKindIcon({ path, size = 18, className, style }: { path: string } & IconProps) {
   const kind: ResourceKind = resourceKind(path);
   switch (kind) {

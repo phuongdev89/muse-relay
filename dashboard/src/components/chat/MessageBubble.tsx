@@ -560,7 +560,7 @@ function linkPhaseOf(
   return temp.link ? "ready" : "error";
 }
 
-function ResourceGallery({
+export function ResourceGallery({
   paths,
   index,
   onNavigate,
