@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  clearAllMigrations,
   createAndDispatchMigration,
+  deleteMigration,
   fetchMigrationOverview,
   retryMigrationPatch,
   syncFleetMigrations,
@@ -14,8 +16,8 @@ import type {
   PatchDirection,
   RelayMigration,
 } from "../../types";
-import { CheckIcon, CopyIcon, RefreshIcon } from "../common/Icons";
-import { ErrorMsg, copyText, toast } from "../common/ui";
+import { CheckIcon, CopyIcon, RefreshIcon, TrashIcon } from "../common/Icons";
+import { ErrorMsg, Modal, copyText, toast } from "../common/ui";
 
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
@@ -48,9 +50,12 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
   const [submitting, setSubmitting] = useState(false);
   const semverTouchedRef = useRef(false);
 
-  // Sync / retry / expand UI state
+  // Sync / retry / delete / expand UI state
   const [syncing, setSyncing] = useState(false);
   const [retryingKey, setRetryingKey] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<RelayMigration | "all" | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
 
   const load = useCallback(async (silent = false) => {
@@ -122,12 +127,15 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
     ).length;
     const failedRuns = runs.filter((r) => r.status === "failed").length;
 
+    const readyMuses = muses.filter((m) => m.setup_done !== false);
+
     let upToDate = 0;
     if (totalMig > 0) {
-      for (const m of muses) {
-        const allApplied = migrations.every(
-          (mig) => runsByMuseAndMigration.get(`${m.recipient.toLowerCase()}:${mig.id}`)?.status === "applied",
-        );
+      for (const m of readyMuses) {
+        const allApplied = migrations.every((mig) => {
+          const st = runsByMuseAndMigration.get(`${m.recipient.toLowerCase()}:${mig.id}`)?.status;
+          return st === "applied" || st === "skipped";
+        });
         if (allApplied) upToDate++;
       }
     }
@@ -135,7 +143,8 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
     return {
       totalMig,
       latest,
-      totalMuses: muses.length,
+      totalMuses: readyMuses.length,
+      allMusesCount: muses.length,
       upToDate,
       activeRuns,
       failedRuns,
@@ -260,6 +269,30 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
     await load(true);
   }
 
+  async function handleConfirmDelete() {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError("");
+    const res =
+      deleteTarget === "all"
+        ? await clearAllMigrations()
+        : await deleteMigration(deleteTarget.id);
+    setDeleting(false);
+    if (res.error) {
+      setDeleteError(res.error);
+      return;
+    }
+    const deletedItem = deleteTarget;
+    setDeleteTarget(null);
+    toast(
+      deletedItem === "all"
+        ? t("mig.clearAllOk")
+        : t("mig.deleteOneOk", { seq: deletedItem.seq }),
+    );
+    await load(true);
+    props.onFleetChanged?.();
+  }
+
   function toggleExpanded(id: string) {
     setExpandedIds((cur) => {
       const next = new Set(cur);
@@ -275,6 +308,14 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
     statusText: string;
     blockedRun: MigrationPatchRun | null;
   } {
+    if (muse.setup_done === false) {
+      return {
+        doneCount: 0,
+        tone: "muted",
+        statusText: t("mig.museNotSetup"),
+        blockedRun: null,
+      };
+    }
     if (migrationsAsc.length === 0) {
       return {
         doneCount: 0,
@@ -289,7 +330,7 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
 
     for (const mig of migrationsAsc) {
       const run = runsByMuseAndMigration.get(`${muse.recipient.toLowerCase()}:${mig.id}`) ?? null;
-      if (run?.status === "applied") {
+      if (run?.status === "applied" || run?.status === "skipped") {
         doneCount++;
       } else if (!firstUnapplied) {
         firstUnapplied = { mig, run };
@@ -569,8 +610,8 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
                             : t("version.unknown")}
                         </span>
                       </div>
-                      <span className="mig-token-pill ok">
-                        {t("mig.authReady")}
+                      <span className={`mig-token-pill ${muse.setup_done === false ? "" : "ok"}`}>
+                        {muse.setup_done === false ? t("mig.notSetupBadge") : t("mig.authReady")}
                       </span>
                     </div>
 
@@ -614,6 +655,19 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
         <section className="ov-section" aria-label={t("mig.historyTitle", { count: stats.totalMig })}>
           <div className="ov-section-head">
             <h3>{t("mig.historyTitle", { count: stats.totalMig })}</h3>
+            {overview && overview.migrations.length > 0 && (
+              <button
+                type="button"
+                className="btn-ghost btn-sm danger-text"
+                onClick={() => {
+                  setDeleteError("");
+                  setDeleteTarget("all");
+                }}
+              >
+                <TrashIcon size={13} />
+                <span>{t("mig.clearAllBtn")}</span>
+              </button>
+            )}
           </div>
 
           {!overview || overview.migrations.length === 0 ? (
@@ -624,7 +678,9 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
             <div className="mig-history-list">
               {overview.migrations.map((mig) => {
                 const runs = runsByMigration.get(mig.id) ?? [];
-                const appliedCount = runs.filter((r) => r.status === "applied").length;
+                const appliedCount = runs.filter(
+                  (r) => r.status === "applied" || r.status === "skipped",
+                ).length;
                 const expanded = expandedIds.has(mig.id);
                 return (
                   <article key={mig.id} className="mig-history-card">
@@ -657,6 +713,18 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
                         >
                           {expanded ? t("mig.hidePrompt") : t("mig.showPrompt")}
                         </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm btn-icon-only danger-text"
+                          aria-label={t("mig.deleteOneAria", { seq: mig.seq })}
+                          title={t("mig.deleteOneAria", { seq: mig.seq })}
+                          onClick={() => {
+                            setDeleteError("");
+                            setDeleteTarget(mig);
+                          }}
+                        >
+                          <TrashIcon size={13} />
+                        </button>
                       </div>
                     </div>
 
@@ -670,18 +738,22 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
                           const label =
                             run.status === "applied"
                               ? t("mig.statusApplied")
-                              : run.status === "processing"
-                                ? t("mig.statusProcessing")
-                                : run.status === "failed"
-                                  ? t("mig.statusFailed")
-                                  : t("mig.statusPending");
+                              : run.status === "skipped"
+                                ? t("mig.statusSkipped")
+                                : run.status === "processing"
+                                  ? t("mig.statusProcessing")
+                                  : run.status === "failed"
+                                    ? t("mig.statusFailed")
+                                    : t("mig.statusPending");
                           return (
                             <span
                               key={muse.recipient}
                               className={`mig-run-chip st-${run.status}`}
                               title={run.error ?? undefined}
                             >
-                              {run.status === "applied" && <CheckIcon size={11} />}
+                              {(run.status === "applied" || run.status === "skipped") && (
+                                <CheckIcon size={11} />
+                              )}
                               <span>{`${muse.name}: ${label}`}</span>
                               {run.status === "failed" && (
                                 <button
@@ -722,6 +794,47 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
           )}
         </section>
       </div>
+
+      {deleteTarget && (
+        <Modal
+          open
+          onClose={() => !deleting && setDeleteTarget(null)}
+          labelledBy="mig-delete-title"
+        >
+          <h2 id="mig-delete-title">
+            {deleteTarget === "all"
+              ? t("mig.clearAllTitle")
+              : t("mig.deleteOneTitle", {
+                  seq: deleteTarget.seq,
+                  ver: deleteTarget.semver,
+                })}
+          </h2>
+          <p className="lead">
+            {deleteTarget === "all"
+              ? t("mig.clearAllLead")
+              : t("mig.deleteOneLead")}
+          </p>
+          <ErrorMsg text={deleteError} />
+          <div className="actions">
+            <button
+              type="button"
+              className={`btn btn-danger${deleting ? " is-loading" : ""}`}
+              disabled={deleting}
+              onClick={() => void handleConfirmDelete()}
+            >
+              {deleting ? t("common.deleting") : t("common.delete")}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              disabled={deleting}
+              onClick={() => setDeleteTarget(null)}
+            >
+              {t("common.cancel")}
+            </button>
+          </div>
+        </Modal>
+      )}
     </section>
   );
 }

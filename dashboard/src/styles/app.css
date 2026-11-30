@@ -3983,7 +3983,7 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 
 .agent-meta-v {
   font-size: var(--text-xs);
-  color: var(--color-ink-2);
+  color: var(--color-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -5049,6 +5049,11 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   color: var(--color-ok);
   border-color: rgba(52, 211, 153, 0.28);
 }
+.mig-run-chip.st-skipped {
+  background: rgba(52, 211, 153, 0.08);
+  color: var(--color-ok);
+  border-color: rgba(52, 211, 153, 0.2);
+}
 .mig-run-chip.st-processing {
   background: var(--color-busy-bg);
   color: var(--color-busy);
@@ -5453,4 +5458,113 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   font-size: var(--text-xs);
   color: var(--color-ink-3);
   font-variant-numeric: tabular-nums;
+}
+
+/* Compact card inline refresh icons, extra token meter, & wizard reopen token box */
+.agent-inline-refresh {
+  padding: 0.14rem 0.24rem;
+  color: var(--color-ink-3);
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.agent-inline-refresh:hover:not(:disabled) {
+  color: var(--color-accent-strong);
+  background: var(--color-paper-3);
+}
+.agent-inline-refresh.is-busy {
+  color: var(--color-wait);
+}
+.agent-inline-refresh.is-busy svg {
+  animation: spin-refresh 0.9s linear infinite;
+}
+@keyframes spin-refresh {
+  to { transform: rotate(360deg); }
+}
+
+.usage-meter-extra {
+  gap: 0.45rem;
+}
+.usage-extra-label {
+  flex: none;
+  min-width: 2.75rem;
+  font: 600 0.6875rem var(--font-body);
+  color: var(--color-ink-2);
+  white-space: nowrap;
+}
+.usage-meter-extra .usage-bar-track {
+  height: 6px;
+}
+
+.wiz-reopen-token-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2xs);
+  padding: 0.75rem 0.9rem;
+  border-radius: var(--radius-input);
+  background: var(--color-paper-2);
+  border: 1px solid var(--color-rule);
+}
+
+.muse-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  flex: none;
+}
+
+.muse-routing-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.24rem;
+}
+
+.routing-icon-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  border: 1px solid var(--color-rule);
+  background: var(--color-paper-3);
+  color: var(--color-ink-2);
+}
+
+.routing-icon-badge.cap-chat {
+  background: var(--color-ok-bg);
+  color: var(--color-ok);
+  border-color: rgba(52, 211, 153, 0.28);
+}
+
+.routing-icon-badge.cap-image {
+  background: var(--color-busy-bg);
+  color: var(--color-busy);
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
+.routing-icon-badge.cap-video {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+  border-color: var(--color-accent-border);
+}
+
+.routing-icon-badge.is-off {
+  background: var(--color-paper-3);
+  color: var(--color-ink-3);
+  border-color: var(--color-rule);
+  opacity: 0.48;
+}
+
+.routing-icon-badge.is-off::after {
+  content: "";
+  position: absolute;
+  width: 16px;
+  height: 1.5px;
+  border-radius: 2px;
+  background: var(--color-ink-3);
+  transform: rotate(-45deg);
 }

@@ -19,18 +19,21 @@ import {
 import { useLang } from "../../lib/i18n";
 import type { Muse, OpenAIAgent, ProjectAgent } from "../../types";
 import {
-  ActivityIcon,
   BotIcon,
   CheckIcon,
   CopyIcon,
   EditIcon,
+  FileTextIcon,
+  ImageIcon,
   KeyIcon,
   MessageIcon,
   PlugIcon,
   PlusIcon,
+  RefreshIcon,
   SearchIcon,
   StarIcon,
   TrashIcon,
+  VideoIcon,
   XIcon,
 } from "../common/Icons";
 import { DeleteDialog, EditDialog, RotateDialog } from "../modals/MuseManage";
@@ -53,27 +56,6 @@ function truncateUuid(uuid: string): string {
   return `${uuid.slice(0, 8)}…${uuid.slice(-4)}`;
 }
 
-type PipeTone = "done" | "busy" | "wait" | "bad" | "muted";
-
-function PipeNode({
-  label,
-  tone,
-  checked,
-}: {
-  label: string;
-  tone: PipeTone;
-  checked?: boolean;
-}) {
-  return (
-    <span className={`pipe-step tone-${tone}`}>
-      <span className="pipe-node" aria-hidden="true">
-        {checked ? <CheckIcon size={10} /> : <span className="pipe-dot" />}
-      </span>
-      <span className="pipe-label">{label}</span>
-    </span>
-  );
-}
-
 export function AgentsAdminView(props: {
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
@@ -81,6 +63,7 @@ export function AgentsAdminView(props: {
   fleetSummary: Map<string, MuseFleetSummary>;
   onRefresh: () => void;
   onAddMuse: () => void;
+  onOpenMuseGuide?: (muse: Muse) => void;
   onAddOpenAI?: () => void;
   onOpenMuseRoom: (recipient: string) => void;
   onMuseUpdated: (
@@ -509,25 +492,6 @@ export function AgentsAdminView(props: {
                     const pCount = projectCounts.get(`muse:${m.recipient}`) ?? 0;
                     const conn = museConnectionInfo(m, lang);
 
-                    const setupTone: PipeTone = conn.setupDone ? "done" : "wait";
-                    const connTone: PipeTone = conn.connected
-                      ? "done"
-                      : conn.state === "reconnecting"
-                        ? "wait"
-                        : conn.state === "offline"
-                          ? "bad"
-                          : "muted";
-                    const liveTone: PipeTone =
-                      conn.state === "live"
-                        ? "done"
-                        : conn.state === "standby"
-                          ? "busy"
-                          : conn.state === "reconnecting"
-                            ? "wait"
-                            : conn.state === "offline"
-                              ? "bad"
-                              : "muted";
-
                     const edgeTone =
                       conn.state === "live"
                         ? "ok"
@@ -562,57 +526,41 @@ export function AgentsAdminView(props: {
                               <strong className="fleet-name" title={m.name}>
                                 {m.name}
                               </strong>
-                              <div className="agent-sub-tags">
-                                <span className="agent-kind-tag muse">Muse Relay</span>
-                                {m.relay_version && (
-                                  <span
-                                    className="agent-version-tag"
-                                    title={m.version_checked_at ? fmtTime(m.version_checked_at, lang) : undefined}
-                                  >
-                                    {`v${m.relay_version}${m.patch_seq != null ? ` #${m.patch_seq}` : ""}`}
-                                  </span>
-                                )}
-                                {activeCount > 0 && (
+                              {activeCount > 0 && (
+                                <div className="agent-sub-tags">
                                   <span className="agent-job-pill">
                                     {t("ov.runningJobs", { count: activeCount })}
                                   </span>
-                                )}
-                              </div>
+                                </div>
+                              )}
                             </div>
                           </div>
-                          <Chip state={conn.chipClass} label={conn.shortLabel} />
-                        </div>
-
-                        {/* Compact 3-step horizontal pipeline */}
-                        <div
-                          className="muse-pipeline"
-                          role="group"
-                          aria-label={`${m.name}: ${conn.label}`}
-                          title={conn.detail}
-                        >
-                          <PipeNode
-                            label={t("agents.pipeSetup")}
-                            tone={setupTone}
-                            checked={conn.setupDone}
-                          />
-                          <span
-                            className={`pipe-line${conn.setupDone ? " filled" : ""}`}
-                            aria-hidden="true"
-                          />
-                          <PipeNode
-                            label={t("agents.pipeConnected")}
-                            tone={connTone}
-                            checked={conn.connected}
-                          />
-                          <span
-                            className={`pipe-line${conn.connected ? " filled" : ""}`}
-                            aria-hidden="true"
-                          />
-                          <PipeNode
-                            label={t("agents.pipeLive")}
-                            tone={liveTone}
-                            checked={conn.state === "live"}
-                          />
+                          <div className="muse-head-right">
+                            <div className="muse-routing-icons" aria-label={t("mm.capsLabel")}>
+                              <span
+                                className={`routing-icon-badge cap-chat${m.cap_chat ? "" : " is-off"}`}
+                                title={`${t("composer.tabChat")}: ${m.cap_chat ? "ON" : "OFF"}`}
+                                aria-label={`${t("composer.tabChat")}: ${m.cap_chat ? "ON" : "OFF"}`}
+                              >
+                                <MessageIcon size={12} />
+                              </span>
+                              <span
+                                className={`routing-icon-badge cap-image${m.cap_image ? "" : " is-off"}`}
+                                title={`${t("composer.tabImage")}: ${m.cap_image ? "ON" : "OFF"}`}
+                                aria-label={`${t("composer.tabImage")}: ${m.cap_image ? "ON" : "OFF"}`}
+                              >
+                                <ImageIcon size={12} />
+                              </span>
+                              <span
+                                className={`routing-icon-badge cap-video${m.cap_video ? "" : " is-off"}`}
+                                title={`${t("composer.tabVideo")}: ${m.cap_video ? "ON" : "OFF"}`}
+                                aria-label={`${t("composer.tabVideo")}: ${m.cap_video ? "ON" : "OFF"}`}
+                              >
+                                <VideoIcon size={12} />
+                              </span>
+                            </div>
+                            <Chip state={conn.chipClass} label={conn.shortLabel} />
+                          </div>
                         </div>
 
                         {!conn.setupDone && (
@@ -621,10 +569,16 @@ export function AgentsAdminView(props: {
                             <button
                               type="button"
                               className="btn-ghost btn-sm agent-setup-btn"
-                              onClick={() => setMuseAction({ muse: m, kind: "rotate" })}
+                              onClick={() => {
+                                if (props.onOpenMuseGuide) {
+                                  props.onOpenMuseGuide(m);
+                                } else {
+                                  setMuseAction({ muse: m, kind: "rotate" });
+                                }
+                              }}
                             >
-                              <KeyIcon size={12} />
-                              <span>{t("agents.getToken")}</span>
+                              <FileTextIcon size={12} />
+                              <span>{t("agents.openGuide")}</span>
                             </button>
                           </div>
                         )}
@@ -668,13 +622,32 @@ export function AgentsAdminView(props: {
 
                             <div className="agent-meta-pair">
                               <span className="agent-meta-k">{t("agents.metaVersion")}</span>
-                              <span
-                                className="agent-meta-v"
-                                title={m.relay_code_sha256 ? `sha256: ${m.relay_code_sha256}` : undefined}
-                              >
-                                {m.relay_version
-                                  ? `v${m.relay_version}${m.patch_seq != null ? ` (seq ${m.patch_seq})` : ""}`
-                                  : t("version.unknown")}
+                              <span className="agent-meta-copy-wrap">
+                                <span
+                                  className="agent-meta-v"
+                                  title={m.relay_code_sha256 ? `sha256: ${m.relay_code_sha256}` : undefined}
+                                >
+                                  {m.relay_version
+                                    ? `v${m.relay_version}${m.patch_seq != null ? ` (seq ${m.patch_seq})` : ""}`
+                                    : t("version.unknown")}
+                                </span>
+                                <button
+                                  type="button"
+                                  className={`btn-quiet btn-icon-copy agent-inline-refresh${versionBusy ? " is-busy" : ""}`}
+                                  disabled={Boolean(versionBusy)}
+                                  aria-busy={Boolean(versionBusy)}
+                                  onClick={() => void requestCommand(m.recipient, "version")}
+                                  title={
+                                    versionBusy === "processing"
+                                      ? t("version.processing")
+                                      : versionBusy
+                                        ? t("version.lockedHint")
+                                        : t("version.check")
+                                  }
+                                  aria-label={`${t("version.check")} — ${m.name}`}
+                                >
+                                  <RefreshIcon size={12} />
+                                </button>
                               </span>
                             </div>
                           </div>
@@ -692,52 +665,27 @@ export function AgentsAdminView(props: {
                           )}
                         </div>
 
-                        {/* v9 AI usage quota ("hạn mức") + manual /usage & /version probes */}
+                        {/* v9 AI usage quota ("hạn mức") with inline icon refresh */}
                         <div className="agent-usage-row">
                           <div className="agent-usage-head">
                             <span className="agent-usage-title">{t("usage.title")}</span>
-                            <div className="agent-probe-actions">
-                              <button
-                                type="button"
-                                className={`btn-ghost btn-sm agent-probe-btn${versionBusy ? " is-busy" : ""}`}
-                                disabled={Boolean(versionBusy)}
-                                aria-busy={Boolean(versionBusy)}
-                                onClick={() => void requestCommand(m.recipient, "version")}
-                                title={versionBusy ? t("version.lockedHint") : t("version.check")}
-                                aria-label={`${t("version.check")} — ${m.name}`}
-                              >
-                                {versionBusy && <span className="probe-dot" aria-hidden="true" />}
-                                <span>
-                                  {versionBusy === "processing"
-                                    ? t("version.processing")
-                                    : versionBusy
-                                      ? t("version.pending")
-                                      : t("version.check")}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                className={`btn-ghost btn-sm agent-probe-btn${usageBusy ? " is-busy" : ""}`}
-                                disabled={Boolean(usageBusy)}
-                                aria-busy={Boolean(usageBusy)}
-                                onClick={() => void requestCommand(m.recipient, "usage")}
-                                title={usageBusy ? t("usage.lockedHint") : t("usage.send")}
-                                aria-label={`${t("usage.send")} — ${m.name}`}
-                              >
-                                {usageBusy ? (
-                                  <span className="probe-dot" aria-hidden="true" />
-                                ) : (
-                                  <ActivityIcon size={13} />
-                                )}
-                                <span>
-                                  {usageBusy === "processing"
-                                    ? t("usage.processing")
-                                    : usageBusy
-                                      ? t("usage.pending")
-                                      : t("usage.send")}
-                                </span>
-                              </button>
-                            </div>
+                            <button
+                              type="button"
+                              className={`btn-quiet btn-icon-copy agent-inline-refresh${usageBusy ? " is-busy" : ""}`}
+                              disabled={Boolean(usageBusy)}
+                              aria-busy={Boolean(usageBusy)}
+                              onClick={() => void requestCommand(m.recipient, "usage")}
+                              title={
+                                usageBusy === "processing"
+                                  ? t("usage.processing")
+                                  : usageBusy
+                                    ? t("usage.lockedHint")
+                                    : t("usage.send")
+                              }
+                              aria-label={`${t("usage.send")} — ${m.name}`}
+                            >
+                              <RefreshIcon size={13} />
+                            </button>
                           </div>
                           <UsageBar
                             report={usageReports.get(m.recipient.toLowerCase()) ?? null}

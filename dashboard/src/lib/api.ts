@@ -157,8 +157,17 @@ async function deleteProjectAgentByRef(
 }
 
 export async function deleteMuse(recipient: string): Promise<string | null> {
-  // Group & project memberships first so no group/project keeps a dangling
-  // member, then the registry row — deleting it revokes claim rights immediately.
+  const { error: apiErr } = await gatewayRequest(
+    `/api/agents/muses/${encodeURIComponent(recipient)}`,
+    { method: "DELETE" },
+  );
+  if (!apiErr) return null;
+  if (apiErr !== "not_found" && apiErr !== "service_role_missing") {
+    return apiErr;
+  }
+
+  // Fallback for static dashboard without backend service role: clean up
+  // relational Supabase rows directly under the owner RLS policies.
   const { error: me } = await db
     .from("relay_group_members")
     .delete()
@@ -167,6 +176,9 @@ export async function deleteMuse(recipient: string): Promise<string | null> {
 
   const paErr = await deleteProjectAgentByRef("muse", recipient);
   if (paErr) return paErr;
+
+  await db.from("relay_messages").delete().eq("recipient", recipient);
+  await db.from("relay_patches").delete().eq("recipient", recipient);
 
   const { error } = await db
     .from("relay_muses")
@@ -1182,8 +1194,19 @@ export async function updateOpenAIAgent(
 }
 
 export async function deleteOpenAIAgent(id: string): Promise<string | null> {
+  const { error: apiErr } = await gatewayRequest(
+    `/api/agents/openai/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+  if (!apiErr) return null;
+  if (apiErr !== "not_found" && apiErr !== "service_role_missing") {
+    return apiErr;
+  }
+
   const paErr = await deleteProjectAgentByRef("openai", id);
   if (paErr) return paErr;
+
+  await db.from("relay_openai_messages").delete().eq("agent_ref", id);
 
   const { error } = await db
     .from("relay_agents_openai")
@@ -2522,4 +2545,21 @@ export async function retryMigrationPatch(input: {
     errors: Array.isArray(payload?.errors) ? (payload.errors as string[]) : [],
     error: null,
   };
+}
+
+export async function deleteMigration(
+  id: string,
+): Promise<{ error: string | null }> {
+  const { error } = await gatewayRequest(
+    `/api/patches/migrations/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+  return { error };
+}
+
+export async function clearAllMigrations(): Promise<{ error: string | null }> {
+  const { error } = await gatewayRequest("/api/patches/migrations", {
+    method: "DELETE",
+  });
+  return { error };
 }

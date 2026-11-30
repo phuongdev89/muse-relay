@@ -373,3 +373,51 @@ export function startMaintenance(): void {
   setTimeout(() => void run("boot"), 5_000).unref();
   setInterval(() => void run("nightly"), 24 * 3_600_000).unref();
 }
+
+/**
+ * Deletes/detaches local SQLite records referencing a deleted Muse recipient
+ * (tool runs and tool project member lists).
+ */
+export function cleanupMuseLocalData(ownerId: string, recipient: string): void {
+  const normRec = recipient.trim().toLowerCase();
+  const nowIso = new Date().toISOString();
+  const tx = db.transaction(() => {
+    db.prepare(
+      "DELETE FROM relay_tool_runs WHERE owner_id = ? AND LOWER(recipient) = ?",
+    ).run(ownerId, normRec);
+
+    const projects = db
+      .prepare("SELECT id, muse_recipients_json FROM relay_tool_projects WHERE owner_id = ?")
+      .all(ownerId) as Array<{ id: string; muse_recipients_json: string }>;
+    const upd = db.prepare(
+      "UPDATE relay_tool_projects SET muse_recipients_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?",
+    );
+    for (const p of projects) {
+      let list: unknown;
+      try {
+        list = JSON.parse(p.muse_recipients_json);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(list)) continue;
+      const filtered = list.filter(
+        (item) => typeof item !== "string" || item.trim().toLowerCase() !== normRec,
+      );
+      if (filtered.length !== list.length) {
+        upd.run(JSON.stringify(filtered), nowIso, p.id, ownerId);
+      }
+    }
+  });
+  tx();
+}
+
+/**
+ * Detaches local SQLite tool projects referencing a deleted OpenAI agent id.
+ */
+export function cleanupOpenAIAgentLocalData(ownerId: string, agentId: string): void {
+  const normId = agentId.trim().toLowerCase();
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    "UPDATE relay_tool_projects SET openai_agent_id = '', updated_at = ? WHERE owner_id = ? AND LOWER(openai_agent_id) = ?",
+  ).run(nowIso, ownerId, normId);
+}

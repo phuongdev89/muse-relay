@@ -78,6 +78,15 @@ export function UsageBar(props: {
     );
   }
 
+  const hasAdditional =
+    report.additionalTokensRemaining.trim() !== "" ||
+    report.additionalTokensUsedPercent > 0;
+  const additionalUsed = clampPercent(report.additionalTokensUsedPercent);
+  const additionalRemainingText = report.additionalTokensRemaining.trim()
+    ? normalizeTokensRemaining(report.additionalTokensRemaining)
+    : "—";
+  const additionalTone = usageTone(report.additionalTokensUsedPercent);
+
   return (
     <div className="usage-bar" role="group" aria-label={t("usage.title")}>
       {/* Row 1 — plan badge gets its own row so any badge length can never
@@ -94,23 +103,27 @@ export function UsageBar(props: {
           {t("usage.remainingValue", { remaining })}
         </span>
       </div>
-      {/* Row 3 — detail slots: reset time · additional tokens · checked age. */}
-      <div className="usage-meta">
-        {report.weeklyResetAt && (
-          <span>{t("usage.resetAt", { time: fmtTime(report.weeklyResetAt, lang) })}</span>
-        )}
-        {report.additionalTokensRemaining.trim() !== "" && (
-          <span>
-            {t("usage.additional", {
-              remaining: normalizeTokensRemaining(report.additionalTokensRemaining),
-              used: report.additionalTokensUsedPercent,
-            })}
+      {/* Row 3 — additional tokens meter: progress track + actual remaining number (no %). */}
+      {hasAdditional && (
+        <div className="usage-meter usage-meter-extra">
+          <span className="usage-extra-label">{t("usage.additionalLabel")}</span>
+          <Track used={additionalUsed} tone={additionalTone} />
+          <span className="usage-meter-remaining">
+            {t("usage.additionalRemaining", { remaining: additionalRemainingText })}
           </span>
-        )}
-        {report.checkedAt && (
-          <span>{t("usage.checkedAgo", { age: fmtRelativeAge(report.checkedAt, lang) })}</span>
-        )}
-      </div>
+        </div>
+      )}
+      {/* Row 4 — detail slots: reset time · checked age. */}
+      {(report.weeklyResetAt || report.checkedAt) && (
+        <div className="usage-meta">
+          {report.weeklyResetAt && (
+            <span>{t("usage.resetAt", { time: fmtTime(report.weeklyResetAt, lang) })}</span>
+          )}
+          {report.checkedAt && (
+            <span>{t("usage.checkedAgo", { age: fmtRelativeAge(report.checkedAt, lang) })}</span>
+          )}
+        </div>
+      )}
     </div>
   );
 }

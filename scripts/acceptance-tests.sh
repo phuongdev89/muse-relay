@@ -1211,16 +1211,14 @@ m = {
     "version_seq": int(seq),
     "semver": ver,
     "direction": dir_,
+    "target_patch_seq": int(tseq) if tseq else None,
+    "target_semver": tver if tver else None,
     "issued_at": now.isoformat(),
     "expires_at": (now + datetime.timedelta(hours=4)).isoformat(),
     "nonce": f"nonce_{uuid.uuid4().hex[:16]}",
     "operations": json.loads(ops_json) if ops_json else [{"type": "run_test", "suite": "smoke"}],
     "artifact_sha256": None,
 }
-if tseq:
-    m["target_patch_seq"] = int(tseq)
-if tver:
-    m["target_semver"] = tver
 with open(raw_path, "w", encoding="utf-8") as f:
     json.dump(m, f)
 PYEOF

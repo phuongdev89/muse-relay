@@ -19,6 +19,7 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   CopyIcon,
+  FileTextIcon,
   KeyIcon,
   PanelRightIcon,
   PlusIcon,
@@ -63,6 +64,7 @@ export function ConsoleView(props: {
   onSwitchTab: (tab: ConsoleTab) => void;
   onRefresh: () => void;
   onAddMuse: () => void;
+  onOpenMuseGuide?: (muse: Muse) => void;
   onOpenMuseRoom: (recipient: string) => void;
   onMuseUpdated: (
     recipient: string,
@@ -82,6 +84,8 @@ export function ConsoleView(props: {
   const { t } = useLang();
   const { tab, onSwitchTab, inspectorOpen, onToggleInspector, ...restProps } = props;
   const [oaiCreateOpen, setOaiCreateOpen] = useState(false);
+  const [keysCreateOpen, setKeysCreateOpen] = useState(false);
+  const [keysRefreshTick, setKeysRefreshTick] = useState(0);
   const head = TAB_HEAD[tab];
 
   return (
@@ -95,7 +99,7 @@ export function ConsoleView(props: {
               : t(head.subKey)}
           </span>
         </div>
-        {(tab === "agents" || tab === "migrations") && (
+        {(tab === "agents" || tab === "migrations" || tab === "keys" || tab === "docs") && (
           <>
             <span className="grow" />
             <div className="pane-head-actions">
@@ -132,7 +136,7 @@ export function ConsoleView(props: {
                     <span className="hide-xs">{t("common.refresh")}</span>
                   </button>
                 </>
-              ) : (
+              ) : tab === "migrations" ? (
                 <button
                   type="button"
                   className="btn-ghost"
@@ -141,18 +145,58 @@ export function ConsoleView(props: {
                   <ChevronLeftIcon size={14} />
                   <span>{t("mig.backToAgents")}</span>
                 </button>
+              ) : tab === "keys" ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => onSwitchTab("docs")}
+                  >
+                    <FileTextIcon size={14} />
+                    <span>{t("mc.tabDocs")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setKeysCreateOpen(true)}
+                  >
+                    <PlusIcon size={14} />
+                    <span>{t("keys.newBtn")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => setKeysRefreshTick((n) => n + 1)}
+                    title={t("common.refresh")}
+                    aria-label={t("common.refresh")}
+                  >
+                    <RefreshIcon size={14} />
+                    <span className="hide-xs">{t("common.refresh")}</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => onSwitchTab("keys")}
+                >
+                  <ChevronLeftIcon size={14} />
+                  <span>{t("keys.backToKeys")}</span>
+                </button>
               )}
-              <button
-                type="button"
-                className={`btn-ghost btn-inspector-toggle${inspectorOpen ? " active" : ""}`}
-                onClick={onToggleInspector}
-                aria-pressed={inspectorOpen}
-                title={t("common.toggleInspector")}
-                aria-label={t("common.toggleInspector")}
-              >
-                <PanelRightIcon size={15} />
-                <span className="hide-xs">{t("common.details")}</span>
-              </button>
+              {(tab === "agents" || tab === "migrations") && (
+                <button
+                  type="button"
+                  className={`btn-ghost btn-inspector-toggle${inspectorOpen ? " active" : ""}`}
+                  onClick={onToggleInspector}
+                  aria-pressed={inspectorOpen}
+                  title={t("common.toggleInspector")}
+                  aria-label={t("common.toggleInspector")}
+                >
+                  <PanelRightIcon size={15} />
+                  <span className="hide-xs">{t("common.details")}</span>
+                </button>
+              )}
             </div>
           </>
         )}
@@ -175,7 +219,12 @@ export function ConsoleView(props: {
       )}
       {tab === "keys" && (
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabKeys")}>
-          <ApiKeysTab />
+          <ApiKeysTab
+            createOpen={keysCreateOpen}
+            onOpenCreate={() => setKeysCreateOpen(true)}
+            onCloseCreate={() => setKeysCreateOpen(false)}
+            refreshTick={keysRefreshTick}
+          />
         </div>
       )}
       {tab === "docs" && (
@@ -479,12 +528,16 @@ const KEY_CHIP: Record<KeyStatus, { state: string; labelKey: I18nKey }> = {
   expired: { state: "expired", labelKey: "keys.statusExpired" },
 };
 
-function ApiKeysTab() {
+function ApiKeysTab(props: {
+  createOpen: boolean;
+  onOpenCreate: () => void;
+  onCloseCreate: () => void;
+  refreshTick: number;
+}) {
   const { lang, t } = useLang();
   const [keys, setKeys] = useState<ApiKeyRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [createOpen, setCreateOpen] = useState(false);
   const [createdKey, setCreatedKey] = useState<CreatedApiKey | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<ApiKeyRow | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
@@ -505,7 +558,7 @@ function ApiKeysTab() {
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, props.refreshTick]);
 
   async function confirmRevoke(row: ApiKeyRow) {
     if (busy) return;
@@ -523,18 +576,6 @@ function ApiKeysTab() {
 
   return (
     <div className="overview-scroll">
-      <div className="pane-actions keys-toolbar">
-        <button type="button" className="btn-ghost btn-sm" onClick={() => void load()}>
-          <RefreshIcon size={14} />
-          <span className="hide-xs">{t("common.refresh")}</span>
-        </button>
-        <span className="grow" />
-        <button type="button" className="btn" onClick={() => setCreateOpen(true)}>
-          <PlusIcon size={14} />
-          <span>{t("keys.newBtn")}</span>
-        </button>
-      </div>
-
       {error && (
         <div className="banner-error" role="alert">
           <span>{t("keys.loadErr", { err: error })}</span>
@@ -556,7 +597,7 @@ function ApiKeysTab() {
       ) : !error && keys.length === 0 ? (
         <div className="ov-empty-card">
           <p>{t("keys.empty")}</p>
-          <button type="button" className="btn" onClick={() => setCreateOpen(true)}>
+          <button type="button" className="btn" onClick={props.onOpenCreate}>
             <PlusIcon size={15} />
             <span>{t("keys.newBtn")}</span>
           </button>
@@ -661,11 +702,11 @@ function ApiKeysTab() {
         )
       )}
 
-      {createOpen && (
+      {props.createOpen && (
         <CreateKeyModal
-          onClose={() => setCreateOpen(false)}
+          onClose={props.onCloseCreate}
           onCreated={(key) => {
-            setCreateOpen(false);
+            props.onCloseCreate();
             setCreatedKey(key);
             void load();
           }}

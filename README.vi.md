@@ -151,7 +151,7 @@ Trình duyệt (React 18 + Vite 6 + TypeScript SPA — dashboard/)
   - **Wizard Thêm Muse 3 bước (`AddMuseWizard.tsx`)**:
     1. **Danh tính & Khả năng**: Nhập Tên, Email sở hữu Muse (tự sinh `/<email>/`) và tích chọn routing (`chat`, `image`, `video`).
     2. **Hướng dẫn tạo & chia sẻ Dropbox**: Copy nhanh tên thư mục (`<email>`), đường dẫn đầy đủ (`/<email>/`), email Owner nhận share, quyền chia sẻ `Can edit` và các OAuth scopes (`files.metadata.read`, `files.content.read`, `files.content.write`).
-    3. **Hướng dẫn kết nối chuẩn & Token**: Khung hướng dẫn đặt ở trên cùng (`RELAY_VERSION="1.1.1"`, header `X-Relay-Version` / `X-Patch-Seq`, JSON chuẩn `/version`, `PATCH_OWNER_PUBLIC_KEY` lấy từ `/api/config`, dùng chung `x-relay-token` cho kênh vá) kèm nút **Copy hướng dẫn** và **Tải xuống (.md)**, cùng khung **`RELAY_TOKEN`** (`TokenPanel`) hiển thị 1 lần ở bên dưới (khóa đóng bằng Escape/click nền ở Bước 3 để tránh mất token).
+    3. **Hướng dẫn kết nối chuẩn & Token**: Khung hướng dẫn đặt ở trên cùng (`RELAY_VERSION="1.1.1"`, header `X-Relay-Version` / `X-Patch-Seq`, JSON chuẩn `/version`, `PATCH_PUBLIC_KEY` lấy từ `/api/config`, dùng chung `x-relay-token` cho kênh vá) kèm nút **Copy hướng dẫn** và **Tải xuống (.md)**, cùng khung **`RELAY_TOKEN`** (`TokenPanel`) hiển thị 1 lần ở bên dưới (khóa đóng bằng Escape/click nền ở Bước 3 để tránh mất token).
   - **OpenAI-Compatible Agents**: Thêm/sửa endpoint `/chat/completions` và test kết nối/độ trễ trực tiếp từ server.
   - **Kiểm tra nhanh Muse**: Gửi lệnh `/usage` (thanh hạn mức AI + vòng tròn quota ở sidebar) và `/version` (semver, `patch_seq`, `code_sha256`) ngay trên card Muse hoặc gõ trực tiếp `/usage` / `/version` trong kênh chat 1:1.
 - **API Keys**: Tạo, xem/copy, thu hồi (revoke) và xóa key `sk-relay-...`.
@@ -170,7 +170,7 @@ Trình duyệt (React 18 + Vite 6 + TypeScript SPA — dashboard/)
 
 ## Kênh vá bảo trì Ed25519 & `scripts/sign-patch.py`
 
-Mọi Muse xác thực vào kênh vá bảo trì (`claim_patch` / `submit_patch_result`) bằng chính **`RELAY_TOKEN`** (`x-relay-token`, không cần cấp `PATCH_TOKEN` riêng cho từng Muse) và xác minh chữ ký mọi manifest bằng khóa công khai Ed25519 dùng chung **`PATCH_OWNER_PUBLIC_KEY`** (`PATCH_PUBLIC_KEY`).
+Mọi Muse xác thực vào kênh vá bảo trì (`claim_patch` / `submit_patch_result`) bằng chính **`RELAY_TOKEN`** (`x-relay-token`, không cần cấp `PATCH_TOKEN` riêng cho từng Muse) và xác minh chữ ký mọi manifest bằng khóa công khai Ed25519 dùng chung **`PATCH_PUBLIC_KEY`**.
 
 [`scripts/sign-patch.py`](scripts/sign-patch.py) quản lý cặp khóa Ed25519 trong `.env` (`PATCH_PUBLIC_KEY` và `PATCH_PRIVATE_KEY`) và đảm bảo tuần tự hóa JSON chuẩn (sắp xếp khóa đệ quy, không khoảng trắng thừa, chỉ chấp nhận số nguyên) khớp từng byte với [`supabase/functions/_shared/patch.ts`](supabase/functions/_shared/patch.ts):
 
@@ -188,7 +188,7 @@ python scripts/sign-patch.py sign --manifest path/to/manifest.json [--out signed
 python scripts/sign-patch.py verify --manifest path/to/manifest.json --signature "<base64>"
 ```
 
-Mỗi lệnh `keygen`, `public` và `sign` đều in ra sẵn **Muse Public Key Update Prompt** (`PATCH_OWNER_PUBLIC_KEY=<base64>`) để gửi cho các Muse cập nhật Secure Vault khi khởi tạo hoặc xoay vòng khóa.
+Mỗi lệnh `keygen`, `public` và `sign` đều in ra sẵn **Muse Public Key Update Prompt** (`PATCH_PUBLIC_KEY=<base64>`) để gửi cho các Muse cập nhật Secure Vault khi khởi tạo hoặc xoay vòng khóa.
 
 ---
 

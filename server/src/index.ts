@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
+import { mountAgents } from "./agents.js";
 import { mountApiKeys } from "./apikeys.js";
 import { requireOwnerAuth } from "./auth.js";
 import { mountGateway } from "./gateway.js";
@@ -74,6 +75,7 @@ app.post(
 app.post("/api/openai/test", requireOwnerAuth, jsonParser, handleOpenAITest);
 app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
 mountTools(app);
+mountAgents(app);
 mountPatches(app);
 
 // API key management (/api/keys, /api/usage/*) and the OpenAI-compatible /v1

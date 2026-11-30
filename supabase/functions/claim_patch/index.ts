@@ -1,6 +1,7 @@
 import { adminClient, allowedOwnerId, corsHeaders, jsonResponse } from "../_shared/relay.ts";
 import {
   PATCH_BUCKET,
+  isVersionAlreadySatisfied,
   resolvePatchMuse,
   validatePatchManifest,
   verifyPatchSignature,
@@ -223,6 +224,40 @@ Deno.serve(async (req: Request) => {
           .maybeSingle();
         if (markedInvalid) {
           await recordPatchFailure(admin, candidate, "invalid_signature_or_manifest");
+        }
+        continue;
+      }
+
+      if (
+        isVersionAlreadySatisfied(
+          candidate.direction,
+          candidate.semver,
+          candidate.target_semver,
+          muse.relayVersion,
+        )
+      ) {
+        const { data: markedSkipped } = await admin
+          .from("relay_patches")
+          .update({ status: "applied", completed_at: nowIso })
+          .eq("id", candidate.id)
+          .eq("status", "pending")
+          .select("id")
+          .maybeSingle();
+        if (markedSkipped) {
+          const { error: skipResultErr } = await admin.from("relay_patch_results").insert({
+            patch_id: candidate.id,
+            owner_id: candidate.owner_id,
+            status: "applied",
+            result: {
+              skipped: true,
+              reason: "already_at_version",
+              semver: muse.relayVersion,
+            },
+            error: null,
+          });
+          if (skipResultErr && skipResultErr.code !== "23505") {
+            console.error("Failed to record skipped patch result:", skipResultErr.message);
+          }
         }
         continue;
       }

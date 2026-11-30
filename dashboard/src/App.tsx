@@ -141,7 +141,10 @@ export default function App() {
     new Map(),
   );
 
-  const [showMuseWizard, setShowMuseWizard] = useState(false);
+  const [museWizard, setMuseWizard] = useState<{
+    open: boolean;
+    muse: Muse | null;
+  }>({ open: false, muse: null });
   const [projectWizard, setProjectWizard] = useState<{
     open: boolean;
     project: Project | null;
@@ -635,7 +638,8 @@ export default function App() {
                   void loadProjectAgents();
                   void loadFleet();
                 }}
-                onAddMuse={() => setShowMuseWizard(true)}
+                onAddMuse={() => setMuseWizard({ open: true, muse: null })}
+                onOpenMuseGuide={(muse) => setMuseWizard({ open: true, muse })}
                 onOpenMuseRoom={(recipient) => switchRoom({ kind: "muse", recipient })}
                 onMuseUpdated={onMuseUpdated}
                 onMuseRotated={() => void loadMuses()}
@@ -715,7 +719,7 @@ export default function App() {
                   switchRoom({ kind: "conversation", projectId, conversationId })
                 }
                 conversations={conversations}
-                onAddMuse={() => setShowMuseWizard(true)}
+                onAddMuse={() => setMuseWizard({ open: true, muse: null })}
               />
             )}
           </main>
@@ -785,11 +789,13 @@ export default function App() {
         />
       )}
 
-      {showMuseWizard && (
+      {museWizard.open && (
         <AddMuseWizard
           ownerEmail={ownerEmail}
-          onClose={() => setShowMuseWizard(false)}
+          initialMuse={museWizard.muse}
+          onClose={() => setMuseWizard({ open: false, muse: null })}
           onCreated={onMuseCreated}
+          onTokenRotated={() => void loadMuses()}
         />
       )}
       {projectWizard.open && (

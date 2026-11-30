@@ -151,7 +151,7 @@ Browser (React 18 + Vite 6 + TypeScript SPA — dashboard/)
   - **3-Step Add Muse Wizard (`AddMuseWizard.tsx`)**:
     1. **Identity & Capabilities**: Name, Muse owner email (auto-derives `/<email>/`), and routing capabilities (`chat`, `image`, `video`).
     2. **Dropbox Shared Folder Guide**: One-click copy for folder name (`<email>`), full root (`/<email>/`), owner share target, `Can edit` share permission, and Dropbox OAuth scopes (`files.metadata.read`, `files.content.read`, `files.content.write`).
-    3. **Canonical Onboarding Instructions & Token**: Top-mounted instruction prompt (`RELAY_VERSION="1.1.1"`, `X-Relay-Version` / `X-Patch-Seq`, `/version` JSON contract, `PATCH_OWNER_PUBLIC_KEY` from `/api/config`, unified `x-relay-token` patch auth) with **Copy** and **Download `.md`**, plus the one-time **`RELAY_TOKEN`** `TokenPanel` at the bottom (modal stays non-dismissable via Escape/backdrop in Step 3).
+    3. **Canonical Onboarding Instructions & Token**: Top-mounted instruction prompt (`RELAY_VERSION="1.1.1"`, `X-Relay-Version` / `X-Patch-Seq`, `/version` JSON contract, `PATCH_PUBLIC_KEY` from `/api/config`, unified `x-relay-token` patch auth) with **Copy** and **Download `.md`**, plus the one-time **`RELAY_TOKEN`** `TokenPanel` at the bottom (modal stays non-dismissable via Escape/backdrop in Step 3).
   - **OpenAI-Compatible Agents**: Add/edit `/chat/completions` endpoints and run live latency/connection probes.
   - **Muse Probes**: Trigger `/usage` (AI quota bar + sidebar progress ring) and `/version` (semver, `patch_seq`, `code_sha256`) directly from Muse cards or `/usage` / `/version` in 1:1 chat.
 - **API Keys**: Create, view/copy, revoke, and delete `sk-relay-...` keys.
@@ -170,7 +170,7 @@ Browser (React 18 + Vite 6 + TypeScript SPA — dashboard/)
 
 ## Ed25519 Maintenance Patch Channel & `scripts/sign-patch.py`
 
-All Muses authenticate to the maintenance patch channel (`claim_patch` / `submit_patch_result`) using their existing **`RELAY_TOKEN`** (`x-relay-token`, no separate per-Muse `PATCH_TOKEN` required) and verify every manifest signature using the shared Ed25519 **`PATCH_OWNER_PUBLIC_KEY`** (`PATCH_PUBLIC_KEY`).
+All Muses authenticate to the maintenance patch channel (`claim_patch` / `submit_patch_result`) using their existing **`RELAY_TOKEN`** (`x-relay-token`, no separate per-Muse `PATCH_TOKEN` required) and verify every manifest signature using the shared Ed25519 **`PATCH_PUBLIC_KEY`**.
 
 [`scripts/sign-patch.py`](scripts/sign-patch.py) manages `.env`-backed Ed25519 keys (`PATCH_PUBLIC_KEY` and `PATCH_PRIVATE_KEY`) and enforces canonical sorted-key, integer-only JSON serialization matching [`supabase/functions/_shared/patch.ts`](supabase/functions/_shared/patch.ts) byte-for-byte:
 
@@ -188,7 +188,7 @@ python scripts/sign-patch.py sign --manifest path/to/manifest.json [--out signed
 python scripts/sign-patch.py verify --manifest path/to/manifest.json --signature "<base64>"
 ```
 
-Each `keygen`, `public`, and `sign` run outputs a ready-to-send **Muse Public Key Update Prompt** (`PATCH_OWNER_PUBLIC_KEY=<base64>`) for updating existing Muses' Secure Vaults when keys are first provisioned or rotated.
+Each `keygen`, `public`, and `sign` run outputs a ready-to-send **Muse Public Key Update Prompt** (`PATCH_PUBLIC_KEY=<base64>`) for updating existing Muses' Secure Vaults when keys are first provisioned or rotated.
 
 ---
 

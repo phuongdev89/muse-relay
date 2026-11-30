@@ -219,15 +219,10 @@ function validateOperation(op: unknown, index: number): void {
   }
 
   if (type === "apply_prompt") {
-    rejectUnknownKeys(op, ["type", "prompt", "notes"]);
+    rejectUnknownKeys(op, ["type", "prompt"]);
     const prompt = op["prompt"];
     if (typeof prompt !== "string" || prompt.trim().length < 1 || prompt.length > 20_000) {
       throw new Error(`operations[${index}].prompt must be 1-20000 characters`);
-    }
-    if (op["notes"] !== undefined && op["notes"] !== null) {
-      if (typeof op["notes"] !== "string" || op["notes"].length > 500) {
-        throw new Error(`operations[${index}].notes must be a string of at most 500 characters`);
-      }
     }
     return;
   }
@@ -269,6 +264,34 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
+/**
+ * Returns true when a Muse's reported `relay_version` already satisfies the
+ * patch target (e.g. Muse is already at 1.1.1 for an upgrade to 1.1.1).
+ */
+export function isVersionAlreadySatisfied(
+  direction: PatchDirection,
+  semver: string,
+  targetSemver: string | null | undefined,
+  currentRelayVersion: string | null | undefined,
+): boolean {
+  const rawVer = typeof currentRelayVersion === "string" ? currentRelayVersion.trim() : "";
+  if (!rawVer || !SEMVER_RE.test(rawVer)) return false;
+
+  if (direction === "upgrade") {
+    return compareSemver(semver, rawVer) <= 0;
+  }
+  if (direction === "downgrade") {
+    return compareSemver(semver, rawVer) >= 0;
+  }
+  if (direction === "rollback") {
+    const target = typeof targetSemver === "string" && SEMVER_RE.test(targetSemver.trim())
+      ? targetSemver.trim()
+      : semver;
+    return compareSemver(target, rawVer) === 0;
+  }
+  return false;
+}
+
 export function validatePatchManifest(value: unknown): {
   manifest: PatchManifest;
   rawManifest: Record<string, unknown>;
@@ -276,7 +299,7 @@ export function validatePatchManifest(value: unknown): {
   if (!isRecord(value)) throw new Error("manifest must be an object");
   assertIntegersOnly(value);
 
-  rejectUnknownKeys(value, [
+  const manifestKeys = [
     "patch_id",
     "recipient_id",
     "version_seq",
@@ -289,7 +312,13 @@ export function validatePatchManifest(value: unknown): {
     "nonce",
     "operations",
     "artifact_sha256",
-  ]);
+  ] as const;
+  rejectUnknownKeys(value, manifestKeys);
+  for (const requiredKey of manifestKeys) {
+    if (!Object.prototype.hasOwnProperty.call(value, requiredKey)) {
+      throw new Error(`manifest is missing required field: ${requiredKey}`);
+    }
+  }
 
   const patchId = value["patch_id"];
   if (typeof patchId !== "string" || !UUID_RE.test(patchId)) {
@@ -404,9 +433,9 @@ export async function verifyPatchSignature(
   signatureBase64: string,
 ): Promise<boolean> {
   try {
-    const publicKeyBytes = base64ToBytes(requiredEnv("PATCH_OWNER_PUBLIC_KEY"));
+    const publicKeyBytes = base64ToBytes(requiredEnv("PATCH_PUBLIC_KEY"));
     if (publicKeyBytes.length !== 32) {
-      throw new Error("PATCH_OWNER_PUBLIC_KEY must be a raw 32-byte Ed25519 public key in base64");
+      throw new Error("PATCH_PUBLIC_KEY must be a raw 32-byte Ed25519 public key in base64");
     }
     const sigBytes = base64ToBytes(signatureBase64);
     if (sigBytes.length !== 64) return false;
@@ -427,7 +456,7 @@ export async function verifyPatchSignature(
     if (err instanceof Error && err.message.startsWith("Missing environment variable:")) {
       throw err;
     }
-    if (err instanceof Error && err.message.includes("PATCH_OWNER_PUBLIC_KEY")) {
+    if (err instanceof Error && err.message.includes("PATCH_PUBLIC_KEY")) {
       throw err;
     }
     return false;

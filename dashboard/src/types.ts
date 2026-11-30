@@ -221,9 +221,9 @@ export interface SpeakerContext {
  * submenu (no in-page tab bar). "dashboard" = usage charts home. */
 export type ConsoleTab = "dashboard" | "agents" | "migrations" | "keys" | "docs" | "logs";
 
-/** Sidebar submenu order (Dashboard | Agents | API Keys | API Docs | History).
- * Migrations lives under the Agents page header ("#/agents/migrations"). */
-export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "keys", "docs", "logs"];
+/** Sidebar submenu order (Dashboard | Agents | API Keys | History).
+ * Migrations lives under Agents header; API Docs lives inside API Keys. */
+export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "keys", "logs"];
 
 export type ActiveRoom =
   | { kind: "overview" }
@@ -364,6 +364,7 @@ export interface RelayMigration {
 export interface MigrationMuseStatus {
   recipient: string;
   name: string;
+  setup_done?: boolean;
   relay_version: string | null;
   patch_seq: number | null;
   has_patch_token: boolean;
@@ -379,7 +380,7 @@ export interface MigrationPatchRun {
   version_seq: number;
   semver: string;
   direction: PatchDirection;
-  status: "pending" | "processing" | "applied" | "failed";
+  status: "pending" | "processing" | "applied" | "skipped" | "failed";
   error: string | null;
   expires_at: string;
   claimed_at: string | null;
@@ -399,6 +400,8 @@ export interface MigrationOverview {
 export interface MigrationSyncSummary {
   queued: number;
   skippedNoToken: string[];
+  skippedNotSetup?: string[];
+  skippedAtVersion?: string[];
   failedBlocked: string[];
   errors: string[];
 }

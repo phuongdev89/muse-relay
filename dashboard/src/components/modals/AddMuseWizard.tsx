@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { createMuse, randomHex, sha256Hex } from "../../lib/api";
+import { createMuse, randomHex, rotateMuseToken, sha256Hex } from "../../lib/api";
 import { getConfig } from "../../lib/config";
 import { emailToRoot } from "../../lib/dropbox";
 import { useLang } from "../../lib/i18n";
@@ -8,11 +8,25 @@ import { db } from "../../lib/supabase";
 import { newUuid } from "../../lib/uuid";
 import type { Muse } from "../../types";
 import { CapsPicker, type MuseCaps } from "../common/CapsPicker";
-import { CopyIcon, DownloadIcon, FolderIcon, LockIcon, UsersIcon } from "../common/Icons";
+import {
+  CopyIcon,
+  DownloadIcon,
+  FolderIcon,
+  KeyIcon,
+  LockIcon,
+  UsersIcon,
+} from "../common/Icons";
 import { TokenPanel } from "../common/TokenPanel";
 import { copyText, ErrorMsg, Modal, toast } from "../common/ui";
 
 type WizardStep = 1 | 2 | 3;
+
+function deriveEmailFromMuse(muse: Muse | null | undefined): string {
+  if (!muse) return "";
+  if (muse.email_owner?.trim()) return muse.email_owner.trim().toLowerCase();
+  const stripped = muse.dropbox_root.replace(/^\/+|\/+$/g, "").trim();
+  return stripped;
+}
 
 function slugifyMuseName(name: string): string {
   const ascii = name
@@ -40,37 +54,48 @@ function downloadInstructionsFile(name: string, content: string): void {
 }
 
 /**
- * 3-step Add Muse onboarding wizard:
+ * 3-step Add Muse onboarding wizard (also supports reopening at Step 2 for an
+ * existing unclaimed Muse):
  *   1. Muse identity & capabilities (no DB write yet so user can go back)
  *   2. Dropbox shared-folder connection guide with one-click copy helpers
- *   3. Canonical onboarding instructions (Copy + Download .md) & one-time RELAY_TOKEN
+ *   3. Canonical onboarding instructions (Copy + Download .md) & RELAY_TOKEN
  */
 export function AddMuseWizard(props: {
   ownerEmail: string;
+  initialMuse?: Muse | null;
   onClose: () => void;
   onCreated: (muse: Muse) => void;
+  onTokenRotated?: () => void;
 }) {
   const { t } = useLang();
-  const [step, setStep] = useState<WizardStep>(1);
-  const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
+  const existingMuse = props.initialMuse ?? null;
+  const isReopen = Boolean(existingMuse);
+  const [step, setStep] = useState<WizardStep>(existingMuse ? 2 : 1);
+  const [name, setName] = useState(existingMuse?.name ?? "");
+  const [email, setEmail] = useState(() => deriveEmailFromMuse(existingMuse));
   const [caps, setCaps] = useState<MuseCaps>({
-    cap_chat: true,
-    cap_image: true,
-    cap_video: true,
+    cap_chat: existingMuse?.cap_chat ?? true,
+    cap_image: existingMuse?.cap_image ?? true,
+    cap_video: existingMuse?.cap_video ?? true,
   });
   const [creating, setCreating] = useState(false);
+  const [rotatingToken, setRotatingToken] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<{
     name: string;
     recipient: string;
-    token: string;
+    token: string | null;
     instructions: string;
   } | null>(null);
 
   const trimmedEmail = email.trim().toLowerCase();
-  const root = emailToRoot(email);
-  const rootPreview = root ?? (email.trim() ? t("wiz.rootInvalid") : t("wiz.rootPending"));
+  const derivedRootFromEmail = emailToRoot(email);
+  const effectiveRoot =
+    existingMuse?.dropbox_root || derivedRootFromEmail || `/${trimmedEmail}/`;
+  const effectiveFolderName =
+    trimmedEmail || effectiveRoot.replace(/^\/+|\/+$/g, "") || "muse";
+  const rootPreview =
+    derivedRootFromEmail ?? (email.trim() ? t("wiz.rootInvalid") : t("wiz.rootPending"));
   const ownerAccount = props.ownerEmail.trim() || getConfig().ownerDisplayName;
 
   function validateStep1(): { trimmedName: string; derivedRoot: string } | null {
@@ -95,6 +120,59 @@ export function AddMuseWizard(props: {
     setError("");
     if (!validateStep1()) return;
     setStep(2);
+  }
+
+  function handleOpenExistingGuideStep3() {
+    if (!existingMuse) return;
+    setError("");
+    const { patchPublicKey } = getConfig();
+    const instructions = buildInstructions({
+      name: existingMuse.name,
+      recipient: existingMuse.recipient,
+      root: existingMuse.dropbox_root,
+      patchPublicKey,
+    });
+    setResult((prev) => ({
+      name: existingMuse.name,
+      recipient: existingMuse.recipient,
+      token: prev?.token ?? null,
+      instructions,
+    }));
+    setStep(3);
+  }
+
+  async function handleRotateExistingToken() {
+    if (!existingMuse || rotatingToken) return;
+    setError("");
+    setRotatingToken(true);
+    try {
+      const newToken = randomHex(32);
+      const hash = await sha256Hex(newToken);
+      const err = await rotateMuseToken(existingMuse.recipient, hash);
+      if (err) {
+        setError(t("mm.rotateErr", { err }));
+        return;
+      }
+      setResult((prev) =>
+        prev
+          ? { ...prev, token: newToken }
+          : {
+              name: existingMuse.name,
+              recipient: existingMuse.recipient,
+              token: newToken,
+              instructions: buildInstructions({
+                name: existingMuse.name,
+                recipient: existingMuse.recipient,
+                root: existingMuse.dropbox_root,
+                patchPublicKey: getConfig().patchPublicKey,
+              }),
+            },
+      );
+      props.onTokenRotated?.();
+      toast(t("mm.rotateOk"));
+    } finally {
+      setRotatingToken(false);
+    }
   }
 
   async function handleCreateMuse() {
@@ -247,11 +325,11 @@ export function AddMuseWizard(props: {
               <div className="wiz-copy-field">
                 <span className="wiz-copy-label">{t("wiz.dbxFolderLabel")}</span>
                 <div className="wiz-copy-row">
-                  <code className="wiz-copy-code">{trimmedEmail}</code>
+                  <code className="wiz-copy-code">{effectiveFolderName}</code>
                   <button
                     type="button"
                     className="btn-ghost btn-sm"
-                    onClick={() => void copyText(trimmedEmail, t("wiz.copiedFolder"))}
+                    onClick={() => void copyText(effectiveFolderName, t("wiz.copiedFolder"))}
                   >
                     <CopyIcon size={13} />
                     <span>{t("common.copy")}</span>
@@ -261,12 +339,12 @@ export function AddMuseWizard(props: {
               <div className="wiz-copy-field">
                 <span className="wiz-copy-label">{t("wiz.dbxRootLabel")}</span>
                 <div className="wiz-copy-row">
-                  <code className="wiz-copy-code">{root ?? `/${trimmedEmail}/`}</code>
+                  <code className="wiz-copy-code">{effectiveRoot}</code>
                   <button
                     type="button"
                     className="btn-ghost btn-sm"
                     onClick={() =>
-                      void copyText(root ?? `/${trimmedEmail}/`, t("wiz.copiedRoot"))
+                      void copyText(effectiveRoot, t("wiz.copiedRoot"))
                     }
                   >
                     <CopyIcon size={13} />
@@ -296,7 +374,7 @@ export function AddMuseWizard(props: {
                   </button>
                 </div>
               </div>
-              <p className="wiz-guide-note">{t("wiz.dbxSameAccountNote", { root: root ?? `/${trimmedEmail}/` })}</p>
+              <p className="wiz-guide-note">{t("wiz.dbxSameAccountNote", { root: effectiveRoot })}</p>
             </section>
 
             <section className="wiz-guide-card">
@@ -322,26 +400,38 @@ export function AddMuseWizard(props: {
 
           <ErrorMsg text={error} />
           <div className="actions">
-            <button
-              type="button"
-              className="btn-ghost"
-              disabled={creating}
-              onClick={() => {
-                setError("");
-                setStep(1);
-              }}
-            >
-              {t("wiz.backBtn")}
-            </button>
-            <button
-              id="wiz-create"
-              type="button"
-              className={`btn${creating ? " is-loading" : ""}`}
-              disabled={creating}
-              onClick={() => void handleCreateMuse()}
-            >
-              {creating ? t("wiz.creating") : t("wiz.createBtn")}
-            </button>
+            {!isReopen && (
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={creating}
+                onClick={() => {
+                  setError("");
+                  setStep(1);
+                }}
+              >
+                {t("wiz.backBtn")}
+              </button>
+            )}
+            {isReopen ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={handleOpenExistingGuideStep3}
+              >
+                {t("wiz.reopenNextBtn")}
+              </button>
+            ) : (
+              <button
+                id="wiz-create"
+                type="button"
+                className={`btn${creating ? " is-loading" : ""}`}
+                disabled={creating}
+                onClick={() => void handleCreateMuse()}
+              >
+                {creating ? t("wiz.creating") : t("wiz.createBtn")}
+              </button>
+            )}
             <button
               type="button"
               className="btn-ghost"
@@ -394,9 +484,37 @@ export function AddMuseWizard(props: {
             value={result?.instructions ?? ""}
           />
           <div style={{ marginTop: "var(--space-md)" }}>
-            <TokenPanel token={result?.token ?? ""} />
+            {result?.token ? (
+              <TokenPanel token={result.token} />
+            ) : (
+              <div className="wiz-reopen-token-box">
+                <p className="wiz-guide-note">{t("wiz.reopenTokenNote")}</p>
+                <ErrorMsg text={error} />
+                <button
+                  type="button"
+                  className={`btn-ghost btn-sm${rotatingToken ? " is-loading" : ""}`}
+                  disabled={rotatingToken}
+                  onClick={() => void handleRotateExistingToken()}
+                >
+                  <KeyIcon size={13} />
+                  <span>{rotatingToken ? t("mm.rotateBusy") : t("wiz.reopenRotateToken")}</span>
+                </button>
+              </div>
+            )}
           </div>
           <div className="actions">
+            {isReopen && (
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  setError("");
+                  setStep(2);
+                }}
+              >
+                {t("wiz.backBtn")}
+              </button>
+            )}
             <button type="button" className="btn" onClick={props.onClose}>
               {t("wiz.doneClose")}
             </button>

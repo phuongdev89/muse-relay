@@ -143,6 +143,7 @@ function seedMockSupabaseSession(): void {
 export function installMockHarness(): void {
   seedMockSupabaseSession();
   let keys: ApiKeyRow[] = [...mockApiKeys];
+  let mockMuseRows = [...mockMuses];
 
   // QA send log: every intercepted submit_message edge call lands here so the
   // Enter-repro script can assert "did the send actually happen" without a
@@ -284,9 +285,10 @@ export function installMockHarness(): void {
       if (method === "GET") {
         return respond({
           migrations: [...mockMigrations].sort((a, b) => b.seq - a.seq),
-          muses: mockMuses.map((m, idx) => ({
+          muses: mockMuseRows.map((m, idx) => ({
             recipient: m.recipient,
             name: m.name,
+            setup_done: m.setup_done || Boolean(m.last_claim_at),
             relay_version: idx === 0 ? "1.1.0" : "1.0.0",
             patch_seq: idx === 0 ? 1 : 0,
             has_patch_token: true,
@@ -320,7 +322,7 @@ export function installMockHarness(): void {
         };
         mockMigrations = [...mockMigrations, mig];
         let queued = 0;
-        for (const m of mockMuses) {
+        for (const m of mockMuseRows) {
           mockPatchRuns = [
             ...mockPatchRuns,
             {
@@ -344,13 +346,53 @@ export function installMockHarness(): void {
         }
         return respond({
           migration: mig,
-          sync: { queued, skippedNoToken: [], failedBlocked: [], errors: [] },
+          sync: {
+            queued,
+            skippedNoToken: [],
+            skippedNotSetup: [],
+            skippedAtVersion: [],
+            failedBlocked: [],
+            errors: [],
+          },
         }, 201);
+      }
+      if (method === "DELETE") {
+        mockMigrations = [];
+        mockPatchRuns = mockPatchRuns.filter((r) => r.status === "applied" || r.status === "processing");
+        return respond({ cleared: true });
       }
     }
 
+    if (path.startsWith("/api/agents/muses/") && method === "DELETE") {
+      const delRec = decodeURIComponent(path.slice("/api/agents/muses/".length)).toLowerCase();
+      mockMuseRows = mockMuseRows.filter((m) => m.recipient.toLowerCase() !== delRec);
+      mockPatchRuns = mockPatchRuns.filter((r) => r.recipient.toLowerCase() !== delRec);
+      return respond({ deleted: delRec });
+    }
+
+    if (path.startsWith("/api/agents/openai/") && method === "DELETE") {
+      const delId = decodeURIComponent(path.slice("/api/agents/openai/".length));
+      return respond({ deleted: delId });
+    }
+
+    if (path.startsWith("/api/patches/migrations/") && method === "DELETE") {
+      const delId = decodeURIComponent(path.slice("/api/patches/migrations/".length));
+      mockMigrations = mockMigrations.filter((m) => m.id !== delId);
+      mockPatchRuns = mockPatchRuns.filter((r) => r.migration_id !== delId);
+      return respond({ deleted: delId });
+    }
+
     if (path === "/api/patches/sync" && method === "POST") {
-      return respond({ sync: { queued: 0, skippedNoToken: [], failedBlocked: [], errors: [] } });
+      return respond({
+        sync: {
+          queued: 0,
+          skippedNoToken: [],
+          skippedNotSetup: [],
+          skippedAtVersion: [],
+          failedBlocked: [],
+          errors: [],
+        },
+      });
     }
 
     if (path === "/api/patches/retry" && method === "POST") {

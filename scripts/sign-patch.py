@@ -254,11 +254,11 @@ def print_muse_update_prompt(pub_b64: str, stream: TextIO) -> None:
     print("", file=stream)
     print("--- Muse Public Key Update Prompt (copy-paste to send to Muses) ---", file=stream)
     print(
-        "Please update `PATCH_OWNER_PUBLIC_KEY` in your Secure Vault to the following Ed25519 public key (base64):",
+        "Please update `PATCH_PUBLIC_KEY` in your Secure Vault to the following Ed25519 public key (base64):",
         file=stream,
     )
     print("", file=stream)
-    print(f"PATCH_OWNER_PUBLIC_KEY={pub_b64}", file=stream)
+    print(f"PATCH_PUBLIC_KEY={pub_b64}", file=stream)
     print("", file=stream)
     print(
         "After updating, verify your relay patch daemon uses this key when verifying `relay_patches` manifests.",

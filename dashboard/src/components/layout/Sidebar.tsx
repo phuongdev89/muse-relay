@@ -391,7 +391,9 @@ export function Sidebar(props: {
               <div className="proj-convs" role="group" aria-label={t("mc.aria")}>
                 {MC_TABS.map((tab) => {
                   const isTabActive =
-                    activeMcTab === tab || (tab === "agents" && activeMcTab === "migrations");
+                    activeMcTab === tab ||
+                    (tab === "agents" && activeMcTab === "migrations") ||
+                    (tab === "keys" && activeMcTab === "docs");
                   return (
                     <button
                       key={tab}
