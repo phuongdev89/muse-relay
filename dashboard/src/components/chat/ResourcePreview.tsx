@@ -9,7 +9,7 @@ import {
 } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { fileName } from "../../lib/dropbox";
+import { fileName } from "../../lib/resources";
 import { useLang } from "../../lib/i18n";
 import {
   ChevronDownIcon,
@@ -712,7 +712,7 @@ export function ResourcePreviewBody(p: ResourcePreviewBodyProps) {
         <span className="res-state-icon" aria-hidden="true">
           <ResourceKindIcon path={p.path} size={26} />
         </span>
-        <span className="res-state-text">{t("dropbox.notConfiguredHint")}</span>
+        <span className="res-state-text">{t("res.notConfiguredHint")}</span>
       </div>
     );
   }

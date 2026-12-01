@@ -494,9 +494,9 @@ export function OverviewView(props: {
                     ? item.result?.error
                     : item.result?.output?.text ||
                       (item.message.action === "command" ? item.result?.output?.notes : null) ||
-                      (item.result?.output?.dropbox_paths?.length
-                        ? t("ov.dropboxFilesCount", {
-                            count: item.result.output.dropbox_paths.length,
+                      (item.result?.output?.file_paths?.length
+                        ? t("ov.filesCount", {
+                            count: item.result.output.file_paths.length,
                           })
                         : null);
                 return (

@@ -35,14 +35,14 @@ function readSingleHeader(req: Request, name: string): string | undefined {
   return undefined;
 }
 
-export interface DropboxTempLinkResult {
+export interface ResourceTempLinkResult {
   link: string;
   name: string;
   size: number | null;
   path: string;
 }
 
-export class DropboxApiError extends Error {
+export class ResourceApiError extends Error {
   constructor(
     public readonly statusCode: number,
     public readonly code: string,
@@ -66,11 +66,11 @@ export async function downloadResourceBuffer(
   ownerId?: string,
 ): Promise<{ buffer: Buffer; name: string; size: number }> {
   if (!isGatewayFilePath(resourcePath)) {
-    throw new DropboxApiError(400, "invalid_path");
+    throw new ResourceApiError(400, "invalid_path");
   }
   const cleanPath = resourcePath.trim();
   if (ownerId && !getGatewayFileForOwner(cleanPath, ownerId)) {
-    throw new DropboxApiError(404, "file_not_found");
+    throw new ResourceApiError(404, "file_not_found");
   }
   try {
     const { buffer, name, size } = readGatewayFileBuffer(cleanPath, maxBytes);
@@ -82,7 +82,7 @@ export async function downloadResourceBuffer(
       : msg === "invalid_gateway_file_path"
         ? 400
         : 404;
-    throw new DropboxApiError(status, msg);
+    throw new ResourceApiError(status, msg);
   }
 }
 
@@ -93,7 +93,7 @@ export async function downloadResourceBuffer(
 export async function fetchResourceTempLink(
   resourcePath: string,
   baseUrlOrOpts?: string | FetchResourceTempLinkOptions,
-): Promise<DropboxTempLinkResult> {
+): Promise<ResourceTempLinkResult> {
   const opts: FetchResourceTempLinkOptions =
     typeof baseUrlOrOpts === "string"
       ? { baseUrl: baseUrlOrOpts }
@@ -102,18 +102,18 @@ export async function fetchResourceTempLink(
   const cleanPath = validateResourcePath(resourcePath);
   const parsed = cleanPath ? parseGatewayFilePath(cleanPath) : null;
   if (!cleanPath || !parsed) {
-    throw new DropboxApiError(400, "invalid_path");
+    throw new ResourceApiError(400, "invalid_path");
   }
 
   const record = opts.ownerId
     ? getGatewayFileForOwner(cleanPath, opts.ownerId)
     : getGatewayFileById(parsed.fileId);
   if (!record) {
-    throw new DropboxApiError(404, "file_not_found");
+    throw new ResourceApiError(404, "file_not_found");
   }
   const rel = buildGatewayApiProxyUrl(record.id);
   if (!rel) {
-    throw new DropboxApiError(503, "file_signing_unavailable");
+    throw new ResourceApiError(503, "file_signing_unavailable");
   }
   const cleanBase = opts.baseUrl?.trim().replace(/\/+$/, "");
   return {
@@ -125,20 +125,24 @@ export async function fetchResourceTempLink(
 }
 
 function rawSigningKey(): string {
-  return env.relaySigningSecret ?? env.supabaseSecretKey ?? "";
+  return (
+    process.env.RELAY_SIGNING_SECRET?.trim() ||
+    env.relaySigningSecret ||
+    ""
+  );
 }
 
 function signRawPath(pathValue: string, expUnix: number): string {
   return createHmac("sha256", rawSigningKey())
-    .update(`dropbox-raw-v1|${pathValue}|${expUnix}`)
+    .update(`resource-raw-v1|${pathValue}|${expUnix}`)
     .digest("hex");
 }
 
 /**
- * `GET /api/dropbox/raw?path&exp&sig`
+ * `GET /api/resources/raw?path&exp&sig`
  * Streams a Gateway-stored (`gw://`) file using an HMAC query token.
  */
-export async function handleDropboxRaw(
+export async function handleResourceRaw(
   req: Request,
   res: Response,
 ): Promise<void> {
@@ -175,10 +179,10 @@ export async function handleDropboxRaw(
 }
 
 /**
- * `POST /api/dropbox/temp-link`
+ * `POST /api/resources/temp-link`
  * Resolves a validated `gw://` path to a signed `/api/files/:id` URL.
  */
-export async function handleDropboxTempLink(
+export async function handleResourceTempLink(
   req: Request,
   res: Response,
 ): Promise<void> {
@@ -209,10 +213,10 @@ export async function handleDropboxTempLink(
 }
 
 /**
- * `POST /api/dropbox/thumb`
+ * `POST /api/resources/thumb`
  * Serves an image preview directly from local Gateway storage (`gw://`).
  */
-export async function handleDropboxThumb(
+export async function handleResourceThumb(
   req: Request,
   res: Response,
 ): Promise<void> {
@@ -246,11 +250,11 @@ export async function handleDropboxThumb(
 }
 
 /**
- * `POST /api/dropbox/upload`
+ * `POST /api/resources/upload`
  * Persists a raw `application/octet-stream` body into local Gateway storage
- * (`data/files/`) and returns `{ dropbox_path: "gw://...", name, size }`.
+ * (`data/files/`) and returns `{ file_path: "gw://...", path: "gw://...", name, size, mime_type }`.
  */
-export async function handleDropboxUpload(
+export async function handleResourceUpload(
   req: Request,
   res: Response,
 ): Promise<void> {
@@ -303,9 +307,11 @@ export async function handleDropboxUpload(
       buffer: req.body,
     });
     res.json({
-      dropbox_path: saved.gwPath,
+      file_path: saved.gwPath,
+      path: saved.gwPath,
       name: saved.filename,
       size: saved.size,
+      mime_type: saved.mimeType,
     });
   } catch (err) {
     const code = err instanceof Error ? err.message : "gateway_upload_failed";
@@ -315,11 +321,11 @@ export async function handleDropboxUpload(
 }
 
 /**
- * `POST /api/dropbox/distribute`
+ * `POST /api/resources/distribute`
  * Validates 1-4 owner-owned `gw://` files and target recipients, returning
  * `paths_by_recipient`.
  */
-export async function handleDropboxDistribute(
+export async function handleResourceDistribute(
   req: Request,
   res: Response,
 ): Promise<void> {

@@ -1,6 +1,5 @@
-// Shared domain types for the dashboard. These mirror the live Supabase
-// schema — relay_messages / relay_results are production-frozen (Nyx), so
-// treat every field here as read-only contract.
+// Shared domain types for the dashboard. These mirror the SQLite gateway
+// schema — relay_messages / relay_results keep a stable wire contract.
 
 export type ActionMode = "chat" | "image" | "video";
 export type RelayMessageAction = ActionMode | "command";
@@ -9,7 +8,6 @@ export type MessageStatus = "pending" | "processing" | "done" | "failed";
 export interface Muse {
   recipient: string;
   name: string;
-  dropbox_root: string;
   email_owner?: string | null;
   /** direct-channel routing gates (UI-only; see relay_muses cap_* columns) */
   cap_chat: boolean;
@@ -44,8 +42,7 @@ export interface MessageParams {
   duration_seconds?: number;
   resource_type?: string;
   output_format?: string;
-  reference_storage_paths?: string[];
-  reference_dropbox_paths?: string[];
+  reference_file_paths?: string[];
   reply_to?: ReplyToMeta;
 }
 
@@ -62,7 +59,7 @@ export interface RelayMessage {
 }
 
 export interface ResultOutput {
-  dropbox_paths?: string[];
+  file_paths?: string[];
   notes?: string | null;
   text?: string | null;
 }
@@ -114,9 +111,9 @@ export interface GroupBubble {
   /** owner utterance (prefix stripped) or muse reply text */
   text: string;
   paths: string[];
-  /** Muse→Muse copy bridge: copies delivered into the recipient muse's root
-   * (fan-out row params.reference_dropbox_paths), visible/downloadable by the
-   * owner through the shared-folder hub. Empty for owner utterances. */
+  /** Agent→Agent handoff bridge: gateway files delivered to the recipient agent
+   * (fan-out row params.reference_file_paths), downloadable by the owner
+   * via /api/resources/temp-link. Empty for owner utterances. */
   refPaths: string[];
   notes: string | null;
   error: string | null;
@@ -184,7 +181,7 @@ export interface OpenAIMessage {
   agent_ref: string | null;
   agent_name: string;
   content: string;
-  dropbox_paths?: string[];
+  file_paths?: string[];
   reply_to?: ReplyToMeta | null;
   /** "pending" = v10 cross-tag dispatch request (a muse tagged this agent);
    * the dashboard must dispatch it and update the row to done/failed. */
@@ -278,7 +275,7 @@ export interface CinemaFlowStoryboard {
 
 export interface CinemaFlowMediaRef {
   id: string;
-  dropbox_path: string;
+  file_path: string;
   muse_recipient?: string;
   muse_name?: string;
   created_at?: string;
@@ -295,7 +292,7 @@ export interface CinemaFlowFrameState {
 }
 
 export interface CinemaFlowVideoState {
-  dropbox_path: string | null;
+  file_path: string | null;
   candidates?: CinemaFlowMediaRef[];
   muse_recipient?: string;
   muse_name?: string;
@@ -355,7 +352,7 @@ export interface ToolGenerationJob {
     index: number;
     recipient: string;
     muse_name: string;
-    dropbox_paths: string[];
+    file_paths: string[];
     error: string | null;
   }[];
   error: string | null;

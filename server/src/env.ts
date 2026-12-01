@@ -49,11 +49,6 @@ export interface EnvConfig {
   readonly ownerPassword: string | undefined;
   readonly ownerPasswordHash: string | undefined;
   readonly freezeSubmit: boolean;
-  readonly supabaseUrl: string | undefined;
-  readonly supabasePublishableKey: string | undefined;
-  readonly supabaseSecretKey: string | undefined;
-  /** Legacy HS256 JWT secret — optional fallback for CLI/migration tools. */
-  readonly supabaseJwtSecret: string | undefined;
   readonly relayOwnerId: string | undefined;
   readonly relaySigningSecret: string | undefined;
   readonly ownerDisplayName: string;
@@ -63,7 +58,6 @@ export interface EnvConfig {
 }
 
 const rawPublicBaseUrl = optionalEnv("PUBLIC_BASE_URL");
-const rawSupabaseUrl = optionalEnv("SUPABASE_URL");
 
 export const env: EnvConfig = {
   port: parsePort(optionalEnv("PORT")),
@@ -74,12 +68,6 @@ export const env: EnvConfig = {
   ownerPassword: optionalEnv("OWNER_PASSWORD"),
   ownerPasswordHash: optionalEnv("OWNER_PASSWORD_HASH"),
   freezeSubmit: optionalEnv("FREEZE_SUBMIT") === "true",
-  supabaseUrl: rawSupabaseUrl
-    ? normalizeHttpUrl(rawSupabaseUrl, "SUPABASE_URL")
-    : undefined,
-  supabasePublishableKey: optionalEnv("SUPABASE_PUBLISHABLE_KEY"),
-  supabaseSecretKey: optionalEnv("SUPABASE_SECRET_KEY"),
-  supabaseJwtSecret: optionalEnv("SUPABASE_JWT_SECRET"),
   relayOwnerId: optionalEnv("RELAY_OWNER_ID"),
   relaySigningSecret: optionalEnv("RELAY_SIGNING_SECRET"),
   ownerDisplayName: optionalEnv("OWNER_DISPLAY_NAME") ?? "Owner",

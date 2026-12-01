@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { MAX_ATTACH_FILES, mergeAttachmentFiles } from "../../lib/dropbox";
+import { MAX_ATTACH_FILES, mergeAttachmentFiles } from "../../lib/resources";
 import { fmtFileSize } from "../../lib/format";
 import { useLang } from "../../lib/i18n";
 import { parseMentionSpans, splitMentionSegments } from "../../lib/mentions";
@@ -331,7 +331,6 @@ export function Composer(props: {
       params.output_format = outFmt;
       return params;
     }
-    params.reference_storage_paths = [];
     params.aspect_ratio = ar;
     if (mode === "image") {
       if (!(count >= 1 && count <= 4)) return t("composer.countErr");

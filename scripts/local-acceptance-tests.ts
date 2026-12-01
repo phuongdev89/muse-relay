@@ -20,6 +20,7 @@ const Database = serverRequire("better-sqlite3") as new (
     all(...args: unknown[]): unknown[];
     run(...args: unknown[]): { changes: number };
   };
+  exec(sql: string): void;
   close(): void;
 };
 
@@ -160,10 +161,6 @@ async function startIsolatedServer(opts: {
     PATCH_PRIVATE_KEY: opts.patchPrivatePem,
     PATCH_PUBLIC_KEY: opts.patchPublicBase64,
     PATCH_PRIVATE_KEY_PATH: missingPemPath,
-    SUPABASE_URL: "",
-    SUPABASE_PUBLISHABLE_KEY: "",
-    SUPABASE_SECRET_KEY: "",
-    SUPABASE_JWT_SECRET: "",
     ...(opts.extraEnv ?? {}),
   };
 
@@ -308,8 +305,7 @@ async function seedMuseOn(
   baseUrl: string,
   bearerToken: string,
   name: string,
-  root: string,
-): Promise<{ recipient: string; token: string; name: string; root: string }> {
+): Promise<{ recipient: string; token: string; name: string }> {
   const recipient = crypto.randomUUID();
   const token = crypto.randomBytes(32).toString("hex");
   const r = await httpJson(`${baseUrl}/api/muses`, {
@@ -322,11 +318,10 @@ async function seedMuseOn(
       recipient,
       name,
       token_hash: sha256Hex(token),
-      dropbox_root: root,
     }),
   });
   assert.equal(r.status, 201, `seedMuseOn(${name}) failed: ${r.raw}`);
-  return { recipient, token, name, root };
+  return { recipient, token, name };
 }
 
 interface WsTestClient {
@@ -456,35 +451,53 @@ async function main(): Promise<void> {
     const ed25519 = generateEd25519Pair();
 
     // =========================================================================
-    // 1. Build & Zero-Supabase Static Check + Handbook Compliance
+    // 1. Build & Zero-Legacy Static Check + Handbook Compliance
     // =========================================================================
-    await test("1a. Zero @supabase/supabase-js imports in dashboard/src/", () => {
+    await test("1a. Zero supabase/dropbox references in dashboard/src/", () => {
       const files = walkFiles(path.join(ROOT_DIR, "dashboard", "src"), [".ts", ".tsx"]);
       assert.ok(files.length > 0, "Expected dashboard/src files");
       for (const f of files) {
         const content = fs.readFileSync(f, "utf8");
         assert.equal(
-          content.includes("@supabase/supabase-js"),
+          /supabase|dropbox/i.test(content),
           false,
-          `Found @supabase/supabase-js in ${f}`,
+          `Found legacy supabase/dropbox reference in ${f}`,
         );
       }
     });
 
-    await test("1b. Zero supabase.ts / serviceRest references in server/src/", () => {
+    await test("1b. Zero supabase/dropbox references in runtime server/src/ (except schema.ts migration)", () => {
       const files = walkFiles(path.join(ROOT_DIR, "server", "src"), [".ts"]);
       assert.ok(files.length > 0, "Expected server/src files");
+      const schemaFile = path.resolve(ROOT_DIR, "server", "src", "db", "schema.ts");
       for (const f of files) {
         const content = fs.readFileSync(f, "utf8");
-        assert.equal(
-          /supabase\.ts|serviceRest/.test(content),
-          false,
-          `Found supabase.ts or serviceRest reference in ${f}`,
-        );
+        if (path.resolve(f) === schemaFile) {
+          const migMarker = "function migrateLegacyColumnsAndJson";
+          const migIdx = content.indexOf(migMarker);
+          assert.ok(migIdx > 0, "Expected migrateLegacyColumnsAndJson in schema.ts");
+          const beforeMigration = content.slice(0, migIdx);
+          assert.equal(
+            /supabase|dropbox/i.test(beforeMigration),
+            false,
+            "Found legacy supabase/dropbox reference outside migrateLegacyColumnsAndJson in schema.ts",
+          );
+          assert.equal(
+            /supabase/i.test(content),
+            false,
+            "Found supabase reference in schema.ts",
+          );
+        } else {
+          assert.equal(
+            /supabase|dropbox/i.test(content),
+            false,
+            `Found legacy supabase/dropbox reference in ${f}`,
+          );
+        }
       }
     });
 
-    await test("1c. Muse Handbook compliance in instructions.ts & groups.ts", () => {
+    await test("1c. Muse Handbook compliance & zero legacy refs in instructions.ts, groups.ts & v2.0.0 patch", () => {
       const instrText = fs.readFileSync(
         path.join(ROOT_DIR, "dashboard", "src", "lib", "instructions.ts"),
         "utf8",
@@ -493,6 +506,27 @@ async function main(): Promise<void> {
         path.join(ROOT_DIR, "server", "src", "relay", "groups.ts"),
         "utf8",
       );
+      const v2PatchText = fs.readFileSync(
+        path.join(ROOT_DIR, "docs", "patches", "v2.0.0", "muse.md"),
+        "utf8",
+      );
+
+      assert.equal(
+        /dropbox|supabase/i.test(instrText),
+        false,
+        "Found legacy dropbox/supabase reference in instructions.ts",
+      );
+      assert.equal(
+        /dropbox|supabase/i.test(v2PatchText),
+        false,
+        "Found legacy dropbox/supabase reference in docs/patches/v2.0.0/muse.md",
+      );
+      assert.equal(
+        /\bmuse\b|\bbot\b|handbook|chapter|old relay|clean up your old/i.test(v2PatchText),
+        false,
+        "Found forbidden handbook/muse/bot wording in docs/patches/v2.0.0/muse.md",
+      );
+
       // Extract the template literal in buildInstructions
       const templateMatch = instrText.match(/return `([\s\S]*)`;\s*\}\s*$/);
       assert.ok(templateMatch, "Expected template literal in instructions.ts");
@@ -500,12 +534,13 @@ async function main(): Promise<void> {
       assert.equal(/\bmuse\b/i.test(prose.replace(/"owner"\|"muse"/g, "")), false, "Found 'muse' in instructions prose");
       assert.equal(/\bbot\b/i.test(prose), false, "Found 'bot' in instructions prose");
       assert.equal(/handbook|chapter|old relay|clean up your old/i.test(prose), false, "Found forbidden handbook/old-relay wording");
-      // Ensure groups.ts buildGroupRules uses 'agent', not 'Muse' or 'bot'
+      // Ensure groups.ts buildGroupRules uses 'agent', not 'Muse' or 'bot' or legacy storage wording
       const rulesStart = groupsText.indexOf("export function buildGroupRules");
       const rulesEnd = groupsText.indexOf("function parseTimeMs", rulesStart);
       assert.ok(rulesStart >= 0 && rulesEnd > rulesStart, "Expected buildGroupRules range");
       const rulesBlock = groupsText.slice(rulesStart, rulesEnd);
       assert.equal(/\bmuse\b|\bbot\b/i.test(rulesBlock), false, "Found 'Muse' or 'bot' in buildGroupRules");
+      assert.equal(/dropbox|supabase/i.test(rulesBlock), false, "Found legacy dropbox/supabase in buildGroupRules");
       assert.ok(rulesBlock.includes("agent"), "buildGroupRules must address participants as 'agent'");
     });
 
@@ -527,7 +562,7 @@ async function main(): Promise<void> {
     let ownerToken = "";
     let ownerCookie = "";
 
-    await test("2a. GET /api/config returns local gateway config without supabaseUrl or dropboxConfigured", async () => {
+    await test("2a. GET /api/config returns clean local gateway config without legacy keys", async () => {
       const r = await httpJson(`${srv1.baseUrl}/api/config`);
       assert.equal(r.status, 200);
       const b = r.body as Record<string, unknown>;
@@ -536,8 +571,14 @@ async function main(): Promise<void> {
       assert.equal(b.fileStorage, "gateway");
       assert.equal(b.authConfigured, true);
       assert.equal(b.patchPublicKey, ed25519.publicKeyBase64);
-      assert.equal("supabaseUrl" in b, false);
-      assert.equal("dropboxConfigured" in b, false);
+      assert.deepEqual(Object.keys(b).sort(), [
+        "authConfigured",
+        "fileStorage",
+        "ownerDisplayName",
+        "patchPublicKey",
+        "publicBaseUrl",
+      ]);
+      assert.equal(Object.keys(b).some((k) => /supabase|dropbox/i.test(k)), false);
     });
 
     await test("2b. Unauthenticated GET /api/muses -> 401", async () => {
@@ -671,70 +712,414 @@ async function main(): Promise<void> {
       "Content-Type": "application/json",
     });
 
-    await test("2g. POST /api/muses without dropbox_root defaults cleanly to /gw-<8hex>/", async () => {
-      const recOmitted = crypto.randomUUID().toLowerCase();
-      const tokOmitted = crypto.randomBytes(32).toString("hex");
-      const r1 = await httpJson(`${srv1.baseUrl}/api/muses`, {
+    await test("2g. POST /api/muses creates an agent without dropbox_root and GET /api/muses omits it", async () => {
+      const rec = crypto.randomUUID().toLowerCase();
+      const tok = crypto.randomBytes(32).toString("hex");
+      const rCreate = await httpJson(`${srv1.baseUrl}/api/muses`, {
         method: "POST",
         headers: ownerHeaders(),
         body: JSON.stringify({
-          recipient: recOmitted,
-          name: "DefaultRootOmitted",
-          token_hash: sha256Hex(tokOmitted),
+          recipient: rec,
+          name: "CleanV2Agent",
+          token_hash: sha256Hex(tok),
         }),
       });
-      assert.equal(r1.status, 201, r1.raw);
-      assert.equal(
-        (r1.body as { data?: { dropbox_root?: string } }).data?.dropbox_root,
-        `/gw-${recOmitted.slice(0, 8)}/`,
-      );
+      assert.equal(rCreate.status, 201, rCreate.raw);
+      const created = (rCreate.body as { data: Record<string, unknown> }).data;
+      assert.equal(created.recipient, rec);
+      assert.equal(created.name, "CleanV2Agent");
+      assert.equal("dropbox_root" in created, false, "POST /api/muses must not return dropbox_root");
 
-      const recBlank = crypto.randomUUID().toLowerCase();
-      const tokBlank = crypto.randomBytes(32).toString("hex");
-      const r2 = await httpJson(`${srv1.baseUrl}/api/muses`, {
-        method: "POST",
+      const rList = await httpJson(`${srv1.baseUrl}/api/muses`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert.equal(rList.status, 200, rList.raw);
+      const rows = (rList.body as { data: Array<Record<string, unknown>> }).data;
+      const found = rows.find((m) => m.recipient === rec);
+      assert.ok(found, "Created agent must appear in GET /api/muses");
+      for (const row of rows) {
+        assert.equal("dropbox_root" in row, false, "GET /api/muses must not expose dropbox_root");
+      }
+
+      const del = await httpJson(`${srv1.baseUrl}/api/agents/muses/${rec}`, {
+        method: "DELETE",
         headers: ownerHeaders(),
-        body: JSON.stringify({
-          recipient: recBlank,
-          name: "DefaultRootBlank",
-          token_hash: sha256Hex(tokBlank),
-          dropbox_root: "",
-        }),
       });
-      assert.equal(r2.status, 201, r2.raw);
-      assert.equal(
-        (r2.body as { data?: { dropbox_root?: string } }).data?.dropbox_root,
-        `/gw-${recBlank.slice(0, 8)}/`,
-      );
+      assert.equal(del.status, 200);
+    });
 
-      const rInvalid = await httpJson(`${srv1.baseUrl}/api/muses`, {
-        method: "POST",
-        headers: ownerHeaders(),
-        body: JSON.stringify({
-          recipient: crypto.randomUUID(),
-          name: "InvalidRoot",
-          token_hash: sha256Hex(crypto.randomBytes(32).toString("hex")),
-          dropbox_root: "not-slash-wrapped",
-        }),
-      });
-      assert.equal(rInvalid.status, 400);
-      assert.equal((rInvalid.body as { error?: string }).error, "invalid_dropbox_root");
+    await test("2h. SQLite legacy migration migrates pre-rename DB cleanly without data loss", async () => {
+      const legacyDbPath = path.join(tmpDir, "legacy-migration.db");
+      const legacyDb = new Database(legacyDbPath);
+      const schemaMod = (await import(
+        pathToFileURL(path.join(ROOT_DIR, "server", "dist", "db", "schema.js")).href
+      )) as { initSchema(db: unknown): void };
 
-      // Clean up test muses so srv1 keeps only the core suite muses
-      for (const rec of [recOmitted, recBlank]) {
-        const del = await httpJson(`${srv1.baseUrl}/api/agents/muses/${rec}`, {
-          method: "DELETE",
-          headers: ownerHeaders(),
+      const ownerId = crypto.randomUUID();
+      const muse1Id = crypto.randomUUID();
+      const muse1Rec = crypto.randomUUID();
+      const muse1TokenHash = sha256Hex("legacy-muse-1");
+      const muse2Id = crypto.randomUUID();
+      const muse2Rec = crypto.randomUUID();
+      const muse2TokenHash = sha256Hex("legacy-muse-2");
+      const projId = crypto.randomUUID();
+      const convId = crypto.randomUUID();
+      const oaMsgId = crypto.randomUUID();
+      const msgId = crypto.randomUUID();
+      const resId = crypto.randomUUID();
+      const grpId = crypto.randomUUID();
+      const toolProjId = crypto.randomUUID();
+      const genJobId = crypto.randomUUID();
+
+      try {
+        legacyDb.exec(`
+          PRAGMA foreign_keys = ON;
+          CREATE TABLE relay_muses (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            recipient TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            token_hash TEXT,
+            dropbox_root TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            last_claim_at TEXT,
+            setup_done INTEGER NOT NULL DEFAULT 0,
+            first_connected_at TEXT,
+            last_result_at TEXT,
+            token_rotated_at TEXT,
+            email_owner TEXT,
+            cap_chat INTEGER NOT NULL DEFAULT 1,
+            cap_image INTEGER NOT NULL DEFAULT 1,
+            cap_video INTEGER NOT NULL DEFAULT 1,
+            relay_version TEXT,
+            patch_seq INTEGER,
+            relay_features TEXT,
+            relay_code_sha256 TEXT,
+            version_checked_at TEXT,
+            patch_token_hash TEXT
+          );
+          CREATE TABLE relay_projects (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+          );
+          CREATE TABLE relay_groups (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            rules TEXT,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+          );
+          CREATE TABLE relay_conversations (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL REFERENCES relay_projects(id) ON DELETE CASCADE,
+            owner_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            group_id TEXT REFERENCES relay_groups(id) ON DELETE SET NULL,
+            participants TEXT NOT NULL DEFAULT '[]',
+            system_prompt TEXT,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+          );
+          CREATE TABLE relay_openai_messages (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL REFERENCES relay_conversations(id) ON DELETE CASCADE,
+            owner_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            agent_ref TEXT,
+            agent_name TEXT NOT NULL,
+            content TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'done',
+            error TEXT,
+            dropbox_paths TEXT NOT NULL DEFAULT '[]',
+            reply_to TEXT,
+            turn INTEGER,
+            claimed_at TEXT,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+          );
+          CREATE TABLE relay_messages (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            recipient TEXT NOT NULL,
+            action TEXT NOT NULL,
+            params TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            nonce TEXT NOT NULL UNIQUE,
+            expires_at TEXT NOT NULL,
+            expires_at_unix INTEGER NOT NULL,
+            signature TEXT NOT NULL,
+            claim_id TEXT,
+            claim_expires_at TEXT,
+            claimed_at TEXT,
+            completed_at TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+          );
+          CREATE TABLE relay_results (
+            id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL UNIQUE REFERENCES relay_messages(id) ON DELETE CASCADE,
+            owner_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            output TEXT NOT NULL DEFAULT '{"dropbox_paths":[],"notes":null}',
+            error TEXT,
+            claim_id TEXT,
+            payload_sha256 TEXT,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+          );
+          CREATE TABLE relay_tool_projects (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            tool_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            openai_agent_id TEXT NOT NULL,
+            muse_recipients_json TEXT NOT NULL,
+            state_json TEXT NOT NULL DEFAULT '{}',
+            state_revision INTEGER NOT NULL DEFAULT 0,
+            rr_cursors_json TEXT NOT NULL DEFAULT '{"image":0,"video":0,"chat":0}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+          CREATE TABLE relay_tool_generation_jobs (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            scene_index INTEGER NOT NULL,
+            node_type TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            expected_count INTEGER NOT NULL DEFAULT 1,
+            results_json TEXT NOT NULL DEFAULT '[]',
+            jobs_meta_json TEXT NOT NULL DEFAULT '[]',
+            last_state_revision INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+        `);
+
+        legacyDb
+          .prepare(
+            `INSERT INTO relay_muses
+               (id, owner_id, recipient, name, token_hash, dropbox_root, last_claim_at, setup_done, first_connected_at, email_owner, relay_version, patch_seq)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            muse1Id,
+            ownerId,
+            muse1Rec,
+            "LegacyMuseOne",
+            muse1TokenHash,
+            "/legacy-one/",
+            "2026-11-29T00:00:00.000Z",
+            1,
+            "2026-11-29T00:00:00.000Z",
+            "legacy1@local.test",
+            "1.1.2",
+            3,
+          );
+        legacyDb
+          .prepare(
+            `INSERT INTO relay_muses
+               (id, owner_id, recipient, name, token_hash, dropbox_root)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(muse2Id, ownerId, muse2Rec, "LegacyMuseTwo", muse2TokenHash, "/legacy-two/");
+
+        legacyDb
+          .prepare("INSERT INTO relay_projects (id, owner_id, name) VALUES (?, ?, ?)")
+          .run(projId, ownerId, "LegacyProject");
+        legacyDb
+          .prepare("INSERT INTO relay_groups (id, owner_id, name, rules) VALUES (?, ?, ?, ?)")
+          .run(
+            grpId,
+            ownerId,
+            "LegacyGroup",
+            "gửi Dropbox path.\n- reference_dropbox_paths trong claim nhóm là tài nguyên agent khác chuyển cho bạn qua cầu relay, file nằm trong Dropbox của bạn, tải trực tiếp.",
+          );
+        legacyDb
+          .prepare(
+            "INSERT INTO relay_conversations (id, project_id, owner_id, title, mode, group_id) VALUES (?, ?, ?, ?, 'mixed', ?)",
+          )
+          .run(convId, projId, ownerId, "LegacyConv", grpId);
+
+        legacyDb
+          .prepare(
+            `INSERT INTO relay_openai_messages
+               (id, conversation_id, owner_id, role, agent_name, content, dropbox_paths)
+             VALUES (?, ?, ?, 'agent', 'LegacyGPT', 'Legacy OA content', ?)`,
+          )
+          .run(oaMsgId, convId, ownerId, JSON.stringify(["gw://oa-file/img.png"]));
+
+        legacyDb
+          .prepare(
+            `INSERT INTO relay_messages
+               (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature)
+             VALUES (?, ?, ?, 'image', ?, 'done', ?, ?, ?, 'sig')`,
+          )
+          .run(
+            msgId,
+            ownerId,
+            muse1Rec,
+            JSON.stringify({
+              prompt: "Legacy prompt preserved",
+              aspect_ratio: "1:1",
+              reference_dropbox_paths: ["gw://ref-1/a.png"],
+              reference_storage_paths: ["legacy-bucket/b.png"],
+            }),
+            crypto.randomUUID(),
+            "2026-12-31T00:00:00.000Z",
+            1798675200,
+          );
+
+        legacyDb
+          .prepare(
+            `INSERT INTO relay_results (id, message_id, owner_id, status, output)
+             VALUES (?, ?, ?, 'done', ?)`,
+          )
+          .run(
+            resId,
+            msgId,
+            ownerId,
+            JSON.stringify({
+              dropbox_paths: ["gw://res-1/out.png"],
+              notes: "legacy note",
+              text: "legacy result text",
+            }),
+          );
+
+        const nowIso = new Date().toISOString();
+        legacyDb
+          .prepare(
+            `INSERT INTO relay_tool_projects
+               (id, owner_id, tool_id, name, openai_agent_id, muse_recipients_json, state_json, created_at, updated_at)
+             VALUES (?, ?, 'tool-1', 'LegacyToolProj', 'oa-1', '[]', ?, ?, ?)`,
+          )
+          .run(
+            toolProjId,
+            ownerId,
+            JSON.stringify({
+              characters: [{ dropbox_path: "gw://char-1/hero.png", dropbox_paths: ["gw://char-1/hero.png"] }],
+            }),
+            nowIso,
+            nowIso,
+          );
+        legacyDb
+          .prepare(
+            `INSERT INTO relay_tool_generation_jobs
+               (id, project_id, owner_id, scene_index, node_type, kind, status, results_json, created_at, updated_at)
+             VALUES (?, ?, ?, 0, 'scene', 'image', 'done', ?, ?, ?)`,
+          )
+          .run(
+            genJobId,
+            toolProjId,
+            ownerId,
+            JSON.stringify([{ dropbox_path: "gw://job-1/frame.png" }]),
+            nowIso,
+            nowIso,
+          );
+
+        // Run initSchema twice to prove migration + idempotency
+        schemaMod.initSchema(legacyDb);
+        schemaMod.initSchema(legacyDb);
+
+        // 1. relay_muses rebuilt without dropbox_root, rows & triggers intact
+        const museCols = (legacyDb.prepare("PRAGMA table_info(relay_muses)").all() as Array<{ name: string }>).map(
+          (c) => c.name,
+        );
+        assert.equal(museCols.includes("dropbox_root"), false, "dropbox_root column must be dropped");
+        const museRows = legacyDb
+          .prepare("SELECT id, recipient, name, token_hash, email_owner, setup_done, relay_version, patch_seq FROM relay_muses ORDER BY name ASC")
+          .all() as Array<Record<string, unknown>>;
+        assert.equal(museRows.length, 2);
+        assert.deepEqual(museRows[0], {
+          id: muse1Id,
+          recipient: muse1Rec,
+          name: "LegacyMuseOne",
+          token_hash: muse1TokenHash,
+          email_owner: "legacy1@local.test",
+          setup_done: 1,
+          relay_version: "1.1.2",
+          patch_seq: 3,
         });
-        assert.equal(del.status, 200);
+        assert.equal(museRows[1]?.id, muse2Id);
+        assert.equal(museRows[1]?.setup_done, 0);
+
+        // Verify connection-state trigger survived table rebuild
+        legacyDb
+          .prepare("UPDATE relay_muses SET last_claim_at = ? WHERE id = ?")
+          .run("2026-12-01T00:00:00.000Z", muse2Id);
+        const muse2After = legacyDb
+          .prepare("SELECT setup_done, first_connected_at FROM relay_muses WHERE id = ?")
+          .get(muse2Id) as { setup_done: number; first_connected_at: string | null };
+        assert.equal(muse2After.setup_done, 1);
+        assert.equal(muse2After.first_connected_at, "2026-12-01T00:00:00.000Z");
+
+        // 2. relay_openai_messages renamed dropbox_paths -> file_paths
+        const oaCols = (legacyDb.prepare("PRAGMA table_info(relay_openai_messages)").all() as Array<{ name: string }>).map(
+          (c) => c.name,
+        );
+        assert.equal(oaCols.includes("dropbox_paths"), false);
+        assert.equal(oaCols.includes("file_paths"), true);
+        const oaRow = legacyDb
+          .prepare("SELECT content, file_paths FROM relay_openai_messages WHERE id = ?")
+          .get(oaMsgId) as { content: string; file_paths: string };
+        assert.equal(oaRow.content, "Legacy OA content");
+        assert.deepEqual(JSON.parse(oaRow.file_paths), ["gw://oa-file/img.png"]);
+
+        // 3. relay_results.output dropbox_paths -> file_paths
+        const resRow = legacyDb
+          .prepare("SELECT output FROM relay_results WHERE id = ?")
+          .get(resId) as { output: string };
+        const migratedOut = JSON.parse(resRow.output) as Record<string, unknown>;
+        assert.deepEqual(migratedOut, {
+          file_paths: ["gw://res-1/out.png"],
+          notes: "legacy note",
+          text: "legacy result text",
+        });
+        assert.equal("dropbox_paths" in migratedOut, false);
+
+        // 4. relay_messages.params reference_dropbox_paths -> reference_file_paths & drops reference_storage_paths
+        const msgRow = legacyDb
+          .prepare("SELECT params FROM relay_messages WHERE id = ?")
+          .get(msgId) as { params: string };
+        const migratedParams = JSON.parse(msgRow.params) as Record<string, unknown>;
+        assert.deepEqual(migratedParams, {
+          prompt: "Legacy prompt preserved",
+          aspect_ratio: "1:1",
+          reference_file_paths: ["gw://ref-1/a.png"],
+        });
+        assert.equal("reference_dropbox_paths" in migratedParams, false);
+        assert.equal("reference_storage_paths" in migratedParams, false);
+
+        // 5. tool JSON & group rules migrated
+        const tpRow = legacyDb
+          .prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?")
+          .get(toolProjId) as { state_json: string };
+        assert.deepEqual(JSON.parse(tpRow.state_json), {
+          characters: [{ file_path: "gw://char-1/hero.png", file_paths: ["gw://char-1/hero.png"] }],
+        });
+        const gjRow = legacyDb
+          .prepare("SELECT results_json FROM relay_tool_generation_jobs WHERE id = ?")
+          .get(genJobId) as { results_json: string };
+        assert.deepEqual(JSON.parse(gjRow.results_json), [{ file_path: "gw://job-1/frame.png" }]);
+        const grpRow = legacyDb
+          .prepare("SELECT rules FROM relay_groups WHERE id = ?")
+          .get(grpId) as { rules: string };
+        assert.equal(/dropbox/i.test(grpRow.rules), false);
+        assert.ok(grpRow.rules.includes("reference_file_paths"));
+        assert.ok(grpRow.rules.includes("Gateway"));
+      } finally {
+        legacyDb.close();
       }
     });
 
-    async function seedMuse(name: string, root: string): Promise<{
+    async function seedMuse(name: string): Promise<{
       recipient: string;
       token: string;
       name: string;
-      root: string;
     }> {
       const recipient = crypto.randomUUID();
       const token = crypto.randomBytes(32).toString("hex");
@@ -745,11 +1130,10 @@ async function main(): Promise<void> {
           recipient,
           name,
           token_hash: sha256Hex(token),
-          dropbox_root: root,
         }),
       });
       assert.equal(r.status, 201, `seedMuse(${name}) failed: ${r.raw}`);
-      return { recipient, token, name, root };
+      return { recipient, token, name };
     }
 
     // =========================================================================
@@ -759,7 +1143,7 @@ async function main(): Promise<void> {
     //    BAD tokens via sendUnauthorized()! Good tokens never hit sendUnauthorized!)
     // =========================================================================
     await test("3. Muse 401 flood limiter returns 401 then 429 with 0 DB writes", async () => {
-      const hbMuse = await seedMuse("FloodCheckMuse", "/flood-check/");
+      const hbMuse = await seedMuse("FloodCheckMuse");
       // First establish a baseline last_claim_at
       const initClaim = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
         method: "POST",
@@ -804,7 +1188,7 @@ async function main(): Promise<void> {
     // =========================================================================
     // 4. Muse Black-Box Contract (claim_message & submit_result)
     // =========================================================================
-    const mainMuse = await seedMuse("AcceptanceMain", "/muse/");
+    const mainMuse = await seedMuse("AcceptanceMain");
 
     await test("4a. OPTIONS CORS and non-POST -> 405", async () => {
       const opt = await fetch(`${srv1.baseUrl}/functions/v1/claim_message`, {
@@ -956,7 +1340,7 @@ async function main(): Promise<void> {
       assert.equal(resRow.status, "failed");
       assert.equal(resRow.error, "invalid_signature");
 
-      // Reject legacy /... paths in reference_dropbox_paths and output.dropbox_paths;
+      // Reject legacy /... paths in reference_file_paths and output.file_paths;
       // complete msg1 cleanly with a valid bound gw:// upload.
       const badLegacyRef = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
         method: "POST",
@@ -966,7 +1350,7 @@ async function main(): Promise<void> {
           action: "image",
           params: {
             prompt: "Legacy reference path must fail",
-            reference_dropbox_paths: ["/muse/legacy-ref.png"],
+            reference_file_paths: ["/muse/legacy-ref.png"],
           },
         }),
       });
@@ -985,7 +1369,7 @@ async function main(): Promise<void> {
             message_id: msg1Id,
             claim_id: m1.claim_id,
             status: "done",
-            output: { dropbox_paths: [legacyPath], notes: null },
+            output: { file_paths: [legacyPath], notes: null },
           }),
         });
         assert.equal(
@@ -1022,7 +1406,7 @@ async function main(): Promise<void> {
           message_id: msg1Id,
           claim_id: m1.claim_id,
           status: "done",
-          output: { dropbox_paths: [upMsg1Json.gw_path], notes: "ok" },
+          output: { file_paths: [upMsg1Json.gw_path], notes: "ok" },
           error: null,
         }),
       });
@@ -1069,7 +1453,7 @@ async function main(): Promise<void> {
         message_id: raceId,
         claim_id: winnerMsg.claim_id,
         status: "done",
-        output: { dropbox_paths: [], notes: null, text: "Race winner reply" },
+        output: { file_paths: [], notes: null, text: "Race winner reply" },
         error: null,
       };
       const r1 = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
@@ -1092,7 +1476,7 @@ async function main(): Promise<void> {
         headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
         body: JSON.stringify({
           ...donePayload,
-          output: { dropbox_paths: [], notes: null, text: "DIFFERENT PAYLOAD" },
+          output: { file_paths: [], notes: null, text: "DIFFERENT PAYLOAD" },
         }),
       });
       assert.equal(rMismatch.status, 409);
@@ -1124,7 +1508,7 @@ async function main(): Promise<void> {
           message_id: safetyId,
           claim_id: safetyClaimId,
           status: "failed",
-          output: { dropbox_paths: [], notes: null, text: null },
+          output: { file_paths: [], notes: null, text: null },
           error_code: "safety_check_failed",
         }),
       });
@@ -1156,7 +1540,7 @@ async function main(): Promise<void> {
           claim_id: usageClaimId,
           status: "done",
           output: {
-            dropbox_paths: [],
+            file_paths: [],
             notes: null,
             text: JSON.stringify({ command: "usage", weekly_used_percent: 25 }),
           },
@@ -1191,7 +1575,7 @@ async function main(): Promise<void> {
           claim_id: verClaimId,
           status: "done",
           output: {
-            dropbox_paths: [],
+            file_paths: [],
             notes: null,
             text: JSON.stringify({
               command: "version",
@@ -1250,7 +1634,7 @@ async function main(): Promise<void> {
           message_id: expId,
           claim_id: expClaimId,
           status: "done",
-          output: { dropbox_paths: [], notes: null, text: "too late" },
+          output: { file_paths: [], notes: null, text: "too late" },
         }),
       });
       assert.equal(lateSubmit.status, 409);
@@ -1345,9 +1729,9 @@ async function main(): Promise<void> {
       assert.equal(projRes.status, 201);
       const projectId = (projRes.body as { data: { id: string } }).data.id;
 
-      const museA = await seedMuse("MuseA", "/group-a/");
-      const museB = await seedMuse("MuseB", "/group-b/");
-      const museC = await seedMuse("MuseC", "/group-c/");
+      const museA = await seedMuse("MuseA");
+      const museB = await seedMuse("MuseB");
+      const museC = await seedMuse("MuseC");
 
       const oaRes = await httpJson(`${srv1.baseUrl}/api/openai-agents`, {
         method: "POST",
@@ -1446,7 +1830,7 @@ async function main(): Promise<void> {
           message_id: clA1Body.message.id,
           claim_id: clA1Body.message.claim_id,
           status: "done",
-          output: { dropbox_paths: [], notes: null, text: "Step 1 done @MuseB" },
+          output: { file_paths: [], notes: null, text: "Step 1 done @MuseB" },
         }),
       });
       assert.equal(repA1.status, 200);
@@ -1478,7 +1862,7 @@ async function main(): Promise<void> {
           message_id: clB1Body.message.id,
           claim_id: clB1Body.message.claim_id,
           status: "done",
-          output: { dropbox_paths: [], notes: null, text: "Ping @all agents!" },
+          output: { file_paths: [], notes: null, text: "Ping @all agents!" },
         }),
       });
       assert.equal(repBAll.status, 200);
@@ -1542,7 +1926,7 @@ async function main(): Promise<void> {
           message_id: clA2Body.message.id,
           claim_id: clA2Body.message.claim_id,
           status: "done",
-          output: { dropbox_paths: [], notes: null, text: "Tagging @MuseB and @MuseC" },
+          output: { file_paths: [], notes: null, text: "Tagging @MuseB and @MuseC" },
         }),
       });
       assert.equal(repAMulti.status, 200);
@@ -1584,7 +1968,7 @@ async function main(): Promise<void> {
           message_id: msgA3.id,
           claim_id: msgA3.claim_id,
           status: "done",
-          output: { dropbox_paths: [], notes: null, text: "At turn 12 calling @MuseB" },
+          output: { file_paths: [], notes: null, text: "At turn 12 calling @MuseB" },
         }),
       });
       const clBAfterCap = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
@@ -1619,7 +2003,7 @@ async function main(): Promise<void> {
           message_id: msgA4.id,
           claim_id: msgA4.claim_id,
           status: "done",
-          output: { dropbox_paths: [], notes: null, text: "Need @HelperGPT input" },
+          output: { file_paths: [], notes: null, text: "Need @HelperGPT input" },
         }),
       });
 
@@ -1674,7 +2058,7 @@ async function main(): Promise<void> {
     // 6. Ed25519 Patch Channel
     // =========================================================================
     await test("6. Ed25519 patch channel (dispatch, signature verify, replay idempotency, blocked seq, version auto-skip)", async () => {
-      const patchMuse = await seedMuse("PatchMuse", "/patch-muse/");
+      const patchMuse = await seedMuse("PatchMuse");
       // Mark PatchMuse as setup_done via initial claim_message
       const initClaim = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
         method: "POST",
@@ -1826,7 +2210,7 @@ async function main(): Promise<void> {
 
       // isVersionAlreadySatisfied auto-skip on claim_patch:
       // Seed SkipMuse at 1.0.0 so migrations 1..3 queue as pending, then update SkipMuse to 2.0.0 via heartbeat before claim_patch.
-      const skipMuse = await seedMuse("SkipMuse", "/skip-muse/");
+      const skipMuse = await seedMuse("SkipMuse");
       await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
         method: "POST",
         headers: {
@@ -1873,7 +2257,7 @@ async function main(): Promise<void> {
     // 7. /v1 OpenAI Gateway & Instant Event Bus Wake
     // =========================================================================
     await test("7. /v1 OpenAI gateway & instant Event Bus wake (<1000ms)", async () => {
-      const gwMuse = await seedMuse("GatewayFast", "/gw-fast/");
+      const gwMuse = await seedMuse("GatewayFast");
       const keyRes = await httpJson(`${srv1.baseUrl}/api/keys`, {
         method: "POST",
         headers: ownerHeaders(),
@@ -1906,7 +2290,7 @@ async function main(): Promise<void> {
             message_id: msg.id,
             claim_id: msg.claim_id,
             status: "done",
-            output: { dropbox_paths: [], notes: null, text: "Event bus woke immediately" },
+            output: { file_paths: [], notes: null, text: "Event bus woke immediately" },
           }),
         });
       })();
@@ -1936,7 +2320,7 @@ async function main(): Promise<void> {
     // 8a. Cascading Delete
     // =========================================================================
     await test("8a. DELETE /api/agents/muses/:recipient cascades cleanly across tables", async () => {
-      const delMuse = await seedMuse("DeleteTarget", "/del-target/");
+      const delMuse = await seedMuse("DeleteTarget");
       const proj = await httpJson(`${srv1.baseUrl}/api/projects`, {
         method: "POST",
         headers: ownerHeaders(),
@@ -2000,7 +2384,7 @@ async function main(): Promise<void> {
     // 10. HTTP Long-Polling (wait_seconds) & 11. WebSocket (/functions/v1/ws)
     // =========================================================================
     await test("10. HTTP Long-Polling (wait_seconds) wakes immediately on new message/patch and times out cleanly", async () => {
-      const lpMuse = await seedMuse("LongPollMuse", "/lp-muse/");
+      const lpMuse = await seedMuse("LongPollMuse");
 
       // 10a. Timeout on empty queue with wait_seconds=1 returns { message: null }
       const emptyStart = performance.now();
@@ -2048,7 +2432,7 @@ async function main(): Promise<void> {
           message_id: msg.id,
           claim_id: msg.claim_id,
           status: "done",
-          output: { dropbox_paths: [], notes: null, text: "LP done" },
+          output: { file_paths: [], notes: null, text: "LP done" },
         }),
       });
 
@@ -2078,7 +2462,7 @@ async function main(): Promise<void> {
     });
 
     await test("11. WebSocket /functions/v1/ws auth, instant message/patch push, submit_result_ack", async () => {
-      const wsMuse = await seedMuse("WebSocketMuse", "/ws-muse/");
+      const wsMuse = await seedMuse("WebSocketMuse");
       const wsBase = srv1.baseUrl.replace(/^http:/, "ws:");
 
       // 11a. Unauthorized upgrade -> rejected (401 fresh, or 429 if Test 3 flood window is still active)
@@ -2205,7 +2589,7 @@ async function main(): Promise<void> {
           message_id: pushedMsg.id,
           claim_id: pushedMsg.claim_id,
           status: "done",
-          output: { dropbox_paths: [], notes: null, text: "WS reply OK" },
+          output: { file_paths: [], notes: null, text: "WS reply OK" },
         }),
       );
       const srAck = await nextFrame((f) => f.type === "submit_result_ack" && f.id === "sr-1");
@@ -2382,7 +2766,6 @@ async function main(): Promise<void> {
           recipient: sdRec,
           name: "ShutdownMuse",
           token_hash: sha256Hex(sdToken),
-          dropbox_root: "/sd-muse/",
         }),
       });
 
@@ -2452,7 +2835,7 @@ async function main(): Promise<void> {
             message_id: claimed.id,
             claim_id: claimed.claim_id,
             status: "done",
-            output: { dropbox_paths: [], notes: null, text: "Completed during grace window" },
+            output: { file_paths: [], notes: null, text: "Completed during grace window" },
           }),
         },
       );
@@ -2477,7 +2860,7 @@ async function main(): Promise<void> {
     await srv3.stop();
 
     // =========================================================================
-    // 10. Gateway-Native File Transport (gw://) with zero Dropbox config
+    // 10. Gateway-Native File Transport (gw://)
     // =========================================================================
     const srv4 = await startIsolatedServer({
       tmpDir,
@@ -2490,7 +2873,7 @@ async function main(): Promise<void> {
     });
     servers.push(srv4);
 
-    await test("12. Gateway-native gw:// upload/download, signed URLs, group bridge, and /v1/images/edits with 0 Dropbox config", async () => {
+    await test("12. Gateway-native gw:// upload/download, signed URLs, /api/resources/*, group bridge & /v1/images/edits", async () => {
       // Tiny valid 1x1 transparent PNG bytes
       const samplePng = Buffer.from(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
@@ -2501,7 +2884,10 @@ async function main(): Promise<void> {
       const cfgRes = await httpJson(`${srv4.baseUrl}/api/config`);
       assert.equal(cfgRes.status, 200);
       assert.equal((cfgRes.body as { fileStorage?: string }).fileStorage, "gateway");
-      assert.equal("dropboxConfigured" in (cfgRes.body as Record<string, unknown>), false);
+      assert.equal(
+        Object.keys(cfgRes.body as Record<string, unknown>).some((k) => /dropbox|supabase/i.test(k)),
+        false,
+      );
 
       const login4 = await httpJson(`${srv4.baseUrl}/api/auth/login`, {
         method: "POST",
@@ -2511,7 +2897,7 @@ async function main(): Promise<void> {
       assert.equal(login4.status, 200);
       const ownerTok4 = (login4.body as { token: string }).token;
 
-      // Create two Muses (MuseGwA without dropbox_root -> defaults to /gw-<8hex>/, MuseGwB explicit)
+      // Create two agents without dropbox_root
       const museGwA = { recipient: crypto.randomUUID(), token: crypto.randomBytes(32).toString("hex") };
       const museGwB = { recipient: crypto.randomUUID(), token: crypto.randomBytes(32).toString("hex") };
       for (const [idx, m] of [museGwA, museGwB].entries()) {
@@ -2522,19 +2908,17 @@ async function main(): Promise<void> {
             recipient: m.recipient,
             name: idx === 0 ? "MuseGwA" : "MuseGwB",
             token_hash: sha256Hex(m.token),
-            ...(idx === 1 ? { dropbox_root: "/gw-b/" } : {}),
           }),
         });
         assert.equal(reg.status, 201);
-        if (idx === 0) {
-          assert.equal(
-            (reg.body as { data?: { dropbox_root?: string } }).data?.dropbox_root,
-            `/gw-${m.recipient.slice(0, 8)}/`,
-          );
-        }
+        const regData = (reg.body as { data: Record<string, unknown> }).data;
+        assert.equal(
+          Object.keys(regData).some((k) => /dropbox/i.test(k)),
+          false,
+        );
       }
 
-      // 1) Owner uploads via POST /api/files/upload and POST /api/dropbox/upload (both local in gateway mode)
+      // 1) Owner uploads via POST /api/files/upload and POST /api/resources/upload
       const up1Res = await fetch(`${srv4.baseUrl}/api/files/upload`, {
         method: "POST",
         headers: {
@@ -2549,19 +2933,29 @@ async function main(): Promise<void> {
       assert.equal(up1Json.path, `gw://${up1Json.file_id}/ref_hero.png`);
       assert.equal(up1Json.size, samplePng.length);
 
-      const up2Res = await fetch(`${srv4.baseUrl}/api/dropbox/upload`, {
+      const up2Res = await fetch(`${srv4.baseUrl}/api/resources/upload`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${ownerTok4}`,
           "Content-Type": "application/octet-stream",
-          "x-file-name": "dropbox-alias.png",
+          "x-file-name": "resource-upload.png",
           "x-recipient": museGwA.recipient,
         },
         body: samplePng,
       });
       assert.equal(up2Res.status, 200);
-      const up2Json = (await up2Res.json()) as { dropbox_path: string; name: string; size: number };
-      assert.ok(up2Json.dropbox_path.startsWith("gw://"), up2Json.dropbox_path);
+      const up2Json = (await up2Res.json()) as {
+        file_path: string;
+        path: string;
+        name: string;
+        size: number;
+        mime_type: string;
+      };
+      assert.ok(up2Json.file_path.startsWith("gw://"), up2Json.file_path);
+      assert.equal(up2Json.path, up2Json.file_path);
+      assert.equal(up2Json.name, "resource-upload.png");
+      assert.equal(up2Json.size, samplePng.length);
+      assert.equal(up2Json.mime_type, "image/png");
 
       // Owner GET /api/files/:id with Range support
       const rangeOwner = await fetch(`${srv4.baseUrl}/api/files/${up1Json.file_id}`, {
@@ -2572,7 +2966,7 @@ async function main(): Promise<void> {
       assert.deepEqual(rangeBuf, samplePng.subarray(0, 8));
 
       // Legacy /... paths rejected 400 on distribute
-      const badDistRes = await httpJson(`${srv4.baseUrl}/api/dropbox/distribute`, {
+      const badDistRes = await httpJson(`${srv4.baseUrl}/api/resources/distribute`, {
         method: "POST",
         headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2582,8 +2976,8 @@ async function main(): Promise<void> {
       });
       assert.equal(badDistRes.status, 400);
 
-      // Distribute passes gw:// straight through per recipient (0ms, no Dropbox needed)
-      const distRes = await httpJson(`${srv4.baseUrl}/api/dropbox/distribute`, {
+      // Distribute passes gw:// straight through per recipient
+      const distRes = await httpJson(`${srv4.baseUrl}/api/resources/distribute`, {
         method: "POST",
         headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2605,7 +2999,7 @@ async function main(): Promise<void> {
           action: "chat",
           params: {
             prompt: "Process reference gw:// file",
-            reference_dropbox_paths: [up1Json.path],
+            reference_file_paths: [up1Json.path],
           },
         }),
       });
@@ -2889,7 +3283,7 @@ async function main(): Promise<void> {
           claim_id: msg1.claim_id,
           status: "done",
           output: {
-            dropbox_paths: ["gw://00000000-0000-0000-0000-000000000000/nope.png"],
+            file_paths: ["gw://00000000-0000-0000-0000-000000000000/nope.png"],
             notes: null,
             text: "Should reject",
           },
@@ -2906,7 +3300,7 @@ async function main(): Promise<void> {
           claim_id: msg1.claim_id,
           status: "done",
           output: {
-            dropbox_paths: [up1Json.path],
+            file_paths: [up1Json.path],
             notes: null,
             text: "Should reject owner file",
           },
@@ -2927,7 +3321,7 @@ async function main(): Promise<void> {
           claim_id: msg1.claim_id,
           status: "done",
           output: {
-            dropbox_paths: [rawOut.gw_path, mpOut.gw_path, jsonOut.gw_path],
+            file_paths: [rawOut.gw_path, mpOut.gw_path, jsonOut.gw_path],
             notes: null,
             text: "Uploaded 3 gateway outputs",
           },
@@ -3017,7 +3411,7 @@ async function main(): Promise<void> {
             claim_id: msg2Direct.claim_id,
             status: st,
             output: {
-              dropbox_paths: [rawOut.gw_path],
+              file_paths: [rawOut.gw_path],
               notes: null,
               text: st === "done" ? "Cross-job file should fail" : null,
             },
@@ -3038,20 +3432,20 @@ async function main(): Promise<void> {
           message_id: msg2Direct.id,
           claim_id: msg2Direct.claim_id,
           status: "done",
-          output: { dropbox_paths: [], notes: null, text: "Direct job #2 isolated OK" },
+          output: { file_paths: [], notes: null, text: "Direct job #2 isolated OK" },
         }),
       });
       assert.equal(okSubmit2.status, 200);
 
-      // 4) Dashboard temp-link & thumb without Dropbox config (legacy /... rejected 400)
-      const badTlRes = await httpJson(`${srv4.baseUrl}/api/dropbox/temp-link`, {
+      // 4) Dashboard temp-link, raw & thumb (legacy /... rejected 400)
+      const badTlRes = await httpJson(`${srv4.baseUrl}/api/resources/temp-link`, {
         method: "POST",
         headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
         body: JSON.stringify({ path: "/legacy/out.png" }),
       });
       assert.equal(badTlRes.status, 400);
 
-      const tlRes = await httpJson(`${srv4.baseUrl}/api/dropbox/temp-link`, {
+      const tlRes = await httpJson(`${srv4.baseUrl}/api/resources/temp-link`, {
         method: "POST",
         headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
         body: JSON.stringify({ path: jsonOut.gw_path }),
@@ -3063,7 +3457,24 @@ async function main(): Promise<void> {
       assert.equal(dlProxy.status, 200);
       assert.deepEqual(Buffer.from(await dlProxy.arrayBuffer()), sampleText);
 
-      const thumbPng = await fetch(`${srv4.baseUrl}/api/dropbox/thumb`, {
+      // GET /api/resources/raw with HMAC signature (valid -> 200, bad_signature -> 403, expired -> 403)
+      const rawExp = Math.floor(Date.now() / 1000) + 120;
+      const rawSig = crypto
+        .createHmac("sha256", signingSecret)
+        .update(`resource-raw-v1|${jsonOut.gw_path}|${rawExp}`)
+        .digest("hex");
+      const rawRes = await fetch(
+        `${srv4.baseUrl}/api/resources/raw?path=${encodeURIComponent(jsonOut.gw_path)}&exp=${rawExp}&sig=${rawSig}`,
+      );
+      assert.equal(rawRes.status, 200);
+      assert.deepEqual(Buffer.from(await rawRes.arrayBuffer()), sampleText);
+
+      const badSigRaw = await fetch(
+        `${srv4.baseUrl}/api/resources/raw?path=${encodeURIComponent(jsonOut.gw_path)}&exp=${rawExp}&sig=${"0".repeat(64)}`,
+      );
+      assert.equal(badSigRaw.status, 403);
+
+      const thumbPng = await fetch(`${srv4.baseUrl}/api/resources/thumb`, {
         method: "POST",
         headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
         body: JSON.stringify({ path: rawOut.gw_path }),
@@ -3072,14 +3483,14 @@ async function main(): Promise<void> {
       assert.equal(thumbPng.headers.get("content-type"), "image/png");
       assert.deepEqual(Buffer.from(await thumbPng.arrayBuffer()), samplePng);
 
-      const thumbTxt = await fetch(`${srv4.baseUrl}/api/dropbox/thumb`, {
+      const thumbTxt = await fetch(`${srv4.baseUrl}/api/resources/thumb`, {
         method: "POST",
         headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
         body: JSON.stringify({ path: jsonOut.gw_path }),
       });
       assert.equal(thumbTxt.status, 404);
 
-      // 5) Group Muse A -> Muse B gw:// bridge + WebSocket reference_signed_urls
+      // 5) Group Muse A -> Muse B gw:// bridge + reference_file_paths_by_recipient + WebSocket reference_signed_urls
       const grp = await httpJson(`${srv4.baseUrl}/api/groups`, {
         method: "POST",
         headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
@@ -3101,6 +3512,9 @@ async function main(): Promise<void> {
           group_id: grpId,
           action: "chat",
           params: { prompt: "@MuseGwA make asset for stage 2" },
+          reference_file_paths_by_recipient: {
+            [museGwA.recipient]: [up1Json.path],
+          },
         }),
       });
       assert.equal(grpMsg.status, 201);
@@ -3110,8 +3524,20 @@ async function main(): Promise<void> {
         headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
         body: "{}",
       });
-      const msgGrpA = (claimGrpA.body as { message: { id: string; claim_id: string } }).message;
+      const msgGrpA = (claimGrpA.body as {
+        message: {
+          id: string;
+          claim_id: string;
+          params?: { reference_file_paths?: string[] };
+          reference_signed_urls?: Array<{ path: string; signed_url: string }>;
+        };
+      }).message;
       assert.ok(msgGrpA);
+      assert.deepEqual(msgGrpA.params?.reference_file_paths, [up1Json.path]);
+      assert.ok(
+        (msgGrpA.reference_signed_urls ?? []).some((s) => s.path === up1Json.path),
+        "Expected signed URL for reference_file_paths_by_recipient",
+      );
 
       // Attaching msg1's rawOut.gw_path to msgGrpA must fail -> 403 file_binding_mismatch
       const crossMsgSubmit = await httpJson(`${srv4.baseUrl}/functions/v1/submit_result`, {
@@ -3122,7 +3548,7 @@ async function main(): Promise<void> {
           claim_id: msgGrpA.claim_id,
           status: "done",
           output: {
-            dropbox_paths: [rawOut.gw_path],
+            file_paths: [rawOut.gw_path],
             notes: null,
             text: "@MuseGwB should reject stale claim file",
           },
@@ -3162,7 +3588,7 @@ async function main(): Promise<void> {
           claim_id: msgGrpA.claim_id,
           status: "done",
           output: {
-            dropbox_paths: [grpOut.gw_path],
+            file_paths: [grpOut.gw_path],
             notes: null,
             text: "@MuseGwB please review this gw:// file",
           },
@@ -3175,10 +3601,10 @@ async function main(): Promise<void> {
       const msgGrpB = wsTurn2Frame.message as {
         id: string;
         claim_id: string;
-        params?: { reference_dropbox_paths?: string[] };
+        params?: { reference_file_paths?: string[] };
         reference_signed_urls?: Array<{ path: string; signed_url: string }>;
       };
-      const refsB = msgGrpB.params?.reference_dropbox_paths ?? [];
+      const refsB = msgGrpB.params?.reference_file_paths ?? [];
       assert.ok(refsB.includes(grpOut.gw_path), "Group bridge did not forward gw:// path");
       const signedB = msgGrpB.reference_signed_urls ?? [];
       assert.ok(signedB.some((s) => s.path === grpOut.gw_path && s.signed_url.includes("/functions/v1/files/")));
@@ -3191,7 +3617,7 @@ async function main(): Promise<void> {
           message_id: msgGrpB.id,
           claim_id: msgGrpB.claim_id,
           status: "done",
-          output: { dropbox_paths: [grpOut.gw_path], notes: null, text: "Foreign file" },
+          output: { file_paths: [grpOut.gw_path], notes: null, text: "Foreign file" },
         }),
       });
       assert.equal(crossMuseSubmit.status, 403);
@@ -3207,12 +3633,12 @@ async function main(): Promise<void> {
           message_id: msgGrpB.id,
           claim_id: msgGrpB.claim_id,
           status: "done",
-          output: { dropbox_paths: [], notes: null, text: "Received gw:// over WS" },
+          output: { file_paths: [], notes: null, text: "Received gw:// over WS" },
         }),
       });
       assert.equal(okGrpB.status, 200);
 
-      // 6) /v1/images/edits without Dropbox config (saves input as gw:// and resolves gw:// output)
+      // 6) /v1/images/edits (saves input as gw:// and resolves gw:// output)
       const gwKeyRes = await httpJson(`${srv4.baseUrl}/api/keys`, {
         method: "POST",
         headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
@@ -3242,7 +3668,7 @@ async function main(): Promise<void> {
       let editClaimed: {
         id: string;
         claim_id: string;
-        params?: { reference_dropbox_paths?: string[] };
+        params?: { reference_file_paths?: string[] };
         reference_signed_urls?: Array<{ path: string; signed_url: string }>;
       } | null = null;
       for (let i = 0; i < 40; i++) {
@@ -3259,7 +3685,7 @@ async function main(): Promise<void> {
         }
       }
       assert.ok(editClaimed, `Expected MuseGwA to claim /v1/images/edits job (${earlyEditError ?? "timeout"})`);
-      const inRefs = editClaimed.params?.reference_dropbox_paths ?? [];
+      const inRefs = editClaimed.params?.reference_file_paths ?? [];
       assert.ok(inRefs.some((p) => p.startsWith("gw://")), `Expected gw:// ref from /v1/images/edits, got ${JSON.stringify(inRefs)}`);
       assert.ok(
         (editClaimed.reference_signed_urls ?? []).some((s) => s.path === inRefs[0]),
@@ -3289,7 +3715,7 @@ async function main(): Promise<void> {
           message_id: editClaimed.id,
           claim_id: editClaimed.claim_id,
           status: "done",
-          output: { dropbox_paths: [editOut.gw_path], notes: null, text: "Edited via gw://" },
+          output: { file_paths: [editOut.gw_path], notes: null, text: "Edited via gw://" },
         }),
       });
       assert.equal(editSubmitRes.status, 200);
@@ -3322,7 +3748,7 @@ async function main(): Promise<void> {
     };
 
     await test("13a. WS drop -> HTTP polling fallback (claim_message, bound upload, submit_result)", async () => {
-      const fbMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "FallbackMuse", "/fb-muse/");
+      const fbMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "FallbackMuse");
       const ws = await openWsClient(srv5.baseUrl, fbMuse.token);
       const welcome = await ws.nextFrame((f) => f.type === "welcome");
       assert.equal(welcome.recipient, fbMuse.recipient);
@@ -3376,7 +3802,7 @@ async function main(): Promise<void> {
           message_id: claimed.id,
           claim_id: claimed.claim_id,
           status: "done",
-          output: { dropbox_paths: [upJson.gw_path], notes: null, text: "HTTP fallback complete" },
+          output: { file_paths: [upJson.gw_path], notes: null, text: "HTTP fallback complete" },
         }),
       });
       assert.equal(doneRes.status, 200);
@@ -3384,7 +3810,7 @@ async function main(): Promise<void> {
     });
 
     await test("13b. WS reconnect syncs missed queue (>50 message drain + patch without polling)", async () => {
-      const rcMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "ReconnectMuse", "/rc-muse/");
+      const rcMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "ReconnectMuse");
       const ws1 = await openWsClient(srv5.baseUrl, rcMuse.token, {
         "X-Relay-Version": "1.0.0",
         "X-Patch-Seq": "0",
@@ -3454,7 +3880,7 @@ async function main(): Promise<void> {
             message_id: m.id,
             claim_id: m.claim_id,
             status: "done",
-            output: { dropbox_paths: [], notes: null, text: `Reconnected reply ${idx + 1}` },
+            output: { file_paths: [], notes: null, text: `Reconnected reply ${idx + 1}` },
           });
           const ack = await ws2.nextFrame((f) => f.type === "submit_result_ack" && f.id === ackId);
           assert.equal(ack.status, 200);
@@ -3475,7 +3901,7 @@ async function main(): Promise<void> {
     });
 
     await test("13c. Race WS vs HTTP concurrent claim_message & claim_patch -> strictly 1 winner", async () => {
-      const raceMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "RaceMuse", "/race-muse/");
+      const raceMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "RaceMuse");
       const initWs = await openWsClient(srv5.baseUrl, raceMuse.token, {
         "X-Relay-Version": "1.0.1",
         "X-Patch-Seq": "1",
@@ -3547,7 +3973,7 @@ async function main(): Promise<void> {
             message_id: winners[0]!.id,
             claim_id: winners[0]!.claim_id,
             status: "done",
-            output: { dropbox_paths: [], notes: null, text: `Race round ${round} done` },
+            output: { file_paths: [], notes: null, text: `Race round ${round} done` },
           }),
         });
         assert.equal(done.status, 200);
@@ -3625,7 +4051,7 @@ async function main(): Promise<void> {
             message_id: openWinners[0]!.id,
             claim_id: openWinners[0]!.claim_id,
             status: "done",
-            output: { dropbox_paths: [], notes: null, text: `Open-WS race round ${openRound} done` },
+            output: { file_paths: [], notes: null, text: `Open-WS race round ${openRound} done` },
           }),
         });
         assert.equal(doneOpen.status, 200);
@@ -3702,7 +4128,7 @@ async function main(): Promise<void> {
     });
 
     await test("13d. Replay submit across WS & cross-transport + upload retry dedup", async () => {
-      const repMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "ReplayMuse", "/rep-muse/");
+      const repMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "ReplayMuse");
       const ws = await openWsClient(srv5.baseUrl, repMuse.token, {
         "X-Relay-Version": "1.0.2",
         "X-Patch-Seq": "2",
@@ -3819,7 +4245,7 @@ async function main(): Promise<void> {
         message_id: msg.id,
         claim_id: msg.claim_id,
         status: "done",
-        output: { dropbox_paths: [recoveredJson.gw_path], notes: null, text: "Replay canonical" },
+        output: { file_paths: [recoveredJson.gw_path], notes: null, text: "Replay canonical" },
         error: null,
       };
 
@@ -3851,7 +4277,7 @@ async function main(): Promise<void> {
         type: "submit_result",
         id: "sr-mismatch",
         ...resultBody,
-        output: { dropbox_paths: [recoveredJson.gw_path], notes: null, text: "TAMPERED REPLAY" },
+        output: { file_paths: [recoveredJson.gw_path], notes: null, text: "TAMPERED REPLAY" },
       });
       const ackMismatch = await ws.nextFrame(
         (f) => f.type === "submit_result_ack" && f.id === "sr-mismatch",
@@ -3944,9 +4370,9 @@ async function main(): Promise<void> {
         "Content-Type": "application/json",
       };
 
-      const rbMuseA = await seedMuseOn(srv6.baseUrl, ownerTok6, "RollbackMuseA", "/rb-a/");
-      const rbMuseB = await seedMuseOn(srv6.baseUrl, ownerTok6, "RollbackMuseB", "/rb-b/");
-      const rbMuseC = await seedMuseOn(srv6.baseUrl, ownerTok6, "RollbackMuseC", "/rb-c/");
+      const rbMuseA = await seedMuseOn(srv6.baseUrl, ownerTok6, "RollbackMuseA");
+      const rbMuseB = await seedMuseOn(srv6.baseUrl, ownerTok6, "RollbackMuseB");
+      const rbMuseC = await seedMuseOn(srv6.baseUrl, ownerTok6, "RollbackMuseC");
 
       // Register all 3 at 1.0.0, patch_seq=0
       for (const m of [rbMuseA, rbMuseB, rbMuseC]) {
@@ -4182,7 +4608,7 @@ async function main(): Promise<void> {
           Authorization: `Bearer ${ownerTok7}`,
           "Content-Type": "application/json",
         };
-        const rbNz = await seedMuseOn(srv7.baseUrl, ownerTok7, "RollbackMuseNonZero", "/rb-nz/");
+        const rbNz = await seedMuseOn(srv7.baseUrl, ownerTok7, "RollbackMuseNonZero");
 
         const initNz = await httpJson(`${srv7.baseUrl}/functions/v1/claim_message`, {
           method: "POST",

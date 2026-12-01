@@ -102,19 +102,19 @@ export function isImageUrl(url: string): boolean {
   }
 }
 
-const DROPBOX_INPUT_NOTE_RE = /\s*\[Dropbox input: [^\]]*\]/g;
+const RESOURCE_INPUT_NOTE_RE = /\s*\[Input(?: files?)?: [^\]]*\]/g;
 
-/** Legacy owner bubbles (and any hand-typed marker) still carry a
- * `[Dropbox input: ...]` line; the attachment cards render the paths from
- * params.reference_dropbox_paths, so bubbles display the text without it. */
-export function stripDropboxInputNote(text: string): string {
-  return text.replace(DROPBOX_INPUT_NOTE_RE, "").trimEnd();
+/** Legacy owner bubbles (and any hand-typed marker) may carry an
+ * `[Input files: ...]` line; the attachment cards render the paths from
+ * params.reference_file_paths, so bubbles display the text without it. */
+export function stripResourceInputNote(text: string): string {
+  return text.replace(RESOURCE_INPUT_NOTE_RE, "").trimEnd();
 }
 
 const REPLY_PREFIX_RE = /^\[Replying to [^\n]+\](?::\s*(?:"[^\n]*")?)?[ \t]*\r?\n+/;
 
 /** Strips a leading `[Replying to ...]: "..."\n` or `[Replying to ...]\n`
- * header prepended when forwarding reply context to models/muses. */
+ * header prepended when forwarding reply context to models/agents. */
 export function stripReplyPrefix(text: string): string {
   return text.replace(REPLY_PREFIX_RE, "");
 }

@@ -34,7 +34,6 @@ const Database = serverRequire("better-sqlite3") as new (
 interface AgentRow {
   name: string;
   recipient: string;
-  dropbox_root: string;
   relay_version: string | null;
   patch_seq: number | null;
   cap_chat: number;
@@ -96,19 +95,19 @@ function buildCapabilitySummary(agent: {
   if (agent.cap_chat) {
     actions.push('"chat"');
     bullets.push(
-      '- `action = "chat"`: trả lời bằng `output.text` (không rỗng). Nếu tạo tài nguyên (`md`/`txt`/`csv`/`docx`/`xlsx`/`zip`), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`) để lấy `gw_path` và trả cả `output.text` lẫn mảng `output.dropbox_paths` chứa `gw_path`.',
+      '- `action = "chat"`: trả lời bằng `output.text` (không rỗng). Nếu tạo tài nguyên (`md`/`txt`/`csv`/`docx`/`xlsx`/`zip`), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`) để lấy `gw_path` và trả cả `output.text` lẫn mảng `output.file_paths` chứa `gw_path`.',
     );
   }
   if (agent.cap_image) {
     actions.push('"image"');
     bullets.push(
-      '- `action = "image"`: tạo ảnh từ `prompt` (+ ảnh tham chiếu nếu có), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`) để lấy `gw_path` và trả tối thiểu 1 `gw_path` trong mảng `output.dropbox_paths`.',
+      '- `action = "image"`: tạo ảnh từ `prompt` (+ ảnh tham chiếu nếu có), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`) để lấy `gw_path` và trả tối thiểu 1 `gw_path` trong mảng `output.file_paths`.',
     );
   }
   if (agent.cap_video) {
     actions.push('"video"');
     bullets.push(
-      '- `action = "video"`: tạo video từ `prompt` (+ tối đa 2 file tham chiếu nếu có), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`; hỗ trợ tối đa `100 MiB`, ưu tiên `application/octet-stream` để không phình dung lượng) và trả tối thiểu 1 `gw_path` trong mảng `output.dropbox_paths`.',
+      '- `action = "video"`: tạo video từ `prompt` (+ tối đa 2 file tham chiếu nếu có), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`; hỗ trợ tối đa `100 MiB`, ưu tiên `application/octet-stream` để không phình dung lượng) và trả tối thiểu 1 `gw_path` trong mảng `output.file_paths`.',
     );
   }
   actions.push('"command"');
@@ -261,10 +260,10 @@ Mọi endpoint đều nằm trên cùng host \`${urls.host}\` dưới tiền t�
   - Khi retry upload, server tự deduplicate theo bộ \`(message_id, claim_id, filename, sha256)\` bằng **hash server tự tính kể cả khi client không gửi header \`X-Content-Sha256\`**: cùng \`filename\` + cùng nội dung trả về lại đúng \`gw_path\` cũ (\`200\`, \`deduplicated: true\`) mà không tạo file trùng; hai file khác tên nhưng trùng nội dung byte trong cùng một job vẫn tách thành 2 \`gw_path\` riêng.
   - \`submit_result\` chỉ chấp nhận các \`gw://\` path do chính agent upload và khớp đúng \`message_id\` + \`claim_id\` đang xử lý (không gắn file từ job khác).
 - Tên file khuyên dùng dạng \`yyyy-mm-dd_hh-mm-ss_<slug>.<ext>\` (giờ \`Asia/Bangkok\`).
-- Đưa \`gw_path\` nhận được (ví dụ \`gw://<uuid>/2026-12-01_15-30-00_output.png\`) vào mảng \`output.dropbox_paths\` khi gọi \`submit_result\` (giữ đúng tên khóa JSON \`dropbox_paths\` theo schema API, tối đa 8 phần tử \`gw://...\`). Xóa file tạm local sau khi \`submit_result\` thành công.
+- Đưa \`gw_path\` nhận được (ví dụ \`gw://<uuid>/2026-12-01_15-30-00_output.png\`) vào mảng \`output.file_paths\` khi gọi \`submit_result\` (tối đa 8 phần tử \`gw://...\`). Xóa file tạm local sau khi \`submit_result\` thành công.
 
 #### 3B. Tải file tham chiếu đầu vào (\`GET ${urls.httpBase}/functions/v1/files/:id\`)
-Khi nhận message có tài nguyên tham chiếu trong \`message.reference_signed_urls\` hoặc \`params.reference_dropbox_paths\` / \`params.reference_storage_paths\`:
+Khi nhận message có tài nguyên tham chiếu trong \`message.reference_signed_urls\` hoặc \`params.reference_file_paths\`:
 1. Ưu tiên lấy URL đã ký từ \`message.reference_signed_urls\` (\`[{"path": "gw://...", "signed_url": "${urls.httpBase}/functions/v1/files/<id>?exp=...&sig=..."}]\`) và tải trực tiếp bằng HTTP \`GET signed_url\` (hiệu lực 1 giờ, hỗ trợ \`Range\`, không cần \`x-relay-token\`).
 2. Hoặc trích \`<file_id>\` từ chuỗi \`gw://<file_id>/<filename>\` và gọi \`GET ${urls.httpBase}/functions/v1/files/<file_id>\` kèm header \`x-relay-token\` (\`allow_redirects=False\`).
 
@@ -304,7 +303,7 @@ ${capabilityBullets.join("\n")}
    - Kiểm tra kết nối WebSocket \`${urls.wsUrl}\` (hoặc ghi nhận rõ nếu môi trường buộc dùng HTTP Long-Poll fallback): nhận \`welcome\`, gửi \`ping\` -> nhận \`pong\`.
    - Gọi HTTP \`POST ${urls.httpBase}/functions/v1/claim_message\` với \`{}\` và header \`X-Relay-Version: 2.0.0\`, \`X-Patch-Seq: 4\` -> trả \`{"message": null}\` (hoặc claim hợp lệ nếu có tin).
    - Kiểm tra gọi \`POST ${urls.httpBase}/functions/v1/upload\` thiếu \`X-Message-Id\`/\`X-Claim-Id\` -> phải bị từ chối \`400\`.
-   - Chạy bộ kiểm tra cục bộ cho handler \`/version\` và \`/usage\` -> ra đúng JSON schema, \`output.notes = null\`, \`output.dropbox_paths = []\`.
+   - Chạy bộ kiểm tra cục bộ cho handler \`/version\` và \`/usage\` -> ra đúng JSON schema, \`output.notes = null\`, \`output.file_paths = []\`.
    - Nếu bất kỳ bước nào lỗi hạ tầng không khắc phục được -> **khôi phục snapshot \`"${target.fromSeq}-${target.fromVer}"\`** và báo owner.
 3. Khi tất cả đạt -> cập nhật state: \`RELAY_VERSION="2.0.0"\`, \`PATCH_SEQ=4\`, \`LAST_SEEN_PATCH_SEQ=4\`, tạo snapshot mốc \`"4-2.0.0"\`, chuyển hook/scheduler sang bản mới (giữ watchdog cron 5 phút).
 4. **Trả lời xác nhận cho owner** trong chat này gồm đủ 4 ý:
@@ -325,13 +324,8 @@ function validatePromptCompliance(text: string, siblingNames: string[]): void {
   if (/handbook|chapter-1|chapter-2|supabase|old relay|clean up your old|relay_muses|dropbox_root|render-v2-prompts|scripts\//i.test(text)) {
     throw new Error("Handbook violation in prompt: found internal/forbidden reference");
   }
-  const strippedJsonKeyText = text
-    .replace(/output\.dropbox_paths/g, "output.FILE_PATHS")
-    .replace(/reference_dropbox_paths/g, "reference_FILE_PATHS")
-    .replace(/"dropbox_paths"/g, '"FILE_PATHS"')
-    .replace(/`dropbox_paths`/g, "`FILE_PATHS`");
-  if (/dropbox/i.test(strippedJsonKeyText)) {
-    throw new Error("Unexpected Dropbox workflow mention in v2.0.0 prompt");
+  if (/dropbox/i.test(text)) {
+    throw new Error("Unexpected Dropbox mention in v2.0.0 prompt (strictly forbidden)");
   }
   for (const other of siblingNames) {
     const o = other.trim();
@@ -350,7 +344,7 @@ function loadRegisteredAgents(): AgentRow[] {
   try {
     return db
       .prepare(
-        `SELECT name, recipient, dropbox_root, relay_version, patch_seq, cap_chat, cap_image, cap_video
+        `SELECT name, recipient, relay_version, patch_seq, cap_chat, cap_image, cap_video
          FROM relay_muses
          ORDER BY created_at ASC, id ASC`,
       )

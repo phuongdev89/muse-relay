@@ -15,12 +15,12 @@ import {
   fetchToolProjectJobs,
   generateToolMediaStream,
   generateToolStoryboard,
-  getDropboxTempLink,
-  getDropboxThumb,
+  getResourceTempLink,
+  getResourceThumbUrl,
   updateToolProject,
-  uploadFileToMuseDropbox,
+  uploadGatewayFile,
 } from "../../lib/api";
-import { fileName } from "../../lib/dropbox";
+import { fileName } from "../../lib/resources";
 import { museConnectionInfo } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
 import { newUuid } from "../../lib/uuid";
@@ -311,11 +311,11 @@ function computeInitialLayout(numScenes: number): Record<string, CinemaFlowNodeP
 function sanitizeMediaRef(raw: unknown): CinemaFlowMediaRef | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
-  const path = typeof r.dropbox_path === "string" ? r.dropbox_path.trim() : "";
+  const path = typeof r.file_path === "string" ? r.file_path.trim() : "";
   if (!path) return null;
   return {
     id: typeof r.id === "string" && r.id ? r.id : newUuid(),
-    dropbox_path: path,
+    file_path: path,
     ...(typeof r.muse_recipient === "string" && r.muse_recipient
       ? { muse_recipient: r.muse_recipient }
       : {}),
@@ -344,12 +344,12 @@ function resolveFrameSelected(
 }
 
 function resolveVideoSelectedPath(
-  video: Pick<CinemaFlowVideoState, "dropbox_path" | "candidates" | "isRendering"> | undefined,
+  video: Pick<CinemaFlowVideoState, "file_path" | "candidates" | "isRendering"> | undefined,
 ): string | null {
   if (!video) return null;
-  if (video.dropbox_path) return video.dropbox_path;
+  if (video.file_path) return video.file_path;
   if (!video.isRendering && video.candidates?.length === 1) {
-    return video.candidates[0]!.dropbox_path;
+    return video.candidates[0]!.file_path;
   }
   return null;
 }
@@ -466,9 +466,9 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
         error: null,
       },
       video: {
-        dropbox_path:
-          typeof rawVid.dropbox_path === "string" && rawVid.dropbox_path.trim()
-            ? rawVid.dropbox_path.trim()
+        file_path:
+          typeof rawVid.file_path === "string" && rawVid.file_path.trim()
+            ? rawVid.file_path.trim()
             : null,
         candidates: Array.isArray(rawVid.candidates)
           ? rawVid.candidates
@@ -628,7 +628,7 @@ function buildPersistableSnapshot(params: {
         selected: s.endFrame.selected,
       },
       video: {
-        dropbox_path: s.video.dropbox_path,
+        file_path: s.video.file_path,
         candidates: s.video.candidates ?? [],
         ...(s.video.muse_recipient ? { muse_recipient: s.video.muse_recipient } : {}),
         ...(s.video.muse_name ? { muse_name: s.video.muse_name } : {}),
@@ -651,13 +651,13 @@ function extractRefsFromGenerationJob(
   const refs: CinemaFlowMediaRef[] = [];
   const seen = new Set<string>();
   for (const entry of job.results) {
-    for (const rawPath of entry.dropbox_paths) {
+    for (const rawPath of entry.file_paths) {
       const clean = rawPath.trim();
       if (!clean || seen.has(clean)) continue;
       seen.add(clean);
       refs.push({
         id: newUuid(),
-        dropbox_path: clean,
+        file_path: clean,
         muse_recipient: entry.recipient || undefined,
         muse_name: entry.muse_name || undefined,
         created_at: nowIso,
@@ -672,10 +672,10 @@ function alignMediaRefsWithServer(
   serverRefs: CinemaFlowMediaRef[],
 ): CinemaFlowMediaRef[] {
   if (serverRefs.length === 0) return refs;
-  const byPath = new Map(serverRefs.map((r) => [r.dropbox_path, r]));
+  const byPath = new Map(serverRefs.map((r) => [r.file_path, r]));
   let changed = false;
   const out = refs.map((r) => {
-    const srv = byPath.get(r.dropbox_path);
+    const srv = byPath.get(r.file_path);
     if (
       srv &&
       (srv.id !== r.id ||
@@ -699,17 +699,17 @@ function mergeUniqueMediaRefs(
   const seen = new Set<string>();
   const out: CinemaFlowMediaRef[] = [];
   for (const ref of existing) {
-    if (!ref.dropbox_path || deletedPaths.has(ref.dropbox_path) || seen.has(ref.dropbox_path)) {
+    if (!ref.file_path || deletedPaths.has(ref.file_path) || seen.has(ref.file_path)) {
       continue;
     }
-    seen.add(ref.dropbox_path);
+    seen.add(ref.file_path);
     out.push(ref);
   }
   for (const ref of incoming) {
-    if (!ref.dropbox_path || deletedPaths.has(ref.dropbox_path) || seen.has(ref.dropbox_path)) {
+    if (!ref.file_path || deletedPaths.has(ref.file_path) || seen.has(ref.file_path)) {
       continue;
     }
-    seen.add(ref.dropbox_path);
+    seen.add(ref.file_path);
     out.push(ref);
   }
   return out;
@@ -731,7 +731,7 @@ function toPersistedVideo(
   fallbackPrompt: string,
 ): CinemaFlowVideoState {
   return {
-    dropbox_path: video.dropbox_path,
+    file_path: video.file_path,
     candidates: video.candidates ?? [],
     ...(video.muse_recipient ? { muse_recipient: video.muse_recipient } : {}),
     ...(video.muse_name ? { muse_name: video.muse_name } : {}),
@@ -822,7 +822,7 @@ function applyJobsToScenesAndSnapshot(params: {
     const scene = nextScenes[idx]!;
     const srvScene = serverState?.scenes[idx];
     const arrivedRefs = extractRefsFromGenerationJob(job, nowIso).filter(
-      (r) => !deletedPaths.has(r.dropbox_path),
+      (r) => !deletedPaths.has(r.file_path),
     );
 
     if (job.node_type === "start" || job.node_type === "end") {
@@ -846,7 +846,7 @@ function applyJobsToScenesAndSnapshot(params: {
           mergedCands = alignMediaRefsWithServer(mergedCands, srvFrame.candidates);
         }
         if (job.status === "done" && srvFrame) {
-          if (srvFrame.selected && !deletedPaths.has(srvFrame.selected.dropbox_path)) {
+          if (srvFrame.selected && !deletedPaths.has(srvFrame.selected.file_path)) {
             nextFrame = {
               ...frame,
               selected: srvFrame.selected,
@@ -869,7 +869,7 @@ function applyJobsToScenesAndSnapshot(params: {
           } else if (job.status === "done") {
             if (mergedCands.length === 1) {
               const sole =
-                srvFrame?.selected && srvFrame.selected.dropbox_path === mergedCands[0]!.dropbox_path
+                srvFrame?.selected && srvFrame.selected.file_path === mergedCands[0]!.file_path
                   ? srvFrame.selected
                   : mergedCands[0]!;
               nextFrame = {
@@ -956,7 +956,7 @@ function applyJobsToScenesAndSnapshot(params: {
     const srvVid = srvScene?.video;
     let nextVid = vid;
 
-    if (vid.dropbox_path) {
+    if (vid.file_path) {
       if (job.status !== "running" && (vid.isRendering || vid.error)) {
         nextVid = { ...vid, isRendering: false, error: null };
       }
@@ -971,10 +971,10 @@ function applyJobsToScenesAndSnapshot(params: {
         mergedCands = alignMediaRefsWithServer(mergedCands, srvVid.candidates);
       }
       if (job.status === "done" && srvVid) {
-        if (srvVid.dropbox_path && !deletedPaths.has(srvVid.dropbox_path)) {
+        if (srvVid.file_path && !deletedPaths.has(srvVid.file_path)) {
           nextVid = {
             ...vid,
-            dropbox_path: srvVid.dropbox_path,
+            file_path: srvVid.file_path,
             muse_recipient: srvVid.muse_recipient,
             muse_name: srvVid.muse_name,
             lastRenderDuration: srvVid.lastRenderDuration ?? vid.lastRenderDuration,
@@ -985,7 +985,7 @@ function applyJobsToScenesAndSnapshot(params: {
         }
       }
 
-      if (!nextVid.dropbox_path) {
+      if (!nextVid.file_path) {
         if (job.status === "running") {
           nextVid = {
             ...vid,
@@ -998,7 +998,7 @@ function applyJobsToScenesAndSnapshot(params: {
             const sole = mergedCands[0]!;
             nextVid = {
               ...vid,
-              dropbox_path: sole.dropbox_path,
+              file_path: sole.file_path,
               muse_recipient: sole.muse_recipient,
               muse_name: sole.muse_name,
               candidates: [],
@@ -1009,7 +1009,7 @@ function applyJobsToScenesAndSnapshot(params: {
           } else if (mergedCands.length > 1) {
             nextVid = {
               ...vid,
-              dropbox_path: null,
+              file_path: null,
               candidates: mergedCands,
               isRendering: false,
               error: null,
@@ -1017,7 +1017,7 @@ function applyJobsToScenesAndSnapshot(params: {
           } else {
             nextVid = {
               ...vid,
-              dropbox_path: null,
+              file_path: null,
               candidates: [],
               isRendering: false,
               error: job.error || null,
@@ -1092,14 +1092,14 @@ function mergeServerAddedResources(params: {
       const srvSel = srvFrame.selected;
       const addedSelected =
         srvSel &&
-        sentFrame?.selected?.dropbox_path !== srvSel.dropbox_path &&
-        !deletedPaths.has(srvSel.dropbox_path)
+        sentFrame?.selected?.file_path !== srvSel.file_path &&
+        !deletedPaths.has(srvSel.file_path)
           ? srvSel
           : null;
 
-      const sentCandPaths = new Set((sentFrame?.candidates ?? []).map((c) => c.dropbox_path));
+      const sentCandPaths = new Set((sentFrame?.candidates ?? []).map((c) => c.file_path));
       const addedCands = srvFrame.candidates.filter(
-        (c) => !sentCandPaths.has(c.dropbox_path) && !deletedPaths.has(c.dropbox_path),
+        (c) => !sentCandPaths.has(c.file_path) && !deletedPaths.has(c.file_path),
       );
 
       if (!addedSelected && addedCands.length === 0) return;
@@ -1155,23 +1155,23 @@ function mergeServerAddedResources(params: {
     const srvVid = srvScene.video;
     const sentVid = sentScene?.video;
     const addedVidPath =
-      srvVid.dropbox_path &&
-      sentVid?.dropbox_path !== srvVid.dropbox_path &&
-      !deletedPaths.has(srvVid.dropbox_path)
-        ? srvVid.dropbox_path
+      srvVid.file_path &&
+      sentVid?.file_path !== srvVid.file_path &&
+      !deletedPaths.has(srvVid.file_path)
+        ? srvVid.file_path
         : null;
-    const sentVidCandPaths = new Set((sentVid?.candidates ?? []).map((c) => c.dropbox_path));
+    const sentVidCandPaths = new Set((sentVid?.candidates ?? []).map((c) => c.file_path));
     const addedVidCands = (srvVid.candidates ?? []).filter(
-      (c) => !sentVidCandPaths.has(c.dropbox_path) && !deletedPaths.has(c.dropbox_path),
+      (c) => !sentVidCandPaths.has(c.file_path) && !deletedPaths.has(c.file_path),
     );
 
     if (addedVidPath || addedVidCands.length > 0) {
       let nextVid = localVid;
-      if (!localVid.dropbox_path) {
+      if (!localVid.file_path) {
         if (addedVidPath) {
           nextVid = {
             ...localVid,
-            dropbox_path: addedVidPath,
+            file_path: addedVidPath,
             muse_recipient: srvVid.muse_recipient,
             muse_name: srvVid.muse_name,
             lastRenderDuration: srvVid.lastRenderDuration ?? localVid.lastRenderDuration,
@@ -1231,8 +1231,8 @@ function triggerJsonDownload(data: unknown, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-async function downloadDropboxFile(path: string, filename: string): Promise<void> {
-  const res = await getDropboxTempLink(path);
+async function downloadGatewayFile(path: string, filename: string): Promise<void> {
+  const res = await getResourceTempLink(path);
   if (!res.link) {
     toast(res.error || tNow("api.failed"));
     return;
@@ -1254,7 +1254,7 @@ async function downloadDropboxFile(path: string, filename: string): Promise<void
   }
 }
 
-function DropboxThumbImage(props: {
+function ResourceThumbImage(props: {
   path: string;
   alt: string;
   className?: string;
@@ -1267,16 +1267,16 @@ function DropboxThumbImage(props: {
     let cancelled = false;
     setUrl(null);
     if (fullRes) {
-      void getDropboxTempLink(path).then((res) => {
+      void getResourceTempLink(path).then((res) => {
         if (!cancelled) setUrl(res.link);
       });
     } else {
-      void getDropboxThumb(path).then((thumb) => {
+      void getResourceThumbUrl(path).then((thumb) => {
         if (cancelled) return;
         if (thumb) {
           setUrl(thumb);
         } else {
-          void getDropboxTempLink(path).then((res) => {
+          void getResourceTempLink(path).then((res) => {
             if (!cancelled) setUrl(res.link);
           });
         }
@@ -1298,7 +1298,7 @@ function DropboxThumbImage(props: {
   return <img src={url} alt={alt} className={className} loading="lazy" />;
 }
 
-function DropboxVideoPlayer(props: { path: string; autoPlay?: boolean; preview?: boolean }) {
+function ResourceVideoPlayer(props: { path: string; autoPlay?: boolean; preview?: boolean }) {
   const { path, autoPlay = false, preview = false } = props;
   const { t } = useLang();
   const [url, setUrl] = useState<string | null>(null);
@@ -1309,7 +1309,7 @@ function DropboxVideoPlayer(props: { path: string; autoPlay?: boolean; preview?:
     let cancelled = false;
     setUrl(null);
     setErr("");
-    void getDropboxTempLink(path).then((res) => {
+    void getResourceTempLink(path).then((res) => {
       if (cancelled) return;
       if (res.link) setUrl(res.link);
       else setErr(res.error || tNow("api.failed"));
@@ -1673,7 +1673,7 @@ export function CinemaFlowCanvas(props: {
   const [showSampleModal, setShowSampleModal] = useState(false);
   const [copiedSample, setCopiedSample] = useState(false);
   const [previewMedia, setPreviewMedia] = useState<{
-    dropbox_path: string;
+    file_path: string;
     type: "image" | "video";
     title: string;
     museName?: string;
@@ -2102,7 +2102,7 @@ export function CinemaFlowCanvas(props: {
       canGenerate: boolean;
       reason?: string;
       predecessorLabel: string;
-      refDropboxPaths: string[];
+      refFilePaths: string[];
       canAutoReuse: boolean;
     } => {
       const scene = sceneList[sceneIdx];
@@ -2111,7 +2111,7 @@ export function CinemaFlowCanvas(props: {
           canGenerate: false,
           reason: "Scene not found",
           predecessorLabel: "None",
-          refDropboxPaths: [],
+          refFilePaths: [],
           canAutoReuse: false,
         };
       }
@@ -2129,7 +2129,7 @@ export function CinemaFlowCanvas(props: {
             sceneIdx === 0 && frameType === "start"
               ? tNow("cf.hookMaster")
               : tNow("cf.independentNode"),
-          refDropboxPaths: [],
+          refFilePaths: [],
           canAutoReuse: false,
         };
       }
@@ -2158,8 +2158,8 @@ export function CinemaFlowCanvas(props: {
         }
         if (!srcSel) {
           missingLabels.push(srcLabel);
-        } else if (!refPaths.includes(srcSel.dropbox_path)) {
-          refPaths.push(srcSel.dropbox_path);
+        } else if (!refPaths.includes(srcSel.file_path)) {
+          refPaths.push(srcSel.file_path);
         }
       }
 
@@ -2168,7 +2168,7 @@ export function CinemaFlowCanvas(props: {
           canGenerate: false,
           reason: tNow("cf.lockedNeedRefs", { refs: missingLabels.join(", ") }),
           predecessorLabel: allLabels.join(", "),
-          refDropboxPaths: refPaths,
+          refFilePaths: refPaths,
           canAutoReuse: false,
         };
       }
@@ -2176,7 +2176,7 @@ export function CinemaFlowCanvas(props: {
       return {
         canGenerate: true,
         predecessorLabel: allLabels.join(", "),
-        refDropboxPaths: refPaths,
+        refFilePaths: refPaths,
         canAutoReuse: hasPrevEndEdge,
       };
     },
@@ -2307,7 +2307,7 @@ export function CinemaFlowCanvas(props: {
           error: null,
         },
         video: {
-          dropbox_path: null,
+          file_path: null,
           candidates: [],
           isRendering: false,
           error: null,
@@ -2367,19 +2367,19 @@ export function CinemaFlowCanvas(props: {
     setIsUploadingChar(true);
     const uploaded: CinemaFlowMediaRef[] = [];
     for (const file of picked) {
-      const res = await uploadFileToMuseDropbox({
+      const res = await uploadGatewayFile({
         recipient: "owner",
         threadId: targetProjectId,
         file,
       });
       if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
-      if (res.error || !res.dropbox_path) {
+      if (res.error || !res.file_path) {
         toast(res.error || tNow("api.failed"));
         continue;
       }
       uploaded.push({
         id: newUuid(),
-        dropbox_path: res.dropbox_path,
+        file_path: res.file_path,
         created_at: new Date().toISOString(),
       });
     }
@@ -2476,14 +2476,14 @@ export function CinemaFlowCanvas(props: {
 
       if (targetFrame.selected) {
         deletedCandidateIdsRef.current.add(targetFrame.selected.id);
-        if (targetFrame.selected.dropbox_path) {
-          deletedCandidatePathsRef.current.add(targetFrame.selected.dropbox_path);
+        if (targetFrame.selected.file_path) {
+          deletedCandidatePathsRef.current.add(targetFrame.selected.file_path);
         }
       }
       for (const c of targetFrame.candidates) {
         deletedCandidateIdsRef.current.add(c.id);
-        if (c.dropbox_path) {
-          deletedCandidatePathsRef.current.add(c.dropbox_path);
+        if (c.file_path) {
+          deletedCandidatePathsRef.current.add(c.file_path);
         }
       }
 
@@ -2547,11 +2547,11 @@ export function CinemaFlowCanvas(props: {
 
       const refs: string[] = [];
       for (const charImg of characterImagesRef.current) {
-        if (charImg.dropbox_path && !refs.includes(charImg.dropbox_path)) {
-          refs.push(charImg.dropbox_path);
+        if (charImg.file_path && !refs.includes(charImg.file_path)) {
+          refs.push(charImg.file_path);
         }
       }
-      for (const refPath of status.refDropboxPaths) {
+      for (const refPath of status.refFilePaths) {
         if (refPath && !refs.includes(refPath)) {
           refs.push(refPath);
         }
@@ -2572,7 +2572,7 @@ export function CinemaFlowCanvas(props: {
           aspect_ratio: aspectRatioRef.current,
           count,
           target: { scene_index: sceneIdx, node_type: frameType },
-          ...(refs.length > 0 ? { reference_dropbox_paths: refs.slice(0, 4) } : {}),
+          ...(refs.length > 0 ? { reference_file_paths: refs.slice(0, 4) } : {}),
         },
         {
           signal: ctrl.signal,
@@ -2610,16 +2610,16 @@ export function CinemaFlowCanvas(props: {
               return;
             }
             syncProjectCursor(item.updated_at, item.state_revision);
-            if (item.dropbox_paths.length === 0) return;
+            if (item.file_paths.length === 0) return;
 
             const nowIso = new Date().toISOString();
             const newlyArrived: CinemaFlowMediaRef[] = [];
-            for (const p of item.dropbox_paths) {
+            for (const p of item.file_paths) {
               if (seenPaths.has(p)) continue;
               seenPaths.add(p);
               const ref: CinemaFlowMediaRef = {
                 id: newUuid(),
-                dropbox_path: p,
+                file_path: p,
                 muse_recipient: item.recipient || undefined,
                 muse_name: item.muse_name || undefined,
                 created_at: nowIso,
@@ -2701,11 +2701,11 @@ export function CinemaFlowCanvas(props: {
       const nowIso = new Date().toISOString();
       const fallbackRefs: CinemaFlowMediaRef[] = [];
       for (const item of res.items) {
-        if (seenPaths.has(item.dropbox_path)) continue;
-        seenPaths.add(item.dropbox_path);
+        if (seenPaths.has(item.file_path)) continue;
+        seenPaths.add(item.file_path);
         const ref: CinemaFlowMediaRef = {
           id: newUuid(),
-          dropbox_path: item.dropbox_path,
+          file_path: item.file_path,
           muse_recipient: item.muse_recipient ?? res.muse_recipient,
           muse_name: item.muse_name ?? res.muse_name,
           created_at: nowIso,
@@ -3023,8 +3023,8 @@ export function CinemaFlowCanvas(props: {
     const removed = targetFrame?.candidates[candIdx];
     if (removed) {
       deletedCandidateIdsRef.current.add(removed.id);
-      if (removed.dropbox_path) {
-        deletedCandidatePathsRef.current.add(removed.dropbox_path);
+      if (removed.file_path) {
+        deletedCandidatePathsRef.current.add(removed.file_path);
       }
     }
     setScenes((prev) =>
@@ -3057,14 +3057,14 @@ export function CinemaFlowCanvas(props: {
         : scenesRef.current[sceneIdx]?.endFrame;
     if (targetFrame?.selected) {
       deletedCandidateIdsRef.current.add(targetFrame.selected.id);
-      if (targetFrame.selected.dropbox_path) {
-        deletedCandidatePathsRef.current.add(targetFrame.selected.dropbox_path);
+      if (targetFrame.selected.file_path) {
+        deletedCandidatePathsRef.current.add(targetFrame.selected.file_path);
       }
     }
     for (const c of targetFrame?.candidates ?? []) {
       deletedCandidateIdsRef.current.add(c.id);
-      if (c.dropbox_path) {
-        deletedCandidatePathsRef.current.add(c.dropbox_path);
+      if (c.file_path) {
+        deletedCandidatePathsRef.current.add(c.file_path);
       }
     }
 
@@ -3144,14 +3144,14 @@ export function CinemaFlowCanvas(props: {
       }),
     );
 
-    const res = await uploadFileToMuseDropbox({
+    const res = await uploadGatewayFile({
       recipient: "owner",
       threadId: targetProjectId,
       file,
     });
     if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
 
-    if (res.error || !res.dropbox_path) {
+    if (res.error || !res.file_path) {
       setScenes((prev) =>
         prev.map((s, idx) => {
           if (idx !== sceneIndex) return s;
@@ -3172,7 +3172,7 @@ export function CinemaFlowCanvas(props: {
 
     const uploadedRef: CinemaFlowMediaRef = {
       id: newUuid(),
-      dropbox_path: res.dropbox_path,
+      file_path: res.file_path,
       muse_name: "Upload",
       created_at: new Date().toISOString(),
     };
@@ -3224,8 +3224,8 @@ export function CinemaFlowCanvas(props: {
 
       const refPaths: string[] = [];
       for (const p of [
-        vidStatus.startSel.dropbox_path,
-        vidStatus.endSel.dropbox_path,
+        vidStatus.startSel.file_path,
+        vidStatus.endSel.file_path,
         ...vidStatus.refVideoPaths,
       ]) {
         if (p && !refPaths.includes(p)) {
@@ -3244,13 +3244,13 @@ export function CinemaFlowCanvas(props: {
       const runToken = (vidTokenRef.current[vidKey] ?? 0) + 1;
       vidTokenRef.current[vidKey] = runToken;
 
-      if (scene.video.dropbox_path) {
-        deletedCandidatePathsRef.current.add(scene.video.dropbox_path);
+      if (scene.video.file_path) {
+        deletedCandidatePathsRef.current.add(scene.video.file_path);
       }
       for (const c of scene.video.candidates ?? []) {
         deletedCandidateIdsRef.current.add(c.id);
-        if (c.dropbox_path) {
-          deletedCandidatePathsRef.current.add(c.dropbox_path);
+        if (c.file_path) {
+          deletedCandidatePathsRef.current.add(c.file_path);
         }
       }
 
@@ -3263,7 +3263,7 @@ export function CinemaFlowCanvas(props: {
               ...s,
               video: {
                 ...s.video,
-                dropbox_path: null,
+                file_path: null,
                 candidates: [],
                 muse_recipient: undefined,
                 muse_name: undefined,
@@ -3325,7 +3325,7 @@ export function CinemaFlowCanvas(props: {
             count,
             duration_seconds: duration,
             target: { scene_index: sceneIdx, node_type: "video" },
-            reference_dropbox_paths: refPaths.slice(0, 6),
+            reference_file_paths: refPaths.slice(0, 6),
           },
           {
             signal: ctrl.signal,
@@ -3363,16 +3363,16 @@ export function CinemaFlowCanvas(props: {
                 return;
               }
               syncProjectCursor(item.updated_at, item.state_revision);
-              if (item.dropbox_paths.length === 0) return;
+              if (item.file_paths.length === 0) return;
 
               const nowIso = new Date().toISOString();
               const newlyArrived: CinemaFlowMediaRef[] = [];
-              for (const p of item.dropbox_paths) {
+              for (const p of item.file_paths) {
                 if (seenPaths.has(p)) continue;
                 seenPaths.add(p);
                 const ref: CinemaFlowMediaRef = {
                   id: newUuid(),
-                  dropbox_path: p,
+                  file_path: p,
                   muse_recipient: item.recipient || undefined,
                   muse_name: item.muse_name || undefined,
                   created_at: nowIso,
@@ -3385,14 +3385,14 @@ export function CinemaFlowCanvas(props: {
               setScenes((prev) =>
                 prev.map((s, idx) => {
                   if (idx !== sceneIdx) return s;
-                  // User already committed a milestone early — never overwrite dropbox_path
-                  if (s.video.dropbox_path) return s;
+                  // User already committed a milestone early — never overwrite file_path
+                  if (s.video.file_path) return s;
                   const first = newlyArrived[0]!;
                   const nextVideo =
                     count === 1
                       ? {
                           ...s.video,
-                          dropbox_path: first.dropbox_path,
+                          file_path: first.file_path,
                           muse_recipient: first.muse_recipient,
                           muse_name: first.muse_name,
                           candidates: [],
@@ -3423,7 +3423,7 @@ export function CinemaFlowCanvas(props: {
       } catch (err) {
         res = {
           items: [],
-          dropbox_paths: [],
+          file_paths: [],
           error: err instanceof Error ? err.message : tNow("api.failed"),
         };
       }
@@ -3460,11 +3460,11 @@ export function CinemaFlowCanvas(props: {
       const nowIso = new Date().toISOString();
       const fallbackRefs: CinemaFlowMediaRef[] = [];
       for (const item of res.items) {
-        if (seenPaths.has(item.dropbox_path)) continue;
-        seenPaths.add(item.dropbox_path);
+        if (seenPaths.has(item.file_path)) continue;
+        seenPaths.add(item.file_path);
         const ref: CinemaFlowMediaRef = {
           id: newUuid(),
-          dropbox_path: item.dropbox_path,
+          file_path: item.file_path,
           muse_recipient: item.muse_recipient ?? res.muse_recipient,
           muse_name: item.muse_name ?? res.muse_name,
           created_at: nowIso,
@@ -3474,7 +3474,7 @@ export function CinemaFlowCanvas(props: {
       }
 
       const curVideo = scenesRef.current[sceneIdx]?.video;
-      if (curVideo?.dropbox_path) {
+      if (curVideo?.file_path) {
         setScenes((prev) =>
           prev.map((s, idx) =>
             idx === sceneIdx
@@ -3490,7 +3490,7 @@ export function CinemaFlowCanvas(props: {
               : s,
           ),
         );
-        return curVideo.dropbox_path;
+        return curVideo.file_path;
       }
 
       const survivingRefs = streamedRefs.filter(
@@ -3514,7 +3514,7 @@ export function CinemaFlowCanvas(props: {
                     ...s.video,
                     candidates: [],
                     isRendering: false,
-                    error: s.video.dropbox_path ? null : errMsg,
+                    error: s.video.file_path ? null : errMsg,
                   },
                 }
               : s,
@@ -3530,7 +3530,7 @@ export function CinemaFlowCanvas(props: {
       setScenes((prev) =>
         prev.map((s, idx) => {
           if (idx !== sceneIdx) return s;
-          if (s.video.dropbox_path) {
+          if (s.video.file_path) {
             return {
               ...s,
               video: { ...s.video, isRendering: false, error: null, lastRenderDuration: duration },
@@ -3545,7 +3545,7 @@ export function CinemaFlowCanvas(props: {
               ...s,
               video: {
                 ...s.video,
-                dropbox_path: null,
+                file_path: null,
                 candidates: [],
                 isRendering: false,
                 error: res.error || res.notes || null,
@@ -3558,7 +3558,7 @@ export function CinemaFlowCanvas(props: {
               ...s,
               video: {
                 ...s.video,
-                dropbox_path: sole.dropbox_path,
+                file_path: sole.file_path,
                 muse_recipient: sole.muse_recipient ?? res.muse_recipient,
                 muse_name: sole.muse_name ?? res.muse_name,
                 candidates: [],
@@ -3572,7 +3572,7 @@ export function CinemaFlowCanvas(props: {
             ...s,
             video: {
               ...s.video,
-              dropbox_path: null,
+              file_path: null,
               candidates: combined,
               isRendering: false,
               error: null,
@@ -3582,7 +3582,7 @@ export function CinemaFlowCanvas(props: {
         }),
       );
 
-      return survivingRefs.length === 1 ? survivingRefs[0]!.dropbox_path : null;
+      return survivingRefs.length === 1 ? survivingRefs[0]!.file_path : null;
     },
     [
       cancelNodeJob,
@@ -3609,7 +3609,7 @@ export function CinemaFlowCanvas(props: {
               ...s,
               video: {
                 ...s.video,
-                dropbox_path: candidate.dropbox_path,
+                file_path: candidate.file_path,
                 muse_recipient: candidate.muse_recipient,
                 muse_name: candidate.muse_name,
                 candidates: [],
@@ -3627,21 +3627,21 @@ export function CinemaFlowCanvas(props: {
     const removed = scenesRef.current[sceneIdx]?.video.candidates?.[candIdx];
     if (removed) {
       deletedCandidateIdsRef.current.add(removed.id);
-      if (removed.dropbox_path) {
-        deletedCandidatePathsRef.current.add(removed.dropbox_path);
+      if (removed.file_path) {
+        deletedCandidatePathsRef.current.add(removed.file_path);
       }
     }
     setScenes((prev) =>
       prev.map((s, idx) => {
         if (idx !== sceneIdx) return s;
         const remaining = (s.video.candidates ?? []).filter((_, i) => i !== candIdx);
-        if (!s.video.isRendering && remaining.length === 1 && !s.video.dropbox_path) {
+        if (!s.video.isRendering && remaining.length === 1 && !s.video.file_path) {
           const sole = remaining[0]!;
           return {
             ...s,
             video: {
               ...s.video,
-              dropbox_path: sole.dropbox_path,
+              file_path: sole.file_path,
               muse_recipient: sole.muse_recipient,
               muse_name: sole.muse_name,
               candidates: [],
@@ -3665,13 +3665,13 @@ export function CinemaFlowCanvas(props: {
     cancelNodeJob("video", vidKey);
 
     const targetVideo = scenesRef.current[sceneIdx]?.video;
-    if (targetVideo?.dropbox_path) {
-      deletedCandidatePathsRef.current.add(targetVideo.dropbox_path);
+    if (targetVideo?.file_path) {
+      deletedCandidatePathsRef.current.add(targetVideo.file_path);
     }
     for (const c of targetVideo?.candidates ?? []) {
       deletedCandidateIdsRef.current.add(c.id);
-      if (c.dropbox_path) {
-        deletedCandidatePathsRef.current.add(c.dropbox_path);
+      if (c.file_path) {
+        deletedCandidatePathsRef.current.add(c.file_path);
       }
     }
 
@@ -3682,7 +3682,7 @@ export function CinemaFlowCanvas(props: {
               ...s,
               video: {
                 ...s.video,
-                dropbox_path: null,
+                file_path: null,
                 candidates: [],
                 muse_recipient: undefined,
                 muse_name: undefined,
@@ -4856,14 +4856,14 @@ export function CinemaFlowCanvas(props: {
                 ) : (
                   characterImages.map((img, idx) => (
                     <div key={img.id} className="cf-char-tile">
-                      <DropboxThumbImage path={img.dropbox_path} alt={`Character ${idx + 1}`} />
+                      <ResourceThumbImage path={img.file_path} alt={`Character ${idx + 1}`} />
                       <span className="cf-char-tag">NV #{idx + 1}</span>
                       <div className="cf-char-tile-actions">
                         <button
                           type="button"
                           onClick={() =>
                             setPreviewMedia({
-                              dropbox_path: img.dropbox_path,
+                              file_path: img.file_path,
                               type: "image",
                               title: `Character #${idx + 1}`,
                             })
@@ -5211,8 +5211,8 @@ export function CinemaFlowCanvas(props: {
                     <div className="cf-frame-stage">
                       {frame.selected ? (
                         <div className="cf-selected-media">
-                          <DropboxThumbImage
-                            path={frame.selected.dropbox_path}
+                          <ResourceThumbImage
+                            path={frame.selected.file_path}
                             alt={label}
                           />
                           {frame.selected.muse_name && (
@@ -5223,7 +5223,7 @@ export function CinemaFlowCanvas(props: {
                               type="button"
                               onClick={() =>
                                 setPreviewMedia({
-                                  dropbox_path: frame.selected!.dropbox_path,
+                                  file_path: frame.selected!.file_path,
                                   type: "image",
                                   title: label,
                                   museName: frame.selected?.muse_name,
@@ -5236,8 +5236,8 @@ export function CinemaFlowCanvas(props: {
                             <button
                               type="button"
                               onClick={() =>
-                                void downloadDropboxFile(
-                                  frame.selected!.dropbox_path,
+                                void downloadGatewayFile(
+                                  frame.selected!.file_path,
                                   `${label}.png`,
                                 )
                               }
@@ -5275,8 +5275,8 @@ export function CinemaFlowCanvas(props: {
                                   })
                                 }
                               >
-                                <DropboxThumbImage
-                                  path={cand.dropbox_path}
+                                <ResourceThumbImage
+                                  path={cand.file_path}
                                   alt={`${label} #${cIdx + 1}`}
                                 />
                                 {cand.muse_name && (
@@ -5443,7 +5443,7 @@ export function CinemaFlowCanvas(props: {
                                 total: vidTotalExpected,
                               })}
                             </span>
-                          ) : !scene.video.dropbox_path && vidCandidates.length > 0 ? (
+                          ) : !scene.video.file_path && vidCandidates.length > 0 ? (
                             <span className="cf-node-badge cyan">
                               {t("cf.candidatesCount", { count: vidCandidates.length })}
                             </span>
@@ -5467,9 +5467,9 @@ export function CinemaFlowCanvas(props: {
                         )}
 
                         <div className="cf-video-stage">
-                          {scene.video.dropbox_path ? (
+                          {scene.video.file_path ? (
                             <div className="cf-selected-media">
-                              <DropboxVideoPlayer path={scene.video.dropbox_path} />
+                              <ResourceVideoPlayer path={scene.video.file_path} />
                               {scene.video.muse_name && (
                                 <span className="cf-muse-pill">{scene.video.muse_name}</span>
                               )}
@@ -5478,7 +5478,7 @@ export function CinemaFlowCanvas(props: {
                                   type="button"
                                   onClick={() =>
                                     setPreviewMedia({
-                                      dropbox_path: scene.video.dropbox_path!,
+                                      file_path: scene.video.file_path!,
                                       type: "video",
                                       title: `${scene.plan.id} Video`,
                                       museName: scene.video.muse_name,
@@ -5491,8 +5491,8 @@ export function CinemaFlowCanvas(props: {
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    void downloadDropboxFile(
-                                      scene.video.dropbox_path!,
+                                    void downloadGatewayFile(
+                                      scene.video.file_path!,
                                       `${scene.plan.id}.mp4`,
                                     )
                                   }
@@ -5529,7 +5529,7 @@ export function CinemaFlowCanvas(props: {
                                       })
                                     }
                                   >
-                                    <DropboxVideoPlayer path={cand.dropbox_path} preview />
+                                    <ResourceVideoPlayer path={cand.file_path} preview />
                                     {cand.muse_name && (
                                       <span className="cf-muse-pill sm">{cand.muse_name}</span>
                                     )}
@@ -5655,7 +5655,7 @@ export function CinemaFlowCanvas(props: {
                           <span>
                             {scene.video.isRendering
                               ? t("cf.videoRendering")
-                              : scene.video.dropbox_path
+                              : scene.video.file_path
                                 ? t("cf.videoRerenderBtn", {
                                     count: videoGenCountPerNode,
                                     sec: scene.plan.durationSeconds,
@@ -5697,7 +5697,7 @@ export function CinemaFlowCanvas(props: {
                 return (
                   <div
                     key={sc.plan.id}
-                    className={`cf-minimap-col${sc.video.dropbox_path ? " done" : ""}`}
+                    className={`cf-minimap-col${sc.video.file_path ? " done" : ""}`}
                     style={{ left: Math.min(182, Math.max(4, pos.x * 0.04)) }}
                   />
                 );
@@ -5720,10 +5720,10 @@ export function CinemaFlowCanvas(props: {
           )}
           <div className="cf-modal-media-box">
             {candidateModal.kind === "video" ? (
-              <DropboxVideoPlayer path={candidateModal.candidate.dropbox_path} autoPlay />
+              <ResourceVideoPlayer path={candidateModal.candidate.file_path} autoPlay />
             ) : (
-              <DropboxThumbImage
-                path={candidateModal.candidate.dropbox_path}
+              <ResourceThumbImage
+                path={candidateModal.candidate.file_path}
                 alt="Candidate preview"
                 fullRes
               />
@@ -5793,10 +5793,10 @@ export function CinemaFlowCanvas(props: {
           </h2>
           <div className="cf-modal-media-box">
             {previewMedia.type === "video" ? (
-              <DropboxVideoPlayer path={previewMedia.dropbox_path} autoPlay />
+              <ResourceVideoPlayer path={previewMedia.file_path} autoPlay />
             ) : (
-              <DropboxThumbImage
-                path={previewMedia.dropbox_path}
+              <ResourceThumbImage
+                path={previewMedia.file_path}
                 alt={previewMedia.title}
                 fullRes
               />
@@ -5807,14 +5807,14 @@ export function CinemaFlowCanvas(props: {
               type="button"
               className="btn"
               onClick={() =>
-                void downloadDropboxFile(
-                  previewMedia.dropbox_path,
-                  fileName(previewMedia.dropbox_path),
+                void downloadGatewayFile(
+                  previewMedia.file_path,
+                  fileName(previewMedia.file_path),
                 )
               }
             >
               <DownloadIcon size={14} />
-              <span>{t("dropbox.download")}</span>
+              <span>{t("res.download")}</span>
             </button>
             <button type="button" className="btn-ghost" onClick={() => setPreviewMedia(null)}>
               {t("common.close")}

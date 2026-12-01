@@ -85,9 +85,8 @@ interface ApiKeyLookupRow {
 /**
  * Authenticates the `/v1` surface with a relay API key (`Authorization: Bearer
  * sk-relay-...`). Looks the presented secret up by SHA-256 in the local SQLite
- * store (lô 1 DB local — Supabase copy is frozen, snapshot-imported at boot),
- * stamps last_used_at locally (throttled to one write per key per minute), and
- * attaches `req.apiKey`.
+ * store, stamps last_used_at locally (throttled to one write per key per
+ * minute), and attaches `req.apiKey`.
  */
 export function requireApiKey(
   req: Request,
@@ -266,10 +265,9 @@ async function handleDeleteKey(req: Request, res: Response): Promise<void> {
     res.status(400).json({ error: "invalid_id" });
     return;
   }
-  // Usage rows keep their history with key_id nulled — mirrors the Supabase
-  // FK's on-delete-set-null the dashboard was built around. Single local
-  // writer, so a 0-change delete simply means the key is not (or no longer)
-  // there.
+  // Usage rows keep their history with key_id nulled so historical usage
+  // summaries remain intact after a key is deleted. Single local writer, so a
+  // 0-change delete simply means the key is not (or no longer) there.
   const deleted = db.transaction((keyId: string, ownerId: string) => {
     db.prepare("UPDATE relay_api_usage SET key_id = NULL WHERE key_id = ?").run(keyId);
     return db

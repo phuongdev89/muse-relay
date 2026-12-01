@@ -25,7 +25,7 @@ import { MuseRoom } from "../components/views/MuseRoom";
 import { OverviewView } from "../components/views/OverviewView";
 import { StudioView } from "../components/views/StudioView";
 import { getConfig } from "../lib/config";
-import { fileName, isGatewayPath } from "../lib/dropbox";
+import { fileName, isGatewayPath } from "../lib/resources";
 import { summarizeMuseFleet } from "../lib/format";
 import { useLang } from "../lib/i18n";
 import {
@@ -189,7 +189,7 @@ function buildMockCinemaFlowProject(): ToolProject {
           candidates: [],
           selected: {
             id: "qa-s1-start",
-            dropbox_path: "/mock/S01_START.png",
+            file_path: "/mock/S01_START.png",
             muse_name: mockMuses[0].name,
           },
         },
@@ -198,12 +198,12 @@ function buildMockCinemaFlowProject(): ToolProject {
           candidates: [],
           selected: {
             id: "qa-s1-end",
-            dropbox_path: "/mock/S01_END.png",
+            file_path: "/mock/S01_END.png",
             muse_name: mockMuses[1].name,
           },
         },
         video: {
-          dropbox_path: "/mock/S01_VIDEO.mp4",
+          file_path: "/mock/S01_VIDEO.mp4",
           muse_name: mockMuses[1].name,
           lastRenderDuration: 5,
           customVideoPrompt: "Slow motion maple syrup cascade over fluffy pancakes",
@@ -227,7 +227,7 @@ function buildMockCinemaFlowProject(): ToolProject {
           candidates: [],
           selected: {
             id: "qa-s2-start",
-            dropbox_path: "/mock/S02_START.png",
+            file_path: "/mock/S02_START.png",
             muse_name: mockMuses[0].name,
           },
         },
@@ -236,19 +236,19 @@ function buildMockCinemaFlowProject(): ToolProject {
           candidates: [
             {
               id: "qa-s2-c1",
-              dropbox_path: "/mock/S02_CAND_1.png",
+              file_path: "/mock/S02_CAND_1.png",
               muse_name: mockMuses[0].name,
             },
             {
               id: "qa-s2-c2",
-              dropbox_path: "/mock/S02_CAND_2.png",
+              file_path: "/mock/S02_CAND_2.png",
               muse_name: mockMuses[1].name,
             },
           ],
           selected: null,
         },
         video: {
-          dropbox_path: null,
+          file_path: null,
           customVideoPrompt: "Ladle pours smooth batter forming circular discs",
         },
       },
@@ -276,7 +276,7 @@ function buildMockCinemaFlowProject(): ToolProject {
           selected: null,
         },
         video: {
-          dropbox_path: null,
+          file_path: null,
           customVideoPrompt: "Chef flips pancake and plates with berries",
         },
       },
@@ -437,14 +437,16 @@ export function installMockHarness(): void {
         contentType: blob.type || "application/octet-stream",
       });
     }
+    const contentType = blob?.type || "application/octet-stream";
     return respond(
       {
         id,
         path: gwPath,
-        dropbox_path: gwPath,
+        file_path: gwPath,
         url: `/api/files/${id}`,
         name: safeName,
         size,
+        mime_type: contentType,
       },
       isFilesEndpoint ? 201 : 200,
     );
@@ -674,11 +676,11 @@ export function installMockHarness(): void {
       return handleMockUpload(init, true);
     }
 
-    if (path === "/api/dropbox/upload" && method === "POST") {
+    if (path === "/api/resources/upload" && method === "POST") {
       return handleMockUpload(init, false);
     }
 
-    if (path === "/api/dropbox/distribute" && method === "POST") {
+    if (path === "/api/resources/distribute" && method === "POST") {
       let sourcePaths: string[] = [];
       let targetRecipients: string[] = [];
       try {
@@ -720,7 +722,7 @@ export function installMockHarness(): void {
       });
     }
 
-    if (path === "/api/dropbox/thumb" && method === "POST") {
+    if (path === "/api/resources/thumb" && method === "POST") {
       let mediaPath = "/mock/image.png";
       try {
         const body = JSON.parse(String(init?.body ?? "{}")) as { path?: unknown };
@@ -745,7 +747,7 @@ export function installMockHarness(): void {
       });
     }
 
-    if (path === "/api/dropbox/temp-link" && method === "POST") {
+    if (path === "/api/resources/temp-link" && method === "POST") {
       let mediaPath = "/mock/image.png";
       try {
         const body = JSON.parse(String(init?.body ?? "{}")) as { path?: unknown };
@@ -978,7 +980,7 @@ export function installMockHarness(): void {
           agent_ref: body.agent_ref ?? null,
           agent_name: String(body.agent_name ?? ""),
           content: String(body.content ?? ""),
-          dropbox_paths: Array.isArray(body.dropbox_paths) ? body.dropbox_paths : [],
+          file_paths: Array.isArray(body.file_paths) ? body.file_paths : [],
           reply_to: body.reply_to ?? null,
           status: body.status === "failed" ? "failed" : "done",
           error: body.error ?? null,
@@ -1003,7 +1005,7 @@ export function installMockHarness(): void {
       return respond({ ok: true });
     }
 
-    // dropbox proxy writes & unknown routes miss on purpose
+    // unknown routes miss on purpose
     return respond({ error: "mock-harness: route not implemented" }, 404);
   }) as typeof window.fetch;
 }

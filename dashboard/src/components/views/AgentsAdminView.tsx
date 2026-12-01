@@ -71,7 +71,6 @@ export function AgentsAdminView(props: {
     patch: {
       name?: string;
       email_owner?: string | null;
-      dropbox_root?: string;
       cap_chat?: boolean;
       cap_image?: boolean;
       cap_video?: boolean;

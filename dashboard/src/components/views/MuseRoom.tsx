@@ -4,7 +4,7 @@ import {
   sendMessage,
   sendUsageRequest,
   sendVersionRequest,
-  uploadFileToMuseDropbox,
+  uploadGatewayFile,
   type UsageReport,
 } from "../../lib/api";
 import { getConfig } from "../../lib/config";
@@ -12,9 +12,9 @@ import {
   buildReplyToMeta,
   MAX_ATTACH_FILES,
   mergeAttachmentFiles,
-  stripDropboxInputNote,
+  stripResourceInputNote,
   stripReplyPrefix,
-} from "../../lib/dropbox";
+} from "../../lib/resources";
 import { fmtClock, fmtTime, museConnectionInfo, ownerState, paramsSummary } from "../../lib/format";
 import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
@@ -196,14 +196,14 @@ export function MuseRoom(props: {
     }
   }, [typingCount, scrollToBottom]);
 
-  // Aggregate deduplicated Dropbox paths for InspectorPanel
+  // Aggregate deduplicated Gateway file paths for InspectorPanel
   const aggregatedPaths = useMemo(() => {
     const seen = new Set<string>();
     for (const it of items) {
-      for (const p of it.message.params.reference_dropbox_paths ?? []) {
+      for (const p of it.message.params.reference_file_paths ?? []) {
         if (p) seen.add(p);
       }
-      for (const p of it.result?.output?.dropbox_paths ?? []) {
+      for (const p of it.result?.output?.file_paths ?? []) {
         if (p) seen.add(p);
       }
     }
@@ -237,12 +237,12 @@ export function MuseRoom(props: {
     if (files.length > 0) {
       const uploadedPaths: string[] = [];
       for (const file of files) {
-        const res = await uploadFileToMuseDropbox({
+        const res = await uploadGatewayFile({
           recipient: targetRecipient,
           threadId: params.thread_id,
           file,
         });
-        if (res.error || !res.dropbox_path) {
+        if (res.error || !res.file_path) {
           if (recipientRef.current !== targetRecipient) return;
           setPending((cur) =>
             cur.map((item) =>
@@ -251,7 +251,7 @@ export function MuseRoom(props: {
                     ...item,
                     status: "failed",
                     uploadingCount: undefined,
-                    error: t("dropbox.uploadErr", {
+                    error: t("res.uploadErr", {
                       name: file.name,
                       err: res.error ?? t("api.failed"),
                     }),
@@ -261,13 +261,13 @@ export function MuseRoom(props: {
           );
           return;
         }
-        uploadedPaths.push(res.dropbox_path);
+        uploadedPaths.push(res.file_path);
       }
 
-      const existingRefs = finalParams.reference_dropbox_paths ?? [];
+      const existingRefs = finalParams.reference_file_paths ?? [];
       finalParams = {
         ...finalParams,
-        reference_dropbox_paths: [...existingRefs, ...uploadedPaths],
+        reference_file_paths: [...existingRefs, ...uploadedPaths],
       };
     }
 
@@ -315,7 +315,7 @@ export function MuseRoom(props: {
 
   function startReply(sender: string, rawText: string, messageId?: string, fileCount = 0) {
     const fallbackText =
-      fileCount > 0 ? t("dropbox.attachedFiles", { count: fileCount }) : undefined;
+      fileCount > 0 ? t("res.attachedFiles", { count: fileCount }) : undefined;
     setReplyTo(buildReplyToMeta(sender, rawText, { messageId, fallbackText }));
     setReplyFocusTick((n) => n + 1);
   }
@@ -466,8 +466,8 @@ export function MuseRoom(props: {
         <div className="drop-overlay" aria-hidden="true">
           <div className="drop-overlay-card">
             <PaperclipIcon size={24} />
-            <strong>{t("dropbox.dropTitle")}</strong>
-            <span>{t("dropbox.dropSub")}</span>
+            <strong>{t("res.dropTitle")}</strong>
+            <span>{t("res.dropSub")}</span>
           </div>
         </div>
       )}
@@ -555,8 +555,8 @@ export function MuseRoom(props: {
           {items.map((it) => {
             const st = ownerState(it.message.status, it.message.expires_at, it.message.claim_expires_at);
             const summary = paramsSummary(it.message.action, it.message.params, lang);
-            const promptText = stripReplyPrefix(stripDropboxInputNote(it.message.params.prompt ?? ""));
-            const refPaths = it.message.params.reference_dropbox_paths ?? [];
+            const promptText = stripReplyPrefix(stripResourceInputNote(it.message.params.prompt ?? ""));
+            const refPaths = it.message.params.reference_file_paths ?? [];
             const ownerReplyTo = it.message.params.reply_to ?? null;
             return (
               <div key={it.message.id} className="exchange">
@@ -647,7 +647,7 @@ export function MuseRoom(props: {
                   <div className="body">{o.prompt}</div>
                   {o.files.length > 0 && (
                     <div className="statusline">
-                      {t("dropbox.attachedFiles", { count: o.files.length })}:{" "}
+                      {t("res.attachedFiles", { count: o.files.length })}:{" "}
                       {o.files.map((f) => f.name).join(", ")}
                     </div>
                   )}
@@ -737,7 +737,7 @@ function MuseReply(props: {
     );
   }
   const text = r.output?.text ?? "";
-  const paths = r.output?.dropbox_paths ?? [];
+  const paths = r.output?.file_paths ?? [];
   return (
     <MessageBubble
       side="muse"
@@ -746,7 +746,7 @@ function MuseReply(props: {
       copyValue={text || undefined}
       notes={r.output?.notes ?? null}
       onReply={() => props.onReply(text, paths.length)}
-      footer={paths.length > 0 ? t("museRoom.dropboxFiles", { count: paths.length }) : null}
+      footer={paths.length > 0 ? t("museRoom.attachedFiles", { count: paths.length }) : null}
     >
       <ResourceCards paths={paths} />
       {text && (

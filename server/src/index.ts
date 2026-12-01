@@ -11,12 +11,12 @@ import {
 } from "./auth.js";
 import { closeDb, startMaintenance } from "./db.js";
 import {
-  handleDropboxDistribute,
-  handleDropboxRaw,
-  handleDropboxTempLink,
-  handleDropboxThumb,
-  handleDropboxUpload,
-} from "./dropbox.js";
+  handleResourceDistribute,
+  handleResourceRaw,
+  handleResourceTempLink,
+  handleResourceThumb,
+  handleResourceUpload,
+} from "./resources.js";
 import { env } from "./env.js";
 import { mountFiles } from "./files.js";
 import { mountGateway } from "./gateway.js";
@@ -70,37 +70,37 @@ mountAuth(app);
 
 // Signed-token raw media proxy — <img>/<video> src cannot send auth headers,
 // so this GET authenticates via the HMAC query minted by the temp-link call.
-app.get("/api/dropbox/raw", handleDropboxRaw);
+app.get("/api/resources/raw", handleResourceRaw);
 
 // Raw binary upload must run before JSON body parsing so octet-stream stays a Buffer.
 app.post(
-  "/api/dropbox/upload",
+  "/api/resources/upload",
   requireOwnerAuth,
   express.raw({ type: "application/octet-stream", limit: "50mb" }),
-  handleDropboxUpload,
+  handleResourceUpload,
 );
 
 const jsonParser = express.json({ limit: "2mb" });
 
 app.post(
-  "/api/dropbox/temp-link",
+  "/api/resources/temp-link",
   requireOwnerAuth,
   jsonParser,
-  handleDropboxTempLink,
+  handleResourceTempLink,
 );
 
 app.post(
-  "/api/dropbox/thumb",
+  "/api/resources/thumb",
   requireOwnerAuth,
   jsonParser,
-  handleDropboxThumb,
+  handleResourceThumb,
 );
 
 app.post(
-  "/api/dropbox/distribute",
+  "/api/resources/distribute",
   requireOwnerAuth,
   jsonParser,
-  handleDropboxDistribute,
+  handleResourceDistribute,
 );
 
 app.post("/api/openai/test", requireOwnerAuth, jsonParser, handleOpenAITest);

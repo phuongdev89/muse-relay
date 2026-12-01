@@ -1,7 +1,7 @@
 import type { Request, Response } from "express";
 import { getOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
-import { validateResourcePath } from "./dropbox.js";
+import { validateResourcePath } from "./resources.js";
 import { env } from "./env.js";
 import {
   buildGatewayApiProxyUrl,
@@ -541,7 +541,7 @@ function parseChatMessages(raw: unknown): ChatMessage[] | null {
   return out;
 }
 
-function parseAttachmentDropboxPaths(raw: unknown): string[] | null {
+function parseAttachmentFilePaths(raw: unknown): string[] | null {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw) || raw.length > MAX_ATTACHMENTS) return null;
   const out: string[] = [];
@@ -612,15 +612,15 @@ async function hydrateAttachmentsIntoLastUserMessage(
   const imageParts: ChatContentPart[] = [];
   let remainingTextBudget = MAX_TEXT_CHARS_TOTAL;
 
-  for (const dbxPath of attachmentPaths) {
-    if (!isGatewayFilePath(dbxPath)) {
+  for (const filePath of attachmentPaths) {
+    if (!isGatewayFilePath(filePath)) {
       continue;
     }
 
-    const ext = getLowerExtension(dbxPath);
-    const fallbackName = dbxPath.split("/").pop() ?? dbxPath;
-    if (!getGatewayFileForOwner(dbxPath, ownerId)) {
-      textNotes.push(formatTempLinkNote(dbxPath, fallbackName, ownerId));
+    const ext = getLowerExtension(filePath);
+    const fallbackName = filePath.split("/").pop() ?? filePath;
+    if (!getGatewayFileForOwner(filePath, ownerId)) {
+      textNotes.push(formatTempLinkNote(filePath, fallbackName, ownerId));
       continue;
     }
 
@@ -628,11 +628,11 @@ async function hydrateAttachmentsIntoLastUserMessage(
 
     if (imageMime) {
       try {
-        const dl = readGatewayFileBuffer(dbxPath, MAX_IMAGE_BYTES);
+        const dl = readGatewayFileBuffer(filePath, MAX_IMAGE_BYTES);
         const dataUri = `data:${imageMime};base64,${dl.buffer.toString("base64")}`;
         imageParts.push({ type: "image_url", image_url: { url: dataUri } });
       } catch {
-        textNotes.push(formatTempLinkNote(dbxPath, fallbackName, ownerId));
+        textNotes.push(formatTempLinkNote(filePath, fallbackName, ownerId));
       }
       continue;
     }
@@ -640,7 +640,7 @@ async function hydrateAttachmentsIntoLastUserMessage(
     if (TEXT_EXTS.has(ext)) {
       let handledAsText = false;
       try {
-        const dl = readGatewayFileBuffer(dbxPath, MAX_TEXT_BYTES);
+        const dl = readGatewayFileBuffer(filePath, MAX_TEXT_BYTES);
         const decoded = decodeUtf8TextIfNonBinary(dl.buffer);
         if (decoded !== null && remainingTextBudget > 0) {
           const maxForFile = Math.min(MAX_TEXT_CHARS_PER_FILE, remainingTextBudget);
@@ -658,12 +658,12 @@ async function hydrateAttachmentsIntoLastUserMessage(
         // Fall through to temp link fallback when oversized or read fails.
       }
       if (!handledAsText) {
-        textNotes.push(formatTempLinkNote(dbxPath, fallbackName, ownerId));
+        textNotes.push(formatTempLinkNote(filePath, fallbackName, ownerId));
       }
       continue;
     }
 
-    textNotes.push(formatTempLinkNote(dbxPath, fallbackName, ownerId));
+    textNotes.push(formatTempLinkNote(filePath, fallbackName, ownerId));
   }
 
   if (textNotes.length === 0 && imageParts.length === 0) {
@@ -742,7 +742,7 @@ function buildRosterNote(
  * `POST /api/openai/chat`
  * Proxies a non-streaming chat completion for a registered `relay_agents_openai`
  * agent, combining its `system_prompt` with optional conversation context and
- * hydrated Dropbox attachments.
+ * hydrated Gateway attachments.
  */
 export async function handleOpenAIChat(
   req: Request,
@@ -752,7 +752,7 @@ export async function handleOpenAIChat(
     agent_id?: unknown;
     messages?: unknown;
     conversation_id?: unknown;
-    attachment_dropbox_paths?: unknown;
+    attachment_file_paths?: unknown;
   };
 
   const agentId = nonEmptyString(body.agent_id);
@@ -777,11 +777,11 @@ export async function handleOpenAIChat(
     conversationId = rawConvId;
   }
 
-  const attachmentPaths = parseAttachmentDropboxPaths(
-    body.attachment_dropbox_paths,
+  const attachmentPaths = parseAttachmentFilePaths(
+    body.attachment_file_paths,
   );
   if (attachmentPaths === null) {
-    res.status(400).json({ error: "invalid_attachment_dropbox_paths" });
+    res.status(400).json({ error: "invalid_attachment_file_paths" });
     return;
   }
 

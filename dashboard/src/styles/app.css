@@ -1498,7 +1498,7 @@ input[type="checkbox"] { width: auto; accent-color: var(--color-accent); }
   animation: spin 0.9s linear infinite;
 }
 
-/* ---- Dropbox Resource Cards & URL Previews ---- */
+/* ---- Gateway Resource Cards & URL Previews ---- */
 
 /* Layout helper shared by gallery head & json toolbar */
 .grow { flex: 1 1 auto; min-width: 0; }
@@ -1613,7 +1613,7 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
     transform var(--dur-fast) var(--ease-out),
     opacity var(--dur-short) var(--ease-out);
 }
-/* Blur-up (Facebook-style LQIP): the tiny Dropbox thumb stretches over the
+/* Blur-up (Facebook-style LQIP): the tiny resource thumb stretches over the
  * whole frame until the full media fades in above it. */
 .res-media-frame > img.res-media-lqip {
   position: absolute;

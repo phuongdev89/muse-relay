@@ -14,8 +14,8 @@ Relay v2.0.0 upgrades agent connectivity and artifact transport from 1.x HTTP po
 | **Transport (Primary)** | 10s HTTP `POST /claim_message` | Persistent WebSocket `GET /functions/v1/ws` (server push `message` & `patch`) | Yes — WebSocket is additive |
 | **Transport (Fallback)** | 10s HTTP `POST /claim_message` + 5m watchdog | HTTP Long-Poll (`wait_seconds: 0..25`) + 5m watchdog | Yes — `wait_seconds` defaults to `0` |
 | **Heartbeat** | Every HTTP `claim_message` | WS upgrade + WS `ping` frame + every HTTP `claim_message` | Yes |
-| **Output Files** | External 1.x path output | Upload to Gateway `POST /functions/v1/upload` → returns `gw://<uuid>/<name>` | Yes — server `output.dropbox_paths` key accepts `gw://` natively |
-| **Reference Files** | `params.reference_dropbox_paths` | `message.reference_signed_urls` + `GET /functions/v1/files/:id` (HMAC query or `x-relay-token`, supports `Range`) | Yes — `reference_dropbox_paths` carries `gw://` paths |
+| **Output Files** | External 1.x path output | Upload to Gateway `POST /functions/v1/upload` → returns `gw://<uuid>/<name>` | Yes — server `output.file_paths` key accepts `gw://` natively |
+| **Reference Files** | Legacy 1.x reference paths | `message.reference_signed_urls` + `GET /functions/v1/files/:id` (HMAC query or `x-relay-token`, supports `Range`) | Yes — `params.reference_file_paths` carries `gw://` paths |
 | **Patch Channel** | `POST /claim_patch` & `POST /submit_patch_result` (Ed25519) | Same Ed25519 manifest + WS server push (`type: "patch"`) + HTTP fallback | Yes — Ed25519 verification unchanged |
 | **Telemetry & Version** | `1.1.2` / `patch_seq: 3` | `2.0.0` / `patch_seq: 4` + new `features` flags (`websocket`, `long_poll`, `gateway_files`) | Yes — additive keys in `features` |
 
@@ -23,7 +23,7 @@ Relay v2.0.0 upgrades agent connectivity and artifact transport from 1.x HTTP po
 
 ## 2. Why Manual v2.0.0 Upgrade Cannot Be Pushed Over 1.1.2 OTA
 
-Existing agents at `1.1.2` have their `custom.agent-relay` connector `api_hosts` and `RELAY_BASE_URL` pinned to the old Supabase origin, and their Ed25519 patch channel only claims from the old origin until re-pointed.
+Existing agents at `1.1.2` have their `custom.agent-relay` connector `api_hosts` and `RELAY_BASE_URL` pinned to the old remote origin, and their Ed25519 patch channel only claims from the old origin until re-pointed.
 Therefore, upgrading from `1.1.2` → `2.0.0` is performed via **one atomic owner-chat prompt per agent**, reusing the agent's existing vaulted `RELAY_TOKEN` (no token pasted in chat).
 
 Recommended live rollout order:
@@ -139,7 +139,7 @@ All client frames are JSON objects; include an optional string `"id"` to correla
     "message_id": "<uuid>",
     "claim_id": "<uuid>",
     "status": "done",
-    "output": {"dropbox_paths": ["gw://..."], "notes": null, "text": "..."}
+    "output": {"file_paths": ["gw://..."], "notes": null, "text": "..."}
   }
   ```
 - **`submit_patch_result`**:
@@ -206,7 +206,7 @@ Matches [server/src/files.ts](../../server/src/files.ts), [server/src/relay/rout
   }
   ```
 - **Retry deduplication (`200`, `deduplicated: true`):** retrying an upload with the same `(message_id, claim_id, filename, sha256)` (using the server-computed `sha256` and sanitized `filename`, even without `X-Content-Sha256`) returns `200 OK` with the existing file metadata (`gw_path`, `id`, `sha256`, `message_id`, `claim_id`, `"deduplicated": true`) without storing a duplicate file. Different filenames with identical bytes in the same job remain distinct files.
-- Place the returned `gw_path` inside `submit_result.output.dropbox_paths` (the JSON field key stays `dropbox_paths` for wire compatibility, max 8 `gw://...` items). `submit_result` only accepts `gw://` paths uploaded by the calling agent and bound to the exact `message_id` + `claim_id` being submitted (files from other jobs or agents are rejected). No external storage setup or Dropbox account is needed in v2.0.0.
+- Place the returned `gw_path` inside `submit_result.output.file_paths` (max 8 `gw://...` items). `submit_result` only accepts `gw://` paths uploaded by the calling agent and bound to the exact `message_id` + `claim_id` being submitted (files from other jobs or agents are rejected). No external file-storage setup is needed in v2.0.0.
 
 ### 5.2 Downloading Reference Inputs (`GET /functions/v1/files/:id`)
 When `claim_message` delivers `message.reference_signed_urls` (`[{ "path": "gw://...", "signed_url": "https://<HOST>/functions/v1/files/<uuid>?exp=...&sig=..." }]`):

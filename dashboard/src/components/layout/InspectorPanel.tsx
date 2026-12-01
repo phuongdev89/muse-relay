@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { fileName, resourceLabel } from "../../lib/dropbox";
+import { fileName, resourceLabel } from "../../lib/resources";
 import {
   fmtRelativeAge,
   fmtTime,
@@ -461,7 +461,7 @@ function ConversationInspector(props: {
       </div>
 
       <div className="insp-section">
-        <span className="insp-label">{t("insp.dropboxFiles", { count: paths.length })}</span>
+        <span className="insp-label">{t("insp.threadFiles", { count: paths.length })}</span>
         <InspectorFileList paths={paths} emptyText={t("insp.noFilesConv")} />
       </div>
     </>
@@ -590,7 +590,7 @@ function MuseInspector(props: {
       </div>
 
       <div className="insp-section">
-        <span className="insp-label">{t("insp.dropboxFiles", { count: paths.length })}</span>
+        <span className="insp-label">{t("insp.threadFiles", { count: paths.length })}</span>
         <InspectorFileList paths={paths} emptyText={t("insp.noFilesThread")} />
       </div>
 
@@ -647,15 +647,15 @@ function OverviewInspector() {
       </div>
 
       <div className="insp-section">
-        <span className="insp-label">{t("insp.ovDropboxTitle")}</span>
+        <span className="insp-label">{t("insp.ovStorageTitle")}</span>
         <div className="insp-note-box">
           <div className="insp-note-line">
             <FolderIcon size={14} />
             <span>
-              {t("insp.ovDropboxLine")} <code>gw://</code>.
+              {t("insp.ovStorageLine")} <code>gw://</code>.
             </span>
           </div>
-          <p>{t("insp.ovDropboxNote")}</p>
+          <p>{t("insp.ovStorageNote")}</p>
         </div>
       </div>
     </>

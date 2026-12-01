@@ -144,13 +144,11 @@ export function AddMuseWizard(props: {
       const recipient = newUuid();
       const token = randomHex(32);
       const tokenHash = await sha256Hex(token);
-      const effectiveCreateRoot = `/gw-${recipient.slice(0, 8)}/`;
 
       const err = await createMuse({
         recipient,
         name: trimmedName,
         token_hash: tokenHash,
-        dropbox_root: effectiveCreateRoot,
         ...caps,
       });
       if (err) {
@@ -175,7 +173,6 @@ export function AddMuseWizard(props: {
       props.onCreated({
         recipient,
         name: trimmedName,
-        dropbox_root: effectiveCreateRoot,
         ...caps,
         setup_done: false,
         first_connected_at: null,

@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { resourceKind, type ResourceKind } from "../../lib/dropbox";
+import { resourceKind, type ResourceKind } from "../../lib/resources";
 
 export interface IconProps {
   size?: number;

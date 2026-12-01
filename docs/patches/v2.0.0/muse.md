@@ -96,18 +96,18 @@ Mọi endpoint đều nằm trên cùng host `<GATEWAY_HOST>` dưới tiền t�
   - Khi retry upload, server tự deduplicate theo bộ `(message_id, claim_id, filename, sha256)` bằng **hash server tự tính kể cả khi client không gửi header `X-Content-Sha256`**: cùng `filename` + cùng nội dung trả về lại đúng `gw_path` cũ (`200`, `deduplicated: true`) mà không tạo file trùng; hai file khác tên nhưng trùng nội dung byte trong cùng một job vẫn tách thành 2 `gw_path` riêng.
   - `submit_result` chỉ chấp nhận các `gw://` path do chính agent upload và khớp đúng `message_id` + `claim_id` đang xử lý (không gắn file từ job khác).
 - Tên file khuyên dùng dạng `yyyy-mm-dd_hh-mm-ss_<slug>.<ext>` (giờ `Asia/Bangkok`).
-- Đưa `gw_path` nhận được (ví dụ `gw://<uuid>/2026-12-01_15-30-00_output.png`) vào mảng `output.dropbox_paths` khi gọi `submit_result` (giữ đúng tên khóa JSON `dropbox_paths` theo schema API, tối đa 8 phần tử `gw://...`). Xóa file tạm local sau khi `submit_result` thành công.
+- Đưa `gw_path` nhận được (ví dụ `gw://<uuid>/2026-12-01_15-30-00_output.png`) vào mảng `output.file_paths` khi gọi `submit_result` (tối đa 8 phần tử `gw://...`). Xóa file tạm local sau khi `submit_result` thành công.
 
 #### 3B. Tải file tham chiếu đầu vào (`GET https://<GATEWAY_HOST>/functions/v1/files/:id`)
-Khi nhận message có tài nguyên tham chiếu trong `message.reference_signed_urls` hoặc `params.reference_dropbox_paths` / `params.reference_storage_paths`:
+Khi nhận message có tài nguyên tham chiếu trong `message.reference_signed_urls` hoặc `params.reference_file_paths`:
 1. Ưu tiên lấy URL đã ký từ `message.reference_signed_urls` (`[{"path": "gw://...", "signed_url": "https://<GATEWAY_HOST>/functions/v1/files/<id>?exp=...&sig=..."}]`) và tải trực tiếp bằng HTTP `GET signed_url` (hiệu lực 1 giờ, hỗ trợ `Range`, không cần `x-relay-token`).
 2. Hoặc trích `<file_id>` từ chuỗi `gw://<file_id>/<filename>` và gọi `GET https://<GATEWAY_HOST>/functions/v1/files/<file_id>` kèm header `x-relay-token` (`allow_redirects=False`).
 
 #### 3C. Phạm vi công việc & Nghi thức giữ nguyên
 - Các `action` được bật cho bạn: "chat", "image", "video", "command".
-- `action = "chat"`: trả lời bằng `output.text` (không rỗng). Nếu tạo tài nguyên (`md`/`txt`/`csv`/`docx`/`xlsx`/`zip`), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`) để lấy `gw_path` và trả cả `output.text` lẫn mảng `output.dropbox_paths` chứa `gw_path`.
-- `action = "image"`: tạo ảnh từ `prompt` (+ ảnh tham chiếu nếu có), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`) để lấy `gw_path` và trả tối thiểu 1 `gw_path` trong mảng `output.dropbox_paths`.
-- `action = "video"`: tạo video từ `prompt` (+ tối đa 2 file tham chiếu nếu có), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`; hỗ trợ tối đa `100 MiB`, ưu tiên `application/octet-stream` để không phình dung lượng) và trả tối thiểu 1 `gw_path` trong mảng `output.dropbox_paths`.
+- `action = "chat"`: trả lời bằng `output.text` (không rỗng). Nếu tạo tài nguyên (`md`/`txt`/`csv`/`docx`/`xlsx`/`zip`), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`) để lấy `gw_path` và trả cả `output.text` lẫn mảng `output.file_paths` chứa `gw_path`.
+- `action = "image"`: tạo ảnh từ `prompt` (+ ảnh tham chiếu nếu có), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`) để lấy `gw_path` và trả tối thiểu 1 `gw_path` trong mảng `output.file_paths`.
+- `action = "video"`: tạo video từ `prompt` (+ tối đa 2 file tham chiếu nếu có), upload qua `POST /functions/v1/upload` (gắn `message_id` + `claim_id` đang xử lý, khuyến nghị `sha256`; hỗ trợ tối đa `100 MiB`, ưu tiên `application/octet-stream` để không phình dung lượng) và trả tối thiểu 1 `gw_path` trong mảng `output.file_paths`.
 - `action = "command"`: xử lý `usage` (đọc usage/quota tài khoản AI khi owner hỏi, chỉ đọc) và `version` (helper bắt trực tiếp bằng code, trả JSON schema v2.0.0).
 - Giữ nguyên toàn bộ nghi thức an toàn từ `1.1.2`:
   - Sidecar `<message_id>.meta.json` chỉ chứa `message_id`, `claim_id`, `action`, `claim_expires_at`.
@@ -142,7 +142,7 @@ Khi nhận message có tài nguyên tham chiếu trong `message.reference_signed
    - Kiểm tra kết nối WebSocket `wss://<GATEWAY_HOST>/functions/v1/ws` (hoặc ghi nhận rõ nếu môi trường buộc dùng HTTP Long-Poll fallback): nhận `welcome`, gửi `ping` -> nhận `pong`.
    - Gọi HTTP `POST https://<GATEWAY_HOST>/functions/v1/claim_message` với `{}` và header `X-Relay-Version: 2.0.0`, `X-Patch-Seq: 4` -> trả `{"message": null}` (hoặc claim hợp lệ nếu có tin).
    - Kiểm tra gọi `POST https://<GATEWAY_HOST>/functions/v1/upload` thiếu `X-Message-Id`/`X-Claim-Id` -> phải bị từ chối `400`.
-   - Chạy bộ kiểm tra cục bộ cho handler `/version` và `/usage` -> ra đúng JSON schema, `output.notes = null`, `output.dropbox_paths = []`.
+   - Chạy bộ kiểm tra cục bộ cho handler `/version` và `/usage` -> ra đúng JSON schema, `output.notes = null`, `output.file_paths = []`.
    - Nếu bất kỳ bước nào lỗi hạ tầng không khắc phục được -> **khôi phục snapshot `"<CURRENT_PATCH_SEQ>-<CURRENT_VERSION>"`** và báo owner.
 3. Khi tất cả đạt -> cập nhật state: `RELAY_VERSION="2.0.0"`, `PATCH_SEQ=4`, `LAST_SEEN_PATCH_SEQ=4`, tạo snapshot mốc `"4-2.0.0"`, chuyển hook/scheduler sang bản mới (giữ watchdog cron 5 phút).
 4. **Trả lời xác nhận cho owner** trong chat này gồm đủ 4 ý:

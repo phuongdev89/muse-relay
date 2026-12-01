@@ -78,7 +78,6 @@ function fileSigningKey(): string {
   return (
     process.env.RELAY_SIGNING_SECRET?.trim() ||
     env.relaySigningSecret ||
-    env.supabaseSecretKey ||
     ""
   );
 }
@@ -633,7 +632,7 @@ export function mountFiles(app: Express): void {
       res.status(201).json({
         file_id: saved.id,
         path: saved.gwPath,
-        dropbox_path: saved.gwPath,
+        file_path: saved.gwPath,
         name: saved.filename,
         size: saved.size,
         sha256: saved.sha256,

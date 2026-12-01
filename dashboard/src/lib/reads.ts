@@ -96,7 +96,7 @@ export function seedBaseline(ids: string[], iso: string): void {
 // ---- unread computation ------------------------------------------------------
 
 /** Group fan-out rows carry a `[<sender>]: ` prompt prefix (see
- * supabase/functions/_shared/relay.ts fanoutGroupMessage: prompt =
+ * server/src/relay/groups.ts fanoutGroupMessage: prompt =
  * `[${fromName}]: ${utterance}`). An owner utterance is the owner's own
  * writing — nothing the owner needs to read — so it never counts. */
 export function ownerPromptPrefix(ownerDisplayName: string): string {

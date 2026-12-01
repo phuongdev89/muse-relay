@@ -49,7 +49,7 @@ function rejectUnknownKeys(
   }
 }
 
-export function isValidDropboxPath(value: unknown): value is string {
+export function isValidFilePath(value: unknown): value is string {
   if (typeof value !== "string") return false;
   return value === value.trim() && isGatewayFilePath(value);
 }
@@ -161,55 +161,25 @@ function readUsageCommand(params: Record<string, unknown>): string | undefined {
   return readCommand(params, ["usage"]);
 }
 
-function readReferencePaths(
-  params: Record<string, unknown>,
-  ownerId: string,
-  maxItems: number,
-): string[] {
-  const value = params["reference_storage_paths"] ?? [];
-  if (!Array.isArray(value) || value.length > maxItems) {
-    throw new Error(
-      `reference_storage_paths must be an array of at most ${maxItems} paths`,
-    );
-  }
-  const paths: string[] = [];
-  for (const item of value) {
-    if (typeof item !== "string") {
-      throw new Error("reference_storage_paths items must be strings");
-    }
-    if (
-      !item.startsWith(`${ownerId}/`) ||
-      item.includes("..") ||
-      item.length > 512
-    ) {
-      throw new Error(
-        "reference_storage_paths must stay inside the owner's folder",
-      );
-    }
-    paths.push(item);
-  }
-  return paths;
-}
-
-function readReferenceDropboxPaths(
+function readReferenceFilePaths(
   params: Record<string, unknown>,
   maxItems: number,
 ): string[] | undefined {
-  if (params["reference_dropbox_paths"] === undefined) return undefined;
-  const value = params["reference_dropbox_paths"];
+  if (params["reference_file_paths"] === undefined) return undefined;
+  const value = params["reference_file_paths"];
   if (!Array.isArray(value) || value.length > maxItems) {
     throw new Error(
-      `reference_dropbox_paths must be an array of at most ${maxItems} paths`,
+      `reference_file_paths must be an array of at most ${maxItems} paths`,
     );
   }
   const paths: string[] = [];
   for (const item of value) {
     if (typeof item !== "string") {
-      throw new Error("reference_dropbox_paths items must be strings");
+      throw new Error("reference_file_paths items must be strings");
     }
-    if (!isValidDropboxPath(item)) {
+    if (!isValidFilePath(item)) {
       throw new Error(
-        "reference_dropbox_paths must be valid gw:// gateway file paths",
+        "reference_file_paths must be valid gw:// gateway file paths",
       );
     }
     paths.push(item);
@@ -265,7 +235,6 @@ function readReplyTo(params: Record<string, unknown>): ReplyToMeta | undefined {
 export function validateParams(
   action: unknown,
   params: unknown,
-  ownerId: string,
 ): {
   action: "chat" | "image" | "video" | "command";
   params: Record<string, unknown>;
@@ -302,13 +271,12 @@ export function validateParams(
       "aspect_ratio",
       "count",
       "duration_seconds",
-      "reference_storage_paths",
-      "reference_dropbox_paths",
+      "reference_file_paths",
       "command",
       "reply_to",
     ]);
     const resourceType = readResourceType(params);
-    const dbxPaths = readReferenceDropboxPaths(params, 4);
+    const filePaths = readReferenceFilePaths(params, 4);
     const command = readUsageCommand(params);
     const replyTo = readReplyTo(params);
     return {
@@ -328,8 +296,7 @@ export function validateParams(
         ),
         count: readIntInRange(params, "count", 1, 1, 4),
         duration_seconds: readIntInRange(params, "duration_seconds", 8, 5, 10),
-        reference_storage_paths: readReferencePaths(params, ownerId, 4),
-        ...(dbxPaths ? { reference_dropbox_paths: dbxPaths } : {}),
+        ...(filePaths ? { reference_file_paths: filePaths } : {}),
         ...(command ? { command } : {}),
         ...(replyTo ? { reply_to: replyTo } : {}),
       },
@@ -341,12 +308,11 @@ export function validateParams(
       "prompt",
       "aspect_ratio",
       "count",
-      "reference_storage_paths",
-      "reference_dropbox_paths",
+      "reference_file_paths",
       "thread_id",
       "reply_to",
     ]);
-    const dbxPaths = readReferenceDropboxPaths(params, 4);
+    const filePaths = readReferenceFilePaths(params, 4);
     const replyTo = readReplyTo(params);
     return {
       action,
@@ -359,8 +325,7 @@ export function validateParams(
           "9:16",
         ),
         count: readIntInRange(params, "count", 1, 1, 4),
-        reference_storage_paths: readReferencePaths(params, ownerId, 4),
-        ...(dbxPaths ? { reference_dropbox_paths: dbxPaths } : {}),
+        ...(filePaths ? { reference_file_paths: filePaths } : {}),
         ...(replyTo ? { reply_to: replyTo } : {}),
       },
     };
@@ -371,12 +336,11 @@ export function validateParams(
       "prompt",
       "aspect_ratio",
       "duration_seconds",
-      "reference_storage_paths",
-      "reference_dropbox_paths",
+      "reference_file_paths",
       "thread_id",
       "reply_to",
     ]);
-    const dbxPaths = readReferenceDropboxPaths(params, 2);
+    const filePaths = readReferenceFilePaths(params, 2);
     const replyTo = readReplyTo(params);
     return {
       action,
@@ -385,8 +349,7 @@ export function validateParams(
         thread_id: readThreadId(params),
         aspect_ratio: readAspectRatio(params, ["9:16", "16:9"], "9:16"),
         duration_seconds: readIntInRange(params, "duration_seconds", 8, 5, 10),
-        reference_storage_paths: readReferencePaths(params, ownerId, 2),
-        ...(dbxPaths ? { reference_dropbox_paths: dbxPaths } : {}),
+        ...(filePaths ? { reference_file_paths: filePaths } : {}),
         ...(replyTo ? { reply_to: replyTo } : {}),
       },
     };
@@ -395,31 +358,31 @@ export function validateParams(
   throw new Error("action must be 'chat', 'image', 'video' or 'command'");
 }
 
-/** Validates per-recipient `reference_dropbox_paths_by_recipient` map. */
-export function parseReferenceDropboxPathsByRecipient(
+/** Validates per-recipient `reference_file_paths_by_recipient` map. */
+export function parseReferenceFilePathsByRecipient(
   raw: unknown,
 ): Record<string, string[]> | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!isRecord(raw)) {
-    throw new Error("reference_dropbox_paths_by_recipient must be an object");
+    throw new Error("reference_file_paths_by_recipient must be an object");
   }
   const out: Record<string, string[]> = {};
   for (const [key, value] of Object.entries(raw)) {
     if (!LOOSE_UUID_RE.test(key)) {
       throw new Error(
-        "reference_dropbox_paths_by_recipient keys must be UUIDs",
+        "reference_file_paths_by_recipient keys must be UUIDs",
       );
     }
     if (!Array.isArray(value) || value.length > 4) {
       throw new Error(
-        "reference_dropbox_paths_by_recipient values must be arrays of at most 4 paths",
+        "reference_file_paths_by_recipient values must be arrays of at most 4 paths",
       );
     }
     const paths: string[] = [];
     for (const item of value) {
-      if (!isValidDropboxPath(item)) {
+      if (!isValidFilePath(item)) {
         throw new Error(
-          "reference_dropbox_paths_by_recipient items must be valid gw:// gateway file paths",
+          "reference_file_paths_by_recipient items must be valid gw:// gateway file paths",
         );
       }
       paths.push(item);
@@ -442,19 +405,13 @@ export function prependReplyQuote(
  * Validates a `submit_result` request body against `gw://` gateway file path
  * syntax. Ownership and claim binding are checked atomically inside `submitResult`.
  */
-export function validateResultBody(
-  body: unknown,
-  dropboxRoot?: string,
-  ownerId?: string,
-): {
+export function validateResultBody(body: unknown): {
   message_id: string;
   claim_id: string;
   status: "done" | "failed";
   output: Record<string, unknown>;
   error: string | null;
 } {
-  void dropboxRoot;
-  void ownerId;
   if (!isRecord(body)) throw new Error("body must be an object");
   rejectUnknownKeys(body, [
     "message_id",
@@ -482,19 +439,19 @@ export function validateResultBody(
 
   const rawOutput = body["output"] ?? {};
   if (!isRecord(rawOutput)) throw new Error("output must be an object");
-  rejectUnknownKeys(rawOutput, ["dropbox_paths", "notes", "text"]);
-  const rawPaths = rawOutput["dropbox_paths"] ?? [];
+  rejectUnknownKeys(rawOutput, ["file_paths", "notes", "text"]);
+  const rawPaths = rawOutput["file_paths"] ?? [];
   if (!Array.isArray(rawPaths) || rawPaths.length > 8) {
-    throw new Error("output.dropbox_paths must be an array of at most 8 paths");
+    throw new Error("output.file_paths must be an array of at most 8 paths");
   }
-  const dropboxPaths: string[] = [];
+  const filePaths: string[] = [];
   for (const item of rawPaths) {
-    if (!isValidDropboxPath(item)) {
+    if (!isValidFilePath(item)) {
       throw new Error(
-        "output.dropbox_paths must be valid gw:// gateway file paths",
+        "output.file_paths must be valid gw:// gateway file paths",
       );
     }
-    dropboxPaths.push(item);
+    filePaths.push(item);
   }
   const notes = rawOutput["notes"] ?? null;
   if (notes !== null && (typeof notes !== "string" || notes.length > 2000)) {
@@ -535,7 +492,7 @@ export function validateResultBody(
     message_id: messageId,
     claim_id: claimId,
     status,
-    output: { dropbox_paths: dropboxPaths, notes, text },
+    output: { file_paths: filePaths, notes, text },
     error,
   };
 }

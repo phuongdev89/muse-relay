@@ -2,7 +2,7 @@ import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
-import { validateResourcePath } from "./dropbox.js";
+import { validateResourcePath } from "./resources.js";
 import { getGatewayFileForOwner, parseGatewayFilePath } from "./files.js";
 import {
   insertMuseJob,
@@ -89,7 +89,7 @@ export interface GenerateJobResult {
   index: number;
   recipient: string;
   muse_name: string;
-  dropbox_paths: string[];
+  file_paths: string[];
   error: string | null;
 }
 
@@ -217,15 +217,15 @@ function parseResultsJson(raw: string): GenerateJobResult[] {
           : results.length;
       const recipient = typeof item.recipient === "string" ? item.recipient : "";
       const museName = typeof item.muse_name === "string" ? item.muse_name : "";
-      const paths = Array.isArray(item.dropbox_paths)
-        ? item.dropbox_paths.filter((p): p is string => typeof p === "string")
+      const paths = Array.isArray(item.file_paths)
+        ? item.file_paths.filter((p): p is string => typeof p === "string")
         : [];
       const error = typeof item.error === "string" ? item.error : null;
       results.push({
         index,
         recipient,
         muse_name: museName,
-        dropbox_paths: paths,
+        file_paths: paths,
         error,
       });
     }
@@ -530,8 +530,8 @@ function abortJobControllers(jobIds: string[]): void {
 function hasValidSelectedMedia(frame: Record<string, unknown>): boolean {
   return (
     isRecord(frame.selected) &&
-    typeof frame.selected.dropbox_path === "string" &&
-    frame.selected.dropbox_path.trim().length > 0
+    typeof frame.selected.file_path === "string" &&
+    frame.selected.file_path.trim().length > 0
   );
 }
 
@@ -541,8 +541,8 @@ function extractMediaRefObjects(raw: unknown): Record<string, unknown>[] {
   for (const item of raw) {
     if (
       isRecord(item) &&
-      typeof item.dropbox_path === "string" &&
-      item.dropbox_path.trim().length > 0
+      typeof item.file_path === "string" &&
+      item.file_path.trim().length > 0
     ) {
       out.push(item);
     }
@@ -559,7 +559,7 @@ function mergeCandidatesByPath(
   const merged: Record<string, unknown>[] = [];
   const seen = new Set<string>();
   for (const item of [...existing, ...incoming]) {
-    const p = String(item.dropbox_path).trim();
+    const p = String(item.file_path).trim();
     if (!p || seen.has(p)) continue;
     seen.add(p);
     merged.push(item);
@@ -652,7 +652,7 @@ const mergeGenerationResultTx = db.transaction(
       | undefined;
     if (!projRow) return null;
 
-    const validPaths = result.dropbox_paths.filter(
+    const validPaths = result.file_paths.filter(
       (p): p is string => typeof p === "string" && p.trim().length > 0,
     );
     if (validPaths.length === 0) {
@@ -678,9 +678,9 @@ const mergeGenerationResultTx = db.transaction(
     }
 
     const scene = { ...rawScene };
-    const newRefs = validPaths.map((dropboxPath) => ({
+    const newRefs = validPaths.map((filePath) => ({
       id: randomUUID(),
-      dropbox_path: dropboxPath,
+      file_path: filePath,
       muse_recipient: result.recipient,
       muse_name: result.muse_name,
       created_at: now,
@@ -749,7 +749,7 @@ const finalizeGenerationJobTx = db.transaction(
 
     const now = new Date().toISOString();
     const hasAnyOutput = results.some((r) =>
-      r.dropbox_paths.some((p) => typeof p === "string" && p.trim().length > 0),
+      r.file_paths.some((p) => typeof p === "string" && p.trim().length > 0),
     );
     const firstError =
       results.find((r) => typeof r.error === "string" && r.error.trim().length > 0)
@@ -845,13 +845,13 @@ const finalizeGenerationJobTx = db.transaction(
     } else {
       const existingVideo = isRecord(scene.video) ? scene.video : {};
       const candidates = extractMediaRefObjects(existingVideo.candidates);
-      const hasVideoPath = Boolean(nonEmptyString(existingVideo.dropbox_path));
+      const hasVideoPath = Boolean(nonEmptyString(existingVideo.file_path));
 
       if (!hasVideoPath && candidates.length === 1) {
         const only = candidates[0]!;
         const nextVideo: Record<string, unknown> = {
           ...existingVideo,
-          dropbox_path: only.dropbox_path,
+          file_path: only.file_path,
           candidates: [],
           error: null,
         };
@@ -1668,13 +1668,13 @@ function mergeIncomingProjectState(
       if (!srvVideo || !cliVideo) continue;
 
       const nextVideo: Record<string, unknown> = { ...cliVideo };
-      const cliPath = nonEmptyString(cliVideo.dropbox_path);
-      const srvPath = nonEmptyString(srvVideo.dropbox_path);
+      const cliPath = nonEmptyString(cliVideo.file_path);
+      const srvPath = nonEmptyString(srvVideo.file_path);
       const cliCandidates = extractMediaRefObjects(cliVideo.candidates);
       const srvCandidates = extractMediaRefObjects(srvVideo.candidates);
 
       if (!cliPath && srvPath) {
-        nextVideo.dropbox_path = srvPath;
+        nextVideo.file_path = srvPath;
         if (
           !nonEmptyString(nextVideo.muse_recipient) &&
           nonEmptyString(srvVideo.muse_recipient)
@@ -1691,7 +1691,7 @@ function mergeIncomingProjectState(
 
       if (
         hasRunning ||
-        (!cliPath && !nonEmptyString(nextVideo.dropbox_path) && srvCandidates.length > 0)
+        (!cliPath && !nonEmptyString(nextVideo.file_path) && srvCandidates.length > 0)
       ) {
         nextVideo.candidates = mergeCandidatesByPath(cliCandidates, srvCandidates);
       }
@@ -2055,7 +2055,7 @@ function toGenerateErrorResult(
     index,
     recipient: muse.recipient,
     muse_name: muse.name,
-    dropbox_paths: [],
+    file_paths: [],
     error:
       err instanceof Error && err.message
         ? err.message
@@ -2136,7 +2136,7 @@ async function runSingleMuseGenerationJob(opts: {
         index: jobIndex,
         recipient: targetMuse.recipient,
         muse_name: targetMuse.name,
-        dropbox_paths: [],
+        file_paths: [],
         error: "client_disconnected",
       };
     }
@@ -2153,7 +2153,7 @@ async function runSingleMuseGenerationJob(opts: {
             aspect_ratio: aspectRatio,
             count: 1,
             ...(resolvedRefs.length > 0
-              ? { reference_dropbox_paths: resolvedRefs }
+              ? { reference_file_paths: resolvedRefs }
               : {}),
           }
         : {
@@ -2161,7 +2161,7 @@ async function runSingleMuseGenerationJob(opts: {
             aspect_ratio: aspectRatio,
             duration_seconds: durationSeconds,
             ...(resolvedRefs.length > 0
-              ? { reference_dropbox_paths: resolvedRefs }
+              ? { reference_file_paths: resolvedRefs }
               : {}),
           };
 
@@ -2176,7 +2176,7 @@ async function runSingleMuseGenerationJob(opts: {
         index: jobIndex,
         recipient: targetMuse.recipient,
         muse_name: targetMuse.name,
-        dropbox_paths: [],
+        file_paths: [],
         error: "muse_job_insert_failed",
       };
     }
@@ -2187,7 +2187,7 @@ async function runSingleMuseGenerationJob(opts: {
         index: jobIndex,
         recipient: targetMuse.recipient,
         muse_name: targetMuse.name,
-        dropbox_paths: [],
+        file_paths: [],
         error: "job_timeout_300s",
       };
     }
@@ -2196,7 +2196,7 @@ async function runSingleMuseGenerationJob(opts: {
         index: jobIndex,
         recipient: targetMuse.recipient,
         muse_name: targetMuse.name,
-        dropbox_paths: [],
+        file_paths: [],
         error: outcome.error,
       };
     }
@@ -2206,7 +2206,7 @@ async function runSingleMuseGenerationJob(opts: {
       index: jobIndex,
       recipient: targetMuse.recipient,
       muse_name: targetMuse.name,
-      dropbox_paths: output.paths,
+      file_paths: output.paths,
       error: null,
     };
   } catch (err) {
@@ -2348,26 +2348,26 @@ async function handleProjectGenerate(
   const maxRefs = kind === "image" ? 4 : 6;
   const referencePaths: string[] = [];
   if (
-    req.body.reference_dropbox_paths !== undefined &&
-    req.body.reference_dropbox_paths !== null
+    req.body.reference_file_paths !== undefined &&
+    req.body.reference_file_paths !== null
   ) {
-    if (!Array.isArray(req.body.reference_dropbox_paths)) {
-      res.status(400).json({ error: "invalid_reference_dropbox_paths" });
+    if (!Array.isArray(req.body.reference_file_paths)) {
+      res.status(400).json({ error: "invalid_reference_file_paths" });
       return;
     }
-    if (req.body.reference_dropbox_paths.length > maxRefs) {
+    if (req.body.reference_file_paths.length > maxRefs) {
       res.status(400).json({
         error: "too_many_references",
-        message: `${kind} accepts at most ${maxRefs} reference_dropbox_paths`,
+        message: `${kind} accepts at most ${maxRefs} reference_file_paths`,
       });
       return;
     }
-    for (const rawPath of req.body.reference_dropbox_paths) {
+    for (const rawPath of req.body.reference_file_paths) {
       const valid = validateResourcePath(rawPath);
       if (!valid) {
         res.status(400).json({
-          error: "invalid_dropbox_path",
-          message: "Invalid path in reference_dropbox_paths",
+          error: "invalid_file_path",
+          message: "Invalid path in reference_file_paths",
         });
         return;
       }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Owner Ed25519 keygen / signing / verification tool for relay_patches manifests.
 
-Canonical serialization matches supabase/functions/_shared/patch.ts byte-for-byte:
+Canonical serialization matches server/src/relay/crypto.ts (canonicalManifest) byte-for-byte:
 - Sort object keys recursively
 - Compact separators (",", ":")
 - UTF-8 with ensure_ascii=False

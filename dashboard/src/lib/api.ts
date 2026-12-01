@@ -29,7 +29,7 @@ import type {
   ToolGenerationJob,
   ToolProject,
 } from "../types";
-import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./dropbox";
+import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./resources";
 import { ownerState, type OwnerState } from "./format";
 import { tNow } from "./i18n";
 
@@ -213,7 +213,6 @@ export async function createMuse(row: {
   recipient: string;
   name: string;
   token_hash: string;
-  dropbox_root: string;
   email_owner?: string;
   cap_chat?: boolean;
   cap_image?: boolean;
@@ -232,7 +231,6 @@ export async function updateMuse(
   patch: {
     name?: string;
     email_owner?: string | null;
-    dropbox_root?: string;
     cap_chat?: boolean;
     cap_image?: boolean;
     cap_video?: boolean;
@@ -348,8 +346,8 @@ export async function sendGroupMessage(input: {
   groupId: string;
   prompt: string;
   ownerName: string;
-  referenceDropboxPaths?: string[];
-  referenceDropboxPathsByRecipient?: Record<string, string[]>;
+  referenceFilePaths?: string[];
+  referenceFilePathsByRecipient?: Record<string, string[]>;
   replyTo?: ReplyToMeta;
   /** v10 cross-tag: set when an OpenAI collaborator (not the owner) is the
    * speaker of this utterance — the server validates the agent against the
@@ -358,8 +356,8 @@ export async function sendGroupMessage(input: {
   speaker?: SpeakerContext;
 }): Promise<{ error: string | null }> {
   const params: Record<string, unknown> = { prompt: input.prompt };
-  if (input.referenceDropboxPaths && input.referenceDropboxPaths.length > 0) {
-    params.reference_dropbox_paths = input.referenceDropboxPaths;
+  if (input.referenceFilePaths && input.referenceFilePaths.length > 0) {
+    params.reference_file_paths = input.referenceFilePaths;
   }
   if (input.replyTo) {
     params.reply_to = input.replyTo;
@@ -374,10 +372,10 @@ export async function sendGroupMessage(input: {
     body.speaker = input.speaker;
   }
   if (
-    input.referenceDropboxPathsByRecipient &&
-    Object.keys(input.referenceDropboxPathsByRecipient).length > 0
+    input.referenceFilePathsByRecipient &&
+    Object.keys(input.referenceFilePathsByRecipient).length > 0
   ) {
-    body.reference_dropbox_paths_by_recipient = input.referenceDropboxPathsByRecipient;
+    body.reference_file_paths_by_recipient = input.referenceFilePathsByRecipient;
   }
   const { error } = await gatewayRequest("/api/messages/submit", {
     method: "POST",
@@ -386,9 +384,9 @@ export async function sendGroupMessage(input: {
   return { error };
 }
 
-// ---- dropbox_proxy (temp_link cache + upload) ------------------------------
+// ---- gateway resources (temp-link cache + upload + distribute) -------------
 
-export interface DropboxTempLinkResult {
+export interface ResourceTempLinkResult {
   link: string | null;
   name?: string;
   size?: number | null;
@@ -400,10 +398,10 @@ export interface DropboxTempLinkResult {
 const TEMP_LINK_TTL_MS = 30 * 60 * 1000;
 const NOT_CONFIGURED_TTL_MS = 30 * 1000;
 
-const tempLinkCache = new Map<string, { res: DropboxTempLinkResult; expiresAt: number }>();
-const inflightTempLinks = new Map<string, Promise<DropboxTempLinkResult>>();
+const tempLinkCache = new Map<string, { res: ResourceTempLinkResult; expiresAt: number }>();
+const inflightTempLinks = new Map<string, Promise<ResourceTempLinkResult>>();
 
-// ---- dropbox thumbs (blur-up placeholders) ---------------------------------
+// ---- resource thumbs (blur-up placeholders) --------------------------------
 
 const thumbCache = new Map<string, { url: string | null; expiresAt: number }>();
 const THUMB_TTL_MS = 60 * 60 * 1000;
@@ -411,12 +409,12 @@ const THUMB_MISS_TTL_MS = 5 * 60 * 1000;
 
 /** Tiny JPEG preview (server-cached, immutable paths). Null = no thumbnail
  * exists for this path (docs/audio) — cached briefly so cards stop retrying. */
-export async function getDropboxThumb(path: string): Promise<string | null> {
+export async function getResourceThumbUrl(path: string): Promise<string | null> {
   const key = path.trim();
   const cached = thumbCache.get(key);
   if (cached && Date.now() < cached.expiresAt) return cached.url;
   try {
-    const response = await fetch("/api/dropbox/thumb", {
+    const response = await fetch("/api/resources/thumb", {
       method: "POST",
       credentials: "same-origin",
       headers: buildAuthHeaders({
@@ -446,7 +444,7 @@ async function readJsonPayload(res: Response): Promise<Record<string, unknown> |
   }
 }
 
-export function getDropboxTempLink(path: string): Promise<DropboxTempLinkResult> {
+export function getResourceTempLink(path: string): Promise<ResourceTempLinkResult> {
   const key = path.trim();
   const cached = tempLinkCache.get(key);
   if (cached && Date.now() < cached.expiresAt) {
@@ -455,9 +453,9 @@ export function getDropboxTempLink(path: string): Promise<DropboxTempLinkResult>
   const existing = inflightTempLinks.get(key);
   if (existing) return existing;
 
-  const task = (async (): Promise<DropboxTempLinkResult> => {
+  const task = (async (): Promise<ResourceTempLinkResult> => {
     try {
-      const response = await fetch("/api/dropbox/temp-link", {
+      const response = await fetch("/api/resources/temp-link", {
         method: "POST",
         credentials: "same-origin",
         headers: buildAuthHeaders({
@@ -473,8 +471,8 @@ export function getDropboxTempLink(path: string): Promise<DropboxTempLinkResult>
         return { link: null, error: tNow("api.sessionExpired") };
       }
 
-      if (response.status === 503 || errCode === "dropbox_not_configured") {
-        const res: DropboxTempLinkResult = { link: null, notConfigured: true };
+      if (response.status === 503 || errCode === "storage_not_configured") {
+        const res: ResourceTempLinkResult = { link: null, notConfigured: true };
         tempLinkCache.set(key, { res, expiresAt: Date.now() + NOT_CONFIGURED_TTL_MS });
         return res;
       }
@@ -490,15 +488,13 @@ export function getDropboxTempLink(path: string): Promise<DropboxTempLinkResult>
         };
       }
 
-      // Prefer the server-proxied URL when provided: direct Dropbox cd links
-      // fail to load in the browser the owner previews with (sandboxed IAB
-      // returns a local stub instead of Dropbox bytes); the proxy also dodges
-      // CORS for pdf/text fetch. Same-origin, HMAC-signed, 4h TTL.
+      // Prefer the same-origin signed proxy URL (/api/resources/raw) when
+      // provided so embedded previews and CORS fetches work consistently.
       const proxied =
         typeof payload.proxy === "string" && payload.proxy
           ? payload.proxy
           : null;
-      const res: DropboxTempLinkResult = {
+      const res: ResourceTempLinkResult = {
         link: proxied ?? payload.link,
         name: typeof payload.name === "string" ? payload.name : undefined,
         size: typeof payload.size === "number" ? payload.size : null,
@@ -517,14 +513,21 @@ export function getDropboxTempLink(path: string): Promise<DropboxTempLinkResult>
   return task;
 }
 
-export async function uploadFileToMuseDropbox(input: {
+export async function uploadGatewayFile(input: {
   recipient: string;
   threadId?: string | null;
   file: File;
-}): Promise<{ dropbox_path: string | null; name?: string; size?: number; error: string | null }> {
+}): Promise<{
+  file_path: string | null;
+  path?: string;
+  name?: string;
+  size?: number;
+  mime_type?: string;
+  error: string | null;
+}> {
   if (input.file.size <= 0 || input.file.size > MAX_UPLOAD_BYTES) {
     return {
-      dropbox_path: null,
+      file_path: null,
       error: tNow("composer.fileSizeErr", { name: input.file.name }),
     };
   }
@@ -539,7 +542,7 @@ export async function uploadFileToMuseDropbox(input: {
       headers["x-thread-id"] = trimmedThread;
     }
 
-    const response = await fetch("/api/dropbox/upload", {
+    const response = await fetch("/api/resources/upload", {
       method: "POST",
       credentials: "same-origin",
       headers,
@@ -550,48 +553,54 @@ export async function uploadFileToMuseDropbox(input: {
     const errCode = typeof payload?.error === "string" ? payload.error : "";
 
     if (response.status === 401) {
-      return { dropbox_path: null, error: tNow("api.sessionExpired") };
+      return { file_path: null, error: tNow("api.sessionExpired") };
     }
 
-    if (response.status === 503 || errCode === "dropbox_not_configured") {
-      return { dropbox_path: null, error: tNow("dropbox.notConfiguredErr") };
+    if (response.status === 503 || errCode === "storage_not_configured") {
+      return { file_path: null, error: tNow("res.notConfiguredErr") };
     }
 
     if (!response.ok) {
-      return { dropbox_path: null, error: errCode || `HTTP ${response.status}` };
+      return { file_path: null, error: errCode || `HTTP ${response.status}` };
     }
 
-    if (!payload || typeof payload.dropbox_path !== "string" || !payload.dropbox_path) {
+    const filePath =
+      typeof payload?.file_path === "string" && payload.file_path
+        ? payload.file_path
+        : typeof payload?.path === "string" && payload.path
+          ? payload.path
+          : "";
+    if (!filePath) {
       return {
-        dropbox_path: null,
+        file_path: null,
         error: errCode || tNow("api.failed"),
       };
     }
 
     return {
-      dropbox_path: payload.dropbox_path,
-      name: typeof payload.name === "string" ? payload.name : input.file.name,
-      size: typeof payload.size === "number" ? payload.size : input.file.size,
+      file_path: filePath,
+      path: typeof payload?.path === "string" ? payload.path : filePath,
+      name: typeof payload?.name === "string" ? payload.name : input.file.name,
+      size: typeof payload?.size === "number" ? payload.size : input.file.size,
+      mime_type: typeof payload?.mime_type === "string" ? payload.mime_type : undefined,
       error: null,
     };
   } catch (err) {
     return {
-      dropbox_path: null,
+      file_path: null,
       error: err instanceof Error ? err.message : String(err),
     };
   }
 }
 
-export const uploadFileToDropbox = uploadFileToMuseDropbox;
-
-export async function distributeDropboxFiles(input: {
+export async function distributeGatewayFiles(input: {
   threadId?: string | null;
   sourcePaths: string[];
   targetRecipients: string[];
 }): Promise<{ paths_by_recipient: Record<string, string[]>; error: string | null }> {
   try {
     const trimmedThread = input.threadId?.trim();
-    const response = await fetch("/api/dropbox/distribute", {
+    const response = await fetch("/api/resources/distribute", {
       method: "POST",
       credentials: "same-origin",
       headers: buildAuthHeaders({
@@ -609,8 +618,8 @@ export async function distributeDropboxFiles(input: {
     if (response.status === 401) {
       return { paths_by_recipient: {}, error: tNow("api.sessionExpired") };
     }
-    if (response.status === 503 || errCode === "dropbox_not_configured") {
-      return { paths_by_recipient: {}, error: tNow("dropbox.notConfiguredErr") };
+    if (response.status === 503 || errCode === "storage_not_configured") {
+      return { paths_by_recipient: {}, error: tNow("res.notConfiguredErr") };
     }
     if (!response.ok) {
       return { paths_by_recipient: {}, error: errCode || `HTTP ${response.status}` };
@@ -678,7 +687,7 @@ export async function fetchFleetActivity(
 // Owner asks a muse for its AI account quota via params.command = "usage"
 // (prompt "/usage"). The muse answers with a human summary in output.text and
 // a machine JSON in output.notes (submit_result only allows
-// dropbox_paths/notes/text, so the JSON rides in notes, ≤ 2000 chars).
+// file_paths/notes/text, so the JSON rides in notes, ≤ 2000 chars).
 
 export interface UsageReport {
   plan: string;
@@ -980,7 +989,7 @@ export async function fetchGroupThread(groupId: string): Promise<{
     recipient: string;
     action?: string;
     status: string;
-    params: { prompt?: string; reference_dropbox_paths?: unknown; reply_to?: unknown };
+    params: { prompt?: string; reference_file_paths?: unknown; reply_to?: unknown };
   };
   const msgMap = new Map<string, MsgRow>(
     (msgs as MsgRow[])
@@ -996,7 +1005,7 @@ export async function fetchGroupThread(groupId: string): Promise<{
   // Bridge hand-off refs ride in fan-out row params — keep string entries only
   // (the server already caps at 4 and validates prefix, this is just type guard).
   const readRefPaths = (params: MsgRow["params"] | undefined): string[] => {
-    const raw = params?.reference_dropbox_paths;
+    const raw = params?.reference_file_paths;
     if (!Array.isArray(raw)) return [];
     return raw.filter((p): p is string => typeof p === "string" && p.length > 0);
   };
@@ -1057,7 +1066,7 @@ export async function fetchGroupThread(groupId: string): Promise<{
       time: result?.created_at ?? p.created_at,
       state,
       text: result?.output?.text ?? "",
-      paths: result?.output?.dropbox_paths ?? [],
+      paths: result?.output?.file_paths ?? [],
       refPaths: readRefPaths(msg.params),
       notes: result?.output?.notes ?? null,
       error: state === "failed" ? result?.error ?? tNow("api.failed") : null,
@@ -1224,7 +1233,7 @@ export interface OpenAIChatHistoryTurn {
 export interface OpenAIChatOptions {
   signal?: AbortSignal;
   conversationId?: string;
-  attachmentDropboxPaths?: string[];
+  attachmentFilePaths?: string[];
 }
 
 export async function callOpenAIChatCompletion(
@@ -1266,8 +1275,8 @@ export async function callOpenAIChatCompletion(
         agent_id: agent.id,
         messages,
         ...(opts.conversationId ? { conversation_id: opts.conversationId } : {}),
-        ...(opts.attachmentDropboxPaths && opts.attachmentDropboxPaths.length > 0
-          ? { attachment_dropbox_paths: opts.attachmentDropboxPaths }
+        ...(opts.attachmentFilePaths && opts.attachmentFilePaths.length > 0
+          ? { attachment_file_paths: opts.attachmentFilePaths }
           : {}),
       }),
       signal: controller.signal,
@@ -1473,8 +1482,8 @@ export async function deleteConversation(
 }
 
 function normalizeOpenAIMessage(row: Record<string, unknown>): OpenAIMessage {
-  const rawPaths = row.dropbox_paths;
-  const dropbox_paths = Array.isArray(rawPaths)
+  const rawPaths = row.file_paths;
+  const file_paths = Array.isArray(rawPaths)
     ? rawPaths.filter((p): p is string => typeof p === "string" && p.length > 0)
     : [];
   return {
@@ -1484,7 +1493,7 @@ function normalizeOpenAIMessage(row: Record<string, unknown>): OpenAIMessage {
     agent_ref: row.agent_ref ? String(row.agent_ref) : null,
     agent_name: String(row.agent_name ?? ""),
     content: String(row.content ?? ""),
-    dropbox_paths,
+    file_paths,
     reply_to: parseReplyTo(row.reply_to),
     // v10 cross-tag: "pending" rows are dispatch requests and must survive
     // normalization untouched (they render as typing bubbles, never text).
@@ -1516,7 +1525,7 @@ export async function insertOpenAIMessage(input: {
   agent_ref: string | null;
   agent_name: string;
   content: string;
-  dropbox_paths?: string[];
+  file_paths?: string[];
   reply_to?: ReplyToMeta | null;
   status?: "done" | "failed";
   error?: string | null;
@@ -1530,7 +1539,7 @@ export async function insertOpenAIMessage(input: {
         agent_ref: input.agent_ref,
         agent_name: input.agent_name,
         content: input.content,
-        ...(input.dropbox_paths !== undefined ? { dropbox_paths: input.dropbox_paths } : {}),
+        ...(input.file_paths !== undefined ? { file_paths: input.file_paths } : {}),
         ...(input.reply_to !== undefined ? { reply_to: input.reply_to } : {}),
         status: input.status ?? "done",
         error: input.error ?? null,
@@ -1965,8 +1974,8 @@ function parseToolGenerationJob(raw: unknown): ToolGenerationJob | null {
             typeof item.index === "number" && Number.isFinite(item.index) ? item.index : idx,
           recipient: typeof item.recipient === "string" ? item.recipient : "",
           muse_name: typeof item.muse_name === "string" ? item.muse_name : "",
-          dropbox_paths: Array.isArray(item.dropbox_paths)
-            ? item.dropbox_paths.filter(
+          file_paths: Array.isArray(item.file_paths)
+            ? item.file_paths.filter(
                 (p): p is string => typeof p === "string" && p.trim().length > 0,
               )
             : [],
@@ -2198,7 +2207,7 @@ export async function generateToolStoryboard(
 }
 
 export interface ToolGeneratedMediaItem {
-  dropbox_path: string;
+  file_path: string;
   muse_recipient?: string;
   muse_name?: string;
 }
@@ -2209,7 +2218,7 @@ export interface ToolGenerateMediaInput {
   aspect_ratio?: string;
   count?: number;
   duration_seconds?: number;
-  reference_dropbox_paths?: string[];
+  reference_file_paths?: string[];
   target?: { scene_index: number; node_type: "start" | "end" | "video" };
 }
 
@@ -2219,7 +2228,7 @@ export interface ToolGenerateMediaResult {
   state_revision?: number;
   stream_incomplete?: boolean;
   items: ToolGeneratedMediaItem[];
-  dropbox_paths: string[];
+  file_paths: string[];
   muse_recipient?: string;
   muse_name?: string;
   notes?: string | null;
@@ -2236,7 +2245,7 @@ export interface ToolStreamResultItem {
   index: number;
   recipient: string;
   muse_name: string;
-  dropbox_paths: string[];
+  file_paths: string[];
   error: string | null;
   updated_at?: string;
   state_revision?: number;
@@ -2268,7 +2277,7 @@ function extractGatewayError(payload: Record<string, unknown> | null, status: nu
 function appendGenerateResultEntry(
   rawEntry: unknown,
   items: ToolGeneratedMediaItem[],
-  dropboxPaths: string[],
+  filePaths: string[],
   jobErrors: string[],
 ): ToolStreamResultItem | null {
   if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return null;
@@ -2277,19 +2286,19 @@ function appendGenerateResultEntry(
     typeof entry.recipient === "string" && entry.recipient.trim() ? entry.recipient.trim() : "";
   const museName =
     typeof entry.muse_name === "string" && entry.muse_name.trim() ? entry.muse_name.trim() : "";
-  const paths = Array.isArray(entry.dropbox_paths)
-    ? entry.dropbox_paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+  const paths = Array.isArray(entry.file_paths)
+    ? entry.file_paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
     : [];
   const itemErr =
     typeof entry.error === "string" && entry.error.trim() ? entry.error.trim() : null;
 
   for (const p of paths) {
     items.push({
-      dropbox_path: p,
+      file_path: p,
       muse_recipient: recipient || undefined,
       muse_name: museName || undefined,
     });
-    dropboxPaths.push(p);
+    filePaths.push(p);
   }
   if (itemErr) {
     jobErrors.push(museName ? `${museName}: ${itemErr}` : itemErr);
@@ -2308,7 +2317,7 @@ function appendGenerateResultEntry(
     index: typeof entry.index === "number" && Number.isFinite(entry.index) ? entry.index : 0,
     recipient,
     muse_name: museName,
-    dropbox_paths: paths,
+    file_paths: paths,
     error: itemErr,
     ...(updatedAt ? { updated_at: updatedAt } : {}),
     ...(stateRevision !== undefined ? { state_revision: stateRevision } : {}),
@@ -2317,15 +2326,15 @@ function appendGenerateResultEntry(
 
 function parseToolGeneratePayload(payload: Record<string, unknown> | null): ToolGenerateMediaResult {
   const items: ToolGeneratedMediaItem[] = [];
-  const dropbox_paths: string[] = [];
+  const file_paths: string[] = [];
   const jobErrors: string[] = [];
 
   if (Array.isArray(payload?.results)) {
     for (const rawItem of payload.results as unknown[]) {
-      appendGenerateResultEntry(rawItem, items, dropbox_paths, jobErrors);
+      appendGenerateResultEntry(rawItem, items, file_paths, jobErrors);
     }
   } else {
-    const rawPaths = payload?.dropbox_paths ?? payload?.paths;
+    const rawPaths = payload?.file_paths ?? payload?.paths;
     const flatPaths = Array.isArray(rawPaths)
       ? rawPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
       : [];
@@ -2335,11 +2344,11 @@ function parseToolGeneratePayload(payload: Record<string, unknown> | null): Tool
       typeof payload?.muse_name === "string" ? payload.muse_name : undefined;
     for (const p of flatPaths) {
       items.push({
-        dropbox_path: p,
+        file_path: p,
         muse_recipient: fallbackRecipient,
         muse_name: fallbackName,
       });
-      dropbox_paths.push(p);
+      file_paths.push(p);
     }
   }
 
@@ -2368,7 +2377,7 @@ function parseToolGeneratePayload(payload: Record<string, unknown> | null): Tool
     ...(updatedAt ? { updated_at: updatedAt } : {}),
     ...(stateRevision !== undefined ? { state_revision: stateRevision } : {}),
     items,
-    dropbox_paths,
+    file_paths,
     muse_recipient: items[0]?.muse_recipient,
     muse_name: items[0]?.muse_name,
     notes,
@@ -2387,7 +2396,7 @@ export async function generateToolMedia(
       body: JSON.stringify(input),
     },
   );
-  if (error) return { items: [], dropbox_paths: [], error };
+  if (error) return { items: [], file_paths: [], error };
   return parseToolGeneratePayload(payload);
 }
 
@@ -2415,13 +2424,13 @@ export async function generateToolMediaStream(
     const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
     if (!res.ok || !contentType.includes("text/event-stream")) {
       if (res.status === 401) {
-        return { items: [], dropbox_paths: [], error: tNow("api.sessionExpired") };
+        return { items: [], file_paths: [], error: tNow("api.sessionExpired") };
       }
       const payload = await readJsonPayload(res);
       if (!res.ok) {
         return {
           items: [],
-          dropbox_paths: [],
+          file_paths: [],
           error: extractGatewayError(payload, res.status),
         };
       }
@@ -2429,11 +2438,11 @@ export async function generateToolMediaStream(
     }
 
     if (!res.body) {
-      return { items: [], dropbox_paths: [], error: tNow("api.invalidJson") };
+      return { items: [], file_paths: [], error: tNow("api.invalidJson") };
     }
 
     const items: ToolGeneratedMediaItem[] = [];
-    const dropbox_paths: string[] = [];
+    const file_paths: string[] = [];
     const jobErrors: string[] = [];
     let latestUpdatedAt: string | undefined;
     let latestStateRevision: number | undefined;
@@ -2509,7 +2518,7 @@ export async function generateToolMediaStream(
 
       if (eventName === "result") {
         sawResultEvent = true;
-        const item = appendGenerateResultEntry(parsed, items, dropbox_paths, jobErrors);
+        const item = appendGenerateResultEntry(parsed, items, file_paths, jobErrors);
         if (item) {
           recordMeta(item);
           callbacks?.onResult?.(item);
@@ -2532,7 +2541,7 @@ export async function generateToolMediaStream(
         }
         if (!sawResultEvent && Array.isArray(obj.results)) {
           for (const entry of obj.results) {
-            const item = appendGenerateResultEntry(entry, items, dropbox_paths, jobErrors);
+            const item = appendGenerateResultEntry(entry, items, file_paths, jobErrors);
             if (item) {
               recordMeta(item);
               callbacks?.onResult?.(item);
@@ -2596,7 +2605,7 @@ export async function generateToolMediaStream(
       ...(latestStateRevision !== undefined ? { state_revision: latestStateRevision } : {}),
       ...(streamIncomplete ? { stream_incomplete: true } : {}),
       items,
-      dropbox_paths,
+      file_paths,
       muse_recipient: items[0]?.muse_recipient,
       muse_name: items[0]?.muse_name,
       notes,
@@ -2608,7 +2617,7 @@ export async function generateToolMediaStream(
       ...(jobId ? { job_id: jobId } : {}),
       ...(!callbacks?.signal?.aborted && jobId ? { stream_incomplete: true } : {}),
       items: [],
-      dropbox_paths: [],
+      file_paths: [],
       error: err instanceof Error ? err.message : String(err),
     };
   }

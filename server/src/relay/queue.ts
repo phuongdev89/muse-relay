@@ -26,7 +26,7 @@ import {
   type GroupMemberLike,
 } from "./groups.js";
 import {
-  parseReferenceDropboxPathsByRecipient,
+  parseReferenceFilePathsByRecipient,
   prependReplyQuote,
   validateParams,
   validateResultBody,
@@ -45,7 +45,6 @@ export interface ResolvedMuse {
   ownerId: string;
   recipient: string;
   name: string;
-  dropboxRoot: string;
   setupDone: boolean;
   lastClaimAt: string | null;
   relayVersion: string | null;
@@ -82,7 +81,7 @@ export function resolveMuse(token: string | undefined | null): ResolvedMuse | nu
   const tokenHash = sha256Hex(token);
   const row = db
     .prepare(
-      `SELECT id, owner_id, recipient, name, dropbox_root, setup_done, last_claim_at, relay_version, patch_seq
+      `SELECT id, owner_id, recipient, name, setup_done, last_claim_at, relay_version, patch_seq
        FROM relay_muses
        WHERE token_hash = ?
        LIMIT 1`,
@@ -93,7 +92,6 @@ export function resolveMuse(token: string | undefined | null): ResolvedMuse | nu
         owner_id: string;
         recipient: string;
         name: string;
-        dropbox_root: string;
         setup_done: number;
         last_claim_at: string | null;
         relay_version: string | null;
@@ -106,7 +104,6 @@ export function resolveMuse(token: string | undefined | null): ResolvedMuse | nu
     ownerId: String(row.owner_id),
     recipient: String(row.recipient).toLowerCase(),
     name: String(row.name),
-    dropboxRoot: String(row.dropbox_root),
     setupDone: Number(row.setup_done) === 1,
     lastClaimAt: typeof row.last_claim_at === "string" ? row.last_claim_at : null,
     relayVersion: typeof row.relay_version === "string" ? row.relay_version : null,
@@ -117,18 +114,17 @@ export function resolveMuse(token: string | undefined | null): ResolvedMuse | nu
   };
 }
 
-/** Looks up a registered Muse's `dropbox_root` by recipient id. */
-export function resolveRecipientRoot(recipient: string): string | null {
+/** Returns true when `recipient` corresponds to a registered Muse in `relay_muses`. */
+export function isRegisteredRecipient(recipient: string): boolean {
   const row = db
     .prepare(
-      `SELECT dropbox_root
+      `SELECT 1
        FROM relay_muses
        WHERE LOWER(recipient) = ?
        LIMIT 1`,
     )
-    .get(recipient.toLowerCase()) as { dropbox_root: string } | undefined;
-  if (!row?.dropbox_root) return null;
-  return String(row.dropbox_root);
+    .get(recipient.toLowerCase());
+  return Boolean(row);
 }
 
 /**
@@ -209,11 +205,8 @@ function buildReferenceSignedUrls(
   const seen = new Set<string>();
   const out: { path: string; signed_url: string }[] = [];
 
-  for (const list of [
-    params["reference_dropbox_paths"],
-    params["reference_storage_paths"],
-  ]) {
-    if (!Array.isArray(list)) continue;
+  const list = params["reference_file_paths"];
+  if (Array.isArray(list)) {
     for (const item of list) {
       if (typeof item !== "string" || !item.startsWith("gw://")) continue;
       if (seen.has(item)) continue;
@@ -302,7 +295,7 @@ export function claimMessage(
           db.prepare(
             `INSERT OR IGNORE INTO relay_results
                (id, message_id, owner_id, status, output, error)
-             VALUES (?, ?, ?, 'failed', '{"dropbox_paths":[],"notes":null,"text":null}', 'invalid_signature')`,
+             VALUES (?, ?, ?, 'failed', '{"file_paths":[],"notes":null,"text":null}', 'invalid_signature')`,
           ).run(randomUUID(), candidate.id, candidate.owner_id);
         }
         continue;
@@ -454,13 +447,13 @@ export function verifyActiveMessageClaim(
 /**
  * Records a Muse's `submit_result` atomically with idempotent replay support,
  * wakes SSE/sync waiters via `relayEvents`, and triggers best-effort group
- * mention routing + Dropbox resource copy bridge.
+ * mention routing + Gateway resource bridge.
  */
 export async function submitResult(
   muse: ResolvedMuse,
   body: unknown,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  const result = validateResultBody(body, muse.dropboxRoot, muse.ownerId);
+  const result = validateResultBody(body);
   const payloadSha256 = sha256Hex(
     stableStringify({
       message_id: result.message_id,
@@ -530,7 +523,7 @@ export async function submitResult(
       return { status: 409, body: { error: "result_already_exists" } };
     }
 
-    const outPaths = result.output["dropbox_paths"];
+    const outPaths = result.output["file_paths"];
     if (Array.isArray(outPaths)) {
       for (const p of outPaths) {
         if (typeof p === "string") {
@@ -593,11 +586,11 @@ export async function submitResult(
       result.status === "done" &&
       (message.action === "image" || message.action === "video")
     ) {
-      const paths = result.output["dropbox_paths"];
+      const paths = result.output["file_paths"];
       if (!Array.isArray(paths) || paths.length < 1) {
         return {
           status: 400,
-          body: { error: "media result dropbox_paths is required" },
+          body: { error: "media result file_paths is required" },
         };
       }
     }
@@ -723,7 +716,7 @@ export async function submitResult(
 
   relayEvents.emitMessageResult(result.message_id);
 
-  // Best-effort group mention routing + Dropbox resource bridge.
+  // Best-effort group mention routing + Gateway resource bridge.
   if (result.status === "done" && outcome.messageAction === "chat") {
     try {
       const replyText = result.output["text"];
@@ -799,8 +792,8 @@ export async function submitResult(
           const openaiTargets = targets.filter((t) => t.kind === "openai");
 
           if (museTargets.length > 0 || openaiTargets.length > 0) {
-            const referenceDropboxPaths: string[] = [];
-            const rawPaths = result.output["dropbox_paths"];
+            const referenceFilePaths: string[] = [];
+            const rawPaths = result.output["file_paths"];
             if (
               museTargets.length === 1 &&
               Array.isArray(rawPaths) &&
@@ -815,7 +808,7 @@ export async function submitResult(
                   outcome.messageOwnerId &&
                   isGatewayFileOwnedBy(fromPath, outcome.messageOwnerId)
                 ) {
-                  referenceDropboxPaths.push(fromPath);
+                  referenceFilePaths.push(fromPath);
                 }
               }
             }
@@ -828,8 +821,8 @@ export async function submitResult(
               turn: post.turn + 1,
               utterance: truncateUtterance(replyText.trim()),
               targets: [...museTargets, ...openaiTargets],
-              ...(referenceDropboxPaths.length > 0
-                ? { referenceDropboxPaths }
+              ...(referenceFilePaths.length > 0
+                ? { referenceFilePaths }
                 : {}),
               ...(convRow?.id ? { conversationId: convRow.id } : {}),
             });
@@ -873,7 +866,7 @@ export async function submitRelayMessage(
     group_id?: unknown;
     owner_name?: unknown;
     speaker?: unknown;
-    reference_dropbox_paths_by_recipient?: unknown;
+    reference_file_paths_by_recipient?: unknown;
   };
 
   try {
@@ -1054,9 +1047,9 @@ export async function submitRelayMessage(
         };
       }
 
-      const validated = validateParams("chat", reqBody.params, ownerId);
-      const byRecipientMap = parseReferenceDropboxPathsByRecipient(
-        reqBody.reference_dropbox_paths_by_recipient,
+      const validated = validateParams("chat", reqBody.params);
+      const byRecipientMap = parseReferenceFilePathsByRecipient(
+        reqBody.reference_file_paths_by_recipient,
       );
       const checkGatewayRefs = (paths: unknown) => {
         if (!Array.isArray(paths)) return;
@@ -1067,12 +1060,12 @@ export async function submitRelayMessage(
             !isGatewayFileOwnedBy(p, ownerId)
           ) {
             throw new Error(
-              "reference_dropbox_paths must be gw:// files owned by the sender",
+              "reference_file_paths must be gw:// files owned by the sender",
             );
           }
         }
       };
-      checkGatewayRefs(validated.params["reference_dropbox_paths"]);
+      checkGatewayRefs(validated.params["reference_file_paths"]);
       if (byRecipientMap) {
         for (const paths of Object.values(byRecipientMap)) {
           checkGatewayRefs(paths);
@@ -1173,9 +1166,9 @@ export async function submitRelayMessage(
 
       if (targets.length > 0) {
         const globalRefs = Array.isArray(
-          validated.params["reference_dropbox_paths"],
+          validated.params["reference_file_paths"],
         )
-          ? (validated.params["reference_dropbox_paths"] as string[])
+          ? (validated.params["reference_file_paths"] as string[])
           : undefined;
         const resolvedByRecipient: Record<string, string[]> = {};
         for (const target of targets) {
@@ -1189,7 +1182,7 @@ export async function submitRelayMessage(
             for (const p of pathsForTarget) {
               if (!isGatewayFilePath(p) || !isGatewayFileOwnedBy(p, ownerId)) {
                 throw new Error(
-                  "reference_dropbox_paths must be gw:// files owned by the sender",
+                  "reference_file_paths must be gw:// files owned by the sender",
                 );
               }
             }
@@ -1210,7 +1203,7 @@ export async function submitRelayMessage(
               ? validated.params["command"]
               : undefined,
           ...(Object.keys(resolvedByRecipient).length > 0
-            ? { referenceDropboxPathsByRecipient: resolvedByRecipient }
+            ? { referenceFilePathsByRecipient: resolvedByRecipient }
             : {}),
           ...(replyTo ? { replyTo } : {}),
         });
@@ -1231,15 +1224,15 @@ export async function submitRelayMessage(
       const expiresAtUnix = Math.floor(Date.now() / 1000) + CLAIM_LEASE_SECONDS;
       const expiresAt = new Date(expiresAtUnix * 1000).toISOString();
       const recordRefs = Array.isArray(
-        validated.params["reference_dropbox_paths"],
+        validated.params["reference_file_paths"],
       )
-        ? (validated.params["reference_dropbox_paths"] as string[])
+        ? (validated.params["reference_file_paths"] as string[])
         : [];
       const params: Record<string, unknown> = {
         prompt: `[${ownerName}]: ${truncateUtterance(formattedUtterance)}`,
         thread_id: groupId,
         ...(recordRefs.length > 0
-          ? { reference_dropbox_paths: recordRefs }
+          ? { reference_file_paths: recordRefs }
           : {}),
         ...(replyTo ? { reply_to: replyTo } : {}),
       };
@@ -1297,22 +1290,21 @@ export async function submitRelayMessage(
       return { status: 400, body: { error: "recipient is required" } };
     }
     const recipient = reqBody.recipient.trim().toLowerCase();
-    const dropboxRoot = resolveRecipientRoot(recipient);
-    if (!dropboxRoot) {
+    if (!isRegisteredRecipient(recipient)) {
       return { status: 403, body: { error: "recipient_mismatch" } };
     }
 
-    const validated = validateParams(reqBody.action, reqBody.params, ownerId);
-    const refDropboxPaths = validated.params["reference_dropbox_paths"];
-    if (Array.isArray(refDropboxPaths)) {
-      for (const p of refDropboxPaths) {
+    const validated = validateParams(reqBody.action, reqBody.params);
+    const refFilePaths = validated.params["reference_file_paths"];
+    if (Array.isArray(refFilePaths)) {
+      for (const p of refFilePaths) {
         if (
           typeof p !== "string" ||
           !isGatewayFilePath(p) ||
           !isGatewayFileOwnedBy(p, ownerId)
         ) {
           throw new Error(
-            "reference_dropbox_paths must be gw:// files owned by the sender",
+            "reference_file_paths must be gw:// files owned by the sender",
           );
         }
       }
@@ -1423,7 +1415,7 @@ export function sweepExpiredLeases(): {
         db.prepare(
           `INSERT OR IGNORE INTO relay_results
              (id, message_id, owner_id, status, output, error)
-           VALUES (?, ?, ?, 'failed', '{"dropbox_paths":[],"notes":null,"text":null}', 'lease_expired')`,
+           VALUES (?, ?, ?, 'failed', '{"file_paths":[],"notes":null,"text":null}', 'lease_expired')`,
         ).run(randomUUID(), row.id, row.owner_id);
         expiredMessageIds.push(row.id);
         expiredMessages++;

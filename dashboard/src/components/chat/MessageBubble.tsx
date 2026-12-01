@@ -10,9 +10,9 @@ import {
   type SyntheticEvent,
 } from "react";
 import {
-  getDropboxTempLink,
-  getDropboxThumb,
-  type DropboxTempLinkResult,
+  getResourceTempLink,
+  getResourceThumbUrl,
+  type ResourceTempLinkResult,
 } from "../../lib/api";
 import {
   extractUrls,
@@ -20,7 +20,7 @@ import {
   isImageUrl,
   resourceKind,
   resourceLabel,
-} from "../../lib/dropbox";
+} from "../../lib/resources";
 import { fmtFileSize } from "../../lib/format";
 import { useLang } from "../../lib/i18n";
 import type { ReplyToMeta } from "../../types";
@@ -322,13 +322,13 @@ function useResourceDownload(path: string, name: string) {
     if (downloading) return;
     setDownloading(true);
     try {
-      const res = await getDropboxTempLink(path);
+      const res = await getResourceTempLink(path);
       if (res?.link) {
         await triggerFileDownload(res.link, name);
       } else if (res?.notConfigured) {
-        toast(t("dropbox.notConfiguredErr"));
+        toast(t("res.notConfiguredErr"));
       } else {
-        toast(t("dropbox.downloadErr", { err: res?.error ?? t("api.failed") }));
+        toast(t("res.downloadErr", { err: res?.error ?? t("api.failed") }));
       }
     } finally {
       setDownloading(false);
@@ -382,7 +382,7 @@ function rememberDims(path: string, d: { w: number; h: number }): void {
 
 function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
   const { lang, t } = useLang();
-  const [temp, setTemp] = useState<DropboxTempLinkResult | null>(null);
+  const [temp, setTemp] = useState<ResourceTempLinkResult | null>(null);
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
   const [fullReady, setFullReady] = useState(false);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(
@@ -397,10 +397,10 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
     setThumbUrl(null);
     setFullReady(false);
     setDims(dimsByPath.get(path) ?? null);
-    void getDropboxTempLink(path).then((res) => {
+    void getResourceTempLink(path).then((res) => {
       if (!cancelled) setTemp(res);
     });
-    void getDropboxThumb(path).then((url) => {
+    void getResourceThumbUrl(path).then((url) => {
       if (!cancelled) setThumbUrl(url);
     });
     return () => {
@@ -460,7 +460,7 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
           style={frameStyle}
           onClick={onOpen}
           title={name}
-          aria-label={t("dropbox.previewModalTitle", { name })}
+          aria-label={t("res.previewModalTitle", { name })}
         >
           {/* Frame always mounts so the card keeps its height while the
            * temp link / thumb / full media are still loading. */}
@@ -533,17 +533,17 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
           type="button"
           className="btn-quiet res-action-pill"
           disabled={downloading}
-          title={t("dropbox.download")}
-          aria-label={`${t("dropbox.download")} ${name}`}
+          title={t("res.download")}
+          aria-label={`${t("res.download")} ${name}`}
           onClick={() => void download()}
         >
           <DownloadIcon size={13} />
-          <span className="hide-xs">{downloading ? t("dropbox.downloading") : t("dropbox.download")}</span>
+          <span className="hide-xs">{downloading ? t("res.downloading") : t("res.download")}</span>
         </button>
       </div>
 
       {temp?.notConfigured && (
-        <div className="res-config-hint">{t("dropbox.notConfiguredHint")}</div>
+        <div className="res-config-hint">{t("res.notConfiguredHint")}</div>
       )}
     </div>
   );
@@ -555,7 +555,7 @@ const CHROME_HIDE_MS = 2500;
 const HINT_HIDE_MS = 4500;
 
 function linkPhaseOf(
-  temp: DropboxTempLinkResult | null,
+  temp: ResourceTempLinkResult | null,
 ): "loading" | "ready" | "error" | "not-configured" {
   if (!temp) return "loading";
   if (temp.notConfigured) return "not-configured";
@@ -574,7 +574,7 @@ export function ResourceGallery({
   onClose: () => void;
 }) {
   const { lang, t } = useLang();
-  const [thumbs, setThumbs] = useState<Map<string, DropboxTempLinkResult>>(new Map());
+  const [thumbs, setThumbs] = useState<Map<string, ResourceTempLinkResult>>(new Map());
   const [attempt, setAttempt] = useState(0);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [hintVisible, setHintVisible] = useState(true);
@@ -601,7 +601,7 @@ export function ResourceGallery({
   useEffect(() => {
     let cancelled = false;
     for (const p of pathsKey.split("\n")) {
-      void getDropboxTempLink(p).then((res) => {
+      void getResourceTempLink(p).then((res) => {
         if (!cancelled) setThumbs((prev) => new Map(prev).set(p, res));
       });
     }
@@ -679,12 +679,12 @@ export function ResourceGallery({
     <button
       type="button"
       className="btn"
-      aria-label={downloading ? t("dropbox.downloading") : t("dropbox.download")}
+      aria-label={downloading ? t("res.downloading") : t("res.download")}
       disabled={downloading}
       onClick={() => void download()}
     >
       <DownloadIcon size={14} />
-      <span>{downloading ? t("dropbox.downloading") : t("dropbox.download")}</span>
+      <span>{downloading ? t("res.downloading") : t("res.download")}</span>
     </button>
   );
 
@@ -755,7 +755,7 @@ export function ResourceGallery({
           type="button"
           className="btn-quiet"
           onClick={onClose}
-          aria-label={t("dropbox.closePreview")}
+          aria-label={t("res.closePreview")}
         >
           <XIcon size={16} />
         </button>
@@ -813,9 +813,9 @@ export function ResourceGallery({
               type="button"
               className="btn-ghost"
               onClick={() => printRef.current?.openInNewTab()}
-              title={t("dropbox.openPreview")}
+              title={t("res.openPreview")}
             >
-              {t("dropbox.openPreview")}
+              {t("res.openPreview")}
             </button>
           </>
         )}

@@ -15,9 +15,9 @@ function ensureColumn(
 }
 
 /**
- * Initializes all 22 SQLite tables (6 existing local tables, 14 relay tables
- * translated from Postgres, and 2 local owner auth tables), triggers, indexes,
- * and idempotent column migrations.
+ * Initializes all 22 SQLite tables (6 tool/API tables, 14 relay tables,
+ * and 2 local owner auth tables), triggers, indexes, and idempotent
+ * schema/JSON migrations.
  */
 export function initSchema(db: Database.Database): void {
   db.exec(`
@@ -144,7 +144,7 @@ export function initSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_owner_sessions_expires
       ON owner_sessions(expires_at);
 
-    -- ---- Migrated Relay tables (14) ---------------------------------------
+    -- ---- Core Relay tables (14) -------------------------------------------
 
     CREATE TABLE IF NOT EXISTS relay_muses (
       id TEXT PRIMARY KEY,
@@ -153,12 +153,6 @@ export function initSchema(db: Database.Database): void {
       name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64),
       token_hash TEXT CHECK (
         token_hash IS NULL OR (length(token_hash) = 64 AND token_hash NOT GLOB '*[^0-9a-f]*')
-      ),
-      dropbox_root TEXT NOT NULL CHECK (
-        dropbox_root LIKE '/%'
-        AND substr(dropbox_root, -1, 1) = '/'
-        AND length(dropbox_root) <= 256
-        AND instr(dropbox_root, '..') = 0
       ),
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
       last_claim_at TEXT,
@@ -284,7 +278,7 @@ export function initSchema(db: Database.Database): void {
       message_id TEXT NOT NULL UNIQUE REFERENCES relay_messages(id) ON DELETE CASCADE,
       owner_id TEXT NOT NULL,
       status TEXT NOT NULL CHECK (status IN ('done', 'failed')),
-      output TEXT NOT NULL DEFAULT '{"dropbox_paths":[],"notes":null}',
+      output TEXT NOT NULL DEFAULT '{"file_paths":[],"notes":null}',
       error TEXT,
       claim_id TEXT,
       payload_sha256 TEXT,
@@ -354,7 +348,7 @@ export function initSchema(db: Database.Database): void {
       content TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'done' CHECK (status IN ('pending', 'done', 'failed')),
       error TEXT,
-      dropbox_paths TEXT NOT NULL DEFAULT '[]',
+      file_paths TEXT NOT NULL DEFAULT '[]',
       reply_to TEXT,
       turn INTEGER CHECK (turn IS NULL OR (turn >= 1 AND turn <= 999)),
       claimed_at TEXT,
@@ -471,4 +465,292 @@ export function initSchema(db: Database.Database): void {
       ON relay_files(owner_id, recipient, message_id, claim_id, filename, sha256)
       WHERE message_id IS NOT NULL AND claim_id IS NOT NULL AND recipient IS NOT NULL;
   `);
+
+  migrateLegacyColumnsAndJson(db);
+}
+
+function renameJsonKeysDeep(
+  value: unknown,
+  keyMap: Record<string, string>,
+  dropKeys?: Set<string>,
+): { value: unknown; changed: boolean } {
+  if (Array.isArray(value)) {
+    let changed = false;
+    const nextArr = value.map((item) => {
+      const res = renameJsonKeysDeep(item, keyMap, dropKeys);
+      if (res.changed) changed = true;
+      return res.value;
+    });
+    return { value: changed ? nextArr : value, changed };
+  }
+
+  if (value !== null && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    let changed = false;
+    const nextObj: Record<string, unknown> = {};
+
+    for (const [k, v] of Object.entries(obj)) {
+      if (dropKeys?.has(k)) {
+        changed = true;
+        continue;
+      }
+      const child = renameJsonKeysDeep(v, keyMap, dropKeys);
+      if (child.changed) changed = true;
+
+      const mappedKey = keyMap[k] ?? k;
+      if (mappedKey !== k) {
+        changed = true;
+        if (!(mappedKey in nextObj) && !(mappedKey in obj)) {
+          nextObj[mappedKey] = child.value;
+        }
+      } else {
+        nextObj[k] = child.value;
+      }
+    }
+
+    return { value: changed ? nextObj : value, changed };
+  }
+
+  return { value, changed: false };
+}
+
+function migrateLegacyColumnsAndJson(db: Database.Database): void {
+  // 1. Rebuild relay_muses without dropbox_root, preserving rows, indexes, and triggers.
+  const musesCols = db
+    .prepare("PRAGMA table_info(relay_muses)")
+    .all() as Array<{ name: string }>;
+  if (musesCols.some((c) => c.name === "dropbox_root")) {
+    const existingSet = new Set(musesCols.map((c) => c.name));
+    const targetCols = [
+      "id",
+      "owner_id",
+      "recipient",
+      "name",
+      "token_hash",
+      "created_at",
+      "last_claim_at",
+      "setup_done",
+      "first_connected_at",
+      "last_result_at",
+      "token_rotated_at",
+      "email_owner",
+      "cap_chat",
+      "cap_image",
+      "cap_video",
+      "relay_version",
+      "patch_seq",
+      "relay_features",
+      "relay_code_sha256",
+      "version_checked_at",
+      "patch_token_hash",
+    ];
+    const selectExprs = targetCols.map((col) =>
+      existingSet.has(col) ? col : "NULL",
+    );
+
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE relay_muses_new (
+          id TEXT PRIMARY KEY,
+          owner_id TEXT NOT NULL,
+          recipient TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64),
+          token_hash TEXT CHECK (
+            token_hash IS NULL OR (length(token_hash) = 64 AND token_hash NOT GLOB '*[^0-9a-f]*')
+          ),
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+          last_claim_at TEXT,
+          setup_done INTEGER NOT NULL DEFAULT 0 CHECK (setup_done IN (0, 1)),
+          first_connected_at TEXT,
+          last_result_at TEXT,
+          token_rotated_at TEXT,
+          email_owner TEXT,
+          cap_chat INTEGER NOT NULL DEFAULT 1 CHECK (cap_chat IN (0, 1)),
+          cap_image INTEGER NOT NULL DEFAULT 1 CHECK (cap_image IN (0, 1)),
+          cap_video INTEGER NOT NULL DEFAULT 1 CHECK (cap_video IN (0, 1)),
+          relay_version TEXT,
+          patch_seq INTEGER,
+          relay_features TEXT,
+          relay_code_sha256 TEXT,
+          version_checked_at TEXT,
+          patch_token_hash TEXT CHECK (
+            patch_token_hash IS NULL OR (length(patch_token_hash) = 64 AND patch_token_hash NOT GLOB '*[^0-9a-f]*')
+          )
+        );
+        INSERT INTO relay_muses_new (${targetCols.join(", ")})
+        SELECT ${selectExprs.join(", ")} FROM relay_muses;
+        DROP TABLE relay_muses;
+        ALTER TABLE relay_muses_new RENAME TO relay_muses;
+        CREATE UNIQUE INDEX IF NOT EXISTS relay_muses_token_hash_key
+          ON relay_muses(token_hash)
+          WHERE token_hash IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS relay_muses_patch_token_hash_key
+          ON relay_muses(patch_token_hash)
+          WHERE patch_token_hash IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_relay_muses_owner
+          ON relay_muses(owner_id, created_at);
+        CREATE TRIGGER IF NOT EXISTS trg_relay_muses_connection_state_insert
+        AFTER INSERT ON relay_muses
+        FOR EACH ROW
+        WHEN NEW.last_claim_at IS NOT NULL AND (NEW.setup_done = 0 OR NEW.first_connected_at IS NULL)
+        BEGIN
+          UPDATE relay_muses
+          SET setup_done = 1,
+              first_connected_at = COALESCE(first_connected_at, NEW.last_claim_at)
+          WHERE id = NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_relay_muses_connection_state_update
+        AFTER UPDATE OF last_claim_at ON relay_muses
+        FOR EACH ROW
+        WHEN NEW.last_claim_at IS NOT NULL AND (NEW.setup_done = 0 OR NEW.first_connected_at IS NULL)
+        BEGIN
+          UPDATE relay_muses
+          SET setup_done = 1,
+              first_connected_at = COALESCE(first_connected_at, NEW.last_claim_at)
+          WHERE id = NEW.id;
+        END;
+      `);
+    })();
+  }
+
+  // 2. Rename relay_openai_messages.dropbox_paths -> file_paths.
+  const openaiCols = db
+    .prepare("PRAGMA table_info(relay_openai_messages)")
+    .all() as Array<{ name: string }>;
+  if (
+    openaiCols.some((c) => c.name === "dropbox_paths") &&
+    !openaiCols.some((c) => c.name === "file_paths")
+  ) {
+    db.exec(
+      "ALTER TABLE relay_openai_messages RENAME COLUMN dropbox_paths TO file_paths",
+    );
+  }
+
+  // 3. Idempotent JSON key & rules migration pass on existing rows.
+  db.transaction(() => {
+    const resultRows = db
+      .prepare(
+        "SELECT id, output FROM relay_results WHERE output LIKE '%dropbox_paths%'",
+      )
+      .all() as Array<{ id: string; output: string }>;
+    if (resultRows.length > 0) {
+      const updResult = db.prepare(
+        "UPDATE relay_results SET output = ? WHERE id = ?",
+      );
+      for (const row of resultRows) {
+        try {
+          const parsed = JSON.parse(row.output) as unknown;
+          const migrated = renameJsonKeysDeep(parsed, {
+            dropbox_paths: "file_paths",
+          });
+          if (migrated.changed) {
+            updResult.run(JSON.stringify(migrated.value), row.id);
+          }
+        } catch {
+          // leave malformed JSON untouched
+        }
+      }
+    }
+
+    const msgRows = db
+      .prepare(
+        "SELECT id, params FROM relay_messages WHERE params LIKE '%reference_dropbox_paths%' OR params LIKE '%reference_storage_paths%'",
+      )
+      .all() as Array<{ id: string; params: string }>;
+    if (msgRows.length > 0) {
+      const updMsg = db.prepare(
+        "UPDATE relay_messages SET params = ? WHERE id = ?",
+      );
+      const dropSet = new Set(["reference_storage_paths"]);
+      for (const row of msgRows) {
+        try {
+          const parsed = JSON.parse(row.params) as unknown;
+          const migrated = renameJsonKeysDeep(
+            parsed,
+            { reference_dropbox_paths: "reference_file_paths" },
+            dropSet,
+          );
+          if (migrated.changed) {
+            updMsg.run(JSON.stringify(migrated.value), row.id);
+          }
+        } catch {
+          // leave malformed JSON untouched
+        }
+      }
+    }
+
+    const toolKeyMap = {
+      dropbox_path: "file_path",
+      dropbox_paths: "file_paths",
+      reference_dropbox_paths: "reference_file_paths",
+    };
+
+    const projectRows = db
+      .prepare(
+        "SELECT id, state_json FROM relay_tool_projects WHERE state_json LIKE '%dropbox_path%'",
+      )
+      .all() as Array<{ id: string; state_json: string }>;
+    if (projectRows.length > 0) {
+      const updProject = db.prepare(
+        "UPDATE relay_tool_projects SET state_json = ? WHERE id = ?",
+      );
+      for (const row of projectRows) {
+        try {
+          const parsed = JSON.parse(row.state_json) as unknown;
+          const migrated = renameJsonKeysDeep(parsed, toolKeyMap);
+          if (migrated.changed) {
+            updProject.run(JSON.stringify(migrated.value), row.id);
+          }
+        } catch {
+          // leave malformed JSON untouched
+        }
+      }
+    }
+
+    const genJobRows = db
+      .prepare(
+        "SELECT id, results_json FROM relay_tool_generation_jobs WHERE results_json LIKE '%dropbox_path%'",
+      )
+      .all() as Array<{ id: string; results_json: string }>;
+    if (genJobRows.length > 0) {
+      const updGenJob = db.prepare(
+        "UPDATE relay_tool_generation_jobs SET results_json = ? WHERE id = ?",
+      );
+      for (const row of genJobRows) {
+        try {
+          const parsed = JSON.parse(row.results_json) as unknown;
+          const migrated = renameJsonKeysDeep(parsed, toolKeyMap);
+          if (migrated.changed) {
+            updGenJob.run(JSON.stringify(migrated.value), row.id);
+          }
+        } catch {
+          // leave malformed JSON untouched
+        }
+      }
+    }
+
+    const groupRows = db
+      .prepare(
+        "SELECT id, rules FROM relay_groups WHERE rules IS NOT NULL AND (rules LIKE '%dropbox%' OR rules LIKE '%Dropbox%')",
+      )
+      .all() as Array<{ id: string; rules: string }>;
+    if (groupRows.length > 0) {
+      const updGroup = db.prepare(
+        "UPDATE relay_groups SET rules = ? WHERE id = ?",
+      );
+      for (const row of groupRows) {
+        const nextRules = row.rules
+          .replace(/gửi Dropbox path\./g, "gửi Gateway path (gw://).")
+          .replace(
+            /- reference_dropbox_paths trong claim nhóm là tài nguyên agent khác chuyển cho bạn qua cầu relay, file nằm trong Dropbox của bạn, tải trực tiếp\./g,
+            "- reference_file_paths trong claim nhóm là tài nguyên agent khác chuyển cho bạn qua cầu relay (dạng gw://), tải trực tiếp qua Gateway hoặc reference_signed_urls.",
+          )
+          .replace(/reference_dropbox_paths/g, "reference_file_paths")
+          .replace(/Dropbox/g, "Gateway");
+        if (nextRules !== row.rules) {
+          updGroup.run(nextRules, row.id);
+        }
+      }
+    }
+  })();
 }

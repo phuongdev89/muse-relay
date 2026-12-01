@@ -289,7 +289,7 @@ export function Sidebar(props: {
       const email = museEmailOf(m)?.toLowerCase() ?? "";
       return (
         m.name.toLowerCase().includes(q) ||
-        m.dropbox_root.toLowerCase().includes(q) ||
+        m.recipient.toLowerCase().includes(q) ||
         email.includes(q)
       );
     });

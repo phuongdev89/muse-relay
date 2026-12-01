@@ -178,19 +178,13 @@ export function initialsOf(name: string): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-/** Extracts Muse owner email from `email_owner` or `/<email>/` dropbox_root. */
+/** Extracts Muse owner email from `email_owner`. */
 export function museEmailOf(
-  muse: Pick<Muse, "email_owner" | "dropbox_root"> | undefined | null,
+  muse: Pick<Muse, "email_owner"> | undefined | null,
 ): string | null {
   if (!muse) return null;
   const direct = muse.email_owner?.trim();
-  if (direct) return direct;
-  const root = muse.dropbox_root?.trim();
-  if (root && root.includes("@")) {
-    const stripped = root.replace(/^\/+|\/+$/g, "");
-    if (stripped && !stripped.includes("/")) return stripped;
-  }
-  return null;
+  return direct || null;
 }
 
 /** Locale-aware file size formatter (B / KB / MB). */

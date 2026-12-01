@@ -1,11 +1,7 @@
-// ---- local SQLite store (lô 1 DB local, chốt 29/11) --------------------------
-// data/relay.db holds everything that is server-private and never touched by
-// Edge Functions: relay_api_keys (+key_secret), relay_api_usage and the
-// per-key last_used_at stamp. The Supabase copies of those two tables stay in
-// place (frozen, additive-only — no new writes) and are snapshot-imported once
-// per boot so existing keys survive the cutover. The relay queue
-// (relay_messages/relay_results/...) stays on Supabase by design — Muse trusts
-// it as the immutable middleman — and must never grow inside this file.
+// ---- Local SQLite store -----------------------------------------------------
+// data/relay.db is the single authoritative local store for the Gateway:
+// owner auth, API keys & usage metering, relay queues/messages/results, groups,
+// conversations, patches, tool projects, and gateway file metadata.
 
 import fs from "node:fs";
 import path from "node:path";

@@ -30,8 +30,8 @@ export {
 
 export {
   claimMessage,
+  isRegisteredRecipient,
   resolveMuse,
-  resolveRecipientRoot,
   startLeaseSweeper,
   stopLeaseSweeper,
   submitRelayMessage,
@@ -46,9 +46,9 @@ export { attachRelayWebSocket, closeRelayWebSockets } from "./ws.js";
 
 export {
   compareSemver,
-  isValidDropboxPath,
+  isValidFilePath,
   isVersionAlreadySatisfied,
-  parseReferenceDropboxPathsByRecipient,
+  parseReferenceFilePathsByRecipient,
   prependReplyQuote,
   validateParams,
   validatePatchManifest,

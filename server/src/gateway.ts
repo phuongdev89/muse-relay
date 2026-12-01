@@ -37,7 +37,7 @@ import {
   downloadResourceBuffer,
   fetchResourceTempLink,
   validateResourcePath,
-} from "./dropbox.js";
+} from "./resources.js";
 import { env, isSubmitFrozen } from "./env.js";
 import { relayEvents } from "./events.js";
 import { saveGatewayFile } from "./files.js";
@@ -99,8 +99,6 @@ export interface MuseRow {
   cap_chat: boolean | null;
   cap_image: boolean | null;
   cap_video: boolean | null;
-  /** Muse's own Dropbox root — image edits upload caller inputs here. */
-  dropbox_root: string;
   created_at: string;
   setup_done?: boolean | null;
   last_claim_at?: string | null;
@@ -540,8 +538,8 @@ export function readResultOutput(raw: Record<string, unknown>): {
   notes: string | null;
 } {
   const text = typeof raw.text === "string" ? raw.text : "";
-  const paths = Array.isArray(raw.dropbox_paths)
-    ? raw.dropbox_paths.filter((p): p is string => typeof p === "string")
+  const paths = Array.isArray(raw.file_paths)
+    ? raw.file_paths.filter((p): p is string => typeof p === "string")
     : [];
   const notes =
     typeof raw.notes === "string" && raw.notes ? raw.notes : null;
@@ -552,8 +550,8 @@ function filesNoteFromPaths(paths: string[]): string {
   return `[generated ${paths.length} file(s): ${paths.join(", ")}]`;
 }
 
-function dropboxFailureMessage(err: unknown): string {
-  return err instanceof Error && err.message ? err.message : "dropbox_request_failed";
+function resourceFailureMessage(err: unknown): string {
+  return err instanceof Error && err.message ? err.message : "resource_request_failed";
 }
 
 function resolveRequestBaseUrl(req: Request): string | undefined {
@@ -618,7 +616,6 @@ interface MuseSqliteRow {
   cap_chat: number;
   cap_image: number;
   cap_video: number;
-  dropbox_root: string;
   created_at: string;
   setup_done: number | null;
   last_claim_at: string | null;
@@ -633,7 +630,6 @@ function mapMuseSqliteRow(row: MuseSqliteRow): MuseRow {
     cap_chat: Boolean(row.cap_chat),
     cap_image: Boolean(row.cap_image),
     cap_video: Boolean(row.cap_video),
-    dropbox_root: row.dropbox_root,
     created_at: row.created_at,
     setup_done:
       row.setup_done === null || row.setup_done === undefined
@@ -647,7 +643,7 @@ function mapMuseSqliteRow(row: MuseSqliteRow): MuseRow {
 async function listOwnerMuses(ownerId: string): Promise<MuseRow[] | null> {
   const rows = db
     .prepare(
-      `SELECT id, recipient, name, cap_chat, cap_image, cap_video, dropbox_root,
+      `SELECT id, recipient, name, cap_chat, cap_image, cap_video,
               created_at, setup_done, last_claim_at, token_rotated_at
        FROM relay_muses
        WHERE owner_id = ?
@@ -663,7 +659,7 @@ export async function resolveMuseModel(
 ): Promise<MuseRow | null> {
   const row = db
     .prepare(
-      `SELECT id, recipient, name, cap_chat, cap_image, cap_video, dropbox_root,
+      `SELECT id, recipient, name, cap_chat, cap_image, cap_video,
               created_at, setup_done, last_claim_at, token_rotated_at
        FROM relay_muses
        WHERE owner_id = ? AND LOWER(recipient) = ?
@@ -769,7 +765,7 @@ async function handleMuseChat(
     );
     return;
   }
-  // Matches validateParams("chat", ...) in supabase/functions/_shared/relay.ts
+  // Matches validateParams("chat", ...) in ./relay/validation.ts
   // field-for-field — the payload is HMAC-signed, so extras cannot be patched
   // in afterwards.
   const params = {
@@ -781,7 +777,6 @@ async function handleMuseChat(
     aspect_ratio: "9:16",
     count: 1,
     duration_seconds: 8,
-    reference_storage_paths: [],
   };
   const job = await insertMuseJob({
     ownerId: key.owner_id,
@@ -890,7 +885,7 @@ async function handleChatCompletions(
 }
 
 /**
- * Turns the muse job's Dropbox output paths into the OpenAI image `data`
+ * Turns the muse job's Gateway output paths into the OpenAI image `data`
  * array — shared by /v1/images/generations and /v1/images/edits so both
  * endpoints deliver byte-identical shapes. Unreadable files become `notes`
  * entries instead of failing the remaining files.
@@ -913,7 +908,7 @@ async function deliverImageOutputFiles(
         data.push({ b64_json: downloaded.buffer.toString("base64") });
       }
     } catch (err) {
-      notes.push(`${path}: ${dropboxFailureMessage(err)}`);
+      notes.push(`${path}: ${resourceFailureMessage(err)}`);
     }
   }
   return data;
@@ -1012,13 +1007,12 @@ async function handleImagesGenerations(
     return;
   }
 
-  // Matches validateParams("image", ...) in supabase/functions/_shared/relay.ts.
+  // Matches validateParams("image", ...) in ./relay/validation.ts.
   const params = {
     prompt,
     thread_id: null,
     aspect_ratio: SIZE_TO_ASPECT_RATIO[size] ?? "1:1",
     count,
-    reference_storage_paths: [],
   };
   const job = await insertMuseJob({
     ownerId: key.owner_id,
@@ -1265,22 +1259,21 @@ async function handleImagesEdits(req: Request, res: Response): Promise<void> {
       entry,
       502,
       "image_upload_failed",
-      `Saving the source image to gateway storage failed: ${dropboxFailureMessage(err)}`,
+      `Saving the source image to gateway storage failed: ${resourceFailureMessage(err)}`,
       "api_error",
     );
     return;
   }
 
-  // Matches validateParams("image", ...) in supabase/functions/_shared/relay.ts
+  // Matches validateParams("image", ...) in ./relay/validation.ts
   // field-for-field (the payload is HMAC-signed, extras cannot be patched in
-  // afterwards) — the uploaded source image rides in as reference_dropbox_paths.
+  // afterwards) — the uploaded source image rides in as reference_file_paths.
   const params = {
     prompt,
     thread_id: null,
     aspect_ratio: SIZE_TO_ASPECT_RATIO[size] ?? "1:1",
     count,
-    reference_storage_paths: [],
-    reference_dropbox_paths: [referencePath],
+    reference_file_paths: [referencePath],
   };
   const job = await insertMuseJob({
     ownerId: key.owner_id,
@@ -1427,13 +1420,12 @@ async function handleVideosGenerations(
     return;
   }
 
-  // Matches validateParams("video", ...) in supabase/functions/_shared/relay.ts.
+  // Matches validateParams("video", ...) in ./relay/validation.ts.
   const params = {
     prompt,
     thread_id: null,
     aspect_ratio: SIZE_TO_ASPECT_RATIO[size] ?? "9:16",
     duration_seconds: seconds,
-    reference_storage_paths: [],
   };
   const job = await insertMuseJob({
     ownerId: key.owner_id,
@@ -1507,7 +1499,7 @@ async function handleVideoStatus(req: Request, res: Response): Promise<void> {
   }
 
   if (result) {
-    // done: resolve Dropbox temp links lazily on every GET — links expire, so
+    // done: resolve signed Gateway links lazily on every GET — links expire, so
     // they are never cached on the job row.
     const output = readResultOutput(result.output ?? {});
     const urls: string[] = [];
@@ -1521,7 +1513,7 @@ async function handleVideoStatus(req: Request, res: Response): Promise<void> {
         });
         urls.push(link.link);
       } catch (err) {
-        notes.push(`${path}: ${dropboxFailureMessage(err)}`);
+        notes.push(`${path}: ${resourceFailureMessage(err)}`);
       }
     }
     res.json({
@@ -2327,7 +2319,6 @@ async function handleConversationSend(req: Request, res: Response): Promise<void
       aspect_ratio: "9:16",
       count: 1,
       duration_seconds: 8,
-      reference_storage_paths: [],
     };
     const job = await insertMuseJob({
       ownerId: key.owner_id,
@@ -2661,11 +2652,10 @@ async function handleConversationHistory(req: Request, res: Response): Promise<v
 // ---- POST /v1/videos/edits --------------------------------------------------------
 // Muse video-reference: multipart edit with up to 2 source videos (mp4/mov/
 // webm/m4v, 50 MB each — the dashboard composer's per-file budget). Files are
-// uploaded into the muse's own Dropbox api-inputs/ and passed to the video
-// job as reference_dropbox_paths (readReferenceDropboxPaths(params, 2) on the
-// claim side). Async like /v1/videos/generations — poll the same status
-// endpoint; the status handler filters action=video, so edit jobs resolve
-// identically.
+// stored in Gateway storage and passed to the video job as
+// reference_file_paths (readReferenceFilePaths(params, 2) on the claim side).
+// Async like /v1/videos/generations — poll the same status endpoint; the
+// status handler filters action=video, so edit jobs resolve identically.
 
 const VIDEO_EDIT_MAX_FILE_BYTES = 50 * 1024 * 1024;
 const VIDEO_EDIT_EXTENSIONS = new Set(["mp4", "mov", "webm", "m4v"]);
@@ -2785,7 +2775,7 @@ async function handleVideosEdits(req: Request, res: Response): Promise<void> {
         entry,
         502,
         "video_upload_failed",
-        `Saving a reference video to gateway storage failed: ${dropboxFailureMessage(err)}`,
+        `Saving a reference video to gateway storage failed: ${resourceFailureMessage(err)}`,
         "api_error",
       );
       return;
@@ -2799,8 +2789,7 @@ async function handleVideosEdits(req: Request, res: Response): Promise<void> {
     thread_id: null,
     aspect_ratio: SIZE_TO_ASPECT_RATIO[size] ?? "9:16",
     duration_seconds: seconds,
-    reference_storage_paths: [],
-    reference_dropbox_paths: referencePaths,
+    reference_file_paths: referencePaths,
   };
   const job = await insertMuseJob({
     ownerId: key.owner_id,
@@ -3018,7 +3007,7 @@ const OPENAPI_DOCUMENT = {
             items: {
               type: "object",
               properties: {
-                url: { type: "string", description: "Temp Dropbox link (url format)." },
+                url: { type: "string", description: "Signed Gateway file URL (url format)." },
                 b64_json: { type: "string" },
               },
             },
@@ -3035,7 +3024,7 @@ const OPENAPI_DOCUMENT = {
             format: "binary",
             description:
               "Source image to edit: png, jpg, jpeg or webp, at most 10 MB. " +
-              "Uploaded into the muse's Dropbox api-inputs/ folder and kept there.",
+              "Stored in Gateway storage and passed as a reference.",
           },
           mask: {
             type: "string",
@@ -3102,7 +3091,7 @@ const OPENAPI_DOCUMENT = {
                 properties: {
                   urls: {
                     type: "array",
-                    items: { type: "string", description: "Temp Dropbox link." },
+                    items: { type: "string", description: "Signed Gateway file URL." },
                   },
                 },
               },
@@ -3276,8 +3265,8 @@ const OPENAPI_DOCUMENT = {
             format: "binary",
             description:
               "Reference video (mp4/mov/webm/m4v, max 50 MB each). Send the field twice for " +
-              "up to 2 references — muse video-reference accepts at most 2. Files land in the " +
-              "muse's Dropbox api-inputs/ folder and are kept there.",
+              "up to 2 references — muse video-reference accepts at most 2. Files are stored " +
+              "in Gateway storage and passed as references.",
           },
           prompt: { type: "string", maxLength: 4000 },
           model: { type: "string", description: "Muse with cap_video." },
@@ -3336,7 +3325,7 @@ const OPENAPI_DOCUMENT = {
         summary: "Generate images with one muse",
         description:
           "Requires a muse with cap_image. Sync hold up to 300s (504 result_timeout beyond); " +
-          "files are delivered from the muse's Dropbox outputs.",
+          "files are delivered from Gateway storage.",
         requestBody: {
           required: true,
           content: {
@@ -3360,8 +3349,7 @@ const OPENAPI_DOCUMENT = {
         summary: "Edit one source image with one muse",
         description:
           "OpenAI-compatible multipart edit: requires a muse with cap_image. The source image is " +
-          "uploaded to the muse's Dropbox api-inputs/ folder (kept there — it is the muse's working " +
-          "material) and passed to the image job as a reference. A `mask` field is always rejected " +
+          "stored in Gateway storage and passed to the image job as a reference. A `mask` field is always rejected " +
           "with 400 mask_not_supported. Sync hold up to 300s (504 result_timeout beyond); the " +
           "response shape is identical to /v1/images/generations.",
         requestBody: {
@@ -3440,7 +3428,7 @@ const OPENAPI_DOCUMENT = {
         summary: "Start an async video edit with reference videos",
         description:
           "Muse video-reference: up to 2 source videos (mp4/mov/webm/m4v, 50 MB each) are " +
-          "uploaded to the muse's Dropbox api-inputs/ folder and passed to the video job as " +
+          "stored in Gateway storage and passed to the video job as " +
           "references. Requires a muse with cap_video. Returns 202 immediately; poll " +
           "GET /v1/videos/generations/{id} until done/failed (same status endpoint).",
         requestBody: {

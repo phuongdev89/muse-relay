@@ -45,25 +45,6 @@ function isValidRecipient(raw: string): boolean {
   return raw === "nyx" || UUID_RE.test(raw);
 }
 
-function validateDropboxRoot(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (
-    trimmed.length < 2 ||
-    trimmed.length > 256 ||
-    !trimmed.startsWith("/") ||
-    !trimmed.endsWith("/") ||
-    trimmed.includes("..") ||
-    trimmed.includes("\\") ||
-    trimmed.includes("\0") ||
-    trimmed.includes("\r") ||
-    trimmed.includes("\n")
-  ) {
-    return null;
-  }
-  return trimmed;
-}
-
 function parseJsonValue(raw: string | null | undefined, fallback: unknown): unknown {
   if (!raw) return fallback;
   try {
@@ -99,7 +80,6 @@ function isSqliteUniqueError(err: unknown): boolean {
 interface MuseDbRow {
   recipient: string;
   name: string;
-  dropbox_root: string;
   email_owner: string | null;
   cap_chat: number;
   cap_image: number;
@@ -121,7 +101,6 @@ function mapMuseRow(row: MuseDbRow) {
   return {
     recipient: row.recipient,
     name: row.name,
-    dropbox_root: row.dropbox_root,
     email_owner: row.email_owner,
     cap_chat: Boolean(row.cap_chat),
     cap_image: Boolean(row.cap_image),
@@ -212,7 +191,7 @@ interface OpenAIMessageDbRow {
   agent_ref: string | null;
   agent_name: string;
   content: string;
-  dropbox_paths: string;
+  file_paths: string;
   reply_to: string | null;
   status: string;
   error: string | null;
@@ -229,7 +208,7 @@ function mapOpenAIMessageRow(row: OpenAIMessageDbRow) {
     agent_ref: row.agent_ref,
     agent_name: row.agent_name,
     content: row.content,
-    dropbox_paths: parseJsonArray(row.dropbox_paths).filter(
+    file_paths: parseJsonArray(row.file_paths).filter(
       (p): p is string => typeof p === "string" && p.length > 0,
     ),
     reply_to: row.reply_to ? parseJsonValue(row.reply_to, null) : null,
@@ -283,7 +262,7 @@ export function mountOwnerApi(app: Express): void {
     const auth = getOwnerAuth(req);
     const rows = db
       .prepare(
-        `SELECT recipient, name, dropbox_root, email_owner,
+        `SELECT recipient, name, email_owner,
                 cap_chat, cap_image, cap_video, setup_done,
                 first_connected_at, last_claim_at, last_result_at,
                 token_rotated_at, relay_version, patch_seq,
@@ -328,20 +307,6 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
 
-      let dropboxRoot = validateDropboxRoot(body.dropbox_root);
-      if (
-        !dropboxRoot &&
-        (body.dropbox_root === undefined ||
-          body.dropbox_root === null ||
-          body.dropbox_root === "")
-      ) {
-        dropboxRoot = `/gw-${recipient.slice(0, 8)}/`;
-      }
-      if (!dropboxRoot) {
-        res.status(400).json({ error: "invalid_dropbox_root" });
-        return;
-      }
-
       let emailOwner: string | null = null;
       if (body.email_owner !== undefined && body.email_owner !== null) {
         if (typeof body.email_owner !== "string") {
@@ -366,16 +331,15 @@ export function mountOwnerApi(app: Express): void {
       try {
         db.prepare(
           `INSERT INTO relay_muses
-             (id, owner_id, recipient, name, token_hash, dropbox_root, email_owner,
+             (id, owner_id, recipient, name, token_hash, email_owner,
               cap_chat, cap_image, cap_video, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           id,
           auth.userId,
           recipient,
           name,
           tokenHash,
-          dropboxRoot,
           emailOwner,
           capChat ? 1 : 0,
           capImage ? 1 : 0,
@@ -393,7 +357,7 @@ export function mountOwnerApi(app: Express): void {
 
       const created = db
         .prepare(
-          `SELECT recipient, name, dropbox_root, email_owner,
+          `SELECT recipient, name, email_owner,
                   cap_chat, cap_image, cap_video, setup_done,
                   first_connected_at, last_claim_at, last_result_at,
                   token_rotated_at, relay_version, patch_seq,
@@ -448,15 +412,6 @@ export function mountOwnerApi(app: Express): void {
         }
         sets.push("email_owner = ?");
         values.push(trimmed || null);
-      }
-      if (body.dropbox_root !== undefined) {
-        const root = validateDropboxRoot(body.dropbox_root);
-        if (!root) {
-          res.status(400).json({ error: "invalid_dropbox_root" });
-          return;
-        }
-        sets.push("dropbox_root = ?");
-        values.push(root);
       }
       if (body.cap_chat !== undefined) {
         if (typeof body.cap_chat !== "boolean") {
@@ -1227,7 +1182,7 @@ export function mountOwnerApi(app: Express): void {
       const rows = db
         .prepare(
           `SELECT id, conversation_id, role, agent_ref, agent_name, content,
-                  dropbox_paths, reply_to, status, error, turn, claimed_at, created_at
+                  file_paths, reply_to, status, error, turn, claimed_at, created_at
            FROM relay_openai_messages
            WHERE conversation_id = ? AND owner_id = ?
            ORDER BY created_at ASC
@@ -1299,13 +1254,13 @@ export function mountOwnerApi(app: Express): void {
             ? body.error
             : null;
 
-      let dropboxPaths: string[] = [];
-      if (body.dropbox_paths !== undefined && body.dropbox_paths !== null) {
-        if (!Array.isArray(body.dropbox_paths)) {
-          res.status(400).json({ error: "invalid_dropbox_paths" });
+      let filePaths: string[] = [];
+      if (body.file_paths !== undefined && body.file_paths !== null) {
+        if (!Array.isArray(body.file_paths)) {
+          res.status(400).json({ error: "invalid_file_paths" });
           return;
         }
-        dropboxPaths = body.dropbox_paths.filter(
+        filePaths = body.file_paths.filter(
           (p): p is string => typeof p === "string" && p.length > 0,
         );
       }
@@ -1324,7 +1279,7 @@ export function mountOwnerApi(app: Express): void {
       db.prepare(
         `INSERT INTO relay_openai_messages
            (id, conversation_id, owner_id, role, agent_ref, agent_name, content,
-            status, error, dropbox_paths, reply_to, created_at)
+            status, error, file_paths, reply_to, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
@@ -1336,7 +1291,7 @@ export function mountOwnerApi(app: Express): void {
         body.content,
         status,
         error,
-        JSON.stringify(dropboxPaths),
+        JSON.stringify(filePaths),
         replyToJson,
         createdAt,
       );
@@ -1344,7 +1299,7 @@ export function mountOwnerApi(app: Express): void {
       const created = db
         .prepare(
           `SELECT id, conversation_id, role, agent_ref, agent_name, content,
-                  dropbox_paths, reply_to, status, error, turn, claimed_at, created_at
+                  file_paths, reply_to, status, error, turn, claimed_at, created_at
            FROM relay_openai_messages
            WHERE id = ?
            LIMIT 1`,

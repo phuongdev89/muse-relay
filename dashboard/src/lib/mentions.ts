@@ -1,5 +1,5 @@
 // Client-side port of the server's mention matcher
-// (supabase/functions/_shared/relay.ts parseMentionTargets): case-insensitive,
+// (server/src/relay/groups.ts parseMentionTargets): case-insensitive,
 // longest-prefix-first (so names containing spaces win over shorter ones),
 // `@all` special-cased, boundary char must not be [a-z0-9_]. Used purely for
 // RENDERING (composer mirror highlight + bubble badges) — the sent text stays
