@@ -49,8 +49,8 @@ export function isRelayShuttingDown(): boolean {
 
 /**
  * Transitions the relay HTTP & WebSocket endpoints into graceful shutdown mode:
- * `claim_message`, `claim_patch`, and new WS claims immediately reject with
- * 503 `{ error: "server_shutting_down" }`, wakes any active long-poll waiters,
+ * `claim_message` and `claim_patch` immediately reject with 503
+ * `{ error: "server_shutting_down" }`, wakes any active long-poll waiters,
  * while `submit_result` and `submit_patch_result` keep accepting in-flight
  * completions during the grace window.
  */

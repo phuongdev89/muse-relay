@@ -77,15 +77,18 @@ class RelayEventBus {
   }
 
   /** Notifies listeners that a new pending message was queued for `recipient`. */
-  emitMessageQueued(recipient: string): void {
+  emitMessageQueued(recipient: string, messageId: string): void {
     const key = recipient.trim().toLowerCase();
-    if (key) {
-      this.emitter.emit(`${MESSAGE_QUEUED_PREFIX}${key}`);
+    if (key && messageId) {
+      this.emitter.emit(`${MESSAGE_QUEUED_PREFIX}${key}`, messageId);
     }
   }
 
   /** Subscribes to new pending messages queued for `recipient`. */
-  onMessageQueued(recipient: string, cb: () => void): () => void {
+  onMessageQueued(
+    recipient: string,
+    cb: (messageId: string) => void,
+  ): () => void {
     const eventName = `${MESSAGE_QUEUED_PREFIX}${recipient.trim().toLowerCase()}`;
     this.emitter.on(eventName, cb);
     return () => {
@@ -94,7 +97,7 @@ class RelayEventBus {
   }
 
   /**
-   * Resolves `true` when `emitMessageQueued(recipient)` fires, or `false` on
+   * Resolves `true` when `emitMessageQueued(recipient, messageId)` fires, or `false` on
    * timeout, abort, or relay shutdown.
    */
   waitForRecipientMessage(
@@ -111,15 +114,18 @@ class RelayEventBus {
   }
 
   /** Notifies listeners that a new pending patch was queued for `recipient`. */
-  emitPatchQueued(recipient: string): void {
+  emitPatchQueued(recipient: string, patchId: string): void {
     const key = recipient.trim().toLowerCase();
-    if (key) {
-      this.emitter.emit(`${PATCH_QUEUED_PREFIX}${key}`);
+    if (key && patchId) {
+      this.emitter.emit(`${PATCH_QUEUED_PREFIX}${key}`, patchId);
     }
   }
 
   /** Subscribes to new pending patches queued for `recipient`. */
-  onPatchQueued(recipient: string, cb: () => void): () => void {
+  onPatchQueued(
+    recipient: string,
+    cb: (patchId: string) => void,
+  ): () => void {
     const eventName = `${PATCH_QUEUED_PREFIX}${recipient.trim().toLowerCase()}`;
     this.emitter.on(eventName, cb);
     return () => {
@@ -128,7 +134,7 @@ class RelayEventBus {
   }
 
   /**
-   * Resolves `true` when `emitPatchQueued(recipient)` fires, or `false` on
+   * Resolves `true` when `emitPatchQueued(recipient, patchId)` fires, or `false` on
    * timeout, abort, or relay shutdown.
    */
   waitForRecipientPatch(

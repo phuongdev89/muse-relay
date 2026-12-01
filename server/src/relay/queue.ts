@@ -234,6 +234,32 @@ function buildReferenceSignedUrls(
 }
 
 /**
+ * Lists IDs of unexpired `pending` messages for `recipient` in FIFO order
+ * without claiming or mutating any rows.
+ */
+export function listPendingMessageIdsForRecipient(recipient: string): string[] {
+  const normRecipient = recipient.trim().toLowerCase();
+  if (!normRecipient) return [];
+  const ownerAllowlist = getAllowedOwnerId();
+  const nowUnix = Math.floor(Date.now() / 1000);
+  const sql = ownerAllowlist
+    ? `SELECT id
+       FROM relay_messages
+       WHERE LOWER(recipient) = ? AND status = 'pending' AND expires_at_unix > ? AND owner_id = ?
+       ORDER BY created_at ASC`
+    : `SELECT id
+       FROM relay_messages
+       WHERE LOWER(recipient) = ? AND status = 'pending' AND expires_at_unix > ?
+       ORDER BY created_at ASC`;
+  const rows = (
+    ownerAllowlist
+      ? db.prepare(sql).all(normRecipient, nowUnix, ownerAllowlist)
+      : db.prepare(sql).all(normRecipient, nowUnix)
+  ) as Array<{ id: string }>;
+  return rows.map((r) => String(r.id));
+}
+
+/**
  * Atomically claims the oldest valid pending message for `muse` inside
  * `BEGIN IMMEDIATE`, verifying HMAC-SHA256 signatures and attaching best-effort
  * group context.
@@ -1353,7 +1379,7 @@ export async function submitRelayMessage(
       signature,
     );
 
-    relayEvents.emitMessageQueued(recipient);
+    relayEvents.emitMessageQueued(recipient, id);
 
     return {
       status: 201,

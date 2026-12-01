@@ -548,7 +548,7 @@ function insertPatchRecord(row: PreparedPatchRecord): void {
     row.migration_id,
     row.migration_seq,
   );
-  relayEvents.emitPatchQueued(row.recipient);
+  relayEvents.emitPatchQueued(row.recipient, row.id);
 }
 
 /**
@@ -637,7 +637,7 @@ function requeueFailedPatchInPlace(
       migration,
       privateKey,
     );
-    relayEvents.emitPatchQueued(muse.recipient);
+    relayEvents.emitPatchQueued(muse.recipient, failedPatch.id);
     return { ok: true };
   } catch (err) {
     return {

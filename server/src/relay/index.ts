@@ -23,6 +23,7 @@ export {
 
 export {
   claimPatch,
+  listPendingPatchIdsForRecipient,
   resolvePatchMuse,
   submitPatchResult,
   type ResolvedPatchMuse,
@@ -31,6 +32,7 @@ export {
 export {
   claimMessage,
   isRegisteredRecipient,
+  listPendingMessageIdsForRecipient,
   resolveMuse,
   startLeaseSweeper,
   stopLeaseSweeper,

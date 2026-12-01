@@ -2461,7 +2461,7 @@ async function main(): Promise<void> {
       assert.ok(patchWakeElapsed < 1000, `Expected <1000ms patch long-poll wakeup, got ${patchWakeElapsed.toFixed(1)}ms`);
     });
 
-    await test("11. WebSocket /functions/v1/ws auth, instant message/patch push, submit_result_ack", async () => {
+    await test("11. WebSocket /functions/v1/ws auth, pure message/patch bells, HTTP-only claim, submit_result_ack", async () => {
       const wsMuse = await seedMuse("WebSocketMuse");
       const wsBase = srv1.baseUrl.replace(/^http:/, "ws:");
 
@@ -2529,23 +2529,31 @@ async function main(): Promise<void> {
       const welcome = await nextFrame((f) => f.type === "welcome");
       assert.equal(welcome.recipient, wsMuse.recipient);
 
-      // Drain any initial pending patches pushed on connect
+      // Drain any initial pending patch_available bells on connect (and clear via HTTP claim_patch + WS submit)
       await sleep(100);
       while (true) {
-        const idx = frames.findIndex((f) => f.type === "patch");
+        const idx = frames.findIndex((f) => f.type === "patch_available");
         if (idx < 0) break;
-        const pFrame = frames.splice(idx, 1)[0] as { patch: { id: string; claim_id: string } };
+        frames.splice(idx, 1);
+        const cpInit = await httpJson(`${srv1.baseUrl}/functions/v1/claim_patch`, {
+          method: "POST",
+          headers: { "x-relay-token": wsMuse.token, "Content-Type": "application/json" },
+          body: "{}",
+        });
+        assert.equal(cpInit.status, 200);
+        const initPatch = (cpInit.body as { patch: { id: string; claim_id: string } | null }).patch;
+        if (!initPatch) continue;
         ws.send(
           JSON.stringify({
             type: "submit_patch_result",
-            id: `init-p-${pFrame.patch.id}`,
-            patch_id: pFrame.patch.id,
-            claim_id: pFrame.patch.claim_id,
+            id: `init-p-${initPatch.id}`,
+            patch_id: initPatch.id,
+            claim_id: initPatch.claim_id,
             status: "applied",
             result: { semver: "2.0.0", patch_seq: 5 },
           }),
         );
-        const ack = await nextFrame((f) => f.type === "submit_patch_result_ack" && f.id === `init-p-${pFrame.patch.id}`);
+        const ack = await nextFrame((f) => f.type === "submit_patch_result_ack" && f.id === `init-p-${initPatch.id}`);
         assert.equal(ack.status, 201);
       }
 
@@ -2563,7 +2571,7 @@ async function main(): Promise<void> {
       assert.equal(wsMuseRow.relay_version, "2.0.0");
       assert.equal(wsMuseRow.patch_seq, 5);
 
-      // 11d. Instant message push via WS + submit_result over WS
+      // 11d. Pure message_available bell (DB stays pending until HTTP claim_message) + submit_result over WS
       const pushStart = performance.now();
       const subWs = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
         method: "POST",
@@ -2571,23 +2579,77 @@ async function main(): Promise<void> {
         body: JSON.stringify({
           recipient: wsMuse.recipient,
           action: "chat",
-          params: { prompt: "WS instant push hello" },
+          params: { prompt: "WS pure bell hello" },
         }),
       });
       assert.equal(subWs.status, 201);
+      const submittedMsgId = (subWs.body as { message_id: string }).message_id;
 
-      const msgFrame = await nextFrame((f) => f.type === "message");
+      const bellFrame = await nextFrame((f) => f.type === "message_available");
       const pushElapsed = performance.now() - pushStart;
-      assert.ok(pushElapsed < 500, `Expected <500ms WS push, got ${pushElapsed.toFixed(1)}ms`);
-      const pushedMsg = msgFrame.message as { id: string; claim_id: string; params: { prompt: string } };
-      assert.equal(pushedMsg.params.prompt, "WS instant push hello");
+      assert.ok(pushElapsed < 500, `Expected <500ms WS bell, got ${pushElapsed.toFixed(1)}ms`);
+      assert.deepEqual(bellFrame, {
+        type: "message_available",
+        recipient: wsMuse.recipient,
+        message_id: submittedMsgId,
+      });
+
+      // DB must remain pending with no claim_id/lease after WS bell
+      const roAfterMsgBell = new Database(srv1.dbPath, { readonly: true });
+      const msgRowAfterBell = roAfterMsgBell
+        .prepare("SELECT status, claim_id, claim_expires_at, claimed_at FROM relay_messages WHERE id = ?")
+        .get(submittedMsgId) as {
+        status: string;
+        claim_id: string | null;
+        claim_expires_at: string | null;
+        claimed_at: string | null;
+      };
+      roAfterMsgBell.close();
+      assert.equal(msgRowAfterBell.status, "pending");
+      assert.equal(msgRowAfterBell.claim_id, null);
+      assert.equal(msgRowAfterBell.claim_expires_at, null);
+      assert.equal(msgRowAfterBell.claimed_at, null);
+
+      // Attempting claim_message over WS must be rejected and leave row pending
+      ws.send(JSON.stringify({ type: "claim_message", id: "ws-claim-denied" }));
+      const wsClaimErr = await nextFrame((f) => f.type === "error" && f.id === "ws-claim-denied");
+      assert.equal(wsClaimErr.error, "unknown_message_type");
+
+      // Only HTTP claim_message transitions status -> processing and grants 30-min lease
+      const claimHttp = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": wsMuse.token,
+          "X-Relay-Version": "2.0.0",
+          "X-Patch-Seq": "5",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(claimHttp.status, 200);
+      const claimedMsg = (claimHttp.body as {
+        message: { id: string; claim_id: string; claim_expires_at: string; params: { prompt: string } } | null;
+      }).message;
+      assert.ok(claimedMsg, "Expected HTTP claim_message to claim the pending message");
+      assert.equal(claimedMsg.id, submittedMsgId);
+      assert.equal(claimedMsg.params.prompt, "WS pure bell hello");
+      assert.ok(typeof claimedMsg.claim_id === "string" && claimedMsg.claim_id.length > 0);
+      assert.ok(typeof claimedMsg.claim_expires_at === "string");
+
+      const roAfterHttpClaim = new Database(srv1.dbPath, { readonly: true });
+      const msgRowAfterClaim = roAfterHttpClaim
+        .prepare("SELECT status, claim_id FROM relay_messages WHERE id = ?")
+        .get(submittedMsgId) as { status: string; claim_id: string | null };
+      roAfterHttpClaim.close();
+      assert.equal(msgRowAfterClaim.status, "processing");
+      assert.equal(msgRowAfterClaim.claim_id, claimedMsg.claim_id);
 
       ws.send(
         JSON.stringify({
           type: "submit_result",
           id: "sr-1",
-          message_id: pushedMsg.id,
-          claim_id: pushedMsg.claim_id,
+          message_id: claimedMsg.id,
+          claim_id: claimedMsg.claim_id,
           status: "done",
           output: { file_paths: [], notes: null, text: "WS reply OK" },
         }),
@@ -2596,32 +2658,64 @@ async function main(): Promise<void> {
       assert.equal(srAck.status, 200);
       assert.deepEqual(srAck.body, {
         ok: true,
-        message_id: pushedMsg.id,
+        message_id: claimedMsg.id,
         status: "done",
       });
 
-      // 11e. Instant patch push via WS + submit_patch_result over WS
+      // 11e. Pure patch_available bell (DB stays pending until HTTP claim_patch) + submit_patch_result over WS
       const migWs = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
         method: "POST",
         headers: ownerHeaders(),
         body: JSON.stringify({
           semver: "2.1.0",
           direction: "upgrade",
-          prompt: "WS patch push test",
+          prompt: "WS patch bell test",
         }),
       });
       assert.equal(migWs.status, 201);
 
-      const patchFrame = await nextFrame((f) => f.type === "patch");
-      const pushedPatch = patchFrame.patch as { id: string; claim_id: string; semver: string };
-      assert.equal(pushedPatch.semver, "2.1.0");
+      const patchBellFrame = await nextFrame((f) => f.type === "patch_available");
+      assert.deepEqual(Object.keys(patchBellFrame).sort(), ["patch_id", "recipient", "type"]);
+      assert.equal(patchBellFrame.recipient, wsMuse.recipient);
+      const bellPatchId = String(patchBellFrame.patch_id);
+
+      const roAfterPatchBell = new Database(srv1.dbPath, { readonly: true });
+      const patchRowAfterBell = roAfterPatchBell
+        .prepare("SELECT status, claim_id, claim_expires_at FROM relay_patches WHERE id = ?")
+        .get(bellPatchId) as {
+        status: string;
+        claim_id: string | null;
+        claim_expires_at: string | null;
+      };
+      roAfterPatchBell.close();
+      assert.equal(patchRowAfterBell.status, "pending");
+      assert.equal(patchRowAfterBell.claim_id, null);
+      assert.equal(patchRowAfterBell.claim_expires_at, null);
+
+      ws.send(JSON.stringify({ type: "claim_patch", id: "ws-patch-claim-denied" }));
+      const wsPatchErr = await nextFrame((f) => f.type === "error" && f.id === "ws-patch-claim-denied");
+      assert.equal(wsPatchErr.error, "unknown_message_type");
+
+      const claimPatchHttp = await httpJson(`${srv1.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": wsMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(claimPatchHttp.status, 200);
+      const claimedPatch = (claimPatchHttp.body as {
+        patch: { id: string; claim_id: string; semver: string; claim_expires_at: string } | null;
+      }).patch;
+      assert.ok(claimedPatch, "Expected HTTP claim_patch to claim pending patch");
+      assert.equal(claimedPatch.id, bellPatchId);
+      assert.equal(claimedPatch.semver, "2.1.0");
+      assert.ok(typeof claimedPatch.claim_expires_at === "string");
 
       ws.send(
         JSON.stringify({
           type: "submit_patch_result",
           id: "spr-1",
-          patch_id: pushedPatch.id,
-          claim_id: pushedPatch.claim_id,
+          patch_id: claimedPatch.id,
+          claim_id: claimedPatch.claim_id,
           status: "applied",
           result: { semver: "2.1.0", patch_seq: 6 },
         }),
@@ -3747,12 +3841,21 @@ async function main(): Promise<void> {
       "Content-Type": "application/json",
     };
 
-    await test("13a. WS drop -> HTTP polling fallback (claim_message, bound upload, submit_result)", async () => {
+    await test("13a. No-WS / WS-off HTTP polling (claim_message, claim_patch, bound upload, submit_result)", async () => {
       const fbMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "FallbackMuse");
-      const ws = await openWsClient(srv5.baseUrl, fbMuse.token);
-      const welcome = await ws.nextFrame((f) => f.type === "welcome");
-      assert.equal(welcome.recipient, fbMuse.recipient);
-      await ws.closeAndWait();
+      // Never open WS for fbMuse (pure HTTP polling path); first claim_message marks setup_done=1
+      const emptyPoll = await httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": fbMuse.token,
+          "X-Relay-Version": "2.0.0",
+          "X-Patch-Seq": "4",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(emptyPoll.status, 200);
+      assert.deepEqual(emptyPoll.body, { message: null });
 
       const subRes = await httpJson(`${srv5.baseUrl}/api/messages/submit`, {
         method: "POST",
@@ -3760,7 +3863,7 @@ async function main(): Promise<void> {
         body: JSON.stringify({
           recipient: fbMuse.recipient,
           action: "chat",
-          params: { prompt: "Delivered while WS down" },
+          params: { prompt: "Delivered while WS off" },
         }),
       });
       assert.equal(subRes.status, 201);
@@ -3775,9 +3878,9 @@ async function main(): Promise<void> {
       const claimed = (claimRes.body as {
         message: { id: string; claim_id: string; params: { prompt: string } } | null;
       }).message;
-      assert.ok(claimed, "Expected HTTP claim_message fallback to retrieve queued message");
+      assert.ok(claimed, "Expected HTTP claim_message polling to retrieve queued message");
       assert.equal(claimed.id, msgId);
-      assert.equal(claimed.params.prompt, "Delivered while WS down");
+      assert.equal(claimed.params.prompt, "Delivered while WS off");
 
       const payloadBuf = Buffer.from("http-fallback-output-bytes", "utf8");
       const upRes = await fetch(`${srv5.baseUrl}/functions/v1/upload`, {
@@ -3809,7 +3912,7 @@ async function main(): Promise<void> {
       assert.deepEqual(doneRes.body, { ok: true, message_id: claimed.id, status: "done" });
     });
 
-    await test("13b. WS reconnect syncs missed queue (>50 message drain + patch without polling)", async () => {
+    await test("13b. WS reconnect re-emits pending bells (and emits 0 bells when queue is empty)", async () => {
       const rcMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "ReconnectMuse");
       const ws1 = await openWsClient(srv5.baseUrl, rcMuse.token, {
         "X-Relay-Version": "1.0.0",
@@ -3820,7 +3923,7 @@ async function main(): Promise<void> {
       await ws1.nextFrame((f) => f.type === "pong" && f.id === "rc-init");
       await ws1.closeAndWait();
 
-      // Queue 55 messages (> WS_MAX_DRAIN_PER_PASS=50) + 1 migration while disconnected
+      // Queue 55 messages (> WS_MAX_BELL_BATCH=50) + 1 migration while disconnected
       const sentIds: string[] = [];
       for (let idx = 1; idx <= 55; idx++) {
         const sub = await httpJson(`${srv5.baseUrl}/api/messages/submit`, {
@@ -3847,32 +3950,79 @@ async function main(): Promise<void> {
       });
       assert.equal(migRes.status, 201);
 
-      // Reconnect WS -> expect welcome + all 55 messages (via setImmediate continuation) + queued patch pushed automatically
+      // Reconnect WS -> expect welcome + 55 message_available bells + 1 patch_available bell (without claiming!)
       const ws2 = await openWsClient(srv5.baseUrl, rcMuse.token, {
         "X-Relay-Version": "1.0.0",
         "X-Patch-Seq": "0",
       });
       await ws2.nextFrame((f) => f.type === "welcome");
 
-      const pushedMsgs: Array<{ id: string; claim_id: string; params: { prompt: string } }> = [];
+      const bellMsgIds: string[] = [];
       for (let i = 0; i < 55; i++) {
-        const mf = await ws2.nextFrame((f) => f.type === "message", 10_000);
-        pushedMsgs.push(mf.message as { id: string; claim_id: string; params: { prompt: string } });
+        const bf = await ws2.nextFrame((f) => f.type === "message_available", 10_000);
+        assert.deepEqual(Object.keys(bf).sort(), ["message_id", "recipient", "type"]);
+        assert.equal(bf.recipient, rcMuse.recipient);
+        bellMsgIds.push(String(bf.message_id));
       }
-      assert.equal(pushedMsgs.length, 55);
       assert.deepEqual(
-        [...pushedMsgs.map((m) => m.id)].sort(),
+        [...bellMsgIds].sort(),
         [...sentIds].sort(),
-        "Expected reconnect to drain all 55 missed messages without stranding items 51-55",
+        "Expected reconnect to emit message_available bells for all 55 pending messages",
       );
 
-      const pf = await ws2.nextFrame((f) => f.type === "patch");
-      const pushedPatch = pf.patch as { id: string; claim_id: string; semver: string };
-      assert.ok(pushedPatch);
-      assert.equal(pushedPatch.semver, "1.0.1");
+      const pBell = await ws2.nextFrame((f) => f.type === "patch_available");
+      assert.deepEqual(Object.keys(pBell).sort(), ["patch_id", "recipient", "type"]);
+      assert.equal(pBell.recipient, rcMuse.recipient);
+
+      // Verify all 55 messages and the patch are still pending in DB before HTTP claim
+      const roBeforeHttp = new Database(srv5.dbPath, { readonly: true });
+      const pendingMsgCount = (
+        roBeforeHttp
+          .prepare("SELECT COUNT(*) AS cnt FROM relay_messages WHERE LOWER(recipient) = ? AND status = 'pending'")
+          .get(rcMuse.recipient) as { cnt: number }
+      ).cnt;
+      const pendingPatchCount = (
+        roBeforeHttp
+          .prepare("SELECT COUNT(*) AS cnt FROM relay_patches WHERE LOWER(recipient) = ? AND status = 'pending'")
+          .get(rcMuse.recipient) as { cnt: number }
+      ).cnt;
+      roBeforeHttp.close();
+      assert.equal(pendingMsgCount, 55, "WS reconnect bells must NOT claim messages");
+      assert.equal(pendingPatchCount, 1, "WS reconnect bell must NOT claim patch");
+
+      // Claim all 55 messages via HTTP claim_message and submit results over WS
+      const claimedMsgs: Array<{ id: string; claim_id: string }> = [];
+      for (let i = 0; i < 55; i++) {
+        const cr = await httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: { "x-relay-token": rcMuse.token, "Content-Type": "application/json" },
+          body: "{}",
+        });
+        assert.equal(cr.status, 200);
+        const cm = (cr.body as { message: { id: string; claim_id: string } | null }).message;
+        assert.ok(cm, `Expected HTTP claim_message #${i + 1} to succeed`);
+        claimedMsgs.push(cm);
+      }
+      const emptyAfter = await httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": rcMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.deepEqual(emptyAfter.body, { message: null });
+
+      const cpRes = await httpJson(`${srv5.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": rcMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cpRes.status, 200);
+      const claimedPatch = (cpRes.body as { patch: { id: string; claim_id: string; semver: string } | null }).patch;
+      assert.ok(claimedPatch);
+      assert.equal(claimedPatch.id, pBell.patch_id);
+      assert.equal(claimedPatch.semver, "1.0.1");
 
       await Promise.all(
-        pushedMsgs.map(async (m, idx) => {
+        claimedMsgs.map(async (m, idx) => {
           const ackId = `rc-sr-${idx}`;
           ws2.sendJson({
             type: "submit_result",
@@ -3890,17 +4040,32 @@ async function main(): Promise<void> {
       ws2.sendJson({
         type: "submit_patch_result",
         id: "rc-spr-1",
-        patch_id: pushedPatch.id,
-        claim_id: pushedPatch.claim_id,
+        patch_id: claimedPatch.id,
+        claim_id: claimedPatch.claim_id,
         status: "applied",
         result: { semver: "1.0.1", patch_seq: 1 },
       });
       const pAck = await ws2.nextFrame((f) => f.type === "submit_patch_result_ack" && f.id === "rc-spr-1");
       assert.equal(pAck.status, 201);
       await ws2.closeAndWait();
+
+      // Reconnect when NO pending messages/patches remain -> welcome + pong only, 0 stray bells!
+      const ws3 = await openWsClient(srv5.baseUrl, rcMuse.token, {
+        "X-Relay-Version": "1.0.1",
+        "X-Patch-Seq": "1",
+      });
+      await ws3.nextFrame((f) => f.type === "welcome");
+      ws3.sendJson({ type: "ping", id: "rc-empty-check" });
+      await ws3.nextFrame((f) => f.type === "pong" && f.id === "rc-empty-check");
+      await sleep(50);
+      const strayBells = ws3.drainFrames(
+        (f) => f.type === "message_available" || f.type === "patch_available" || f.type === "message" || f.type === "patch",
+      );
+      assert.equal(strayBells.length, 0, `Expected 0 bells when queue is empty, got ${JSON.stringify(strayBells)}`);
+      await ws3.closeAndWait();
     });
 
-    await test("13c. Race WS vs HTTP concurrent claim_message & claim_patch -> strictly 1 winner", async () => {
+    await test("13c. Concurrent HTTP claim_message & claim_patch races -> strictly 1 winner, losers get null", async () => {
       const raceMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "RaceMuse");
       const initWs = await openWsClient(srv5.baseUrl, raceMuse.token, {
         "X-Relay-Version": "1.0.1",
@@ -3909,61 +4074,58 @@ async function main(): Promise<void> {
       await initWs.nextFrame((f) => f.type === "welcome");
       initWs.sendJson({ type: "ping", id: "race-init" });
       await initWs.nextFrame((f) => f.type === "pong" && f.id === "race-init");
-      await initWs.closeAndWait();
 
-      // Message race: 2 rounds racing WS connect/frame against simultaneous HTTP claim_message calls
-      for (let round = 1; round <= 2; round++) {
+      // Concurrent HTTP claim_message race (3 rounds: 2-3 parallel HTTP claim_message calls while WS bell rings)
+      for (let round = 1; round <= 3; round++) {
         const sub = await httpJson(`${srv5.baseUrl}/api/messages/submit`, {
           method: "POST",
           headers: ownerHeaders5,
           body: JSON.stringify({
             recipient: raceMuse.recipient,
             action: "chat",
-            params: { prompt: `WS vs HTTP race round ${round}` },
+            params: { prompt: `Concurrent HTTP race round ${round}` },
           }),
         });
         assert.equal(sub.status, 201);
         const targetId = (sub.body as { message_id: string }).message_id;
 
-        const wsRacePromise = (async () => {
-          const sock = await openWsClient(srv5.baseUrl, raceMuse.token);
-          await sock.nextFrame((f) => f.type === "welcome");
-          sock.sendJson({ type: "claim_message", id: `race-cl-${round}` });
-          const explicitFrame = await sock.nextFrame(
-            (f) => f.type === "message" && f.id === `race-cl-${round}`,
-          );
-          sock.sendJson({ type: "ping", id: `race-flush-${round}` });
-          await sock.nextFrame((f) => f.type === "pong" && f.id === `race-flush-${round}`);
-          const pushedFrames = sock.drainFrames((f) => f.type === "message");
-          const wonMsgs: Array<{ id: string; claim_id: string }> = [];
-          for (const pf of pushedFrames) {
-            if (pf.message) wonMsgs.push(pf.message as { id: string; claim_id: string });
-          }
-          if (explicitFrame.message) {
-            wonMsgs.push(explicitFrame.message as { id: string; claim_id: string });
-          }
-          return { sock, wonMsgs };
-        })();
+        const bell = await initWs.nextFrame(
+          (f) => f.type === "message_available" && f.message_id === targetId,
+        );
+        assert.equal(bell.recipient, raceMuse.recipient);
 
-        const httpRace1 = httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
-          method: "POST",
-          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
-          body: "{}",
-        });
-        const httpRace2 = httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
-          method: "POST",
-          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
-          body: "{}",
-        });
+        const [h1, h2, h3] = await Promise.all([
+          httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+            method: "POST",
+            headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+            body: "{}",
+          }),
+          httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+            method: "POST",
+            headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+            body: "{}",
+          }),
+          httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+            method: "POST",
+            headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+            body: "{}",
+          }),
+        ]);
 
-        const [wsRes, h1, h2] = await Promise.all([wsRacePromise, httpRace1, httpRace2]);
-        const winners: Array<{ id: string; claim_id: string }> = [...wsRes.wonMsgs];
-        for (const hr of [h1, h2]) {
+        const winners: Array<{ id: string; claim_id: string }> = [];
+        let nullCount = 0;
+        for (const hr of [h1, h2, h3]) {
           assert.equal(hr.status, 200);
           const m = (hr.body as { message: { id: string; claim_id: string } | null }).message;
-          if (m) winners.push(m);
+          if (m) {
+            winners.push(m);
+          } else {
+            assert.deepEqual(hr.body, { message: null });
+            nullCount++;
+          }
         }
         assert.equal(winners.length, 1, `Message race round ${round} must yield strictly 1 winner, got ${winners.length}`);
+        assert.equal(nullCount, 2, `Message race round ${round} must yield 2 nulls`);
         assert.equal(winners[0]!.id, targetId);
 
         const done = await httpJson(`${srv5.baseUrl}/functions/v1/submit_result`, {
@@ -3977,140 +4139,50 @@ async function main(): Promise<void> {
           }),
         });
         assert.equal(done.status, 200);
-        await wsRes.sock.closeAndWait();
       }
 
-      // Open-WS claim_message frame vs HTTP race (2 rounds):
-      // Open WS first (welcome + ping/pong), then concurrently submit message + send WS claim_message frame + 2 HTTP claim_message calls.
-      for (let openRound = 1; openRound <= 2; openRound++) {
-        const openSock = await openWsClient(srv5.baseUrl, raceMuse.token);
-        await openSock.nextFrame((f) => f.type === "welcome");
-        openSock.sendJson({ type: "ping", id: `open-init-${openRound}` });
-        await openSock.nextFrame((f) => f.type === "pong" && f.id === `open-init-${openRound}`);
-
-        const subOpenPromise = httpJson(`${srv5.baseUrl}/api/messages/submit`, {
-          method: "POST",
-          headers: ownerHeaders5,
-          body: JSON.stringify({
-            recipient: raceMuse.recipient,
-            action: "chat",
-            params: { prompt: `Open-WS race round ${openRound}` },
-          }),
-        });
-        openSock.sendJson({ type: "claim_message", id: `open-ws-cl-${openRound}` });
-        const wsExplicitPromise = openSock.nextFrame(
-          (f) => f.type === "message" && f.id === `open-ws-cl-${openRound}`,
-        );
-        const httpOpen1 = httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
-          method: "POST",
-          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
-          body: "{}",
-        });
-        const httpOpen2 = httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
-          method: "POST",
-          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
-          body: "{}",
-        });
-
-        const [subOpen, explicitOpenFrame, ho1, ho2] = await Promise.all([
-          subOpenPromise,
-          wsExplicitPromise,
-          httpOpen1,
-          httpOpen2,
-        ]);
-        assert.equal(subOpen.status, 201);
-        const openTargetId = (subOpen.body as { message_id: string }).message_id;
-
-        openSock.sendJson({ type: "ping", id: `open-flush-${openRound}` });
-        await openSock.nextFrame((f) => f.type === "pong" && f.id === `open-flush-${openRound}`);
-        const openPushedFrames = openSock.drainFrames((f) => f.type === "message");
-
-        const openWinners: Array<{ id: string; claim_id: string }> = [];
-        for (const pf of openPushedFrames) {
-          if (pf.message) openWinners.push(pf.message as { id: string; claim_id: string });
-        }
-        if (explicitOpenFrame.message) {
-          openWinners.push(explicitOpenFrame.message as { id: string; claim_id: string });
-        }
-        for (const hr of [ho1, ho2]) {
-          assert.equal(hr.status, 200);
-          const m = (hr.body as { message: { id: string; claim_id: string } | null }).message;
-          if (m) openWinners.push(m);
-        }
-        assert.equal(
-          openWinners.length,
-          1,
-          `Open-WS race round ${openRound} must yield strictly 1 winner, got ${openWinners.length}`,
-        );
-        assert.equal(openWinners[0]!.id, openTargetId);
-
-        const doneOpen = await httpJson(`${srv5.baseUrl}/functions/v1/submit_result`, {
-          method: "POST",
-          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
-          body: JSON.stringify({
-            message_id: openWinners[0]!.id,
-            claim_id: openWinners[0]!.claim_id,
-            status: "done",
-            output: { file_paths: [], notes: null, text: `Open-WS race round ${openRound} done` },
-          }),
-        });
-        assert.equal(doneOpen.status, 200);
-        await openSock.closeAndWait();
-      }
-
-      // Patch race: queue migration 1.0.2 and race WS vs HTTP claim_patch
+      // Patch race: queue migration 1.0.2, await patch_available bell, then race 2 concurrent HTTP claim_patch calls
       const migRace = await httpJson(`${srv5.baseUrl}/api/patches/migrations`, {
         method: "POST",
         headers: ownerHeaders5,
         body: JSON.stringify({
           direction: "upgrade",
           semver: "1.0.2",
-          prompt: "WS vs HTTP patch race 1.0.2",
+          prompt: "Concurrent HTTP patch race 1.0.2",
         }),
       });
       assert.equal(migRace.status, 201);
 
-      const wsPatchPromise = (async () => {
-        const sock = await openWsClient(srv5.baseUrl, raceMuse.token);
-        await sock.nextFrame((f) => f.type === "welcome");
-        sock.sendJson({ type: "claim_patch", id: "race-cp-1" });
-        const explicitPatch = await sock.nextFrame(
-          (f) => f.type === "patch" && f.id === "race-cp-1",
-        );
-        sock.sendJson({ type: "ping", id: "race-pflush" });
-        await sock.nextFrame((f) => f.type === "pong" && f.id === "race-pflush");
-        const pushedPatches = sock.drainFrames((f) => f.type === "patch");
-        const wonPatches: Array<{ id: string; claim_id: string; semver: string }> = [];
-        for (const pf of pushedPatches) {
-          if (pf.patch) wonPatches.push(pf.patch as { id: string; claim_id: string; semver: string });
-        }
-        if (explicitPatch.patch) {
-          wonPatches.push(explicitPatch.patch as { id: string; claim_id: string; semver: string });
-        }
-        return { sock, wonPatches };
-      })();
+      const patchBell = await initWs.nextFrame((f) => f.type === "patch_available");
+      assert.equal(patchBell.recipient, raceMuse.recipient);
 
-      const httpPatch1 = httpJson(`${srv5.baseUrl}/functions/v1/claim_patch`, {
-        method: "POST",
-        headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
-        body: "{}",
-      });
-      const httpPatch2 = httpJson(`${srv5.baseUrl}/functions/v1/claim_patch`, {
-        method: "POST",
-        headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
-        body: "{}",
-      });
+      const [hp1, hp2] = await Promise.all([
+        httpJson(`${srv5.baseUrl}/functions/v1/claim_patch`, {
+          method: "POST",
+          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+          body: "{}",
+        }),
+        httpJson(`${srv5.baseUrl}/functions/v1/claim_patch`, {
+          method: "POST",
+          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+          body: "{}",
+        }),
+      ]);
 
-      const [wsPatchRes, hp1, hp2] = await Promise.all([wsPatchPromise, httpPatch1, httpPatch2]);
-      const patchWinners: Array<{ id: string; claim_id: string; semver: string }> = [
-        ...wsPatchRes.wonPatches,
-      ];
+      const patchWinners: Array<{ id: string; claim_id: string; semver: string }> = [];
+      let patchNulls = 0;
       for (const hpr of [hp1, hp2]) {
         assert.equal(hpr.status, 200);
         const p = (hpr.body as { patch: { id: string; claim_id: string; semver: string } | null }).patch;
-        if (p) patchWinners.push(p);
+        if (p) {
+          patchWinners.push(p);
+        } else {
+          assert.deepEqual(hpr.body, { patch: null });
+          patchNulls++;
+        }
       }
       assert.equal(patchWinners.length, 1, `Patch race must yield strictly 1 winner, got ${patchWinners.length}`);
+      assert.equal(patchNulls, 1);
       assert.equal(patchWinners[0]!.semver, "1.0.2");
 
       const donePatch = await httpJson(`${srv5.baseUrl}/functions/v1/submit_patch_result`, {
@@ -4124,7 +4196,7 @@ async function main(): Promise<void> {
         }),
       });
       assert.equal(donePatch.status, 201);
-      await wsPatchRes.sock.closeAndWait();
+      await initWs.closeAndWait();
     });
 
     await test("13d. Replay submit across WS & cross-transport + upload retry dedup", async () => {
@@ -4137,7 +4209,7 @@ async function main(): Promise<void> {
       ws.sendJson({ type: "ping", id: "rep-init" });
       await ws.nextFrame((f) => f.type === "pong" && f.id === "rep-init");
 
-      // Message submit + bound upload retry dedup + WS/HTTP replay + mismatch 409
+      // Message submit + WS bell -> HTTP claim + bound upload retry dedup + WS/HTTP replay + mismatch 409
       const sub = await httpJson(`${srv5.baseUrl}/api/messages/submit`, {
         method: "POST",
         headers: ownerHeaders5,
@@ -4148,9 +4220,20 @@ async function main(): Promise<void> {
         }),
       });
       assert.equal(sub.status, 201);
+      const subId = (sub.body as { message_id: string }).message_id;
 
-      const mf = await ws.nextFrame((f) => f.type === "message");
-      const msg = mf.message as { id: string; claim_id: string };
+      const bell = await ws.nextFrame((f) => f.type === "message_available" && f.message_id === subId);
+      assert.equal(bell.recipient, repMuse.recipient);
+
+      const clRes = await httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": repMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(clRes.status, 200);
+      const msg = (clRes.body as { message: { id: string; claim_id: string } }).message;
+      assert.ok(msg);
+      assert.equal(msg.id, subId);
 
       const upBuf = Buffer.from("replay-dedup-file", "utf8");
       const upSha = sha256BufHex(upBuf);
@@ -4297,8 +4380,17 @@ async function main(): Promise<void> {
       });
       assert.equal(migRep.status, 201);
 
-      const pf = await ws.nextFrame((f) => f.type === "patch");
-      const patch = pf.patch as { id: string; claim_id: string; semver: string };
+      const pBell = await ws.nextFrame((f) => f.type === "patch_available");
+      assert.equal(pBell.recipient, repMuse.recipient);
+      const cpRep = await httpJson(`${srv5.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": repMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cpRep.status, 200);
+      const patch = (cpRep.body as { patch: { id: string; claim_id: string; semver: string } }).patch;
+      assert.ok(patch);
+      assert.equal(patch.id, pBell.patch_id);
       assert.equal(patch.semver, "1.0.3");
 
       const patchResultBody = {

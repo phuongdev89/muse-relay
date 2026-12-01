@@ -114,6 +114,38 @@ interface PatchCandidateRow {
 }
 
 /**
+ * Lists IDs of unexpired `pending` patches for `recipient` in strict
+ * migration/version order without claiming or mutating any rows.
+ */
+export function listPendingPatchIdsForRecipient(recipient: string): string[] {
+  const normRecipient = recipient.trim().toLowerCase();
+  if (!normRecipient) return [];
+  const allowedOwner = getAllowedOwnerId();
+  const nowMs = Date.now();
+  const sql = allowedOwner
+    ? `SELECT id, expires_at
+       FROM relay_patches
+       WHERE LOWER(recipient) = ? AND status = 'pending' AND owner_id = ?
+       ORDER BY CASE WHEN migration_seq IS NULL THEN 1 ELSE 0 END ASC, migration_seq ASC, version_seq ASC`
+    : `SELECT id, expires_at
+       FROM relay_patches
+       WHERE LOWER(recipient) = ? AND status = 'pending'
+       ORDER BY CASE WHEN migration_seq IS NULL THEN 1 ELSE 0 END ASC, migration_seq ASC, version_seq ASC`;
+  const rows = (
+    allowedOwner
+      ? db.prepare(sql).all(normRecipient, allowedOwner)
+      : db.prepare(sql).all(normRecipient)
+  ) as Array<{ id: string; expires_at: string }>;
+
+  return rows
+    .filter((row) => {
+      const expMs = Date.parse(row.expires_at);
+      return !Number.isNaN(expMs) && expMs > nowMs;
+    })
+    .map((row) => String(row.id));
+}
+
+/**
  * Atomically claims the next sequential patch for `muse` inside
  * `BEGIN IMMEDIATE`, sweeping expired patches/leases without auto-retry,
  * enforcing single-active-patch + migration blocking, validating manifest +
@@ -606,7 +638,10 @@ export function submitPatchResult(
 
   const outcome = tx.immediate();
   if (outcome.newlyApplied) {
-    relayEvents.emitPatchQueued(muse.recipient);
+    const nextPatchIds = listPendingPatchIdsForRecipient(muse.recipient);
+    if (nextPatchIds.length > 0) {
+      relayEvents.emitPatchQueued(muse.recipient, nextPatchIds[0]!);
+    }
   }
   return { status: outcome.status, body: outcome.body };
 }

@@ -413,7 +413,7 @@ export async function insertMuseJob(opts: {
       signature,
       createdAt,
     );
-    relayEvents.emitMessageQueued(recipient);
+    relayEvents.emitMessageQueued(recipient, id);
     return { id, created_at: createdAt };
   } catch (err) {
     console.error("relay_messages insert failed:", err);

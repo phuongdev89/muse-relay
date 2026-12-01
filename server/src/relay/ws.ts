@@ -1,11 +1,14 @@
 import type { Server as HttpServer, IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
-import { env } from "../env.js";
 import { relayEvents } from "../events.js";
-import { claimPatch, resolvePatchMuse, submitPatchResult } from "./patches.js";
 import {
-  claimMessage,
+  listPendingPatchIdsForRecipient,
+  resolvePatchMuse,
+  submitPatchResult,
+} from "./patches.js";
+import {
+  listPendingMessageIdsForRecipient,
   recordClaimHeartbeat,
   resolveMuse,
   submitResult,
@@ -21,19 +24,14 @@ import {
 const WS_PATH = "/functions/v1/ws";
 const WS_MAX_PAYLOAD_BYTES = 1024 * 1024;
 const WS_KEEPALIVE_INTERVAL_MS = 30_000;
-const WS_MAX_DRAIN_PER_PASS = 50;
+const WS_MAX_BELL_BATCH = 50;
 
 interface SocketState {
   ws: WebSocket;
   isAlive: boolean;
   token: string;
   recipient: string;
-  baseUrl: string | undefined;
   claimHeaders: { relayVersion: string | null; patchSeq: number | null };
-  pushingMessage: boolean;
-  messageDirty: boolean;
-  pushingPatch: boolean;
-  patchDirty: boolean;
   cleanup: () => void;
 }
 
@@ -64,26 +62,6 @@ function getUpgradeClientIp(req: IncomingMessage): string {
     return fwd.split(",")[0]!.trim();
   }
   return req.socket.remoteAddress || "unknown";
-}
-
-function inferUpgradeBaseUrl(req: IncomingMessage): string | undefined {
-  if (env.publicBaseUrl) return env.publicBaseUrl;
-  const host = readSingleHeader(req.headers, "host")?.trim();
-  if (!host) return undefined;
-  const fwdProto = readSingleHeader(req.headers, "x-forwarded-proto")
-    ?.split(",")[0]
-    ?.trim()
-    .toLowerCase();
-  let httpProto: string;
-  if (fwdProto === "https" || fwdProto === "wss") {
-    httpProto = "https";
-  } else if (fwdProto === "http" || fwdProto === "ws") {
-    httpProto = "http";
-  } else {
-    const encrypted = (req.socket as { encrypted?: boolean }).encrypted === true;
-    httpProto = encrypted ? "https" : "http";
-  }
-  return `${httpProto}://${host}`;
 }
 
 function safeSendJson(ws: WebSocket, payload: Record<string, unknown>): void {
@@ -124,91 +102,75 @@ function refreshMuseOrClose(state: SocketState): ResolvedMuse | null {
   return fresh;
 }
 
-function pushPendingMessage(state: SocketState): void {
-  if (isRelayShuttingDown() || state.ws.readyState !== WebSocket.OPEN) return;
-  if (state.pushingMessage) {
-    state.messageDirty = true;
+function emitBellFrame(
+  state: SocketState,
+  kind: "message" | "patch",
+  id: string,
+): void {
+  if (kind === "message") {
+    safeSendJson(state.ws, {
+      type: "message_available",
+      recipient: state.recipient,
+      message_id: id,
+    });
     return;
   }
+  safeSendJson(state.ws, {
+    type: "patch_available",
+    recipient: state.recipient,
+    patch_id: id,
+  });
+}
 
-  state.pushingMessage = true;
-  let hitDrainLimit = false;
-  try {
-    do {
-      state.messageDirty = false;
-      hitDrainLimit = false;
-      let drained = 0;
-      for (; drained < WS_MAX_DRAIN_PER_PASS; drained++) {
-        if (isRelayShuttingDown() || state.ws.readyState !== WebSocket.OPEN) {
-          break;
-        }
-        const freshMuse = refreshMuseOrClose(state);
-        if (!freshMuse) {
-          state.messageDirty = false;
-          return;
-        }
+function sendBell(
+  state: SocketState,
+  kind: "message" | "patch",
+  id: string,
+): void {
+  if (isRelayShuttingDown() || state.ws.readyState !== WebSocket.OPEN) return;
+  if (!refreshMuseOrClose(state)) return;
+  emitBellFrame(state, kind, id);
+}
 
-        const payload = claimMessage(freshMuse, state.claimHeaders, state.baseUrl);
-        if (payload["message"] === null || payload["message"] === undefined) {
-          break;
-        }
-        safeSendJson(state.ws, {
-          type: "message",
-          ...payload,
-        });
-      }
-      if (drained >= WS_MAX_DRAIN_PER_PASS) {
-        hitDrainLimit = true;
-        break;
-      }
-    } while (state.messageDirty);
-  } catch (err) {
-    console.error("[relay-ws] pushPendingMessage failed:", err);
-  } finally {
-    state.pushingMessage = false;
+function sendPendingBellsBatch(
+  state: SocketState,
+  items: Array<{ kind: "message" | "patch"; id: string }>,
+  offset = 0,
+): void {
+  if (isRelayShuttingDown() || state.ws.readyState !== WebSocket.OPEN) return;
+  if (offset >= items.length) return;
+  if (!refreshMuseOrClose(state)) return;
+
+  const end = Math.min(items.length, offset + WS_MAX_BELL_BATCH);
+  for (let i = offset; i < end; i++) {
+    if (isRelayShuttingDown() || state.ws.readyState !== WebSocket.OPEN) return;
+    const item = items[i]!;
+    emitBellFrame(state, item.kind, item.id);
   }
 
-  if (
-    hitDrainLimit &&
-    !isRelayShuttingDown() &&
-    state.ws.readyState === WebSocket.OPEN
-  ) {
-    setImmediate(() => pushPendingMessage(state));
+  if (end < items.length) {
+    setImmediate(() => sendPendingBellsBatch(state, items, end));
   }
 }
 
-function pushPendingPatch(state: SocketState): void {
+function sendPendingBellsOnConnect(state: SocketState): void {
   if (isRelayShuttingDown() || state.ws.readyState !== WebSocket.OPEN) return;
-  if (state.pushingPatch) {
-    state.patchDirty = true;
-    return;
-  }
-
-  state.pushingPatch = true;
   try {
-    do {
-      state.patchDirty = false;
-      if (isRelayShuttingDown() || state.ws.readyState !== WebSocket.OPEN) {
-        break;
-      }
-      const freshPatchMuse = resolvePatchMuse({ relayToken: state.token });
-      if (!freshPatchMuse || freshPatchMuse.recipient !== state.recipient) {
-        state.ws.close(4001, "unauthorized");
-        break;
-      }
-
-      const result = claimPatch(freshPatchMuse);
-      if (result.body["patch"] !== null && result.body["patch"] !== undefined) {
-        safeSendJson(state.ws, {
-          type: "patch",
-          ...result.body,
-        });
-      }
-    } while (state.patchDirty);
+    const items: Array<{ kind: "message" | "patch"; id: string }> = [
+      ...listPendingMessageIdsForRecipient(state.recipient).map((id) => ({
+        kind: "message" as const,
+        id,
+      })),
+      ...listPendingPatchIdsForRecipient(state.recipient).map((id) => ({
+        kind: "patch" as const,
+        id,
+      })),
+    ];
+    if (items.length > 0) {
+      sendPendingBellsBatch(state, items);
+    }
   } catch (err) {
-    console.error("[relay-ws] pushPendingPatch failed:", err);
-  } finally {
-    state.pushingPatch = false;
+    console.error("[relay-ws] sendPendingBellsOnConnect failed:", err);
   }
 }
 
@@ -255,26 +217,6 @@ async function handleClientFrame(
     return;
   }
 
-  if (type === "claim_message") {
-    updateOptionalClaimHeaders(state, frame);
-    if (isRelayShuttingDown()) {
-      safeSendJson(
-        state.ws,
-        withId({
-          type: "error",
-          status: 503,
-          error: "server_shutting_down",
-        }),
-      );
-      return;
-    }
-    const freshMuse = refreshMuseOrClose(state);
-    if (!freshMuse) return;
-    const payload = claimMessage(freshMuse, state.claimHeaders, state.baseUrl);
-    safeSendJson(state.ws, withId({ type: "message", ...payload }));
-    return;
-  }
-
   if (type === "submit_result") {
     const freshMuse = refreshMuseOrClose(state);
     if (!freshMuse) return;
@@ -309,36 +251,6 @@ async function handleClientFrame(
         }),
       );
     }
-    return;
-  }
-
-  if (type === "claim_patch") {
-    updateOptionalClaimHeaders(state, frame);
-    if (isRelayShuttingDown()) {
-      safeSendJson(
-        state.ws,
-        withId({
-          type: "error",
-          status: 503,
-          error: "server_shutting_down",
-        }),
-      );
-      return;
-    }
-    const freshPatchMuse = resolvePatchMuse({ relayToken: state.token });
-    if (!freshPatchMuse || freshPatchMuse.recipient !== state.recipient) {
-      state.ws.close(4001, "unauthorized");
-      return;
-    }
-    const res = claimPatch(freshPatchMuse);
-    safeSendJson(
-      state.ws,
-      withId({
-        type: "patch",
-        status: res.status,
-        ...res.body,
-      }),
-    );
     return;
   }
 
@@ -390,7 +302,8 @@ async function handleClientFrame(
 /**
  * Attaches the Muse WebSocket endpoint (`GET /functions/v1/ws`) to the HTTP
  * server, sharing `x-relay-token` authentication, the 401 flood limiter,
- * `relayEvents` instant push, and 2-phase graceful shutdown.
+ * `relayEvents` pure bell notifications (`message_available` / `patch_available`
+ * without claiming), and 2-phase graceful shutdown.
  */
 export function attachRelayWebSocket(server: HttpServer): void {
   if (wssInstance) return;
@@ -460,28 +373,28 @@ export function attachRelayWebSocket(server: HttpServer): void {
 
     wss.handleUpgrade(req, socket, head, (ws) => {
       const claimHeaders = parseClaimHeaders(req.headers);
-      const baseUrl = inferUpgradeBaseUrl(req);
 
       const state: SocketState = {
         ws,
         isAlive: true,
         token,
         recipient: muse.recipient,
-        baseUrl,
         claimHeaders,
-        pushingMessage: false,
-        messageDirty: false,
-        pushingPatch: false,
-        patchDirty: false,
         cleanup: () => {},
       };
 
-      const unsubMsg = relayEvents.onMessageQueued(muse.recipient, () => {
-        pushPendingMessage(state);
-      });
-      const unsubPatch = relayEvents.onPatchQueued(muse.recipient, () => {
-        pushPendingPatch(state);
-      });
+      const unsubMsg = relayEvents.onMessageQueued(
+        muse.recipient,
+        (messageId) => {
+          sendBell(state, "message", messageId);
+        },
+      );
+      const unsubPatch = relayEvents.onPatchQueued(
+        muse.recipient,
+        (patchId) => {
+          sendBell(state, "patch", patchId);
+        },
+      );
       const unsubShutdown = relayEvents.onRelayShutdown(() => {
         safeSendJson(ws, {
           type: "shutting_down",
@@ -529,9 +442,15 @@ export function attachRelayWebSocket(server: HttpServer): void {
         server_time: new Date().toISOString(),
       });
 
-      // Drain any pending work immediately (also stamps initial heartbeat).
-      pushPendingMessage(state);
-      pushPendingPatch(state);
+      recordClaimHeartbeat(
+        muse,
+        claimHeaders.relayVersion,
+        claimHeaders.patchSeq,
+        false,
+      );
+
+      // Ring bells for any pending messages/patches without claiming them.
+      sendPendingBellsOnConnect(state);
     });
   });
 }

@@ -164,7 +164,7 @@ export function fanoutGroupMessage(opts: FanoutGroupMessageOpts): {
   const prompt = `[${opts.fromName}]: ${opts.utterance}`;
 
   const runTx = db.transaction(() => {
-    const inserted: string[] = [];
+    const inserted: Array<{ recipient: string; messageId: string }> = [];
 
     for (const target of opts.targets) {
       if (target.kind === "openai") {
@@ -233,19 +233,21 @@ export function fanoutGroupMessage(opts: FanoutGroupMessageOpts): {
         batchId,
       );
 
-      inserted.push(id);
+      inserted.push({ recipient, messageId: id });
     }
 
     return inserted;
   });
 
-  const messageIds = runTx.immediate();
-  for (const target of opts.targets) {
-    if (target.kind !== "openai") {
-      relayEvents.emitMessageQueued(target.recipient);
-    }
+  const inserted = runTx.immediate();
+  for (const item of inserted) {
+    relayEvents.emitMessageQueued(item.recipient, item.messageId);
   }
-  return { batchId, messageIds, expiresAt };
+  return {
+    batchId,
+    messageIds: inserted.map((item) => item.messageId),
+    expiresAt,
+  };
 }
 
 /**
