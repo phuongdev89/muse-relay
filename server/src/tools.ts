@@ -965,7 +965,7 @@ const reserveMuseRoundRobinTx = db.transaction(
 
 async function validateOpenAIAgentForOwner(
   rawAgentId: unknown,
-  jwt: string,
+  ownerId: string,
 ): Promise<
   | { ok: true; agentId: string; row: OpenAIAgentRow }
   | { ok: false; status: number; error: string; message?: string }
@@ -979,12 +979,12 @@ async function validateOpenAIAgentForOwner(
       message: "openai_agent_id must be a valid UUID",
     };
   }
-  const lookup = await fetchOpenAIAgentById(agentId, jwt);
+  const lookup = await fetchOpenAIAgentById(agentId, ownerId);
   if (lookup.error) {
     return {
       ok: false,
       status: 502,
-      error: "supabase_lookup_failed",
+      error: "db_lookup_failed",
       message: lookup.error,
     };
   }
@@ -1327,7 +1327,7 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
 
   const agentCheck = await validateOpenAIAgentForOwner(
     req.body.openai_agent_id,
-    auth.jwt,
+    auth.userId,
   );
   if (!agentCheck.ok) {
     res
@@ -1837,7 +1837,7 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
   if (req.body.openai_agent_id !== undefined) {
     const agentCheck = await validateOpenAIAgentForOwner(
       req.body.openai_agent_id,
-      auth.jwt,
+      auth.userId,
     );
     if (!agentCheck.ok) {
       res
@@ -1951,9 +1951,9 @@ async function handleProjectStoryboard(
   const aspectRatio = parseAspectRatio(req.body.aspect_ratio, res);
   if (!aspectRatio) return;
 
-  const lookup = await fetchOpenAIAgentById(project.openai_agent_id, auth.jwt);
+  const lookup = await fetchOpenAIAgentById(project.openai_agent_id, auth.userId);
   if (lookup.error) {
-    res.status(502).json({ error: "supabase_lookup_failed" });
+    res.status(502).json({ error: "db_lookup_failed" });
     return;
   }
   if (!lookup.row) {

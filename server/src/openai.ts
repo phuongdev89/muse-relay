@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import { getOwnerAuth } from "./auth.js";
+import { db } from "./db.js";
 import {
   downloadDropboxBuffer,
   fetchDropboxTempLink,
@@ -7,7 +8,6 @@ import {
   validateDropboxPath,
 } from "./dropbox.js";
 import { env } from "./env.js";
-import { supabaseRestSelectSingle } from "./supabase.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -191,13 +191,17 @@ export function parseCompletionPayload(
 
 export async function fetchOpenAIAgentById(
   agentId: string,
-  jwt: string,
+  ownerId: string,
 ): Promise<{ row: OpenAIAgentRow | null; status: number; error?: string }> {
-  const query =
-    `relay_agents_openai?select=name,base_url,model,api_key,system_prompt` +
-    `&id=eq.${encodeURIComponent(agentId)}`;
-  const res = await supabaseRestSelectSingle<OpenAIAgentRow>(query, jwt);
-  return { row: res.data, status: res.status, error: res.error };
+  const row = db
+    .prepare(
+      "SELECT name, base_url, model, api_key, system_prompt FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ? LIMIT 1",
+    )
+    .get(agentId.toLowerCase(), ownerId) as OpenAIAgentRow | undefined;
+  if (!row) {
+    return { row: null, status: 404 };
+  }
+  return { row, status: 200 };
 }
 
 /**
@@ -419,11 +423,11 @@ export async function handleOpenAITest(
       return;
     }
     const auth = getOwnerAuth(req);
-    const lookup = await fetchOpenAIAgentById(agentId, auth.jwt);
+    const lookup = await fetchOpenAIAgentById(agentId, auth.userId);
     if (lookup.error) {
       res
         .status(502)
-        .json({ ok: false, latencyMs: 0, error: "supabase_lookup_failed" });
+        .json({ ok: false, latencyMs: 0, error: "db_lookup_failed" });
       return;
     }
     if (!lookup.row) {
@@ -763,9 +767,9 @@ export async function handleOpenAIChat(
   }
 
   const auth = getOwnerAuth(req);
-  const lookup = await fetchOpenAIAgentById(agentId, auth.jwt);
+  const lookup = await fetchOpenAIAgentById(agentId, auth.userId);
   if (lookup.error) {
-    res.status(502).json({ error: "supabase_lookup_failed" });
+    res.status(502).json({ error: "db_lookup_failed" });
     return;
   }
   if (!lookup.row) {
@@ -792,46 +796,53 @@ export async function handleOpenAIChat(
   let sharedConvPrompt: string | undefined;
   let rosterNote: string | undefined;
   if (conversationId) {
-    const convQuery =
-      `relay_conversations?select=id,title,mode,group_id,participants,system_prompt` +
-      `&id=eq.${encodeURIComponent(conversationId)}`;
-    let convRes = await supabaseRestSelectSingle<ConversationRow>(
-      convQuery,
-      auth.jwt,
-    );
-    if (convRes.error && convRes.status === 400) {
-      const legacyQuery =
-        `relay_conversations?select=id,title,mode,group_id,participants` +
-        `&id=eq.${encodeURIComponent(conversationId)}`;
-      convRes = await supabaseRestSelectSingle<ConversationRow>(
-        legacyQuery,
-        auth.jwt,
-      );
-    }
-    if (convRes.error) {
-      res.status(502).json({ error: "supabase_lookup_failed" });
-      return;
-    }
-    if (!convRes.data) {
+    const rawConv = db
+      .prepare(
+        "SELECT id, title, mode, group_id, participants, system_prompt FROM relay_conversations WHERE LOWER(id) = ? AND owner_id = ? LIMIT 1",
+      )
+      .get(conversationId.toLowerCase(), auth.userId) as
+      | {
+          id: string;
+          title: string;
+          mode: string;
+          group_id: string | null;
+          participants: string;
+          system_prompt: string | null;
+        }
+      | undefined;
+    if (!rawConv) {
       res.status(404).json({ error: "conversation_not_found" });
       return;
     }
-    sharedConvPrompt = nonEmptyString(convRes.data.system_prompt);
+    let parsedParticipants: unknown = [];
+    try {
+      parsedParticipants = JSON.parse(rawConv.participants);
+    } catch {
+      parsedParticipants = [];
+    }
+    const convRow: ConversationRow = {
+      id: rawConv.id,
+      title: rawConv.title,
+      mode: rawConv.mode,
+      group_id: rawConv.group_id,
+      participants: Array.isArray(parsedParticipants) ? parsedParticipants : [],
+      system_prompt: rawConv.system_prompt,
+    };
+    sharedConvPrompt = nonEmptyString(convRow.system_prompt);
 
     let groupRow: GroupRow | null = null;
-    const groupId = nonEmptyString(convRes.data.group_id);
+    const groupId = nonEmptyString(convRow.group_id);
     if (groupId && UUID_RE.test(groupId)) {
-      const groupQuery =
-        `relay_groups?select=name,rules&id=eq.${encodeURIComponent(groupId)}`;
-      const groupRes = await supabaseRestSelectSingle<GroupRow>(
-        groupQuery,
-        auth.jwt,
-      );
-      if (!groupRes.error && groupRes.data) {
-        groupRow = groupRes.data;
+      const rawGroup = db
+        .prepare(
+          "SELECT name, rules FROM relay_groups WHERE LOWER(id) = ? AND owner_id = ? LIMIT 1",
+        )
+        .get(groupId.toLowerCase(), auth.userId) as GroupRow | undefined;
+      if (rawGroup) {
+        groupRow = rawGroup;
       }
     }
-    rosterNote = buildRosterNote(convRes.data, groupRow);
+    rosterNote = buildRosterNote(convRow, groupRow);
   }
 
   const combinedSystemPrompt = [

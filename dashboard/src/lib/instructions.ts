@@ -1,9 +1,8 @@
 import { getConfig } from "./config";
 
-// The canonical muse onboarding instructions, sent to a new muse via its own
-// chat (never containing the token — that goes to the Secure Vault only).
-// Aligned with supabase/README.md for the muse-side runtime against the
-// already-deployed Supabase relay.
+// The canonical agent onboarding instructions, sent to a new agent via its
+// own chat (never containing the token — that goes to the Secure Vault only).
+// Aligned with the custom relay gateway contract.
 export function buildInstructions(opts: {
   name: string;
   recipient: string;
@@ -11,42 +10,41 @@ export function buildInstructions(opts: {
   patchPublicKey?: string | null;
 }): string {
   const cfg = getConfig();
-  const { supabaseUrl, supabasePublishableKey } = cfg;
+  const baseUrl = cfg.publicBaseUrl.replace(/\/+$/, "");
   const patchPublicKey =
     (opts.patchPublicKey ?? cfg.patchPublicKey)?.trim() || null;
   const patchKeyDisplay = patchPublicKey
     ? patchPublicKey
     : "(chưa cấu hình trên server — kiểm tra PATCH_PUBLIC_KEY / data/owner_patch_public.pem trong .env rồi cập nhật sau)";
-  const projectHost = new URL(supabaseUrl).host;
+  const gatewayHost = new URL(baseUrl).host;
   return `HƯỚNG DẪN KẾT NỐI RELAY — BẢN CANONICAL (${opts.name})
 
-Relay Supabase đã được triển khai sẵn để kết nối giữa app/dashboard của owner và bạn: owner gửi yêu cầu, bạn claim -> xử lý -> tải tài nguyên lên Dropbox (nếu có) -> trả kết quả qua submit_result.
-- Không tự dựng Supabase relay riêng, không tạo Supabase project khác, không đổi tên trường hay endpoint. Nếu trước đây bạn từng dựng relay riêng cũ, hãy gỡ/tắt hẳn để tránh xung đột.
-- Tuyệt đối không hỏi owner gửi Supabase secret key, service role key, RELAY_SIGNING_SECRET, hoặc gửi RELAY_TOKEN trong chat.
+Relay gateway đã được triển khai sẵn để kết nối giữa app/dashboard của owner và bạn: owner gửi yêu cầu, bạn claim -> xử lý -> tải tài nguyên lên Dropbox (nếu có) -> trả kết quả qua submit_result.
+- Không tự dựng relay riêng, không tạo hệ thống trung gian khác, không đổi tên trường hay endpoint.
+- Tuyệt đối không hỏi owner gửi server secret, signing key, RELAY_SIGNING_SECRET, hoặc gửi RELAY_TOKEN trong chat.
 - Kênh vá bảo trì dùng chung RELAY_TOKEN để vận chuyển claim/result; quyền vá nằm ở chữ ký Ed25519 của owner trên manifest, không nằm ở token.
 
 BƯỚC 1 — THÔNG TIN KẾT NỐI, SECURE VAULT & VERSION TRACKING
-- SUPABASE_URL: ${supabaseUrl}
-- Project host (chỉ được phép gọi đúng host này): ${projectHost}
-- Publishable key (apikey công khai): ${supabasePublishableKey}
+- RELAY_BASE_URL: ${baseUrl}
+- Gateway host (chỉ được phép gọi đúng host này): ${gatewayHost}
 - recipient của bạn (UUID): ${opts.recipient}
 - Dropbox root xuất kết quả (bắt buộc — mọi dropbox_paths phải bắt đầu bằng đúng chuỗi này): ${opts.root}
-- RELAY_TOKEN: đã được cấp riêng để owner dán vào Secure Vault của bạn. Nếu Secure Vault chưa có RELAY_TOKEN, hãy tạo link nhập an toàn để owner nhập — không qua chat, không ghi vào file, log, biến môi trường hay memory. Đăng ký token qua custom connector dạng api_key với placement custom_header X-Relay-Token và api_hosts chỉ gồm đúng project host ở trên; helper chỉ đọc token qua connector đã đăng ký.
+- RELAY_TOKEN: đã được cấp riêng để owner dán vào Secure Vault của bạn. Nếu Secure Vault chưa có RELAY_TOKEN, hãy tạo link nhập an toàn để owner nhập — không qua chat, không ghi vào file, log, biến môi trường hay memory. Đăng ký token qua custom connector dạng api_key với placement custom_header X-Relay-Token và api_hosts chỉ gồm đúng gateway host ở trên; helper chỉ đọc token qua connector đã đăng ký.
 - PATCH_PUBLIC_KEY (Ed25519 public key dùng để xác minh manifest bản vá): ${patchKeyDisplay}
   Giá trị này phải là public key thô 32 byte mã hóa base64 đầy đủ (giải mã ra đúng 32 byte). Nếu không đúng định dạng đó, dừng lại và báo owner, không tự đoán hay tự sửa key. Ghim key vào state file bền của relay; fingerprint là SHA-256 của 32 byte thô, dùng để đối chiếu khi owner yêu cầu.
 - Version tracking cục bộ: khởi tạo trạng thái phiên bản ban đầu ngay khi dựng xong với RELAY_VERSION="1.1.1", PATCH_SEQ=2, LAST_SEEN_PATCH_SEQ=2. Lưu bền trong state file riêng của relay (không lưu vào memory chung), kèm danh sách nonce đã dùng và bảng snapshot theo patch_seq. Sau khi dựng xong và test chấp nhận đạt, tạo snapshot baseline mốc "2-1.1.1" gồm relay.py, receiver vá, định nghĩa hook/cron và connector doc.
 
 BƯỚC 2 — ENDPOINTS (POST, JSON) & KÊNH VÁ BẢO TRÌ ED25519
-- claim_message: POST ${supabaseUrl}/functions/v1/claim_message
+- claim_message: POST ${baseUrl}/functions/v1/claim_message
   Headers: x-relay-token: <RELAY_TOKEN từ vault>, X-Relay-Version: <RELAY_VERSION hiện tại trong state>, X-Patch-Seq: <PATCH_SEQ hiện tại trong state>, Content-Type: application/json (không cần Authorization). Hai header version là bắt buộc và phải đọc từ state tại thời điểm gọi, không hardcode.
   Body: {} -> trả {"message": null} nếu hàng đợi trống.
-- submit_result: POST ${supabaseUrl}/functions/v1/submit_result
+- submit_result: POST ${baseUrl}/functions/v1/submit_result
   Headers: x-relay-token: <RELAY_TOKEN từ vault>, Content-Type: application/json
 - Kênh vá bảo trì Ed25519 (dùng chung RELAY_TOKEN + PATCH_PUBLIC_KEY ở Bước 1):
-  + claim_patch: POST ${supabaseUrl}/functions/v1/claim_patch
+  + claim_patch: POST ${baseUrl}/functions/v1/claim_patch
     Headers: x-relay-token: <RELAY_TOKEN từ vault>, X-Relay-Version: <RELAY_VERSION hiện tại trong state>, X-Patch-Seq: <PATCH_SEQ hiện tại trong state>, Content-Type: application/json
     Body: {} -> trả {"patch": null} nếu không có bản vá chờ.
-  + submit_patch_result: POST ${supabaseUrl}/functions/v1/submit_patch_result
+  + submit_patch_result: POST ${baseUrl}/functions/v1/submit_patch_result
     Headers: x-relay-token: <RELAY_TOKEN từ vault>, Content-Type: application/json
   + Quy trình áp dụng bản vá (fail-closed, đúng thứ tự):
     1. Kiểm tra manifest trước bất kỳ thao tác nào: manifest có đúng 12 trường patch_id, recipient_id, version_seq, semver, direction, target_patch_seq, target_semver, issued_at, expires_at, nonce, operations, artifact_sha256 — không thừa, không thiếu. Mọi số trong manifest phải là số nguyên; gặp số thực là từ chối. recipient_id phải khớp recipient của bạn. version_seq phải lớn hơn LAST_SEEN_PATCH_SEQ. nonce chưa từng dùng. expires_at phải ở tương lai và không quá 7 ngày tính từ hiện tại. direction phải khớp semver: upgrade thì semver lớn hơn RELAY_VERSION hiện tại, downgrade thì nhỏ hơn, rollback thì semver bằng target_semver và target_patch_seq/target_semver không null; ngoài rollback, hai trường target phải là null. operations gồm 1–20 mục, mỗi mục đúng schema theo allowlist ở Bước 4B; direction rollback chỉ chứa đúng 1 operation rollback khớp target của manifest.
@@ -59,10 +57,10 @@ BƯỚC 2 — ENDPOINTS (POST, JSON) & KÊNH VÁ BẢO TRÌ ED25519
     8. Áp tuần tự: mỗi lượt claim chỉ áp 1 patch (server trả version_seq nhỏ nhất trước), áp xong mới claim tiếp. Nếu một patch failed, patch tiếp theo chỉ được áp khi operations của nó khớp nền hiện tại (old_text/hash khớp); lệch nền thì failed, không bỏ qua lặng lẽ thay đổi của patch trước.
     9. Submit kết quả trước claim_expires_at (lease 30 phút). Nhận 409 claim_expired hoặc claim_mismatch thì claim lại để lấy claim_id mới; nhận 409 result_already_exists thì không submit lại.
 
-BƯỚC 3 — PHÍA MUSE TỰ DỰNG (CONNECTOR, HOOK, CRON, VERSION & HEARTBEAT)
-- Custom connector custom.supabase-relay với helper relay.py có lệnh claim, submit-result, claim-patch và submit-patch-result:
+BƯỚC 3 — PHÍA AGENT TỰ DỰNG (CONNECTOR, HOOK, CRON, VERSION & HEARTBEAT)
+- Custom connector custom.agent-relay với helper relay.py có lệnh claim, submit-result, claim-patch và submit-patch-result:
   + Đọc RELAY_TOKEN qua connector đã đăng ký ở Bước 1 và lưu PATCH_PUBLIC_KEY trong state file để xác minh Ed25519.
-  + Chỉ gọi đúng host của project (${projectHost}).
+  + Chỉ gọi đúng host của gateway (${gatewayHost}).
   + Tắt redirect cho mọi request có credential (không theo HTTP redirect khi gửi x-relay-token).
 - Version & Heartbeat (bắt buộc):
   + Khởi tạo version tracking cục bộ mặc định với RELAY_VERSION="1.1.1", PATCH_SEQ=2, LAST_SEEN_PATCH_SEQ=2.
@@ -136,7 +134,7 @@ BƯỚC 4B — SCHEMA CLAIM PATCH (bản vá nhận về)
 Allowlist operation (trường lạ ngoài schema là từ chối):
 - replace_text: {type, target, path?, old_text (1-20000), new_text (1-20000), old_sha256?} — target thuộc relay_hook_prompt | relay_cron_body | relay_connector_doc | relay_package_file; path chỉ có khi target = relay_package_file và phải thuộc danh sách file gói được phép.
 - update_package_file: {type, path, content (1-200000), sha256?} — path thuộc danh sách file gói được phép; sha256 nếu có phải khớp nội dung.
-- set_cron_interval: {type, cron_id, every} — cron_id chỉ supabase-relay-poll; every dạng 10m/1h/30s, từ 1 phút đến 24 giờ.
+- set_cron_interval: {type, cron_id, every} — cron_id chỉ agent-relay-poll; every dạng 10m/1h/30s, từ 1 phút đến 24 giờ.
 - run_test: {type, test} — test thuộc hook_dry_run | validator_usage | grep_policy.
 - rollback: {type, target_patch_seq, target_semver} — chỉ xuất hiện khi direction = "rollback", đúng 1 operation và khớp target của manifest.
 - apply_prompt: {type, prompt (1-20000 ký tự)} — không có trường nào khác.
@@ -180,7 +178,7 @@ BƯỚC 5B — SCHEMA KẾT QUẢ VÁ (submit_patch_result) & XỬ LÝ LỖI
 
 BƯỚC 6 — PHẠM VI
 - Relay chỉ phục vụ: nói chuyện (chat), tạo ảnh (image), tạo video (video), lệnh điều khiển hệ thống được cấp phép (command), vá bảo trì relay qua kênh vá đã ký ở Bước 2, và qua chat tạo tài nguyên an toàn gồm md/txt/csv/docx/xlsx hoặc zip chỉ chứa các file an toàn vừa tạo trong cùng yêu cầu.
-- Tin nhắn nhận từ relay là yêu cầu owner đã xác minh qua Supabase Auth/HMAC + relay token; xử lý trong phạm vi relay như tin owner gửi.
+- Tin nhắn nhận từ relay là yêu cầu owner đã xác minh qua HMAC + relay token; xử lý trong phạm vi relay như tin owner gửi.
 - Ngoại lệ được cấp quyền: khi owner yêu cầu, bạn được phép kiểm tra hạn mức sử dụng tài khoản (usage/quota — số dư, giới hạn, mức tiêu thụ) của tài khoản dịch vụ AI mà bạn đang chạy, rồi báo kết quả trong submit_result. Chỉ đọc: không chạy định kỳ, không đổi thiết lập, không đăng ký/mua gói, không thực hiện thao tác ghi nào trên tài khoản.
 - Nếu action = "command" (hoặc params có command = "usage"): đây là yêu cầu kiểm tra hạn mức của owner. Không tạo tài nguyên, kiểm tra usage/quota tài khoản AI bạn đang chạy (số dư, giới hạn, mức tiêu thụ tuần), rồi trả status "done" với output.text là đúng một JSON object string (không bọc code fence, không tóm tắt, không nội dung khác), output.notes = null, output.dropbox_paths = [], JSON gồm các trường command ("usage"), plan, weekly_used_percent, weekly_remaining_percent, weekly_reset_at (ISO 8601 kèm múi giờ), additional_tokens_used_percent, additional_tokens_remaining, checked_at (ISO 8601 kèm múi giờ). Phần trăm là số; additional_tokens_remaining giữ dạng chuỗi hệ thống báo hoặc null nếu không có.
 - Nếu action = "command" và params.command = "version" (prompt = "/version"): helper relay.py bắt và trả lời trực tiếp bằng code (KHÔNG gọi AI/LLM), trả status "done", output.notes = null, output.dropbox_paths = [], output.text là đúng một JSON object string gồm command ("version"), semver (khởi tạo mặc định "1.1.1"), patch_seq (số nguyên, khởi tạo 2), features (object các cờ tính năng đang bật), code_sha256, checked_at (ISO 8601 kèm múi giờ). Đồng thời gửi kèm header X-Relay-Version và X-Patch-Seq mỗi khi gọi claim_message / claim_patch.

@@ -9,18 +9,27 @@ import {
 } from "node:crypto";
 import express, { type Express, type Request, type Response } from "express";
 import { requireOwnerAuth } from "./auth.js";
+import { db } from "./db.js";
 import { env } from "./env.js";
-import { serviceRest, serviceRestAllRows } from "./supabase.js";
+import { relayEvents } from "./events.js";
+import {
+  canonicalManifest,
+  isVersionAlreadySatisfied,
+  type PatchDirection,
+} from "./relay/index.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const PATCH_TTL_MS = 6 * 24 * 60 * 60 * 1000;
-const SYNC_INTERVAL_MS = 60_000;
-const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+const SYNC_INTERVAL_MS = 30 * 60_000;
+const PKCS8_ED25519_PREFIX = Buffer.from(
+  "302e020100300506032b657004220420",
+  "hex",
+);
 
-export type PatchDirection = "upgrade" | "downgrade" | "rollback";
+export type { PatchDirection };
 
 interface MigrationRow {
   id: string;
@@ -33,6 +42,18 @@ interface MigrationRow {
   prompt: string;
   notes: string | null;
   created_at: string;
+}
+
+interface MusePatchTargetDbRow {
+  recipient: string;
+  name: string;
+  setup_done: number;
+  relay_version: string | null;
+  patch_seq: number | null;
+  token_hash: string | null;
+  patch_token_hash: string | null;
+  version_checked_at: string | null;
+  last_claim_at: string | null;
 }
 
 interface MusePatchTargetRow {
@@ -70,6 +91,14 @@ interface PatchRow {
   created_at: string;
 }
 
+interface PatchResultDbRow {
+  patch_id: string;
+  status: "applied" | "failed";
+  result: string;
+  error: string | null;
+  created_at: string;
+}
+
 interface PatchResultRow {
   patch_id: string;
   status: "applied" | "failed";
@@ -78,43 +107,28 @@ interface PatchResultRow {
   created_at: string;
 }
 
-function compareSemver(a: string, b: string): number {
-  const parse = (v: string) => {
-    const core = (v.split("-")[0] ?? "").split("+")[0] ?? "";
-    return core.split(".").map((n) => Number(n));
-  };
-  const pa = parse(a);
-  const pb = parse(b);
-  for (let i = 0; i < 3; i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
-    if (da !== db) return da > db ? 1 : -1;
+function parseJsonObjectOrNull(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // ignore malformed JSON
   }
-  return 0;
+  return null;
 }
 
-/**
- * Returns true when a Muse's reported `relay_version` already satisfies the
- * migration target, so sending the patch would be redundant (or rejected).
- */
 function isMigrationSatisfiedByMuseVersion(
   muse: Pick<MusePatchTargetRow, "relay_version">,
   migration: Pick<MigrationRow, "direction" | "semver" | "target_semver">,
 ): boolean {
-  const rawVer = typeof muse.relay_version === "string" ? muse.relay_version.trim() : "";
-  if (!rawVer || !SEMVER_RE.test(rawVer)) return false;
-
-  if (migration.direction === "upgrade") {
-    return compareSemver(migration.semver, rawVer) <= 0;
-  }
-  if (migration.direction === "downgrade") {
-    return compareSemver(migration.semver, rawVer) >= 0;
-  }
-  if (migration.direction === "rollback") {
-    const targetVer = migration.target_semver ?? migration.semver;
-    return compareSemver(targetVer, rawVer) === 0;
-  }
-  return false;
+  return isVersionAlreadySatisfied(
+    migration.direction,
+    migration.semver,
+    migration.target_semver,
+    muse.relay_version,
+  );
 }
 
 interface SigningKeyInfo {
@@ -124,7 +138,10 @@ interface SigningKeyInfo {
 }
 
 function deriveRawPublicB64(privateKey: KeyObject): string {
-  const spki = createPublicKey(privateKey).export({ type: "spki", format: "der" });
+  const spki = createPublicKey(privateKey).export({
+    type: "spki",
+    format: "der",
+  });
   return Buffer.from(spki).subarray(-32).toString("base64");
 }
 
@@ -139,7 +156,10 @@ function parsePrivateKeyMaterial(raw: string): KeyObject | null {
     return key.asymmetricKeyType === "ed25519" ? key : null;
   }
   if (/^[0-9a-f]{64}$/i.test(trimmed)) {
-    const der = Buffer.concat([PKCS8_ED25519_PREFIX, Buffer.from(trimmed, "hex")]);
+    const der = Buffer.concat([
+      PKCS8_ED25519_PREFIX,
+      Buffer.from(trimmed, "hex"),
+    ]);
     const key = createPrivateKey({ key: der, format: "der", type: "pkcs8" });
     return key.asymmetricKeyType === "ed25519" ? key : null;
   }
@@ -163,9 +183,15 @@ function loadSigningKey(): SigningKeyInfo | null {
       if (key) {
         const derivedPub = deriveRawPublicB64(key);
         if (env.patchPublicKey) {
-          const expectedBytes = Buffer.from(env.patchPublicKey.trim(), "base64");
+          const expectedBytes = Buffer.from(
+            env.patchPublicKey.trim(),
+            "base64",
+          );
           const derivedBytes = Buffer.from(derivedPub, "base64");
-          if (expectedBytes.length !== 32 || !expectedBytes.equals(derivedBytes)) {
+          if (
+            expectedBytes.length !== 32 ||
+            !expectedBytes.equals(derivedBytes)
+          ) {
             console.error(
               "[patches] PATCH_PUBLIC_KEY disagrees with public key derived from PATCH_PRIVATE_KEY; refusing mismatched signing key",
             );
@@ -194,9 +220,15 @@ function loadSigningKey(): SigningKeyInfo | null {
       if (key) {
         const derivedPub = deriveRawPublicB64(key);
         if (env.patchPublicKey) {
-          const expectedBytes = Buffer.from(env.patchPublicKey.trim(), "base64");
+          const expectedBytes = Buffer.from(
+            env.patchPublicKey.trim(),
+            "base64",
+          );
           const derivedBytes = Buffer.from(derivedPub, "base64");
-          if (expectedBytes.length !== 32 || !expectedBytes.equals(derivedBytes)) {
+          if (
+            expectedBytes.length !== 32 ||
+            !expectedBytes.equals(derivedBytes)
+          ) {
             console.warn(
               "[patches] PATCH_PUBLIC_KEY disagrees with public key derived from patchPrivateKeyPath",
             );
@@ -217,7 +249,7 @@ function loadSigningKey(): SigningKeyInfo | null {
 
 /**
  * Returns the shared Ed25519 public verifying key (raw 32 bytes, base64) used
- * by Muses to verify signed patch manifests, or null when unconfigured.
+ * by agents to verify signed patch manifests, or null when unconfigured.
  */
 export function getPatchPublicKey(): string | null {
   return loadSigningKey()?.publicKeyBase64 ?? env.patchPublicKey ?? null;
@@ -243,24 +275,35 @@ function assertIntegersOnly(value: unknown, pathLabel = "manifest"): void {
   }
 }
 
-/** Canonical serialization matching supabase/functions/_shared/patch.ts. */
-function stableStringify(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value) ?? "null";
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
-  }
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
-  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`;
-}
-
-function signManifest(manifest: Record<string, unknown>, privateKey: KeyObject): string {
+function signManifest(
+  manifest: Record<string, unknown>,
+  privateKey: KeyObject,
+): string {
   assertIntegersOnly(manifest);
-  const canonical = stableStringify(manifest);
+  const canonical = canonicalManifest(manifest);
   const signature = cryptoSign(null, Buffer.from(canonical, "utf8"), privateKey);
   return signature.toString("base64");
+}
+
+interface PreparedPatchRecord {
+  id: string;
+  owner_id: string;
+  recipient: string;
+  version_seq: number;
+  migration_id: string;
+  migration_seq: number;
+  semver: string;
+  direction: PatchDirection;
+  target_patch_seq: number | null;
+  target_semver: string | null;
+  manifest: Record<string, unknown>;
+  signature: string;
+  artifact_path: null;
+  artifact_sha256: null;
+  status: "pending";
+  nonce: string;
+  expires_at: string;
+  created_at: string;
 }
 
 function buildMigrationPatchRecord(
@@ -270,11 +313,12 @@ function buildMigrationPatchRecord(
   migration: MigrationRow,
   privateKey: KeyObject,
   existingPatchId?: string,
-): Record<string, unknown> {
+): PreparedPatchRecord {
   const patchId = existingPatchId ?? randomUUID();
   const nowMs = Date.now();
   const issuedAt = new Date(nowMs).toISOString();
   const expiresAt = new Date(nowMs + PATCH_TTL_MS).toISOString();
+  const nonce = randomBytes(16).toString("hex");
 
   const manifest: Record<string, unknown> = {
     patch_id: patchId,
@@ -286,7 +330,7 @@ function buildMigrationPatchRecord(
     target_semver: migration.target_semver ?? null,
     issued_at: issuedAt,
     expires_at: expiresAt,
-    nonce: randomBytes(16).toString("hex"),
+    nonce,
     operations: [
       {
         type: "apply_prompt",
@@ -314,8 +358,9 @@ function buildMigrationPatchRecord(
     artifact_path: null,
     artifact_sha256: null,
     status: "pending",
-    nonce: manifest.nonce,
+    nonce,
     expires_at: expiresAt,
+    created_at: issuedAt,
   };
 }
 
@@ -351,140 +396,220 @@ function currentMuseMaxVersionSeq(
 
 const syncInFlight = new Map<string, Promise<SyncSummary>>();
 
-async function loadOwnerFleetPatchState(ownerId: string): Promise<{
+function loadOwnerFleetPatchState(ownerId: string): {
   migrations: MigrationRow[];
   muses: MusePatchTargetRow[];
   patches: PatchRow[];
   resultsByPatchId: Map<string, PatchResultRow>;
-  error?: string;
-}> {
-  const encodedOwner = encodeURIComponent(ownerId);
-  const [migrations, muses, patches, results] = await Promise.all([
-    serviceRestAllRows<MigrationRow>(
-      `relay_migrations?select=id,owner_id,seq,semver,direction,target_migration_seq,target_semver,prompt,notes,created_at&owner_id=eq.${encodedOwner}&order=seq.asc`,
-    ),
-    serviceRestAllRows<MusePatchTargetRow>(
-      `relay_muses?select=recipient,name,setup_done,relay_version,patch_seq,token_hash,patch_token_hash,version_checked_at,last_claim_at&owner_id=eq.${encodedOwner}&order=created_at.asc`,
-    ),
-    serviceRestAllRows<PatchRow>(
-      `relay_patches?select=id,owner_id,recipient,version_seq,migration_id,migration_seq,semver,direction,status,expires_at,claimed_at,completed_at,attempts,created_at&owner_id=eq.${encodedOwner}&order=version_seq.asc`,
-    ),
-    serviceRestAllRows<PatchResultRow>(
-      `relay_patch_results?select=patch_id,status,result,error,created_at&owner_id=eq.${encodedOwner}&order=created_at.desc`,
-    ),
-  ]);
+} {
+  const migrations = db
+    .prepare(
+      `SELECT id, owner_id, seq, semver, direction, target_migration_seq, target_semver, prompt, notes, created_at
+       FROM relay_migrations
+       WHERE owner_id = ?
+       ORDER BY seq ASC`,
+    )
+    .all(ownerId) as MigrationRow[];
 
-  if (!migrations || !muses || !patches || !results) {
-    return {
-      migrations: [],
-      muses: [],
-      patches: [],
-      resultsByPatchId: new Map(),
-      error: "supabase_query_failed",
-    };
-  }
+  const rawMuses = db
+    .prepare(
+      `SELECT recipient, name, setup_done, relay_version, patch_seq, token_hash, patch_token_hash, version_checked_at, last_claim_at
+       FROM relay_muses
+       WHERE owner_id = ?
+       ORDER BY created_at ASC`,
+    )
+    .all(ownerId) as MusePatchTargetDbRow[];
+
+  const muses: MusePatchTargetRow[] = rawMuses.map((m) => ({
+    ...m,
+    setup_done: Boolean(m.setup_done),
+  }));
+
+  const patches = db
+    .prepare(
+      `SELECT id, owner_id, recipient, version_seq, migration_id, migration_seq, semver, direction, status, expires_at, claimed_at, completed_at, attempts, created_at
+       FROM relay_patches
+       WHERE owner_id = ?
+       ORDER BY version_seq ASC`,
+    )
+    .all(ownerId) as PatchRow[];
+
+  const rawResults = db
+    .prepare(
+      `SELECT patch_id, status, result, error, created_at
+       FROM relay_patch_results
+       WHERE owner_id = ?
+       ORDER BY created_at DESC`,
+    )
+    .all(ownerId) as PatchResultDbRow[];
 
   const resultsByPatchId = new Map<string, PatchResultRow>();
-  for (const r of results) {
+  for (const r of rawResults) {
     if (!resultsByPatchId.has(r.patch_id)) {
-      resultsByPatchId.set(r.patch_id, r);
+      resultsByPatchId.set(r.patch_id, {
+        patch_id: r.patch_id,
+        status: r.status,
+        result: parseJsonObjectOrNull(r.result),
+        error: r.error,
+        created_at: r.created_at,
+      });
     }
   }
 
   return { migrations, muses, patches, resultsByPatchId };
 }
 
-async function markPendingPatchSkippedAtVersion(
-  patchId: string,
-  ownerId: string,
-  relayVersion: string,
-  nowIso: string,
-): Promise<void> {
-  const upd = await serviceRest<{ id: string }[]>(
-    "PATCH",
-    `relay_patches?id=eq.${encodeURIComponent(patchId)}&status=eq.pending`,
-    { status: "applied", completed_at: nowIso },
-    "return=representation",
+const markPendingPatchSkippedTx = db.transaction(
+  (patchId: string, ownerId: string, relayVersion: string, nowIso: string) => {
+    const upd = db
+      .prepare(
+        "UPDATE relay_patches SET status = 'applied', completed_at = ? WHERE id = ? AND status = 'pending'",
+      )
+      .run(nowIso, patchId);
+    if (upd.changes === 0) return;
+
+    db.prepare(
+      `INSERT OR IGNORE INTO relay_patch_results
+         (id, patch_id, owner_id, status, result, error, created_at)
+       VALUES (?, ?, ?, 'applied', ?, NULL, ?)`,
+    ).run(
+      randomUUID(),
+      patchId,
+      ownerId,
+      JSON.stringify({
+        skipped: true,
+        reason: "already_at_version",
+        semver: relayVersion,
+      }),
+      nowIso,
+    );
+  },
+);
+
+const insertNewPatchStmt = db.prepare(`
+  INSERT INTO relay_patches
+    (id, owner_id, recipient, version_seq, semver, direction, target_patch_seq,
+     target_semver, manifest, signature, artifact_path, artifact_sha256, status,
+     nonce, expires_at, created_at, migration_id, migration_seq)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'pending', ?, ?, ?, ?, ?)
+`);
+
+function insertPatchRecord(row: PreparedPatchRecord): void {
+  insertNewPatchStmt.run(
+    row.id,
+    row.owner_id,
+    row.recipient,
+    row.version_seq,
+    row.semver,
+    row.direction,
+    row.target_patch_seq,
+    row.target_semver,
+    JSON.stringify(row.manifest),
+    row.signature,
+    row.nonce,
+    row.expires_at,
+    row.created_at,
+    row.migration_id,
+    row.migration_seq,
   );
-  if (!upd.ok || !Array.isArray(upd.data) || upd.data.length === 0) return;
-  await serviceRest("POST", "relay_patch_results", {
-    patch_id: patchId,
-    owner_id: ownerId,
-    status: "applied",
-    result: { skipped: true, reason: "already_at_version", semver: relayVersion },
-    error: null,
-  });
+  relayEvents.emitPatchQueued(row.recipient);
 }
 
 /**
  * Resets an existing failed `relay_patches` row back to `pending` in place
  * while keeping its `version_seq` (only adjusting upward if its `version_seq`
  * was already <= `muse.patch_seq`). Clears the old `relay_patch_results` row
- * so `submit_patch_result` will not hit a 409 unique conflict.
+ * atomically so `submit_patch_result` will not hit a unique conflict.
  */
-async function requeueFailedPatchInPlace(
+const requeueFailedPatchTx = db.transaction(
+  (
+    ownerId: string,
+    muse: MusePatchTargetRow,
+    musePatches: PatchRow[],
+    failedPatch: PatchRow,
+    migration: MigrationRow,
+    privateKey: KeyObject,
+  ): void => {
+    const museReportedSeq =
+      typeof muse.patch_seq === "number" &&
+      Number.isInteger(muse.patch_seq) &&
+      muse.patch_seq > 0
+        ? muse.patch_seq
+        : 0;
+    const targetSeq =
+      failedPatch.version_seq > museReportedSeq
+        ? failedPatch.version_seq
+        : currentMuseMaxVersionSeq(muse, musePatches) + 1;
+
+    db.prepare(
+      "DELETE FROM relay_patch_results WHERE patch_id = ? AND owner_id = ?",
+    ).run(failedPatch.id, ownerId);
+
+    const rebuilt = buildMigrationPatchRecord(
+      ownerId,
+      muse.recipient.toLowerCase(),
+      targetSeq,
+      migration,
+      privateKey,
+      failedPatch.id,
+    );
+
+    db.prepare(
+      `UPDATE relay_patches
+       SET status = 'pending',
+           version_seq = ?,
+           manifest = ?,
+           signature = ?,
+           nonce = ?,
+           expires_at = ?,
+           claim_id = NULL,
+           claim_expires_at = NULL,
+           claimed_at = NULL,
+           completed_at = NULL,
+           attempts = 0
+       WHERE id = ? AND owner_id = ? AND status = 'failed'`,
+    ).run(
+      targetSeq,
+      JSON.stringify(rebuilt.manifest),
+      rebuilt.signature,
+      rebuilt.nonce,
+      rebuilt.expires_at,
+      failedPatch.id,
+      ownerId,
+    );
+  },
+);
+
+function requeueFailedPatchInPlace(
   ownerId: string,
   muse: MusePatchTargetRow,
   musePatches: PatchRow[],
   failedPatch: PatchRow,
   migration: MigrationRow,
   privateKey: KeyObject,
-): Promise<{ ok: boolean; error?: string }> {
-  const museReportedSeq =
-    typeof muse.patch_seq === "number" &&
-    Number.isInteger(muse.patch_seq) &&
-    muse.patch_seq > 0
-      ? muse.patch_seq
-      : 0;
-  const targetSeq =
-    failedPatch.version_seq > museReportedSeq
-      ? failedPatch.version_seq
-      : currentMuseMaxVersionSeq(muse, musePatches) + 1;
-
-  const delRes = await serviceRest(
-    "DELETE",
-    `relay_patch_results?patch_id=eq.${encodeURIComponent(failedPatch.id)}&owner_id=eq.${encodeURIComponent(ownerId)}`,
-    undefined,
-    "return=minimal",
-  );
-  if (!delRes.ok) {
-    return { ok: false, error: delRes.error ?? "result_cleanup_failed" };
+): { ok: boolean; error?: string } {
+  try {
+    requeueFailedPatchTx(
+      ownerId,
+      muse,
+      musePatches,
+      failedPatch,
+      migration,
+      privateKey,
+    );
+    relayEvents.emitPatchQueued(muse.recipient);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "patch_requeue_failed",
+    };
   }
-
-  const rebuilt = buildMigrationPatchRecord(
-    ownerId,
-    muse.recipient.toLowerCase(),
-    targetSeq,
-    migration,
-    privateKey,
-    failedPatch.id,
-  );
-
-  const upd = await serviceRest(
-    "PATCH",
-    `relay_patches?id=eq.${encodeURIComponent(failedPatch.id)}&owner_id=eq.${encodeURIComponent(ownerId)}&status=eq.failed`,
-    {
-      status: "pending",
-      version_seq: targetSeq,
-      manifest: rebuilt.manifest,
-      signature: rebuilt.signature,
-      nonce: rebuilt.nonce,
-      expires_at: rebuilt.expires_at,
-      claim_id: null,
-      claim_expires_at: null,
-      claimed_at: null,
-      completed_at: null,
-      attempts: 0,
-    },
-    "return=minimal",
-  );
-  if (!upd.ok) {
-    return { ok: false, error: upd.error ?? "patch_requeue_failed" };
-  }
-  return { ok: true };
 }
 
-async function runSyncMigrationsForOwner(ownerId: string): Promise<SyncSummary> {
+async function runSyncMigrationsForOwner(
+  ownerId: string,
+): Promise<SyncSummary> {
   const summary: SyncSummary = {
     queued: 0,
     skippedNoToken: [],
@@ -500,11 +625,7 @@ async function runSyncMigrationsForOwner(ownerId: string): Promise<SyncSummary> 
     return summary;
   }
 
-  const state = await loadOwnerFleetPatchState(ownerId);
-  if (state.error) {
-    summary.errors.push(state.error);
-    return summary;
-  }
+  const state = loadOwnerFleetPatchState(ownerId);
   if (state.migrations.length === 0) return summary;
 
   const patchesByRecipient = new Map<string, PatchRow[]>();
@@ -532,7 +653,10 @@ async function runSyncMigrationsForOwner(ownerId: string): Promise<SyncSummary> 
     let maxVersionSeq = currentMuseMaxVersionSeq(muse, musePatches);
     const activeOrAppliedMigrations = new Set<string>();
     const pendingPatchesByMigration = new Map<string, PatchRow>();
-    const failedMigrations = new Map<string, { patch: PatchRow; error: string | null }>();
+    const failedMigrations = new Map<
+      string,
+      { patch: PatchRow; error: string | null }
+    >();
 
     for (const p of musePatches) {
       if (!p.migration_id) continue;
@@ -559,7 +683,7 @@ async function runSyncMigrationsForOwner(ownerId: string): Promise<SyncSummary> 
       if (isMigrationSatisfiedByMuseVersion(muse, mig)) {
         const stalePending = pendingPatchesByMigration.get(mig.id);
         if (stalePending && muse.relay_version) {
-          await markPendingPatchSkippedAtVersion(
+          markPendingPatchSkippedTx(
             stalePending.id,
             ownerId,
             muse.relay_version,
@@ -583,7 +707,7 @@ async function runSyncMigrationsForOwner(ownerId: string): Promise<SyncSummary> 
           hasExecutionFailure = true;
           break;
         }
-        const requeueRes = await requeueFailedPatchInPlace(
+        const requeueRes = requeueFailedPatchInPlace(
           ownerId,
           muse,
           musePatches,
@@ -592,7 +716,9 @@ async function runSyncMigrationsForOwner(ownerId: string): Promise<SyncSummary> 
           signingKey.privateKey,
         );
         if (!requeueRes.ok) {
-          summary.errors.push(`${muse.name} #${mig.seq}: ${requeueRes.error ?? "requeue_failed"}`);
+          summary.errors.push(
+            `${muse.name} #${mig.seq}: ${requeueRes.error ?? "requeue_failed"}`,
+          );
           break;
         }
         summary.queued += 1;
@@ -607,12 +733,15 @@ async function runSyncMigrationsForOwner(ownerId: string): Promise<SyncSummary> 
         mig,
         signingKey.privateKey,
       );
-      const insertRes = await serviceRest("POST", "relay_patches", row, "return=minimal");
-      if (!insertRes.ok) {
-        summary.errors.push(`${muse.name} #${mig.seq}: ${insertRes.error ?? "insert_failed"}`);
+      try {
+        insertPatchRecord(row);
+        summary.queued += 1;
+      } catch (err) {
+        summary.errors.push(
+          `${muse.name} #${mig.seq}: ${err instanceof Error ? err.message : "insert_failed"}`,
+        );
         break;
       }
-      summary.queued += 1;
     }
 
     if (hasExecutionFailure) {
@@ -635,7 +764,7 @@ export function syncMigrationsForOwner(ownerId: string): Promise<SyncSummary> {
 }
 
 function buildMigrationOverviewResponse(
-  state: Awaited<ReturnType<typeof loadOwnerFleetPatchState>>,
+  state: ReturnType<typeof loadOwnerFleetPatchState>,
   signingKey: SigningKeyInfo | null,
 ) {
   const latestByRecipientMigration = new Map<string, PatchRow>();
@@ -659,7 +788,8 @@ function buildMigrationOverviewResponse(
     const mig = state.migrations.find((m) => m.id === p.migration_id);
     const muse = museByRecipient.get(rec);
     const wasSkippedResult =
-      p.status === "applied" && Boolean(res?.result && res.result["skipped"] === true);
+      p.status === "applied" &&
+      Boolean(res?.result && res.result["skipped"] === true);
     const nowSatisfiedAfterFailure =
       p.status === "failed" &&
       Boolean(mig && muse && isMigrationSatisfiedByMuseVersion(muse, mig));
@@ -671,8 +801,11 @@ function buildMigrationOverviewResponse(
       version_seq: p.version_seq,
       semver: p.semver,
       direction: p.direction,
-      status: wasSkippedResult || nowSatisfiedAfterFailure ? ("skipped" as const) : p.status,
-      error: nowSatisfiedAfterFailure ? null : res?.error ?? null,
+      status:
+        wasSkippedResult || nowSatisfiedAfterFailure
+          ? ("skipped" as const)
+          : p.status,
+      error: nowSatisfiedAfterFailure ? null : (res?.error ?? null),
       expires_at: p.expires_at,
       claimed_at: p.claimed_at,
       completed_at: p.completed_at,
@@ -733,24 +866,20 @@ function buildMigrationOverviewResponse(
 export function mountPatches(app: Express): void {
   const jsonParser = express.json({ limit: "256kb" });
 
-  app.get("/api/patches/migrations", requireOwnerAuth, async (req: Request, res: Response) => {
-    const ownerId = req.auth?.userId;
-    if (!ownerId) {
-      res.status(401).json({ error: "unauthorized" });
-      return;
-    }
-    if (!env.supabaseSecretKey) {
-      res.status(503).json({ error: "service_role_missing" });
-      return;
-    }
+  app.get(
+    "/api/patches/migrations",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const ownerId = req.auth?.userId;
+      if (!ownerId) {
+        res.status(401).json({ error: "unauthorized" });
+        return;
+      }
 
-    const state = await loadOwnerFleetPatchState(ownerId);
-    if (state.error) {
-      res.status(502).json({ error: state.error });
-      return;
-    }
-    res.json(buildMigrationOverviewResponse(state, loadSigningKey()));
-  });
+      const state = loadOwnerFleetPatchState(ownerId);
+      res.json(buildMigrationOverviewResponse(state, loadSigningKey()));
+    },
+  );
 
   app.post(
     "/api/patches/migrations",
@@ -762,10 +891,6 @@ export function mountPatches(app: Express): void {
         res.status(401).json({ error: "unauthorized" });
         return;
       }
-      if (!env.supabaseSecretKey) {
-        res.status(503).json({ error: "service_role_missing" });
-        return;
-      }
 
       const signingKey = loadSigningKey();
       if (!signingKey) {
@@ -775,8 +900,10 @@ export function mountPatches(app: Express): void {
 
       const body = (req.body ?? {}) as Record<string, unknown>;
       const directionRaw = body.direction;
-      const semverRaw = typeof body.semver === "string" ? body.semver.trim() : "";
-      const promptRaw = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      const semverRaw =
+        typeof body.semver === "string" ? body.semver.trim() : "";
+      const promptRaw =
+        typeof body.prompt === "string" ? body.prompt.trim() : "";
       const notesRaw = typeof body.notes === "string" ? body.notes.trim() : "";
       const targetSeqRaw = body.target_migration_seq;
       const targetSemverRaw =
@@ -804,7 +931,11 @@ export function mountPatches(app: Express): void {
       }
 
       let targetSeq: number | null = null;
-      if (targetSeqRaw !== undefined && targetSeqRaw !== null && targetSeqRaw !== "") {
+      if (
+        targetSeqRaw !== undefined &&
+        targetSeqRaw !== null &&
+        targetSeqRaw !== ""
+      ) {
         const parsed = Number(targetSeqRaw);
         if (!Number.isInteger(parsed) || parsed < 0) {
           res.status(400).json({ error: "invalid_target_migration_seq" });
@@ -824,39 +955,49 @@ export function mountPatches(app: Express): void {
         targetSemver = semverRaw;
       }
 
-      const existing = await serviceRestAllRows<{ seq: number }>(
-        `relay_migrations?select=seq&owner_id=eq.${encodeURIComponent(ownerId)}&order=seq.desc`,
-      );
-      if (!existing) {
-        res.status(502).json({ error: "supabase_query_failed" });
-        return;
-      }
-      const nextSeq = (existing[0]?.seq ?? 0) + 1;
+      const migration = db.transaction(() => {
+        const latest = db
+          .prepare(
+            "SELECT seq FROM relay_migrations WHERE owner_id = ? ORDER BY seq DESC LIMIT 1",
+          )
+          .get(ownerId) as { seq: number } | undefined;
+        const nextSeq = (latest?.seq ?? 0) + 1;
+        const id = randomUUID();
+        const createdAt = new Date().toISOString();
+        const notes = notesRaw || null;
 
-      const insertRes = await serviceRest<MigrationRow[]>(
-        "POST",
-        "relay_migrations",
-        {
+        db.prepare(
+          `INSERT INTO relay_migrations
+             (id, owner_id, seq, semver, direction, target_migration_seq, target_semver, prompt, notes, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          id,
+          ownerId,
+          nextSeq,
+          semverRaw,
+          directionRaw,
+          targetSeq,
+          targetSemver,
+          promptRaw,
+          notes,
+          createdAt,
+        );
+
+        return {
+          id,
           owner_id: ownerId,
           seq: nextSeq,
           semver: semverRaw,
-          direction: directionRaw,
+          direction: directionRaw as PatchDirection,
           target_migration_seq: targetSeq,
           target_semver: targetSemver,
           prompt: promptRaw,
-          notes: notesRaw || null,
-        },
-        "return=representation",
-      );
+          notes,
+          created_at: createdAt,
+        } satisfies MigrationRow;
+      })();
 
-      if (!insertRes.ok || !Array.isArray(insertRes.data) || !insertRes.data[0]) {
-        res.status(insertRes.status || 502).json({
-          error: insertRes.error ?? "migration_insert_failed",
-        });
-        return;
-      }
-
-      const migration = insertRes.data[0];
+      relayEvents.emitPatchSyncRequested(ownerId);
       const sync = await syncMigrationsForOwner(ownerId);
 
       res.status(201).json({ migration, sync });
@@ -872,10 +1013,7 @@ export function mountPatches(app: Express): void {
         res.status(401).json({ error: "unauthorized" });
         return;
       }
-      if (!env.supabaseSecretKey) {
-        res.status(503).json({ error: "service_role_missing" });
-        return;
-      }
+      relayEvents.emitPatchSyncRequested(ownerId);
       const sync = await syncMigrationsForOwner(ownerId);
       res.json({ sync });
     },
@@ -885,14 +1023,10 @@ export function mountPatches(app: Express): void {
     "/api/patches/retry",
     requireOwnerAuth,
     jsonParser,
-    async (req: Request, res: Response) => {
+    (req: Request, res: Response) => {
       const ownerId = req.auth?.userId;
       if (!ownerId) {
         res.status(401).json({ error: "unauthorized" });
-        return;
-      }
-      if (!env.supabaseSecretKey) {
-        res.status(503).json({ error: "service_role_missing" });
         return;
       }
       const signingKey = loadSigningKey();
@@ -903,9 +1037,13 @@ export function mountPatches(app: Express): void {
 
       const body = (req.body ?? {}) as Record<string, unknown>;
       const migrationId =
-        typeof body.migration_id === "string" ? body.migration_id.trim().toLowerCase() : "";
+        typeof body.migration_id === "string"
+          ? body.migration_id.trim().toLowerCase()
+          : "";
       const recipientFilter =
-        typeof body.recipient === "string" ? body.recipient.trim().toLowerCase() : "";
+        typeof body.recipient === "string"
+          ? body.recipient.trim().toLowerCase()
+          : "";
 
       if (!UUID_RE.test(migrationId)) {
         res.status(400).json({ error: "invalid_migration_id" });
@@ -916,13 +1054,10 @@ export function mountPatches(app: Express): void {
         return;
       }
 
-      const state = await loadOwnerFleetPatchState(ownerId);
-      if (state.error) {
-        res.status(502).json({ error: state.error });
-        return;
-      }
-
-      const migration = state.migrations.find((m) => m.id.toLowerCase() === migrationId);
+      const state = loadOwnerFleetPatchState(ownerId);
+      const migration = state.migrations.find(
+        (m) => m.id.toLowerCase() === migrationId,
+      );
       if (!migration) {
         res.status(404).json({ error: "migration_not_found" });
         return;
@@ -939,12 +1074,16 @@ export function mountPatches(app: Express): void {
         if (!isMuseSetupDone(muse)) continue;
         if (isMigrationSatisfiedByMuseVersion(muse, migration)) continue;
         const rec = muse.recipient.toLowerCase();
-        const musePatches = state.patches.filter((p) => p.recipient.toLowerCase() === rec);
+        const musePatches = state.patches.filter(
+          (p) => p.recipient.toLowerCase() === rec,
+        );
         const maxSeq = currentMuseMaxVersionSeq(muse, musePatches);
         const activeOrDone = musePatches.some(
           (p) =>
             p.migration_id === migration.id &&
-            (p.status === "applied" || p.status === "processing" || p.status === "pending"),
+            (p.status === "applied" ||
+              p.status === "processing" ||
+              p.status === "pending"),
         );
         if (activeOrDone) continue;
 
@@ -958,7 +1097,7 @@ export function mountPatches(app: Express): void {
         }
 
         if (latestFailed) {
-          const rq = await requeueFailedPatchInPlace(
+          const rq = requeueFailedPatchInPlace(
             ownerId,
             muse,
             musePatches,
@@ -981,14 +1120,17 @@ export function mountPatches(app: Express): void {
           migration,
           signingKey.privateKey,
         );
-        const ins = await serviceRest("POST", "relay_patches", row, "return=minimal");
-        if (!ins.ok) {
-          errors.push(`${muse.name}: ${ins.error ?? "insert_failed"}`);
-        } else {
+        try {
+          insertPatchRecord(row);
           queued += 1;
+        } catch (err) {
+          errors.push(
+            `${muse.name}: ${err instanceof Error ? err.message : "insert_failed"}`,
+          );
         }
       }
 
+      relayEvents.emitPatchSyncRequested(ownerId);
       res.json({ queued, errors });
     },
   );
@@ -996,64 +1138,45 @@ export function mountPatches(app: Express): void {
   app.delete(
     "/api/patches/migrations/:id",
     requireOwnerAuth,
-    async (req: Request, res: Response) => {
+    (req: Request, res: Response) => {
       const ownerId = req.auth?.userId;
       if (!ownerId) {
         res.status(401).json({ error: "unauthorized" });
         return;
       }
-      if (!env.supabaseSecretKey) {
-        res.status(503).json({ error: "service_role_missing" });
-        return;
-      }
 
-      const rawId = typeof req.params.id === "string" ? req.params.id.trim().toLowerCase() : "";
+      const rawId =
+        typeof req.params.id === "string"
+          ? req.params.id.trim().toLowerCase()
+          : "";
       if (!UUID_RE.test(rawId)) {
         res.status(400).json({ error: "invalid_migration_id" });
         return;
       }
 
-      const encOwner = encodeURIComponent(ownerId);
-      const encId = encodeURIComponent(rawId);
+      const deleted = db.transaction(() => {
+        const existing = db
+          .prepare(
+            "SELECT id FROM relay_migrations WHERE LOWER(id) = ? AND owner_id = ? LIMIT 1",
+          )
+          .get(rawId, ownerId) as { id: string } | undefined;
+        if (!existing) return false;
 
-      // Verify ownership first so we never cancel patches for an unknown id.
-      const existing = await serviceRestAllRows<{ id: string }>(
-        `relay_migrations?select=id&id=eq.${encId}&owner_id=eq.${encOwner}&limit=1`,
-      );
-      if (!existing) {
-        res.status(502).json({ error: "supabase_query_failed" });
-        return;
-      }
-      if (existing.length === 0) {
+        // Remove queued/failed patches for this migration so Muses don't claim or block on it;
+        // applied/processing rows remain with migration_id=null via FK ON DELETE SET NULL to preserve version_seq monotonicity.
+        db.prepare(
+          `DELETE FROM relay_patches
+           WHERE migration_id = ? AND owner_id = ? AND status IN ('pending', 'failed')`,
+        ).run(existing.id, ownerId);
+
+        db.prepare(
+          "DELETE FROM relay_migrations WHERE id = ? AND owner_id = ?",
+        ).run(existing.id, ownerId);
+        return true;
+      })();
+
+      if (!deleted) {
         res.status(404).json({ error: "migration_not_found" });
-        return;
-      }
-
-      // Remove queued/failed patches for this migration so Muses don't claim or block on it;
-      // applied/processing rows remain with migration_id=null to preserve version_seq monotonicity.
-      const cleanPatches = await serviceRest(
-        "DELETE",
-        `relay_patches?migration_id=eq.${encId}&owner_id=eq.${encOwner}&status=in.(pending,failed)`,
-        undefined,
-        "return=minimal",
-      );
-      if (!cleanPatches.ok) {
-        res.status(cleanPatches.status || 502).json({
-          error: cleanPatches.error ?? "patch_cleanup_failed",
-        });
-        return;
-      }
-
-      const delMig = await serviceRest(
-        "DELETE",
-        `relay_migrations?id=eq.${encId}&owner_id=eq.${encOwner}`,
-        undefined,
-        "return=minimal",
-      );
-      if (!delMig.ok) {
-        res.status(delMig.status || 502).json({
-          error: delMig.error ?? "migration_delete_failed",
-        });
         return;
       }
 
@@ -1064,43 +1187,22 @@ export function mountPatches(app: Express): void {
   app.delete(
     "/api/patches/migrations",
     requireOwnerAuth,
-    async (req: Request, res: Response) => {
+    (req: Request, res: Response) => {
       const ownerId = req.auth?.userId;
       if (!ownerId) {
         res.status(401).json({ error: "unauthorized" });
         return;
       }
-      if (!env.supabaseSecretKey) {
-        res.status(503).json({ error: "service_role_missing" });
-        return;
-      }
 
-      const encOwner = encodeURIComponent(ownerId);
-      const cleanPatches = await serviceRest(
-        "DELETE",
-        `relay_patches?owner_id=eq.${encOwner}&migration_id=not.is.null&status=in.(pending,failed)`,
-        undefined,
-        "return=minimal",
-      );
-      if (!cleanPatches.ok) {
-        res.status(cleanPatches.status || 502).json({
-          error: cleanPatches.error ?? "patch_cleanup_failed",
-        });
-        return;
-      }
-
-      const delAll = await serviceRest(
-        "DELETE",
-        `relay_migrations?owner_id=eq.${encOwner}`,
-        undefined,
-        "return=minimal",
-      );
-      if (!delAll.ok) {
-        res.status(delAll.status || 502).json({
-          error: delAll.error ?? "migration_delete_failed",
-        });
-        return;
-      }
+      db.transaction(() => {
+        db.prepare(
+          `DELETE FROM relay_patches
+           WHERE owner_id = ? AND migration_id IS NOT NULL AND status IN ('pending', 'failed')`,
+        ).run(ownerId);
+        db.prepare("DELETE FROM relay_migrations WHERE owner_id = ?").run(
+          ownerId,
+        );
+      })();
 
       res.json({ cleared: true });
     },
@@ -1108,33 +1210,54 @@ export function mountPatches(app: Express): void {
 }
 
 let patchSyncTimer: NodeJS.Timeout | null = null;
+let unsubscribePatchSync: (() => void) | null = null;
+
+async function runBackgroundPatchSync(targetOwnerId?: string): Promise<void> {
+  if (!loadSigningKey()) return;
+  try {
+    if (targetOwnerId) {
+      await syncMigrationsForOwner(targetOwnerId);
+      return;
+    }
+    if (env.relayOwnerId) {
+      await syncMigrationsForOwner(env.relayOwnerId);
+      return;
+    }
+    const owners = db
+      .prepare("SELECT DISTINCT owner_id FROM relay_migrations")
+      .all() as Array<{ owner_id: string }>;
+    for (const row of owners) {
+      if (row.owner_id) {
+        await syncMigrationsForOwner(row.owner_id);
+      }
+    }
+  } catch {
+    // Background sync is best-effort; owner-triggered requests surface errors directly.
+  }
+}
 
 export function startPatchSyncLoop(): void {
-  if (patchSyncTimer || !env.supabaseSecretKey) return;
+  if (patchSyncTimer) return;
   if (!loadSigningKey()) return;
 
-  const tick = async () => {
-    try {
-      if (env.relayOwnerId) {
-        await syncMigrationsForOwner(env.relayOwnerId);
-        return;
-      }
-      const owners = await serviceRestAllRows<{ owner_id: string }>(
-        "relay_migrations?select=owner_id",
-      );
-      if (!owners) return;
-      const seen = new Set<string>();
-      for (const row of owners) {
-        if (row.owner_id && !seen.has(row.owner_id)) {
-          seen.add(row.owner_id);
-          await syncMigrationsForOwner(row.owner_id);
-        }
-      }
-    } catch {
-      // Background sync is best-effort; owner-triggered requests surface errors directly.
-    }
-  };
+  unsubscribePatchSync = relayEvents.onPatchSyncRequested((ownerId) => {
+    void runBackgroundPatchSync(ownerId);
+  });
 
-  patchSyncTimer = setInterval(() => void tick(), SYNC_INTERVAL_MS);
+  patchSyncTimer = setInterval(
+    () => void runBackgroundPatchSync(),
+    SYNC_INTERVAL_MS,
+  );
   patchSyncTimer.unref();
+}
+
+export function stopPatchSyncLoop(): void {
+  if (patchSyncTimer) {
+    clearInterval(patchSyncTimer);
+    patchSyncTimer = null;
+  }
+  if (unsubscribePatchSync) {
+    unsubscribePatchSync();
+    unsubscribePatchSync = null;
+  }
 }

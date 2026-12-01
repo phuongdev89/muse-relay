@@ -7,15 +7,14 @@
 // Control, API Keys, charts, collapsed rail) without logging in.
 //
 // What it does:
-//   1. installMockHarness(): seeds a fake Supabase session into localStorage
-//      (so getOwnerJwt() in lib/api.ts resolves) and intercepts window.fetch
-//      for /api/keys*, /api/usage/* and /api/config with fixture JSON; every
-//      other URL (including Supabase REST calls) gets a 404 JSON.
+//   1. installMockHarness(): sets a mock local owner token and intercepts
+//      window.fetch for /api/* routes with fixture JSON; every unimplemented
+//      route returns a 404 JSON.
 //   2. MockApp(): renders the app shell directly with fixture data —
 //      Sidebar + ConsoleView (Mission Control) + OverviewView — bypassing
 //      App.tsx's login/boot flow entirely.
 import { useEffect, useMemo, useState } from "react";
-import type { ApiKeyRow } from "../lib/api";
+import { setAuthToken, type ApiKeyRow } from "../lib/api";
 import { MessageBubble } from "../components/chat/MessageBubble";
 import { MenuIcon, StarIcon } from "../components/common/Icons";
 import { Sidebar } from "../components/layout/Sidebar";
@@ -39,7 +38,7 @@ import type { ActiveRoom, CinemaFlowProjectState, ToolProject } from "../types";
 import { parseConsoleTab, type MigrationPatchRun, type RelayMigration } from "../types";
 import {
   MOCK_OWNER_EMAIL,
-  MOCK_SUPABASE_URL,
+  MOCK_PUBLIC_BASE_URL,
   mockApiKeys,
   mockConversations,
   mockFleetItems,
@@ -107,37 +106,6 @@ function buildMockUsageLogs(days: number): Array<{
     });
   }
   return rows;
-}
-
-/** Seeds the localStorage session key derived from the mock Supabase URL so
- * supabase-js getSession() resolves without any network call. */
-function seedMockSupabaseSession(): void {
-  const hostLabel = MOCK_SUPABASE_URL.replace(/^https?:\/\//, "").split(".")[0];
-  try {
-    localStorage.setItem(
-      `sb-${hostLabel}-auth-token`,
-      JSON.stringify({
-        access_token: "mock-owner-jwt",
-        token_type: "bearer",
-        expires_in: 315360000,
-        expires_at: Math.floor(Date.now() / 1000) + 315360000,
-        refresh_token: "mock-refresh-token",
-        user: {
-          id: "mock-owner-user",
-          aud: "authenticated",
-          role: "authenticated",
-          email: MOCK_OWNER_EMAIL,
-          email_confirmed_at: new Date().toISOString(),
-          app_metadata: { provider: "email", providers: ["email"] },
-          user_metadata: {},
-          identities: [],
-          created_at: new Date().toISOString(),
-        },
-      }),
-    );
-  } catch {
-    // storage unavailable — keys tab will just show its error state
-  }
 }
 
 function makeMockSvgDataUrl(label: string, bg = "#1e293b", accent = "#f59e0b"): string {
@@ -339,9 +307,9 @@ function buildMockCinemaFlowProject(): ToolProject {
   };
 }
 
-/** Installs the fetch intercept covering the v1 gateway surface. */
+/** Installs the fetch intercept covering the local owner + v1 gateway surface. */
 export function installMockHarness(): void {
-  seedMockSupabaseSession();
+  setAuthToken("mock-owner-token");
   let keys: ApiKeyRow[] = [...mockApiKeys];
   let mockMuseRows = [...mockMuses];
   let mockToolProjects: ToolProject[] = [buildMockCinemaFlowProject()];
@@ -424,12 +392,37 @@ export function installMockHarness(): void {
 
     if (path === "/api/config") {
       return respond({
-        supabaseUrl: MOCK_SUPABASE_URL,
-        supabasePublishableKey: "mock-anon-key",
+        publicBaseUrl: MOCK_PUBLIC_BASE_URL,
         ownerDisplayName: "QA Owner",
         dropboxConfigured: true,
         patchPublicKey: "bW9jay1lZDI1NTE5LXB1YmtleS0zMmJ5dGVzMDAwMDAwMDA=",
+        authConfigured: true,
       });
+    }
+
+    if (path === "/api/auth/me" && method === "GET") {
+      return respond({
+        user: {
+          id: "mock-owner-user",
+          email: MOCK_OWNER_EMAIL,
+          displayName: "QA Owner",
+        },
+      });
+    }
+
+    if (path === "/api/auth/login" && method === "POST") {
+      return respond({
+        token: "mock-owner-token",
+        user: {
+          id: "mock-owner-user",
+          email: MOCK_OWNER_EMAIL,
+          displayName: "QA Owner",
+        },
+      });
+    }
+
+    if (path === "/api/auth/logout" && method === "POST") {
+      return respond({ ok: true });
     }
 
     if (path === "/api/keys") {
@@ -748,8 +741,8 @@ export function installMockHarness(): void {
       return respond({ logs: filtered.slice(offset, offset + limit), total: filtered.length });
     }
 
-    // ---- QA Enter-repro: the submit_message edge (direct + group fan-out) ----
-    if (path === "/functions/v1/submit_message" && method === "POST") {
+    // ---- QA Enter-repro: /api/messages/submit (direct + group fan-out) ------
+    if (path === "/api/messages/submit" && method === "POST") {
       let body: Record<string, unknown> = {};
       try {
         body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
@@ -766,75 +759,107 @@ export function installMockHarness(): void {
         prompt: params.prompt ?? "",
         owner_name: body.owner_name ?? null,
       });
-      if (body.group_id) return respond({ ok: true });
+      if (body.group_id) {
+        return respond({
+          group_id: body.group_id,
+          message_ids: [],
+          status: "pending",
+          expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+        });
+      }
       return respond({
         message_id: `mock-${mockHex(12)}`,
+        status: "pending",
         expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
       });
     }
 
-    // GoTrue /user — requireUserId() needs it before any owner-scoped insert
-    if (path === "/auth/v1/user" && method === "GET") {
+    if (path === "/api/muses" && method === "GET") {
+      return respond({ data: mockMuseRows });
+    }
+    if (path === "/api/openai-agents" && method === "GET") {
+      return respond({ data: mockOpenAIAgents });
+    }
+    if (path === "/api/projects" && method === "GET") {
+      return respond({ data: mockProjects });
+    }
+    if (path === "/api/project-agents" && method === "GET") {
+      return respond({ data: mockProjectAgents });
+    }
+    if (path === "/api/conversations" && method === "GET") {
+      return respond({ data: mockConversations });
+    }
+    if (path === "/api/fleet/activity" && method === "GET") {
+      return respond({ items: mockFleetItems });
+    }
+    if (path === "/api/fleet/usage-reports" && method === "GET") {
+      return respond({ rows: [] });
+    }
+    if (path === "/api/fleet/command-states" && method === "GET") {
+      return respond({ rows: [] });
+    }
+
+    if (/^\/api\/muses\/[^/]+\/thread$/.test(path) && method === "GET") {
+      return respond({ items: [] });
+    }
+
+    if (/^\/api\/groups\/[^/]+\/thread$/.test(path) && method === "GET") {
       return respond({
-        id: "mock-owner-user",
-        aud: "authenticated",
-        role: "authenticated",
-        email: MOCK_OWNER_EMAIL,
-        email_confirmed_at: new Date().toISOString(),
-        app_metadata: { provider: "email", providers: ["email"] },
-        user_metadata: {},
-        identities: [],
-        created_at: new Date().toISOString(),
+        posts: [],
+        members: mockMuseRows.map((m) => ({ muse_recipient: m.recipient, name: m.name })),
+        rules: null,
+        messages: [],
+        results: [],
+        muses: mockMuseRows.map((m) => ({ recipient: m.recipient, name: m.name })),
       });
     }
 
-    // PostgREST surface: reads return empty threads (clean rooms), inserts on
-    // relay_openai_messages echo a saved row so mixed sends land visibly.
-    const restMatch = path.match(/^\/rest\/v1\/([A-Za-z_]+)$/);
-    if (restMatch) {
-      const table = restMatch[1];
-      if (method === "POST" && table === "relay_openai_messages") {
+    const oaiMsgsMatch = path.match(/^\/api\/conversations\/([^/]+)\/openai-messages$/);
+    if (oaiMsgsMatch) {
+      const convId = decodeURIComponent(oaiMsgsMatch[1]);
+      if (method === "GET") {
+        return respond({ data: [] });
+      }
+      if (method === "POST") {
         let body: Record<string, unknown> = {};
         try {
           body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         } catch {
           // fall through with empty body
         }
-        const single = Array.isArray(body) ? (body[0] ?? {}) : body;
         const row: Record<string, unknown> = {
           id: `mock-oai-${mockHex(10)}`,
-          conversation_id: String(single.conversation_id ?? "conv-3"),
-          role: single.role === "agent" ? "agent" : "owner",
-          agent_ref: single.agent_ref ?? null,
-          agent_name: String(single.agent_name ?? ""),
-          content: String(single.content ?? ""),
-          dropbox_paths: [],
-          reply_to: single.reply_to ?? null,
-          status: single.status === "failed" ? "failed" : "done",
-          error: single.error ?? null,
+          conversation_id: convId,
+          role: body.role === "agent" ? "agent" : "owner",
+          agent_ref: body.agent_ref ?? null,
+          agent_name: String(body.agent_name ?? ""),
+          content: String(body.content ?? ""),
+          dropbox_paths: Array.isArray(body.dropbox_paths) ? body.dropbox_paths : [],
+          reply_to: body.reply_to ?? null,
+          status: body.status === "failed" ? "failed" : "done",
+          error: body.error ?? null,
           turn: null,
           claimed_at: null,
           created_at: new Date().toISOString(),
         };
-        return respond([row], 201);
-      }
-      if (method === "GET") {
-        if (table === "relay_group_members") {
-          return respond(
-            mockMuses.map((m) => ({ muse_recipient: m.recipient, name: m.name })),
-          );
-        }
-        if (table === "relay_groups") return respond([{ rules: null }]);
-        if (table === "relay_muses") {
-          return respond(mockMuses.map((m) => ({ recipient: m.recipient, name: m.name })));
-        }
-        // threads / posts / results / messages / agents / projects … → empty set
-        return respond([]);
+        return respond({ data: row }, 201);
       }
     }
 
-    // supabase REST writes (other tables), dropbox proxy, unknown routes —
-    // every one misses on purpose
+    if (/^\/api\/openai-messages\/[^/]+$/.test(path) && method === "PATCH") {
+      return respond({ ok: true });
+    }
+    if (/^\/api\/openai-messages\/[^/]+\/claim$/.test(path) && method === "POST") {
+      return respond({ claimed: true });
+    }
+    if (/^\/api\/groups\/[^/]+\/rules$/.test(path) && method === "PATCH") {
+      return respond({ ok: true });
+    }
+    if (/^\/api\/conversations\/[^/]+\/system-prompt$/.test(path) && method === "PATCH") {
+      return respond({ ok: true });
+    }
+
+    // dropbox proxy writes & unknown routes miss on purpose
     return respond({ error: "mock-harness: route not implemented" }, 404);
   }) as typeof window.fetch;
 }
@@ -845,6 +870,7 @@ export function installMockHarness(): void {
  * intercepted by installMockHarness and logged to window.__sendLog. */
 function MockRoom({ spec }: { spec: string }) {
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const usageReports = useMemo(() => new Map(mockUsageReports), []);
   const conversation = mockConversations.find((c) => c.id === spec) ?? null;
   const muse =
     spec.startsWith("muse:")
@@ -873,6 +899,7 @@ function MockRoom({ spec }: { spec: string }) {
       <main className="main">
         <MuseRoom
           muse={muse}
+          usageReports={usageReports}
           inspectorOpen={inspectorOpen}
           onToggleInspector={() => setInspectorOpen((cur) => !cur)}
           onOpenAction={() => undefined}

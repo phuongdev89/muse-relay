@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   fetchMuseThread,
-  fetchUsageReports,
   sendMessage,
   sendUsageRequest,
   sendVersionRequest,
@@ -57,6 +56,8 @@ const POLL_MS = 10000;
 
 export function MuseRoom(props: {
   muse: Muse;
+  usageReports?: Map<string, UsageReport>;
+  onRefreshUsage?: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
   onOpenAction: (action: "edit" | "rotate" | "delete" | "clear") => void;
@@ -84,8 +85,6 @@ export function MuseRoom(props: {
   const [replyFocusTick, setReplyFocusTick] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [isNearBottom, setIsNearBottom] = useState(true);
-  // v9 AI usage quota reports (keyed by lowercase recipient) for the header bar.
-  const [usageReports, setUsageReports] = useState<Map<string, UsageReport>>(new Map());
 
   const threadRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
@@ -136,7 +135,7 @@ export function MuseRoom(props: {
     );
   }, [muse.recipient]);
 
-  // Poll + reload on room switch or explicit clear
+  // Poll + reload on room switch or explicit clear (paused when tab is hidden)
   useEffect(() => {
     setItems([]);
     setPending([]);
@@ -151,25 +150,18 @@ export function MuseRoom(props: {
     isNearBottomRef.current = true;
     setIsNearBottom(true);
     void load();
-    const tmr = setInterval(() => void load(), POLL_MS);
-    return () => clearInterval(tmr);
+    const tmr = setInterval(() => {
+      if (!document.hidden) void load();
+    }, POLL_MS);
+    const onVisibilityChange = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(tmr);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [load, props.refreshTrigger]);
-
-  // v9 usage quota: parallel poll on the same 10s cadence as the thread load.
-  // Kept separate from `load` so the thread/auto-scroll logic stays untouched.
-  const loadUsage = useCallback(async () => {
-    const targetRecipient = muse.recipient;
-    const { reports, error } = await fetchUsageReports();
-    if (recipientRef.current !== targetRecipient) return;
-    if (error) return;
-    setUsageReports(reports);
-  }, [muse.recipient]);
-
-  useEffect(() => {
-    void loadUsage();
-    const tmr = setInterval(() => void loadUsage(), POLL_MS);
-    return () => clearInterval(tmr);
-  }, [loadUsage, props.refreshTrigger]);
 
   // Smart auto-scroll
   useEffect(() => {
@@ -345,7 +337,7 @@ export function MuseRoom(props: {
         toast(t(isVersion ? "version.sent" : "usage.sent"));
         if (!isVersion) {
           window.setTimeout(() => {
-            if (recipientRef.current === targetRecipient) void loadUsage();
+            if (recipientRef.current === targetRecipient) props.onRefreshUsage?.();
           }, 12_000);
         }
       })();
@@ -489,7 +481,7 @@ export function MuseRoom(props: {
             <Chip state={conn.chipClass} label={conn.label} />
             <UsageBar
               compact
-              report={usageReports.get(muse.recipient.toLowerCase()) ?? null}
+              report={props.usageReports?.get(muse.recipient.toLowerCase()) ?? null}
             />
           </div>
           <span className="sub">

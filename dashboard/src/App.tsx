@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   fetchFleetActivity,
+  fetchMe,
   fetchUsageReports,
   FLEET_ACTIVITY_PAGE_SIZE,
   listConversations,
@@ -8,6 +9,7 @@ import {
   listOpenAIAgents,
   listProjectAgents,
   listProjects,
+  logoutOwner,
   type UsageReport,
 } from "./lib/api";
 import { getConfig } from "./lib/config";
@@ -22,7 +24,6 @@ import {
   ownerPromptPrefix,
   seedBaseline,
 } from "./lib/reads";
-import { db } from "./lib/supabase";
 import type {
   ActiveRoom,
   Conversation,
@@ -309,30 +310,39 @@ export default function App() {
 
   useEffect(() => {
     (async () => {
-      const {
-        data: { session },
-      } = await db.auth.getSession();
-      if (session?.user?.email) await enterApp(session.user.email);
+      const { user } = await fetchMe();
+      if (user?.email) await enterApp(user.email);
       setBooted(true);
     })();
   }, [enterApp]);
 
-  // Poll fleet activity & muse live telemetry while signed in
+  // Poll fleet activity, muse telemetry, and quota reports while signed in.
+  // Paused when the tab is hidden; refreshes immediately when visible again.
   useEffect(() => {
     if (!ownerEmail) return;
-    const t = setInterval(() => {
+    const fleetTimer = setInterval(() => {
+      if (document.hidden) return;
       void loadFleet();
       void loadMuses();
     }, FLEET_POLL_MS);
-    return () => clearInterval(t);
-  }, [ownerEmail, loadFleet, loadMuses]);
-
-  // Quota reports change slowly — refresh on a slower cadence for the sidebar rings
-  useEffect(() => {
-    if (!ownerEmail) return;
-    const t = setInterval(() => void loadUsageReports(), USAGE_REPORTS_POLL_MS);
-    return () => clearInterval(t);
-  }, [ownerEmail, loadUsageReports]);
+    const usageTimer = setInterval(() => {
+      if (document.hidden) return;
+      void loadUsageReports();
+    }, USAGE_REPORTS_POLL_MS);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void loadFleet();
+        void loadMuses();
+        void loadUsageReports();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(fleetTimer);
+      clearInterval(usageTimer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [ownerEmail, loadFleet, loadMuses, loadUsageReports]);
 
   // ---- sidebar unread read-state (client-side, lib/reads.ts) ----------------
 
@@ -377,7 +387,7 @@ export default function App() {
   }, [conversations, fleetItems, ownerPrefix, readsVersion, activeConvId]);
 
   async function logout() {
-    await db.auth.signOut();
+    await logoutOwner();
     setOwnerEmail("");
     setMuses([]);
     setOpenaiAgents([]);
@@ -717,6 +727,8 @@ export default function App() {
               <MuseRoom
                 key={activeMuse.recipient}
                 muse={activeMuse}
+                usageReports={usageReports}
+                onRefreshUsage={() => void loadUsageReports()}
                 inspectorOpen={effectiveInspectorOpen}
                 onToggleInspector={toggleInspector}
                 onOpenAction={setMuseDialog}

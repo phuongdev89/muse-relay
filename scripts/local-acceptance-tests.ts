@@ -1,0 +1,2266 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const ROOT_DIR = path.resolve(import.meta.dirname, "..");
+const SERVER_ENTRY = path.join(ROOT_DIR, "server", "dist", "index.js");
+const serverRequire = createRequire(path.join(ROOT_DIR, "server", "package.json"));
+const Database = serverRequire("better-sqlite3") as new (
+  filename: string,
+  options?: { readonly?: boolean },
+) => {
+  prepare(sql: string): {
+    get(...args: unknown[]): unknown;
+    all(...args: unknown[]): unknown[];
+    run(...args: unknown[]): { changes: number };
+  };
+  close(): void;
+};
+
+const { WebSocket } = serverRequire("ws") as {
+  WebSocket: new (
+    address: string,
+    options?: { headers?: Record<string, string> },
+  ) => {
+    readyState: number;
+    send(data: string): void;
+    close(code?: number, reason?: string): void;
+    on(event: "open", cb: () => void): void;
+    on(event: "message", cb: (data: Buffer) => void): void;
+    on(event: "close", cb: (code: number, reason: Buffer) => void): void;
+    on(event: "error", cb: (err: Error) => void): void;
+    on(event: "unexpected-response", cb: (req: unknown, res: { statusCode?: number }) => void): void;
+  };
+};
+
+interface TestOutcome {
+  name: string;
+  passed: boolean;
+  detail?: string;
+}
+
+const outcomes: TestOutcome[] = [];
+
+function recordPass(name: string, detail?: string): void {
+  outcomes.push({ name, passed: true, detail });
+  console.log(`PASS: ${name}${detail ? ` (${detail})` : ""}`);
+}
+
+function recordFail(name: string, err: unknown): void {
+  const msg = err instanceof Error ? err.stack || err.message : String(err);
+  outcomes.push({ name, passed: false, detail: msg });
+  console.error(`FAIL: ${name}\n  ${msg}`);
+}
+
+async function test(name: string, fn: () => Promise<void> | void): Promise<void> {
+  try {
+    await fn();
+    recordPass(name);
+  } catch (err) {
+    recordFail(name, err);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sha256Hex(raw: string): string {
+  return crypto.createHash("sha256").update(raw, "utf8").digest("hex");
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(record[k])}`).join(",")}}`;
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close(() => reject(new Error("Failed to acquire ephemeral port")));
+        return;
+      }
+      const { port } = addr;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+function generateEd25519Pair(): {
+  privatePem: string;
+  publicKeyBase64: string;
+  publicKeyObj: crypto.KeyObject;
+} {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const privatePem = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  const spkiDer = publicKey.export({ format: "der", type: "spki" });
+  const rawPub = Buffer.from(spkiDer).subarray(-32);
+  return {
+    privatePem,
+    publicKeyBase64: rawPub.toString("base64"),
+    publicKeyObj: publicKey,
+  };
+}
+
+interface SpawnedServer {
+  baseUrl: string;
+  port: number;
+  dbPath: string;
+  proc: ChildProcess;
+  logs: string[];
+  exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  stop(): Promise<void>;
+}
+
+async function startIsolatedServer(opts: {
+  tmpDir: string;
+  label: string;
+  ownerEmail: string;
+  ownerPassword: string;
+  signingSecret: string;
+  patchPrivatePem: string;
+  patchPublicBase64: string;
+  extraEnv?: Record<string, string>;
+}): Promise<SpawnedServer> {
+  const port = await getFreePort();
+  const dbPath = path.join(opts.tmpDir, `${opts.label}.db`);
+  const missingPemPath = path.join(opts.tmpDir, `${opts.label}-no-file.pem`);
+  const logs: string[] = [];
+
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PORT: String(port),
+    RELAY_DB_PATH: dbPath,
+    OWNER_EMAIL: opts.ownerEmail,
+    OWNER_PASSWORD: opts.ownerPassword,
+    OWNER_PASSWORD_HASH: "",
+    OWNER_DISPLAY_NAME: "AcceptanceOwner",
+    RELAY_OWNER_ID: "",
+    PUBLIC_BASE_URL: "",
+    FREEZE_SUBMIT: "false",
+    RELAY_SIGNING_SECRET: opts.signingSecret,
+    PATCH_PRIVATE_KEY: opts.patchPrivatePem,
+    PATCH_PUBLIC_KEY: opts.patchPublicBase64,
+    PATCH_PRIVATE_KEY_PATH: missingPemPath,
+    DROPBOX_APP_KEY: "",
+    DROPBOX_APP_SECRET: "",
+    DROPBOX_REFRESH_TOKEN: "",
+    DROPBOX_ACCESS_TOKEN: "",
+    SUPABASE_URL: "",
+    SUPABASE_PUBLISHABLE_KEY: "",
+    SUPABASE_SECRET_KEY: "",
+    SUPABASE_JWT_SECRET: "",
+    ...(opts.extraEnv ?? {}),
+  };
+
+  const proc = spawn(process.execPath, [SERVER_ENTRY], {
+    cwd: ROOT_DIR,
+    env: childEnv,
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+  });
+
+  proc.on("error", () => {
+    // Prevent unhandled child IPC/spawn errors during teardown.
+  });
+  proc.stdout?.on("data", (chunk: Buffer) => {
+    logs.push(chunk.toString("utf8"));
+  });
+  proc.stderr?.on("data", (chunk: Buffer) => {
+    logs.push(chunk.toString("utf8"));
+  });
+
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve) => {
+      proc.once("exit", (code, signal) => resolve({ code, signal }));
+    },
+  );
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 15_000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(
+        `Server ${opts.label} exited prematurely (${proc.exitCode}): ${logs.join("")}`,
+      );
+    }
+    try {
+      const res = await fetch(`${baseUrl}/api/health`);
+      if (res.ok) {
+        ready = true;
+        break;
+      }
+    } catch {
+      // still booting
+    }
+    await sleep(50);
+  }
+  if (!ready) {
+    proc.kill("SIGKILL");
+    throw new Error(`Server ${opts.label} did not become healthy in time:\n${logs.join("")}`);
+  }
+
+  return {
+    baseUrl,
+    port,
+    dbPath,
+    proc,
+    logs,
+    exited,
+    async stop() {
+      if (proc.exitCode !== null) return;
+      if (process.platform === "win32") {
+        if (proc.connected) {
+          try {
+            proc.send("SIGTERM", () => {
+              // ignore IPC send errors if child is already exiting
+            });
+          } catch {
+            proc.kill();
+          }
+        } else {
+          proc.kill();
+        }
+      } else {
+        proc.kill("SIGTERM");
+      }
+      const res = await Promise.race([
+        exited,
+        sleep(5000).then(() => null),
+      ]);
+      if (res === null && proc.exitCode === null) {
+        proc.kill("SIGKILL");
+        await exited;
+      }
+    },
+  };
+}
+
+function walkFiles(dir: string, exts: string[]): string[] {
+  const results: string[] = [];
+  if (!fs.existsSync(dir)) return results;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkFiles(full, exts));
+    } else if (exts.some((ext) => entry.name.endsWith(ext))) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+async function httpJson(
+  url: string,
+  init: RequestInit = {},
+): Promise<{ status: number; headers: Headers; body: unknown; raw: string }> {
+  const res = await fetch(url, init);
+  const raw = await res.text();
+  let body: unknown = null;
+  try {
+    body = raw ? JSON.parse(raw) : null;
+  } catch {
+    body = raw;
+  }
+  return { status: res.status, headers: res.headers, body, raw };
+}
+
+function extractCookieValue(resHeaders: Headers, cookieName: string): string | null {
+  const setCookie = resHeaders.get("set-cookie");
+  if (!setCookie) return null;
+  const m = new RegExp(`${cookieName}=([^;]+)`).exec(setCookie);
+  return m ? decodeURIComponent(m[1]!) : null;
+}
+
+async function main(): Promise<void> {
+  assert.ok(
+    fs.existsSync(SERVER_ENTRY),
+    `Built server entry not found at ${SERVER_ENTRY}. Run 'npm run build' first.`,
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-relay-acc-"));
+  const servers: SpawnedServer[] = [];
+
+  try {
+    const ownerEmail = `owner-${crypto.randomBytes(4).toString("hex")}@local.test`;
+    const initialPassword = `InitPass-${crypto.randomBytes(8).toString("hex")}`;
+    const rotatedPassword = `RotPass-${crypto.randomBytes(8).toString("hex")}`;
+    const signingSecret = crypto.randomBytes(32).toString("hex");
+    const ed25519 = generateEd25519Pair();
+
+    // =========================================================================
+    // 1. Build & Zero-Supabase Static Check + Handbook Compliance
+    // =========================================================================
+    await test("1a. Zero @supabase/supabase-js imports in dashboard/src/", () => {
+      const files = walkFiles(path.join(ROOT_DIR, "dashboard", "src"), [".ts", ".tsx"]);
+      assert.ok(files.length > 0, "Expected dashboard/src files");
+      for (const f of files) {
+        const content = fs.readFileSync(f, "utf8");
+        assert.equal(
+          content.includes("@supabase/supabase-js"),
+          false,
+          `Found @supabase/supabase-js in ${f}`,
+        );
+      }
+    });
+
+    await test("1b. Zero supabase.ts / serviceRest references in server/src/", () => {
+      const files = walkFiles(path.join(ROOT_DIR, "server", "src"), [".ts"]);
+      assert.ok(files.length > 0, "Expected server/src files");
+      for (const f of files) {
+        const content = fs.readFileSync(f, "utf8");
+        assert.equal(
+          /supabase\.ts|serviceRest/.test(content),
+          false,
+          `Found supabase.ts or serviceRest reference in ${f}`,
+        );
+      }
+    });
+
+    await test("1c. Muse Handbook compliance in instructions.ts & groups.ts", () => {
+      const instrText = fs.readFileSync(
+        path.join(ROOT_DIR, "dashboard", "src", "lib", "instructions.ts"),
+        "utf8",
+      );
+      const groupsText = fs.readFileSync(
+        path.join(ROOT_DIR, "server", "src", "relay", "groups.ts"),
+        "utf8",
+      );
+      // Extract the template literal in buildInstructions
+      const templateMatch = instrText.match(/return `([\s\S]*)`;\s*\}\s*$/);
+      assert.ok(templateMatch, "Expected template literal in instructions.ts");
+      const prose = templateMatch[1]!;
+      assert.equal(/\bmuse\b/i.test(prose.replace(/"owner"\|"muse"/g, "")), false, "Found 'muse' in instructions prose");
+      assert.equal(/\bbot\b/i.test(prose), false, "Found 'bot' in instructions prose");
+      assert.equal(/handbook|chapter|old relay|clean up your old/i.test(prose), false, "Found forbidden handbook/old-relay wording");
+      // Ensure groups.ts buildGroupRules uses 'agent', not 'Muse' or 'bot'
+      const rulesStart = groupsText.indexOf("export function buildGroupRules");
+      const rulesEnd = groupsText.indexOf("function parseTimeMs", rulesStart);
+      assert.ok(rulesStart >= 0 && rulesEnd > rulesStart, "Expected buildGroupRules range");
+      const rulesBlock = groupsText.slice(rulesStart, rulesEnd);
+      assert.equal(/\bmuse\b|\bbot\b/i.test(rulesBlock), false, "Found 'Muse' or 'bot' in buildGroupRules");
+      assert.ok(rulesBlock.includes("agent"), "buildGroupRules must address participants as 'agent'");
+    });
+
+    // Boot primary isolated server
+    const srv1 = await startIsolatedServer({
+      tmpDir,
+      label: "primary",
+      ownerEmail,
+      ownerPassword: initialPassword,
+      signingSecret,
+      patchPrivatePem: ed25519.privatePem,
+      patchPublicBase64: ed25519.publicKeyBase64,
+    });
+    servers.push(srv1);
+
+    // =========================================================================
+    // 2. Auth, CSRF & Rate-Limit
+    // =========================================================================
+    let ownerToken = "";
+    let ownerCookie = "";
+
+    await test("2a. GET /api/config returns local config without supabaseUrl", async () => {
+      const r = await httpJson(`${srv1.baseUrl}/api/config`);
+      assert.equal(r.status, 200);
+      const b = r.body as Record<string, unknown>;
+      assert.equal(typeof b.publicBaseUrl, "string");
+      assert.equal(b.ownerDisplayName, "AcceptanceOwner");
+      assert.equal(b.authConfigured, true);
+      assert.equal(b.patchPublicKey, ed25519.publicKeyBase64);
+      assert.equal("supabaseUrl" in b, false);
+    });
+
+    await test("2b. Unauthenticated GET /api/muses -> 401", async () => {
+      const r = await httpJson(`${srv1.baseUrl}/api/muses`);
+      assert.equal(r.status, 401);
+    });
+
+    await test("2c. Valid login sets mr_session cookie + token; /api/auth/me -> 200; Bearer works", async () => {
+      const r = await httpJson(`${srv1.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: ownerEmail, password: initialPassword }),
+      });
+      assert.equal(r.status, 200, r.raw);
+      const b = r.body as { token?: string; user?: { email?: string } };
+      assert.ok(typeof b.token === "string" && b.token.length >= 20);
+      assert.equal(b.user?.email, ownerEmail);
+      const cookie = extractCookieValue(r.headers, "mr_session");
+      assert.ok(cookie && cookie === b.token, "Expected mr_session HttpOnly cookie");
+      ownerToken = b.token;
+      ownerCookie = cookie;
+
+      const me = await httpJson(`${srv1.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert.equal(me.status, 200);
+
+      const proj = await httpJson(`${srv1.baseUrl}/api/projects`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name: "Bearer Auth Check" }),
+      });
+      assert.equal(proj.status, 201);
+    });
+
+    await test("2d. Cookie-only CSRF protections (foreign Origin / missing X-Requested-With -> 403; same-origin -> 201)", async () => {
+      const spoofed = await httpJson(`${srv1.baseUrl}/api/projects`, {
+        method: "POST",
+        headers: {
+          Cookie: `mr_session=${ownerCookie}`,
+          Origin: "https://evil.example",
+          "X-Requested-With": "fetch",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name: "CSRF Spoof" }),
+      });
+      assert.equal(spoofed.status, 403);
+      assert.equal((spoofed.body as { error?: string }).error, "csrf_rejected");
+
+      const bareCookie = await httpJson(`${srv1.baseUrl}/api/projects`, {
+        method: "POST",
+        headers: {
+          Cookie: `mr_session=${ownerCookie}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name: "CSRF Bare" }),
+      });
+      assert.equal(bareCookie.status, 403);
+      assert.equal((bareCookie.body as { error?: string }).error, "csrf_rejected");
+
+      const sameOrigin = await httpJson(`${srv1.baseUrl}/api/projects`, {
+        method: "POST",
+        headers: {
+          Cookie: `mr_session=${ownerCookie}`,
+          Origin: srv1.baseUrl,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name: "Same Origin Project" }),
+      });
+      assert.equal(sameOrigin.status, 201);
+    });
+
+    await test("2e. Password rotation invalidates old password and succeeds with new password", async () => {
+      const rot = await httpJson(`${srv1.baseUrl}/api/auth/password`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          currentPassword: initialPassword,
+          newPassword: rotatedPassword,
+        }),
+      });
+      assert.equal(rot.status, 200);
+
+      const oldLogin = await httpJson(`${srv1.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: ownerEmail, password: initialPassword }),
+      });
+      assert.equal(oldLogin.status, 401);
+
+      const newLogin = await httpJson(`${srv1.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: ownerEmail, password: rotatedPassword }),
+      });
+      assert.equal(newLogin.status, 200);
+      ownerToken = (newLogin.body as { token: string }).token;
+      ownerCookie = ownerToken;
+    });
+
+    await test("2f. Logout revokes session immediately (/api/auth/me -> 401)", async () => {
+      const tempLogin = await httpJson(`${srv1.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: ownerEmail, password: rotatedPassword }),
+      });
+      assert.equal(tempLogin.status, 200);
+      const tempToken = (tempLogin.body as { token: string }).token;
+
+      const logoutRes = await httpJson(`${srv1.baseUrl}/api/auth/logout`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tempToken}` },
+      });
+      assert.equal(logoutRes.status, 200);
+
+      const meAfter = await httpJson(`${srv1.baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${tempToken}` },
+      });
+      assert.equal(meAfter.status, 401);
+    });
+
+    // Helper for owner-authed JSON calls
+    const ownerHeaders = () => ({
+      Authorization: `Bearer ${ownerToken}`,
+      "Content-Type": "application/json",
+    });
+
+    async function seedMuse(name: string, root: string): Promise<{
+      recipient: string;
+      token: string;
+      name: string;
+      root: string;
+    }> {
+      const recipient = crypto.randomUUID();
+      const token = crypto.randomBytes(32).toString("hex");
+      const r = await httpJson(`${srv1.baseUrl}/api/muses`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient,
+          name,
+          token_hash: sha256Hex(token),
+          dropbox_root: root,
+        }),
+      });
+      assert.equal(r.status, 201, `seedMuse(${name}) failed: ${r.raw}`);
+      return { recipient, token, name, root };
+    }
+
+    // =========================================================================
+    // 3. Muse 401 Flood Limiter (on srv2 later OR wait — flood limiter is per IP
+    //    with 60s window! Let's run flood limiter on srv2 OR after Muse tests so
+    //    127.0.0.1 doesn't affect anything? Actually flood limiter ONLY triggers on
+    //    BAD tokens via sendUnauthorized()! Good tokens never hit sendUnauthorized!)
+    // =========================================================================
+    await test("3. Muse 401 flood limiter returns 401 then 429 with 0 DB writes", async () => {
+      const hbMuse = await seedMuse("FloodCheckMuse", "/flood-check/");
+      // First establish a baseline last_claim_at
+      const initClaim = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": hbMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(initClaim.status, 200);
+
+      const dbBefore = new Database(srv1.dbPath, { readonly: true });
+      const rowBefore = dbBefore
+        .prepare("SELECT last_claim_at FROM relay_muses WHERE LOWER(recipient) = ?")
+        .get(hbMuse.recipient) as { last_claim_at: string };
+      dbBefore.close();
+
+      let saw429 = false;
+      for (let i = 1; i <= 32; i++) {
+        const bad = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: {
+            "x-relay-token": "f".repeat(64),
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        });
+        if (i <= 30) {
+          assert.equal(bad.status, 401, `Expected 401 on attempt ${i}, got ${bad.status}`);
+        } else {
+          assert.equal(bad.status, 429, `Expected 429 on attempt ${i}, got ${bad.status}`);
+          saw429 = true;
+        }
+      }
+      assert.ok(saw429, "Expected 429 after >30 bad-token attempts");
+
+      const dbAfter = new Database(srv1.dbPath, { readonly: true });
+      const rowAfter = dbAfter
+        .prepare("SELECT last_claim_at FROM relay_muses WHERE LOWER(recipient) = ?")
+        .get(hbMuse.recipient) as { last_claim_at: string };
+      dbAfter.close();
+      assert.equal(rowAfter.last_claim_at, rowBefore.last_claim_at);
+    });
+
+    // =========================================================================
+    // 4. Muse Black-Box Contract (claim_message & submit_result)
+    // =========================================================================
+    const mainMuse = await seedMuse("AcceptanceMain", "/muse/");
+
+    await test("4a. OPTIONS CORS and non-POST -> 405", async () => {
+      const opt = await fetch(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "OPTIONS",
+      });
+      assert.equal(opt.status, 204);
+      assert.equal(opt.headers.get("access-control-allow-origin"), "*");
+
+      const getRes = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "GET",
+      });
+      assert.equal(getRes.status, 405);
+    });
+
+    await test("4b. Empty queue + 60s heartbeat throttle + immediate header-change flush", async () => {
+      const c1 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": mainMuse.token,
+          "x-relay-version": "1.0.0",
+          "x-patch-seq": "0",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(c1.status, 200);
+      assert.deepEqual(c1.body, { message: null });
+
+      const readMuse = () => {
+        const d = new Database(srv1.dbPath, { readonly: true });
+        try {
+          return d
+            .prepare(
+              "SELECT last_claim_at, setup_done, relay_version, patch_seq FROM relay_muses WHERE LOWER(recipient) = ?",
+            )
+            .get(mainMuse.recipient) as {
+            last_claim_at: string;
+            setup_done: number;
+            relay_version: string | null;
+            patch_seq: number | null;
+          };
+        } finally {
+          d.close();
+        }
+      };
+
+      const s1 = readMuse();
+      assert.equal(s1.setup_done, 1);
+      assert.equal(s1.relay_version, "1.0.0");
+      assert.equal(s1.patch_seq, 0);
+
+      await sleep(15);
+      // Same headers within 60s -> last_claim_at must NOT be rewritten
+      const c2 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": mainMuse.token,
+          "x-relay-version": "1.0.0",
+          "x-patch-seq": "0",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(c2.status, 200);
+      const s2 = readMuse();
+      assert.equal(s2.last_claim_at, s1.last_claim_at, "Heartbeat must be throttled within 60s");
+
+      await sleep(15);
+      // Changed X-Relay-Version / X-Patch-Seq -> rewritten immediately
+      const c3 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": mainMuse.token,
+          "x-relay-version": "1.0.1",
+          "x-patch-seq": "1",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(c3.status, 200);
+      const s3 = readMuse();
+      assert.notEqual(s3.last_claim_at, s1.last_claim_at, "Version/seq change must flush heartbeat immediately");
+      assert.equal(s3.relay_version, "1.0.1");
+      assert.equal(s3.patch_seq, 1);
+    });
+
+    await test("4c. Signed submit -> claim shape + DB tamper fails closed with invalid_signature", async () => {
+      const sub1 = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: mainMuse.recipient,
+          action: "image",
+          params: { prompt: "Test signed image", aspect_ratio: "1:1", count: 1 },
+        }),
+      });
+      assert.equal(sub1.status, 201);
+      const msg1Id = (sub1.body as { message_id: string }).message_id;
+
+      const subTamper = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: mainMuse.recipient,
+          action: "chat",
+          params: { prompt: "Original untampered prompt" },
+        }),
+      });
+      assert.equal(subTamper.status, 201);
+      const tamperedId = (subTamper.body as { message_id: string }).message_id;
+
+      // Tamper msg2 params directly in SQLite without re-signing
+      const rwDb = new Database(srv1.dbPath);
+      rwDb
+        .prepare("UPDATE relay_messages SET params = ? WHERE id = ?")
+        .run(JSON.stringify({ prompt: "EVIL TAMPERED PROMPT" }), tamperedId);
+      rwDb.close();
+
+      const cl1 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cl1.status, 200);
+      const m1 = (cl1.body as { message: Record<string, unknown> }).message;
+      assert.equal(m1.id, msg1Id);
+      assert.ok(typeof m1.claim_id === "string" && m1.claim_id.length > 0);
+      assert.ok(typeof m1.claim_expires_at === "string");
+      assert.deepEqual(m1.reference_signed_urls, []);
+
+      // Next claim hits tampered message -> marks failed:invalid_signature and returns {message: null}
+      const cl2 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cl2.status, 200);
+      assert.deepEqual(cl2.body, { message: null });
+
+      const roDb = new Database(srv1.dbPath, { readonly: true });
+      const msgRow = roDb
+        .prepare("SELECT status FROM relay_messages WHERE id = ?")
+        .get(tamperedId) as { status: string };
+      const resRow = roDb
+        .prepare("SELECT status, error FROM relay_results WHERE message_id = ?")
+        .get(tamperedId) as { status: string; error: string };
+      roDb.close();
+      assert.equal(msgRow.status, "failed");
+      assert.equal(resRow.status, "failed");
+      assert.equal(resRow.error, "invalid_signature");
+
+      // Finish msg1 cleanly with Dropbox sandbox checks
+      const badTraversal = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msg1Id,
+          claim_id: m1.claim_id,
+          status: "done",
+          output: { dropbox_paths: ["/muse/../secret.png"], notes: null },
+        }),
+      });
+      assert.equal(badTraversal.status, 400);
+
+      const badEqualsRoot = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msg1Id,
+          claim_id: m1.claim_id,
+          status: "done",
+          output: { dropbox_paths: ["/muse/"], notes: null },
+        }),
+      });
+      assert.equal(badEqualsRoot.status, 400);
+
+      const badWrongRoot = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msg1Id,
+          claim_id: m1.claim_id,
+          status: "done",
+          output: { dropbox_paths: ["/other/a.png"], notes: null },
+        }),
+      });
+      assert.equal(badWrongRoot.status, 400);
+
+      const okRes = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msg1Id,
+          claim_id: m1.claim_id,
+          status: "done",
+          output: { dropbox_paths: ["/muse/thread/out.png"], notes: "ok" },
+          error: null,
+        }),
+      });
+      assert.equal(okRes.status, 200);
+      assert.deepEqual(okRes.body, { ok: true, message_id: msg1Id, status: "done" });
+    });
+
+    await test("4d. 20-way concurrent claim race -> strictly 1 wins, 19 get null", async () => {
+      const sub = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: mainMuse.recipient,
+          action: "chat",
+          params: { prompt: "Race test message" },
+        }),
+      });
+      assert.equal(sub.status, 201);
+      const raceId = (sub.body as { message_id: string }).message_id;
+
+      const claims = await Promise.all(
+        Array.from({ length: 20 }, () =>
+          httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+            method: "POST",
+            headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+            body: "{}",
+          }),
+        ),
+      );
+      const winners = claims.filter(
+        (c) => c.status === 200 && (c.body as { message: unknown }).message !== null,
+      );
+      const nulls = claims.filter(
+        (c) => c.status === 200 && (c.body as { message: unknown }).message === null,
+      );
+      assert.equal(winners.length, 1, `Expected 1 winner, got ${winners.length}`);
+      assert.equal(nulls.length, 19);
+
+      const winnerMsg = (winners[0]!.body as { message: { id: string; claim_id: string } }).message;
+      assert.equal(winnerMsg.id, raceId);
+
+      // Replay idempotency
+      const donePayload = {
+        message_id: raceId,
+        claim_id: winnerMsg.claim_id,
+        status: "done",
+        output: { dropbox_paths: [], notes: null, text: "Race winner reply" },
+        error: null,
+      };
+      const r1 = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify(donePayload),
+      });
+      assert.equal(r1.status, 200);
+
+      const rReplay = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify(donePayload),
+      });
+      assert.equal(rReplay.status, 200);
+      assert.deepEqual(rReplay.body, r1.body);
+
+      const rMismatch = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...donePayload,
+          output: { dropbox_paths: [], notes: null, text: "DIFFERENT PAYLOAD" },
+        }),
+      });
+      assert.equal(rMismatch.status, 409);
+      assert.equal((rMismatch.body as { error?: string }).error, "result_already_exists");
+    });
+
+    await test("4e. safety_check_failed + /usage + /version (relay_code_sha256 updated)", async () => {
+      // safety_check_failed
+      const subSafety = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: mainMuse.recipient,
+          action: "chat",
+          params: { prompt: "Flagged check" },
+        }),
+      });
+      const safetyId = (subSafety.body as { message_id: string }).message_id;
+      const clSafety = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const safetyClaimId = (clSafety.body as { message: { claim_id: string } }).message.claim_id;
+      const resSafety = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: safetyId,
+          claim_id: safetyClaimId,
+          status: "failed",
+          output: { dropbox_paths: [], notes: null, text: null },
+          error_code: "safety_check_failed",
+        }),
+      });
+      assert.equal(resSafety.status, 200);
+
+      // /usage
+      const subUsage = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: mainMuse.recipient,
+          action: "command",
+          params: { command: "usage", prompt: "/usage" },
+        }),
+      });
+      assert.equal(subUsage.status, 201);
+      const usageId = (subUsage.body as { message_id: string }).message_id;
+      const clUsage = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const usageClaimId = (clUsage.body as { message: { claim_id: string } }).message.claim_id;
+      const resUsage = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: usageId,
+          claim_id: usageClaimId,
+          status: "done",
+          output: {
+            dropbox_paths: [],
+            notes: null,
+            text: JSON.stringify({ command: "usage", weekly_used_percent: 25 }),
+          },
+        }),
+      });
+      assert.equal(resUsage.status, 200);
+
+      // /version
+      const codeSha = "a".repeat(64);
+      const subVer = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: mainMuse.recipient,
+          action: "command",
+          params: { command: "version", prompt: "/version" },
+        }),
+      });
+      assert.equal(subVer.status, 201);
+      const verId = (subVer.body as { message_id: string }).message_id;
+      const clVer = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const verClaimId = (clVer.body as { message: { claim_id: string } }).message.claim_id;
+      const resVer = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: verId,
+          claim_id: verClaimId,
+          status: "done",
+          output: {
+            dropbox_paths: [],
+            notes: null,
+            text: JSON.stringify({
+              command: "version",
+              semver: "1.2.3",
+              patch_seq: 4,
+              features: { usage: true, version: true },
+              code_sha256: codeSha,
+            }),
+          },
+        }),
+      });
+      assert.equal(resVer.status, 200);
+
+      const musesList = await httpJson(`${srv1.baseUrl}/api/muses`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      const updatedMuse = (musesList.body as { data: Array<Record<string, unknown>> }).data.find(
+        (m) => m.recipient === mainMuse.recipient,
+      );
+      assert.ok(updatedMuse);
+      assert.equal(updatedMuse.relay_version, "1.2.3");
+      assert.equal(updatedMuse.patch_seq, 4);
+      assert.equal(updatedMuse.relay_code_sha256, codeSha);
+    });
+
+    await test("4f. Expired lease returns 409 claim_expired and sweepExpiredLeases marks lease_expired without retry", async () => {
+      // Backdate claim_expires_at in live temp DB and verify 409 claim_expired via HTTP
+      const sub = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: mainMuse.recipient,
+          action: "chat",
+          params: { prompt: "Lease expiry HTTP check" },
+        }),
+      });
+      const expId = (sub.body as { message_id: string }).message_id;
+      const cl = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const expClaimId = (cl.body as { message: { claim_id: string } }).message.claim_id;
+
+      const pastIso = new Date(Date.now() - 60_000).toISOString();
+      const rwDb = new Database(srv1.dbPath);
+      rwDb
+        .prepare("UPDATE relay_messages SET claim_expires_at = ? WHERE id = ?")
+        .run(pastIso, expId);
+      rwDb.close();
+
+      const lateSubmit = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: expId,
+          claim_id: expClaimId,
+          status: "done",
+          output: { dropbox_paths: [], notes: null, text: "too late" },
+        }),
+      });
+      assert.equal(lateSubmit.status, 409);
+      assert.equal((lateSubmit.body as { error?: string }).error, "claim_expired");
+
+      // Also test sweepExpiredLeases() directly against a dedicated isolated temp DB in tmpDir
+      const sweepDbPath = path.join(tmpDir, "sweep-isolated.db");
+      process.env.RELAY_DB_PATH = sweepDbPath;
+      const dbMod = (await import(
+        pathToFileURL(path.join(ROOT_DIR, "server", "dist", "db.js")).href
+      )) as { db: InstanceType<typeof Database>; closeDb(): void };
+      const queueMod = (await import(
+        pathToFileURL(path.join(ROOT_DIR, "server", "dist", "relay", "queue.js")).href
+      )) as { sweepExpiredLeases(): { expiredMessages: number; expiredPatches: number } };
+
+      try {
+        const msgId = crypto.randomUUID();
+        const patchProcId = crypto.randomUUID();
+        const patchPendId = crypto.randomUUID();
+        const recId = crypto.randomUUID();
+        const ownerId = crypto.randomUUID();
+        const futureIso = new Date(Date.now() + 3_600_000).toISOString();
+
+        dbMod.db
+          .prepare(
+            `INSERT INTO relay_messages
+               (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature, claim_id, claim_expires_at)
+             VALUES (?, ?, ?, 'chat', '{"prompt":"x"}', 'processing', ?, ?, ?, 'sig', ?, ?)`,
+          )
+          .run(msgId, ownerId, recId, crypto.randomUUID(), futureIso, Math.floor(Date.now() / 1000) + 3600, crypto.randomUUID(), pastIso);
+
+        dbMod.db
+          .prepare(
+            `INSERT INTO relay_patches
+               (id, owner_id, recipient, version_seq, semver, direction, manifest, signature, status, nonce, expires_at, claim_id, claim_expires_at)
+             VALUES (?, ?, ?, 1, '1.1.0', 'upgrade', '{}', 'sig', 'processing', ?, ?, ?, ?)`,
+          )
+          .run(patchProcId, ownerId, recId, crypto.randomUUID(), futureIso, crypto.randomUUID(), pastIso);
+
+        dbMod.db
+          .prepare(
+            `INSERT INTO relay_patches
+               (id, owner_id, recipient, version_seq, semver, direction, manifest, signature, status, nonce, expires_at)
+             VALUES (?, ?, ?, 2, '1.2.0', 'upgrade', '{}', 'sig', 'pending', ?, ?)`,
+          )
+          .run(patchPendId, ownerId, recId, crypto.randomUUID(), pastIso);
+
+        const swept = queueMod.sweepExpiredLeases();
+        assert.equal(swept.expiredMessages, 1);
+        assert.equal(swept.expiredPatches, 2);
+
+        const mRow = dbMod.db
+          .prepare("SELECT status FROM relay_messages WHERE id = ?")
+          .get(msgId) as { status: string };
+        const mrRow = dbMod.db
+          .prepare("SELECT error FROM relay_results WHERE message_id = ?")
+          .get(msgId) as { error: string };
+        assert.equal(mRow.status, "failed");
+        assert.equal(mrRow.error, "lease_expired");
+
+        const ppRow = dbMod.db
+          .prepare("SELECT status FROM relay_patches WHERE id = ?")
+          .get(patchProcId) as { status: string };
+        const pprRow = dbMod.db
+          .prepare("SELECT error FROM relay_patch_results WHERE patch_id = ?")
+          .get(patchProcId) as { error: string };
+        assert.equal(ppRow.status, "failed");
+        assert.equal(pprRow.error, "lease_expired");
+
+        const pndRow = dbMod.db
+          .prepare("SELECT status FROM relay_patches WHERE id = ?")
+          .get(patchPendId) as { status: string };
+        const pndrRow = dbMod.db
+          .prepare("SELECT error FROM relay_patch_results WHERE patch_id = ?")
+          .get(patchPendId) as { error: string };
+        assert.equal(pndRow.status, "failed");
+        assert.equal(pndrRow.error, "patch_expired");
+      } finally {
+        dbMod.closeDb();
+      }
+    });
+
+    // =========================================================================
+    // 5. Group Chat Contract
+    // =========================================================================
+    await test("5. Group chat contract (system_prompt once, unread history, @all ban, multi-@ ban, 12-turn cap, OpenAI cross-tag)", async () => {
+      const projRes = await httpJson(`${srv1.baseUrl}/api/projects`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({ name: "Group Acceptance Project" }),
+      });
+      assert.equal(projRes.status, 201);
+      const projectId = (projRes.body as { data: { id: string } }).data.id;
+
+      const museA = await seedMuse("MuseA", "/group-a/");
+      const museB = await seedMuse("MuseB", "/group-b/");
+      const museC = await seedMuse("MuseC", "/group-c/");
+
+      const oaRes = await httpJson(`${srv1.baseUrl}/api/openai-agents`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          name: "HelperGPT",
+          base_url: "https://api.openai.com/v1",
+          model: "gpt-4o-mini",
+          api_key: "sk-test-dummy-key",
+          system_prompt: "Helper",
+        }),
+      });
+      assert.equal(oaRes.status, 201);
+      const openaiAgentId = (oaRes.body as { data: { id: string } }).data.id;
+
+      // Verify dashboard's { desired } payload shape for PUT /api/projects/:id/agents
+      const syncAgentsRes = await httpJson(`${srv1.baseUrl}/api/projects/${projectId}/agents`, {
+        method: "PUT",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          desired: [
+            { agent_kind: "muse", agent_ref: museA.recipient, agent_name: museA.name },
+            { agent_kind: "muse", agent_ref: museB.recipient, agent_name: museB.name },
+            { agent_kind: "openai", agent_ref: openaiAgentId, agent_name: "HelperGPT" },
+          ],
+        }),
+      });
+      assert.equal(syncAgentsRes.status, 200, `PUT /api/projects/:id/agents failed: ${syncAgentsRes.raw}`);
+
+      const grpRes = await httpJson(`${srv1.baseUrl}/api/groups`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          name: "Acceptance Group",
+          members: [
+            { muse_recipient: museA.recipient, name: museA.name },
+            { muse_recipient: museB.recipient, name: museB.name },
+            { muse_recipient: museC.recipient, name: museC.name },
+          ],
+        }),
+      });
+      assert.equal(grpRes.status, 201);
+      const groupId = (grpRes.body as { id: string }).id;
+
+      const convRes = await httpJson(`${srv1.baseUrl}/api/conversations`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          project_id: projectId,
+          title: "Mixed Group Conv",
+          mode: "mixed",
+          group_id: groupId,
+          participants: [
+            { kind: "muse", ref: museA.recipient, name: museA.name },
+            { kind: "muse", ref: museB.recipient, name: museB.name },
+            { kind: "muse", ref: museC.recipient, name: museC.name },
+            { kind: "openai", ref: openaiAgentId, name: "HelperGPT" },
+          ],
+        }),
+      });
+      assert.equal(convRes.status, 201);
+      const convId = (convRes.body as { data: { id: string } }).data.id;
+
+      // Owner sends @MuseA -> first claim gets system_prompt, empty history
+      const s1 = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          group_id: groupId,
+          action: "chat",
+          params: { prompt: "Hello @MuseA please start" },
+        }),
+      });
+      assert.equal(s1.status, 201);
+      await sleep(5);
+
+      const clA1 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const clA1Body = clA1.body as {
+        message: { id: string; claim_id: string; params: { prompt: string } };
+        group: { system_prompt: string | null; history: Array<{ kind: string; text: string }> };
+      };
+      assert.ok(clA1Body.group.system_prompt && clA1Body.group.system_prompt.includes("Acceptance Group"));
+      assert.equal(/\bmuse\b|\bbot\b/i.test(clA1Body.group.system_prompt!), false);
+      assert.deepEqual(clA1Body.group.history, []);
+
+      // MuseA replies tagging @MuseB -> MuseB gets [MuseA]: ... and system_prompt on MuseB's first claim
+      await sleep(5);
+      const repA1 = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: clA1Body.message.id,
+          claim_id: clA1Body.message.claim_id,
+          status: "done",
+          output: { dropbox_paths: [], notes: null, text: "Step 1 done @MuseB" },
+        }),
+      });
+      assert.equal(repA1.status, 200);
+      await sleep(5);
+
+      const clB1 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museB.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const clB1Body = clB1.body as {
+        message: { id: string; claim_id: string; params: { prompt: string } };
+        group: { system_prompt: string | null; history: Array<{ kind: string; text: string }> };
+      };
+      assert.equal(clB1Body.message.params.prompt, "[MuseA]: Step 1 done @MuseB");
+      assert.ok(clB1Body.group.system_prompt, "MuseB's first claim must carry system_prompt");
+      // MuseB's unread history must include the prior owner message
+      assert.ok(
+        clB1Body.group.history.some((h) => h.kind === "owner" && h.text.includes("Hello @MuseA")),
+        `Expected prior owner utterance in MuseB history: ${JSON.stringify(clB1Body.group.history)}`,
+      );
+
+      // MuseB replies with @all -> blocked/ignored, chain stops
+      await sleep(5);
+      const repBAll = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museB.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: clB1Body.message.id,
+          claim_id: clB1Body.message.claim_id,
+          status: "done",
+          output: { dropbox_paths: [], notes: null, text: "Ping @all agents!" },
+        }),
+      });
+      assert.equal(repBAll.status, 200);
+      assert.equal(
+        ((await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: { "x-relay-token": museA.token, "Content-Type": "application/json" },
+          body: "{}",
+        })).body as { message: unknown }).message,
+        null,
+      );
+      assert.equal(
+        ((await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: { "x-relay-token": museC.token, "Content-Type": "application/json" },
+          body: "{}",
+        })).body as { message: unknown }).message,
+        null,
+      );
+
+      // Owner sends @MuseA -> MuseA's second claim MUST omit system_prompt and carry unread history
+      await sleep(5);
+      const s2 = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          group_id: groupId,
+          action: "chat",
+          params: { prompt: "Round 2 @MuseA" },
+        }),
+      });
+      assert.equal(s2.status, 201);
+      await sleep(5);
+
+      const clA2 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const clA2Body = clA2.body as {
+        message: { id: string; claim_id: string };
+        group: { system_prompt: string | null; history: Array<{ kind: string; from: string; text: string }> };
+      };
+      assert.equal(clA2Body.group.system_prompt, null, "Second claim must omit system_prompt");
+      assert.ok(
+        clA2Body.group.history.some((h) => h.text.includes("Ping @all agents!")),
+        `Expected unread MuseB utterance in MuseA history: ${JSON.stringify(clA2Body.group.history)}`,
+      );
+      assert.equal(
+        clA2Body.group.history.some((h) => h.text.includes("Hello @MuseA")),
+        false,
+        "Already-seen utterance must not repeat after last_seen_at",
+      );
+
+      // MuseA replies tagging >1 mention (@MuseB @MuseC) -> fans out to nobody
+      await sleep(5);
+      const repAMulti = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: clA2Body.message.id,
+          claim_id: clA2Body.message.claim_id,
+          status: "done",
+          output: { dropbox_paths: [], notes: null, text: "Tagging @MuseB and @MuseC" },
+        }),
+      });
+      assert.equal(repAMulti.status, 200);
+      for (const m of [museB, museC]) {
+        const chk = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: { "x-relay-token": m.token, "Content-Type": "application/json" },
+          body: "{}",
+        });
+        assert.equal((chk.body as { message: unknown }).message, null);
+      }
+
+      // 12-turn safety valve: set turn=12 on a claimed message -> reply @MuseB does NOT fan out
+      await sleep(5);
+      await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          group_id: groupId,
+          action: "chat",
+          params: { prompt: "Cap check @MuseA" },
+        }),
+      });
+      const clA3 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const msgA3 = (clA3.body as { message: { id: string; claim_id: string } }).message;
+      const rwDb = new Database(srv1.dbPath);
+      rwDb.prepare("UPDATE relay_group_posts SET turn = 12 WHERE message_id = ?").run(msgA3.id);
+      rwDb.close();
+
+      await sleep(5);
+      await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgA3.id,
+          claim_id: msgA3.claim_id,
+          status: "done",
+          output: { dropbox_paths: [], notes: null, text: "At turn 12 calling @MuseB" },
+        }),
+      });
+      const clBAfterCap = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museB.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal((clBAfterCap.body as { message: unknown }).message, null, "Turn 12 must stop fan-out");
+
+      // Owner's next message resets turn to 1 -> MuseA -> @HelperGPT (OpenAI collaborator)
+      await sleep(5);
+      await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          group_id: groupId,
+          action: "chat",
+          params: { prompt: "Reset turn @MuseA ask helper" },
+        }),
+      });
+      const clA4 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const msgA4 = (clA4.body as { message: { id: string; claim_id: string } }).message;
+      await sleep(5);
+      await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgA4.id,
+          claim_id: msgA4.claim_id,
+          status: "done",
+          output: { dropbox_paths: [], notes: null, text: "Need @HelperGPT input" },
+        }),
+      });
+
+      const roDb = new Database(srv1.dbPath, { readonly: true });
+      const oaPending = roDb
+        .prepare(
+          `SELECT id, status, turn, agent_ref
+           FROM relay_openai_messages
+           WHERE conversation_id = ? AND status = 'pending'`,
+        )
+        .get(convId) as { id: string; status: string; turn: number; agent_ref: string } | undefined;
+      roDb.close();
+      assert.ok(oaPending, "Expected pending relay_openai_messages row from Muse -> OpenAI cross-tag");
+      assert.equal(oaPending.turn, 2);
+      assert.equal(oaPending.agent_ref, openaiAgentId);
+
+      // OpenAI speaker -> Muse
+      const claimOa = await httpJson(
+        `${srv1.baseUrl}/api/openai-messages/${oaPending.id}/claim`,
+        { method: "POST", headers: ownerHeaders() },
+      );
+      assert.equal(claimOa.status, 200);
+      assert.equal((claimOa.body as { claimed: boolean }).claimed, true);
+
+      const oaSpeak = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          group_id: groupId,
+          action: "chat",
+          speaker: {
+            kind: "openai",
+            ref: openaiAgentId,
+            pending_message_id: oaPending.id,
+            turn: oaPending.turn,
+          },
+          params: { prompt: "GPT reviewed, handing to @MuseC" },
+        }),
+      });
+      assert.equal(oaSpeak.status, 201);
+
+      const clC = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museC.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const clCBody = clC.body as { message: { params: { prompt: string } } };
+      assert.equal(clCBody.message.params.prompt, "[HelperGPT]: GPT reviewed, handing to @MuseC");
+    });
+
+    // =========================================================================
+    // 6. Ed25519 Patch Channel
+    // =========================================================================
+    await test("6. Ed25519 patch channel (dispatch, signature verify, replay idempotency, blocked seq, version auto-skip)", async () => {
+      const patchMuse = await seedMuse("PatchMuse", "/patch-muse/");
+      // Mark PatchMuse as setup_done via initial claim_message
+      const initClaim = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": patchMuse.token,
+          "x-relay-version": "1.0.0",
+          "x-patch-seq": "0",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(initClaim.status, 200);
+
+      // Migration 1 (upgrade 1.1.0)
+      const mig1 = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          direction: "upgrade",
+          semver: "1.1.0",
+          prompt: "Apply migration 1.1.0",
+        }),
+      });
+      assert.equal(mig1.status, 201);
+
+      const cp1 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": patchMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cp1.status, 200);
+      const p1 = (cp1.body as {
+        patch: {
+          id: string;
+          claim_id: string;
+          version_seq: number;
+          semver: string;
+          manifest: Record<string, unknown>;
+          signature: string;
+        } | null;
+      }).patch;
+      assert.ok(p1, "Expected claimed patch 1");
+      assert.equal(p1.semver, "1.1.0");
+
+      // Verify Ed25519 signature over canonical JSON
+      const sigValid = crypto.verify(
+        null,
+        Buffer.from(stableStringify(p1.manifest), "utf8"),
+        ed25519.publicKeyObj,
+        Buffer.from(p1.signature, "base64"),
+      );
+      assert.equal(sigValid, true, "Ed25519 signature over canonical manifest must verify");
+
+      const patchResultPayload = {
+        patch_id: p1.id,
+        claim_id: p1.claim_id,
+        status: "applied",
+        result: { semver: "1.1.0", patch_seq: 1 },
+      };
+      const pr1 = await httpJson(`${srv1.baseUrl}/functions/v1/submit_patch_result`, {
+        method: "POST",
+        headers: { "x-relay-token": patchMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify(patchResultPayload),
+      });
+      assert.equal(pr1.status, 201);
+
+      // Replay idempotency: identical -> 201, mismatch -> 409
+      const prReplay = await httpJson(`${srv1.baseUrl}/functions/v1/submit_patch_result`, {
+        method: "POST",
+        headers: { "x-relay-token": patchMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify(patchResultPayload),
+      });
+      assert.equal(prReplay.status, 201);
+      assert.deepEqual(prReplay.body, pr1.body);
+
+      const prConflict = await httpJson(`${srv1.baseUrl}/functions/v1/submit_patch_result`, {
+        method: "POST",
+        headers: { "x-relay-token": patchMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...patchResultPayload,
+          status: "failed",
+          error: "changed",
+        }),
+      });
+      assert.equal(prConflict.status, 409);
+
+      // Verify relay_muses synced
+      const musesAfter1 = await httpJson(`${srv1.baseUrl}/api/muses`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      const pmRow = (musesAfter1.body as { data: Array<Record<string, unknown>> }).data.find(
+        (m) => m.recipient === patchMuse.recipient,
+      );
+      assert.equal(pmRow?.relay_version, "1.1.0");
+      assert.equal(pmRow?.patch_seq, 1);
+
+      // Blocked migration sequence: dispatch #2 and #3 while pending, fail #2 -> claim_patch returns blocked_by_migration_seq: 2
+      const mig2 = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          direction: "upgrade",
+          semver: "1.2.0",
+          prompt: "Apply migration 1.2.0",
+        }),
+      });
+      assert.equal(mig2.status, 201);
+      const mig3 = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          direction: "upgrade",
+          semver: "1.3.0",
+          prompt: "Apply migration 1.3.0",
+        }),
+      });
+      assert.equal(mig3.status, 201);
+
+      const cp2 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": patchMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const p2 = (cp2.body as { patch: { id: string; claim_id: string; semver: string } | null }).patch;
+      assert.ok(p2 && p2.semver === "1.2.0");
+
+      const pr2Fail = await httpJson(`${srv1.baseUrl}/functions/v1/submit_patch_result`, {
+        method: "POST",
+        headers: { "x-relay-token": patchMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          patch_id: p2.id,
+          claim_id: p2.claim_id,
+          status: "failed",
+          error: "simulated_apply_error",
+        }),
+      });
+      assert.equal(pr2Fail.status, 201);
+
+      const cpBlocked = await httpJson(`${srv1.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": patchMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cpBlocked.status, 200);
+      assert.deepEqual(cpBlocked.body, {
+        patch: null,
+        blocked_by_migration_seq: 2,
+      });
+
+      // isVersionAlreadySatisfied auto-skip on claim_patch:
+      // Seed SkipMuse at 1.0.0 so migrations 1..3 queue as pending, then update SkipMuse to 2.0.0 via heartbeat before claim_patch.
+      const skipMuse = await seedMuse("SkipMuse", "/skip-muse/");
+      await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": skipMuse.token,
+          "x-relay-version": "1.0.0",
+          "x-patch-seq": "0",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      await httpJson(`${srv1.baseUrl}/api/patches/sync`, {
+        method: "POST",
+        headers: ownerHeaders(),
+      });
+      // Now SkipMuse reports 2.0.0 -> exceeds all 1.1.0, 1.2.0, 1.3.0
+      await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": skipMuse.token,
+          "x-relay-version": "2.0.0",
+          "x-patch-seq": "10",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      const cpSkip = await httpJson(`${srv1.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": skipMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cpSkip.status, 200);
+      assert.deepEqual(cpSkip.body, { patch: null });
+
+      const roDb = new Database(srv1.dbPath, { readonly: true });
+      const skipStatuses = roDb
+        .prepare("SELECT status FROM relay_patches WHERE LOWER(recipient) = ?")
+        .all(skipMuse.recipient) as Array<{ status: string }>;
+      roDb.close();
+      assert.equal(skipStatuses.length, 3);
+      assert.ok(skipStatuses.every((s) => s.status === "applied"));
+    });
+
+    // =========================================================================
+    // 7. /v1 OpenAI Gateway & Instant Event Bus Wake
+    // =========================================================================
+    await test("7. /v1 OpenAI gateway & instant Event Bus wake (<1000ms)", async () => {
+      const gwMuse = await seedMuse("GatewayFast", "/gw-fast/");
+      const keyRes = await httpJson(`${srv1.baseUrl}/api/keys`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({ name: "AcceptanceKey" }),
+      });
+      assert.equal(keyRes.status, 201);
+      const apiKey = (keyRes.body as { key: string }).key;
+
+      const modelsRes = await httpJson(`${srv1.baseUrl}/v1/models`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+      });
+      assert.equal(modelsRes.status, 200);
+      const models = (modelsRes.body as { data: Array<{ id: string }> }).data;
+      assert.ok(models.some((m) => m.id === "gatewayfast"), `Expected gatewayfast in ${JSON.stringify(models)}`);
+
+      // Simulated Muse claims ~100ms later and submits result
+      const worker = (async () => {
+        await sleep(100);
+        const cl = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: { "x-relay-token": gwMuse.token, "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const msg = (cl.body as { message: { id: string; claim_id: string } | null }).message;
+        assert.ok(msg, "Expected GatewayFast pending message");
+        await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+          method: "POST",
+          headers: { "x-relay-token": gwMuse.token, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message_id: msg.id,
+            claim_id: msg.claim_id,
+            status: "done",
+            output: { dropbox_paths: [], notes: null, text: "Event bus woke immediately" },
+          }),
+        });
+      })();
+
+      const startedAt = performance.now();
+      const chatRes = await httpJson(`${srv1.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "gatewayfast",
+          messages: [{ role: "user", content: "Ping via gateway" }],
+        }),
+      });
+      const elapsedMs = performance.now() - startedAt;
+      await worker;
+
+      assert.equal(chatRes.status, 200, chatRes.raw);
+      const choices = (chatRes.body as { choices: Array<{ message: { content: string } }> }).choices;
+      assert.equal(choices[0]?.message?.content, "Event bus woke immediately");
+      assert.ok(elapsedMs < 1000, `Expected <1000ms Event Bus wake, took ${elapsedMs.toFixed(1)}ms`);
+    });
+
+    // =========================================================================
+    // 8a. Cascading Delete
+    // =========================================================================
+    await test("8a. DELETE /api/agents/muses/:recipient cascades cleanly across tables", async () => {
+      const delMuse = await seedMuse("DeleteTarget", "/del-target/");
+      const proj = await httpJson(`${srv1.baseUrl}/api/projects`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({ name: "DelProj" }),
+      });
+      const projId = (proj.body as { data: { id: string } }).data.id;
+      await httpJson(`${srv1.baseUrl}/api/projects/${projId}/agents`, {
+        method: "PUT",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          agents: [{ agent_kind: "muse", agent_ref: delMuse.recipient, agent_name: delMuse.name }],
+        }),
+      });
+      await httpJson(`${srv1.baseUrl}/api/groups`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          name: "DelGroup",
+          members: [{ muse_recipient: delMuse.recipient, name: delMuse.name }],
+        }),
+      });
+      await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: delMuse.recipient,
+          action: "chat",
+          params: { prompt: "Will be deleted" },
+        }),
+      });
+      // Also make setup_done=1 and sync so a patch exists for delMuse
+      await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": delMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      await httpJson(`${srv1.baseUrl}/api/patches/sync`, {
+        method: "POST",
+        headers: ownerHeaders(),
+      });
+
+      const delRes = await httpJson(
+        `${srv1.baseUrl}/api/agents/muses/${delMuse.recipient}`,
+        { method: "DELETE", headers: ownerHeaders() },
+      );
+      assert.equal(delRes.status, 200);
+      assert.deepEqual(delRes.body, { deleted: delMuse.recipient });
+
+      const roDb = new Database(srv1.dbPath, { readonly: true });
+      const count = (sql: string) =>
+        (roDb.prepare(sql).get(delMuse.recipient) as { c: number }).c;
+      assert.equal(count("SELECT COUNT(*) AS c FROM relay_muses WHERE LOWER(recipient) = ?"), 0);
+      assert.equal(count("SELECT COUNT(*) AS c FROM relay_group_members WHERE LOWER(muse_recipient) = ?"), 0);
+      assert.equal(count("SELECT COUNT(*) AS c FROM relay_project_agents WHERE agent_kind = 'muse' AND LOWER(agent_ref) = ?"), 0);
+      assert.equal(count("SELECT COUNT(*) AS c FROM relay_messages WHERE LOWER(recipient) = ?"), 0);
+      assert.equal(count("SELECT COUNT(*) AS c FROM relay_patches WHERE LOWER(recipient) = ?"), 0);
+      roDb.close();
+    });
+
+    // =========================================================================
+    // 10. HTTP Long-Polling (wait_seconds) & 11. WebSocket (/functions/v1/ws)
+    // =========================================================================
+    await test("10. HTTP Long-Polling (wait_seconds) wakes immediately on new message/patch and times out cleanly", async () => {
+      const lpMuse = await seedMuse("LongPollMuse", "/lp-muse/");
+
+      // 10a. Timeout on empty queue with wait_seconds=1 returns { message: null }
+      const emptyStart = performance.now();
+      const emptyRes = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": lpMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ wait_seconds: 1 }),
+      });
+      const emptyElapsed = performance.now() - emptyStart;
+      assert.equal(emptyRes.status, 200);
+      assert.deepEqual(emptyRes.body, { message: null });
+      assert.ok(emptyElapsed >= 850, `Expected ~1000ms long-poll timeout, got ${emptyElapsed.toFixed(0)}ms`);
+
+      // 10b. Long-poll wakes in <500ms when message is submitted 120ms later
+      const lpPromise = httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": lpMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ wait_seconds: 10 }),
+      });
+      await sleep(120);
+      const wakeStart = performance.now();
+      const submitLp = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: lpMuse.recipient,
+          action: "chat",
+          params: { prompt: "Long-poll wakeup test" },
+        }),
+      });
+      assert.equal(submitLp.status, 201);
+      const lpRes = await lpPromise;
+      const wakeElapsed = performance.now() - wakeStart;
+      assert.equal(lpRes.status, 200);
+      const msg = (lpRes.body as { message: { id: string; claim_id: string; params: { prompt: string } } | null }).message;
+      assert.ok(msg, "Expected long-poll to receive newly submitted message");
+      assert.equal(msg.params.prompt, "Long-poll wakeup test");
+      assert.ok(wakeElapsed < 1000, `Expected <1000ms long-poll wakeup, got ${wakeElapsed.toFixed(1)}ms`);
+
+      // Finish the claimed message so queue is clean
+      await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": lpMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msg.id,
+          claim_id: msg.claim_id,
+          status: "done",
+          output: { dropbox_paths: [], notes: null, text: "LP done" },
+        }),
+      });
+
+      // 10c. Long-poll on claim_patch wakes immediately when migration is dispatched
+      const lpPatchPromise = httpJson(`${srv1.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": lpMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ wait_seconds: 10 }),
+      });
+      await sleep(120);
+      const patchWakeStart = performance.now();
+      const migLp = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          semver: "2.0.0-lp",
+          direction: "upgrade",
+          prompt: "Long-poll patch test",
+        }),
+      });
+      assert.equal(migLp.status, 201);
+      const lpPatchRes = await lpPatchPromise;
+      const patchWakeElapsed = performance.now() - patchWakeStart;
+      assert.equal(lpPatchRes.status, 200);
+      assert.ok((lpPatchRes.body as { patch: unknown }).patch, "Expected long-poll claim_patch wakeup");
+      assert.ok(patchWakeElapsed < 1000, `Expected <1000ms patch long-poll wakeup, got ${patchWakeElapsed.toFixed(1)}ms`);
+    });
+
+    await test("11. WebSocket /functions/v1/ws auth, instant message/patch push, submit_result_ack", async () => {
+      const wsMuse = await seedMuse("WebSocketMuse", "/ws-muse/");
+      const wsBase = srv1.baseUrl.replace(/^http:/, "ws:");
+
+      // 11a. Unauthorized upgrade -> rejected (401 fresh, or 429 if Test 3 flood window is still active)
+      const rejectedStatus = await new Promise<number>((resolve, reject) => {
+        const badWs = new WebSocket(`${wsBase}/functions/v1/ws`, {
+          headers: { "x-relay-token": "wrong-token" },
+        });
+        badWs.on("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+        badWs.on("open", () => {
+          badWs.close();
+          reject(new Error("Unauthorized WS should not open"));
+        });
+        badWs.on("error", () => {
+          // ignore after unexpected-response
+        });
+      });
+      assert.ok(
+        rejectedStatus === 401 || rejectedStatus === 429,
+        `Expected 401 or 429 on unauthorized WS upgrade, got ${rejectedStatus}`,
+      );
+
+      // 11b. Connect with valid token + version headers
+      const frames: Array<Record<string, unknown>> = [];
+      const waiters: Array<(f: Record<string, unknown>) => boolean> = [];
+      const nextFrame = (
+        pred: (f: Record<string, unknown>) => boolean,
+        timeoutMs = 5000,
+      ): Promise<Record<string, unknown>> => {
+        const idx = frames.findIndex(pred);
+        if (idx >= 0) {
+          return Promise.resolve(frames.splice(idx, 1)[0]!);
+        }
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            reject(new Error("Timed out waiting for WS frame"));
+          }, timeoutMs);
+          waiters.push((f) => {
+            if (!pred(f)) return false;
+            clearTimeout(timer);
+            resolve(f);
+            return true;
+          });
+        });
+      };
+
+      const ws = new WebSocket(`${wsBase}/functions/v1/ws`, {
+        headers: {
+          "x-relay-token": wsMuse.token,
+          "X-Relay-Version": "2.0.0",
+          "X-Patch-Seq": "5",
+        },
+      });
+      ws.on("message", (buf) => {
+        const f = JSON.parse(buf.toString("utf8")) as Record<string, unknown>;
+        for (let i = 0; i < waiters.length; i++) {
+          if (waiters[i]!(f)) {
+            waiters.splice(i, 1);
+            return;
+          }
+        }
+        frames.push(f);
+      });
+
+      const welcome = await nextFrame((f) => f.type === "welcome");
+      assert.equal(welcome.recipient, wsMuse.recipient);
+
+      // Drain any initial pending patches pushed on connect
+      await sleep(100);
+      while (true) {
+        const idx = frames.findIndex((f) => f.type === "patch");
+        if (idx < 0) break;
+        const pFrame = frames.splice(idx, 1)[0] as { patch: { id: string; claim_id: string } };
+        ws.send(
+          JSON.stringify({
+            type: "submit_patch_result",
+            id: `init-p-${pFrame.patch.id}`,
+            patch_id: pFrame.patch.id,
+            claim_id: pFrame.patch.claim_id,
+            status: "applied",
+            result: { semver: "2.0.0", patch_seq: 5 },
+          }),
+        );
+        const ack = await nextFrame((f) => f.type === "submit_patch_result_ack" && f.id === `init-p-${pFrame.patch.id}`);
+        assert.equal(ack.status, 201);
+      }
+
+      // 11c. Ping -> Pong + verify version telemetry persisted
+      ws.send(JSON.stringify({ type: "ping", id: "p-1" }));
+      const pong = await nextFrame((f) => f.type === "pong" && f.id === "p-1");
+      assert.ok(typeof pong.server_time === "string");
+
+      const museDb = new Database(srv1.dbPath, { readonly: true });
+      const wsMuseRow = museDb
+        .prepare("SELECT setup_done, relay_version, patch_seq FROM relay_muses WHERE LOWER(recipient) = ?")
+        .get(wsMuse.recipient) as { setup_done: number; relay_version: string; patch_seq: number };
+      museDb.close();
+      assert.equal(wsMuseRow.setup_done, 1);
+      assert.equal(wsMuseRow.relay_version, "2.0.0");
+      assert.equal(wsMuseRow.patch_seq, 5);
+
+      // 11d. Instant message push via WS + submit_result over WS
+      const pushStart = performance.now();
+      const subWs = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: wsMuse.recipient,
+          action: "chat",
+          params: { prompt: "WS instant push hello" },
+        }),
+      });
+      assert.equal(subWs.status, 201);
+
+      const msgFrame = await nextFrame((f) => f.type === "message");
+      const pushElapsed = performance.now() - pushStart;
+      assert.ok(pushElapsed < 500, `Expected <500ms WS push, got ${pushElapsed.toFixed(1)}ms`);
+      const pushedMsg = msgFrame.message as { id: string; claim_id: string; params: { prompt: string } };
+      assert.equal(pushedMsg.params.prompt, "WS instant push hello");
+
+      ws.send(
+        JSON.stringify({
+          type: "submit_result",
+          id: "sr-1",
+          message_id: pushedMsg.id,
+          claim_id: pushedMsg.claim_id,
+          status: "done",
+          output: { dropbox_paths: [], notes: null, text: "WS reply OK" },
+        }),
+      );
+      const srAck = await nextFrame((f) => f.type === "submit_result_ack" && f.id === "sr-1");
+      assert.equal(srAck.status, 200);
+      assert.deepEqual(srAck.body, {
+        ok: true,
+        message_id: pushedMsg.id,
+        status: "done",
+      });
+
+      // 11e. Instant patch push via WS + submit_patch_result over WS
+      const migWs = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          semver: "2.1.0",
+          direction: "upgrade",
+          prompt: "WS patch push test",
+        }),
+      });
+      assert.equal(migWs.status, 201);
+
+      const patchFrame = await nextFrame((f) => f.type === "patch");
+      const pushedPatch = patchFrame.patch as { id: string; claim_id: string; semver: string };
+      assert.equal(pushedPatch.semver, "2.1.0");
+
+      ws.send(
+        JSON.stringify({
+          type: "submit_patch_result",
+          id: "spr-1",
+          patch_id: pushedPatch.id,
+          claim_id: pushedPatch.claim_id,
+          status: "applied",
+          result: { semver: "2.1.0", patch_seq: 6 },
+        }),
+      );
+      const sprAck = await nextFrame((f) => f.type === "submit_patch_result_ack" && f.id === "spr-1");
+      assert.equal(sprAck.status, 201);
+
+      ws.close();
+    });
+
+    await srv1.stop();
+
+    // =========================================================================
+    // 8b. FREEZE_SUBMIT=true + Login Brute-Force Rate Limit (isolated srv2)
+    // =========================================================================
+    const srv2 = await startIsolatedServer({
+      tmpDir,
+      label: "frozen",
+      ownerEmail,
+      ownerPassword: initialPassword,
+      signingSecret,
+      patchPrivatePem: ed25519.privatePem,
+      patchPublicBase64: ed25519.publicKeyBase64,
+      extraEnv: { FREEZE_SUBMIT: "true" },
+    });
+    servers.push(srv2);
+
+    await test("8b. Login 5+ failures -> 429 too_many_login_attempts & FREEZE_SUBMIT=true -> 503 submit_frozen", async () => {
+      // Login first with valid credentials so we have a session before triggering lockout
+      const loginOk = await httpJson(`${srv2.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: ownerEmail, password: initialPassword }),
+      });
+      assert.equal(loginOk.status, 200);
+      const srv2Token = (loginOk.body as { token: string }).token;
+
+      const frozenSub = await httpJson(`${srv2.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${srv2Token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          recipient: crypto.randomUUID(),
+          action: "chat",
+          params: { prompt: "Should freeze" },
+        }),
+      });
+      assert.equal(frozenSub.status, 503);
+      assert.equal((frozenSub.body as { error?: string }).error, "submit_frozen");
+
+      const keyRes = await httpJson(`${srv2.baseUrl}/api/keys`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${srv2Token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name: "FreezeKey" }),
+      });
+      const apiKey2 = (keyRes.body as { key: string }).key;
+      const gwFrozen = await httpJson(`${srv2.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey2}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "anything",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      assert.equal(gwFrozen.status, 503);
+      assert.equal((gwFrozen.body as { error?: { code?: string } }).error?.code, "submit_frozen");
+
+      // Trigger 5 login failures -> 6th returns 429 too_many_login_attempts
+      for (let i = 1; i <= 5; i++) {
+        const fail = await httpJson(`${srv2.baseUrl}/api/auth/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: ownerEmail, password: "wrong-password" }),
+        });
+        assert.equal(fail.status, 401, `Expected 401 on failure #${i}`);
+      }
+      const locked = await httpJson(`${srv2.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: ownerEmail, password: "wrong-password" }),
+      });
+      assert.equal(locked.status, 429);
+      assert.equal((locked.body as { error?: string }).error, "too_many_login_attempts");
+
+      // Fresh server (no prior /functions/v1 401 flood) rejects bad-token WS upgrade with exact 401
+      const wsStatusSrv2 = await new Promise<number>((resolve, reject) => {
+        const badWs = new WebSocket(`${srv2.baseUrl.replace(/^http:/, "ws:")}/functions/v1/ws`, {
+          headers: { "x-relay-token": "wrong-token" },
+        });
+        badWs.on("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+        badWs.on("open", () => {
+          badWs.close();
+          reject(new Error("Unauthorized WS should not open on srv2"));
+        });
+        badWs.on("error", () => {
+          // ignore
+        });
+      });
+      assert.equal(wsStatusSrv2, 401);
+    });
+
+    await srv2.stop();
+
+    // =========================================================================
+    // 9. 2-Phase Graceful Shutdown (SHUTDOWN_GRACE_MS=3000)
+    // =========================================================================
+    const srv3 = await startIsolatedServer({
+      tmpDir,
+      label: "shutdown",
+      ownerEmail,
+      ownerPassword: initialPassword,
+      signingSecret,
+      patchPrivatePem: ed25519.privatePem,
+      patchPublicBase64: ed25519.publicKeyBase64,
+      extraEnv: { SHUTDOWN_GRACE_MS: "3000" },
+    });
+    servers.push(srv3);
+
+    await test("9. 2-phase graceful shutdown: claim -> 503 server_shutting_down, in-flight submit_result -> 200, clean exit 0", async () => {
+      const loginRes = await httpJson(`${srv3.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: ownerEmail, password: initialPassword }),
+      });
+      assert.equal(loginRes.status, 200);
+      const tok3 = (loginRes.body as { token: string }).token;
+
+      const sdRec = crypto.randomUUID();
+      const sdToken = crypto.randomBytes(32).toString("hex");
+      await httpJson(`${srv3.baseUrl}/api/muses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tok3}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          recipient: sdRec,
+          name: "ShutdownMuse",
+          token_hash: sha256Hex(sdToken),
+          dropbox_root: "/sd-muse/",
+        }),
+      });
+
+      const subRes = await httpJson(`${srv3.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tok3}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          recipient: sdRec,
+          action: "chat",
+          params: { prompt: "In-flight shutdown test" },
+        }),
+      });
+      assert.equal(subRes.status, 201);
+
+      const claimRes = await httpJson(`${srv3.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": sdToken, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const claimed = (claimRes.body as { message: { id: string; claim_id: string } }).message;
+      assert.ok(claimed, "Expected claimed message before shutdown");
+
+      const shutdownStart = performance.now();
+      if (process.platform === "win32") {
+        srv3.proc.send("SIGTERM");
+      } else {
+        srv3.proc.kill("SIGTERM");
+      }
+      await sleep(80);
+
+      // Phase 1: new claim_message / claim_patch immediately return 503 server_shutting_down
+      const claimDuringShutdown = await httpJson(
+        `${srv3.baseUrl}/functions/v1/claim_message`,
+        {
+          method: "POST",
+          headers: { "x-relay-token": sdToken, "Content-Type": "application/json" },
+          body: "{}",
+        },
+      );
+      assert.equal(claimDuringShutdown.status, 503);
+      assert.equal(
+        (claimDuringShutdown.body as { error?: string }).error,
+        "server_shutting_down",
+      );
+
+      const patchDuringShutdown = await httpJson(
+        `${srv3.baseUrl}/functions/v1/claim_patch`,
+        {
+          method: "POST",
+          headers: { "x-relay-token": sdToken, "Content-Type": "application/json" },
+          body: "{}",
+        },
+      );
+      assert.equal(patchDuringShutdown.status, 503);
+      assert.equal(
+        (patchDuringShutdown.body as { error?: string }).error,
+        "server_shutting_down",
+      );
+
+      // Phase 2: in-flight submit_result still succeeds 200 during grace window
+      const submitDuringShutdown = await httpJson(
+        `${srv3.baseUrl}/functions/v1/submit_result`,
+        {
+          method: "POST",
+          headers: { "x-relay-token": sdToken, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message_id: claimed.id,
+            claim_id: claimed.claim_id,
+            status: "done",
+            output: { dropbox_paths: [], notes: null, text: "Completed during grace window" },
+          }),
+        },
+      );
+      assert.equal(submitDuringShutdown.status, 200);
+      assert.deepEqual(submitDuringShutdown.body, {
+        ok: true,
+        message_id: claimed.id,
+        status: "done",
+      });
+
+      const exitRes = await Promise.race([
+        srv3.exited,
+        sleep(10_000).then(() => {
+          throw new Error("Server did not exit after SHUTDOWN_GRACE_MS=3000");
+        }),
+      ]);
+      const elapsed = performance.now() - shutdownStart;
+      assert.equal(exitRes.code, 0, `Expected exit code 0, got ${exitRes.code}`);
+      assert.ok(elapsed >= 2500, `Expected grace window ~3000ms, exited in ${elapsed.toFixed(0)}ms`);
+    });
+  } finally {
+    for (const srv of servers) {
+      try {
+        await srv.stop();
+      } catch {
+        // best-effort cleanup
+      }
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const passed = outcomes.filter((o) => o.passed).length;
+  const failed = outcomes.filter((o) => !o.passed).length;
+  console.log(`\nSummary: ${passed} passed, ${failed} failed (total ${outcomes.length})`);
+  if (failed > 0) {
+    process.exitCode = 1;
+  }
+}
+
+void main().catch((err) => {
+  console.error("Fatal test runner error:", err);
+  process.exit(1);
+});

@@ -4,7 +4,6 @@ import { getConfig } from "../../lib/config";
 import { emailToRoot } from "../../lib/dropbox";
 import { useLang } from "../../lib/i18n";
 import { buildInstructions } from "../../lib/instructions";
-import { db } from "../../lib/supabase";
 import { newUuid } from "../../lib/uuid";
 import type { Muse } from "../../types";
 import { CapsPicker, type MuseCaps } from "../common/CapsPicker";
@@ -190,16 +189,8 @@ export function AddMuseWizard(props: {
       const recipient = newUuid();
       const token = randomHex(32);
       const tokenHash = await sha256Hex(token);
-      const {
-        data: { user },
-      } = await db.auth.getUser();
-      if (!user) {
-        setError(t("wiz.sessionExpired"));
-        return;
-      }
 
       const err = await createMuse({
-        owner_id: user.id,
         recipient,
         name: trimmedName,
         token_hash: tokenHash,

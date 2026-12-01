@@ -1,6 +1,6 @@
 // Fixture data for the dev-only QA mock harness (see MockApp.tsx). Plain
 // objects shaped like the domain/API types so QA can exercise every view
-// without a Supabase project or a server. Never imported by production code.
+// without a running backend. Never imported by production code.
 import type { ApiKeyRow, UsageReport, UsageSummary, RelayUsageSummary } from "../lib/api";
 import type {
   Conversation,
@@ -13,7 +13,7 @@ import type {
   RelayResult,
 } from "../types";
 
-export const MOCK_SUPABASE_URL = "https://mock-relay.supabase.co";
+export const MOCK_PUBLIC_BASE_URL = "https://mock-relay.local";
 export const MOCK_OWNER_EMAIL = "qa@muse.local";
 
 const NOW = Date.now();

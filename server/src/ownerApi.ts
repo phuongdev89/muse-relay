@@ -1,0 +1,1973 @@
+import { randomUUID } from "node:crypto";
+import express, { type Express, type Request, type Response } from "express";
+import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
+import { db } from "./db.js";
+import { isSubmitFrozen } from "./env.js";
+import { submitRelayMessage } from "./relay/index.js";
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const THREAD_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+const VALID_CONVERSATION_MODES = new Set([
+  "muse_single",
+  "muse_group",
+  "openai",
+  "mixed",
+]);
+const VALID_AGENT_KINDS = new Set(["muse", "openai"]);
+
+function paramStr(value: string | string[] | undefined): string {
+  const first = Array.isArray(value) ? value[0] : value;
+  return typeof first === "string" ? first : "";
+}
+
+function queryStr(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && typeof value[0] === "string") return value[0];
+  return null;
+}
+
+function parseIntBounded(
+  raw: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+function isValidRecipient(raw: string): boolean {
+  return raw === "nyx" || UUID_RE.test(raw);
+}
+
+function validateDropboxRoot(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (
+    trimmed.length < 2 ||
+    trimmed.length > 256 ||
+    !trimmed.startsWith("/") ||
+    !trimmed.endsWith("/") ||
+    trimmed.includes("..") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("\0") ||
+    trimmed.includes("\r") ||
+    trimmed.includes("\n")
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function parseJsonValue(raw: string | null | undefined, fallback: unknown): unknown {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function parseJsonObject(raw: string | null | undefined): Record<string, unknown> {
+  const parsed = parseJsonValue(raw, null);
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {};
+}
+
+function parseJsonArray(raw: string | null | undefined): unknown[] {
+  const parsed = parseJsonValue(raw, null);
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+function isSqliteUniqueError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  return (
+    code === "SQLITE_CONSTRAINT_UNIQUE" ||
+    code === "SQLITE_CONSTRAINT_PRIMARYKEY"
+  );
+}
+
+// ---- Row mappers ------------------------------------------------------------
+
+interface MuseDbRow {
+  recipient: string;
+  name: string;
+  dropbox_root: string;
+  email_owner: string | null;
+  cap_chat: number;
+  cap_image: number;
+  cap_video: number;
+  setup_done: number;
+  first_connected_at: string | null;
+  last_claim_at: string | null;
+  last_result_at: string | null;
+  token_rotated_at: string | null;
+  relay_version: string | null;
+  patch_seq: number | null;
+  relay_features: string | null;
+  relay_code_sha256: string | null;
+  version_checked_at: string | null;
+  created_at: string;
+}
+
+function mapMuseRow(row: MuseDbRow) {
+  return {
+    recipient: row.recipient,
+    name: row.name,
+    dropbox_root: row.dropbox_root,
+    email_owner: row.email_owner,
+    cap_chat: Boolean(row.cap_chat),
+    cap_image: Boolean(row.cap_image),
+    cap_video: Boolean(row.cap_video),
+    setup_done: Boolean(row.setup_done),
+    first_connected_at: row.first_connected_at,
+    last_claim_at: row.last_claim_at,
+    last_result_at: row.last_result_at,
+    token_rotated_at: row.token_rotated_at,
+    relay_version: row.relay_version,
+    patch_seq: row.patch_seq,
+    relay_features: row.relay_features
+      ? parseJsonValue(row.relay_features, null)
+      : null,
+    relay_code_sha256: row.relay_code_sha256,
+    version_checked_at: row.version_checked_at,
+    created_at: row.created_at,
+  };
+}
+
+interface RelayMessageDbRow {
+  id: string;
+  recipient: string;
+  action: string;
+  params: string;
+  status: string;
+  attempts: number;
+  created_at: string;
+  expires_at: string | null;
+  claim_expires_at: string | null;
+}
+
+interface RelayResultDbRow {
+  message_id: string;
+  status: string;
+  output: string;
+  error: string | null;
+  created_at: string;
+}
+
+function mapRelayMessage(row: RelayMessageDbRow) {
+  return {
+    id: row.id,
+    recipient: row.recipient,
+    action: row.action,
+    params: parseJsonObject(row.params),
+    status: row.status,
+    attempts: row.attempts,
+    created_at: row.created_at,
+    expires_at: row.expires_at,
+    claim_expires_at: row.claim_expires_at,
+  };
+}
+
+function mapRelayResult(row: RelayResultDbRow) {
+  return {
+    message_id: row.message_id,
+    status: row.status,
+    output: parseJsonObject(row.output),
+    error: row.error,
+    created_at: row.created_at,
+  };
+}
+
+function fetchResultsByMessageIds(
+  messageIds: string[],
+): Map<string, ReturnType<typeof mapRelayResult>> {
+  const byMessage = new Map<string, ReturnType<typeof mapRelayResult>>();
+  if (messageIds.length === 0) return byMessage;
+  const placeholders = messageIds.map(() => "?").join(",");
+  const rows = db
+    .prepare(
+      `SELECT message_id, status, output, error, created_at
+       FROM relay_results
+       WHERE message_id IN (${placeholders})`,
+    )
+    .all(...messageIds) as RelayResultDbRow[];
+  for (const r of rows) {
+    byMessage.set(r.message_id, mapRelayResult(r));
+  }
+  return byMessage;
+}
+
+interface OpenAIMessageDbRow {
+  id: string;
+  conversation_id: string;
+  role: string;
+  agent_ref: string | null;
+  agent_name: string;
+  content: string;
+  dropbox_paths: string;
+  reply_to: string | null;
+  status: string;
+  error: string | null;
+  turn: number | null;
+  claimed_at: string | null;
+  created_at: string;
+}
+
+function mapOpenAIMessageRow(row: OpenAIMessageDbRow) {
+  return {
+    id: row.id,
+    conversation_id: row.conversation_id,
+    role: row.role,
+    agent_ref: row.agent_ref,
+    agent_name: row.agent_name,
+    content: row.content,
+    dropbox_paths: parseJsonArray(row.dropbox_paths).filter(
+      (p): p is string => typeof p === "string" && p.length > 0,
+    ),
+    reply_to: row.reply_to ? parseJsonValue(row.reply_to, null) : null,
+    status: row.status,
+    error: row.error,
+    turn: row.turn,
+    claimed_at: row.claimed_at,
+    created_at: row.created_at,
+  };
+}
+
+interface ConversationDbRow {
+  id: string;
+  project_id: string;
+  title: string;
+  mode: string;
+  group_id: string | null;
+  participants: string;
+  system_prompt: string | null;
+  created_at: string;
+}
+
+function mapConversationRow(row: ConversationDbRow) {
+  return {
+    id: row.id,
+    project_id: row.project_id,
+    title: row.title,
+    mode: row.mode,
+    group_id: row.group_id,
+    participants: parseJsonArray(row.participants),
+    system_prompt:
+      typeof row.system_prompt === "string" && row.system_prompt.length > 0
+        ? row.system_prompt
+        : null,
+    created_at: row.created_at,
+  };
+}
+
+// ---- Mount Owner API --------------------------------------------------------
+
+/**
+ * Mounts all owner-authenticated dashboard CRUD and query endpoints (`/api/*`)
+ * backed directly by local SQLite.
+ */
+export function mountOwnerApi(app: Express): void {
+  const jsonParser = express.json({ limit: "2mb" });
+
+  // ---- Muses ----------------------------------------------------------------
+
+  app.get("/api/muses", requireOwnerAuth, (req: Request, res: Response) => {
+    const auth = getOwnerAuth(req);
+    const rows = db
+      .prepare(
+        `SELECT recipient, name, dropbox_root, email_owner,
+                cap_chat, cap_image, cap_video, setup_done,
+                first_connected_at, last_claim_at, last_result_at,
+                token_rotated_at, relay_version, patch_seq,
+                relay_features, relay_code_sha256, version_checked_at, created_at
+         FROM relay_muses
+         WHERE owner_id = ?
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(auth.userId) as MuseDbRow[];
+    res.json({ data: rows.map(mapMuseRow) });
+  });
+
+  app.post(
+    "/api/muses",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+
+      const recipient =
+        typeof body.recipient === "string"
+          ? body.recipient.trim().toLowerCase()
+          : "";
+      if (!isValidRecipient(recipient)) {
+        res.status(400).json({ error: "invalid_recipient" });
+        return;
+      }
+
+      const name = typeof body.name === "string" ? body.name.trim() : "";
+      if (name.length < 1 || name.length > 64) {
+        res.status(400).json({ error: "invalid_name" });
+        return;
+      }
+
+      const tokenHash =
+        typeof body.token_hash === "string"
+          ? body.token_hash.trim().toLowerCase()
+          : "";
+      if (!SHA256_HEX_RE.test(tokenHash)) {
+        res.status(400).json({ error: "invalid_token_hash" });
+        return;
+      }
+
+      const dropboxRoot = validateDropboxRoot(body.dropbox_root);
+      if (!dropboxRoot) {
+        res.status(400).json({ error: "invalid_dropbox_root" });
+        return;
+      }
+
+      let emailOwner: string | null = null;
+      if (body.email_owner !== undefined && body.email_owner !== null) {
+        if (typeof body.email_owner !== "string") {
+          res.status(400).json({ error: "invalid_email_owner" });
+          return;
+        }
+        const trimmed = body.email_owner.trim();
+        if (trimmed.length > 256) {
+          res.status(400).json({ error: "invalid_email_owner" });
+          return;
+        }
+        emailOwner = trimmed || null;
+      }
+
+      const capChat = body.cap_chat === undefined ? true : Boolean(body.cap_chat);
+      const capImage = body.cap_image === undefined ? true : Boolean(body.cap_image);
+      const capVideo = body.cap_video === undefined ? true : Boolean(body.cap_video);
+
+      const id = randomUUID();
+      const createdAt = new Date().toISOString();
+
+      try {
+        db.prepare(
+          `INSERT INTO relay_muses
+             (id, owner_id, recipient, name, token_hash, dropbox_root, email_owner,
+              cap_chat, cap_image, cap_video, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          id,
+          auth.userId,
+          recipient,
+          name,
+          tokenHash,
+          dropboxRoot,
+          emailOwner,
+          capChat ? 1 : 0,
+          capImage ? 1 : 0,
+          capVideo ? 1 : 0,
+          createdAt,
+        );
+      } catch (err) {
+        if (isSqliteUniqueError(err)) {
+          res.status(409).json({ error: "muse_or_token_conflict" });
+          return;
+        }
+        res.status(500).json({ error: "muse_create_failed" });
+        return;
+      }
+
+      const created = db
+        .prepare(
+          `SELECT recipient, name, dropbox_root, email_owner,
+                  cap_chat, cap_image, cap_video, setup_done,
+                  first_connected_at, last_claim_at, last_result_at,
+                  token_rotated_at, relay_version, patch_seq,
+                  relay_features, relay_code_sha256, version_checked_at, created_at
+           FROM relay_muses
+           WHERE id = ?
+           LIMIT 1`,
+        )
+        .get(id) as MuseDbRow;
+
+      res.status(201).json({ data: mapMuseRow(created) });
+    },
+  );
+
+  app.patch(
+    "/api/muses/:recipient",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const recipient = paramStr(req.params.recipient).trim().toLowerCase();
+      if (!isValidRecipient(recipient)) {
+        res.status(400).json({ error: "invalid_recipient" });
+        return;
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const sets: string[] = [];
+      const values: unknown[] = [];
+      let updatedName: string | null = null;
+
+      if (body.name !== undefined) {
+        const name = typeof body.name === "string" ? body.name.trim() : "";
+        if (name.length < 1 || name.length > 64) {
+          res.status(400).json({ error: "invalid_name" });
+          return;
+        }
+        sets.push("name = ?");
+        values.push(name);
+        updatedName = name;
+      }
+      if (body.email_owner !== undefined) {
+        if (body.email_owner !== null && typeof body.email_owner !== "string") {
+          res.status(400).json({ error: "invalid_email_owner" });
+          return;
+        }
+        const trimmed =
+          typeof body.email_owner === "string" ? body.email_owner.trim() : "";
+        if (trimmed.length > 256) {
+          res.status(400).json({ error: "invalid_email_owner" });
+          return;
+        }
+        sets.push("email_owner = ?");
+        values.push(trimmed || null);
+      }
+      if (body.dropbox_root !== undefined) {
+        const root = validateDropboxRoot(body.dropbox_root);
+        if (!root) {
+          res.status(400).json({ error: "invalid_dropbox_root" });
+          return;
+        }
+        sets.push("dropbox_root = ?");
+        values.push(root);
+      }
+      if (body.cap_chat !== undefined) {
+        if (typeof body.cap_chat !== "boolean") {
+          res.status(400).json({ error: "invalid_cap_chat" });
+          return;
+        }
+        sets.push("cap_chat = ?");
+        values.push(body.cap_chat ? 1 : 0);
+      }
+      if (body.cap_image !== undefined) {
+        if (typeof body.cap_image !== "boolean") {
+          res.status(400).json({ error: "invalid_cap_image" });
+          return;
+        }
+        sets.push("cap_image = ?");
+        values.push(body.cap_image ? 1 : 0);
+      }
+      if (body.cap_video !== undefined) {
+        if (typeof body.cap_video !== "boolean") {
+          res.status(400).json({ error: "invalid_cap_video" });
+          return;
+        }
+        sets.push("cap_video = ?");
+        values.push(body.cap_video ? 1 : 0);
+      }
+
+      if (sets.length === 0) {
+        res.json({ ok: true });
+        return;
+      }
+
+      const updated = db.transaction(() => {
+        const upd = db
+          .prepare(
+            `UPDATE relay_muses SET ${sets.join(", ")} WHERE LOWER(recipient) = ? AND owner_id = ?`,
+          )
+          .run(...values, recipient, auth.userId);
+        if (upd.changes === 0) return false;
+
+        if (updatedName !== null) {
+          db.prepare(
+            `UPDATE relay_project_agents
+             SET agent_name = ?
+             WHERE owner_id = ? AND agent_kind = 'muse' AND LOWER(agent_ref) = ?`,
+          ).run(updatedName, auth.userId, recipient);
+        }
+        return true;
+      })();
+
+      if (!updated) {
+        res.status(404).json({ error: "muse_not_found" });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.post(
+    "/api/muses/:recipient/rotate-token",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const recipient = paramStr(req.params.recipient).trim().toLowerCase();
+      if (!isValidRecipient(recipient)) {
+        res.status(400).json({ error: "invalid_recipient" });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { token_hash?: unknown };
+      const tokenHash =
+        typeof body.token_hash === "string"
+          ? body.token_hash.trim().toLowerCase()
+          : "";
+      if (!SHA256_HEX_RE.test(tokenHash)) {
+        res.status(400).json({ error: "invalid_token_hash" });
+        return;
+      }
+
+      try {
+        const upd = db
+          .prepare(
+            `UPDATE relay_muses
+             SET token_hash = ?, token_rotated_at = ?
+             WHERE LOWER(recipient) = ? AND owner_id = ?`,
+          )
+          .run(tokenHash, new Date().toISOString(), recipient, auth.userId);
+        if (upd.changes === 0) {
+          res.status(404).json({ error: "muse_not_found" });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (err) {
+        if (isSqliteUniqueError(err)) {
+          res.status(409).json({ error: "token_hash_conflict" });
+          return;
+        }
+        res.status(500).json({ error: "rotate_token_failed" });
+      }
+    },
+  );
+
+  app.delete(
+    "/api/muses/:recipient/thread",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const recipient = paramStr(req.params.recipient).trim().toLowerCase();
+      if (!isValidRecipient(recipient)) {
+        res.status(400).json({ error: "invalid_recipient" });
+        return;
+      }
+
+      const threadId = queryStr(req.query.thread_id)?.trim();
+      if (threadId) {
+        if (!THREAD_ID_RE.test(threadId)) {
+          res.status(400).json({ error: "invalid_thread_id" });
+          return;
+        }
+        db.prepare(
+          `DELETE FROM relay_messages
+           WHERE owner_id = ? AND LOWER(recipient) = ? AND json_extract(params, '$.thread_id') = ?`,
+        ).run(auth.userId, recipient, threadId);
+      } else {
+        db.prepare(
+          `DELETE FROM relay_messages
+           WHERE owner_id = ?
+             AND LOWER(recipient) = ?
+             AND (
+               json_extract(params, '$.thread_id') IS NULL
+               OR (
+                 json_extract(params, '$.thread_id') NOT IN (SELECT id FROM relay_conversations WHERE owner_id = ?)
+                 AND json_extract(params, '$.thread_id') NOT IN (SELECT id FROM relay_groups WHERE owner_id = ?)
+               )
+             )`,
+        ).run(auth.userId, recipient, auth.userId, auth.userId);
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.get(
+    "/api/muses/:recipient/thread",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const recipient = paramStr(req.params.recipient).trim().toLowerCase();
+      if (!isValidRecipient(recipient)) {
+        res.status(400).json({ error: "invalid_recipient" });
+        return;
+      }
+
+      const threadId = queryStr(req.query.thread_id)?.trim();
+      if (threadId && !THREAD_ID_RE.test(threadId)) {
+        res.status(400).json({ error: "invalid_thread_id" });
+        return;
+      }
+
+      const rows = threadId
+        ? (db
+            .prepare(
+              `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at
+               FROM relay_messages
+               WHERE owner_id = ? AND LOWER(recipient) = ? AND action != 'command'
+                 AND json_extract(params, '$.thread_id') = ?
+               ORDER BY created_at DESC
+               LIMIT 50`,
+            )
+            .all(auth.userId, recipient, threadId) as RelayMessageDbRow[])
+        : (db
+            .prepare(
+              `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at
+               FROM relay_messages
+               WHERE owner_id = ? AND LOWER(recipient) = ? AND action != 'command'
+                 AND json_extract(params, '$.thread_id') IS NULL
+               ORDER BY created_at DESC
+               LIMIT 50`,
+            )
+            .all(auth.userId, recipient) as RelayMessageDbRow[]);
+
+      const byMessage = fetchResultsByMessageIds(rows.map((r) => r.id));
+      const items = [...rows].reverse().map((m) => ({
+        message: mapRelayMessage(m),
+        result: byMessage.get(m.id) ?? null,
+      }));
+      res.json({ items });
+    },
+  );
+
+  // ---- Message submission ---------------------------------------------------
+
+  app.post(
+    "/api/messages/submit",
+    requireOwnerAuth,
+    jsonParser,
+    async (req: Request, res: Response) => {
+      if (isSubmitFrozen()) {
+        res.status(503).json({ error: "submit_frozen" });
+        return;
+      }
+      const auth = getOwnerAuth(req);
+      const result = await submitRelayMessage(auth.userId, req.body);
+      res.status(result.status).json(result.body);
+    },
+  );
+
+  // ---- Fleet feeds ----------------------------------------------------------
+
+  app.get(
+    "/api/fleet/activity",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const limit = parseIntBounded(req.query.limit, 1, 200, 30);
+      const offset = parseIntBounded(req.query.offset, 0, 100_000, 0);
+
+      const rows = db
+        .prepare(
+          `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at
+           FROM relay_messages
+           WHERE owner_id = ?
+           ORDER BY created_at DESC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(auth.userId, limit, offset) as RelayMessageDbRow[];
+
+      const byMessage = fetchResultsByMessageIds(rows.map((r) => r.id));
+      const items = rows.map((m) => {
+        const message = mapRelayMessage(m);
+        const tid = message.params.thread_id;
+        return {
+          recipient: m.recipient,
+          threadId: typeof tid === "string" && tid.length > 0 ? tid : null,
+          message,
+          result: byMessage.get(m.id) ?? null,
+        };
+      });
+      res.json({ items });
+    },
+  );
+
+  app.get(
+    "/api/fleet/usage-reports",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const msgs = db
+        .prepare(
+          `SELECT id, recipient, created_at
+           FROM relay_messages
+           WHERE owner_id = ? AND json_extract(params, '$.command') = 'usage'
+           ORDER BY created_at DESC
+           LIMIT 100`,
+        )
+        .all(auth.userId) as Array<{ id: string; recipient: string; created_at: string }>;
+
+      if (msgs.length === 0) {
+        res.json({ rows: [] });
+        return;
+      }
+
+      const placeholders = msgs.map(() => "?").join(",");
+      const resultRows = db
+        .prepare(
+          `SELECT message_id, status, output, created_at
+           FROM relay_results
+           WHERE message_id IN (${placeholders}) AND status = 'done'`,
+        )
+        .all(...msgs.map((m) => m.id)) as Array<{
+        message_id: string;
+        status: string;
+        output: string;
+        created_at: string;
+      }>;
+
+      const msgById = new Map(msgs.map((m) => [m.id, m]));
+      const rows = resultRows
+        .map((r) => {
+          const msg = msgById.get(r.message_id);
+          if (!msg) return null;
+          return {
+            message_id: r.message_id,
+            recipient: msg.recipient,
+            message_created_at: msg.created_at,
+            status: r.status,
+            output: parseJsonObject(r.output),
+            created_at: r.created_at,
+          };
+        })
+        .filter((r): r is NonNullable<typeof r> => r !== null);
+
+      res.json({ rows });
+    },
+  );
+
+  app.get(
+    "/api/fleet/command-states",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const rawRows = db
+        .prepare(
+          `SELECT id, recipient, status, params, created_at, expires_at, claim_expires_at
+           FROM relay_messages
+           WHERE owner_id = ? AND action = 'command'
+           ORDER BY created_at DESC
+           LIMIT 300`,
+        )
+        .all(auth.userId) as Array<{
+        id: string;
+        recipient: string;
+        status: string;
+        params: string;
+        created_at: string;
+        expires_at: string | null;
+        claim_expires_at: string | null;
+      }>;
+
+      const rows = rawRows.map((r) => ({
+        id: r.id,
+        recipient: r.recipient,
+        status: r.status,
+        params: parseJsonObject(r.params),
+        created_at: r.created_at,
+        expires_at: r.expires_at,
+        claim_expires_at: r.claim_expires_at,
+      }));
+      res.json({ rows });
+    },
+  );
+
+  // ---- Groups ---------------------------------------------------------------
+
+  app.post(
+    "/api/groups",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const body = (req.body ?? {}) as {
+        name?: unknown;
+        members?: unknown;
+        rules?: unknown;
+      };
+
+      const name = typeof body.name === "string" ? body.name.trim() : "";
+      if (name.length < 1 || name.length > 64) {
+        res.status(400).json({ error: "invalid_name" });
+        return;
+      }
+
+      if (!Array.isArray(body.members) || body.members.length === 0) {
+        res.status(400).json({ error: "invalid_members" });
+        return;
+      }
+
+      const members: Array<{ muse_recipient: string; name: string }> = [];
+      const seen = new Set<string>();
+      for (const item of body.members) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          res.status(400).json({ error: "invalid_members" });
+          return;
+        }
+        const m = item as Record<string, unknown>;
+        const rec =
+          typeof m.muse_recipient === "string"
+            ? m.muse_recipient.trim().toLowerCase()
+            : "";
+        const mName = typeof m.name === "string" ? m.name.trim() : "";
+        if (!isValidRecipient(rec) || mName.length < 1 || mName.length > 64) {
+          res.status(400).json({ error: "invalid_members" });
+          return;
+        }
+        if (seen.has(rec)) continue;
+        seen.add(rec);
+        members.push({ muse_recipient: rec, name: mName });
+      }
+      if (members.length === 0) {
+        res.status(400).json({ error: "invalid_members" });
+        return;
+      }
+
+      let rules: string | null = null;
+      if (body.rules !== undefined && body.rules !== null) {
+        if (typeof body.rules !== "string") {
+          res.status(400).json({ error: "invalid_rules" });
+          return;
+        }
+        const trimmed = body.rules.trim();
+        rules = trimmed.length > 0 ? trimmed : null;
+      }
+
+      const groupId = randomUUID();
+      const nowIso = new Date().toISOString();
+      db.transaction(() => {
+        db.prepare(
+          "INSERT INTO relay_groups (id, owner_id, name, rules, created_at) VALUES (?, ?, ?, ?, ?)",
+        ).run(groupId, auth.userId, name, rules, nowIso);
+
+        const insMember = db.prepare(
+          "INSERT INTO relay_group_members (group_id, muse_recipient, name, joined_at) VALUES (?, ?, ?, ?)",
+        );
+        for (const m of members) {
+          insMember.run(groupId, m.muse_recipient, m.name, nowIso);
+        }
+      })();
+
+      res.status(201).json({ id: groupId });
+    },
+  );
+
+  app.delete(
+    "/api/groups/:id",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const id = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(id)) {
+        res.status(400).json({ error: "invalid_group_id" });
+        return;
+      }
+      const del = db
+        .prepare("DELETE FROM relay_groups WHERE id = ? AND owner_id = ?")
+        .run(id, auth.userId);
+      if (del.changes === 0) {
+        res.status(404).json({ error: "group_not_found" });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.patch(
+    "/api/groups/:id/rules",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const id = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(id)) {
+        res.status(400).json({ error: "invalid_group_id" });
+        return;
+      }
+      const body = (req.body ?? {}) as { rules?: unknown };
+      if (body.rules !== null && body.rules !== undefined && typeof body.rules !== "string") {
+        res.status(400).json({ error: "invalid_rules" });
+        return;
+      }
+      const trimmed = typeof body.rules === "string" ? body.rules.trim() : "";
+      const rules = trimmed.length > 0 ? trimmed : null;
+
+      const upd = db
+        .prepare("UPDATE relay_groups SET rules = ? WHERE id = ? AND owner_id = ?")
+        .run(rules, id, auth.userId);
+      if (upd.changes === 0) {
+        res.status(404).json({ error: "group_not_found" });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.get(
+    "/api/groups/:id/thread",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const groupId = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(groupId)) {
+        res.status(400).json({ error: "invalid_group_id" });
+        return;
+      }
+
+      const group = db
+        .prepare("SELECT rules FROM relay_groups WHERE id = ? AND owner_id = ? LIMIT 1")
+        .get(groupId, auth.userId) as { rules: string | null } | undefined;
+      if (!group) {
+        res.status(404).json({ error: "group_not_found" });
+        return;
+      }
+      const rules =
+        typeof group.rules === "string" && group.rules.length > 0
+          ? group.rules
+          : null;
+
+      const posts = db
+        .prepare(
+          `SELECT message_id, group_id, from_kind, from_name, turn, batch_id, created_at
+           FROM relay_group_posts
+           WHERE group_id = ? AND owner_id = ?
+           ORDER BY created_at ASC
+           LIMIT 400`,
+        )
+        .all(groupId, auth.userId) as Array<{
+        message_id: string;
+        group_id: string;
+        from_kind: string;
+        from_name: string;
+        turn: number;
+        batch_id: string;
+        created_at: string;
+      }>;
+
+      const members = db
+        .prepare(
+          `SELECT muse_recipient, name
+           FROM relay_group_members
+           WHERE group_id = ?
+           ORDER BY joined_at ASC`,
+        )
+        .all(groupId) as Array<{ muse_recipient: string; name: string }>;
+
+      const muses = db
+        .prepare("SELECT recipient, name FROM relay_muses WHERE owner_id = ?")
+        .all(auth.userId) as Array<{ recipient: string; name: string }>;
+
+      const ids = [...new Set(posts.map((p) => p.message_id))];
+      let messages: Array<{
+        id: string;
+        recipient: string;
+        action: string;
+        status: string;
+        params: Record<string, unknown>;
+        created_at: string;
+      }> = [];
+      let results: Array<ReturnType<typeof mapRelayResult>> = [];
+
+      if (ids.length > 0) {
+        const placeholders = ids.map(() => "?").join(",");
+        const rawMsgs = db
+          .prepare(
+            `SELECT id, recipient, action, status, params, created_at
+             FROM relay_messages
+             WHERE owner_id = ? AND id IN (${placeholders})`,
+          )
+          .all(auth.userId, ...ids) as Array<{
+          id: string;
+          recipient: string;
+          action: string;
+          status: string;
+          params: string;
+          created_at: string;
+        }>;
+        messages = rawMsgs.map((m) => ({
+          id: m.id,
+          recipient: m.recipient,
+          action: m.action,
+          status: m.status,
+          params: parseJsonObject(m.params),
+          created_at: m.created_at,
+        }));
+
+        const rawResults = db
+          .prepare(
+            `SELECT message_id, status, output, error, created_at
+             FROM relay_results
+             WHERE message_id IN (${placeholders})`,
+          )
+          .all(...ids) as RelayResultDbRow[];
+        results = rawResults.map(mapRelayResult);
+      }
+
+      res.json({ posts, members, rules, messages, results, muses });
+    },
+  );
+
+  // ---- OpenAI Agents --------------------------------------------------------
+
+  app.get(
+    "/api/openai-agents",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const rows = db
+        .prepare(
+          `SELECT id, name, base_url, model, api_key, system_prompt, created_at
+           FROM relay_agents_openai
+           WHERE owner_id = ?
+           ORDER BY created_at ASC`,
+        )
+        .all(auth.userId);
+      res.json({ data: rows });
+    },
+  );
+
+  app.post(
+    "/api/openai-agents",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+
+      const name = typeof body.name === "string" ? body.name.trim() : "";
+      const baseUrl = typeof body.base_url === "string" ? body.base_url.trim() : "";
+      const model = typeof body.model === "string" ? body.model.trim() : "";
+      const apiKey = typeof body.api_key === "string" ? body.api_key.trim() : "";
+      const systemPrompt =
+        typeof body.system_prompt === "string" ? body.system_prompt : "";
+
+      if (name.length < 1 || name.length > 64) {
+        res.status(400).json({ error: "invalid_name" });
+        return;
+      }
+      if (baseUrl.length < 1 || baseUrl.length > 512) {
+        res.status(400).json({ error: "invalid_base_url" });
+        return;
+      }
+      if (model.length < 1 || model.length > 128) {
+        res.status(400).json({ error: "invalid_model" });
+        return;
+      }
+      if (apiKey.length < 1 || apiKey.length > 512) {
+        res.status(400).json({ error: "invalid_api_key" });
+        return;
+      }
+
+      const id = randomUUID();
+      const createdAt = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO relay_agents_openai
+           (id, owner_id, name, base_url, model, api_key, system_prompt, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        auth.userId,
+        name,
+        baseUrl,
+        model,
+        apiKey,
+        systemPrompt,
+        createdAt,
+      );
+
+      res.status(201).json({
+        data: {
+          id,
+          name,
+          base_url: baseUrl,
+          model,
+          api_key: apiKey,
+          system_prompt: systemPrompt,
+          created_at: createdAt,
+        },
+      });
+    },
+  );
+
+  app.patch(
+    "/api/openai-agents/:id",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const id = paramStr(req.params.id).trim().toLowerCase();
+      if (!UUID_RE.test(id)) {
+        res.status(400).json({ error: "invalid_agent_id" });
+        return;
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const sets: string[] = [];
+      const values: unknown[] = [];
+      let updatedName: string | null = null;
+
+      if (body.name !== undefined) {
+        const name = typeof body.name === "string" ? body.name.trim() : "";
+        if (name.length < 1 || name.length > 64) {
+          res.status(400).json({ error: "invalid_name" });
+          return;
+        }
+        sets.push("name = ?");
+        values.push(name);
+        updatedName = name;
+      }
+      if (body.base_url !== undefined) {
+        const baseUrl =
+          typeof body.base_url === "string" ? body.base_url.trim() : "";
+        if (baseUrl.length < 1 || baseUrl.length > 512) {
+          res.status(400).json({ error: "invalid_base_url" });
+          return;
+        }
+        sets.push("base_url = ?");
+        values.push(baseUrl);
+      }
+      if (body.model !== undefined) {
+        const model = typeof body.model === "string" ? body.model.trim() : "";
+        if (model.length < 1 || model.length > 128) {
+          res.status(400).json({ error: "invalid_model" });
+          return;
+        }
+        sets.push("model = ?");
+        values.push(model);
+      }
+      if (body.api_key !== undefined) {
+        const apiKey =
+          typeof body.api_key === "string" ? body.api_key.trim() : "";
+        if (apiKey.length < 1 || apiKey.length > 512) {
+          res.status(400).json({ error: "invalid_api_key" });
+          return;
+        }
+        sets.push("api_key = ?");
+        values.push(apiKey);
+      }
+      if (body.system_prompt !== undefined) {
+        if (typeof body.system_prompt !== "string") {
+          res.status(400).json({ error: "invalid_system_prompt" });
+          return;
+        }
+        sets.push("system_prompt = ?");
+        values.push(body.system_prompt);
+      }
+
+      if (sets.length === 0) {
+        res.json({ ok: true });
+        return;
+      }
+
+      const updated = db.transaction(() => {
+        const upd = db
+          .prepare(
+            `UPDATE relay_agents_openai SET ${sets.join(", ")} WHERE LOWER(id) = ? AND owner_id = ?`,
+          )
+          .run(...values, id, auth.userId);
+        if (upd.changes === 0) return false;
+
+        if (updatedName !== null) {
+          db.prepare(
+            `UPDATE relay_project_agents
+             SET agent_name = ?
+             WHERE owner_id = ? AND agent_kind = 'openai' AND LOWER(agent_ref) = ?`,
+          ).run(updatedName, auth.userId, id);
+        }
+        return true;
+      })();
+
+      if (!updated) {
+        res.status(404).json({ error: "agent_not_found" });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  // ---- OpenAI Messages ------------------------------------------------------
+
+  app.get(
+    "/api/conversations/:id/openai-messages",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const convId = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(convId)) {
+        res.status(400).json({ error: "invalid_conversation_id" });
+        return;
+      }
+
+      const conv = db
+        .prepare(
+          "SELECT id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
+        )
+        .get(convId, auth.userId) as { id: string } | undefined;
+      if (!conv) {
+        res.status(404).json({ error: "conversation_not_found" });
+        return;
+      }
+
+      const rows = db
+        .prepare(
+          `SELECT id, conversation_id, role, agent_ref, agent_name, content,
+                  dropbox_paths, reply_to, status, error, turn, claimed_at, created_at
+           FROM relay_openai_messages
+           WHERE conversation_id = ? AND owner_id = ?
+           ORDER BY created_at ASC
+           LIMIT 300`,
+        )
+        .all(convId, auth.userId) as OpenAIMessageDbRow[];
+
+      res.json({ data: rows.map(mapOpenAIMessageRow) });
+    },
+  );
+
+  app.post(
+    "/api/conversations/:id/openai-messages",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const convId = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(convId)) {
+        res.status(400).json({ error: "invalid_conversation_id" });
+        return;
+      }
+
+      const conv = db
+        .prepare(
+          "SELECT id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
+        )
+        .get(convId, auth.userId) as { id: string } | undefined;
+      if (!conv) {
+        res.status(404).json({ error: "conversation_not_found" });
+        return;
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const role = body.role;
+      if (role !== "owner" && role !== "agent") {
+        res.status(400).json({ error: "invalid_role" });
+        return;
+      }
+
+      const agentRef =
+        body.agent_ref === undefined || body.agent_ref === null
+          ? null
+          : typeof body.agent_ref === "string"
+            ? body.agent_ref.trim() || null
+            : null;
+      const agentName =
+        typeof body.agent_name === "string" ? body.agent_name.trim() : "";
+      if (agentName.length < 1 || agentName.length > 64) {
+        res.status(400).json({ error: "invalid_agent_name" });
+        return;
+      }
+
+      if (typeof body.content !== "string") {
+        res.status(400).json({ error: "invalid_content" });
+        return;
+      }
+
+      const status = body.status ?? "done";
+      if (status !== "done" && status !== "failed" && status !== "pending") {
+        res.status(400).json({ error: "invalid_status" });
+        return;
+      }
+
+      const error =
+        body.error === undefined || body.error === null
+          ? null
+          : typeof body.error === "string"
+            ? body.error
+            : null;
+
+      let dropboxPaths: string[] = [];
+      if (body.dropbox_paths !== undefined && body.dropbox_paths !== null) {
+        if (!Array.isArray(body.dropbox_paths)) {
+          res.status(400).json({ error: "invalid_dropbox_paths" });
+          return;
+        }
+        dropboxPaths = body.dropbox_paths.filter(
+          (p): p is string => typeof p === "string" && p.length > 0,
+        );
+      }
+
+      let replyToJson: string | null = null;
+      if (body.reply_to !== undefined && body.reply_to !== null) {
+        if (typeof body.reply_to !== "object" || Array.isArray(body.reply_to)) {
+          res.status(400).json({ error: "invalid_reply_to" });
+          return;
+        }
+        replyToJson = JSON.stringify(body.reply_to);
+      }
+
+      const id = randomUUID();
+      const createdAt = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO relay_openai_messages
+           (id, conversation_id, owner_id, role, agent_ref, agent_name, content,
+            status, error, dropbox_paths, reply_to, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        convId,
+        auth.userId,
+        role,
+        agentRef,
+        agentName,
+        body.content,
+        status,
+        error,
+        JSON.stringify(dropboxPaths),
+        replyToJson,
+        createdAt,
+      );
+
+      const created = db
+        .prepare(
+          `SELECT id, conversation_id, role, agent_ref, agent_name, content,
+                  dropbox_paths, reply_to, status, error, turn, claimed_at, created_at
+           FROM relay_openai_messages
+           WHERE id = ?
+           LIMIT 1`,
+        )
+        .get(id) as OpenAIMessageDbRow;
+
+      res.status(201).json({ data: mapOpenAIMessageRow(created) });
+    },
+  );
+
+  app.patch(
+    "/api/openai-messages/:id",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const id = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(id)) {
+        res.status(400).json({ error: "invalid_message_id" });
+        return;
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const sets: string[] = [];
+      const values: unknown[] = [];
+
+      if (body.status !== undefined) {
+        if (
+          body.status !== "done" &&
+          body.status !== "failed" &&
+          body.status !== "pending"
+        ) {
+          res.status(400).json({ error: "invalid_status" });
+          return;
+        }
+        sets.push("status = ?");
+        values.push(body.status);
+      }
+      if (body.content !== undefined) {
+        if (typeof body.content !== "string") {
+          res.status(400).json({ error: "invalid_content" });
+          return;
+        }
+        sets.push("content = ?");
+        values.push(body.content);
+      }
+      if (body.error !== undefined) {
+        if (body.error !== null && typeof body.error !== "string") {
+          res.status(400).json({ error: "invalid_error" });
+          return;
+        }
+        sets.push("error = ?");
+        values.push(body.error);
+      }
+
+      if (sets.length === 0) {
+        res.json({ ok: true });
+        return;
+      }
+
+      const upd = db
+        .prepare(
+          `UPDATE relay_openai_messages SET ${sets.join(", ")} WHERE id = ? AND owner_id = ?`,
+        )
+        .run(...values, id, auth.userId);
+      if (upd.changes === 0) {
+        res.status(404).json({ error: "message_not_found" });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.post(
+    "/api/openai-messages/:id/claim",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const id = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(id)) {
+        res.status(400).json({ error: "invalid_message_id" });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const staleBefore = new Date(Date.now() - 5 * 60_000).toISOString();
+      const upd = db
+        .prepare(
+          `UPDATE relay_openai_messages
+           SET claimed_at = ?
+           WHERE id = ? AND owner_id = ? AND status = 'pending'
+             AND (claimed_at IS NULL OR claimed_at < ?)`,
+        )
+        .run(nowIso, id, auth.userId, staleBefore);
+
+      res.json({ claimed: upd.changes === 1 });
+    },
+  );
+
+  // ---- Projects & Project Agents --------------------------------------------
+
+  app.get("/api/projects", requireOwnerAuth, (req: Request, res: Response) => {
+    const auth = getOwnerAuth(req);
+    const rows = db
+      .prepare(
+        `SELECT id, name, description, created_at
+         FROM relay_projects
+         WHERE owner_id = ?
+         ORDER BY created_at ASC`,
+      )
+      .all(auth.userId);
+    res.json({ data: rows });
+  });
+
+  app.post(
+    "/api/projects",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const body = (req.body ?? {}) as { name?: unknown; description?: unknown };
+      const name = typeof body.name === "string" ? body.name.trim() : "";
+      if (name.length < 1 || name.length > 64) {
+        res.status(400).json({ error: "invalid_name" });
+        return;
+      }
+      const description =
+        typeof body.description === "string" ? body.description : "";
+
+      const id = randomUUID();
+      const createdAt = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO relay_projects (id, owner_id, name, description, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).run(id, auth.userId, name, description, createdAt);
+
+      res.status(201).json({
+        data: { id, name, description, created_at: createdAt },
+      });
+    },
+  );
+
+  app.patch(
+    "/api/projects/:id",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const id = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(id)) {
+        res.status(400).json({ error: "invalid_project_id" });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { name?: unknown; description?: unknown };
+      const sets: string[] = [];
+      const values: unknown[] = [];
+
+      if (body.name !== undefined) {
+        const name = typeof body.name === "string" ? body.name.trim() : "";
+        if (name.length < 1 || name.length > 64) {
+          res.status(400).json({ error: "invalid_name" });
+          return;
+        }
+        sets.push("name = ?");
+        values.push(name);
+      }
+      if (body.description !== undefined) {
+        if (typeof body.description !== "string") {
+          res.status(400).json({ error: "invalid_description" });
+          return;
+        }
+        sets.push("description = ?");
+        values.push(body.description);
+      }
+
+      if (sets.length === 0) {
+        res.json({ ok: true });
+        return;
+      }
+
+      const upd = db
+        .prepare(
+          `UPDATE relay_projects SET ${sets.join(", ")} WHERE id = ? AND owner_id = ?`,
+        )
+        .run(...values, id, auth.userId);
+      if (upd.changes === 0) {
+        res.status(404).json({ error: "project_not_found" });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.delete(
+    "/api/projects/:id",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const id = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(id)) {
+        res.status(400).json({ error: "invalid_project_id" });
+        return;
+      }
+
+      const deleted = db.transaction(() => {
+        const convs = db
+          .prepare(
+            "SELECT group_id FROM relay_conversations WHERE project_id = ? AND owner_id = ? AND group_id IS NOT NULL",
+          )
+          .all(id, auth.userId) as Array<{ group_id: string | null }>;
+
+        const del = db
+          .prepare("DELETE FROM relay_projects WHERE id = ? AND owner_id = ?")
+          .run(id, auth.userId);
+        if (del.changes === 0) return false;
+
+        const delGroupStmt = db.prepare(
+          "DELETE FROM relay_groups WHERE id = ? AND owner_id = ?",
+        );
+        for (const c of convs) {
+          if (c.group_id) {
+            delGroupStmt.run(c.group_id, auth.userId);
+          }
+        }
+        return true;
+      })();
+
+      if (!deleted) {
+        res.status(404).json({ error: "project_not_found" });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.get(
+    "/api/project-agents",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const rows = db
+        .prepare(
+          `SELECT id, project_id, agent_kind, agent_ref, agent_name, created_at
+           FROM relay_project_agents
+           WHERE owner_id = ?
+           ORDER BY created_at ASC`,
+        )
+        .all(auth.userId);
+      res.json({ data: rows });
+    },
+  );
+
+  app.put(
+    "/api/projects/:id/agents",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const projectId = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(projectId)) {
+        res.status(400).json({ error: "invalid_project_id" });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { desired?: unknown; agents?: unknown };
+      const rawAgents = body.desired ?? body.agents;
+      if (!Array.isArray(rawAgents)) {
+        res.status(400).json({ error: "invalid_agents" });
+        return;
+      }
+
+      const desired: Array<{
+        agent_kind: "muse" | "openai";
+        agent_ref: string;
+        agent_name: string;
+      }> = [];
+      for (const item of rawAgents) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          res.status(400).json({ error: "invalid_agents" });
+          return;
+        }
+        const a = item as Record<string, unknown>;
+        const kind = a.agent_kind;
+        const ref =
+          typeof a.agent_ref === "string" ? a.agent_ref.trim().toLowerCase() : "";
+        const name = typeof a.agent_name === "string" ? a.agent_name.trim() : "";
+        if (
+          typeof kind !== "string" ||
+          !VALID_AGENT_KINDS.has(kind) ||
+          ref.length < 1 ||
+          ref.length > 128 ||
+          name.length < 1 ||
+          name.length > 64
+        ) {
+          res.status(400).json({ error: "invalid_agents" });
+          return;
+        }
+        desired.push({
+          agent_kind: kind as "muse" | "openai",
+          agent_ref: ref,
+          agent_name: name,
+        });
+      }
+
+      const foundProject = db.transaction(() => {
+        const proj = db
+          .prepare(
+            "SELECT id FROM relay_projects WHERE id = ? AND owner_id = ? LIMIT 1",
+          )
+          .get(projectId, auth.userId) as { id: string } | undefined;
+        if (!proj) return false;
+
+        const existing = db
+          .prepare(
+            `SELECT id, agent_kind, agent_ref, agent_name
+             FROM relay_project_agents
+             WHERE project_id = ? AND owner_id = ?`,
+          )
+          .all(projectId, auth.userId) as Array<{
+          id: string;
+          agent_kind: "muse" | "openai";
+          agent_ref: string;
+          agent_name: string;
+        }>;
+
+        const keyOf = (k: string, r: string) => `${k}:${r.toLowerCase()}`;
+        const desiredMap = new Map(
+          desired.map((d) => [keyOf(d.agent_kind, d.agent_ref), d]),
+        );
+        const existingMap = new Map(
+          existing.map((e) => [keyOf(e.agent_kind, e.agent_ref), e]),
+        );
+
+        const delStmt = db.prepare(
+          "DELETE FROM relay_project_agents WHERE id = ? AND owner_id = ?",
+        );
+        for (const e of existing) {
+          if (!desiredMap.has(keyOf(e.agent_kind, e.agent_ref))) {
+            delStmt.run(e.id, auth.userId);
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        const insStmt = db.prepare(
+          `INSERT INTO relay_project_agents
+             (id, project_id, owner_id, agent_kind, agent_ref, agent_name, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const d of desired) {
+          if (!existingMap.has(keyOf(d.agent_kind, d.agent_ref))) {
+            insStmt.run(
+              randomUUID(),
+              projectId,
+              auth.userId,
+              d.agent_kind,
+              d.agent_ref,
+              d.agent_name,
+              nowIso,
+            );
+          }
+        }
+
+        const updStmt = db.prepare(
+          "UPDATE relay_project_agents SET agent_name = ? WHERE id = ? AND owner_id = ?",
+        );
+        for (const e of existing) {
+          const target = desiredMap.get(keyOf(e.agent_kind, e.agent_ref));
+          if (target && target.agent_name !== e.agent_name) {
+            updStmt.run(target.agent_name, e.id, auth.userId);
+          }
+        }
+
+        return true;
+      })();
+
+      if (!foundProject) {
+        res.status(404).json({ error: "project_not_found" });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.delete(
+    "/api/projects/:id/agents/:kind/:ref",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const projectId = paramStr(req.params.id).trim();
+      const kind = paramStr(req.params.kind).trim();
+      const ref = paramStr(req.params.ref).trim().toLowerCase();
+
+      if (!UUID_RE.test(projectId)) {
+        res.status(400).json({ error: "invalid_project_id" });
+        return;
+      }
+      if (!VALID_AGENT_KINDS.has(kind)) {
+        res.status(400).json({ error: "invalid_agent_kind" });
+        return;
+      }
+      if (!ref || ref.length > 128) {
+        res.status(400).json({ error: "invalid_agent_ref" });
+        return;
+      }
+
+      db.prepare(
+        `DELETE FROM relay_project_agents
+         WHERE project_id = ? AND owner_id = ? AND agent_kind = ? AND LOWER(agent_ref) = ?`,
+      ).run(projectId, auth.userId, kind, ref);
+
+      res.json({ ok: true });
+    },
+  );
+
+  // ---- Conversations --------------------------------------------------------
+
+  app.get(
+    "/api/conversations",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const rows = db
+        .prepare(
+          `SELECT id, project_id, title, mode, group_id, participants, system_prompt, created_at
+           FROM relay_conversations
+           WHERE owner_id = ?
+           ORDER BY created_at ASC`,
+        )
+        .all(auth.userId) as ConversationDbRow[];
+      res.json({ data: rows.map(mapConversationRow) });
+    },
+  );
+
+  app.post(
+    "/api/conversations",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const body = (req.body ?? {}) as {
+        project_id?: unknown;
+        title?: unknown;
+        mode?: unknown;
+        group_id?: unknown;
+        participants?: unknown;
+      };
+
+      const projectId =
+        typeof body.project_id === "string" ? body.project_id.trim() : "";
+      if (!UUID_RE.test(projectId)) {
+        res.status(400).json({ error: "invalid_project_id" });
+        return;
+      }
+      const title = typeof body.title === "string" ? body.title.trim() : "";
+      if (title.length < 1 || title.length > 80) {
+        res.status(400).json({ error: "invalid_title" });
+        return;
+      }
+      const mode = typeof body.mode === "string" ? body.mode.trim() : "";
+      if (!VALID_CONVERSATION_MODES.has(mode)) {
+        res.status(400).json({ error: "invalid_mode" });
+        return;
+      }
+
+      let groupId: string | null = null;
+      if (body.group_id !== undefined && body.group_id !== null) {
+        if (typeof body.group_id !== "string" || !UUID_RE.test(body.group_id.trim())) {
+          res.status(400).json({ error: "invalid_group_id" });
+          return;
+        }
+        groupId = body.group_id.trim();
+      }
+
+      if (!Array.isArray(body.participants)) {
+        res.status(400).json({ error: "invalid_participants" });
+        return;
+      }
+      const participants = body.participants
+        .filter(
+          (p): p is Record<string, unknown> =>
+            Boolean(p) &&
+            typeof p === "object" &&
+            !Array.isArray(p) &&
+            "kind" in p &&
+            "ref" in p &&
+            "name" in p,
+        )
+        .map((p) => ({
+          kind: p.kind === "openai" ? "openai" : "muse",
+          ref: String(p.ref),
+          name: String(p.name),
+        }));
+
+      const proj = db
+        .prepare(
+          "SELECT id FROM relay_projects WHERE id = ? AND owner_id = ? LIMIT 1",
+        )
+        .get(projectId, auth.userId) as { id: string } | undefined;
+      if (!proj) {
+        res.status(404).json({ error: "project_not_found" });
+        return;
+      }
+
+      if (groupId) {
+        const grp = db
+          .prepare(
+            "SELECT id FROM relay_groups WHERE id = ? AND owner_id = ? LIMIT 1",
+          )
+          .get(groupId, auth.userId) as { id: string } | undefined;
+        if (!grp) {
+          res.status(404).json({ error: "group_not_found" });
+          return;
+        }
+      }
+
+      const id = randomUUID();
+      const createdAt = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO relay_conversations
+           (id, project_id, owner_id, title, mode, group_id, participants, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        projectId,
+        auth.userId,
+        title,
+        mode,
+        groupId,
+        JSON.stringify(participants),
+        createdAt,
+      );
+
+      res.status(201).json({
+        data: {
+          id,
+          project_id: projectId,
+          title,
+          mode,
+          group_id: groupId,
+          participants,
+          system_prompt: null,
+          created_at: createdAt,
+        },
+      });
+    },
+  );
+
+  app.patch(
+    "/api/conversations/:id/system-prompt",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const id = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(id)) {
+        res.status(400).json({ error: "invalid_conversation_id" });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { system_prompt?: unknown };
+      if (
+        body.system_prompt !== null &&
+        body.system_prompt !== undefined &&
+        typeof body.system_prompt !== "string"
+      ) {
+        res.status(400).json({ error: "invalid_system_prompt" });
+        return;
+      }
+      const trimmed =
+        typeof body.system_prompt === "string" ? body.system_prompt.trim() : "";
+      const systemPrompt = trimmed.length > 0 ? trimmed : null;
+
+      const upd = db
+        .prepare(
+          "UPDATE relay_conversations SET system_prompt = ? WHERE id = ? AND owner_id = ?",
+        )
+        .run(systemPrompt, id, auth.userId);
+      if (upd.changes === 0) {
+        res.status(404).json({ error: "conversation_not_found" });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.delete(
+    "/api/conversations/:id",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const id = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(id)) {
+        res.status(400).json({ error: "invalid_conversation_id" });
+        return;
+      }
+
+      const deleted = db.transaction(() => {
+        const conv = db
+          .prepare(
+            "SELECT id, group_id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
+          )
+          .get(id, auth.userId) as
+          | { id: string; group_id: string | null }
+          | undefined;
+        if (!conv) return false;
+
+        db.prepare(
+          "DELETE FROM relay_conversations WHERE id = ? AND owner_id = ?",
+        ).run(id, auth.userId);
+
+        if (conv.group_id) {
+          db.prepare(
+            "DELETE FROM relay_groups WHERE id = ? AND owner_id = ?",
+          ).run(conv.group_id, auth.userId);
+          db.prepare(
+            "DELETE FROM relay_messages WHERE owner_id = ? AND json_extract(params, '$.thread_id') = ?",
+          ).run(auth.userId, conv.group_id);
+        }
+        db.prepare(
+          "DELETE FROM relay_messages WHERE owner_id = ? AND json_extract(params, '$.thread_id') = ?",
+        ).run(auth.userId, id);
+
+        return true;
+      })();
+
+      if (!deleted) {
+        res.status(404).json({ error: "conversation_not_found" });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
+}

@@ -21,14 +21,6 @@ function optionalEnv(name: string): string | undefined {
   return value ? value : undefined;
 }
 
-function requiredEnv(name: string): string {
-  const value = optionalEnv(name);
-  if (!value) {
-    throw new Error(`Missing required environment variable: ${name}`);
-  }
-  return value;
-}
-
 function parsePort(raw: string | undefined): number {
   const parsed = Number(raw);
   if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
@@ -76,11 +68,15 @@ function normalizeDropboxRoot(
 
 export interface EnvConfig {
   readonly port: number;
-  readonly supabaseUrl: string;
-  readonly supabasePublishableKey: string;
+  readonly publicBaseUrl: string | undefined;
+  readonly ownerEmail: string | undefined;
+  readonly ownerPassword: string | undefined;
+  readonly ownerPasswordHash: string | undefined;
+  readonly freezeSubmit: boolean;
+  readonly supabaseUrl: string | undefined;
+  readonly supabasePublishableKey: string | undefined;
   readonly supabaseSecretKey: string | undefined;
-  /** Legacy HS256 JWT secret — optional fallback; the project signs tokens
-   * with its ES256 signing key (verified via JWKS, no secret needed). */
+  /** Legacy HS256 JWT secret — optional fallback for CLI/migration tools. */
   readonly supabaseJwtSecret: string | undefined;
   readonly relayOwnerId: string | undefined;
   readonly relaySigningSecret: string | undefined;
@@ -95,10 +91,22 @@ export interface EnvConfig {
   readonly patchPrivateKeyPath: string;
 }
 
+const rawPublicBaseUrl = optionalEnv("PUBLIC_BASE_URL");
+const rawSupabaseUrl = optionalEnv("SUPABASE_URL");
+
 export const env: EnvConfig = {
   port: parsePort(optionalEnv("PORT")),
-  supabaseUrl: normalizeHttpUrl(requiredEnv("SUPABASE_URL"), "SUPABASE_URL"),
-  supabasePublishableKey: requiredEnv("SUPABASE_PUBLISHABLE_KEY"),
+  publicBaseUrl: rawPublicBaseUrl
+    ? normalizeHttpUrl(rawPublicBaseUrl, "PUBLIC_BASE_URL")
+    : undefined,
+  ownerEmail: optionalEnv("OWNER_EMAIL"),
+  ownerPassword: optionalEnv("OWNER_PASSWORD"),
+  ownerPasswordHash: optionalEnv("OWNER_PASSWORD_HASH"),
+  freezeSubmit: optionalEnv("FREEZE_SUBMIT") === "true",
+  supabaseUrl: rawSupabaseUrl
+    ? normalizeHttpUrl(rawSupabaseUrl, "SUPABASE_URL")
+    : undefined,
+  supabasePublishableKey: optionalEnv("SUPABASE_PUBLISHABLE_KEY"),
   supabaseSecretKey: optionalEnv("SUPABASE_SECRET_KEY"),
   supabaseJwtSecret: optionalEnv("SUPABASE_JWT_SECRET"),
   relayOwnerId: optionalEnv("RELAY_OWNER_ID"),
@@ -120,3 +128,14 @@ export const env: EnvConfig = {
       path.resolve(import.meta.dirname, "../../data/owner_patch_private.pem"),
   ),
 };
+
+/**
+ * Returns true when message submission is frozen via `FREEZE_SUBMIT=true`
+ * (honoring both startup config and runtime env overrides).
+ */
+export function isSubmitFrozen(): boolean {
+  if (process.env.FREEZE_SUBMIT !== undefined) {
+    return process.env.FREEZE_SUBMIT.trim() === "true";
+  }
+  return env.freezeSubmit;
+}

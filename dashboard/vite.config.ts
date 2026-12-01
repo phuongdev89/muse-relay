@@ -18,6 +18,11 @@ export default defineConfig({
         target: process.env.VITE_API_ORIGIN || "http://127.0.0.1:3000",
         changeOrigin: true,
       },
+      "/functions": {
+        target: process.env.VITE_API_ORIGIN || "http://127.0.0.1:3000",
+        changeOrigin: true,
+        ws: true,
+      },
     },
   },
 });

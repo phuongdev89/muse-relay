@@ -2,8 +2,8 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
 import type { Request, Response } from "express";
 import { getOwnerAuth } from "./auth.js";
+import { db } from "./db.js";
 import { env } from "./env.js";
-import { supabaseRestSelectSingle } from "./supabase.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -725,21 +725,19 @@ export async function handleDropboxUpload(
     rawRoot = env.ownerDropboxRoot;
   } else {
     const auth = getOwnerAuth(req);
-    const museQuery = `relay_muses?select=dropbox_root&recipient=eq.${encodeURIComponent(recipient)}`;
-    const museRes = await supabaseRestSelectSingle<{ dropbox_root?: unknown }>(
-      museQuery,
-      auth.jwt,
-    );
+    const museRow = db
+      .prepare(
+        "SELECT dropbox_root FROM relay_muses WHERE LOWER(recipient) = ? AND owner_id = ? LIMIT 1",
+      )
+      .get(recipient.toLowerCase(), auth.userId) as
+      | { dropbox_root?: unknown }
+      | undefined;
 
-    if (museRes.error) {
-      res.status(502).json({ error: "supabase_lookup_failed" });
-      return;
-    }
-    if (!museRes.data || typeof museRes.data.dropbox_root !== "string") {
+    if (!museRow || typeof museRow.dropbox_root !== "string") {
       res.status(404).json({ error: "muse_not_found" });
       return;
     }
-    rawRoot = museRes.data.dropbox_root.trim();
+    rawRoot = museRow.dropbox_root.trim();
   }
   if (!rawRoot.startsWith("/") || rawRoot.includes("..")) {
     res.status(400).json({ error: "invalid_muse_dropbox_root" });
@@ -904,22 +902,19 @@ export async function handleDropboxDistribute(
   }
 
   const auth = getOwnerAuth(req);
+  const selectRootStmt = db.prepare(
+    "SELECT dropbox_root FROM relay_muses WHERE LOWER(recipient) = ? AND owner_id = ? LIMIT 1",
+  );
   const rootByRecipient = new Map<string, string>();
   for (const recipient of targetRecipients) {
-    const museQuery = `relay_muses?select=dropbox_root&recipient=eq.${encodeURIComponent(recipient)}`;
-    const museRes = await supabaseRestSelectSingle<{ dropbox_root?: unknown }>(
-      museQuery,
-      auth.jwt,
-    );
-    if (museRes.error) {
-      res.status(502).json({ error: "supabase_lookup_failed" });
-      return;
-    }
-    if (!museRes.data || typeof museRes.data.dropbox_root !== "string") {
+    const museRow = selectRootStmt.get(recipient.toLowerCase(), auth.userId) as
+      | { dropbox_root?: unknown }
+      | undefined;
+    if (!museRow || typeof museRow.dropbox_root !== "string") {
       res.status(404).json({ error: "muse_not_found", recipient });
       return;
     }
-    const rawRoot = museRes.data.dropbox_root.trim();
+    const rawRoot = museRow.dropbox_root.trim();
     if (!rawRoot.startsWith("/") || rawRoot.includes("..")) {
       res.status(400).json({ error: "invalid_muse_dropbox_root", recipient });
       return;

@@ -2,7 +2,6 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db, touchKeyLastUsed } from "./db.js";
-import { serviceRest, serviceRestAllRows } from "./supabase.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -285,10 +284,8 @@ async function handleDeleteKey(req: Request, res: Response): Promise<void> {
 }
 
 // ---- /api/usage summaries ---------------------------------------------------
-// relay_api_usage lives in the local SQLite store (lô 1 DB local): the window's
-// rows are selected with bound params and aggregated in Node — no RPC needed.
-// Exception: /api/usage/relay-summary still reads the FROZEN relay_messages
-// queue on Supabase (Muse-facing, never migrates).
+// relay_api_usage and relay_messages live in the local SQLite store: the
+// window's rows are selected with bound params and aggregated in Node.
 
 interface UsageRow {
   key_id: string | null;
@@ -423,13 +420,11 @@ async function handleRelayUsageSummary(
   }
 
   const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
-  const rows = await serviceRestAllRows<RelayMessageLite>(
-    `relay_messages?select=action,status,created_at&owner_id=eq.${auth.userId}&created_at=gte.${encodeURIComponent(sinceIso)}&order=created_at.asc`,
-  );
-  if (!rows) {
-    res.status(502).json({ error: "supabase_lookup_failed" });
-    return;
-  }
+  const rows = db
+    .prepare(
+      "SELECT action, status, created_at FROM relay_messages WHERE owner_id = ? AND created_at >= ? ORDER BY created_at ASC",
+    )
+    .all(auth.userId, sinceIso) as RelayMessageLite[];
 
   interface RelayDayAgg {
     chat: number;

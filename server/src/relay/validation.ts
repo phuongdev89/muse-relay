@@ -1,0 +1,1018 @@
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const LOOSE_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const SHA256_RE = /^[0-9a-f]{64}$/i;
+const SAFE_REL_PATH_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+const SAFE_IDENT_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+export type PatchDirection = "upgrade" | "downgrade" | "rollback";
+
+export interface PatchManifest {
+  patch_id: string;
+  recipient_id: string;
+  version_seq: number;
+  semver: string;
+  direction: PatchDirection;
+  target_patch_seq?: number | null;
+  target_semver?: string | null;
+  issued_at: string;
+  expires_at: string;
+  nonce: string;
+  operations: Record<string, unknown>[];
+  artifact_sha256?: string | null;
+}
+
+export interface ReplyToMeta {
+  message_id?: string;
+  sender: string;
+  excerpt: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function rejectUnknownKeys(
+  obj: Record<string, unknown>,
+  allowed: readonly string[],
+  label = "param",
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.includes(key)) {
+      throw new Error(`Unknown ${label}: ${key}`);
+    }
+  }
+}
+
+export function isValidDropboxPath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= 2 &&
+    value.length <= 512 &&
+    value.startsWith("/") &&
+    !value.includes("..") &&
+    !value.includes("\\") &&
+    !value.includes("\0") &&
+    !value.includes("\r") &&
+    !value.includes("\n")
+  );
+}
+
+/**
+ * Returns true when `value` is a valid Dropbox path strictly inside
+ * `dropboxRoot` (rejecting path traversal, control chars, and root itself).
+ */
+export function isDropboxPathUnderRoot(
+  value: unknown,
+  dropboxRoot: string,
+): value is string {
+  if (!isValidDropboxPath(value)) return false;
+  const normalizedRoot = dropboxRoot.endsWith("/")
+    ? dropboxRoot
+    : `${dropboxRoot}/`;
+  return value.startsWith(normalizedRoot) && value.length > normalizedRoot.length;
+}
+
+function readPrompt(params: Record<string, unknown>): string {
+  const prompt = params["prompt"];
+  if (typeof prompt !== "string") throw new Error("prompt must be a string");
+  const trimmed = prompt.trim();
+  if (trimmed.length < 1 || trimmed.length > 4000) {
+    throw new Error("prompt must be 1-4000 characters");
+  }
+  return trimmed;
+}
+
+function readAspectRatio(
+  params: Record<string, unknown>,
+  allowed: string[],
+  fallback: string,
+): string {
+  const value = params["aspect_ratio"] ?? fallback;
+  if (typeof value !== "string" || !allowed.includes(value)) {
+    throw new Error(`aspect_ratio must be one of: ${allowed.join(", ")}`);
+  }
+  return value;
+}
+
+function readIntInRange(
+  params: Record<string, unknown>,
+  key: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const value = params[key] ?? fallback;
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new Error(`${key} must be an integer ${min}-${max}`);
+  }
+  return value;
+}
+
+function readMediaType(params: Record<string, unknown>): string {
+  const value = params["media_type"] ?? "auto";
+  if (
+    typeof value !== "string" ||
+    !["auto", "none", "image", "video"].includes(value)
+  ) {
+    throw new Error("media_type must be one of: auto, none, image, video");
+  }
+  return value;
+}
+
+function readResourceType(params: Record<string, unknown>): string {
+  const value = params["resource_type"] ?? readMediaType(params);
+  if (
+    typeof value !== "string" ||
+    !["auto", "none", "image", "video", "document", "archive"].includes(value)
+  ) {
+    throw new Error(
+      "resource_type must be one of: auto, none, image, video, document, archive",
+    );
+  }
+  return value;
+}
+
+function readOutputFormat(params: Record<string, unknown>): string {
+  const value = params["output_format"] ?? "auto";
+  if (
+    typeof value !== "string" ||
+    !["auto", "md", "txt", "csv", "docx", "xlsx", "zip"].includes(value)
+  ) {
+    throw new Error(
+      "output_format must be one of: auto, md, txt, csv, docx, xlsx, zip",
+    );
+  }
+  return value;
+}
+
+function readThreadId(params: Record<string, unknown>): string | null {
+  const value = params["thread_id"] ?? null;
+  if (value === null) return null;
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(value)) {
+    throw new Error(
+      "thread_id must be 1-64 letters, digits, hyphens or underscores",
+    );
+  }
+  return value;
+}
+
+function readCommand(
+  params: Record<string, unknown>,
+  allowed: readonly string[],
+): string | undefined {
+  if (params["command"] === undefined) return undefined;
+  const val = params["command"];
+  if (typeof val !== "string" || !allowed.includes(val)) {
+    throw new Error(
+      `command must be ${allowed.map((c) => `'${c}'`).join(" or ")}`,
+    );
+  }
+  return val;
+}
+
+function readUsageCommand(params: Record<string, unknown>): string | undefined {
+  return readCommand(params, ["usage"]);
+}
+
+function readReferencePaths(
+  params: Record<string, unknown>,
+  ownerId: string,
+  maxItems: number,
+): string[] {
+  const value = params["reference_storage_paths"] ?? [];
+  if (!Array.isArray(value) || value.length > maxItems) {
+    throw new Error(
+      `reference_storage_paths must be an array of at most ${maxItems} paths`,
+    );
+  }
+  const paths: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw new Error("reference_storage_paths items must be strings");
+    }
+    if (
+      !item.startsWith(`${ownerId}/`) ||
+      item.includes("..") ||
+      item.length > 512
+    ) {
+      throw new Error(
+        "reference_storage_paths must stay inside the owner's folder",
+      );
+    }
+    paths.push(item);
+  }
+  return paths;
+}
+
+function readReferenceDropboxPaths(
+  params: Record<string, unknown>,
+  maxItems: number,
+): string[] | undefined {
+  if (params["reference_dropbox_paths"] === undefined) return undefined;
+  const value = params["reference_dropbox_paths"];
+  if (!Array.isArray(value) || value.length > maxItems) {
+    throw new Error(
+      `reference_dropbox_paths must be an array of at most ${maxItems} paths`,
+    );
+  }
+  const paths: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw new Error("reference_dropbox_paths items must be strings");
+    }
+    if (!isValidDropboxPath(item)) {
+      throw new Error(
+        "reference_dropbox_paths must be valid absolute Dropbox paths",
+      );
+    }
+    paths.push(item);
+  }
+  return paths.length > 0 ? paths : undefined;
+}
+
+function readReplyTo(params: Record<string, unknown>): ReplyToMeta | undefined {
+  const raw = params["reply_to"];
+  if (raw === undefined || raw === null) return undefined;
+  if (!isRecord(raw)) throw new Error("reply_to must be an object");
+  rejectUnknownKeys(raw, ["message_id", "sender", "excerpt"]);
+
+  const rawSender = raw["sender"];
+  if (typeof rawSender !== "string") {
+    throw new Error("reply_to.sender must be a string");
+  }
+  const sender = rawSender.replace(/\s+/g, " ").trim();
+  if (sender.length < 1 || sender.length > 64) {
+    throw new Error("reply_to.sender must be 1-64 characters");
+  }
+
+  const rawExcerpt = raw["excerpt"];
+  if (typeof rawExcerpt !== "string") {
+    throw new Error("reply_to.excerpt must be a string");
+  }
+  const excerpt = rawExcerpt.replace(/\s+/g, " ").trim();
+  if (excerpt.length < 1 || excerpt.length > 400) {
+    throw new Error("reply_to.excerpt must be 1-400 characters");
+  }
+
+  let messageId: string | undefined;
+  if (raw["message_id"] !== undefined) {
+    const rawId = raw["message_id"];
+    if (typeof rawId !== "string") {
+      throw new Error("reply_to.message_id must be a string");
+    }
+    const trimmedId = rawId.trim();
+    if (trimmedId.length < 1 || trimmedId.length > 128) {
+      throw new Error("reply_to.message_id must be 1-128 characters");
+    }
+    messageId = trimmedId;
+  }
+
+  return {
+    ...(messageId ? { message_id: messageId } : {}),
+    sender,
+    excerpt,
+  };
+}
+
+/** Validates action and params for a relay message submission. */
+export function validateParams(
+  action: unknown,
+  params: unknown,
+  ownerId: string,
+): {
+  action: "chat" | "image" | "video" | "command";
+  params: Record<string, unknown>;
+} {
+  if (!isRecord(params)) throw new Error("params must be an object");
+
+  if (action === "command") {
+    rejectUnknownKeys(params, ["command", "prompt", "thread_id"]);
+    const command = readCommand(params, ["usage", "version"]);
+    if (!command) throw new Error("command must be 'usage' or 'version'");
+    const expectedPrompt = `/${command}`;
+    const prompt =
+      params["prompt"] === undefined ? expectedPrompt : readPrompt(params);
+    if (prompt !== expectedPrompt) {
+      throw new Error(`prompt must be '${expectedPrompt}'`);
+    }
+    return {
+      action,
+      params: {
+        command,
+        prompt,
+        thread_id: readThreadId(params),
+      },
+    };
+  }
+
+  if (action === "chat") {
+    rejectUnknownKeys(params, [
+      "prompt",
+      "thread_id",
+      "media_type",
+      "resource_type",
+      "output_format",
+      "aspect_ratio",
+      "count",
+      "duration_seconds",
+      "reference_storage_paths",
+      "reference_dropbox_paths",
+      "command",
+      "reply_to",
+    ]);
+    const resourceType = readResourceType(params);
+    const dbxPaths = readReferenceDropboxPaths(params, 4);
+    const command = readUsageCommand(params);
+    const replyTo = readReplyTo(params);
+    return {
+      action,
+      params: {
+        prompt: readPrompt(params),
+        thread_id: readThreadId(params),
+        media_type: ["auto", "none", "image", "video"].includes(resourceType)
+          ? resourceType
+          : "auto",
+        resource_type: resourceType,
+        output_format: readOutputFormat(params),
+        aspect_ratio: readAspectRatio(
+          params,
+          ["9:16", "16:9", "1:1", "4:5", "3:4"],
+          "9:16",
+        ),
+        count: readIntInRange(params, "count", 1, 1, 4),
+        duration_seconds: readIntInRange(params, "duration_seconds", 8, 5, 10),
+        reference_storage_paths: readReferencePaths(params, ownerId, 4),
+        ...(dbxPaths ? { reference_dropbox_paths: dbxPaths } : {}),
+        ...(command ? { command } : {}),
+        ...(replyTo ? { reply_to: replyTo } : {}),
+      },
+    };
+  }
+
+  if (action === "image") {
+    rejectUnknownKeys(params, [
+      "prompt",
+      "aspect_ratio",
+      "count",
+      "reference_storage_paths",
+      "reference_dropbox_paths",
+      "thread_id",
+      "reply_to",
+    ]);
+    const dbxPaths = readReferenceDropboxPaths(params, 4);
+    const replyTo = readReplyTo(params);
+    return {
+      action,
+      params: {
+        prompt: readPrompt(params),
+        thread_id: readThreadId(params),
+        aspect_ratio: readAspectRatio(
+          params,
+          ["9:16", "16:9", "1:1", "4:5", "3:4"],
+          "9:16",
+        ),
+        count: readIntInRange(params, "count", 1, 1, 4),
+        reference_storage_paths: readReferencePaths(params, ownerId, 4),
+        ...(dbxPaths ? { reference_dropbox_paths: dbxPaths } : {}),
+        ...(replyTo ? { reply_to: replyTo } : {}),
+      },
+    };
+  }
+
+  if (action === "video") {
+    rejectUnknownKeys(params, [
+      "prompt",
+      "aspect_ratio",
+      "duration_seconds",
+      "reference_storage_paths",
+      "reference_dropbox_paths",
+      "thread_id",
+      "reply_to",
+    ]);
+    const dbxPaths = readReferenceDropboxPaths(params, 2);
+    const replyTo = readReplyTo(params);
+    return {
+      action,
+      params: {
+        prompt: readPrompt(params),
+        thread_id: readThreadId(params),
+        aspect_ratio: readAspectRatio(params, ["9:16", "16:9"], "9:16"),
+        duration_seconds: readIntInRange(params, "duration_seconds", 8, 5, 10),
+        reference_storage_paths: readReferencePaths(params, ownerId, 2),
+        ...(dbxPaths ? { reference_dropbox_paths: dbxPaths } : {}),
+        ...(replyTo ? { reply_to: replyTo } : {}),
+      },
+    };
+  }
+
+  throw new Error("action must be 'chat', 'image', 'video' or 'command'");
+}
+
+/** Validates per-recipient `reference_dropbox_paths_by_recipient` map. */
+export function parseReferenceDropboxPathsByRecipient(
+  raw: unknown,
+): Record<string, string[]> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isRecord(raw)) {
+    throw new Error("reference_dropbox_paths_by_recipient must be an object");
+  }
+  const out: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!LOOSE_UUID_RE.test(key)) {
+      throw new Error(
+        "reference_dropbox_paths_by_recipient keys must be UUIDs",
+      );
+    }
+    if (!Array.isArray(value) || value.length > 4) {
+      throw new Error(
+        "reference_dropbox_paths_by_recipient values must be arrays of at most 4 paths",
+      );
+    }
+    const paths: string[] = [];
+    for (const item of value) {
+      if (!isValidDropboxPath(item)) {
+        throw new Error(
+          "reference_dropbox_paths_by_recipient items must be valid Dropbox paths",
+        );
+      }
+      paths.push(item);
+    }
+    out[key.toLowerCase()] = paths;
+  }
+  return out;
+}
+
+/** Prepends a single-line quote header when `reply_to` metadata is present. */
+export function prependReplyQuote(
+  prompt: string,
+  replyTo: ReplyToMeta | undefined,
+): string {
+  if (!replyTo) return prompt;
+  return `[Replying to ${replyTo.sender}: "${replyTo.excerpt}"]\n${prompt}`;
+}
+
+/** Validates a `submit_result` request body against the Muse's Dropbox sandbox root. */
+export function validateResultBody(
+  body: unknown,
+  dropboxRoot: string,
+): {
+  message_id: string;
+  claim_id: string;
+  status: "done" | "failed";
+  output: Record<string, unknown>;
+  error: string | null;
+} {
+  if (!isRecord(body)) throw new Error("body must be an object");
+  rejectUnknownKeys(body, [
+    "message_id",
+    "claim_id",
+    "status",
+    "output",
+    "error",
+    "error_code",
+  ]);
+
+  const messageId = body["message_id"];
+  const claimId = body["claim_id"];
+  const status = body["status"];
+  if (typeof messageId !== "string" || messageId.length < 1) {
+    throw new Error("message_id is required");
+  }
+  if (typeof claimId !== "string" || claimId.length < 1) {
+    throw new Error("claim_id is required");
+  }
+  if (status !== "done" && status !== "failed") {
+    throw new Error("status must be 'done' or 'failed'");
+  }
+
+  const rawOutput = body["output"] ?? {};
+  if (!isRecord(rawOutput)) throw new Error("output must be an object");
+  rejectUnknownKeys(rawOutput, ["dropbox_paths", "notes", "text"]);
+  const rawPaths = rawOutput["dropbox_paths"] ?? [];
+  if (!Array.isArray(rawPaths) || rawPaths.length > 8) {
+    throw new Error("output.dropbox_paths must be an array of at most 8 paths");
+  }
+  const dropboxPaths: string[] = [];
+  for (const item of rawPaths) {
+    if (!isDropboxPathUnderRoot(item, dropboxRoot)) {
+      throw new Error(`output.dropbox_paths must stay under ${dropboxRoot}`);
+    }
+    dropboxPaths.push(item);
+  }
+  const notes = rawOutput["notes"] ?? null;
+  if (notes !== null && (typeof notes !== "string" || notes.length > 2000)) {
+    throw new Error("output.notes must be a string of at most 2000 characters");
+  }
+  const text = rawOutput["text"] ?? null;
+  if (text !== null && (typeof text !== "string" || text.length > 8000)) {
+    throw new Error("output.text must be a string of at most 8000 characters");
+  }
+
+  const rawError = body["error"];
+  if (
+    rawError !== undefined &&
+    rawError !== null &&
+    (typeof rawError !== "string" || rawError.length > 2000)
+  ) {
+    throw new Error("error must be a string of at most 2000 characters");
+  }
+  const rawErrorCode = body["error_code"];
+  if (
+    rawErrorCode !== undefined &&
+    rawErrorCode !== null &&
+    (typeof rawErrorCode !== "string" || rawErrorCode.length > 2000)
+  ) {
+    throw new Error("error_code must be a string of at most 2000 characters");
+  }
+  const error =
+    typeof rawError === "string" && rawError.length > 0
+      ? rawError
+      : typeof rawErrorCode === "string" && rawErrorCode.length > 0
+        ? rawErrorCode
+        : null;
+  if (status === "failed" && !error) {
+    throw new Error("error is required when status is 'failed'");
+  }
+
+  return {
+    message_id: messageId,
+    claim_id: claimId,
+    status,
+    output: { dropbox_paths: dropboxPaths, notes, text },
+    error,
+  };
+}
+
+function assertIntegersOnly(value: unknown, path = "manifest"): void {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || !Number.isInteger(value)) {
+      throw new Error(
+        `${path} must use integer numbers only (floats are not allowed)`,
+      );
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assertIntegersOnly(value[i], `${path}[${i}]`);
+    }
+    return;
+  }
+  if (isRecord(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      assertIntegersOnly(v, `${path}.${k}`);
+    }
+  }
+}
+
+function isSafeRelativePath(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  if (!SAFE_REL_PATH_RE.test(raw)) return false;
+  if (
+    raw.startsWith("/") ||
+    raw.endsWith("/") ||
+    raw.includes("..") ||
+    raw.includes("\\")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function validateOperation(op: unknown, index: number): void {
+  if (!isRecord(op)) {
+    throw new Error(`operations[${index}] must be an object`);
+  }
+  const type = op["type"];
+  if (typeof type !== "string") {
+    throw new Error(`operations[${index}].type must be a string`);
+  }
+
+  if (type === "replace_text") {
+    rejectUnknownKeys(
+      op,
+      ["type", "path", "old_text", "new_text", "expected_count"],
+      "manifest field",
+    );
+    if (!isSafeRelativePath(op["path"])) {
+      throw new Error(
+        `operations[${index}].path must be a safe relative path`,
+      );
+    }
+    const oldText = op["old_text"];
+    const newText = op["new_text"];
+    if (
+      typeof oldText !== "string" ||
+      oldText.length < 1 ||
+      oldText.length > 8000
+    ) {
+      throw new Error(`operations[${index}].old_text must be 1-8000 characters`);
+    }
+    if (typeof newText !== "string" || newText.length > 8000) {
+      throw new Error(
+        `operations[${index}].new_text must be a string of at most 8000 characters`,
+      );
+    }
+    if (op["expected_count"] !== undefined) {
+      const cnt = op["expected_count"];
+      if (
+        typeof cnt !== "number" ||
+        !Number.isInteger(cnt) ||
+        cnt < 1 ||
+        cnt > 100
+      ) {
+        throw new Error(
+          `operations[${index}].expected_count must be an integer 1-100`,
+        );
+      }
+    }
+    return;
+  }
+
+  if (type === "update_package_file") {
+    rejectUnknownKeys(
+      op,
+      ["type", "path", "content", "artifact_member", "sha256"],
+      "manifest field",
+    );
+    if (!isSafeRelativePath(op["path"])) {
+      throw new Error(
+        `operations[${index}].path must be a safe relative path`,
+      );
+    }
+    const hasContent = op["content"] !== undefined;
+    const hasMember = op["artifact_member"] !== undefined;
+    if (!hasContent && !hasMember) {
+      throw new Error(
+        `operations[${index}] must specify content or artifact_member`,
+      );
+    }
+    if (
+      hasContent &&
+      (typeof op["content"] !== "string" || op["content"].length > 100_000)
+    ) {
+      throw new Error(
+        `operations[${index}].content must be a string of at most 100000 characters`,
+      );
+    }
+    if (hasMember && !isSafeRelativePath(op["artifact_member"])) {
+      throw new Error(
+        `operations[${index}].artifact_member must be a safe relative path`,
+      );
+    }
+    if (
+      op["sha256"] !== undefined &&
+      (typeof op["sha256"] !== "string" || !SHA256_RE.test(op["sha256"]))
+    ) {
+      throw new Error(
+        `operations[${index}].sha256 must be a 64-hex SHA-256 digest`,
+      );
+    }
+    return;
+  }
+
+  if (type === "set_cron_interval") {
+    rejectUnknownKeys(
+      op,
+      ["type", "target", "interval_seconds"],
+      "manifest field",
+    );
+    if (typeof op["target"] !== "string" || !SAFE_IDENT_RE.test(op["target"])) {
+      throw new Error(
+        `operations[${index}].target must be 1-64 safe characters`,
+      );
+    }
+    const interval = op["interval_seconds"];
+    if (
+      typeof interval !== "number" ||
+      !Number.isInteger(interval) ||
+      interval < 60 ||
+      interval > 86_400
+    ) {
+      throw new Error(
+        `operations[${index}].interval_seconds must be an integer 60-86400`,
+      );
+    }
+    return;
+  }
+
+  if (type === "run_test") {
+    rejectUnknownKeys(op, ["type", "suite"], "manifest field");
+    if (typeof op["suite"] !== "string" || !SAFE_IDENT_RE.test(op["suite"])) {
+      throw new Error(
+        `operations[${index}].suite must be 1-64 safe characters`,
+      );
+    }
+    return;
+  }
+
+  if (type === "apply_prompt") {
+    rejectUnknownKeys(op, ["type", "prompt"], "manifest field");
+    const prompt = op["prompt"];
+    if (
+      typeof prompt !== "string" ||
+      prompt.trim().length < 1 ||
+      prompt.length > 20_000
+    ) {
+      throw new Error(`operations[${index}].prompt must be 1-20000 characters`);
+    }
+    return;
+  }
+
+  if (type === "rollback") {
+    rejectUnknownKeys(
+      op,
+      ["type", "target_patch_seq", "target_semver"],
+      "manifest field",
+    );
+    const hasSeq =
+      op["target_patch_seq"] !== undefined && op["target_patch_seq"] !== null;
+    const hasVer =
+      op["target_semver"] !== undefined && op["target_semver"] !== null;
+    if (!hasSeq && !hasVer) {
+      throw new Error(
+        `operations[${index}] rollback must specify target_patch_seq or target_semver`,
+      );
+    }
+    if (hasSeq) {
+      const seq = op["target_patch_seq"];
+      if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 0) {
+        throw new Error(
+          `operations[${index}].target_patch_seq must be an integer >= 0`,
+        );
+      }
+    }
+    if (
+      hasVer &&
+      (typeof op["target_semver"] !== "string" ||
+        !SEMVER_RE.test(op["target_semver"]))
+    ) {
+      throw new Error(
+        `operations[${index}].target_semver must be a valid semantic version`,
+      );
+    }
+    return;
+  }
+
+  throw new Error(`operations[${index}].type is not allowlisted`);
+}
+
+/** Compares two semantic version core tuples (`major.minor.patch`). */
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string) => {
+    const core = (v.split("-")[0] ?? "").split("+")[0] ?? "";
+    return core.split(".").map((n) => Number(n));
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  return 0;
+}
+
+/**
+ * Returns true when an agent's reported `relay_version` already satisfies
+ * the patch target (e.g. already at 1.1.1 for an upgrade to 1.1.1).
+ */
+export function isVersionAlreadySatisfied(
+  direction: PatchDirection,
+  semver: string,
+  targetSemver: string | null | undefined,
+  currentRelayVersion: string | null | undefined,
+): boolean {
+  const rawVer =
+    typeof currentRelayVersion === "string" ? currentRelayVersion.trim() : "";
+  if (!rawVer || !SEMVER_RE.test(rawVer)) return false;
+
+  if (direction === "upgrade") {
+    return compareSemver(semver, rawVer) <= 0;
+  }
+  if (direction === "downgrade") {
+    return compareSemver(semver, rawVer) >= 0;
+  }
+  if (direction === "rollback") {
+    const target =
+      typeof targetSemver === "string" && SEMVER_RE.test(targetSemver.trim())
+        ? targetSemver.trim()
+        : semver;
+    return compareSemver(target, rawVer) === 0;
+  }
+  return false;
+}
+
+/** Validates a patch manifest object against the strict Edge Function schema. */
+export function validatePatchManifest(value: unknown): {
+  manifest: PatchManifest;
+  rawManifest: Record<string, unknown>;
+} {
+  if (!isRecord(value)) throw new Error("manifest must be an object");
+  assertIntegersOnly(value);
+
+  const manifestKeys = [
+    "patch_id",
+    "recipient_id",
+    "version_seq",
+    "semver",
+    "direction",
+    "target_patch_seq",
+    "target_semver",
+    "issued_at",
+    "expires_at",
+    "nonce",
+    "operations",
+    "artifact_sha256",
+  ] as const;
+  rejectUnknownKeys(value, manifestKeys, "manifest field");
+  for (const requiredKey of manifestKeys) {
+    if (!Object.prototype.hasOwnProperty.call(value, requiredKey)) {
+      throw new Error(`manifest is missing required field: ${requiredKey}`);
+    }
+  }
+
+  const patchId = value["patch_id"];
+  if (typeof patchId !== "string" || !UUID_RE.test(patchId)) {
+    throw new Error("patch_id must be a UUID");
+  }
+  const recipient = value["recipient_id"];
+  if (typeof recipient !== "string" || !UUID_RE.test(recipient)) {
+    throw new Error("recipient_id must be a UUID");
+  }
+  const versionSeq = value["version_seq"];
+  if (
+    typeof versionSeq !== "number" ||
+    !Number.isInteger(versionSeq) ||
+    versionSeq < 1
+  ) {
+    throw new Error("version_seq must be an integer >= 1");
+  }
+  const semver = value["semver"];
+  if (typeof semver !== "string" || !SEMVER_RE.test(semver)) {
+    throw new Error("semver must be a valid semantic version");
+  }
+  const direction = value["direction"];
+  if (
+    direction !== "upgrade" &&
+    direction !== "downgrade" &&
+    direction !== "rollback"
+  ) {
+    throw new Error("direction must be 'upgrade', 'downgrade' or 'rollback'");
+  }
+
+  let targetPatchSeq: number | null = null;
+  if (
+    value["target_patch_seq"] !== undefined &&
+    value["target_patch_seq"] !== null
+  ) {
+    const rawTargetSeq = value["target_patch_seq"];
+    if (
+      typeof rawTargetSeq !== "number" ||
+      !Number.isInteger(rawTargetSeq) ||
+      rawTargetSeq < 0
+    ) {
+      throw new Error("target_patch_seq must be an integer >= 0");
+    }
+    targetPatchSeq = rawTargetSeq;
+  }
+
+  let targetSemver: string | null = null;
+  if (value["target_semver"] !== undefined && value["target_semver"] !== null) {
+    const rawTargetSemver = value["target_semver"];
+    if (
+      typeof rawTargetSemver !== "string" ||
+      !SEMVER_RE.test(rawTargetSemver)
+    ) {
+      throw new Error("target_semver must be a valid semantic version");
+    }
+    targetSemver = rawTargetSemver;
+  }
+
+  const issuedAt = value["issued_at"];
+  const expiresAt = value["expires_at"];
+  if (typeof issuedAt !== "string" || Number.isNaN(Date.parse(issuedAt))) {
+    throw new Error("issued_at must be an ISO 8601 timestamp");
+  }
+  if (typeof expiresAt !== "string" || Number.isNaN(Date.parse(expiresAt))) {
+    throw new Error("expires_at must be an ISO 8601 timestamp");
+  }
+  const now = Date.now();
+  const expiresMs = Date.parse(expiresAt);
+  if (expiresMs <= now) throw new Error("expires_at must be in the future");
+  if (expiresMs - now > 7 * 24 * 60 * 60 * 1000) {
+    throw new Error("expires_at must be within 7 days");
+  }
+
+  const nonce = value["nonce"];
+  if (typeof nonce !== "string" || nonce.length < 8 || nonce.length > 128) {
+    throw new Error("nonce must be 8-128 characters");
+  }
+
+  const operations = value["operations"];
+  if (
+    !Array.isArray(operations) ||
+    operations.length < 1 ||
+    operations.length > 20
+  ) {
+    throw new Error("operations must be an array of 1-20 items");
+  }
+  for (let i = 0; i < operations.length; i++) {
+    validateOperation(operations[i], i);
+  }
+
+  if (direction === "rollback") {
+    const hasRollbackOp = operations.some(
+      (op) => isRecord(op) && op["type"] === "rollback",
+    );
+    if (targetPatchSeq === null && targetSemver === null && !hasRollbackOp) {
+      throw new Error(
+        "rollback manifest must specify target_patch_seq, target_semver, or a rollback operation",
+      );
+    }
+    if (targetSemver !== null && targetSemver !== semver) {
+      throw new Error(
+        "semver must match target_semver when direction is 'rollback'",
+      );
+    }
+  }
+
+  const artifactSha256 = value["artifact_sha256"] ?? null;
+  if (
+    artifactSha256 !== null &&
+    (typeof artifactSha256 !== "string" || !SHA256_RE.test(artifactSha256))
+  ) {
+    throw new Error("artifact_sha256 must be null or a SHA-256 hex digest");
+  }
+
+  return {
+    manifest: {
+      patch_id: patchId.toLowerCase(),
+      recipient_id: recipient.toLowerCase(),
+      version_seq: versionSeq,
+      semver,
+      direction,
+      target_patch_seq: targetPatchSeq,
+      target_semver: targetSemver,
+      issued_at: issuedAt,
+      expires_at: expiresAt,
+      nonce,
+      operations: operations as Record<string, unknown>[],
+      artifact_sha256:
+        artifactSha256 === null ? null : artifactSha256.toLowerCase(),
+    },
+    rawManifest: value,
+  };
+}
+
+/** Validates a `submit_patch_result` request body. */
+export function validatePatchResultBody(body: unknown): {
+  patch_id: string;
+  claim_id: string;
+  status: "applied" | "failed";
+  result: Record<string, unknown>;
+  error: string | null;
+} {
+  if (!isRecord(body)) throw new Error("body must be an object");
+  const allowed = ["patch_id", "claim_id", "status", "result", "error"];
+  for (const key of Object.keys(body)) {
+    if (!allowed.includes(key)) throw new Error(`Unknown field: ${key}`);
+  }
+  const patchId = body["patch_id"];
+  const claimId = body["claim_id"];
+  const status = body["status"];
+  if (typeof patchId !== "string" || !UUID_RE.test(patchId)) {
+    throw new Error("patch_id must be a UUID");
+  }
+  if (typeof claimId !== "string" || !UUID_RE.test(claimId)) {
+    throw new Error("claim_id must be a UUID");
+  }
+  if (status !== "applied" && status !== "failed") {
+    throw new Error("status must be 'applied' or 'failed'");
+  }
+  const result = body["result"] ?? {};
+  if (!isRecord(result)) throw new Error("result must be an object");
+  const error = body["error"] ?? null;
+  if (error !== null && (typeof error !== "string" || error.length > 2000)) {
+    throw new Error("error must be a string of at most 2000 characters");
+  }
+  if (status === "failed" && !error) {
+    throw new Error("error is required when status is 'failed'");
+  }
+  return {
+    patch_id: patchId.toLowerCase(),
+    claim_id: claimId.toLowerCase(),
+    status,
+    result,
+    error,
+  };
+}

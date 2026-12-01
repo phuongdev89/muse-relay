@@ -20,7 +20,6 @@ import type {
   PatchDirection,
   Project,
   ProjectAgent,
-  RelayMessage,
   RelayMessageAction,
   RelayMigration,
   RelayResult,
@@ -33,7 +32,6 @@ import type {
 import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./dropbox";
 import { ownerState, type OwnerState } from "./format";
 import { tNow } from "./i18n";
-import { db } from "./supabase";
 
 // ---- crypto helpers (wizard + token rotation) -----------------------------
 
@@ -58,34 +56,160 @@ export async function sha256Hex(text: string): Promise<string> {
   return sha256HexPure(text);
 }
 
-async function requireUserId(): Promise<{ userId?: string; error: string | null }> {
-  const {
-    data: { user },
-  } = await db.auth.getUser();
-  if (!user) return { error: tNow("api.sessionExpired") };
-  return { userId: user.id, error: null };
+// ---- local owner auth & shared request helpers -----------------------------
+
+const AUTH_TOKEN_KEY = "mr_auth_token";
+let memoryAuthToken: string | null = null;
+
+export interface OwnerUser {
+  id: string;
+  email: string;
+  displayName: string;
 }
 
-async function getOwnerJwt(): Promise<string | null> {
-  return (await db.auth.getSession()).data.session?.access_token ?? null;
+export function setAuthToken(token: string | null): void {
+  memoryAuthToken = token;
+  try {
+    if (token) sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+    else sessionStorage.removeItem(AUTH_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getAuthToken(): string | null {
+  if (memoryAuthToken) return memoryAuthToken;
+  try {
+    const stored = sessionStorage.getItem(AUTH_TOKEN_KEY);
+    if (stored) {
+      memoryAuthToken = stored;
+      return stored;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {
+    "X-Requested-With": "fetch",
+    ...(extra ?? {}),
+  };
+  const token = getAuthToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function parseOwnerUser(raw: unknown): OwnerUser | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const u = raw as Record<string, unknown>;
+  if (typeof u.id !== "string" || typeof u.email !== "string") return null;
+  return {
+    id: u.id,
+    email: u.email,
+    displayName: typeof u.displayName === "string" && u.displayName ? u.displayName : "Owner",
+  };
+}
+
+export async function loginOwner(
+  email: string,
+  password: string,
+): Promise<{ user: OwnerUser | null; error: string | null }> {
+  try {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "fetch",
+      },
+      body: JSON.stringify({ email, password }),
+    });
+    const payload = await readJsonPayload(res);
+    if (!res.ok) {
+      const errCode =
+        typeof payload?.error === "string" && payload.error.trim()
+          ? payload.error.trim()
+          : `HTTP ${res.status}`;
+      return { user: null, error: errCode };
+    }
+    const token = typeof payload?.token === "string" && payload.token ? payload.token : null;
+    const user = parseOwnerUser(payload?.user);
+    if (!user) {
+      return { user: null, error: tNow("api.invalidJson") };
+    }
+    if (token) setAuthToken(token);
+    return { user, error: null };
+  } catch (err) {
+    return { user: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function fetchMe(): Promise<{ user: OwnerUser | null; error: string | null }> {
+  try {
+    const res = await fetch("/api/auth/me", {
+      method: "GET",
+      cache: "no-store",
+      credentials: "same-origin",
+      headers: buildAuthHeaders(),
+    });
+    if (res.status === 401) {
+      setAuthToken(null);
+      return { user: null, error: null };
+    }
+    const payload = await readJsonPayload(res);
+    if (!res.ok) {
+      const errCode =
+        typeof payload?.error === "string" && payload.error.trim()
+          ? payload.error.trim()
+          : `HTTP ${res.status}`;
+      return { user: null, error: errCode };
+    }
+    return { user: parseOwnerUser(payload?.user), error: null };
+  } catch (err) {
+    return { user: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function logoutOwner(): Promise<void> {
+  try {
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: buildAuthHeaders(),
+    });
+  } catch {
+    // ignore network errors during logout; always clear client token
+  } finally {
+    setAuthToken(null);
+  }
+}
+
+export async function changeOwnerPassword(
+  currentPassword: string,
+  newPassword: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest("/api/auth/password", {
+    method: "POST",
+    body: JSON.stringify({ currentPassword, newPassword }),
+  });
+  return { ok: !error, error };
 }
 
 // ---- muse registry ---------------------------------------------------------
-// relay_muses is RLS owner-only: every call below runs as the signed-in owner,
-// so the server independently scopes reads/writes to their own rows.
 
 export async function listMuses(): Promise<{ data: Muse[]; error: string | null }> {
-  const { data, error } = await db
-    .from("relay_muses")
-    .select(
-      "recipient,name,dropbox_root,email_owner,cap_chat,cap_image,cap_video,setup_done,first_connected_at,last_claim_at,last_result_at,token_rotated_at,relay_version,patch_seq,relay_features,relay_code_sha256,version_checked_at,created_at",
-    )
-    .order("created_at", { ascending: true });
-  return { data: (data ?? []) as Muse[], error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/muses");
+  if (error) return { data: [], error };
+  const rows = Array.isArray(payload?.data) ? (payload.data as Muse[]) : [];
+  return { data: rows, error: null };
 }
 
 export async function createMuse(row: {
-  owner_id: string;
+  owner_id?: string;
   recipient: string;
   name: string;
   token_hash: string;
@@ -95,12 +219,12 @@ export async function createMuse(row: {
   cap_image?: boolean;
   cap_video?: boolean;
 }): Promise<string | null> {
-  const { error } = await db.from("relay_muses").insert(row);
-  // Any truthy error is a failure — an empty error object (no `message`,
-  // e.g. a non-PostgREST response shape) must NOT read as success, or the
-  // wizard would mint a one-time token for a row that was never inserted.
-  if (error) return error?.message || "relay_muses insert failed";
-  return null;
+  const { owner_id: _ignoredOwnerId, ...body } = row;
+  const { error } = await gatewayRequest("/api/muses", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return error;
 }
 
 export async function updateMuse(
@@ -115,77 +239,33 @@ export async function updateMuse(
   },
 ): Promise<string | null> {
   if (Object.keys(patch).length === 0) return null;
-  const { error } = await db
-    .from("relay_muses")
-    .update(patch)
-    .eq("recipient", recipient);
-  if (error) return error.message;
-  // Best-effort sync of cached display name in relay_project_agents
-  if (patch.name) {
-    await db
-      .from("relay_project_agents")
-      .update({ agent_name: patch.name })
-      .eq("agent_kind", "muse")
-      .eq("agent_ref", recipient);
-  }
-  return null;
+  const { error } = await gatewayRequest(`/api/muses/${encodeURIComponent(recipient)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+  return error;
 }
 
 export async function rotateMuseToken(
   recipient: string,
   tokenHash: string,
 ): Promise<string | null> {
-  const { error } = await db
-    .from("relay_muses")
-    .update({
-      token_hash: tokenHash,
-      token_rotated_at: new Date().toISOString(),
-    })
-    .eq("recipient", recipient);
-  return error?.message ?? null;
-}
-
-async function deleteProjectAgentByRef(
-  agentKind: AgentKind,
-  agentRef: string,
-): Promise<string | null> {
-  const { error } = await db
-    .from("relay_project_agents")
-    .delete()
-    .eq("agent_kind", agentKind)
-    .eq("agent_ref", agentRef);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(
+    `/api/muses/${encodeURIComponent(recipient)}/rotate-token`,
+    {
+      method: "POST",
+      body: JSON.stringify({ token_hash: tokenHash }),
+    },
+  );
+  return error;
 }
 
 export async function deleteMuse(recipient: string): Promise<string | null> {
-  const { error: apiErr } = await gatewayRequest(
+  const { error } = await gatewayRequest(
     `/api/agents/muses/${encodeURIComponent(recipient)}`,
     { method: "DELETE" },
   );
-  if (!apiErr) return null;
-  if (apiErr !== "not_found" && apiErr !== "service_role_missing") {
-    return apiErr;
-  }
-
-  // Fallback for static dashboard without backend service role: clean up
-  // relational Supabase rows directly under the owner RLS policies.
-  const { error: me } = await db
-    .from("relay_group_members")
-    .delete()
-    .eq("muse_recipient", recipient);
-  if (me) return me.message;
-
-  const paErr = await deleteProjectAgentByRef("muse", recipient);
-  if (paErr) return paErr;
-
-  await db.from("relay_messages").delete().eq("recipient", recipient);
-  await db.from("relay_patches").delete().eq("recipient", recipient);
-
-  const { error } = await db
-    .from("relay_muses")
-    .delete()
-    .eq("recipient", recipient);
-  return error?.message ?? null;
+  return error;
 }
 
 // ---- groups ----------------------------------------------------------------
@@ -195,33 +275,27 @@ export async function createGroup(
   members: { muse_recipient: string; name: string }[],
   rules?: string,
 ): Promise<{ id?: string; error: string | null }> {
-  const auth = await requireUserId();
-  if (!auth.userId) return { error: auth.error };
   const trimmedRules = rules?.trim() ?? "";
-  // RLS requires owner_id = auth.uid() on the row itself.
-  const { data: g, error: ge } = await db
-    .from("relay_groups")
-    .insert({
+  const { payload, error } = await gatewayRequest("/api/groups", {
+    method: "POST",
+    body: JSON.stringify({
       name,
-      owner_id: auth.userId,
-      rules: trimmedRules.length > 0 ? trimmedRules : null,
-    })
-    .select("id")
-    .single();
-  if (ge) return { error: ge.message };
-  const { error: me } = await db
-    .from("relay_group_members")
-    .insert(members.map((m) => ({ ...m, group_id: g.id })));
-  if (me) {
-    await db.from("relay_groups").delete().eq("id", g.id);
-    return { error: me.message };
+      members,
+      ...(trimmedRules.length > 0 ? { rules: trimmedRules } : {}),
+    }),
+  });
+  if (error) return { error };
+  if (typeof payload?.id !== "string" || !payload.id) {
+    return { error: tNow("api.invalidJson") };
   }
-  return { id: g.id, error: null };
+  return { id: payload.id, error: null };
 }
 
 export async function deleteGroup(id: string): Promise<string | null> {
-  const { error } = await db.from("relay_groups").delete().eq("id", id);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(`/api/groups/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  return error;
 }
 
 export async function updateGroupRules(
@@ -229,96 +303,45 @@ export async function updateGroupRules(
   rules: string | null,
 ): Promise<string | null> {
   const trimmed = rules?.trim() ?? "";
-  const { error } = await db
-    .from("relay_groups")
-    .update({ rules: trimmed.length > 0 ? trimmed : null })
-    .eq("id", groupId);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(`/api/groups/${encodeURIComponent(groupId)}/rules`, {
+    method: "PATCH",
+    body: JSON.stringify({ rules: trimmed.length > 0 ? trimmed : null }),
+  });
+  return error;
 }
 
 export async function clearMuseThread(
   recipient: string,
   threadId?: string,
 ): Promise<string | null> {
-  if (threadId) {
-    const { error } = await db
-      .from("relay_messages")
-      .delete()
-      .eq("recipient", recipient)
-      .eq("params->>thread_id", threadId);
-    return error?.message ?? null;
-  }
-
-  // Clear direct-channel history without deleting messages scoped to Project
-  // Conversations or Relay groups (group fan-out rows carry thread_id = group_id).
-  const [
-    { data: convs, error: convErr },
-    { data: groups, error: groupErr },
-    { data: msgs, error: msgErr },
-  ] = await Promise.all([
-    db.from("relay_conversations").select("id"),
-    db.from("relay_groups").select("id"),
-    db.from("relay_messages").select("id,params").eq("recipient", recipient),
-  ]);
-  if (convErr) return convErr.message;
-  if (groupErr) return groupErr.message;
-  if (msgErr) return msgErr.message;
-
-  const scopedIds = new Set([
-    ...(convs ?? []).map((c) => String(c.id)),
-    ...(groups ?? []).map((g) => String(g.id)),
-  ]);
-  const directIds = (msgs ?? [])
-    .filter((m) => {
-      const tid = (m.params as { thread_id?: unknown } | null)?.thread_id;
-      return typeof tid !== "string" || !scopedIds.has(tid);
-    })
-    .map((m) => String(m.id));
-  if (directIds.length === 0) return null;
-
-  const { error } = await db.from("relay_messages").delete().in("id", directIds);
-  return error?.message ?? null;
+  const qs = threadId ? `?thread_id=${encodeURIComponent(threadId)}` : "";
+  const { error } = await gatewayRequest(
+    `/api/muses/${encodeURIComponent(recipient)}/thread${qs}`,
+    { method: "DELETE" },
+  );
+  return error;
 }
 
 // ---- sending ---------------------------------------------------------------
-
-async function extractFunctionError(
-  error: unknown,
-): Promise<{ code: string; message: string }> {
-  if (error && typeof error === "object" && "context" in error) {
-    const ctx = (error as { context?: unknown }).context;
-    if (ctx instanceof Response) {
-      try {
-        const body = (await ctx.clone().json()) as { error?: unknown } | null;
-        if (body && typeof body.error === "string" && body.error.trim()) {
-          const msg = body.error.trim();
-          return { code: msg, message: msg };
-        }
-      } catch {
-        // ignore JSON parse failure on error body
-      }
-    }
-  }
-  const msg =
-    error && typeof error === "object" && "message" in error
-      ? String((error as { message?: unknown }).message ?? "").trim()
-      : String(error ?? "").trim();
-  return { code: msg, message: msg || tNow("api.failed") };
-}
 
 export async function sendMessage(input: {
   recipient: string;
   action: RelayMessageAction;
   params: MessageParams;
 }): Promise<{ data: { message_id: string; expires_at: string } | null; error: string | null }> {
-  const { data, error } = await db.functions.invoke("submit_message", {
-    body: { recipient: input.recipient, action: input.action, params: input.params },
+  const { payload, error } = await gatewayRequest("/api/messages/submit", {
+    method: "POST",
+    body: JSON.stringify({
+      recipient: input.recipient,
+      action: input.action,
+      params: input.params,
+    }),
   });
-  if (error) {
-    const parsed = await extractFunctionError(error);
-    return { data: null, error: parsed.message };
-  }
-  return { data: (data as never) ?? null, error: null };
+  if (error) return { data: null, error };
+  return {
+    data: (payload as { message_id: string; expires_at: string } | null) ?? null,
+    error: null,
+  };
 }
 
 export async function sendGroupMessage(input: {
@@ -329,7 +352,7 @@ export async function sendGroupMessage(input: {
   referenceDropboxPathsByRecipient?: Record<string, string[]>;
   replyTo?: ReplyToMeta;
   /** v10 cross-tag: set when an OpenAI collaborator (not the owner) is the
-   * speaker of this utterance — the edge validates the agent against the
+   * speaker of this utterance — the server validates the agent against the
    * owner registry + conversation participants and enforces the 1-tag chain
    * discipline on its behalf. */
   speaker?: SpeakerContext;
@@ -356,12 +379,11 @@ export async function sendGroupMessage(input: {
   ) {
     body.reference_dropbox_paths_by_recipient = input.referenceDropboxPathsByRecipient;
   }
-  const { error } = await db.functions.invoke("submit_message", { body });
-  if (error) {
-    const parsed = await extractFunctionError(error);
-    return { error: parsed.message };
-  }
-  return { error: null };
+  const { error } = await gatewayRequest("/api/messages/submit", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return { error };
 }
 
 // ---- dropbox_proxy (temp_link cache + upload) ------------------------------
@@ -394,14 +416,12 @@ export async function getDropboxThumb(path: string): Promise<string | null> {
   const cached = thumbCache.get(key);
   if (cached && Date.now() < cached.expiresAt) return cached.url;
   try {
-    const jwt = await getOwnerJwt();
-    if (!jwt) return null;
     const response = await fetch("/api/dropbox/thumb", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${jwt}`,
+      credentials: "same-origin",
+      headers: buildAuthHeaders({
         "Content-Type": "application/json",
-      },
+      }),
       body: JSON.stringify({ path: key }),
     });
     if (!response.ok) {
@@ -437,22 +457,21 @@ export function getDropboxTempLink(path: string): Promise<DropboxTempLinkResult>
 
   const task = (async (): Promise<DropboxTempLinkResult> => {
     try {
-      const jwt = await getOwnerJwt();
-      if (!jwt) {
-        return { link: null, error: tNow("api.sessionExpired") };
-      }
-
       const response = await fetch("/api/dropbox/temp-link", {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${jwt}`,
+        credentials: "same-origin",
+        headers: buildAuthHeaders({
           "Content-Type": "application/json",
-        },
+        }),
         body: JSON.stringify({ path: key }),
       });
 
       const payload = await readJsonPayload(response);
       const errCode = typeof payload?.error === "string" ? payload.error : "";
+
+      if (response.status === 401) {
+        return { link: null, error: tNow("api.sessionExpired") };
+      }
 
       if (response.status === 503 || errCode === "dropbox_not_configured") {
         const res: DropboxTempLinkResult = { link: null, notConfigured: true };
@@ -510,17 +529,11 @@ export async function uploadFileToMuseDropbox(input: {
     };
   }
   try {
-    const jwt = await getOwnerJwt();
-    if (!jwt) {
-      return { dropbox_path: null, error: tNow("api.sessionExpired") };
-    }
-
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${jwt}`,
+    const headers: Record<string, string> = buildAuthHeaders({
       "Content-Type": "application/octet-stream",
       "x-recipient": input.recipient,
       "x-file-name": encodeURIComponent(input.file.name),
-    };
+    });
     const trimmedThread = input.threadId?.trim();
     if (trimmedThread) {
       headers["x-thread-id"] = trimmedThread;
@@ -528,12 +541,17 @@ export async function uploadFileToMuseDropbox(input: {
 
     const response = await fetch("/api/dropbox/upload", {
       method: "POST",
+      credentials: "same-origin",
       headers,
       body: input.file,
     });
 
     const payload = await readJsonPayload(response);
     const errCode = typeof payload?.error === "string" ? payload.error : "";
+
+    if (response.status === 401) {
+      return { dropbox_path: null, error: tNow("api.sessionExpired") };
+    }
 
     if (response.status === 503 || errCode === "dropbox_not_configured") {
       return { dropbox_path: null, error: tNow("dropbox.notConfiguredErr") };
@@ -572,17 +590,13 @@ export async function distributeDropboxFiles(input: {
   targetRecipients: string[];
 }): Promise<{ paths_by_recipient: Record<string, string[]>; error: string | null }> {
   try {
-    const jwt = await getOwnerJwt();
-    if (!jwt) {
-      return { paths_by_recipient: {}, error: tNow("api.sessionExpired") };
-    }
     const trimmedThread = input.threadId?.trim();
     const response = await fetch("/api/dropbox/distribute", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${jwt}`,
+      credentials: "same-origin",
+      headers: buildAuthHeaders({
         "Content-Type": "application/json",
-      },
+      }),
       body: JSON.stringify({
         ...(trimmedThread ? { thread_id: trimmedThread } : {}),
         source_paths: input.sourcePaths,
@@ -592,6 +606,9 @@ export async function distributeDropboxFiles(input: {
     const payload = await readJsonPayload(response);
     const errCode = typeof payload?.error === "string" ? payload.error : "";
 
+    if (response.status === 401) {
+      return { paths_by_recipient: {}, error: tNow("api.sessionExpired") };
+    }
     if (response.status === 503 || errCode === "dropbox_not_configured") {
       return { paths_by_recipient: {}, error: tNow("dropbox.notConfiguredErr") };
     }
@@ -628,38 +645,12 @@ export async function fetchMuseThread(
   items: ThreadItem[];
   error: string | null;
 }> {
-  let query = db
-    .from("relay_messages")
-    .select("id,recipient,action,params,status,attempts,created_at,expires_at,claim_expires_at")
-    .eq("recipient", recipient)
-    .neq("action", "command");
-
-  if (threadId) {
-    query = query.eq("params->>thread_id", threadId);
-  } else {
-    // Direct channel: only true direct messages. Group fan-out rows carry
-    // thread_id = group_id (stamped server-side) and project conversation
-    // rows carry their conversation id — both must stay out of this view.
-    query = query.is("params->>thread_id", null);
-  }
-
-  const msgs = await query.order("created_at", { ascending: false }).limit(50);
-  if (msgs.error) return { items: [], error: msgs.error.message };
-  const rows = (msgs.data ?? []) as RelayMessage[];
-  const items: ThreadItem[] = [];
-  if (rows.length > 0) {
-    const ids = rows.map((r) => r.id);
-    const res = await db
-      .from("relay_results")
-      .select("message_id,status,output,error,created_at")
-      .in("message_id", ids);
-    if (res.error) return { items: [], error: res.error.message };
-    const byMessage = new Map<string, RelayResult>();
-    for (const r of res.data ?? []) byMessage.set(r.message_id, r as RelayResult);
-    for (const m of [...rows].reverse()) {
-      items.push({ message: m, result: byMessage.get(m.id) ?? null });
-    }
-  }
+  const qs = threadId ? `?thread_id=${encodeURIComponent(threadId)}` : "";
+  const { payload, error } = await gatewayRequest(
+    `/api/muses/${encodeURIComponent(recipient)}/thread${qs}`,
+  );
+  if (error) return { items: [], error };
+  const items = Array.isArray(payload?.items) ? (payload.items as ThreadItem[]) : [];
   return { items, error: null };
 }
 
@@ -673,42 +664,14 @@ export async function fetchFleetActivity(
   items: FleetActivityItem[];
   error: string | null;
 }> {
-  const msgs = await db
-    .from("relay_messages")
-    .select("id,recipient,action,params,status,attempts,created_at,expires_at,claim_expires_at")
-    .order("created_at", { ascending: false })
-    .range(offset, offset + limit - 1);
-  if (msgs.error) return { items: [], error: msgs.error.message };
-  const rows = (msgs.data ?? []) as (RelayMessage & { recipient: string })[];
-  if (rows.length === 0) return { items: [], error: null };
-
-  const ids = rows.map((r) => r.id);
-  const res = await db
-    .from("relay_results")
-    .select("message_id,status,output,error,created_at")
-    .in("message_id", ids);
-  if (res.error) return { items: [], error: res.error.message };
-
-  const byMessage = new Map<string, RelayResult>();
-  for (const r of res.data ?? []) byMessage.set(r.message_id, r as RelayResult);
-
-  return {
-    items: rows.map((m) => ({
-      recipient: m.recipient,
-      // params->>thread_id: group fan-out rows are stamped with the group_id,
-      // conversation sends carry the conversation id, direct channel is null.
-      threadId: readThreadParam(m.params),
-      message: m,
-      result: byMessage.get(m.id) ?? null,
-    })),
-    error: null,
-  };
-}
-
-/** Extracts params.thread_id as string | null from the params JSON column. */
-function readThreadParam(params: unknown): string | null {
-  const tid = (params as { thread_id?: unknown } | null)?.thread_id;
-  return typeof tid === "string" && tid.length > 0 ? tid : null;
+  const qs = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  const { payload, error } = await gatewayRequest(`/api/fleet/activity?${qs.toString()}`);
+  if (error) return { items: [], error };
+  const items = Array.isArray(payload?.items) ? (payload.items as FleetActivityItem[]) : [];
+  return { items, error: null };
 }
 
 // ---- v9: AI usage quota reports ---------------------------------------------
@@ -812,39 +775,28 @@ export async function fetchUsageReports(): Promise<{
 }> {
   const reports = new Map<string, UsageReport>();
   try {
-    const msgs = await db
-      .from("relay_messages")
-      .select("id,recipient,params,created_at")
-      .eq("params->>command", "usage")
-      .order("created_at", { ascending: false })
-      .limit(100);
-    if (msgs.error) return { reports, error: msgs.error.message };
-    const rows = (msgs.data ?? []) as {
-      id: string;
-      recipient: string;
-      created_at: string;
-    }[];
-    if (rows.length === 0) return { reports, error: null };
-
-    const ids = rows.map((r) => r.id);
-    const res = await db
-      .from("relay_results")
-      .select("message_id,status,output,created_at")
-      .in("message_id", ids)
-      .eq("status", "done");
-    if (res.error) return { reports, error: res.error.message };
-
-    const messageById = new Map(rows.map((r) => [r.id, r]));
-    // Latest report per recipient: .in() results are unordered, so compare
-    // result timestamps explicitly instead of relying on row order.
-    for (const r of res.data ?? []) {
-      if (r.status !== "done") continue;
-      const msg = messageById.get(r.message_id);
-      if (!msg || !msg.recipient) continue;
-      const result = r as RelayResult;
-      const resultAt = result.created_at || msg.created_at;
-      const notesRaw = result.output?.notes ?? "";
-      const textRaw = result.output?.text ?? "";
+    const { payload, error } = await gatewayRequest("/api/fleet/usage-reports");
+    if (error) return { reports, error };
+    const rows = Array.isArray(payload?.rows)
+      ? (payload.rows as Array<{
+          recipient?: unknown;
+          created_at?: unknown;
+          result_created_at?: unknown;
+          output?: { notes?: string | null; text?: string | null } | null;
+        }>)
+      : [];
+    for (const r of rows) {
+      if (!r || typeof r !== "object") continue;
+      const recipient = typeof r.recipient === "string" ? r.recipient : "";
+      if (!recipient) continue;
+      const resultAt =
+        typeof r.result_created_at === "string" && r.result_created_at
+          ? r.result_created_at
+          : typeof r.created_at === "string"
+            ? r.created_at
+            : "";
+      const notesRaw = r.output?.notes ?? "";
+      const textRaw = r.output?.text ?? "";
       const parsed =
         parseNotesJson(notesRaw) ??
         parseTextJsonBlock(notesRaw) ??
@@ -854,11 +806,11 @@ export async function fetchUsageReports(): Promise<{
       const report = toUsageReport(parsed, resultAt);
       if (!report) continue;
 
-      const key = msg.recipient.toLowerCase();
+      const key = recipient.toLowerCase();
       const prev = reports.get(key);
       const thisMs = new Date(resultAt).getTime();
       const prevMs = prev ? new Date(prev.resultAt).getTime() : NaN;
-      if (!prev || (Number.isFinite(thisMs) && thisMs > prevMs)) {
+      if (!prev || (Number.isFinite(thisMs) && (!Number.isFinite(prevMs) || thisMs > prevMs))) {
         reports.set(key, report);
       }
     }
@@ -888,17 +840,23 @@ export async function fetchCommandStates(): Promise<{
 }> {
   const states = new Map<string, Partial<Record<RelayCommandKind, RelayCommandState>>>();
   try {
-    const msgs = await db
-      .from("relay_messages")
-      .select("id,recipient,status,params,created_at,expires_at,claim_expires_at")
-      .eq("action", "command")
-      .order("created_at", { ascending: false })
-      .limit(300);
-    if (msgs.error) return { states, error: msgs.error.message };
-    for (const row of msgs.data ?? []) {
+    const { payload, error } = await gatewayRequest("/api/fleet/command-states");
+    if (error) return { states, error };
+    const rows = Array.isArray(payload?.rows)
+      ? (payload.rows as Array<{
+          id?: unknown;
+          recipient?: unknown;
+          status?: unknown;
+          params?: { command?: unknown } | null;
+          created_at?: unknown;
+          expires_at?: unknown;
+          claim_expires_at?: unknown;
+        }>)
+      : [];
+    for (const row of rows) {
       const recipient = typeof row.recipient === "string" ? row.recipient.toLowerCase() : "";
       if (!recipient) continue;
-      const cmdRaw = (row.params as { command?: unknown } | null)?.command;
+      const cmdRaw = row.params?.command;
       if (cmdRaw !== "usage" && cmdRaw !== "version") continue;
       let entry = states.get(recipient);
       if (!entry) {
@@ -987,49 +945,31 @@ export async function fetchGroupThread(groupId: string): Promise<{
   rules: string | null;
   error: string | null;
 }> {
-  const [{ data: posts, error: pe }, { data: memberRows, error: gme }, { data: groupRows, error: ge }] =
-    await Promise.all([
-      db
-        .from("relay_group_posts")
-        .select("message_id,from_kind,from_name,turn,batch_id,created_at")
-        .eq("group_id", groupId)
-        .order("created_at", { ascending: true })
-        .limit(400),
-      db
-        .from("relay_group_members")
-        .select("muse_recipient,name")
-        .eq("group_id", groupId),
-      db
-        .from("relay_groups")
-        .select("rules")
-        .eq("id", groupId)
-        .maybeSingle(),
-    ]);
-  if (pe) return { bubbles: [], rules: null, error: pe.message };
-  if (gme) return { bubbles: [], rules: null, error: gme.message };
-  if (ge) return { bubbles: [], rules: null, error: ge.message };
-  const rules = typeof groupRows?.rules === "string" && groupRows.rules.length > 0 ? groupRows.rules : null;
-  const postRows = (posts ?? []) as GroupPost[];
+  const { payload, error } = await gatewayRequest(
+    `/api/groups/${encodeURIComponent(groupId)}/thread`,
+  );
+  if (error) return { bubbles: [], rules: null, error };
+  if (!payload) return { bubbles: [], rules: null, error: tNow("api.invalidJson") };
+
+  const rules = typeof payload.rules === "string" && payload.rules.length > 0 ? payload.rules : null;
+  const postRows = (Array.isArray(payload.posts) ? payload.posts : []) as GroupPost[];
+  const memberRows = Array.isArray(payload.members)
+    ? (payload.members as Array<{ muse_recipient: string; name: string }>)
+    : [];
+  const msgs = Array.isArray(payload.messages) ? payload.messages : [];
+  const results = Array.isArray(payload.results) ? payload.results : [];
+  const museRows = Array.isArray(payload.muses)
+    ? (payload.muses as Array<{ recipient: string; name: string }>)
+    : [];
+
   const nameByRecipient = new Map<string, string>();
-  for (const m of memberRows ?? []) {
+  for (const m of memberRows) {
     nameByRecipient.set(String(m.muse_recipient).toLowerCase(), String(m.name));
   }
   if (postRows.length === 0) return { bubbles: [], rules, error: null };
 
-  const ids = [...new Set(postRows.map((p) => p.message_id))];
-  const [
-    { data: msgs, error: me },
-    { data: results, error: re },
-    { data: museRows },
-  ] = await Promise.all([
-    db.from("relay_messages").select("id,recipient,action,status,params,created_at").in("id", ids),
-    db.from("relay_results").select("message_id,status,output,error,created_at").in("message_id", ids),
-    db.from("relay_muses").select("recipient,name"),
-  ]);
-  if (me) return { bubbles: [], rules, error: me.message };
-  if (re) return { bubbles: [], rules, error: re.message };
   // Registry names fill gaps for members removed after they replied.
-  for (const m of museRows ?? []) {
+  for (const m of museRows) {
     const key = String(m.recipient).toLowerCase();
     if (!nameByRecipient.has(key)) nameByRecipient.set(key, String(m.name));
   }
@@ -1043,16 +983,18 @@ export async function fetchGroupThread(groupId: string): Promise<{
     params: { prompt?: string; reference_dropbox_paths?: unknown; reply_to?: unknown };
   };
   const msgMap = new Map<string, MsgRow>(
-    (msgs ?? [])
-      .filter((m) => (m as MsgRow).action !== "command")
-      .map((m) => [m.id, m as MsgRow]),
+    (msgs as MsgRow[])
+      .filter((m) => m.action !== "command")
+      .map((m) => [m.id, m]),
   );
-  const resMap = new Map<string, RelayResult>((results ?? []).map((r) => [r.message_id, r as RelayResult]));
+  const resMap = new Map<string, RelayResult>(
+    (results as RelayResult[]).map((r) => [r.message_id, r]),
+  );
 
   const bubbles: GroupBubble[] = [];
 
   // Bridge hand-off refs ride in fan-out row params — keep string entries only
-  // (the edge already caps at 4 and validates prefix, this is just type guard).
+  // (the server already caps at 4 and validates prefix, this is just type guard).
   const readRefPaths = (params: MsgRow["params"] | undefined): string[] => {
     const raw = params?.reference_dropbox_paths;
     if (!Array.isArray(raw)) return [];
@@ -1132,11 +1074,10 @@ export async function listOpenAIAgents(): Promise<{
   data: OpenAIAgent[];
   error: string | null;
 }> {
-  const { data, error } = await db
-    .from("relay_agents_openai")
-    .select("id,name,base_url,model,api_key,system_prompt,created_at")
-    .order("created_at", { ascending: true });
-  return { data: (data ?? []) as OpenAIAgent[], error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/openai-agents");
+  if (error) return { data: [], error };
+  const data = Array.isArray(payload?.data) ? (payload.data as OpenAIAgent[]) : [];
+  return { data, error: null };
 }
 
 export async function createOpenAIAgent(input: {
@@ -1146,22 +1087,12 @@ export async function createOpenAIAgent(input: {
   api_key: string;
   system_prompt: string;
 }): Promise<{ data?: OpenAIAgent; error: string | null }> {
-  const auth = await requireUserId();
-  if (!auth.userId) return { error: auth.error };
-
-  const { data, error } = await db
-    .from("relay_agents_openai")
-    .insert({
-      owner_id: auth.userId,
-      name: input.name,
-      base_url: input.base_url,
-      model: input.model,
-      api_key: input.api_key,
-      system_prompt: input.system_prompt,
-    })
-    .select("id,name,base_url,model,api_key,system_prompt,created_at")
-    .single();
-  return { data: data as OpenAIAgent | undefined, error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/openai-agents", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { error };
+  return { data: payload?.data as OpenAIAgent | undefined, error: null };
 }
 
 export async function updateOpenAIAgent(
@@ -1174,46 +1105,19 @@ export async function updateOpenAIAgent(
     system_prompt: string;
   },
 ): Promise<string | null> {
-  const { error } = await db
-    .from("relay_agents_openai")
-    .update({
-      name: input.name,
-      base_url: input.base_url,
-      model: input.model,
-      api_key: input.api_key,
-      system_prompt: input.system_prompt,
-    })
-    .eq("id", id);
-  if (error) return error.message;
-
-  await db
-    .from("relay_project_agents")
-    .update({ agent_name: input.name })
-    .eq("agent_kind", "openai")
-    .eq("agent_ref", id);
-  return null;
+  const { error } = await gatewayRequest(`/api/openai-agents/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+  return error;
 }
 
 export async function deleteOpenAIAgent(id: string): Promise<string | null> {
-  const { error: apiErr } = await gatewayRequest(
+  const { error } = await gatewayRequest(
     `/api/agents/openai/${encodeURIComponent(id)}`,
     { method: "DELETE" },
   );
-  if (!apiErr) return null;
-  if (apiErr !== "not_found" && apiErr !== "service_role_missing") {
-    return apiErr;
-  }
-
-  const paErr = await deleteProjectAgentByRef("openai", id);
-  if (paErr) return paErr;
-
-  await db.from("relay_openai_messages").delete().eq("agent_ref", id);
-
-  const { error } = await db
-    .from("relay_agents_openai")
-    .delete()
-    .eq("id", id);
-  return error?.message ?? null;
+  return error;
 }
 
 export function buildChatCompletionsUrl(baseUrl: string): string {
@@ -1250,11 +1154,6 @@ function mapOpenAIProxyError(codeOrMsg: string): string {
 export async function testOpenAIAgentConnection(
   agent: Pick<OpenAIAgent, "base_url" | "model" | "api_key"> & { id?: string },
 ): Promise<{ ok: boolean; latencyMs: number; reply?: string; error?: string }> {
-  const jwt = await getOwnerJwt();
-  if (!jwt) {
-    return { ok: false, latencyMs: 0, error: tNow("api.sessionExpired") };
-  }
-
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 50000);
   const started = performance.now();
@@ -1262,10 +1161,10 @@ export async function testOpenAIAgentConnection(
   try {
     const res = await fetch("/api/openai/test", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${jwt}`,
+      credentials: "same-origin",
+      headers: buildAuthHeaders({
         "Content-Type": "application/json",
-      },
+      }),
       body: JSON.stringify({
         ...(agent.id ? { agent_id: agent.id } : {}),
         base_url: agent.base_url,
@@ -1278,6 +1177,10 @@ export async function testOpenAIAgentConnection(
     const payload = await readJsonPayload(res);
     const latencyMs =
       typeof payload?.latencyMs === "number" ? payload.latencyMs : fallbackLatency;
+
+    if (res.status === 401) {
+      return { ok: false, latencyMs, error: tNow("api.sessionExpired") };
+    }
 
     if (!payload) {
       return {
@@ -1334,11 +1237,6 @@ export async function callOpenAIChatCompletion(
     options && options instanceof AbortSignal ? { signal: options } : (options ?? {});
   const signal = opts.signal;
 
-  const jwt = await getOwnerJwt();
-  if (!jwt) {
-    return { error: tNow("api.sessionExpired") };
-  }
-
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 190000);
   const onExternalAbort = () => controller.abort();
@@ -1360,10 +1258,10 @@ export async function callOpenAIChatCompletion(
   try {
     const res = await fetch("/api/openai/chat", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${jwt}`,
+      credentials: "same-origin",
+      headers: buildAuthHeaders({
         "Content-Type": "application/json",
-      },
+      }),
       body: JSON.stringify({
         agent_id: agent.id,
         messages,
@@ -1374,6 +1272,10 @@ export async function callOpenAIChatCompletion(
       }),
       signal: controller.signal,
     });
+
+    if (res.status === 401) {
+      return { error: tNow("api.sessionExpired") };
+    }
 
     const payload = await readJsonPayload(res);
     if (!payload) {
@@ -1407,139 +1309,64 @@ export async function listProjects(): Promise<{
   data: Project[];
   error: string | null;
 }> {
-  const { data, error } = await db
-    .from("relay_projects")
-    .select("id,name,description,created_at")
-    .order("created_at", { ascending: true });
-  return { data: (data ?? []) as Project[], error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/projects");
+  if (error) return { data: [], error };
+  const data = Array.isArray(payload?.data) ? (payload.data as Project[]) : [];
+  return { data, error: null };
 }
 
 export async function createProject(input: {
   name: string;
   description: string;
 }): Promise<{ data?: Project; error: string | null }> {
-  const auth = await requireUserId();
-  if (!auth.userId) return { error: auth.error };
-
-  const { data, error } = await db
-    .from("relay_projects")
-    .insert({
-      owner_id: auth.userId,
-      name: input.name,
-      description: input.description,
-    })
-    .select("id,name,description,created_at")
-    .single();
-  return { data: data as Project | undefined, error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/projects", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { error };
+  return { data: payload?.data as Project | undefined, error: null };
 }
 
 export async function updateProject(
   id: string,
   input: { name: string; description: string },
 ): Promise<string | null> {
-  const { error } = await db
-    .from("relay_projects")
-    .update({ name: input.name, description: input.description })
-    .eq("id", id);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(`/api/projects/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+  return error;
 }
 
 export async function deleteProject(id: string): Promise<string | null> {
-  // Clean up any relay_groups linked by this project's conversations
-  const { data: convs } = await db
-    .from("relay_conversations")
-    .select("group_id")
-    .eq("project_id", id)
-    .not("group_id", "is", null);
-
-  const { error } = await db.from("relay_projects").delete().eq("id", id);
-  if (error) return error.message;
-
-  const groupIds = (convs ?? [])
-    .map((c) => (c as { group_id: string | null }).group_id)
-    .filter((gid): gid is string => Boolean(gid));
-  if (groupIds.length > 0) {
-    await db.from("relay_groups").delete().in("id", groupIds);
-  }
-  return null;
+  const { error } = await gatewayRequest(`/api/projects/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  return error;
 }
 
 export async function listProjectAgents(): Promise<{
   data: ProjectAgent[];
   error: string | null;
 }> {
-  const { data, error } = await db
-    .from("relay_project_agents")
-    .select("id,project_id,agent_kind,agent_ref,agent_name,created_at")
-    .order("created_at", { ascending: true });
-  return { data: (data ?? []) as ProjectAgent[], error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/project-agents");
+  if (error) return { data: [], error };
+  const data = Array.isArray(payload?.data) ? (payload.data as ProjectAgent[]) : [];
+  return { data, error: null };
 }
 
 export async function syncProjectAgents(
   projectId: string,
   desired: { agent_kind: AgentKind; agent_ref: string; agent_name: string }[],
 ): Promise<string | null> {
-  const auth = await requireUserId();
-  if (!auth.userId) return auth.error;
-
-  const { data: existingRows, error: fetchErr } = await db
-    .from("relay_project_agents")
-    .select("id,agent_kind,agent_ref,agent_name")
-    .eq("project_id", projectId);
-  if (fetchErr) return fetchErr.message;
-
-  const existing = (existingRows ?? []) as {
-    id: string;
-    agent_kind: AgentKind;
-    agent_ref: string;
-    agent_name: string;
-  }[];
-
-  const keyOf = (k: AgentKind, ref: string) => `${k}:${ref}`;
-  const desiredMap = new Map(desired.map((d) => [keyOf(d.agent_kind, d.agent_ref), d]));
-  const existingMap = new Map(existing.map((e) => [keyOf(e.agent_kind, e.agent_ref), e]));
-
-  const toDeleteIds = existing
-    .filter((e) => !desiredMap.has(keyOf(e.agent_kind, e.agent_ref)))
-    .map((e) => e.id);
-
-  if (toDeleteIds.length > 0) {
-    const { error: delErr } = await db
-      .from("relay_project_agents")
-      .delete()
-      .in("id", toDeleteIds);
-    if (delErr) return delErr.message;
-  }
-
-  const toInsert = desired
-    .filter((d) => !existingMap.has(keyOf(d.agent_kind, d.agent_ref)))
-    .map((d) => ({
-      project_id: projectId,
-      owner_id: auth.userId,
-      agent_kind: d.agent_kind,
-      agent_ref: d.agent_ref,
-      agent_name: d.agent_name,
-    }));
-
-  if (toInsert.length > 0) {
-    const { error: insErr } = await db.from("relay_project_agents").insert(toInsert);
-    if (insErr) return insErr.message;
-  }
-
-  const toRename = existing.filter((e) => {
-    const target = desiredMap.get(keyOf(e.agent_kind, e.agent_ref));
-    return target && target.agent_name !== e.agent_name;
-  });
-  for (const e of toRename) {
-    const target = desiredMap.get(keyOf(e.agent_kind, e.agent_ref));
-    if (!target) continue;
-    await db
-      .from("relay_project_agents")
-      .update({ agent_name: target.agent_name })
-      .eq("id", e.id);
-  }
-
-  return null;
+  const { error } = await gatewayRequest(
+    `/api/projects/${encodeURIComponent(projectId)}/agents`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ desired }),
+    },
+  );
+  return error;
 }
 
 export async function removeProjectAgent(
@@ -1547,13 +1374,11 @@ export async function removeProjectAgent(
   agentKind: AgentKind,
   agentRef: string,
 ): Promise<string | null> {
-  const { error } = await db
-    .from("relay_project_agents")
-    .delete()
-    .eq("project_id", projectId)
-    .eq("agent_kind", agentKind)
-    .eq("agent_ref", agentRef);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(
+    `/api/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(agentKind)}/${encodeURIComponent(agentRef)}`,
+    { method: "DELETE" },
+  );
+  return error;
 }
 
 // ---- v7: Conversations & OpenAI Messages -----------------------------------
@@ -1592,37 +1417,16 @@ function normalizeConversation(row: Record<string, unknown>): Conversation {
   };
 }
 
-function isMissingSchemaColumnError(err: { code?: string; message?: string } | null): boolean {
-  if (!err) return false;
-  const code = err.code ?? "";
-  const msg = (err.message ?? "").toLowerCase();
-  return (
-    code === "42703" ||
-    code === "PGRST204" ||
-    msg.includes("does not exist") ||
-    msg.includes("schema cache")
-  );
-}
-
 export async function listConversations(): Promise<{
   data: Conversation[];
   error: string | null;
 }> {
-  let { data, error } = await db
-    .from("relay_conversations")
-    .select("id,project_id,title,mode,group_id,participants,system_prompt,created_at")
-    .order("created_at", { ascending: true });
-  if (isMissingSchemaColumnError(error)) {
-    const legacy = await db
-      .from("relay_conversations")
-      .select("id,project_id,title,mode,group_id,participants,created_at")
-      .order("created_at", { ascending: true });
-    data = legacy.data as typeof data;
-    error = legacy.error;
-  }
+  const { payload, error } = await gatewayRequest("/api/conversations");
+  if (error) return { data: [], error };
+  const rawList = Array.isArray(payload?.data) ? payload.data : [];
   return {
-    data: (data ?? []).map((r) => normalizeConversation(r as Record<string, unknown>)),
-    error: error?.message ?? null,
+    data: rawList.map((r) => normalizeConversation(r as Record<string, unknown>)),
+    error: null,
   };
 }
 
@@ -1633,33 +1437,14 @@ export async function createConversation(input: {
   group_id: string | null;
   participants: ConversationParticipant[];
 }): Promise<{ data?: Conversation; error: string | null }> {
-  const auth = await requireUserId();
-  if (!auth.userId) return { error: auth.error };
-
-  const payload = {
-    project_id: input.project_id,
-    owner_id: auth.userId,
-    title: input.title,
-    mode: input.mode,
-    group_id: input.group_id,
-    participants: input.participants,
-  };
-  let { data, error } = await db
-    .from("relay_conversations")
-    .insert(payload)
-    .select("id,project_id,title,mode,group_id,participants,system_prompt,created_at")
-    .single();
-  if (isMissingSchemaColumnError(error)) {
-    const legacy = await db
-      .from("relay_conversations")
-      .insert(payload)
-      .select("id,project_id,title,mode,group_id,participants,created_at")
-      .single();
-    data = legacy.data as typeof data;
-    error = legacy.error;
-  }
-  if (error || !data) return { error: error?.message ?? tNow("api.createConvFailed") };
-  return { data: normalizeConversation(data as Record<string, unknown>), error: null };
+  const { payload, error } = await gatewayRequest("/api/conversations", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { error };
+  const row = payload?.data;
+  if (!row || typeof row !== "object") return { error: tNow("api.createConvFailed") };
+  return { data: normalizeConversation(row as Record<string, unknown>), error: null };
 }
 
 export async function updateConversationSystemPrompt(
@@ -1667,24 +1452,24 @@ export async function updateConversationSystemPrompt(
   systemPrompt: string | null,
 ): Promise<string | null> {
   const trimmed = systemPrompt?.trim() ?? "";
-  const { error } = await db
-    .from("relay_conversations")
-    .update({ system_prompt: trimmed.length > 0 ? trimmed : null })
-    .eq("id", conversationId);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(
+    `/api/conversations/${encodeURIComponent(conversationId)}/system-prompt`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ system_prompt: trimmed.length > 0 ? trimmed : null }),
+    },
+  );
+  return error;
 }
 
 export async function deleteConversation(
   id: string,
-  groupId?: string | null,
+  _groupId?: string | null,
 ): Promise<string | null> {
-  const { error } = await db.from("relay_conversations").delete().eq("id", id);
-  if (error) return error.message;
-  if (groupId) {
-    await db.from("relay_groups").delete().eq("id", groupId);
-  }
-  await db.from("relay_messages").delete().eq("params->>thread_id", id);
-  return null;
+  const { error } = await gatewayRequest(`/api/conversations/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  return error;
 }
 
 function normalizeOpenAIMessage(row: Record<string, unknown>): OpenAIMessage {
@@ -1714,28 +1499,14 @@ export async function fetchOpenAIMessages(conversationId: string): Promise<{
   data: OpenAIMessage[];
   error: string | null;
 }> {
-  let { data, error } = await db
-    .from("relay_openai_messages")
-    .select(
-      "id,conversation_id,role,agent_ref,agent_name,content,dropbox_paths,reply_to,status,error,turn,created_at",
-    )
-    .eq("conversation_id", conversationId)
-    .order("created_at", { ascending: true })
-    .limit(300);
-  if (isMissingSchemaColumnError(error)) {
-    // Pre-v10 schema (no turn / dropbox_paths / reply_to columns yet).
-    const legacy = await db
-      .from("relay_openai_messages")
-      .select("id,conversation_id,role,agent_ref,agent_name,content,status,error,created_at")
-      .eq("conversation_id", conversationId)
-      .order("created_at", { ascending: true })
-      .limit(300);
-    data = legacy.data as typeof data;
-    error = legacy.error;
-  }
+  const { payload, error } = await gatewayRequest(
+    `/api/conversations/${encodeURIComponent(conversationId)}/openai-messages`,
+  );
+  if (error) return { data: [], error };
+  const rawList = Array.isArray(payload?.data) ? payload.data : [];
   return {
-    data: (data ?? []).map((r) => normalizeOpenAIMessage(r as Record<string, unknown>)),
-    error: error?.message ?? null,
+    data: rawList.map((r) => normalizeOpenAIMessage(r as Record<string, unknown>)),
+    error: null,
   };
 }
 
@@ -1750,78 +1521,53 @@ export async function insertOpenAIMessage(input: {
   status?: "done" | "failed";
   error?: string | null;
 }): Promise<{ data?: OpenAIMessage; error: string | null }> {
-  const auth = await requireUserId();
-  if (!auth.userId) return { error: auth.error };
-
-  const baseRow = {
-    conversation_id: input.conversation_id,
-    owner_id: auth.userId,
-    role: input.role,
-    agent_ref: input.agent_ref,
-    agent_name: input.agent_name,
-    content: input.content,
-    status: input.status ?? "done",
-    error: input.error ?? null,
-  };
-
-  let { data, error } = await db
-    .from("relay_openai_messages")
-    .insert({
-      ...baseRow,
-      ...(input.dropbox_paths !== undefined ? { dropbox_paths: input.dropbox_paths } : {}),
-      ...(input.reply_to !== undefined ? { reply_to: input.reply_to } : {}),
-    })
-    .select(
-      "id,conversation_id,role,agent_ref,agent_name,content,dropbox_paths,reply_to,status,error,created_at",
-    )
-    .single();
-  if (isMissingSchemaColumnError(error)) {
-    const legacy = await db
-      .from("relay_openai_messages")
-      .insert(baseRow)
-      .select("id,conversation_id,role,agent_ref,agent_name,content,status,error,created_at")
-      .single();
-    data = legacy.data as typeof data;
-    error = legacy.error;
-  }
+  const { payload, error } = await gatewayRequest(
+    `/api/conversations/${encodeURIComponent(input.conversation_id)}/openai-messages`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        role: input.role,
+        agent_ref: input.agent_ref,
+        agent_name: input.agent_name,
+        content: input.content,
+        ...(input.dropbox_paths !== undefined ? { dropbox_paths: input.dropbox_paths } : {}),
+        ...(input.reply_to !== undefined ? { reply_to: input.reply_to } : {}),
+        status: input.status ?? "done",
+        error: input.error ?? null,
+      }),
+    },
+  );
+  if (error) return { error };
+  const row = payload?.data;
   return {
-    data: data ? normalizeOpenAIMessage(data as Record<string, unknown>) : undefined,
-    error: error?.message ?? null,
+    data: row && typeof row === "object"
+      ? normalizeOpenAIMessage(row as Record<string, unknown>)
+      : undefined,
+    error: null,
   };
 }
 
 /** v10 cross-tag: flips a pending dispatch-request row to done/failed after
- * the dashboard dispatched the tagged collaborator. Owner RLS scopes the
- * update to this owner's own rows. */
+ * the dashboard dispatched the tagged collaborator. */
 export async function updateOpenAIMessage(
   id: string,
   patch: { status: "done" | "failed" | "pending"; content?: string; error?: string | null },
 ): Promise<string | null> {
   if (Object.keys(patch).length === 0) return null;
-  const { error } = await db
-    .from("relay_openai_messages")
-    .update(patch)
-    .eq("id", id);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(`/api/openai-messages/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+  return error;
 }
 
-/** Atomic dispatch claim for a pending row. PostgREST re-evaluates the WHERE
- * under the row lock, so with two tabs polling the same conversation exactly
- * one `update().select()` returns a row — the loser sees 0 and skips. The
- * 5-minute stale window reclaims claims from a tab that died mid-dispatch
- * (upstream timeout ceiling is 180s + latency). */
+/** Atomic dispatch claim for a pending row. */
 export async function claimPendingOpenAIMessage(id: string): Promise<boolean> {
-  const staleBefore = new Date(Date.now() - 5 * 60_000).toISOString();
-  const { data, error } = await db
-    .from("relay_openai_messages")
-    .update({ claimed_at: new Date().toISOString() })
-    .eq("id", id)
-    .eq("status", "pending")
-    // The ISO value carries colons — double-quote it so PostgREST's or=
-    // parser treats it as one literal, not field:op fragments.
-    .or(`claimed_at.is.null,claimed_at.lt."${staleBefore}"`)
-    .select("id");
-  return !error && (data?.length ?? 0) === 1;
+  const { payload, error } = await gatewayRequest(
+    `/api/openai-messages/${encodeURIComponent(id)}/claim`,
+    { method: "POST" },
+  );
+  return !error && payload?.claimed === true;
 }
 
 // ---- v1 gateway: API keys & usage analytics (server /api/*, owner JWT) ------
@@ -1886,26 +1632,29 @@ export interface RelayUsageSummary {
   days: RelayUsageDay[];
 }
 
-/** Shared JSON call to the v1 gateway with the owner's Supabase JWT. */
+/** Shared JSON call to the local owner API (`mr_session` cookie + optional Bearer token). */
 async function gatewayRequest(
   url: string,
   init?: RequestInit,
 ): Promise<{ payload: Record<string, unknown> | null; error: string | null }> {
-  const jwt = await getOwnerJwt();
-  if (!jwt) {
-    return { payload: null, error: tNow("api.sessionExpired") };
-  }
   try {
+    const extraHeaders =
+      init?.headers && !Array.isArray(init.headers) && !(init.headers instanceof Headers)
+        ? (init.headers as Record<string, string>)
+        : {};
     const res = await fetch(url, {
       ...init,
-      headers: {
-        Authorization: `Bearer ${jwt}`,
+      credentials: "same-origin",
+      headers: buildAuthHeaders({
         ...(init?.body ? { "Content-Type": "application/json" } : {}),
-        ...(init?.headers ?? {}),
-      },
+        ...extraHeaders,
+      }),
     });
     const payload = await readJsonPayload(res);
     if (!res.ok) {
+      if (res.status === 401) {
+        return { payload, error: tNow("api.sessionExpired") };
+      }
       const errMsg =
         typeof payload?.message === "string" && payload.message.trim()
           ? payload.message.trim()
@@ -2648,21 +2397,16 @@ export async function generateToolMediaStream(
   input: ToolGenerateMediaInput,
   callbacks?: GenerateToolMediaStreamCallbacks,
 ): Promise<ToolGenerateMediaResult> {
-  const jwt = await getOwnerJwt();
-  if (!jwt) {
-    return { items: [], dropbox_paths: [], error: tNow("api.sessionExpired") };
-  }
-
   let jobId: string | undefined;
   try {
     const res = await fetch(
       `/api/tools/projects/${encodeURIComponent(projectId)}/generate`,
       {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${jwt}`,
+        credentials: "same-origin",
+        headers: buildAuthHeaders({
           "Content-Type": "application/json",
-        },
+        }),
         body: JSON.stringify({ ...input, stream: true }),
         signal: callbacks?.signal,
       },
@@ -2670,6 +2414,9 @@ export async function generateToolMediaStream(
 
     const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
     if (!res.ok || !contentType.includes("text/event-stream")) {
+      if (res.status === 401) {
+        return { items: [], dropbox_paths: [], error: tNow("api.sessionExpired") };
+      }
       const payload = await readJsonPayload(res);
       if (!res.ok) {
         return {

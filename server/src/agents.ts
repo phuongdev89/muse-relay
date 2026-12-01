@@ -1,8 +1,10 @@
 import { type Express, type Request, type Response } from "express";
 import { requireOwnerAuth } from "./auth.js";
-import { cleanupMuseLocalData, cleanupOpenAIAgentLocalData } from "./db.js";
-import { env } from "./env.js";
-import { serviceRest, serviceRestAllRows } from "./supabase.js";
+import {
+  cleanupMuseLocalData,
+  cleanupOpenAIAgentLocalData,
+  db,
+} from "./db.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -10,33 +12,48 @@ const UUID_RE =
 interface ConversationParticipantRow {
   id: string;
   group_id: string | null;
-  participants: unknown;
+  participants: string;
+}
+
+function parseParticipantsJson(raw: string): unknown[] | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Removes an agent reference from all owner conversations' `participants`
  * arrays and deletes any conversation whose participant list becomes empty
- * (along with any linked relay group that only served that conversation).
+ * (returning any linked group IDs so callers can clean up orphaned groups).
  */
-async function cleanupAgentFromConversations(
+function cleanupAgentFromConversations(
   ownerId: string,
   agentKind: "muse" | "openai",
   agentRef: string,
-): Promise<{ removedGroupIds: string[]; error?: string }> {
-  const encOwner = encodeURIComponent(ownerId);
-  const convs = await serviceRestAllRows<ConversationParticipantRow>(
-    `relay_conversations?select=id,group_id,participants&owner_id=eq.${encOwner}`,
-  );
-  if (!convs) {
-    return { removedGroupIds: [], error: "supabase_query_failed" };
-  }
+): { removedGroupIds: string[] } {
+  const convs = db
+    .prepare(
+      "SELECT id, group_id, participants FROM relay_conversations WHERE owner_id = ?",
+    )
+    .all(ownerId) as ConversationParticipantRow[];
 
   const removedGroupIds: string[] = [];
   const normRef = agentRef.toLowerCase();
 
+  const deleteConvStmt = db.prepare(
+    "DELETE FROM relay_conversations WHERE id = ? AND owner_id = ?",
+  );
+  const updateConvStmt = db.prepare(
+    "UPDATE relay_conversations SET participants = ? WHERE id = ? AND owner_id = ?",
+  );
+
   for (const conv of convs) {
-    if (!Array.isArray(conv.participants)) continue;
-    const filtered = conv.participants.filter((item) => {
+    const list = parseParticipantsJson(conv.participants);
+    if (!list) continue;
+    const filtered = list.filter((item) => {
       if (!item || typeof item !== "object" || Array.isArray(item)) return true;
       const p = item as Record<string, unknown>;
       const kind = typeof p.kind === "string" ? p.kind : "";
@@ -44,31 +61,15 @@ async function cleanupAgentFromConversations(
       return !(kind === agentKind && ref === normRef);
     });
 
-    if (filtered.length === conv.participants.length) continue;
+    if (filtered.length === list.length) continue;
 
     if (filtered.length === 0) {
-      const delConv = await serviceRest(
-        "DELETE",
-        `relay_conversations?id=eq.${encodeURIComponent(conv.id)}&owner_id=eq.${encOwner}`,
-        undefined,
-        "return=minimal",
-      );
-      if (!delConv.ok) {
-        return { removedGroupIds, error: delConv.error ?? "conversation_delete_failed" };
-      }
+      deleteConvStmt.run(conv.id, ownerId);
       if (conv.group_id) {
         removedGroupIds.push(conv.group_id);
       }
     } else {
-      const patchConv = await serviceRest(
-        "PATCH",
-        `relay_conversations?id=eq.${encodeURIComponent(conv.id)}&owner_id=eq.${encOwner}`,
-        { participants: filtered },
-        "return=minimal",
-      );
-      if (!patchConv.ok) {
-        return { removedGroupIds, error: patchConv.error ?? "conversation_update_failed" };
-      }
+      updateConvStmt.run(JSON.stringify(filtered), conv.id, ownerId);
     }
   }
 
@@ -78,18 +79,15 @@ async function cleanupAgentFromConversations(
 /**
  * Removes empty or abandoned relay_groups after removing a Muse member.
  */
-async function cleanupMuseGroups(
+function cleanupMuseGroups(
   ownerId: string,
   recipient: string,
   candidateGroupIds: string[],
-): Promise<string | null> {
-  const encOwner = encodeURIComponent(ownerId);
-  const encRec = encodeURIComponent(recipient);
-
-  const ownerGroups = await serviceRestAllRows<{ id: string }>(
-    `relay_groups?select=id&owner_id=eq.${encOwner}`,
-  );
-  if (!ownerGroups) return "supabase_query_failed";
+): void {
+  const normRec = recipient.toLowerCase();
+  const ownerGroups = db
+    .prepare("SELECT id FROM relay_groups WHERE owner_id = ?")
+    .all(ownerId) as Array<{ id: string }>;
 
   const ownerGroupSet = new Set(ownerGroups.map((g) => g.id));
   const affectedGroupIds = new Set<string>();
@@ -98,54 +96,47 @@ async function cleanupMuseGroups(
   }
 
   if (ownerGroups.length > 0) {
-    const groupIdList = ownerGroups.map((g) => g.id).join(",");
-    const memberships = await serviceRestAllRows<{ group_id: string }>(
-      `relay_group_members?select=group_id&muse_recipient=eq.${encRec}&group_id=in.(${groupIdList})`,
-    );
-    if (!memberships) return "supabase_query_failed";
+    const memberships = db
+      .prepare(
+        `SELECT gm.group_id
+         FROM relay_group_members gm
+         JOIN relay_groups g ON g.id = gm.group_id
+         WHERE g.owner_id = ? AND LOWER(gm.muse_recipient) = ?`,
+      )
+      .all(ownerId, normRec) as Array<{ group_id: string }>;
     for (const m of memberships) {
       affectedGroupIds.add(m.group_id);
     }
 
-    const delMem = await serviceRest(
-      "DELETE",
-      `relay_group_members?muse_recipient=eq.${encRec}&group_id=in.(${groupIdList})`,
-      undefined,
-      "return=minimal",
-    );
-    if (!delMem.ok) return delMem.error ?? "group_member_delete_failed";
+    db.prepare(
+      `DELETE FROM relay_group_members
+       WHERE LOWER(muse_recipient) = ?
+         AND group_id IN (SELECT id FROM relay_groups WHERE owner_id = ?)`,
+    ).run(normRec, ownerId);
   }
 
+  const hasRemainingStmt = db.prepare(
+    "SELECT 1 AS ok FROM relay_group_members WHERE group_id = ? LIMIT 1",
+  );
+  const deleteGroupStmt = db.prepare(
+    "DELETE FROM relay_groups WHERE id = ? AND owner_id = ?",
+  );
   for (const gid of affectedGroupIds) {
-    const remaining = await serviceRestAllRows<{ group_id: string }>(
-      `relay_group_members?select=group_id&group_id=eq.${encodeURIComponent(gid)}&limit=1`,
-    );
-    if (remaining && remaining.length === 0) {
-      const delGroup = await serviceRest(
-        "DELETE",
-        `relay_groups?id=eq.${encodeURIComponent(gid)}&owner_id=eq.${encOwner}`,
-        undefined,
-        "return=minimal",
-      );
-      if (!delGroup.ok) return delGroup.error ?? "group_delete_failed";
+    const remaining = hasRemainingStmt.get(gid) as { ok: number } | undefined;
+    if (!remaining) {
+      deleteGroupStmt.run(gid, ownerId);
     }
   }
-
-  return null;
 }
 
 export function mountAgents(app: Express): void {
   app.delete(
     "/api/agents/muses/:recipient",
     requireOwnerAuth,
-    async (req: Request, res: Response) => {
+    (req: Request, res: Response) => {
       const ownerId = req.auth?.userId;
       if (!ownerId) {
         res.status(401).json({ error: "unauthorized" });
-        return;
-      }
-      if (!env.supabaseSecretKey) {
-        res.status(503).json({ error: "service_role_missing" });
         return;
       }
 
@@ -158,52 +149,39 @@ export function mountAgents(app: Express): void {
         return;
       }
 
-      const encOwner = encodeURIComponent(ownerId);
-      const encRec = encodeURIComponent(rawRec);
+      const deleted = db.transaction(() => {
+        const existing = db
+          .prepare(
+            "SELECT recipient FROM relay_muses WHERE LOWER(recipient) = ? AND owner_id = ? LIMIT 1",
+          )
+          .get(rawRec, ownerId) as { recipient: string } | undefined;
+        if (!existing) return false;
 
-      const existing = await serviceRestAllRows<{ recipient: string }>(
-        `relay_muses?select=recipient&recipient=eq.${encRec}&owner_id=eq.${encOwner}&limit=1`,
-      );
-      if (!existing) {
-        res.status(502).json({ error: "supabase_query_failed" });
-        return;
-      }
-      if (existing.length === 0) {
+        const convRes = cleanupAgentFromConversations(ownerId, "muse", rawRec);
+        cleanupMuseGroups(ownerId, rawRec, convRes.removedGroupIds);
+
+        db.prepare(
+          "DELETE FROM relay_project_agents WHERE agent_kind = 'muse' AND LOWER(agent_ref) = ? AND owner_id = ?",
+        ).run(rawRec, ownerId);
+        db.prepare(
+          "DELETE FROM relay_messages WHERE LOWER(recipient) = ? AND owner_id = ?",
+        ).run(rawRec, ownerId);
+        db.prepare(
+          "DELETE FROM relay_patches WHERE LOWER(recipient) = ? AND owner_id = ?",
+        ).run(rawRec, ownerId);
+        db.prepare(
+          "DELETE FROM relay_muses WHERE LOWER(recipient) = ? AND owner_id = ?",
+        ).run(rawRec, ownerId);
+
+        cleanupMuseLocalData(ownerId, rawRec);
+        return true;
+      })();
+
+      if (!deleted) {
         res.status(404).json({ error: "muse_not_found" });
         return;
       }
 
-      const convRes = await cleanupAgentFromConversations(ownerId, "muse", rawRec);
-      if (convRes.error) {
-        res.status(502).json({ error: convRes.error });
-        return;
-      }
-
-      const grpErr = await cleanupMuseGroups(ownerId, rawRec, convRes.removedGroupIds);
-      if (grpErr) {
-        res.status(502).json({ error: grpErr });
-        return;
-      }
-
-      // Remove project links, message queue/results/group_posts (cascade), and
-      // patch queue/results (cascade) before deleting the Muse registry row.
-      const relatedDeletes = [
-        `relay_project_agents?agent_kind=eq.muse&agent_ref=eq.${encRec}&owner_id=eq.${encOwner}`,
-        `relay_messages?recipient=eq.${encRec}&owner_id=eq.${encOwner}`,
-        `relay_patches?recipient=eq.${encRec}&owner_id=eq.${encOwner}`,
-        `relay_muses?recipient=eq.${encRec}&owner_id=eq.${encOwner}`,
-      ];
-      for (const path of relatedDeletes) {
-        const del = await serviceRest("DELETE", path, undefined, "return=minimal");
-        if (!del.ok) {
-          res.status(del.status || 502).json({
-            error: del.error ?? "muse_delete_failed",
-          });
-          return;
-        }
-      }
-
-      cleanupMuseLocalData(ownerId, rawRec);
       res.json({ deleted: rawRec });
     },
   );
@@ -211,14 +189,10 @@ export function mountAgents(app: Express): void {
   app.delete(
     "/api/agents/openai/:id",
     requireOwnerAuth,
-    async (req: Request, res: Response) => {
+    (req: Request, res: Response) => {
       const ownerId = req.auth?.userId;
       if (!ownerId) {
         res.status(401).json({ error: "unauthorized" });
-        return;
-      }
-      if (!env.supabaseSecretKey) {
-        res.status(503).json({ error: "service_role_missing" });
         return;
       }
 
@@ -229,43 +203,47 @@ export function mountAgents(app: Express): void {
         return;
       }
 
-      const encOwner = encodeURIComponent(ownerId);
-      const encId = encodeURIComponent(rawId);
+      const deleted = db.transaction(() => {
+        const existing = db
+          .prepare(
+            "SELECT id FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ? LIMIT 1",
+          )
+          .get(rawId, ownerId) as { id: string } | undefined;
+        if (!existing) return false;
 
-      const existing = await serviceRestAllRows<{ id: string }>(
-        `relay_agents_openai?select=id&id=eq.${encId}&owner_id=eq.${encOwner}&limit=1`,
-      );
-      if (!existing) {
-        res.status(502).json({ error: "supabase_query_failed" });
-        return;
-      }
-      if (existing.length === 0) {
+        const convRes = cleanupAgentFromConversations(ownerId, "openai", rawId);
+        for (const gid of convRes.removedGroupIds) {
+          const stillUsed = db
+            .prepare(
+              "SELECT 1 AS ok FROM relay_conversations WHERE group_id = ? AND owner_id = ? LIMIT 1",
+            )
+            .get(gid, ownerId) as { ok: number } | undefined;
+          if (!stillUsed) {
+            db.prepare(
+              "DELETE FROM relay_groups WHERE id = ? AND owner_id = ?",
+            ).run(gid, ownerId);
+          }
+        }
+
+        db.prepare(
+          "DELETE FROM relay_openai_messages WHERE LOWER(agent_ref) = ? AND owner_id = ?",
+        ).run(rawId, ownerId);
+        db.prepare(
+          "DELETE FROM relay_project_agents WHERE agent_kind = 'openai' AND LOWER(agent_ref) = ? AND owner_id = ?",
+        ).run(rawId, ownerId);
+        db.prepare(
+          "DELETE FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ?",
+        ).run(rawId, ownerId);
+
+        cleanupOpenAIAgentLocalData(ownerId, rawId);
+        return true;
+      })();
+
+      if (!deleted) {
         res.status(404).json({ error: "agent_not_found" });
         return;
       }
 
-      const convRes = await cleanupAgentFromConversations(ownerId, "openai", rawId);
-      if (convRes.error) {
-        res.status(502).json({ error: convRes.error });
-        return;
-      }
-
-      const relatedDeletes = [
-        `relay_openai_messages?agent_ref=eq.${encId}&owner_id=eq.${encOwner}`,
-        `relay_project_agents?agent_kind=eq.openai&agent_ref=eq.${encId}&owner_id=eq.${encOwner}`,
-        `relay_agents_openai?id=eq.${encId}&owner_id=eq.${encOwner}`,
-      ];
-      for (const path of relatedDeletes) {
-        const del = await serviceRest("DELETE", path, undefined, "return=minimal");
-        if (!del.ok) {
-          res.status(del.status || 502).json({
-            error: del.error ?? "agent_delete_failed",
-          });
-          return;
-        }
-      }
-
-      cleanupOpenAIAgentLocalData(ownerId, rawId);
       res.json({ deleted: rawId });
     },
   );

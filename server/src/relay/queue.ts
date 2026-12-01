@@ -1,0 +1,1411 @@
+import { randomUUID } from "node:crypto";
+import { db } from "../db.js";
+import { copyDropboxFile } from "../dropbox.js";
+import { env, isSubmitFrozen } from "../env.js";
+import { relayEvents } from "../events.js";
+import {
+  sha256Hex,
+  signMessage,
+  stableStringify,
+  verifyMessageSignature,
+} from "./crypto.js";
+import {
+  GROUP_TURN_LIMIT,
+  buildGroupContext,
+  buildGroupRules,
+  fanoutGroupMessage,
+  parseMentionTargets,
+  truncateUtterance,
+  type GroupMemberLike,
+} from "./groups.js";
+import {
+  isDropboxPathUnderRoot,
+  parseReferenceDropboxPathsByRecipient,
+  prependReplyQuote,
+  validateParams,
+  validateResultBody,
+  type ReplyToMeta,
+} from "./validation.js";
+
+const CLAIM_LEASE_SECONDS = 30 * 60;
+const CANDIDATE_LIMIT = 5;
+const HEARTBEAT_THROTTLE_MS = 60_000;
+const LEASE_SWEEP_INTERVAL_MS = 30_000;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface ResolvedMuse {
+  id: string;
+  ownerId: string;
+  recipient: string;
+  name: string;
+  dropboxRoot: string;
+  setupDone: boolean;
+  lastClaimAt: string | null;
+  relayVersion: string | null;
+  patchSeq: number | null;
+}
+
+const lastHeartbeatWriteMs = new Map<string, number>();
+let leaseSweeperTimer: ReturnType<typeof setInterval> | null = null;
+
+function getAllowedOwnerId(): string | null {
+  void env.relayOwnerId;
+  return process.env.RELAY_OWNER_ID?.trim() || null;
+}
+
+function safeJsonParseObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // malformed JSON
+  }
+  return null;
+}
+
+/**
+ * Resolves a Muse from its `x-relay-token` via SHA-256 hash lookup in
+ * `relay_muses`. Fail-closed: missing/unknown tokens return `null` with 0 DB
+ * writes.
+ */
+export function resolveMuse(token: string | undefined | null): ResolvedMuse | null {
+  if (!token) return null;
+  const tokenHash = sha256Hex(token);
+  const row = db
+    .prepare(
+      `SELECT id, owner_id, recipient, name, dropbox_root, setup_done, last_claim_at, relay_version, patch_seq
+       FROM relay_muses
+       WHERE token_hash = ?
+       LIMIT 1`,
+    )
+    .get(tokenHash) as
+    | {
+        id: string;
+        owner_id: string;
+        recipient: string;
+        name: string;
+        dropbox_root: string;
+        setup_done: number;
+        last_claim_at: string | null;
+        relay_version: string | null;
+        patch_seq: number | null;
+      }
+    | undefined;
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    recipient: String(row.recipient).toLowerCase(),
+    name: String(row.name),
+    dropboxRoot: String(row.dropbox_root),
+    setupDone: Number(row.setup_done) === 1,
+    lastClaimAt: typeof row.last_claim_at === "string" ? row.last_claim_at : null,
+    relayVersion: typeof row.relay_version === "string" ? row.relay_version : null,
+    patchSeq:
+      typeof row.patch_seq === "number" && Number.isInteger(row.patch_seq)
+        ? row.patch_seq
+        : null,
+  };
+}
+
+/** Looks up a registered Muse's `dropbox_root` by recipient id. */
+export function resolveRecipientRoot(recipient: string): string | null {
+  const row = db
+    .prepare(
+      `SELECT dropbox_root
+       FROM relay_muses
+       WHERE LOWER(recipient) = ?
+       LIMIT 1`,
+    )
+    .get(recipient.toLowerCase()) as { dropbox_root: string } | undefined;
+  if (!row?.dropbox_root) return null;
+  return String(row.dropbox_root);
+}
+
+/**
+ * Best-effort heartbeat stamp on `relay_muses`. Throttled to at most once per
+ * 60 seconds per Muse on empty polls, except when `forceWrite` is true (a
+ * message was claimed), `setup_done === 0`, `last_claim_at === null`, or
+ * `X-Relay-Version` / `X-Patch-Seq` headers differ from DB.
+ */
+export function recordClaimHeartbeat(
+  muse: ResolvedMuse,
+  headerVersion: string | null,
+  headerPatchSeq: number | null,
+  forceWrite: boolean,
+): void {
+  const nowMs = Date.now();
+  const versionChanged =
+    headerVersion !== null && headerVersion !== muse.relayVersion;
+  const seqChanged =
+    headerPatchSeq !== null && headerPatchSeq !== muse.patchSeq;
+  const mustWriteNow =
+    forceWrite ||
+    !muse.setupDone ||
+    muse.lastClaimAt === null ||
+    versionChanged ||
+    seqChanged;
+  const lastWritten = lastHeartbeatWriteMs.get(muse.id) ?? 0;
+
+  if (!mustWriteNow && nowMs - lastWritten < HEARTBEAT_THROTTLE_MS) {
+    return;
+  }
+
+  try {
+    const nowIso = new Date(nowMs).toISOString();
+    const sets = ["last_claim_at = ?", "setup_done = 1"];
+    const args: unknown[] = [nowIso];
+
+    if (versionChanged) {
+      sets.push("relay_version = ?", "version_checked_at = ?");
+      args.push(headerVersion, nowIso);
+    }
+    if (seqChanged) {
+      sets.push("patch_seq = ?");
+      args.push(headerPatchSeq);
+      if (!versionChanged) {
+        sets.push("version_checked_at = ?");
+        args.push(nowIso);
+      }
+    }
+
+    args.push(muse.id);
+    db.prepare(`UPDATE relay_muses SET ${sets.join(", ")} WHERE id = ?`).run(
+      ...args,
+    );
+    lastHeartbeatWriteMs.set(muse.id, nowMs);
+  } catch (err) {
+    console.error("[relay] heartbeat update failed:", err);
+  }
+}
+
+interface CandidateMessageRow {
+  id: string;
+  owner_id: string;
+  recipient: string;
+  action: string;
+  params: string;
+  nonce: string;
+  expires_at_unix: number;
+  signature: string;
+  attempts: number;
+}
+
+/**
+ * Atomically claims the oldest valid pending message for `muse` inside
+ * `BEGIN IMMEDIATE`, verifying HMAC-SHA256 signatures and attaching best-effort
+ * group context.
+ */
+export function claimMessage(
+  muse: ResolvedMuse,
+  headers: { relayVersion: string | null; patchSeq: number | null },
+): Record<string, unknown> {
+  const ownerAllowlist = getAllowedOwnerId();
+  const nowUnix = Math.floor(Date.now() / 1000);
+
+  const claimTx = db.transaction(() => {
+    const sql = ownerAllowlist
+      ? `SELECT id, owner_id, recipient, action, params, nonce, expires_at_unix, signature, attempts
+         FROM relay_messages
+         WHERE LOWER(recipient) = ? AND status = 'pending' AND expires_at_unix > ? AND owner_id = ?
+         ORDER BY created_at ASC
+         LIMIT ?`
+      : `SELECT id, owner_id, recipient, action, params, nonce, expires_at_unix, signature, attempts
+         FROM relay_messages
+         WHERE LOWER(recipient) = ? AND status = 'pending' AND expires_at_unix > ?
+         ORDER BY created_at ASC
+         LIMIT ?`;
+
+    const candidates = (
+      ownerAllowlist
+        ? db.prepare(sql).all(muse.recipient, nowUnix, ownerAllowlist, CANDIDATE_LIMIT)
+        : db.prepare(sql).all(muse.recipient, nowUnix, CANDIDATE_LIMIT)
+    ) as CandidateMessageRow[];
+
+    for (const candidate of candidates) {
+      const parsedParams = safeJsonParseObject(candidate.params);
+      const signatureOk =
+        parsedParams !== null &&
+        verifyMessageSignature(
+          {
+            id: candidate.id,
+            owner_id: candidate.owner_id,
+            recipient: candidate.recipient,
+            action: candidate.action,
+            params: parsedParams,
+            nonce: candidate.nonce,
+            expires_at_unix: candidate.expires_at_unix,
+          },
+          candidate.signature,
+        );
+
+      if (!signatureOk) {
+        const failedAt = new Date().toISOString();
+        const upd = db
+          .prepare(
+            `UPDATE relay_messages
+             SET status = 'failed', completed_at = ?
+             WHERE id = ? AND status = 'pending'`,
+          )
+          .run(failedAt, candidate.id);
+        if (upd.changes > 0) {
+          db.prepare(
+            `INSERT OR IGNORE INTO relay_results
+               (id, message_id, owner_id, status, output, error)
+             VALUES (?, ?, ?, 'failed', '{"dropbox_paths":[],"notes":null,"text":null}', 'invalid_signature')`,
+          ).run(randomUUID(), candidate.id, candidate.owner_id);
+        }
+        continue;
+      }
+
+      const claimId = randomUUID();
+      const claimExpiresAt = new Date(
+        (nowUnix + CLAIM_LEASE_SECONDS) * 1000,
+      ).toISOString();
+      const claimedAt = new Date().toISOString();
+
+      const upd = db
+        .prepare(
+          `UPDATE relay_messages
+           SET status = 'processing',
+               claim_id = ?,
+               claim_expires_at = ?,
+               claimed_at = ?,
+               attempts = attempts + 1
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .run(claimId, claimExpiresAt, claimedAt, candidate.id);
+
+      if (upd.changes === 0) continue;
+
+      return {
+        id: candidate.id,
+        claim_id: claimId,
+        recipient: candidate.recipient,
+        action: candidate.action,
+        params: parsedParams,
+        reference_signed_urls: [] as { path: string; signed_url: string }[],
+        claim_expires_at: claimExpiresAt,
+      };
+    }
+
+    return null;
+  });
+
+  const claimed = claimTx.immediate();
+
+  recordClaimHeartbeat(
+    muse,
+    headers.relayVersion,
+    headers.patchSeq,
+    claimed !== null,
+  );
+
+  if (!claimed) {
+    return { message: null };
+  }
+
+  let groupContext: {
+    system_prompt: string | null;
+    history: {
+      kind: "owner" | "muse";
+      from: string;
+      text: string;
+      created_at: string;
+    }[];
+  } | null = null;
+
+  try {
+    const ctx = buildGroupContext({
+      messageId: claimed.id,
+      museRecipient: muse.recipient,
+    });
+    if (ctx.isGroup) {
+      groupContext = {
+        system_prompt: ctx.systemPrompt,
+        history: ctx.history,
+      };
+    }
+  } catch (contextError) {
+    console.error("[relay] group context failed:", contextError);
+  }
+
+  return {
+    message: claimed,
+    ...(groupContext ? { group: groupContext } : {}),
+  };
+}
+
+/**
+ * Records a Muse's `submit_result` atomically with idempotent replay support,
+ * wakes SSE/sync waiters via `relayEvents`, and triggers best-effort group
+ * mention routing + Dropbox resource copy bridge.
+ */
+export async function submitResult(
+  muse: ResolvedMuse,
+  body: unknown,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const result = validateResultBody(body, muse.dropboxRoot);
+  const payloadSha256 = sha256Hex(
+    stableStringify({
+      message_id: result.message_id,
+      claim_id: result.claim_id,
+      status: result.status,
+      output: result.output,
+      error: result.error,
+    }),
+  );
+
+  const tx = db.transaction(() => {
+    const message = db
+      .prepare(
+        `SELECT id, owner_id, recipient, action, params, status, claim_id, claim_expires_at
+         FROM relay_messages
+         WHERE id = ?`,
+      )
+      .get(result.message_id) as
+      | {
+          id: string;
+          owner_id: string;
+          recipient: string;
+          action: string;
+          params: string;
+          status: string;
+          claim_id: string | null;
+          claim_expires_at: string | null;
+        }
+      | undefined;
+
+    if (!message) {
+      return { status: 404, body: { error: "message_not_found" } as Record<string, unknown> };
+    }
+    if (String(message.recipient).toLowerCase() !== muse.recipient) {
+      return { status: 403, body: { error: "recipient_mismatch" } };
+    }
+
+    const existingResult = db
+      .prepare(
+        `SELECT status, claim_id, payload_sha256
+         FROM relay_results
+         WHERE message_id = ?`,
+      )
+      .get(result.message_id) as
+      | {
+          status: string;
+          claim_id: string | null;
+          payload_sha256: string | null;
+        }
+      | undefined;
+
+    if (existingResult) {
+      if (
+        existingResult.claim_id === result.claim_id &&
+        existingResult.payload_sha256 === payloadSha256
+      ) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            message_id: result.message_id,
+            status: existingResult.status,
+          },
+          idempotentReplay: true,
+        };
+      }
+      return { status: 409, body: { error: "result_already_exists" } };
+    }
+
+    if (message.status !== "processing" || message.claim_id !== result.claim_id) {
+      return { status: 409, body: { error: "claim_mismatch" } };
+    }
+    if (
+      message.claim_expires_at &&
+      Date.parse(message.claim_expires_at) < Date.now()
+    ) {
+      return { status: 409, body: { error: "claim_expired" } };
+    }
+
+    if (result.status === "done" && message.action === "chat") {
+      const text = result.output["text"];
+      if (typeof text !== "string" || text.trim().length < 1) {
+        return { status: 400, body: { error: "chat result text is required" } };
+      }
+    }
+    if (result.status === "done" && message.action === "command") {
+      const text =
+        typeof result.output["text"] === "string"
+          ? result.output["text"].trim()
+          : "";
+      const notes =
+        typeof result.output["notes"] === "string"
+          ? result.output["notes"].trim()
+          : "";
+      if (!text && !notes) {
+        return {
+          status: 400,
+          body: { error: "command result output text or notes is required" },
+        };
+      }
+    }
+    if (
+      result.status === "done" &&
+      (message.action === "image" || message.action === "video")
+    ) {
+      const paths = result.output["dropbox_paths"];
+      if (!Array.isArray(paths) || paths.length < 1) {
+        return {
+          status: 400,
+          body: { error: "media result dropbox_paths is required" },
+        };
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO relay_results
+         (id, message_id, owner_id, status, output, error, claim_id, payload_sha256)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      randomUUID(),
+      result.message_id,
+      message.owner_id,
+      result.status,
+      JSON.stringify(result.output),
+      result.error,
+      result.claim_id,
+      payloadSha256,
+    );
+
+    db.prepare(
+      `UPDATE relay_messages
+       SET status = ?, completed_at = ?, claim_expires_at = NULL
+       WHERE id = ? AND claim_id = ? AND status = 'processing'`,
+    ).run(result.status, nowIso, result.message_id, result.claim_id);
+
+    // Best-effort telemetry update on relay_muses.
+    try {
+      const msgParams = safeJsonParseObject(message.params) ?? {};
+      const sets = ["last_result_at = ?"];
+      const args: unknown[] = [nowIso];
+
+      if (
+        result.status === "done" &&
+        message.action === "command" &&
+        msgParams["command"] === "version"
+      ) {
+        try {
+          const rawJson =
+            typeof result.output["text"] === "string" &&
+            result.output["text"].trim()
+              ? result.output["text"].trim()
+              : typeof result.output["notes"] === "string"
+                ? result.output["notes"].trim()
+                : "";
+          const parsed = rawJson
+            ? (JSON.parse(rawJson) as Record<string, unknown>)
+            : null;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const verRaw =
+              parsed["semver"] ?? parsed["relay_version"] ?? parsed["version"];
+            if (
+              typeof verRaw === "string" &&
+              /^[0-9A-Za-z._+-]{1,64}$/.test(verRaw.trim())
+            ) {
+              sets.push("relay_version = ?");
+              args.push(verRaw.trim());
+            }
+            const seqRaw = parsed["patch_seq"];
+            if (
+              typeof seqRaw === "number" &&
+              Number.isInteger(seqRaw) &&
+              seqRaw >= 0
+            ) {
+              sets.push("patch_seq = ?");
+              args.push(seqRaw);
+            }
+            if (
+              parsed["features"] !== undefined &&
+              parsed["features"] !== null &&
+              typeof parsed["features"] === "object"
+            ) {
+              sets.push("relay_features = ?");
+              args.push(JSON.stringify(parsed["features"]));
+            }
+            const shaRaw = parsed["code_sha256"] ?? parsed["sha256"];
+            if (
+              typeof shaRaw === "string" &&
+              /^[0-9a-f]{16,128}$/i.test(shaRaw.trim())
+            ) {
+              sets.push("relay_code_sha256 = ?");
+              args.push(shaRaw.trim().toLowerCase());
+            }
+            const checkedRaw = parsed["checked_at"];
+            const checkedAt =
+              typeof checkedRaw === "string" &&
+              !Number.isNaN(Date.parse(checkedRaw))
+                ? checkedRaw
+                : nowIso;
+            sets.push("version_checked_at = ?");
+            args.push(checkedAt);
+          }
+        } catch {
+          // Invalid JSON in version reply — keep last_result_at intact.
+        }
+      }
+
+      args.push(muse.id);
+      db.prepare(`UPDATE relay_muses SET ${sets.join(", ")} WHERE id = ?`).run(
+        ...args,
+      );
+    } catch (museErr) {
+      console.error("[relay] muse telemetry update failed:", museErr);
+    }
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        message_id: result.message_id,
+        status: result.status,
+      },
+      idempotentReplay: false,
+      messageAction: message.action,
+      messageOwnerId: message.owner_id,
+    };
+  });
+
+  const outcome = tx.immediate();
+  if (outcome.status !== 200 || outcome.idempotentReplay) {
+    return { status: outcome.status, body: outcome.body };
+  }
+
+  relayEvents.emitMessageResult(result.message_id);
+
+  // Best-effort group mention routing + Dropbox resource bridge.
+  if (result.status === "done" && outcome.messageAction === "chat") {
+    try {
+      const replyText = result.output["text"];
+      if (typeof replyText === "string" && replyText.trim().length > 0) {
+        const post = db
+          .prepare(
+            `SELECT group_id, turn
+             FROM relay_group_posts
+             WHERE message_id = ?`,
+          )
+          .get(result.message_id) as
+          | { group_id: string; turn: number }
+          | undefined;
+
+        if (post && post.turn < GROUP_TURN_LIMIT) {
+          const members = db
+            .prepare(
+              `SELECT muse_recipient, name
+               FROM relay_group_members
+               WHERE group_id = ?`,
+            )
+            .all(post.group_id) as Array<{
+            muse_recipient: string;
+            name: string;
+          }>;
+
+          const convRow = db
+            .prepare(
+              `SELECT id, participants
+               FROM relay_conversations
+               WHERE group_id = ?
+               LIMIT 1`,
+            )
+            .get(post.group_id) as
+            | { id: string; participants: string }
+            | undefined;
+
+          let parsedParticipants: unknown[] = [];
+          if (convRow?.participants) {
+            try {
+              const p = JSON.parse(convRow.participants) as unknown;
+              if (Array.isArray(p)) parsedParticipants = p;
+            } catch {
+              // ignore malformed participants JSON
+            }
+          }
+
+          const openaiMembers: GroupMemberLike[] = parsedParticipants
+            .filter(
+              (
+                p,
+              ): p is { kind: unknown; ref: unknown; name: unknown } =>
+                typeof p === "object" &&
+                p !== null &&
+                (p as { kind?: unknown }).kind === "openai" &&
+                typeof (p as { ref?: unknown }).ref === "string" &&
+                (p as { ref: string }).ref.length > 0 &&
+                typeof (p as { name?: unknown }).name === "string" &&
+                (p as { name: string }).name.trim().length > 0,
+            )
+            .map((p) => ({
+              muse_recipient: String(p.ref),
+              name: String(p.name).trim().slice(0, 64),
+              kind: "openai" as const,
+            }));
+
+          const targets = parseMentionTargets(
+            replyText,
+            [...members, ...openaiMembers],
+            muse.recipient,
+          );
+          const museTargets = targets.filter((t) => t.kind !== "openai");
+          const openaiTargets = targets.filter((t) => t.kind === "openai");
+
+          if (museTargets.length > 0 || openaiTargets.length > 0) {
+            const referenceDropboxPaths: string[] = [];
+            const rawPaths = result.output["dropbox_paths"];
+            if (
+              museTargets.length === 1 &&
+              Array.isArray(rawPaths) &&
+              rawPaths.length > 0
+            ) {
+              try {
+                const targetRoot = resolveRecipientRoot(
+                  museTargets[0]!.recipient,
+                );
+                if (
+                  targetRoot &&
+                  targetRoot.startsWith("/") &&
+                  !targetRoot.includes("..")
+                ) {
+                  const normalizedTargetRoot = targetRoot.endsWith("/")
+                    ? targetRoot
+                    : `${targetRoot}/`;
+                  const candidates = rawPaths
+                    .filter((p): p is string => typeof p === "string")
+                    .slice(0, 4);
+                  for (const fromPath of candidates) {
+                    const lastSlash = fromPath.lastIndexOf("/");
+                    const base =
+                      lastSlash >= 0 ? fromPath.slice(lastSlash + 1) : fromPath;
+                    if (
+                      !base ||
+                      base === "." ||
+                      base === ".." ||
+                      base.includes("..")
+                    ) {
+                      continue;
+                    }
+                    const toPath = `${normalizedTargetRoot}${post.group_id}/${base}`;
+                    if (
+                      !toPath.startsWith("/") ||
+                      toPath.includes("..") ||
+                      toPath.length > 512
+                    ) {
+                      continue;
+                    }
+                    const copied = await copyDropboxFile(fromPath, toPath);
+                    if (
+                      copied &&
+                      copied.startsWith("/") &&
+                      !copied.includes("..") &&
+                      copied.length <= 512
+                    ) {
+                      referenceDropboxPaths.push(copied);
+                    }
+                  }
+                }
+              } catch (bridgeError) {
+                console.error("[relay] dropbox bridge failed:", bridgeError);
+              }
+            }
+
+            fanoutGroupMessage({
+              groupId: post.group_id,
+              ownerId: outcome.messageOwnerId!,
+              fromKind: "muse",
+              fromName: muse.name.slice(0, 64),
+              turn: post.turn + 1,
+              utterance: truncateUtterance(replyText.trim()),
+              targets: [...museTargets, ...openaiTargets],
+              ...(referenceDropboxPaths.length > 0
+                ? { referenceDropboxPaths }
+                : {}),
+              ...(convRow?.id ? { conversationId: convRow.id } : {}),
+            });
+          }
+        }
+      }
+    } catch (chainError) {
+      console.error("[relay] group chain failed:", chainError);
+    }
+  }
+
+  return { status: outcome.status, body: outcome.body };
+}
+
+/**
+ * Core handler for owner message submission (`POST /api/messages/submit`),
+ * preserving exact `submit_message` Edge Function behavior for both direct
+ * and group (owner / OpenAI speaker / record-only) paths.
+ */
+export async function submitRelayMessage(
+  ownerId: string,
+  body: unknown,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  if (isSubmitFrozen()) {
+    return { status: 503, body: { error: "submit_frozen" } };
+  }
+
+  const ownerAllowlist = getAllowedOwnerId();
+  if (ownerAllowlist && ownerId !== ownerAllowlist) {
+    return { status: 403, body: { error: "forbidden" } };
+  }
+
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { status: 400, body: { error: "invalid_json" } };
+  }
+
+  const reqBody = body as {
+    recipient?: unknown;
+    action?: unknown;
+    params?: unknown;
+    group_id?: unknown;
+    owner_name?: unknown;
+    speaker?: unknown;
+    reference_dropbox_paths_by_recipient?: unknown;
+  };
+
+  try {
+    if (reqBody.group_id !== undefined) {
+      if (
+        typeof reqBody.group_id !== "string" ||
+        !UUID_RE.test(reqBody.group_id)
+      ) {
+        return { status: 400, body: { error: "group_id must be a UUID" } };
+      }
+      if (reqBody.action !== "chat") {
+        return {
+          status: 400,
+          body: { error: "group messages must use action 'chat'" },
+        };
+      }
+
+      const group = db
+        .prepare(
+          `SELECT id, name, rules
+           FROM relay_groups
+           WHERE id = ? AND owner_id = ?`,
+        )
+        .get(reqBody.group_id, ownerId) as
+        | { id: string; name: string; rules: string | null }
+        | undefined;
+      if (!group) {
+        return { status: 404, body: { error: "group_not_found" } };
+      }
+      const groupId = String(group.id);
+
+      let ownerName = "Owner";
+      if (reqBody.owner_name !== undefined) {
+        if (
+          typeof reqBody.owner_name !== "string" ||
+          reqBody.owner_name.trim().length < 1 ||
+          reqBody.owner_name.trim().length > 64
+        ) {
+          return {
+            status: 400,
+            body: { error: "owner_name must be a string of 1-64 characters" },
+          };
+        }
+        ownerName = reqBody.owner_name.trim();
+      }
+
+      let speaker: { ref: string; name: string; turn: number } | null = null;
+      if (reqBody.speaker !== undefined) {
+        const raw = reqBody.speaker;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          return { status: 400, body: { error: "speaker must be an object" } };
+        }
+        const rec = raw as Record<string, unknown>;
+        if (rec["kind"] !== "openai") {
+          return {
+            status: 400,
+            body: { error: "speaker.kind must be 'openai'" },
+          };
+        }
+        const ref = typeof rec["ref"] === "string" ? rec["ref"].trim() : "";
+        if (!UUID_RE.test(ref)) {
+          return {
+            status: 400,
+            body: { error: "speaker.ref must be an agent UUID" },
+          };
+        }
+
+        const rawPendingId = rec["pending_message_id"];
+        let pendingRow: {
+          id: string;
+          turn: number | null;
+          conversation_id: string;
+        } | null = null;
+        if (rawPendingId !== undefined && rawPendingId !== null) {
+          const pendingId =
+            typeof rawPendingId === "string" ? rawPendingId.trim() : "";
+          if (!UUID_RE.test(pendingId)) {
+            return {
+              status: 400,
+              body: {
+                error: "speaker.pending_message_id must be a message UUID",
+              },
+            };
+          }
+          const data = db
+            .prepare(
+              `SELECT id, turn, conversation_id
+               FROM relay_openai_messages
+               WHERE id = ? AND owner_id = ? AND status = 'pending'`,
+            )
+            .get(pendingId, ownerId) as
+            | { id: string; turn: number | null; conversation_id: string }
+            | undefined;
+          if (!data) {
+            return { status: 403, body: { error: "speaker_not_allowed" } };
+          }
+          pendingRow = data;
+        }
+
+        const rawTurn = rec["turn"] ?? 1;
+        if (
+          typeof rawTurn !== "number" ||
+          !Number.isInteger(rawTurn) ||
+          rawTurn < 1 ||
+          rawTurn > GROUP_TURN_LIMIT
+        ) {
+          return {
+            status: 400,
+            body: {
+              error: `speaker.turn must be an integer 1-${GROUP_TURN_LIMIT}`,
+            },
+          };
+        }
+        if (pendingRow === null && rawTurn !== 1) {
+          return { status: 400, body: { error: "speaker.turn must be 1" } };
+        }
+
+        const agentRow = db
+          .prepare(
+            `SELECT id, name
+             FROM relay_agents_openai
+             WHERE id = ? AND owner_id = ?`,
+          )
+          .get(ref, ownerId) as { id: string; name: string } | undefined;
+        if (!agentRow) {
+          return { status: 403, body: { error: "speaker_not_allowed" } };
+        }
+
+        const convRow = db
+          .prepare(
+            `SELECT id, participants
+             FROM relay_conversations
+             WHERE group_id = ? AND owner_id = ?
+             LIMIT 1`,
+          )
+          .get(groupId, ownerId) as
+          | { id: string; participants: string }
+          | undefined;
+
+        let participants: unknown[] = [];
+        if (convRow?.participants) {
+          try {
+            const p = JSON.parse(convRow.participants) as unknown;
+            if (Array.isArray(p)) participants = p;
+          } catch {
+            // ignore
+          }
+        }
+        const participating = participants.some(
+          (p) =>
+            typeof p === "object" &&
+            p !== null &&
+            (p as { kind?: unknown }).kind === "openai" &&
+            typeof (p as { ref?: unknown }).ref === "string" &&
+            (p as { ref: string }).ref === ref,
+        );
+        if (!convRow || !participating) {
+          return { status: 403, body: { error: "speaker_not_allowed" } };
+        }
+
+        const speakerName = String(agentRow.name).trim();
+        if (pendingRow !== null) {
+          if (String(pendingRow.conversation_id) !== String(convRow.id)) {
+            return { status: 403, body: { error: "speaker_not_allowed" } };
+          }
+        }
+
+        speaker = {
+          ref,
+          name: speakerName,
+          turn:
+            pendingRow !== null &&
+            typeof pendingRow.turn === "number" &&
+            Number.isInteger(pendingRow.turn) &&
+            pendingRow.turn >= 1
+              ? pendingRow.turn
+              : 1,
+        };
+      }
+
+      const validated = validateParams("chat", reqBody.params, ownerId);
+      const byRecipientMap = parseReferenceDropboxPathsByRecipient(
+        reqBody.reference_dropbox_paths_by_recipient,
+      );
+      const rawUtterance = String(validated.params["prompt"]);
+      const members = db
+        .prepare(
+          `SELECT muse_recipient, name
+           FROM relay_group_members
+           WHERE group_id = ?`,
+        )
+        .all(groupId) as Array<{ muse_recipient: string; name: string }>;
+      if (members.length < 1) {
+        return { status: 400, body: { error: "group_has_no_members" } };
+      }
+
+      if (typeof group.rules !== "string" || group.rules.length < 1) {
+        try {
+          const convRow = db
+            .prepare(
+              `SELECT participants
+               FROM relay_conversations
+               WHERE group_id = ?
+               LIMIT 1`,
+            )
+            .get(groupId) as { participants: string } | undefined;
+          let rawParticipants: unknown[] = [];
+          if (convRow?.participants) {
+            try {
+              const p = JSON.parse(convRow.participants) as unknown;
+              if (Array.isArray(p)) rawParticipants = p;
+            } catch {
+              // ignore
+            }
+          }
+          const externalAgents = rawParticipants
+            .filter(
+              (p): p is { kind?: unknown; name?: unknown } =>
+                typeof p === "object" &&
+                p !== null &&
+                (p as { kind?: unknown }).kind === "openai" &&
+                typeof (p as { name?: unknown }).name === "string" &&
+                (p as { name: string }).name.trim().length > 0,
+            )
+            .map((p) => ({ name: String(p.name).trim() }));
+
+          const rules = buildGroupRules(
+            String(group.name),
+            members,
+            externalAgents,
+          );
+          db.prepare(
+            `UPDATE relay_groups
+             SET rules = ?
+             WHERE id = ? AND (rules IS NULL OR rules = '')`,
+          ).run(rules, groupId);
+        } catch (rulesError) {
+          console.error("[relay] group rules generation failed:", rulesError);
+        }
+      }
+
+      const targets = parseMentionTargets(
+        rawUtterance,
+        members,
+        speaker ? speaker.ref : null,
+      );
+
+      if (speaker) {
+        if (targets.length === 0 || speaker.turn >= GROUP_TURN_LIMIT) {
+          return {
+            status: 201,
+            body: { group_id: groupId, message_ids: [], status: "recorded" },
+          };
+        }
+        const fanout = fanoutGroupMessage({
+          groupId,
+          ownerId,
+          fromKind: "openai",
+          fromName: speaker.name,
+          turn: speaker.turn + 1,
+          utterance: truncateUtterance(rawUtterance),
+          targets,
+        });
+        return {
+          status: 201,
+          body: {
+            group_id: groupId,
+            message_ids: fanout.messageIds,
+            status: "pending",
+            expires_at: fanout.expiresAt,
+          },
+        };
+      }
+
+      const replyTo = validated.params["reply_to"] as ReplyToMeta | undefined;
+      const formattedUtterance = prependReplyQuote(rawUtterance, replyTo);
+
+      if (targets.length > 0) {
+        const globalRefs = Array.isArray(
+          validated.params["reference_dropbox_paths"],
+        )
+          ? (validated.params["reference_dropbox_paths"] as string[])
+          : undefined;
+        const resolvedByRecipient: Record<string, string[]> = {};
+        for (const target of targets) {
+          const recLower = target.recipient.toLowerCase();
+          const pathsForTarget =
+            byRecipientMap?.[recLower] ??
+            (byRecipientMap === undefined && targets.length === 1
+              ? globalRefs
+              : undefined);
+          if (pathsForTarget && pathsForTarget.length > 0) {
+            const targetRoot = resolveRecipientRoot(recLower);
+            if (!targetRoot) {
+              throw new Error(
+                `reference_dropbox_paths must stay under a valid recipient root for ${recLower}`,
+              );
+            }
+            const normalizedRoot = targetRoot.endsWith("/")
+              ? targetRoot
+              : `${targetRoot}/`;
+            for (const p of pathsForTarget) {
+              if (!isDropboxPathUnderRoot(p, targetRoot)) {
+                throw new Error(
+                  `reference_dropbox_paths must stay under ${normalizedRoot}`,
+                );
+              }
+            }
+            resolvedByRecipient[recLower] = pathsForTarget;
+          }
+        }
+
+        const fanout = fanoutGroupMessage({
+          groupId,
+          ownerId,
+          fromKind: "owner",
+          fromName: ownerName,
+          turn: 1,
+          utterance: truncateUtterance(formattedUtterance),
+          targets,
+          command:
+            typeof validated.params["command"] === "string"
+              ? validated.params["command"]
+              : undefined,
+          ...(Object.keys(resolvedByRecipient).length > 0
+            ? { referenceDropboxPathsByRecipient: resolvedByRecipient }
+            : {}),
+          ...(replyTo ? { replyTo } : {}),
+        });
+        return {
+          status: 201,
+          body: {
+            group_id: groupId,
+            message_ids: fanout.messageIds,
+            status: "pending",
+            expires_at: fanout.expiresAt,
+          },
+        };
+      }
+
+      // No valid mention: record-only `done` utterance addressed to ownerId.
+      const id = randomUUID();
+      const nonce = randomUUID();
+      const expiresAtUnix = Math.floor(Date.now() / 1000) + CLAIM_LEASE_SECONDS;
+      const expiresAt = new Date(expiresAtUnix * 1000).toISOString();
+      const recordRefs = Array.isArray(
+        validated.params["reference_dropbox_paths"],
+      )
+        ? (validated.params["reference_dropbox_paths"] as string[])
+        : [];
+      const params: Record<string, unknown> = {
+        prompt: `[${ownerName}]: ${truncateUtterance(formattedUtterance)}`,
+        thread_id: groupId,
+        ...(recordRefs.length > 0
+          ? { reference_dropbox_paths: recordRefs }
+          : {}),
+        ...(replyTo ? { reply_to: replyTo } : {}),
+      };
+      const recordRecipient = ownerId.toLowerCase();
+      const signature = signMessage({
+        id,
+        owner_id: ownerId,
+        recipient: recordRecipient,
+        action: "chat",
+        params,
+        nonce,
+        expires_at_unix: expiresAtUnix,
+      });
+
+      const recordTx = db.transaction(() => {
+        db.prepare(
+          `INSERT INTO relay_messages
+             (id, owner_id, recipient, action, params, status, completed_at, nonce, expires_at, expires_at_unix, signature)
+           VALUES (?, ?, ?, 'chat', ?, 'done', ?, ?, ?, ?, ?)`,
+        ).run(
+          id,
+          ownerId,
+          recordRecipient,
+          JSON.stringify(params),
+          new Date().toISOString(),
+          nonce,
+          expiresAt,
+          expiresAtUnix,
+          signature,
+        );
+        db.prepare(
+          `INSERT INTO relay_group_posts
+             (message_id, group_id, owner_id, from_kind, from_name, turn, batch_id)
+           VALUES (?, ?, ?, 'owner', ?, 1, ?)`,
+        ).run(id, groupId, ownerId, ownerName, randomUUID());
+      });
+      recordTx.immediate();
+
+      return {
+        status: 201,
+        body: {
+          group_id: groupId,
+          message_ids: [id],
+          status: "done",
+          expires_at: expiresAt,
+        },
+      };
+    }
+
+    // Direct single-recipient path.
+    if (
+      typeof reqBody.recipient !== "string" ||
+      reqBody.recipient.trim().length < 1
+    ) {
+      return { status: 400, body: { error: "recipient is required" } };
+    }
+    const recipient = reqBody.recipient.trim().toLowerCase();
+    const dropboxRoot = resolveRecipientRoot(recipient);
+    if (!dropboxRoot) {
+      return { status: 403, body: { error: "recipient_mismatch" } };
+    }
+
+    const validated = validateParams(reqBody.action, reqBody.params, ownerId);
+    const refDropboxPaths = validated.params["reference_dropbox_paths"];
+    if (Array.isArray(refDropboxPaths)) {
+      for (const p of refDropboxPaths) {
+        if (!isDropboxPathUnderRoot(p, dropboxRoot)) {
+          throw new Error(
+            `reference_dropbox_paths must stay under ${dropboxRoot}`,
+          );
+        }
+      }
+    }
+
+    const singleReplyTo = validated.params["reply_to"] as
+      | ReplyToMeta
+      | undefined;
+    if (singleReplyTo) {
+      const quoted = prependReplyQuote(
+        String(validated.params["prompt"]),
+        singleReplyTo,
+      );
+      validated.params["prompt"] =
+        quoted.length > 4000 ? `${quoted.slice(0, 3999)}…` : quoted;
+    }
+
+    const id = randomUUID();
+    const nonce = randomUUID();
+    const expiresAtUnix = Math.floor(Date.now() / 1000) + CLAIM_LEASE_SECONDS;
+    const expiresAt = new Date(expiresAtUnix * 1000).toISOString();
+
+    const signature = signMessage({
+      id,
+      owner_id: ownerId,
+      recipient,
+      action: validated.action,
+      params: validated.params,
+      nonce,
+      expires_at_unix: expiresAtUnix,
+    });
+
+    db.prepare(
+      `INSERT INTO relay_messages
+         (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+    ).run(
+      id,
+      ownerId,
+      recipient,
+      validated.action,
+      JSON.stringify(validated.params),
+      nonce,
+      expiresAt,
+      expiresAtUnix,
+      signature,
+    );
+
+    relayEvents.emitMessageQueued(recipient);
+
+    return {
+      status: 201,
+      body: { message_id: id, status: "pending", expires_at: expiresAt },
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "internal_error";
+    const status =
+      message.startsWith("Unknown param") ||
+      message.includes("must be") ||
+      message.includes("must stay")
+        ? 400
+        : 500;
+    return { status, body: { error: message } };
+  }
+}
+
+/**
+ * Transitions expired `processing` leases and expired `pending` patches
+ * inside SQLite (`BEGIN IMMEDIATE`), emitting `relayEvents.emitMessageResult`
+ * for expired messages. Never auto-retries!
+ */
+export function sweepExpiredLeases(): {
+  expiredMessages: number;
+  expiredPatches: number;
+} {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiredMessageIds: string[] = [];
+
+  const counts = db.transaction(() => {
+    let expiredMessages = 0;
+    let expiredPatches = 0;
+
+    // 1. Expired processing message leases.
+    const processingMessages = db
+      .prepare(
+        `SELECT id, owner_id, claim_expires_at
+         FROM relay_messages
+         WHERE status = 'processing' AND claim_expires_at IS NOT NULL`,
+      )
+      .all() as Array<{
+      id: string;
+      owner_id: string;
+      claim_expires_at: string;
+    }>;
+
+    for (const row of processingMessages) {
+      const expMs = Date.parse(row.claim_expires_at);
+      if (Number.isNaN(expMs) || expMs >= nowMs) continue;
+      const upd = db
+        .prepare(
+          `UPDATE relay_messages
+           SET status = 'failed', completed_at = ?, claim_expires_at = NULL
+           WHERE id = ? AND status = 'processing'`,
+        )
+        .run(nowIso, row.id);
+      if (upd.changes > 0) {
+        db.prepare(
+          `INSERT OR IGNORE INTO relay_results
+             (id, message_id, owner_id, status, output, error)
+           VALUES (?, ?, ?, 'failed', '{"dropbox_paths":[],"notes":null,"text":null}', 'lease_expired')`,
+        ).run(randomUUID(), row.id, row.owner_id);
+        expiredMessageIds.push(row.id);
+        expiredMessages++;
+      }
+    }
+
+    // 2. Expired processing patch leases (never auto-retry).
+    const processingPatches = db
+      .prepare(
+        `SELECT id, owner_id, claim_expires_at
+         FROM relay_patches
+         WHERE status = 'processing' AND claim_expires_at IS NOT NULL`,
+      )
+      .all() as Array<{
+      id: string;
+      owner_id: string;
+      claim_expires_at: string;
+    }>;
+
+    for (const row of processingPatches) {
+      const expMs = Date.parse(row.claim_expires_at);
+      if (Number.isNaN(expMs) || expMs >= nowMs) continue;
+      const upd = db
+        .prepare(
+          `UPDATE relay_patches
+           SET status = 'failed', completed_at = ?, claim_expires_at = NULL
+           WHERE id = ? AND status = 'processing'`,
+        )
+        .run(nowIso, row.id);
+      if (upd.changes > 0) {
+        db.prepare(
+          `INSERT OR IGNORE INTO relay_patch_results
+             (id, patch_id, owner_id, status, result, error)
+           VALUES (?, ?, ?, 'failed', '{}', 'lease_expired')`,
+        ).run(randomUUID(), row.id, row.owner_id);
+        expiredPatches++;
+      }
+    }
+
+    // 3. Expired pending patches -> patch_expired.
+    const pendingPatches = db
+      .prepare(
+        `SELECT id, owner_id, expires_at
+         FROM relay_patches
+         WHERE status = 'pending'`,
+      )
+      .all() as Array<{
+      id: string;
+      owner_id: string;
+      expires_at: string;
+    }>;
+
+    for (const row of pendingPatches) {
+      const expMs = Date.parse(row.expires_at);
+      if (Number.isNaN(expMs) || expMs > nowMs) continue;
+      const upd = db
+        .prepare(
+          `UPDATE relay_patches
+           SET status = 'failed', completed_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .run(nowIso, row.id);
+      if (upd.changes > 0) {
+        db.prepare(
+          `INSERT OR IGNORE INTO relay_patch_results
+             (id, patch_id, owner_id, status, result, error)
+           VALUES (?, ?, ?, 'failed', '{}', 'patch_expired')`,
+        ).run(randomUUID(), row.id, row.owner_id);
+        expiredPatches++;
+      }
+    }
+
+    return { expiredMessages, expiredPatches };
+  }).immediate();
+
+  for (const id of expiredMessageIds) {
+    relayEvents.emitMessageResult(id);
+  }
+
+  return counts;
+}
+
+/** Starts the periodic 30-second lease sweeper (`.unref()`ed). */
+export function startLeaseSweeper(): void {
+  if (leaseSweeperTimer) return;
+  leaseSweeperTimer = setInterval(() => {
+    try {
+      sweepExpiredLeases();
+    } catch (err) {
+      console.error("[relay] lease sweeper failed:", err);
+    }
+  }, LEASE_SWEEP_INTERVAL_MS);
+  leaseSweeperTimer.unref();
+}
+
+/** Stops the periodic lease sweeper timer. */
+export function stopLeaseSweeper(): void {
+  if (leaseSweeperTimer) {
+    clearInterval(leaseSweeperTimer);
+    leaseSweeperTimer = null;
+  }
+}
