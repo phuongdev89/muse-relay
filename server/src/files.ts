@@ -1,0 +1,681 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import express, { type Express, type Request, type Response } from "express";
+import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
+import { db, dbPath } from "./db.js";
+import { env } from "./env.js";
+
+export const MAX_GATEWAY_FILE_BYTES = 100 * 1024 * 1024;
+const FILE_TOKEN_TTL_SEC = 4 * 3600;
+const FILE_TOKEN_LEEWAY_SEC = 30;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const THREAD_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+const MIME_BY_EXT: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  avif: "image/avif",
+  svg: "image/svg+xml",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+  mkv: "video/x-matroska",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  ogg: "audio/ogg",
+  pdf: "application/pdf",
+  txt: "text/plain; charset=utf-8",
+  md: "text/markdown; charset=utf-8",
+  csv: "text/csv; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  zip: "application/zip",
+};
+
+export interface GatewayFileRecord {
+  id: string;
+  owner_id: string;
+  uploader_kind: "owner" | "muse" | "api";
+  recipient: string | null;
+  thread_id: string | null;
+  message_id: string | null;
+  claim_id: string | null;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+  disk_path: string;
+  created_at: string;
+}
+
+export interface SavedGatewayFile {
+  id: string;
+  gwPath: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  sha256: string;
+  createdAt: string;
+  messageId?: string | null;
+  claimId?: string | null;
+  deduplicated?: boolean;
+}
+
+export function getFilesRootDir(): string {
+  const dir = path.resolve(path.dirname(dbPath), "files");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function fileSigningKey(): string {
+  return (
+    process.env.RELAY_SIGNING_SECRET?.trim() ||
+    env.relaySigningSecret ||
+    env.supabaseSecretKey ||
+    ""
+  );
+}
+
+/** Parses `gw://<uuid>/<filename>`; returns null when invalid. */
+export function parseGatewayFilePath(
+  raw: unknown,
+): { fileId: string; filename: string } | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (
+    !trimmed.startsWith("gw://") ||
+    trimmed.length < 44 ||
+    trimmed.length > 512 ||
+    trimmed.includes("..") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("\0") ||
+    trimmed.includes("\r") ||
+    trimmed.includes("\n")
+  ) {
+    return null;
+  }
+  const rest = trimmed.slice("gw://".length);
+  const slashIdx = rest.indexOf("/");
+  if (slashIdx <= 0) return null;
+  const fileId = rest.slice(0, slashIdx).toLowerCase();
+  const filename = rest.slice(slashIdx + 1);
+  if (!UUID_RE.test(fileId)) return null;
+  if (!filename || filename.includes("/") || filename.length > 200) {
+    return null;
+  }
+  return { fileId, filename };
+}
+
+/** Returns true when `raw` is a syntactically valid `gw://<uuid>/<filename>` path. */
+export function isGatewayFilePath(raw: unknown): raw is string {
+  return parseGatewayFilePath(raw) !== null;
+}
+
+export function sanitizeGatewayFileName(raw: string): string {
+  const base = raw.split(/[\\/]/).pop() ?? "file";
+  const cleaned = base
+    .replace(/[\0\r\n]/g, "")
+    .replace(/\.\./g, ".")
+    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .replace(/^_+/, "")
+    .slice(0, 120);
+  return cleaned || "file.bin";
+}
+
+export function inferMimeType(filename: string, provided?: string): string {
+  const cleanProvided = provided?.split(";")[0]?.trim().toLowerCase();
+  if (
+    cleanProvided &&
+    cleanProvided !== "application/octet-stream" &&
+    /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(cleanProvided)
+  ) {
+    return cleanProvided;
+  }
+  const dot = filename.lastIndexOf(".");
+  const ext = dot >= 0 ? filename.slice(dot + 1).toLowerCase() : "";
+  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+function resolveSafeDiskPath(relativeOrAbs: string): string | null {
+  const root = getFilesRootDir();
+  const resolved = path.isAbsolute(relativeOrAbs)
+    ? path.resolve(relativeOrAbs)
+    : path.resolve(root, relativeOrAbs);
+  if (!resolved.startsWith(`${root}${path.sep}`)) {
+    return null;
+  }
+  return resolved;
+}
+
+/**
+ * Persists a buffer to local Gateway disk storage (`data/files/`) and records
+ * metadata in SQLite `relay_files`, with optional SHA-256 verification and
+ * claim-bound retry deduplication.
+ */
+export function saveGatewayFile(opts: {
+  ownerId: string;
+  uploaderKind: "owner" | "muse" | "api";
+  recipient?: string | null;
+  threadId?: string | null;
+  messageId?: string | null;
+  claimId?: string | null;
+  expectedSha256?: string | null;
+  filename: string;
+  mimeType?: string;
+  buffer: Buffer;
+}): SavedGatewayFile {
+  if (!Buffer.isBuffer(opts.buffer) || opts.buffer.length < 1) {
+    throw new Error("empty_file");
+  }
+  if (opts.buffer.length > MAX_GATEWAY_FILE_BYTES) {
+    throw new Error("file_too_large");
+  }
+
+  const ownerId = opts.ownerId.trim().toLowerCase();
+  if (!UUID_RE.test(ownerId)) {
+    throw new Error("invalid_owner_id");
+  }
+  const recipient = opts.recipient ? opts.recipient.trim().toLowerCase() : null;
+  const threadId =
+    opts.threadId && THREAD_ID_RE.test(opts.threadId.trim())
+      ? opts.threadId.trim()
+      : null;
+  const messageId = opts.messageId ? opts.messageId.trim().toLowerCase() : null;
+  const claimId = opts.claimId ? opts.claimId.trim().toLowerCase() : null;
+  const expectedSha256 = opts.expectedSha256
+    ? opts.expectedSha256.trim().toLowerCase()
+    : null;
+
+  const safeName = sanitizeGatewayFileName(opts.filename);
+  const sha256 = createHash("sha256").update(opts.buffer).digest("hex");
+  if (expectedSha256 && expectedSha256 !== sha256) {
+    throw new Error("sha256_mismatch");
+  }
+
+  const persistTx = db.transaction((): SavedGatewayFile => {
+    if (messageId && claimId) {
+      const existingRows = (
+        recipient !== null
+          ? db
+              .prepare(
+                `SELECT id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at
+                 FROM relay_files
+                 WHERE owner_id = ? AND recipient = ? AND message_id = ? AND claim_id = ? AND filename = ? AND sha256 = ?
+                 ORDER BY created_at ASC
+                 LIMIT 5`,
+              )
+              .all(ownerId, recipient, messageId, claimId, safeName, sha256)
+          : db
+              .prepare(
+                `SELECT id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at
+                 FROM relay_files
+                 WHERE owner_id = ? AND recipient IS NULL AND message_id = ? AND claim_id = ? AND filename = ? AND sha256 = ?
+                 ORDER BY created_at ASC
+                 LIMIT 5`,
+              )
+              .all(ownerId, messageId, claimId, safeName, sha256)
+      ) as GatewayFileRecord[];
+
+      for (const existing of existingRows) {
+        const abs = resolveSafeDiskPath(existing.disk_path);
+        if (abs && fs.existsSync(abs)) {
+          return {
+            id: existing.id,
+            gwPath: `gw://${existing.id}/${existing.filename}`,
+            filename: existing.filename,
+            mimeType: existing.mime_type,
+            size: existing.size_bytes,
+            sha256: existing.sha256,
+            createdAt: existing.created_at,
+            messageId: existing.message_id ?? null,
+            claimId: existing.claim_id ?? null,
+            deduplicated: true,
+          };
+        }
+        db.prepare("DELETE FROM relay_files WHERE id = ?").run(existing.id);
+      }
+    }
+
+    const id = randomUUID().toLowerCase();
+    const mimeType = inferMimeType(safeName, opts.mimeType);
+    const createdAt = new Date().toISOString();
+
+    const relPath = path.join(ownerId, `${id}_${safeName}`);
+    const absPath = resolveSafeDiskPath(relPath);
+    if (!absPath) {
+      throw new Error("invalid_disk_path");
+    }
+
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    fs.writeFileSync(absPath, opts.buffer);
+
+    try {
+      db.prepare(
+        `INSERT INTO relay_files
+           (id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        ownerId,
+        opts.uploaderKind,
+        recipient,
+        threadId,
+        messageId,
+        claimId,
+        safeName,
+        mimeType,
+        opts.buffer.length,
+        sha256,
+        relPath,
+        createdAt,
+      );
+    } catch (err) {
+      fs.rmSync(absPath, { force: true });
+      throw err;
+    }
+
+    return {
+      id,
+      gwPath: `gw://${id}/${safeName}`,
+      filename: safeName,
+      mimeType,
+      size: opts.buffer.length,
+      sha256,
+      createdAt,
+      messageId,
+      claimId,
+      deduplicated: false,
+    };
+  });
+
+  return persistTx.immediate();
+}
+
+export function getGatewayFileById(id: string): GatewayFileRecord | null {
+  const cleanId = id.trim().toLowerCase();
+  if (!UUID_RE.test(cleanId)) return null;
+  const row = db
+    .prepare(
+      `SELECT id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at
+       FROM relay_files
+       WHERE id = ?
+       LIMIT 1`,
+    )
+    .get(cleanId) as GatewayFileRecord | undefined;
+  return row ?? null;
+}
+
+export function getGatewayFileForOwner(
+  gwPathOrId: string,
+  ownerId: string,
+): GatewayFileRecord | null {
+  const parsed = parseGatewayFilePath(gwPathOrId);
+  const fileId = parsed ? parsed.fileId : gwPathOrId.trim().toLowerCase();
+  const row = getGatewayFileById(fileId);
+  if (!row) return null;
+  if (row.owner_id.toLowerCase() !== ownerId.trim().toLowerCase()) {
+    return null;
+  }
+  const abs = resolveSafeDiskPath(row.disk_path);
+  if (!abs || !fs.existsSync(abs)) {
+    return null;
+  }
+  return row;
+}
+
+export function isGatewayFileOwnedBy(gwPath: string, ownerId: string): boolean {
+  return getGatewayFileForOwner(gwPath, ownerId) !== null;
+}
+
+/**
+ * Verifies that a `gw://` output path submitted by an agent exists on disk,
+ * belongs to the expected owner, was uploaded by that agent (`uploader_kind === "muse"`),
+ * and is bound to the exact `(recipient, messageId, claimId)`.
+ */
+export function verifyMuseOutputGatewayFile(
+  gwPath: string,
+  expected: {
+    ownerId: string;
+    recipient: string;
+    messageId: string;
+    claimId: string;
+  },
+):
+  | { ok: true }
+  | {
+      ok: false;
+      code:
+        | "invalid_path"
+        | "file_not_found"
+        | "file_ownership_mismatch"
+        | "file_binding_mismatch";
+      message: string;
+    } {
+  const parsed = parseGatewayFilePath(gwPath);
+  if (!parsed) {
+    return {
+      ok: false,
+      code: "invalid_path",
+      message: "Invalid gateway file path",
+    };
+  }
+  const record = getGatewayFileById(parsed.fileId);
+  if (!record) {
+    return {
+      ok: false,
+      code: "file_not_found",
+      message: "Gateway file not found",
+    };
+  }
+  const abs = resolveSafeDiskPath(record.disk_path);
+  if (!abs || !fs.existsSync(abs)) {
+    return {
+      ok: false,
+      code: "file_not_found",
+      message: "Gateway file missing on disk",
+    };
+  }
+  if (record.owner_id.toLowerCase() !== expected.ownerId.trim().toLowerCase()) {
+    return {
+      ok: false,
+      code: "file_ownership_mismatch",
+      message: "Gateway file belongs to another owner",
+    };
+  }
+  if (record.uploader_kind !== "muse") {
+    return {
+      ok: false,
+      code: "file_binding_mismatch",
+      message: "Gateway file was not uploaded by an agent",
+    };
+  }
+  if ((record.recipient ?? "").toLowerCase() !== expected.recipient.trim().toLowerCase()) {
+    return {
+      ok: false,
+      code: "file_binding_mismatch",
+      message: "Gateway file recipient does not match",
+    };
+  }
+  if (
+    (record.message_id ?? "").toLowerCase() !== expected.messageId.trim().toLowerCase() ||
+    (record.claim_id ?? "").toLowerCase() !== expected.claimId.trim().toLowerCase()
+  ) {
+    return {
+      ok: false,
+      code: "file_binding_mismatch",
+      message: "Gateway file is not bound to this message claim",
+    };
+  }
+  return { ok: true };
+}
+
+export function readGatewayFileBuffer(
+  gwPath: string,
+  maxBytes = MAX_GATEWAY_FILE_BYTES,
+): { buffer: Buffer; name: string; size: number; mimeType: string } {
+  const parsed = parseGatewayFilePath(gwPath);
+  if (!parsed) {
+    throw new Error("invalid_gateway_file_path");
+  }
+  const record = getGatewayFileById(parsed.fileId);
+  if (!record) {
+    throw new Error("gateway_file_not_found");
+  }
+  if (record.size_bytes > maxBytes) {
+    throw new Error(`gateway_file_too_large (${record.size_bytes} > ${maxBytes})`);
+  }
+  const abs = resolveSafeDiskPath(record.disk_path);
+  if (!abs || !fs.existsSync(abs)) {
+    throw new Error("gateway_file_missing_on_disk");
+  }
+  const buffer = fs.readFileSync(abs);
+  return {
+    buffer,
+    name: record.filename,
+    size: buffer.length,
+    mimeType: record.mime_type,
+  };
+}
+
+function signFileToken(fileId: string, expUnix: number): string {
+  const secret = fileSigningKey();
+  if (!secret) {
+    throw new Error("file_signing_unavailable");
+  }
+  return createHmac("sha256", secret)
+    .update(`gateway-file-v1|${fileId.toLowerCase()}|${expUnix}`)
+    .digest("hex");
+}
+
+export function verifyGatewayFileQuery(
+  fileId: string,
+  expUnix: number,
+  sigHex: string,
+): boolean {
+  const secret = fileSigningKey();
+  if (!secret || !UUID_RE.test(fileId) || !Number.isInteger(expUnix) || !sigHex) {
+    return false;
+  }
+  if (expUnix + FILE_TOKEN_LEEWAY_SEC < Math.floor(Date.now() / 1000)) {
+    return false;
+  }
+  const expected = Buffer.from(signFileToken(fileId, expUnix), "hex");
+  const presented = Buffer.from(sigHex, "hex");
+  return (
+    expected.length === presented.length &&
+    timingSafeEqual(expected, presented)
+  );
+}
+
+/** Builds a same-origin HMAC-signed proxy URL (`/api/files/:id?exp=...&sig=...`). */
+export function buildGatewayApiProxyUrl(
+  fileId: string,
+  ttlSec = FILE_TOKEN_TTL_SEC,
+): string | null {
+  if (!fileSigningKey()) return null;
+  const cleanId = fileId.trim().toLowerCase();
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const sig = signFileToken(cleanId, exp);
+  return `/api/files/${encodeURIComponent(cleanId)}?exp=${exp}&sig=${sig}`;
+}
+
+/** Builds a Muse-facing signed URL (`<baseUrl>/functions/v1/files/:id?exp=...&sig=...`). */
+export function buildGatewayMuseSignedUrl(
+  fileId: string,
+  baseUrl?: string,
+  ttlSec = 3600,
+): string | null {
+  if (!fileSigningKey()) return null;
+  const cleanId = fileId.trim().toLowerCase();
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const sig = signFileToken(cleanId, exp);
+  const rel = `/functions/v1/files/${encodeURIComponent(cleanId)}?exp=${exp}&sig=${sig}`;
+  const cleanBase = baseUrl?.trim().replace(/\/+$/, "");
+  return cleanBase ? `${cleanBase}${rel}` : rel;
+}
+
+/** Streams a local gateway file with HTTP Range support (`200` or `206`). */
+export function streamGatewayFileToResponse(
+  req: Request,
+  res: Response,
+  record: GatewayFileRecord,
+): void {
+  const abs = resolveSafeDiskPath(record.disk_path);
+  if (!abs || !fs.existsSync(abs)) {
+    res.status(404).json({ error: "file_not_found" });
+    return;
+  }
+
+  const stat = fs.statSync(abs);
+  const totalSize = stat.size;
+  res.setHeader("Content-Type", record.mime_type || "application/octet-stream");
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("Cache-Control", "private, max-age=300");
+  res.setHeader("ETag", `"${record.sha256}"`);
+
+  if (req.query.download === "1") {
+    const safeDisp = record.filename.replace(/["\\\r\n]/g, "_");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${safeDisp}"; filename*=UTF-8''${encodeURIComponent(record.filename)}`,
+    );
+  }
+
+  const rangeHeader = req.headers.range;
+  if (typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (!match) {
+      res.status(416).setHeader("Content-Range", `bytes */${totalSize}`).end();
+      return;
+    }
+    const startStr = match[1] ?? "";
+    const endStr = match[2] ?? "";
+    let start = startStr ? Number(startStr) : 0;
+    let end = endStr ? Number(endStr) : totalSize - 1;
+
+    if (!startStr && endStr) {
+      const suffixLen = Number(endStr);
+      start = Math.max(0, totalSize - suffixLen);
+      end = totalSize - 1;
+    }
+
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      end < start ||
+      start >= totalSize
+    ) {
+      res.status(416).setHeader("Content-Range", `bytes */${totalSize}`).end();
+      return;
+    }
+    end = Math.min(end, totalSize - 1);
+
+    res.status(206);
+    res.setHeader("Content-Range", `bytes ${start}-${end}/${totalSize}`);
+    res.setHeader("Content-Length", String(end - start + 1));
+    fs.createReadStream(abs, { start, end }).pipe(res);
+    return;
+  }
+
+  res.status(200);
+  res.setHeader("Content-Length", String(totalSize));
+  fs.createReadStream(abs).pipe(res);
+}
+
+function readSingleHeader(req: Request, name: string): string | undefined {
+  const val = req.headers[name.toLowerCase()];
+  if (typeof val === "string") return val;
+  if (Array.isArray(val)) return val[0];
+  return undefined;
+}
+
+/**
+ * Mounts owner-facing Gateway file endpoints:
+ * - `POST /api/files/upload` (Owner auth, octet-stream up to 100 MB)
+ * - `GET /api/files/:id` (HMAC `?exp=&sig=` OR Owner auth)
+ */
+export function mountFiles(app: Express): void {
+  app.post(
+    "/api/files/upload",
+    requireOwnerAuth,
+    express.raw({ type: "application/octet-stream", limit: "100mb" }),
+    (req: Request, res: Response) => {
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: "empty_or_invalid_body" });
+        return;
+      }
+
+      const rawEncodedFileName = readSingleHeader(req, "x-file-name");
+      if (!rawEncodedFileName) {
+        res.status(400).json({ error: "missing_file_name" });
+        return;
+      }
+
+      let decodedName: string;
+      try {
+        decodedName = decodeURIComponent(rawEncodedFileName).trim();
+      } catch {
+        res.status(400).json({ error: "invalid_file_name" });
+        return;
+      }
+      if (!decodedName) {
+        res.status(400).json({ error: "invalid_file_name" });
+        return;
+      }
+
+      const rawRecipient = readSingleHeader(req, "x-recipient")?.trim().toLowerCase();
+      const recipient =
+        rawRecipient && UUID_RE.test(rawRecipient) ? rawRecipient : null;
+      const rawThreadId = readSingleHeader(req, "x-thread-id")?.trim();
+      const threadId =
+        rawThreadId && THREAD_ID_RE.test(rawThreadId) ? rawThreadId : null;
+      const mimeHeader = readSingleHeader(req, "x-mime-type");
+
+      const auth = getOwnerAuth(req);
+      const saved = saveGatewayFile({
+        ownerId: auth.userId,
+        uploaderKind: "owner",
+        recipient,
+        threadId,
+        filename: decodedName,
+        mimeType: mimeHeader,
+        buffer: req.body,
+      });
+
+      res.status(201).json({
+        file_id: saved.id,
+        path: saved.gwPath,
+        dropbox_path: saved.gwPath,
+        name: saved.filename,
+        size: saved.size,
+        sha256: saved.sha256,
+        mime_type: saved.mimeType,
+      });
+    },
+  );
+
+  app.get("/api/files/:id", (req: Request, res: Response, next) => {
+    const rawId = typeof req.params.id === "string" ? req.params.id : "";
+    const fileId = rawId.trim().toLowerCase();
+    if (!UUID_RE.test(fileId)) {
+      res.status(400).json({ error: "invalid_file_id" });
+      return;
+    }
+
+    const expRaw = req.query.exp;
+    const sigRaw = req.query.sig;
+    if (typeof expRaw === "string" && typeof sigRaw === "string") {
+      const expUnix = Number(expRaw);
+      if (!verifyGatewayFileQuery(fileId, expUnix, sigRaw)) {
+        res.status(403).json({ error: "invalid_or_expired_signature" });
+        return;
+      }
+      const record = getGatewayFileById(fileId);
+      if (!record) {
+        res.status(404).json({ error: "file_not_found" });
+        return;
+      }
+      streamGatewayFileToResponse(req, res, record);
+      return;
+    }
+
+    requireOwnerAuth(req, res, () => {
+      const auth = getOwnerAuth(req);
+      const record = getGatewayFileById(fileId);
+      if (!record || record.owner_id.toLowerCase() !== auth.userId.toLowerCase()) {
+        res.status(404).json({ error: "file_not_found" });
+        return;
+      }
+      streamGatewayFileToResponse(req, res, record);
+      void next;
+    });
+  });
+}

@@ -328,7 +328,15 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
 
-      const dropboxRoot = validateDropboxRoot(body.dropbox_root);
+      let dropboxRoot = validateDropboxRoot(body.dropbox_root);
+      if (
+        !dropboxRoot &&
+        (body.dropbox_root === undefined ||
+          body.dropbox_root === null ||
+          body.dropbox_root === "")
+      ) {
+        dropboxRoot = `/gw-${recipient.slice(0, 8)}/`;
+      }
       if (!dropboxRoot) {
         res.status(400).json({ error: "invalid_dropbox_root" });
         return;

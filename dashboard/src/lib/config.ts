@@ -1,7 +1,7 @@
 export interface RuntimeConfig {
   publicBaseUrl: string;
   ownerDisplayName: string;
-  dropboxConfigured: boolean;
+  fileStorage: "gateway";
   patchPublicKey: string | null;
   authConfigured: boolean;
 }
@@ -62,7 +62,7 @@ export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
   runtimeConfig = {
     publicBaseUrl,
     ownerDisplayName,
-    dropboxConfigured: Boolean(data.dropboxConfigured),
+    fileStorage: "gateway",
     patchPublicKey,
     authConfigured: data.authConfigured === undefined ? true : Boolean(data.authConfigured),
   };

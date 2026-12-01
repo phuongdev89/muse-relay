@@ -15,7 +15,6 @@ import {
   type DropboxTempLinkResult,
 } from "../../lib/api";
 import {
-  dropboxWebUrl,
   extractUrls,
   fileName,
   isImageUrl,
@@ -31,7 +30,6 @@ import {
   ChevronRightIcon,
   CopyIcon,
   DownloadIcon,
-  ExternalLinkIcon,
   FileTextIcon,
   LinkIcon,
   PlayIcon,
@@ -285,7 +283,7 @@ function ChipOf({ state }: { state: string }) {
   return <span className={`chip ${state}`}>{label}</span>;
 }
 
-// ---- dropbox resource cards + gallery ---------------------------------------
+// ---- gateway / resource cards + gallery -------------------------------------
 
 async function triggerFileDownload(url: string, name: string) {
   try {
@@ -521,17 +519,6 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
       </div>
 
       <div className="res-actions">
-        <a
-          href={dropboxWebUrl(path)}
-          target="_blank"
-          rel="noreferrer noopener"
-          className="btn-quiet res-action-pill"
-          title={t("res.openDropbox")}
-          aria-label={`${t("res.openDropbox")}: ${name}`}
-        >
-          <ExternalLinkIcon size={13} />
-          <span className="hide-xs">{t("res.openDropbox")}</span>
-        </a>
         <button
           type="button"
           className="btn-quiet res-action-pill"
@@ -811,16 +798,6 @@ export function ResourceGallery({
 
       <aside className={chromeClass("res-chrome-actions")}>
         {downloadSlot}
-        <a
-          href={dropboxWebUrl(path)}
-          target="_blank"
-          rel="noreferrer noopener"
-          className="btn-ghost"
-          aria-label={t("res.openDropbox")}
-        >
-          <ExternalLinkIcon size={14} />
-          <span>{t("res.openDropbox")}</span>
-        </a>
         {previewKind === "pdf" && (
           <>
             <button

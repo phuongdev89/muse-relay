@@ -306,12 +306,36 @@ interface PreparedPatchRecord {
   created_at: string;
 }
 
+function resolveTargetPatchSeq(
+  migration: MigrationRow,
+  musePatches: Pick<PatchRow, "migration_seq" | "version_seq" | "status">[],
+): number | null {
+  if (
+    migration.target_migration_seq === null ||
+    migration.target_migration_seq === undefined
+  ) {
+    return null;
+  }
+  if (migration.direction !== "rollback" && migration.direction !== "downgrade") {
+    return migration.target_migration_seq;
+  }
+  let fallbackMatch: number | null = null;
+  for (const p of musePatches) {
+    if (p.migration_seq === migration.target_migration_seq) {
+      if (p.status === "applied") return p.version_seq;
+      fallbackMatch = p.version_seq;
+    }
+  }
+  return fallbackMatch ?? migration.target_migration_seq;
+}
+
 function buildMigrationPatchRecord(
   ownerId: string,
   recipient: string,
   versionSeq: number,
   migration: MigrationRow,
   privateKey: KeyObject,
+  targetPatchSeq: number | null,
   existingPatchId?: string,
 ): PreparedPatchRecord {
   const patchId = existingPatchId ?? randomUUID();
@@ -320,23 +344,35 @@ function buildMigrationPatchRecord(
   const expiresAt = new Date(nowMs + PATCH_TTL_MS).toISOString();
   const nonce = randomBytes(16).toString("hex");
 
+  const operations: Record<string, unknown>[] =
+    migration.direction === "rollback" &&
+    (targetPatchSeq !== null || migration.target_semver !== null)
+      ? [
+          {
+            type: "rollback",
+            ...(targetPatchSeq !== null ? { target_patch_seq: targetPatchSeq } : {}),
+            ...(migration.target_semver ? { target_semver: migration.target_semver } : {}),
+          },
+        ]
+      : [
+          {
+            type: "apply_prompt",
+            prompt: migration.prompt,
+          },
+        ];
+
   const manifest: Record<string, unknown> = {
     patch_id: patchId,
     recipient_id: recipient.toLowerCase(),
     version_seq: versionSeq,
     semver: migration.semver,
     direction: migration.direction,
-    target_patch_seq: migration.target_migration_seq ?? null,
+    target_patch_seq: targetPatchSeq,
     target_semver: migration.target_semver ?? null,
     issued_at: issuedAt,
     expires_at: expiresAt,
     nonce,
-    operations: [
-      {
-        type: "apply_prompt",
-        prompt: migration.prompt,
-      },
-    ],
+    operations,
     artifact_sha256: null,
   };
 
@@ -351,7 +387,7 @@ function buildMigrationPatchRecord(
     migration_seq: migration.seq,
     semver: migration.semver,
     direction: migration.direction,
-    target_patch_seq: migration.target_migration_seq,
+    target_patch_seq: targetPatchSeq,
     target_semver: migration.target_semver,
     manifest,
     signature,
@@ -545,12 +581,14 @@ const requeueFailedPatchTx = db.transaction(
       "DELETE FROM relay_patch_results WHERE patch_id = ? AND owner_id = ?",
     ).run(failedPatch.id, ownerId);
 
+    const targetPatchSeq = resolveTargetPatchSeq(migration, musePatches);
     const rebuilt = buildMigrationPatchRecord(
       ownerId,
       muse.recipient.toLowerCase(),
       targetSeq,
       migration,
       privateKey,
+      targetPatchSeq,
       failedPatch.id,
     );
 
@@ -558,6 +596,7 @@ const requeueFailedPatchTx = db.transaction(
       `UPDATE relay_patches
        SET status = 'pending',
            version_seq = ?,
+           target_patch_seq = ?,
            manifest = ?,
            signature = ?,
            nonce = ?,
@@ -570,6 +609,7 @@ const requeueFailedPatchTx = db.transaction(
        WHERE id = ? AND owner_id = ? AND status = 'failed'`,
     ).run(
       targetSeq,
+      targetPatchSeq,
       JSON.stringify(rebuilt.manifest),
       rebuilt.signature,
       rebuilt.nonce,
@@ -726,15 +766,33 @@ async function runSyncMigrationsForOwner(
       }
 
       maxVersionSeq += 1;
+      const targetPatchSeq = resolveTargetPatchSeq(mig, musePatches);
       const row = buildMigrationPatchRecord(
         ownerId,
         rec,
         maxVersionSeq,
         mig,
         signingKey.privateKey,
+        targetPatchSeq,
       );
       try {
         insertPatchRecord(row);
+        musePatches.push({
+          id: row.id,
+          owner_id: row.owner_id,
+          recipient: row.recipient,
+          version_seq: row.version_seq,
+          migration_id: row.migration_id,
+          migration_seq: row.migration_seq,
+          semver: row.semver,
+          direction: row.direction,
+          status: row.status,
+          expires_at: row.expires_at,
+          claimed_at: null,
+          completed_at: null,
+          attempts: 0,
+          created_at: row.created_at,
+        });
         summary.queued += 1;
       } catch (err) {
         summary.errors.push(
@@ -1113,12 +1171,14 @@ export function mountPatches(app: Express): void {
           continue;
         }
 
+        const targetPatchSeq = resolveTargetPatchSeq(migration, musePatches);
         const row = buildMigrationPatchRecord(
           ownerId,
           rec,
           maxSeq + 1,
           migration,
           signingKey.privateKey,
+          targetPatchSeq,
         );
         try {
           insertPatchRecord(row);

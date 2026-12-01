@@ -5,15 +5,34 @@ import express, {
   type Response,
 } from "express";
 import type { IncomingHttpHeaders } from "node:http";
+import multer from "multer";
+import { env } from "../env.js";
 import { relayEvents } from "../events.js";
+import {
+  MAX_GATEWAY_FILE_BYTES,
+  getGatewayFileById,
+  saveGatewayFile,
+  streamGatewayFileToResponse,
+  verifyGatewayFileQuery,
+} from "../files.js";
 import { claimPatch, resolvePatchMuse, submitPatchResult } from "./patches.js";
-import { claimMessage, resolveMuse, submitResult } from "./queue.js";
+import {
+  claimMessage,
+  resolveMuse,
+  submitResult,
+  verifyActiveMessageClaim,
+  type ResolvedMuse,
+} from "./queue.js";
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA256_RE = /^[0-9a-f]{64}$/i;
 
 const RELAY_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
-    "authorization, apikey, content-type, x-client-info, x-relay-token, x-patch-token, x-relay-version, x-patch-seq",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "authorization, apikey, content-type, x-client-info, x-relay-token, x-patch-token, x-relay-version, x-patch-seq, x-file-name, x-thread-id, x-mime-type, x-message-id, x-claim-id, x-content-sha256, range",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
 };
 
 const AUTH_FLOOD_WINDOW_MS = 60_000;
@@ -162,6 +181,83 @@ function sendUnauthorized(req: Request, res: Response): void {
   sendJson(res, 401, { error: "unauthorized" });
 }
 
+function inferRequestBaseUrl(req: Request): string | undefined {
+  if (env.publicBaseUrl) return env.publicBaseUrl;
+  const host = req.get("host")?.trim();
+  if (!host) return undefined;
+  const protoHeader = req.headers["x-forwarded-proto"];
+  const proto =
+    typeof protoHeader === "string" && protoHeader.trim()
+      ? protoHeader.split(",")[0]!.trim()
+      : req.protocol;
+  return `${proto}://${host}`;
+}
+
+function decodeHeaderFileName(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const decoded = decodeURIComponent(trimmed).trim();
+    return decoded || null;
+  } catch {
+    return trimmed;
+  }
+}
+
+function pickOptionalText(
+  ...candidates: unknown[]
+): { present: boolean; value: string | null; invalidType: boolean } {
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue;
+    if (typeof candidate !== "string") {
+      return { present: true, value: null, invalidType: true };
+    }
+    const trimmed = candidate.trim();
+    if (trimmed) {
+      return { present: true, value: trimmed, invalidType: false };
+    }
+  }
+  return { present: false, value: null, invalidType: false };
+}
+
+const uploadMulter = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_GATEWAY_FILE_BYTES,
+    files: 1,
+    fields: 10,
+    parts: 12,
+  },
+});
+const uploadRawParser = express.raw({
+  type: "*/*",
+  limit: MAX_GATEWAY_FILE_BYTES,
+});
+const uploadJsonParser = express.json({
+  limit: "150mb",
+});
+
+function parseUploadBody(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (req.is("multipart/form-data")) {
+    uploadMulter.any()(req, res, next);
+    return;
+  }
+  if (req.is("application/json")) {
+    uploadJsonParser(req, res, next);
+    return;
+  }
+  uploadRawParser(req, res, next);
+}
+
+interface RelayAuthedRequest extends Request {
+  relayMuse?: ResolvedMuse;
+}
+
 /**
  * Shared long-poll loop for `claim_message` and `claim_patch`: tries an
  * immediate claim, and when `waitSeconds > 0` holds the response until an
@@ -217,7 +313,9 @@ async function handleLongPollClaim(
 }
 
 /**
- * Mounts the 4 Muse black-box HTTP endpoints under `/functions/v1`:
+ * Mounts the Muse black-box HTTP endpoints under `/functions/v1`:
+ * - `POST /functions/v1/upload` (octet-stream, multipart/form-data, or JSON base64)
+ * - `GET  /functions/v1/files/:id` (HMAC `?exp=&sig=` OR `x-relay-token`)
  * - `POST /functions/v1/claim_message` (supports optional `wait_seconds: 0..25`)
  * - `POST /functions/v1/submit_result`
  * - `POST /functions/v1/claim_patch` (supports optional `wait_seconds: 0..25`)
@@ -225,6 +323,337 @@ async function handleLongPollClaim(
  */
 export function mountRelayRoutes(app: Express): void {
   const router = express.Router();
+
+  // Mount file upload & download before `express.text({ type: "*/*" })` so
+  // binary octet-stream and multipart streams are not consumed as text.
+  router.all(
+    "/upload",
+    (req: Request, res: Response, next: NextFunction) => {
+      if (rejectNonPost(req, res)) return;
+      const muse = resolveMuse(readSingleHeader(req.headers, "x-relay-token"));
+      if (!muse) {
+        sendUnauthorized(req, res);
+        return;
+      }
+      (req as RelayAuthedRequest).relayMuse = muse;
+      next();
+    },
+    parseUploadBody,
+    (req: Request, res: Response) => {
+      const muse = (req as RelayAuthedRequest).relayMuse;
+      if (!muse) {
+        sendUnauthorized(req, res);
+        return;
+      }
+
+      const headerFilename = decodeHeaderFileName(
+        readSingleHeader(req.headers, "x-file-name"),
+      );
+      const queryFilename =
+        typeof req.query.filename === "string" && req.query.filename.trim()
+          ? req.query.filename.trim()
+          : null;
+      const headerThreadId = readSingleHeader(req.headers, "x-thread-id")?.trim();
+      const headerMimeType = readSingleHeader(req.headers, "x-mime-type")?.trim();
+      const headerMessageId = readSingleHeader(req.headers, "x-message-id");
+      const headerClaimId = readSingleHeader(req.headers, "x-claim-id");
+      const headerSha256 = readSingleHeader(req.headers, "x-content-sha256");
+
+      let buffer: Buffer | null = null;
+      let filename: string | null = null;
+      let mimeType: string | undefined;
+      let threadId: string | undefined;
+      let msgField: ReturnType<typeof pickOptionalText>;
+      let claimField: ReturnType<typeof pickOptionalText>;
+      let shaField: ReturnType<typeof pickOptionalText>;
+
+      if (req.is("multipart/form-data")) {
+        const fields = (
+          req.body && typeof req.body === "object" && !Array.isArray(req.body)
+            ? req.body
+            : {}
+        ) as Record<string, unknown>;
+        msgField = pickOptionalText(
+          fields.message_id,
+          headerMessageId,
+          req.query.message_id,
+        );
+        claimField = pickOptionalText(
+          fields.claim_id,
+          headerClaimId,
+          req.query.claim_id,
+        );
+        shaField = pickOptionalText(
+          fields.sha256,
+          headerSha256,
+          req.query.sha256,
+        );
+
+        const files = Array.isArray(req.files)
+          ? req.files
+          : req.file
+            ? [req.file]
+            : [];
+        const picked = files.find((f) => f.fieldname === "file") ?? files[0];
+        if (!picked) {
+          if (!msgField.present || !claimField.present) {
+            sendJson(res, 400, { error: "missing_claim_binding" });
+            return;
+          }
+          sendJson(res, 400, { error: "missing_file" });
+          return;
+        }
+        buffer = picked.buffer;
+        filename =
+          (typeof fields.filename === "string" && fields.filename.trim()
+            ? fields.filename.trim()
+            : null) ??
+          headerFilename ??
+          queryFilename ??
+          (picked.originalname?.trim() || null);
+        mimeType =
+          (typeof fields.mime_type === "string" && fields.mime_type.trim()
+            ? fields.mime_type.trim()
+            : undefined) ??
+          headerMimeType ??
+          (picked.mimetype?.trim() || undefined);
+        threadId =
+          (typeof fields.thread_id === "string" && fields.thread_id.trim()
+            ? fields.thread_id.trim()
+            : undefined) ?? headerThreadId;
+      } else if (req.is("application/json")) {
+        if (
+          !req.body ||
+          typeof req.body !== "object" ||
+          Array.isArray(req.body)
+        ) {
+          sendJson(res, 400, { error: "invalid_json" });
+          return;
+        }
+        const jsonBody = req.body as Record<string, unknown>;
+        msgField = pickOptionalText(
+          jsonBody.message_id,
+          headerMessageId,
+          req.query.message_id,
+        );
+        claimField = pickOptionalText(
+          jsonBody.claim_id,
+          headerClaimId,
+          req.query.claim_id,
+        );
+        shaField = pickOptionalText(
+          jsonBody.sha256,
+          headerSha256,
+          req.query.sha256,
+        );
+
+        const rawB64 = jsonBody.content_base64;
+        if (typeof rawB64 !== "string" || !rawB64.trim()) {
+          if (!msgField.present || !claimField.present) {
+            sendJson(res, 400, { error: "missing_claim_binding" });
+            return;
+          }
+          sendJson(res, 400, { error: "missing_content_base64" });
+          return;
+        }
+        let b64 = rawB64.trim();
+        let dataUriMime: string | undefined;
+        const dataUriMatch = /^data:([^;,\s]+);base64,(.+)$/is.exec(b64);
+        if (dataUriMatch) {
+          dataUriMime = dataUriMatch[1];
+          b64 = dataUriMatch[2]!;
+        }
+        const compactB64 = b64.replace(/\s+/g, "");
+        if (
+          !compactB64 ||
+          compactB64.length % 4 === 1 ||
+          !/^[A-Za-z0-9+/]*={0,2}$/.test(compactB64)
+        ) {
+          sendJson(res, 400, { error: "invalid_base64" });
+          return;
+        }
+        buffer = Buffer.from(compactB64, "base64");
+        filename =
+          (typeof jsonBody.filename === "string" && jsonBody.filename.trim()
+            ? jsonBody.filename.trim()
+            : null) ??
+          headerFilename ??
+          queryFilename;
+        mimeType =
+          (typeof jsonBody.mime_type === "string" && jsonBody.mime_type.trim()
+            ? jsonBody.mime_type.trim()
+            : undefined) ??
+          headerMimeType ??
+          dataUriMime;
+        threadId =
+          (typeof jsonBody.thread_id === "string" && jsonBody.thread_id.trim()
+            ? jsonBody.thread_id.trim()
+            : undefined) ?? headerThreadId;
+      } else {
+        msgField = pickOptionalText(headerMessageId, req.query.message_id);
+        claimField = pickOptionalText(headerClaimId, req.query.claim_id);
+        shaField = pickOptionalText(headerSha256, req.query.sha256);
+
+        buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        filename = headerFilename ?? queryFilename;
+        mimeType =
+          headerMimeType ??
+          (req.get("content-type")?.split(";")[0]?.trim() || undefined);
+        threadId = headerThreadId;
+      }
+
+      if (!msgField.present || !claimField.present) {
+        sendJson(res, 400, { error: "missing_claim_binding" });
+        return;
+      }
+      if (
+        msgField.invalidType ||
+        claimField.invalidType ||
+        !msgField.value ||
+        !claimField.value ||
+        !UUID_RE.test(msgField.value) ||
+        !UUID_RE.test(claimField.value)
+      ) {
+        sendJson(res, 400, { error: "invalid_claim_binding" });
+        return;
+      }
+      if (
+        shaField.present &&
+        (shaField.invalidType || !shaField.value || !SHA256_RE.test(shaField.value))
+      ) {
+        sendJson(res, 400, { error: "invalid_sha256" });
+        return;
+      }
+
+      const messageId = msgField.value.toLowerCase();
+      const claimId = claimField.value.toLowerCase();
+      const expectedSha256 = shaField.value ? shaField.value.toLowerCase() : null;
+
+      const claimCheck = verifyActiveMessageClaim(muse, messageId, claimId);
+      if (!claimCheck.ok) {
+        sendJson(res, claimCheck.status, { error: claimCheck.error });
+        return;
+      }
+
+      if (!filename) {
+        sendJson(res, 400, { error: "missing_file_name" });
+        return;
+      }
+      if (!buffer || buffer.length === 0) {
+        sendJson(res, 400, { error: "empty_file" });
+        return;
+      }
+      if (buffer.length > MAX_GATEWAY_FILE_BYTES) {
+        sendJson(res, 413, { error: "payload_too_large" });
+        return;
+      }
+
+      try {
+        const saved = saveGatewayFile({
+          ownerId: muse.ownerId,
+          uploaderKind: "muse",
+          recipient: muse.recipient,
+          threadId: threadId ?? null,
+          messageId,
+          claimId,
+          expectedSha256,
+          filename,
+          mimeType,
+          buffer,
+        });
+        sendJson(res, saved.deduplicated ? 200 : 201, {
+          ok: true,
+          id: saved.id,
+          path: saved.gwPath,
+          gw_path: saved.gwPath,
+          name: saved.filename,
+          size: saved.size,
+          mime_type: saved.mimeType,
+          sha256: saved.sha256,
+          message_id: saved.messageId ?? messageId,
+          claim_id: saved.claimId ?? claimId,
+          deduplicated: Boolean(saved.deduplicated),
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "internal_error";
+        if (message === "sha256_mismatch") {
+          sendJson(res, 400, { error: "sha256_mismatch" });
+          return;
+        }
+        if (message === "empty_file") {
+          sendJson(res, 400, { error: "empty_file" });
+          return;
+        }
+        if (message === "file_too_large") {
+          sendJson(res, 413, { error: "payload_too_large" });
+          return;
+        }
+        sendJson(res, 500, { error: message });
+      }
+    },
+  );
+
+  router.all("/files/:id", (req: Request, res: Response) => {
+    if (req.method === "OPTIONS") {
+      setCorsHeaders(res);
+      res.status(204).end();
+      return;
+    }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      sendJson(res, 405, { error: "method_not_allowed" });
+      return;
+    }
+
+    const rawId = typeof req.params.id === "string" ? req.params.id : "";
+    const fileId = rawId.trim().toLowerCase();
+    if (!UUID_RE.test(fileId)) {
+      sendJson(res, 400, { error: "invalid_file_id" });
+      return;
+    }
+
+    const expRaw = req.query.exp;
+    const sigRaw = req.query.sig;
+    if (expRaw !== undefined || sigRaw !== undefined) {
+      const expUnix = typeof expRaw === "string" ? Number(expRaw) : NaN;
+      if (
+        typeof expRaw !== "string" ||
+        typeof sigRaw !== "string" ||
+        !verifyGatewayFileQuery(fileId, expUnix, sigRaw)
+      ) {
+        sendJson(res, 403, { error: "invalid_or_expired_signature" });
+        return;
+      }
+
+      const record = getGatewayFileById(fileId);
+      if (!record) {
+        sendJson(res, 404, { error: "file_not_found" });
+        return;
+      }
+
+      setCorsHeaders(res);
+      streamGatewayFileToResponse(req, res, record);
+      return;
+    }
+
+    const muse = resolveMuse(readSingleHeader(req.headers, "x-relay-token"));
+    if (!muse) {
+      sendUnauthorized(req, res);
+      return;
+    }
+
+    const record = getGatewayFileById(fileId);
+    if (!record) {
+      sendJson(res, 404, { error: "file_not_found" });
+      return;
+    }
+    if (record.owner_id.toLowerCase() !== muse.ownerId.toLowerCase()) {
+      sendJson(res, 403, { error: "forbidden" });
+      return;
+    }
+
+    setCorsHeaders(res);
+    streamGatewayFileToResponse(req, res, record);
+  });
 
   router.use(express.text({ type: "*/*", limit: "2mb" }));
 
@@ -243,6 +672,7 @@ export function mountRelayRoutes(app: Express): void {
 
     try {
       const headers = parseClaimHeaders(req.headers);
+      const baseUrl = inferRequestBaseUrl(req);
       const parsedBody = parseJsonBody(req);
       const waitSeconds = parsedBody.ok ? parseWaitSeconds(parsedBody.value) : 0;
 
@@ -250,7 +680,7 @@ export function mountRelayRoutes(app: Express): void {
         res,
         waitSeconds,
         () => {
-          const payload = claimMessage(muse, headers);
+          const payload = claimMessage(muse, headers, baseUrl);
           return {
             hit: payload["message"] !== null && payload["message"] !== undefined,
             status: 200,
@@ -371,6 +801,14 @@ export function mountRelayRoutes(app: Express): void {
   router.use(
     (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
       if (res.headersSent) return;
+      if (err instanceof multer.MulterError) {
+        if (err.code === "LIMIT_FILE_SIZE") {
+          sendJson(res, 413, { error: "payload_too_large" });
+          return;
+        }
+        sendJson(res, 400, { error: "invalid_multipart", message: err.message });
+        return;
+      }
       const errObj = err as { type?: unknown; status?: unknown } | null;
       if (errObj?.type === "entity.too.large" || errObj?.status === 413) {
         sendJson(res, 413, { error: "payload_too_large" });

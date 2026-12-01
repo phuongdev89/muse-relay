@@ -585,12 +585,14 @@ export function AgentsAdminView(props: {
 
                         <div className="agent-meta-block">
                           <div className="agent-meta-grid">
-                            <div className="agent-meta-pair">
-                              <span className="agent-meta-k">{t("agents.metaEmail")}</span>
-                              <span className="agent-meta-v" title={m.email_owner ?? undefined}>
-                                {m.email_owner || t("common.none")}
-                              </span>
-                            </div>
+                            {m.email_owner && (
+                              <div className="agent-meta-pair">
+                                <span className="agent-meta-k">{t("agents.metaEmail")}</span>
+                                <span className="agent-meta-v" title={m.email_owner}>
+                                  {m.email_owner}
+                                </span>
+                              </div>
+                            )}
 
                             <div className="agent-meta-pair">
                               <span className="agent-meta-k">{t("agents.metaUuid")}</span>

@@ -34,14 +34,13 @@ import {
 } from "./apikeys.js";
 import { db, insertUsageRow } from "./db.js";
 import {
-  downloadDropboxBuffer,
-  fetchDropboxTempLink,
-  isDropboxConfigured,
-  uploadDropboxBuffer,
-  validateDropboxPath,
+  downloadResourceBuffer,
+  fetchResourceTempLink,
+  validateResourcePath,
 } from "./dropbox.js";
 import { env, isSubmitFrozen } from "./env.js";
 import { relayEvents } from "./events.js";
+import { saveGatewayFile } from "./files.js";
 import {
   buildGroupRules,
   fanoutGroupMessage,
@@ -74,9 +73,6 @@ const IMAGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
 // per-file limit the endpoint documents; generation's IMAGE_MAX_FILE_BYTES
 // above is the separate download budget for b64_json delivery).
 const IMAGE_EDIT_MAX_FILE_BYTES = 10 * 1024 * 1024;
-// /v1/images/edits stores the caller's source image inside the muse's own
-// Dropbox under this folder — the muse's working material, never deleted.
-const MUSE_API_INPUTS_DIR = "api-inputs";
 const IMAGE_EDIT_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp"]);
 /** Canonical upload extension per accepted image type (jpeg → jpg). */
 const IMAGE_EDIT_EXT_BY_MIME: Record<string, string> = {
@@ -560,6 +556,18 @@ function dropboxFailureMessage(err: unknown): string {
   return err instanceof Error && err.message ? err.message : "dropbox_request_failed";
 }
 
+function resolveRequestBaseUrl(req: Request): string | undefined {
+  if (env.publicBaseUrl) return env.publicBaseUrl;
+  const host = req.get("host");
+  if (!host) return undefined;
+  const protoHeader = req.headers["x-forwarded-proto"];
+  const proto =
+    typeof protoHeader === "string" && protoHeader.trim()
+      ? protoHeader.split(",")[0]!.trim()
+      : req.protocol;
+  return `${proto}://${host}`;
+}
+
 // ---- model resolution --------------------------------------------------------
 // The /v1 surface is MUSE-ONLY: every model id is one configured muse. The
 // primary id form is the slug of the muse name (gateway-standard ids like
@@ -891,15 +899,17 @@ async function deliverImageOutputFiles(
   paths: string[],
   responseFormat: "url" | "b64_json",
   notes: string[],
+  baseUrl?: string,
+  ownerId?: string,
 ): Promise<Array<{ url?: string; b64_json?: string }>> {
   const data: Array<{ url?: string; b64_json?: string }> = [];
   for (const path of paths) {
     try {
       if (responseFormat === "url") {
-        const link = await fetchDropboxTempLink(path);
+        const link = await fetchResourceTempLink(path, { baseUrl, ownerId });
         data.push({ url: link.link });
       } else {
-        const downloaded = await downloadDropboxBuffer(path, IMAGE_MAX_FILE_BYTES);
+        const downloaded = await downloadResourceBuffer(path, IMAGE_MAX_FILE_BYTES, ownerId);
         data.push({ b64_json: downloaded.buffer.toString("base64") });
       }
     } catch (err) {
@@ -1002,20 +1012,6 @@ async function handleImagesGenerations(
     return;
   }
 
-  // Both response formats are delivered from the muse's Dropbox files — fail
-  // fast before enqueueing a job whose result could never be returned.
-  if (!isDropboxConfigured()) {
-    sendOpenAIError(
-      res,
-      entry,
-      503,
-      "dropbox_not_configured",
-      "Dropbox is not configured on this server; image results cannot be delivered.",
-      "api_error",
-    );
-    return;
-  }
-
   // Matches validateParams("image", ...) in supabase/functions/_shared/relay.ts.
   const params = {
     prompt,
@@ -1058,7 +1054,13 @@ async function handleImagesGenerations(
   entry.completion_tokens = estimateTokens(output.paths.join(", "));
   const notes: string[] = [];
   if (output.notes) notes.push(output.notes);
-  const data = await deliverImageOutputFiles(output.paths, responseFormat, notes);
+  const data = await deliverImageOutputFiles(
+    output.paths,
+    responseFormat,
+    notes,
+    resolveRequestBaseUrl(req),
+    key.owner_id,
+  );
 
   if (data.length === 0 && output.paths.length > 0) {
     sendOpenAIError(
@@ -1241,67 +1243,33 @@ async function handleImagesEdits(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  // Same fail-fast ordering as generations: without Dropbox neither the input
-  // upload nor the result delivery can work, so never enqueue the job.
-  if (!isDropboxConfigured()) {
-    sendOpenAIError(
-      res,
-      entry,
-      503,
-      "dropbox_not_configured",
-      "Dropbox is not configured on this server; image results cannot be delivered.",
-      "api_error",
-    );
-    return;
-  }
-
-  // The source image goes into the MUSE's own Dropbox (dropbox_root from the
-  // relay_muses row, service-role lookup) under api-inputs/. The file is kept
-  // forever — it is the muse's working material, not a temp file to clean up.
-  const rawRoot = (muse.dropbox_root ?? "").trim();
-  if (!rawRoot.startsWith("/") || rawRoot.includes("..")) {
-    sendOpenAIError(
-      res,
-      entry,
-      502,
-      "upstream_error",
-      `The muse behind '${modelName}' has an invalid Dropbox root configured.`,
-      "api_error",
-    );
-    return;
-  }
-  const destinationPath = `${rawRoot.replace(/\/+$/, "")}/${MUSE_API_INPUTS_DIR}/${randomUUID()}.${imageExt}`;
-  if (!validateDropboxPath(destinationPath)) {
-    sendOpenAIError(
-      res,
-      entry,
-      502,
-      "upstream_error",
-      `The muse behind '${modelName}' has a Dropbox root that makes input paths unaddressable.`,
-      "api_error",
-    );
-    return;
-  }
-
-  let uploaded: { path: string };
+  let referencePath: string;
   try {
-    uploaded = await uploadDropboxBuffer(destinationPath, image.buffer);
-    // The 10MB body is dead weight for the rest of the ≤300s poll — drop it.
+    const saved = saveGatewayFile({
+      ownerId: key.owner_id,
+      uploaderKind: "api",
+      recipient: muse.recipient,
+      filename: image.originalname || `${randomUUID()}.${imageExt}`,
+      mimeType: image.mimetype || undefined,
+      buffer: image.buffer,
+    });
     image.buffer = Buffer.alloc(0);
+    const validated = validateResourcePath(saved.gwPath);
+    if (!validated) {
+      throw new Error("invalid_gateway_path");
+    }
+    referencePath = validated;
   } catch (err) {
     sendOpenAIError(
       res,
       entry,
       502,
       "image_upload_failed",
-      `Uploading the source image to the muse's Dropbox failed: ${dropboxFailureMessage(err)}`,
+      `Saving the source image to gateway storage failed: ${dropboxFailureMessage(err)}`,
       "api_error",
     );
     return;
   }
-  // Prefer Dropbox's canonical path (autorename could adjust the name); fall
-  // back to the destination we asked for when the response shape surprises us.
-  const referencePath = validateDropboxPath(uploaded.path) ? uploaded.path : destinationPath;
 
   // Matches validateParams("image", ...) in supabase/functions/_shared/relay.ts
   // field-for-field (the payload is HMAC-signed, extras cannot be patched in
@@ -1350,7 +1318,13 @@ async function handleImagesEdits(req: Request, res: Response): Promise<void> {
   entry.completion_tokens = estimateTokens(output.paths.join(", "));
   const notes: string[] = [];
   if (output.notes) notes.push(output.notes);
-  const data = await deliverImageOutputFiles(output.paths, responseFormat, notes);
+  const data = await deliverImageOutputFiles(
+    output.paths,
+    responseFormat,
+    notes,
+    resolveRequestBaseUrl(req),
+    key.owner_id,
+  );
 
   if (data.length === 0 && output.paths.length > 0) {
     sendOpenAIError(
@@ -1538,9 +1512,13 @@ async function handleVideoStatus(req: Request, res: Response): Promise<void> {
     const output = readResultOutput(result.output ?? {});
     const urls: string[] = [];
     const notes: string[] = [];
+    const baseUrl = resolveRequestBaseUrl(req);
     for (const path of output.paths) {
       try {
-        const link = await fetchDropboxTempLink(path);
+        const link = await fetchResourceTempLink(path, {
+          baseUrl,
+          ownerId: key.owner_id,
+        });
         urls.push(link.link);
       } catch (err) {
         notes.push(`${path}: ${dropboxFailureMessage(err)}`);
@@ -2778,32 +2756,6 @@ async function handleVideosEdits(req: Request, res: Response): Promise<void> {
     sendOpenAIError(res, entry, 400, "invalid_size", "'size' must be one of: 720x1280, 1280x720.");
     return;
   }
-  if (!isDropboxConfigured()) {
-    sendOpenAIError(
-      res,
-      entry,
-      503,
-      "dropbox_not_configured",
-      "Dropbox is not configured on this server; video references cannot be uploaded.",
-      "api_error",
-    );
-    return;
-  }
-
-  const rawRoot = (muse.dropbox_root ?? "").trim();
-  if (!rawRoot.startsWith("/") || rawRoot.includes("..")) {
-    sendOpenAIError(
-      res,
-      entry,
-      502,
-      "upstream_error",
-      `The muse behind '${modelName}' has an invalid Dropbox root configured.`,
-      "api_error",
-    );
-    return;
-  }
-  const rootNoSlash = rawRoot.replace(/\/+$/, "");
-
   const referencePaths: string[] = [];
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
@@ -2812,30 +2764,28 @@ async function handleVideosEdits(req: Request, res: Response): Promise<void> {
       sendOpenAIError(res, entry, 400, "invalid_video", "Every 'video' file must be an mp4, mov, webm or m4v file (max 50 MB).");
       return;
     }
-    const destinationPath = `${rootNoSlash}/${MUSE_API_INPUTS_DIR}/${randomUUID()}.${ext}`;
-    if (!validateDropboxPath(destinationPath)) {
-      sendOpenAIError(
-        res,
-        entry,
-        502,
-        "upstream_error",
-        `The muse behind '${modelName}' has a Dropbox root that makes input paths unaddressable.`,
-        "api_error",
-      );
-      return;
-    }
     try {
-      const uploaded = await uploadDropboxBuffer(destinationPath, file.buffer);
-      // The 50MB buffer is dead weight for the rest of the poll — drop it.
+      const saved = saveGatewayFile({
+        ownerId: key.owner_id,
+        uploaderKind: "api",
+        recipient: muse.recipient,
+        filename: file.originalname || `${randomUUID()}.${ext}`,
+        mimeType: file.mimetype || undefined,
+        buffer: file.buffer,
+      });
       file.buffer = Buffer.alloc(0);
-      referencePaths.push(validateDropboxPath(uploaded.path) ? uploaded.path : destinationPath);
+      const validated = validateResourcePath(saved.gwPath);
+      if (!validated) {
+        throw new Error("invalid_gateway_path");
+      }
+      referencePaths.push(validated);
     } catch (err) {
       sendOpenAIError(
         res,
         entry,
         502,
         "video_upload_failed",
-        `Uploading a reference video to the muse's Dropbox failed: ${dropboxFailureMessage(err)}`,
+        `Saving a reference video to gateway storage failed: ${dropboxFailureMessage(err)}`,
         "api_error",
       );
       return;

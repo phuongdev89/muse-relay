@@ -1,8 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../db.js";
-import { copyDropboxFile } from "../dropbox.js";
 import { env, isSubmitFrozen } from "../env.js";
 import { relayEvents } from "../events.js";
+import {
+  buildGatewayMuseSignedUrl,
+  getGatewayFileById,
+  isGatewayFileOwnedBy,
+  isGatewayFilePath,
+  parseGatewayFilePath,
+  verifyMuseOutputGatewayFile,
+} from "../files.js";
 import {
   sha256Hex,
   signMessage,
@@ -19,7 +26,6 @@ import {
   type GroupMemberLike,
 } from "./groups.js";
 import {
-  isDropboxPathUnderRoot,
   parseReferenceDropboxPathsByRecipient,
   prependReplyQuote,
   validateParams,
@@ -194,6 +200,46 @@ interface CandidateMessageRow {
   attempts: number;
 }
 
+function buildReferenceSignedUrls(
+  params: Record<string, unknown>,
+  ownerId: string,
+  baseUrl?: string,
+): { path: string; signed_url: string }[] {
+  const effectiveBaseUrl = baseUrl ?? env.publicBaseUrl;
+  const seen = new Set<string>();
+  const out: { path: string; signed_url: string }[] = [];
+
+  for (const list of [
+    params["reference_dropbox_paths"],
+    params["reference_storage_paths"],
+  ]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (typeof item !== "string" || !item.startsWith("gw://")) continue;
+      if (seen.has(item)) continue;
+      seen.add(item);
+
+      const parsed = parseGatewayFilePath(item);
+      if (!parsed) continue;
+
+      const record = getGatewayFileById(parsed.fileId);
+      if (!record || record.owner_id.toLowerCase() !== ownerId.toLowerCase()) {
+        continue;
+      }
+
+      const signedUrl = buildGatewayMuseSignedUrl(
+        parsed.fileId,
+        effectiveBaseUrl,
+      );
+      if (signedUrl) {
+        out.push({ path: item, signed_url: signedUrl });
+      }
+    }
+  }
+
+  return out;
+}
+
 /**
  * Atomically claims the oldest valid pending message for `muse` inside
  * `BEGIN IMMEDIATE`, verifying HMAC-SHA256 signatures and attaching best-effort
@@ -202,6 +248,7 @@ interface CandidateMessageRow {
 export function claimMessage(
   muse: ResolvedMuse,
   headers: { relayVersion: string | null; patchSeq: number | null },
+  baseUrl?: string,
 ): Record<string, unknown> {
   const ownerAllowlist = getAllowedOwnerId();
   const nowUnix = Math.floor(Date.now() / 1000);
@@ -282,13 +329,16 @@ export function claimMessage(
       if (upd.changes === 0) continue;
 
       return {
-        id: candidate.id,
-        claim_id: claimId,
-        recipient: candidate.recipient,
-        action: candidate.action,
-        params: parsedParams,
-        reference_signed_urls: [] as { path: string; signed_url: string }[],
-        claim_expires_at: claimExpiresAt,
+        ownerId: candidate.owner_id,
+        message: {
+          id: candidate.id,
+          claim_id: claimId,
+          recipient: candidate.recipient,
+          action: candidate.action,
+          params: parsedParams,
+          reference_signed_urls: [] as { path: string; signed_url: string }[],
+          claim_expires_at: claimExpiresAt,
+        },
       };
     }
 
@@ -308,6 +358,12 @@ export function claimMessage(
     return { message: null };
   }
 
+  claimed.message.reference_signed_urls = buildReferenceSignedUrls(
+    claimed.message.params,
+    claimed.ownerId,
+    baseUrl,
+  );
+
   let groupContext: {
     system_prompt: string | null;
     history: {
@@ -320,7 +376,7 @@ export function claimMessage(
 
   try {
     const ctx = buildGroupContext({
-      messageId: claimed.id,
+      messageId: claimed.message.id,
       museRecipient: muse.recipient,
     });
     if (ctx.isGroup) {
@@ -334,8 +390,64 @@ export function claimMessage(
   }
 
   return {
-    message: claimed,
+    message: claimed.message,
     ...(groupContext ? { group: groupContext } : {}),
+  };
+}
+
+/**
+ * Verifies that `muse` holds an active, unexpired `processing` claim on
+ * `(messageId, claimId)` before allowing claim-bound gateway uploads.
+ */
+export function verifyActiveMessageClaim(
+  muse: ResolvedMuse,
+  messageId: string,
+  claimId: string,
+):
+  | { ok: true; ownerId: string; recipient: string }
+  | { ok: false; status: number; error: string } {
+  const cleanMessageId = messageId.trim().toLowerCase();
+  const cleanClaimId = claimId.trim().toLowerCase();
+  const message = db
+    .prepare(
+      `SELECT id, owner_id, recipient, status, claim_id, claim_expires_at
+       FROM relay_messages
+       WHERE id = ?
+       LIMIT 1`,
+    )
+    .get(cleanMessageId) as
+    | {
+        id: string;
+        owner_id: string;
+        recipient: string;
+        status: string;
+        claim_id: string | null;
+        claim_expires_at: string | null;
+      }
+    | undefined;
+
+  if (!message) {
+    return { ok: false, status: 404, error: "message_not_found" };
+  }
+  if (String(message.recipient).toLowerCase() !== muse.recipient) {
+    return { ok: false, status: 403, error: "recipient_mismatch" };
+  }
+  if (
+    message.status !== "processing" ||
+    (message.claim_id ?? "").toLowerCase() !== cleanClaimId
+  ) {
+    return { ok: false, status: 409, error: "claim_mismatch" };
+  }
+  if (
+    message.claim_expires_at &&
+    Date.parse(message.claim_expires_at) < Date.now()
+  ) {
+    return { ok: false, status: 409, error: "claim_expired" };
+  }
+  return {
+    ok: true,
+    ownerId: String(message.owner_id),
+    recipient: String(message.recipient).toLowerCase(),
   };
 }
 
@@ -348,7 +460,7 @@ export async function submitResult(
   muse: ResolvedMuse,
   body: unknown,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  const result = validateResultBody(body, muse.dropboxRoot);
+  const result = validateResultBody(body, muse.dropboxRoot, muse.ownerId);
   const payloadSha256 = sha256Hex(
     stableStringify({
       message_id: result.message_id,
@@ -402,7 +514,7 @@ export async function submitResult(
 
     if (existingResult) {
       if (
-        existingResult.claim_id === result.claim_id &&
+        (existingResult.claim_id ?? "").toLowerCase() === result.claim_id &&
         existingResult.payload_sha256 === payloadSha256
       ) {
         return {
@@ -418,7 +530,34 @@ export async function submitResult(
       return { status: 409, body: { error: "result_already_exists" } };
     }
 
-    if (message.status !== "processing" || message.claim_id !== result.claim_id) {
+    const outPaths = result.output["dropbox_paths"];
+    if (Array.isArray(outPaths)) {
+      for (const p of outPaths) {
+        if (typeof p === "string") {
+          const check = verifyMuseOutputGatewayFile(p, {
+            ownerId: message.owner_id,
+            recipient: muse.recipient,
+            messageId: result.message_id,
+            claimId: result.claim_id,
+          });
+          if (!check.ok) {
+            const status =
+              check.code === "invalid_path" || check.code === "file_not_found"
+                ? 400
+                : 403;
+            return {
+              status,
+              body: { error: check.code, message: check.message },
+            };
+          }
+        }
+      }
+    }
+
+    if (
+      message.status !== "processing" ||
+      (message.claim_id ?? "").toLowerCase() !== result.claim_id
+    ) {
       return { status: 409, body: { error: "claim_mismatch" } };
     }
     if (
@@ -667,54 +806,17 @@ export async function submitResult(
               Array.isArray(rawPaths) &&
               rawPaths.length > 0
             ) {
-              try {
-                const targetRoot = resolveRecipientRoot(
-                  museTargets[0]!.recipient,
-                );
+              const candidates = rawPaths
+                .filter((p): p is string => typeof p === "string")
+                .slice(0, 4);
+              for (const fromPath of candidates) {
                 if (
-                  targetRoot &&
-                  targetRoot.startsWith("/") &&
-                  !targetRoot.includes("..")
+                  isGatewayFilePath(fromPath) &&
+                  outcome.messageOwnerId &&
+                  isGatewayFileOwnedBy(fromPath, outcome.messageOwnerId)
                 ) {
-                  const normalizedTargetRoot = targetRoot.endsWith("/")
-                    ? targetRoot
-                    : `${targetRoot}/`;
-                  const candidates = rawPaths
-                    .filter((p): p is string => typeof p === "string")
-                    .slice(0, 4);
-                  for (const fromPath of candidates) {
-                    const lastSlash = fromPath.lastIndexOf("/");
-                    const base =
-                      lastSlash >= 0 ? fromPath.slice(lastSlash + 1) : fromPath;
-                    if (
-                      !base ||
-                      base === "." ||
-                      base === ".." ||
-                      base.includes("..")
-                    ) {
-                      continue;
-                    }
-                    const toPath = `${normalizedTargetRoot}${post.group_id}/${base}`;
-                    if (
-                      !toPath.startsWith("/") ||
-                      toPath.includes("..") ||
-                      toPath.length > 512
-                    ) {
-                      continue;
-                    }
-                    const copied = await copyDropboxFile(fromPath, toPath);
-                    if (
-                      copied &&
-                      copied.startsWith("/") &&
-                      !copied.includes("..") &&
-                      copied.length <= 512
-                    ) {
-                      referenceDropboxPaths.push(copied);
-                    }
-                  }
+                  referenceDropboxPaths.push(fromPath);
                 }
-              } catch (bridgeError) {
-                console.error("[relay] dropbox bridge failed:", bridgeError);
               }
             }
 
@@ -956,6 +1058,26 @@ export async function submitRelayMessage(
       const byRecipientMap = parseReferenceDropboxPathsByRecipient(
         reqBody.reference_dropbox_paths_by_recipient,
       );
+      const checkGatewayRefs = (paths: unknown) => {
+        if (!Array.isArray(paths)) return;
+        for (const p of paths) {
+          if (
+            typeof p !== "string" ||
+            !isGatewayFilePath(p) ||
+            !isGatewayFileOwnedBy(p, ownerId)
+          ) {
+            throw new Error(
+              "reference_dropbox_paths must be gw:// files owned by the sender",
+            );
+          }
+        }
+      };
+      checkGatewayRefs(validated.params["reference_dropbox_paths"]);
+      if (byRecipientMap) {
+        for (const paths of Object.values(byRecipientMap)) {
+          checkGatewayRefs(paths);
+        }
+      }
       const rawUtterance = String(validated.params["prompt"]);
       const members = db
         .prepare(
@@ -1064,19 +1186,10 @@ export async function submitRelayMessage(
               ? globalRefs
               : undefined);
           if (pathsForTarget && pathsForTarget.length > 0) {
-            const targetRoot = resolveRecipientRoot(recLower);
-            if (!targetRoot) {
-              throw new Error(
-                `reference_dropbox_paths must stay under a valid recipient root for ${recLower}`,
-              );
-            }
-            const normalizedRoot = targetRoot.endsWith("/")
-              ? targetRoot
-              : `${targetRoot}/`;
             for (const p of pathsForTarget) {
-              if (!isDropboxPathUnderRoot(p, targetRoot)) {
+              if (!isGatewayFilePath(p) || !isGatewayFileOwnedBy(p, ownerId)) {
                 throw new Error(
-                  `reference_dropbox_paths must stay under ${normalizedRoot}`,
+                  "reference_dropbox_paths must be gw:// files owned by the sender",
                 );
               }
             }
@@ -1193,9 +1306,13 @@ export async function submitRelayMessage(
     const refDropboxPaths = validated.params["reference_dropbox_paths"];
     if (Array.isArray(refDropboxPaths)) {
       for (const p of refDropboxPaths) {
-        if (!isDropboxPathUnderRoot(p, dropboxRoot)) {
+        if (
+          typeof p !== "string" ||
+          !isGatewayFilePath(p) ||
+          !isGatewayFileOwnedBy(p, ownerId)
+        ) {
           throw new Error(
-            `reference_dropbox_paths must stay under ${dropboxRoot}`,
+            "reference_dropbox_paths must be gw:// files owned by the sender",
           );
         }
       }

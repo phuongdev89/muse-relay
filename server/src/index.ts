@@ -16,9 +16,9 @@ import {
   handleDropboxTempLink,
   handleDropboxThumb,
   handleDropboxUpload,
-  isDropboxConfigured,
 } from "./dropbox.js";
 import { env } from "./env.js";
+import { mountFiles } from "./files.js";
 import { mountGateway } from "./gateway.js";
 import { handleOpenAIChat, handleOpenAITest } from "./openai.js";
 import { mountOwnerApi } from "./ownerApi.js";
@@ -57,7 +57,7 @@ app.get("/api/config", (req, res) => {
   res.json({
     publicBaseUrl: env.publicBaseUrl ?? inferredBaseUrl ?? null,
     ownerDisplayName: env.ownerDisplayName,
-    dropboxConfigured: isDropboxConfigured(),
+    fileStorage: "gateway",
     patchPublicKey: getPatchPublicKey(),
     authConfigured: isAuthConfigured(),
   });
@@ -109,6 +109,7 @@ mountTools(app);
 mountAgents(app);
 mountPatches(app);
 mountOwnerApi(app);
+mountFiles(app);
 
 // API key management (/api/keys, /api/usage/*) and the OpenAI-compatible /v1
 // gateway — both must be mounted before the /api 404 catch-all below and
@@ -160,7 +161,7 @@ startLeaseSweeper();
 const server = app.listen(env.port, () => {
   console.log(
     `[muse-relay-server] listening on http://localhost:${env.port} ` +
-      `(dropbox=${isDropboxConfigured()}, staticDashboard=${hasStaticDashboard})`,
+      `(fileStorage=gateway, staticDashboard=${hasStaticDashboard})`,
   );
 });
 attachRelayWebSocket(server);

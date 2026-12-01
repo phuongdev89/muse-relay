@@ -7,7 +7,6 @@ import {
   sha256Hex,
   updateMuse,
 } from "../../lib/api";
-import { isValidDropboxRoot, isValidMuseEmail } from "../../lib/dropbox";
 import { useLang } from "../../lib/i18n";
 import type { Muse } from "../../types";
 import { CapsPicker, type MuseCaps } from "../common/CapsPicker";
@@ -98,9 +97,7 @@ export function MuseManageMenu(props: {
 
 // ---- dialogs ----------------------------------------------------------------
 
-// Replaces the old rename-only dialog: the same "edit" entry point now also
-// updates email_owner, dropbox_root and the routing caps. All of them live on
-// relay_muses and go through one updateMuse() call.
+// Updates display name and routing capabilities for a Muse via updateMuse().
 export function EditDialog(props: {
   muse: Muse;
   onClose: () => void;
@@ -117,8 +114,6 @@ export function EditDialog(props: {
   ) => void;
 }) {
   const [name, setName] = useState(props.muse.name);
-  const [email, setEmail] = useState(props.muse.email_owner ?? "");
-  const [root, setRoot] = useState(props.muse.dropbox_root);
   const [caps, setCaps] = useState<MuseCaps>({
     cap_chat: props.muse.cap_chat,
     cap_image: props.muse.cap_image,
@@ -133,33 +128,17 @@ export function EditDialog(props: {
       setError(t("mm.nameErr"));
       return;
     }
-    const trimmedEmail = email.trim().toLowerCase();
-    if (trimmedEmail && !isValidMuseEmail(trimmedEmail)) {
-      setError(t("mm.emailErr"));
-      return;
-    }
-    const trimmedRoot = root.trim();
-    if (!isValidDropboxRoot(trimmedRoot)) {
-      setError(t("mm.rootErr"));
-      return;
-    }
     if (!caps.cap_chat && !caps.cap_image && !caps.cap_video) {
       setError(t("mm.capsErr"));
       return;
     }
     const patch: {
       name?: string;
-      email_owner?: string | null;
-      dropbox_root?: string;
       cap_chat?: boolean;
       cap_image?: boolean;
       cap_video?: boolean;
     } = {};
     if (trimmedName !== props.muse.name) patch.name = trimmedName;
-    if (trimmedEmail !== (props.muse.email_owner ?? "")) {
-      patch.email_owner = trimmedEmail || null;
-    }
-    if (trimmedRoot !== props.muse.dropbox_root) patch.dropbox_root = trimmedRoot;
     for (const key of ["cap_chat", "cap_image", "cap_video"] as const) {
       if (caps[key] !== props.muse[key]) patch[key] = caps[key];
     }
@@ -190,37 +169,6 @@ export function EditDialog(props: {
           if (e.key === "Enter") save();
         }}
       />
-      <label htmlFor="ed-email" style={{ marginTop: "var(--space-sm)" }}>
-        {t("mm.emailLabel")}
-      </label>
-      <input
-        id="ed-email"
-        type="email"
-        value={email}
-        placeholder={t("wiz.emailPlaceholder")}
-        onChange={(e) => setEmail(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") save();
-        }}
-      />
-      <p className="hint" style={{ marginTop: "var(--space-3xs)" }}>
-        {t("mm.emailHint")}
-      </p>
-      <label htmlFor="ed-root" style={{ marginTop: "var(--space-sm)" }}>
-        {t("mm.dropboxLabel")}
-      </label>
-      <input
-        id="ed-root"
-        value={root}
-        maxLength={256}
-        onChange={(e) => setRoot(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") save();
-        }}
-      />
-      <p className="hint" style={{ marginTop: "var(--space-3xs)" }}>
-        {t("mm.rootHint")}
-      </p>
       <label style={{ marginTop: "var(--space-sm)" }}>{t("mm.capsLabel")}</label>
       <CapsPicker caps={caps} onChange={setCaps} />
       <p className="hint" style={{ marginTop: "var(--space-3xs)" }}>

@@ -28,7 +28,7 @@ export const DEFAULT_GROUP_RULES = [
   "- Mỗi câu trả lời chỉ được @-gọi TỐI ĐA MỘT agent khác: đúng @Tên, không tự gọi chính mình, không gọi nhiều agent trong một output. Cần nhiều người tham gia thì @ đúng một agent điều phối, hoặc kết luận cho Owner rồi dừng.",
   "- Trả lời ngắn gọn, đúng việc được hỏi; không xã giao dài dòng, không lặp lại nội dung agent khác đã nói.",
   "- Tôn trọng lượt đi: chưa được @-gọi thì không spam, không nhắc lại câu cũ, không tự mở đề tài mới.",
-  "- Nếu claim có reference_dropbox_paths: đó là tài nguyên Owner/agent khác chuyển cho bạn qua cầu relay, file nằm trong Dropbox của bạn — tải trực tiếp và dùng làm ngữ cảnh.",
+  "- Nếu claim có reference_dropbox_paths (hoặc message.reference_signed_urls): đó là tài nguyên Owner/agent khác chuyển cho bạn qua Gateway, tải qua reference_signed_urls hoặc /functions/v1/files/:id và dùng làm ngữ cảnh.",
 ].join("\n");
 
 function resolveConversationMode(
@@ -68,7 +68,7 @@ export function NewConversationModal(props: {
           kind: "muse" as const,
           ref: pa.agent_ref,
           name: m?.name ?? pa.agent_name,
-          sub: m?.dropbox_root || "Muse Relay",
+          sub: m?.relay_version ? `Muse Relay · v${m.relay_version}` : "Muse Relay",
         };
       }
       const a = oaiMap.get(pa.agent_ref);

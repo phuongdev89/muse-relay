@@ -1,3 +1,5 @@
+import { isGatewayFilePath } from "../files.js";
+
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const LOOSE_UUID_RE =
@@ -48,32 +50,8 @@ function rejectUnknownKeys(
 }
 
 export function isValidDropboxPath(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length >= 2 &&
-    value.length <= 512 &&
-    value.startsWith("/") &&
-    !value.includes("..") &&
-    !value.includes("\\") &&
-    !value.includes("\0") &&
-    !value.includes("\r") &&
-    !value.includes("\n")
-  );
-}
-
-/**
- * Returns true when `value` is a valid Dropbox path strictly inside
- * `dropboxRoot` (rejecting path traversal, control chars, and root itself).
- */
-export function isDropboxPathUnderRoot(
-  value: unknown,
-  dropboxRoot: string,
-): value is string {
-  if (!isValidDropboxPath(value)) return false;
-  const normalizedRoot = dropboxRoot.endsWith("/")
-    ? dropboxRoot
-    : `${dropboxRoot}/`;
-  return value.startsWith(normalizedRoot) && value.length > normalizedRoot.length;
+  if (typeof value !== "string") return false;
+  return value === value.trim() && isGatewayFilePath(value);
 }
 
 function readPrompt(params: Record<string, unknown>): string {
@@ -231,7 +209,7 @@ function readReferenceDropboxPaths(
     }
     if (!isValidDropboxPath(item)) {
       throw new Error(
-        "reference_dropbox_paths must be valid absolute Dropbox paths",
+        "reference_dropbox_paths must be valid gw:// gateway file paths",
       );
     }
     paths.push(item);
@@ -441,7 +419,7 @@ export function parseReferenceDropboxPathsByRecipient(
     for (const item of value) {
       if (!isValidDropboxPath(item)) {
         throw new Error(
-          "reference_dropbox_paths_by_recipient items must be valid Dropbox paths",
+          "reference_dropbox_paths_by_recipient items must be valid gw:// gateway file paths",
         );
       }
       paths.push(item);
@@ -460,10 +438,14 @@ export function prependReplyQuote(
   return `[Replying to ${replyTo.sender}: "${replyTo.excerpt}"]\n${prompt}`;
 }
 
-/** Validates a `submit_result` request body against the Muse's Dropbox sandbox root. */
+/**
+ * Validates a `submit_result` request body against `gw://` gateway file path
+ * syntax. Ownership and claim binding are checked atomically inside `submitResult`.
+ */
 export function validateResultBody(
   body: unknown,
-  dropboxRoot: string,
+  dropboxRoot?: string,
+  ownerId?: string,
 ): {
   message_id: string;
   claim_id: string;
@@ -471,6 +453,8 @@ export function validateResultBody(
   output: Record<string, unknown>;
   error: string | null;
 } {
+  void dropboxRoot;
+  void ownerId;
   if (!isRecord(body)) throw new Error("body must be an object");
   rejectUnknownKeys(body, [
     "message_id",
@@ -481,15 +465,17 @@ export function validateResultBody(
     "error_code",
   ]);
 
-  const messageId = body["message_id"];
-  const claimId = body["claim_id"];
+  const rawMessageId = body["message_id"];
+  const rawClaimId = body["claim_id"];
   const status = body["status"];
-  if (typeof messageId !== "string" || messageId.length < 1) {
+  if (typeof rawMessageId !== "string" || rawMessageId.trim().length < 1) {
     throw new Error("message_id is required");
   }
-  if (typeof claimId !== "string" || claimId.length < 1) {
+  if (typeof rawClaimId !== "string" || rawClaimId.trim().length < 1) {
     throw new Error("claim_id is required");
   }
+  const messageId = rawMessageId.trim().toLowerCase();
+  const claimId = rawClaimId.trim().toLowerCase();
   if (status !== "done" && status !== "failed") {
     throw new Error("status must be 'done' or 'failed'");
   }
@@ -503,8 +489,10 @@ export function validateResultBody(
   }
   const dropboxPaths: string[] = [];
   for (const item of rawPaths) {
-    if (!isDropboxPathUnderRoot(item, dropboxRoot)) {
-      throw new Error(`output.dropbox_paths must stay under ${dropboxRoot}`);
+    if (!isValidDropboxPath(item)) {
+      throw new Error(
+        "output.dropbox_paths must be valid gw:// gateway file paths",
+      );
     }
     dropboxPaths.push(item);
   }

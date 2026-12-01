@@ -51,7 +51,7 @@ export function ProjectWizard(props: {
         agent_kind: "muse",
         agent_ref: m.recipient,
         agent_name: m.name,
-        sub: m.dropbox_root || "Muse Relay",
+        sub: m.relay_version ? `Muse Relay · v${m.relay_version}` : "Muse Relay",
       });
     }
     for (const a of props.openaiAgents) {

@@ -46,7 +46,6 @@ export { attachRelayWebSocket, closeRelayWebSockets } from "./ws.js";
 
 export {
   compareSemver,
-  isDropboxPathUnderRoot,
   isValidDropboxPath,
   isVersionAlreadySatisfied,
   parseReferenceDropboxPathsByRecipient,

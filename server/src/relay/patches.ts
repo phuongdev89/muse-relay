@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../db.js";
 import { env } from "../env.js";
+import { relayEvents } from "../events.js";
 import {
   sha256Hex,
   stableStringify,
@@ -424,7 +425,7 @@ export function submitPatchResult(
   const tx = db.transaction(() => {
     const patch = db
       .prepare(
-        `SELECT id, owner_id, recipient, semver, version_seq, migration_seq, status, claim_id, claim_expires_at
+        `SELECT id, owner_id, recipient, semver, version_seq, migration_seq, direction, target_patch_seq, target_semver, status, claim_id, claim_expires_at
          FROM relay_patches
          WHERE id = ?`,
       )
@@ -436,6 +437,9 @@ export function submitPatchResult(
           semver: string;
           version_seq: number;
           migration_seq: number | null;
+          direction: PatchDirection;
+          target_patch_seq: number | null;
+          target_semver: string | null;
           status: string;
           claim_id: string | null;
           claim_expires_at: string | null;
@@ -443,14 +447,22 @@ export function submitPatchResult(
       | undefined;
 
     if (!patch) {
-      return { status: 404, body: { error: "patch_not_found" } as Record<string, unknown> };
+      return {
+        status: 404,
+        body: { error: "patch_not_found" } as Record<string, unknown>,
+        newlyApplied: false,
+      };
     }
     if (
       String(patch.recipient).toLowerCase() !== muse.recipient ||
       (allowedOwner &&
         String(patch.owner_id).toLowerCase() !== allowedOwner.toLowerCase())
     ) {
-      return { status: 403, body: { error: "recipient_mismatch" } };
+      return {
+        status: 403,
+        body: { error: "recipient_mismatch" },
+        newlyApplied: false,
+      };
     }
 
     const existingResult = db
@@ -479,9 +491,14 @@ export function submitPatchResult(
             patch_id: parsed.patch_id,
             result_status: existingResult.status,
           },
+          newlyApplied: false,
         };
       }
-      return { status: 409, body: { error: "result_already_exists" } };
+      return {
+        status: 409,
+        body: { error: "result_already_exists" },
+        newlyApplied: false,
+      };
     }
 
     if (patch.status !== "processing" || patch.claim_id !== parsed.claim_id) {
@@ -491,6 +508,7 @@ export function submitPatchResult(
           error: "patch_not_processing_for_claim",
           status: patch.status,
         },
+        newlyApplied: false,
       };
     }
 
@@ -498,7 +516,11 @@ export function submitPatchResult(
       patch.claim_expires_at &&
       Date.parse(String(patch.claim_expires_at)) < Date.now()
     ) {
-      return { status: 409, body: { error: "claim_expired" } };
+      return {
+        status: 409,
+        body: { error: "claim_expired" },
+        newlyApplied: false,
+      };
     }
 
     db.prepare(
@@ -526,17 +548,25 @@ export function submitPatchResult(
       try {
         const nextVersion =
           typeof parsed.result["semver"] === "string" &&
+          parsed.result["semver"].length > 0 &&
           parsed.result["semver"].length <= 64
             ? parsed.result["semver"]
-            : String(patch.semver);
-        const nextSeq =
+            : patch.target_semver &&
+                patch.target_semver.length > 0 &&
+                patch.target_semver.length <= 64
+              ? patch.target_semver
+              : String(patch.semver);
+        const reportedSeq =
           typeof parsed.result["patch_seq"] === "number" &&
           Number.isInteger(parsed.result["patch_seq"]) &&
           parsed.result["patch_seq"] >= 0
             ? parsed.result["patch_seq"]
-            : typeof patch.migration_seq === "number" &&
-                Number.isInteger(patch.migration_seq)
-              ? patch.migration_seq
+            : null;
+        const nextSeq =
+          patch.direction === "rollback" && patch.target_patch_seq !== null
+            ? patch.target_patch_seq
+            : reportedSeq !== null
+              ? reportedSeq
               : Number(patch.version_seq);
 
         const sets = [
@@ -570,8 +600,13 @@ export function submitPatchResult(
         patch_id: parsed.patch_id,
         result_status: parsed.status,
       },
+      newlyApplied: parsed.status === "applied",
     };
   });
 
-  return tx.immediate();
+  const outcome = tx.immediate();
+  if (outcome.newlyApplied) {
+    relayEvents.emitPatchQueued(muse.recipient);
+  }
+  return { status: outcome.status, body: outcome.body };
 }

@@ -441,7 +441,7 @@ function ConversationInspector(props: {
                   </span>
                   <code className="insp-member-id">
                     {p.kind === "muse"
-                      ? `Muse · ${liveMuse?.dropbox_root || p.ref}`
+                      ? `Muse · ${p.ref}`
                       : `OpenAI · ${liveOai?.model || p.ref}`}
                   </code>
                 </div>
@@ -557,31 +557,6 @@ function MuseInspector(props: {
         </div>
 
         <div className="insp-kv">
-          <span className="insp-k">{t("agents.metaDropbox")}</span>
-          <div className="insp-copy-row">
-            <code className="insp-code">{muse.dropbox_root || "/"}</code>
-            {muse.dropbox_root && (
-              <button
-                type="button"
-                className="btn-quiet btn-icon-copy"
-                title={t("agents.metaDropbox")}
-                aria-label={t("agents.metaDropbox")}
-                onClick={() => copyText(muse.dropbox_root, t("insp.copyRootToast"))}
-              >
-                <CopyIcon size={13} />
-              </button>
-            )}
-          </div>
-        </div>
-
-        {muse.email_owner && (
-          <div className="insp-kv">
-            <span className="insp-k">{t("insp.ownerEmail")}</span>
-            <span className="insp-v">{muse.email_owner}</span>
-          </div>
-        )}
-
-        <div className="insp-kv">
           <span className="insp-k">{t("insp.relayVersion")}</span>
           <span className="insp-v">
             {muse.relay_version
@@ -677,7 +652,7 @@ function OverviewInspector() {
           <div className="insp-note-line">
             <FolderIcon size={14} />
             <span>
-              {t("insp.ovDropboxLine")} <code>/&lt;email&gt;/</code>.
+              {t("insp.ovDropboxLine")} <code>gw://</code>.
             </span>
           </div>
           <p>{t("insp.ovDropboxNote")}</p>

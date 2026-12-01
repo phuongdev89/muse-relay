@@ -32,7 +32,7 @@ export function Composer(props: {
   allowedModes?: ActionMode[];
   /** hides the manual thread_id field when a conversation locks thread_id */
   hideThreadInput?: boolean;
-  /** allows attaching up to 4 files (<= 50 MB) to upload to Muse's Dropbox */
+  /** allows attaching up to 4 files (<= 50 MB) to upload to Gateway */
   allowAttachments?: boolean;
   /** optional controlled attachment list (used for room-wide drag & drop) */
   files?: File[];

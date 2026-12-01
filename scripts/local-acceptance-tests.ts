@@ -160,10 +160,6 @@ async function startIsolatedServer(opts: {
     PATCH_PRIVATE_KEY: opts.patchPrivatePem,
     PATCH_PUBLIC_KEY: opts.patchPublicBase64,
     PATCH_PRIVATE_KEY_PATH: missingPemPath,
-    DROPBOX_APP_KEY: "",
-    DROPBOX_APP_SECRET: "",
-    DROPBOX_REFRESH_TOKEN: "",
-    DROPBOX_ACCESS_TOKEN: "",
     SUPABASE_URL: "",
     SUPABASE_PUBLISHABLE_KEY: "",
     SUPABASE_SECRET_KEY: "",
@@ -290,6 +286,159 @@ function extractCookieValue(resHeaders: Headers, cookieName: string): string | n
   return m ? decodeURIComponent(m[1]!) : null;
 }
 
+function sha256BufHex(buf: Buffer): string {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+async function loginOwner(
+  baseUrl: string,
+  email: string,
+  password: string,
+): Promise<string> {
+  const res = await httpJson(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  assert.equal(res.status, 200, `loginOwner failed: ${res.raw}`);
+  return (res.body as { token: string }).token;
+}
+
+async function seedMuseOn(
+  baseUrl: string,
+  bearerToken: string,
+  name: string,
+  root: string,
+): Promise<{ recipient: string; token: string; name: string; root: string }> {
+  const recipient = crypto.randomUUID();
+  const token = crypto.randomBytes(32).toString("hex");
+  const r = await httpJson(`${baseUrl}/api/muses`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${bearerToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      recipient,
+      name,
+      token_hash: sha256Hex(token),
+      dropbox_root: root,
+    }),
+  });
+  assert.equal(r.status, 201, `seedMuseOn(${name}) failed: ${r.raw}`);
+  return { recipient, token, name, root };
+}
+
+interface WsTestClient {
+  ws: InstanceType<typeof WebSocket>;
+  frames: Array<Record<string, unknown>>;
+  nextFrame(
+    pred: (f: Record<string, unknown>) => boolean,
+    timeoutMs?: number,
+  ): Promise<Record<string, unknown>>;
+  drainFrames(pred: (f: Record<string, unknown>) => boolean): Array<Record<string, unknown>>;
+  sendJson(payload: Record<string, unknown>): void;
+  closeAndWait(): Promise<void>;
+}
+
+function openWsClient(
+  baseUrl: string,
+  token: string,
+  extraHeaders: Record<string, string> = {},
+): Promise<WsTestClient> {
+  const wsUrl = `${baseUrl.replace(/^http:/, "ws:")}/functions/v1/ws`;
+  const frames: Array<Record<string, unknown>> = [];
+  const waiters: Array<(f: Record<string, unknown>) => boolean> = [];
+
+  return new Promise<WsTestClient>((resolve, reject) => {
+    const ws = new WebSocket(wsUrl, {
+      headers: { "x-relay-token": token, ...extraHeaders },
+    });
+    let settled = false;
+    let isClosed = false;
+    let closeResolvers: Array<() => void> = [];
+
+    ws.on("message", (buf: Buffer) => {
+      const f = JSON.parse(buf.toString("utf8")) as Record<string, unknown>;
+      for (let i = 0; i < waiters.length; i++) {
+        if (waiters[i]!(f)) {
+          waiters.splice(i, 1);
+          return;
+        }
+      }
+      frames.push(f);
+    });
+
+    ws.on("close", () => {
+      isClosed = true;
+      for (const res of closeResolvers) res();
+      closeResolvers = [];
+    });
+
+    ws.on("unexpected-response", (_req, res) => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`Unexpected WS response: ${res.statusCode ?? 0}`));
+      }
+    });
+
+    ws.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+
+    ws.on("open", () => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        ws,
+        frames,
+        nextFrame(pred, timeoutMs = 5000) {
+          const idx = frames.findIndex(pred);
+          if (idx >= 0) {
+            return Promise.resolve(frames.splice(idx, 1)[0]!);
+          }
+          return new Promise((resFrame, rejFrame) => {
+            const timer = setTimeout(() => {
+              const wIdx = waiters.indexOf(handler);
+              if (wIdx >= 0) waiters.splice(wIdx, 1);
+              rejFrame(new Error("Timed out waiting for WS frame"));
+            }, timeoutMs);
+            const handler = (f: Record<string, unknown>) => {
+              if (!pred(f)) return false;
+              clearTimeout(timer);
+              resFrame(f);
+              return true;
+            };
+            waiters.push(handler);
+          });
+        },
+        drainFrames(pred) {
+          const matched: Array<Record<string, unknown>> = [];
+          for (let i = frames.length - 1; i >= 0; i--) {
+            if (pred(frames[i]!)) {
+              matched.unshift(frames.splice(i, 1)[0]!);
+            }
+          }
+          return matched;
+        },
+        sendJson(payload) {
+          ws.send(JSON.stringify(payload));
+        },
+        closeAndWait() {
+          if (isClosed) return Promise.resolve();
+          return new Promise<void>((resClose) => {
+            closeResolvers.push(resClose);
+            ws.close();
+          });
+        },
+      });
+    });
+  });
+}
+
 async function main(): Promise<void> {
   assert.ok(
     fs.existsSync(SERVER_ENTRY),
@@ -378,15 +527,17 @@ async function main(): Promise<void> {
     let ownerToken = "";
     let ownerCookie = "";
 
-    await test("2a. GET /api/config returns local config without supabaseUrl", async () => {
+    await test("2a. GET /api/config returns local gateway config without supabaseUrl or dropboxConfigured", async () => {
       const r = await httpJson(`${srv1.baseUrl}/api/config`);
       assert.equal(r.status, 200);
       const b = r.body as Record<string, unknown>;
       assert.equal(typeof b.publicBaseUrl, "string");
       assert.equal(b.ownerDisplayName, "AcceptanceOwner");
+      assert.equal(b.fileStorage, "gateway");
       assert.equal(b.authConfigured, true);
       assert.equal(b.patchPublicKey, ed25519.publicKeyBase64);
       assert.equal("supabaseUrl" in b, false);
+      assert.equal("dropboxConfigured" in b, false);
     });
 
     await test("2b. Unauthenticated GET /api/muses -> 401", async () => {
@@ -518,6 +669,65 @@ async function main(): Promise<void> {
     const ownerHeaders = () => ({
       Authorization: `Bearer ${ownerToken}`,
       "Content-Type": "application/json",
+    });
+
+    await test("2g. POST /api/muses without dropbox_root defaults cleanly to /gw-<8hex>/", async () => {
+      const recOmitted = crypto.randomUUID().toLowerCase();
+      const tokOmitted = crypto.randomBytes(32).toString("hex");
+      const r1 = await httpJson(`${srv1.baseUrl}/api/muses`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: recOmitted,
+          name: "DefaultRootOmitted",
+          token_hash: sha256Hex(tokOmitted),
+        }),
+      });
+      assert.equal(r1.status, 201, r1.raw);
+      assert.equal(
+        (r1.body as { data?: { dropbox_root?: string } }).data?.dropbox_root,
+        `/gw-${recOmitted.slice(0, 8)}/`,
+      );
+
+      const recBlank = crypto.randomUUID().toLowerCase();
+      const tokBlank = crypto.randomBytes(32).toString("hex");
+      const r2 = await httpJson(`${srv1.baseUrl}/api/muses`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: recBlank,
+          name: "DefaultRootBlank",
+          token_hash: sha256Hex(tokBlank),
+          dropbox_root: "",
+        }),
+      });
+      assert.equal(r2.status, 201, r2.raw);
+      assert.equal(
+        (r2.body as { data?: { dropbox_root?: string } }).data?.dropbox_root,
+        `/gw-${recBlank.slice(0, 8)}/`,
+      );
+
+      const rInvalid = await httpJson(`${srv1.baseUrl}/api/muses`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: crypto.randomUUID(),
+          name: "InvalidRoot",
+          token_hash: sha256Hex(crypto.randomBytes(32).toString("hex")),
+          dropbox_root: "not-slash-wrapped",
+        }),
+      });
+      assert.equal(rInvalid.status, 400);
+      assert.equal((rInvalid.body as { error?: string }).error, "invalid_dropbox_root");
+
+      // Clean up test muses so srv1 keeps only the core suite muses
+      for (const rec of [recOmitted, recBlank]) {
+        const del = await httpJson(`${srv1.baseUrl}/api/agents/muses/${rec}`, {
+          method: "DELETE",
+          headers: ownerHeaders(),
+        });
+        assert.equal(del.status, 200);
+      }
     });
 
     async function seedMuse(name: string, root: string): Promise<{
@@ -746,42 +956,64 @@ async function main(): Promise<void> {
       assert.equal(resRow.status, "failed");
       assert.equal(resRow.error, "invalid_signature");
 
-      // Finish msg1 cleanly with Dropbox sandbox checks
-      const badTraversal = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+      // Reject legacy /... paths in reference_dropbox_paths and output.dropbox_paths;
+      // complete msg1 cleanly with a valid bound gw:// upload.
+      const badLegacyRef = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
         method: "POST",
-        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+        headers: ownerHeaders(),
         body: JSON.stringify({
-          message_id: msg1Id,
-          claim_id: m1.claim_id,
-          status: "done",
-          output: { dropbox_paths: ["/muse/../secret.png"], notes: null },
+          recipient: mainMuse.recipient,
+          action: "image",
+          params: {
+            prompt: "Legacy reference path must fail",
+            reference_dropbox_paths: ["/muse/legacy-ref.png"],
+          },
         }),
       });
-      assert.equal(badTraversal.status, 400);
+      assert.equal(badLegacyRef.status, 400);
 
-      const badEqualsRoot = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
-        method: "POST",
-        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message_id: msg1Id,
-          claim_id: m1.claim_id,
-          status: "done",
-          output: { dropbox_paths: ["/muse/"], notes: null },
-        }),
-      });
-      assert.equal(badEqualsRoot.status, 400);
+      for (const legacyPath of [
+        "/muse/../secret.png",
+        "/muse/",
+        "/other/a.png",
+        "/muse/thread/out.png",
+      ]) {
+        const badOut = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+          method: "POST",
+          headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message_id: msg1Id,
+            claim_id: m1.claim_id,
+            status: "done",
+            output: { dropbox_paths: [legacyPath], notes: null },
+          }),
+        });
+        assert.equal(
+          badOut.status,
+          400,
+          `Expected 400 for legacy output path ${legacyPath}, got ${badOut.status}: ${badOut.raw}`,
+        );
+      }
 
-      const badWrongRoot = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+      const sampleImg = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+        "base64",
+      );
+      const upMsg1Res = await fetch(`${srv1.baseUrl}/functions/v1/upload`, {
         method: "POST",
-        headers: { "x-relay-token": mainMuse.token, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message_id: msg1Id,
-          claim_id: m1.claim_id,
-          status: "done",
-          output: { dropbox_paths: ["/other/a.png"], notes: null },
-        }),
+        headers: {
+          "x-relay-token": mainMuse.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "msg1-out.png",
+          "x-message-id": msg1Id,
+          "x-claim-id": m1.claim_id,
+          "x-content-sha256": sha256BufHex(sampleImg),
+        },
+        body: sampleImg,
       });
-      assert.equal(badWrongRoot.status, 400);
+      assert.equal(upMsg1Res.status, 201);
+      const upMsg1Json = (await upMsg1Res.json()) as { gw_path: string };
+      assert.ok(upMsg1Json.gw_path.startsWith("gw://"), upMsg1Json.gw_path);
 
       const okRes = await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
         method: "POST",
@@ -790,7 +1022,7 @@ async function main(): Promise<void> {
           message_id: msg1Id,
           claim_id: m1.claim_id,
           status: "done",
-          output: { dropbox_paths: ["/muse/thread/out.png"], notes: "ok" },
+          output: { dropbox_paths: [upMsg1Json.gw_path], notes: "ok" },
           error: null,
         }),
       });
@@ -2241,6 +2473,1856 @@ async function main(): Promise<void> {
       assert.equal(exitRes.code, 0, `Expected exit code 0, got ${exitRes.code}`);
       assert.ok(elapsed >= 2500, `Expected grace window ~3000ms, exited in ${elapsed.toFixed(0)}ms`);
     });
+
+    await srv3.stop();
+
+    // =========================================================================
+    // 10. Gateway-Native File Transport (gw://) with zero Dropbox config
+    // =========================================================================
+    const srv4 = await startIsolatedServer({
+      tmpDir,
+      label: "gw-files",
+      ownerEmail,
+      ownerPassword: initialPassword,
+      signingSecret,
+      patchPrivatePem: ed25519.privatePem,
+      patchPublicBase64: ed25519.publicKeyBase64,
+    });
+    servers.push(srv4);
+
+    await test("12. Gateway-native gw:// upload/download, signed URLs, group bridge, and /v1/images/edits with 0 Dropbox config", async () => {
+      // Tiny valid 1x1 transparent PNG bytes
+      const samplePng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+        "base64",
+      );
+      const sampleText = Buffer.from("gateway-native-text-payload-0123456789", "utf8");
+
+      const cfgRes = await httpJson(`${srv4.baseUrl}/api/config`);
+      assert.equal(cfgRes.status, 200);
+      assert.equal((cfgRes.body as { fileStorage?: string }).fileStorage, "gateway");
+      assert.equal("dropboxConfigured" in (cfgRes.body as Record<string, unknown>), false);
+
+      const login4 = await httpJson(`${srv4.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: ownerEmail, password: initialPassword }),
+      });
+      assert.equal(login4.status, 200);
+      const ownerTok4 = (login4.body as { token: string }).token;
+
+      // Create two Muses (MuseGwA without dropbox_root -> defaults to /gw-<8hex>/, MuseGwB explicit)
+      const museGwA = { recipient: crypto.randomUUID(), token: crypto.randomBytes(32).toString("hex") };
+      const museGwB = { recipient: crypto.randomUUID(), token: crypto.randomBytes(32).toString("hex") };
+      for (const [idx, m] of [museGwA, museGwB].entries()) {
+        const reg = await httpJson(`${srv4.baseUrl}/api/muses`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            recipient: m.recipient,
+            name: idx === 0 ? "MuseGwA" : "MuseGwB",
+            token_hash: sha256Hex(m.token),
+            ...(idx === 1 ? { dropbox_root: "/gw-b/" } : {}),
+          }),
+        });
+        assert.equal(reg.status, 201);
+        if (idx === 0) {
+          assert.equal(
+            (reg.body as { data?: { dropbox_root?: string } }).data?.dropbox_root,
+            `/gw-${m.recipient.slice(0, 8)}/`,
+          );
+        }
+      }
+
+      // 1) Owner uploads via POST /api/files/upload and POST /api/dropbox/upload (both local in gateway mode)
+      const up1Res = await fetch(`${srv4.baseUrl}/api/files/upload`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerTok4}`,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": encodeURIComponent("ref hero.png"),
+        },
+        body: samplePng,
+      });
+      assert.equal(up1Res.status, 201);
+      const up1Json = (await up1Res.json()) as { file_id: string; path: string; size: number };
+      assert.equal(up1Json.path, `gw://${up1Json.file_id}/ref_hero.png`);
+      assert.equal(up1Json.size, samplePng.length);
+
+      const up2Res = await fetch(`${srv4.baseUrl}/api/dropbox/upload`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerTok4}`,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "dropbox-alias.png",
+          "x-recipient": museGwA.recipient,
+        },
+        body: samplePng,
+      });
+      assert.equal(up2Res.status, 200);
+      const up2Json = (await up2Res.json()) as { dropbox_path: string; name: string; size: number };
+      assert.ok(up2Json.dropbox_path.startsWith("gw://"), up2Json.dropbox_path);
+
+      // Owner GET /api/files/:id with Range support
+      const rangeOwner = await fetch(`${srv4.baseUrl}/api/files/${up1Json.file_id}`, {
+        headers: { Authorization: `Bearer ${ownerTok4}`, Range: "bytes=0-7" },
+      });
+      assert.equal(rangeOwner.status, 206);
+      const rangeBuf = Buffer.from(await rangeOwner.arrayBuffer());
+      assert.deepEqual(rangeBuf, samplePng.subarray(0, 8));
+
+      // Legacy /... paths rejected 400 on distribute
+      const badDistRes = await httpJson(`${srv4.baseUrl}/api/dropbox/distribute`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_paths: ["/legacy/ref.png"],
+          target_recipients: [museGwA.recipient],
+        }),
+      });
+      assert.equal(badDistRes.status, 400);
+
+      // Distribute passes gw:// straight through per recipient (0ms, no Dropbox needed)
+      const distRes = await httpJson(`${srv4.baseUrl}/api/dropbox/distribute`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_paths: [up1Json.path],
+          target_recipients: [museGwA.recipient, museGwB.recipient],
+        }),
+      });
+      assert.equal(distRes.status, 200);
+      const distByRec = (distRes.body as { paths_by_recipient: Record<string, string[]> }).paths_by_recipient;
+      assert.deepEqual(distByRec[museGwA.recipient], [up1Json.path]);
+      assert.deepEqual(distByRec[museGwB.recipient], [up1Json.path]);
+
+      // 2) Submit message with gw:// reference -> claim via HTTP & verify reference_signed_urls
+      const subMsg1 = await httpJson(`${srv4.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          recipient: museGwA.recipient,
+          action: "chat",
+          params: {
+            prompt: "Process reference gw:// file",
+            reference_dropbox_paths: [up1Json.path],
+          },
+        }),
+      });
+      assert.equal(subMsg1.status, 201);
+
+      const claim1 = await httpJson(`${srv4.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(claim1.status, 200);
+      const msg1 = (claim1.body as {
+        message: {
+          id: string;
+          claim_id: string;
+          reference_signed_urls?: Array<{ path: string; signed_url: string }>;
+        };
+      }).message;
+      assert.ok(msg1?.reference_signed_urls?.length === 1, "Expected 1 signed URL in claim_message");
+      assert.equal(msg1.reference_signed_urls![0]!.path, up1Json.path);
+      const museSignedUrl = msg1.reference_signed_urls![0]!.signed_url;
+      assert.ok(museSignedUrl.startsWith(`${srv4.baseUrl}/functions/v1/files/`), museSignedUrl);
+
+      // Muse fetches signed URL WITHOUT x-relay-token -> 200 + Range 206; tampered sig -> 403
+      const fetchedSigned = await fetch(museSignedUrl);
+      assert.equal(fetchedSigned.status, 200);
+      assert.deepEqual(Buffer.from(await fetchedSigned.arrayBuffer()), samplePng);
+
+      const fetchedRange = await fetch(museSignedUrl, { headers: { Range: "bytes=0-15" } });
+      assert.equal(fetchedRange.status, 206);
+      assert.deepEqual(Buffer.from(await fetchedRange.arrayBuffer()), samplePng.subarray(0, 16));
+
+      const tamperedUrl = museSignedUrl.replace(/sig=[^&]+/, "sig=" + "0".repeat(64));
+      const tamperedRes = await fetch(tamperedUrl);
+      assert.equal(tamperedRes.status, 403);
+
+      // Muse fetches /functions/v1/files/:id WITH x-relay-token -> 200; wrong token -> 401
+      const fetchedToken = await fetch(`${srv4.baseUrl}/functions/v1/files/${up1Json.file_id}`, {
+        headers: { "x-relay-token": museGwA.token },
+      });
+      assert.equal(fetchedToken.status, 200);
+      assert.deepEqual(Buffer.from(await fetchedToken.arrayBuffer()), samplePng);
+
+      const badTokenFetch = await fetch(`${srv4.baseUrl}/functions/v1/files/${up1Json.file_id}`, {
+        headers: { "x-relay-token": "wrong-token" },
+      });
+      assert.equal(badTokenFetch.status, 401);
+
+      // 3) Muse uploads outputs via ALL 3 POST /functions/v1/upload encodings + strict claim binding & dedup
+      const samplePngSha = sha256BufHex(samplePng);
+      const sampleMpBytes = Buffer.concat([samplePng, Buffer.from("mp-variant")]);
+      const sampleMpSha = sha256BufHex(sampleMpBytes);
+      const sampleTextSha = sha256BufHex(sampleText);
+
+      // Edge case: upload without message_id/claim_id -> 400 missing_claim_binding
+      const missingBindingRes = await httpJson(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "unbound.png",
+        },
+        body: samplePng,
+      });
+      assert.equal(missingBindingRes.status, 400);
+      assert.equal((missingBindingRes.body as { error?: string }).error, "missing_claim_binding");
+
+      // Edge case: upload with wrong X-Content-Sha256 -> 400 sha256_mismatch
+      const badShaRes = await httpJson(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "bad-sha.png",
+          "x-message-id": msg1.id,
+          "x-claim-id": msg1.claim_id,
+          "x-content-sha256": "0".repeat(64),
+        },
+        body: samplePng,
+      });
+      assert.equal(badShaRes.status, 400);
+      assert.equal((badShaRes.body as { error?: string }).error, "sha256_mismatch");
+
+      // Edge case: upload with wrong/foreign claim_id -> 409 claim_mismatch
+      const wrongClaimRes = await httpJson(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "wrong-claim.png",
+          "x-message-id": msg1.id,
+          "x-claim-id": crypto.randomUUID(),
+          "x-content-sha256": samplePngSha,
+        },
+        body: samplePng,
+      });
+      assert.equal(wrongClaimRes.status, 409);
+      assert.equal((wrongClaimRes.body as { error?: string }).error, "claim_mismatch");
+
+      // Edge case: another Muse's token claiming msg1 -> 403 recipient_mismatch
+      const foreignMuseUploadRes = await httpJson(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwB.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "foreign-muse.png",
+          "x-message-id": msg1.id,
+          "x-claim-id": msg1.claim_id,
+          "x-content-sha256": samplePngSha,
+        },
+        body: samplePng,
+      });
+      assert.equal(foreignMuseUploadRes.status, 403);
+      assert.equal((foreignMuseUploadRes.body as { error?: string }).error, "recipient_mismatch");
+
+      // (a) application/octet-stream with X-Message-Id + X-Claim-Id + X-Content-Sha256
+      const museUpRaw = await fetch(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "raw-out.png",
+          "x-message-id": msg1.id,
+          "x-claim-id": msg1.claim_id,
+          "x-content-sha256": samplePngSha,
+        },
+        body: samplePng,
+      });
+      assert.equal(museUpRaw.status, 201);
+      const rawOut = (await museUpRaw.json()) as {
+        ok: boolean;
+        gw_path: string;
+        id: string;
+        sha256: string;
+        message_id: string;
+        claim_id: string;
+        deduplicated: boolean;
+      };
+      assert.equal(rawOut.ok, true);
+      assert.equal(rawOut.deduplicated, false);
+      assert.equal(rawOut.sha256, samplePngSha);
+      assert.equal(rawOut.message_id, msg1.id);
+      assert.equal(rawOut.claim_id, msg1.claim_id);
+      assert.ok(rawOut.gw_path.startsWith("gw://"));
+
+      // Upload retry with exact same (message_id, claim_id, sha256) -> 200, deduplicated: true, 1 DB row
+      const museUpRawRetry = await fetch(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "raw-out.png",
+          "x-message-id": msg1.id,
+          "x-claim-id": msg1.claim_id,
+          "x-content-sha256": samplePngSha,
+        },
+        body: samplePng,
+      });
+      assert.equal(museUpRawRetry.status, 200);
+      const rawOutRetry = (await museUpRawRetry.json()) as {
+        ok: boolean;
+        id: string;
+        gw_path: string;
+        deduplicated: boolean;
+      };
+      assert.equal(rawOutRetry.ok, true);
+      assert.equal(rawOutRetry.deduplicated, true);
+      assert.equal(rawOutRetry.id, rawOut.id);
+      assert.equal(rawOutRetry.gw_path, rawOut.gw_path);
+
+      const roFilesDb = new Database(srv4.dbPath, { readonly: true });
+      const dedupCount = (
+        roFilesDb
+          .prepare(
+            `SELECT COUNT(*) AS c
+             FROM relay_files
+             WHERE recipient = ? AND message_id = ? AND claim_id = ? AND sha256 = ?`,
+          )
+          .get(museGwA.recipient, msg1.id, msg1.claim_id, samplePngSha) as { c: number }
+      ).c;
+      roFilesDb.close();
+      assert.equal(dedupCount, 1, "Expected strictly 1 relay_files row for deduplicated upload");
+
+      // Upload retry with same (message_id, claim_id, filename) WITHOUT X-Content-Sha256 -> server computes sha256 and still deduplicates (200)
+      const museUpNoShaRetry = await fetch(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "raw-out.png",
+          "x-message-id": msg1.id,
+          "x-claim-id": msg1.claim_id,
+        },
+        body: samplePng,
+      });
+      assert.equal(museUpNoShaRetry.status, 200);
+      const noShaRetryJson = (await museUpNoShaRetry.json()) as {
+        id: string;
+        gw_path: string;
+        sha256: string;
+        deduplicated: boolean;
+      };
+      assert.equal(noShaRetryJson.deduplicated, true);
+      assert.equal(noShaRetryJson.id, rawOut.id);
+      assert.equal(noShaRetryJson.gw_path, rawOut.gw_path);
+      assert.equal(noShaRetryJson.sha256, samplePngSha);
+
+      // Same bytes (same sha256) in same job with DIFFERENT filename -> 201 separate file (dedup key includes filename)
+      const museUpDiffName = await fetch(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "raw-out-copy.png",
+          "x-message-id": msg1.id,
+          "x-claim-id": msg1.claim_id,
+        },
+        body: samplePng,
+      });
+      assert.equal(museUpDiffName.status, 201);
+      const diffNameOut = (await museUpDiffName.json()) as {
+        ok: boolean;
+        id: string;
+        gw_path: string;
+        deduplicated: boolean;
+      };
+      assert.equal(diffNameOut.ok, true);
+      assert.equal(diffNameOut.deduplicated, false);
+      assert.notEqual(diffNameOut.id, rawOut.id);
+      assert.equal(diffNameOut.gw_path, `gw://${diffNameOut.id}/raw-out-copy.png`);
+
+      // (b) multipart/form-data with form fields message_id + claim_id + sha256
+      const mpForm = new FormData();
+      mpForm.append("message_id", msg1.id);
+      mpForm.append("claim_id", msg1.claim_id);
+      mpForm.append("sha256", sampleMpSha);
+      mpForm.append("file", new Blob([sampleMpBytes], { type: "image/png" }), "multipart-out.png");
+      const museUpMp = await fetch(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token },
+        body: mpForm,
+      });
+      assert.equal(museUpMp.status, 201);
+      const mpOut = (await museUpMp.json()) as {
+        ok: boolean;
+        gw_path: string;
+        deduplicated: boolean;
+      };
+      assert.equal(mpOut.deduplicated, false);
+      assert.ok(mpOut.gw_path.startsWith("gw://"));
+
+      // (c) JSON base64 with body message_id + claim_id + sha256
+      const museUpJson = await httpJson(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msg1.id,
+          claim_id: msg1.claim_id,
+          sha256: sampleTextSha,
+          filename: "note.txt",
+          mime_type: "text/plain; charset=utf-8",
+          content_base64: sampleText.toString("base64"),
+        }),
+      });
+      assert.equal(museUpJson.status, 201);
+      const jsonOut = museUpJson.body as {
+        ok: boolean;
+        gw_path: string;
+        id: string;
+        deduplicated: boolean;
+      };
+      assert.equal(jsonOut.deduplicated, false);
+      assert.ok(jsonOut.gw_path.startsWith("gw://"));
+
+      // Fake gw:// owned by nobody fails submit_result validation cleanly
+      const badSubmit = await httpJson(`${srv4.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msg1.id,
+          claim_id: msg1.claim_id,
+          status: "done",
+          output: {
+            dropbox_paths: ["gw://00000000-0000-0000-0000-000000000000/nope.png"],
+            notes: null,
+            text: "Should reject",
+          },
+        }),
+      });
+      assert.equal(badSubmit.status, 400);
+
+      // Attaching owner-uploaded file (up1Json.path) to submit_result -> 403 file_binding_mismatch
+      const ownerFileSubmit = await httpJson(`${srv4.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msg1.id,
+          claim_id: msg1.claim_id,
+          status: "done",
+          output: {
+            dropbox_paths: [up1Json.path],
+            notes: null,
+            text: "Should reject owner file",
+          },
+        }),
+      });
+      assert.equal(ownerFileSubmit.status, 403);
+      assert.equal(
+        (ownerFileSubmit.body as { error?: string }).error,
+        "file_binding_mismatch",
+      );
+
+      // Valid submit_result with all 3 gw:// files succeeds
+      const okSubmit = await httpJson(`${srv4.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msg1.id,
+          claim_id: msg1.claim_id,
+          status: "done",
+          output: {
+            dropbox_paths: [rawOut.gw_path, mpOut.gw_path, jsonOut.gw_path],
+            notes: null,
+            text: "Uploaded 3 gateway outputs",
+          },
+        }),
+      });
+      assert.equal(okSubmit.status, 200);
+
+      // Upload against an already-completed message (msg1) -> 409 claim_mismatch
+      const uploadAfterDone = await httpJson(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "after-done.png",
+          "x-message-id": msg1.id,
+          "x-claim-id": msg1.claim_id,
+        },
+        body: samplePng,
+      });
+      assert.equal(uploadAfterDone.status, 409);
+      assert.equal((uploadAfterDone.body as { error?: string }).error, "claim_mismatch");
+
+      // Direct 1-on-1 cross-job gw_path rejection (done & failed) + expired-claim upload (409 claim_expired)
+      const subExpMsg = await httpJson(`${srv4.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          recipient: museGwA.recipient,
+          action: "chat",
+          params: { prompt: "Expired claim upload check" },
+        }),
+      });
+      assert.equal(subExpMsg.status, 201);
+      const expClaimRes = await httpJson(`${srv4.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const expMsg = (expClaimRes.body as { message: { id: string; claim_id: string } }).message;
+      assert.ok(expMsg);
+      const rwDb4 = new Database(srv4.dbPath);
+      rwDb4
+        .prepare("UPDATE relay_messages SET claim_expires_at = ? WHERE id = ?")
+        .run(new Date(Date.now() - 60_000).toISOString(), expMsg.id);
+      rwDb4.close();
+
+      const uploadExpiredClaim = await httpJson(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "expired-claim.png",
+          "x-message-id": expMsg.id,
+          "x-claim-id": expMsg.claim_id,
+        },
+        body: samplePng,
+      });
+      assert.equal(uploadExpiredClaim.status, 409);
+      assert.equal((uploadExpiredClaim.body as { error?: string }).error, "claim_expired");
+
+      // Clean up expired lease so queue stays tidy, then submit direct job msg2
+      const subMsg2 = await httpJson(`${srv4.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          recipient: museGwA.recipient,
+          action: "chat",
+          params: { prompt: "Direct job #2 isolation check" },
+        }),
+      });
+      assert.equal(subMsg2.status, 201);
+      const claim2Res = await httpJson(`${srv4.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const msg2Direct = (claim2Res.body as { message: { id: string; claim_id: string } }).message;
+      assert.ok(msg2Direct);
+      assert.notEqual(msg2Direct.id, msg1.id);
+
+      for (const st of ["done", "failed"] as const) {
+        const crossJobDirect = await httpJson(`${srv4.baseUrl}/functions/v1/submit_result`, {
+          method: "POST",
+          headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message_id: msg2Direct.id,
+            claim_id: msg2Direct.claim_id,
+            status: st,
+            output: {
+              dropbox_paths: [rawOut.gw_path],
+              notes: null,
+              text: st === "done" ? "Cross-job file should fail" : null,
+            },
+            ...(st === "failed" ? { error: "failed_with_foreign_file" } : {}),
+          }),
+        });
+        assert.equal(crossJobDirect.status, 403);
+        assert.equal(
+          (crossJobDirect.body as { error?: string }).error,
+          "file_binding_mismatch",
+        );
+      }
+
+      const okSubmit2 = await httpJson(`${srv4.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msg2Direct.id,
+          claim_id: msg2Direct.claim_id,
+          status: "done",
+          output: { dropbox_paths: [], notes: null, text: "Direct job #2 isolated OK" },
+        }),
+      });
+      assert.equal(okSubmit2.status, 200);
+
+      // 4) Dashboard temp-link & thumb without Dropbox config (legacy /... rejected 400)
+      const badTlRes = await httpJson(`${srv4.baseUrl}/api/dropbox/temp-link`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ path: "/legacy/out.png" }),
+      });
+      assert.equal(badTlRes.status, 400);
+
+      const tlRes = await httpJson(`${srv4.baseUrl}/api/dropbox/temp-link`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ path: jsonOut.gw_path }),
+      });
+      assert.equal(tlRes.status, 200);
+      const proxyLink = (tlRes.body as { link: string }).link;
+      assert.ok(proxyLink.startsWith("/api/files/"), proxyLink);
+      const dlProxy = await fetch(`${srv4.baseUrl}${proxyLink}`);
+      assert.equal(dlProxy.status, 200);
+      assert.deepEqual(Buffer.from(await dlProxy.arrayBuffer()), sampleText);
+
+      const thumbPng = await fetch(`${srv4.baseUrl}/api/dropbox/thumb`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ path: rawOut.gw_path }),
+      });
+      assert.equal(thumbPng.status, 200);
+      assert.equal(thumbPng.headers.get("content-type"), "image/png");
+      assert.deepEqual(Buffer.from(await thumbPng.arrayBuffer()), samplePng);
+
+      const thumbTxt = await fetch(`${srv4.baseUrl}/api/dropbox/thumb`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ path: jsonOut.gw_path }),
+      });
+      assert.equal(thumbTxt.status, 404);
+
+      // 5) Group Muse A -> Muse B gw:// bridge + WebSocket reference_signed_urls
+      const grp = await httpJson(`${srv4.baseUrl}/api/groups`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "GW Group",
+          members: [
+            { muse_recipient: museGwA.recipient, name: "MuseGwA" },
+            { muse_recipient: museGwB.recipient, name: "MuseGwB" },
+          ],
+        }),
+      });
+      assert.equal(grp.status, 201);
+      const grpId = (grp.body as { id: string }).id;
+
+      const grpMsg = await httpJson(`${srv4.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          group_id: grpId,
+          action: "chat",
+          params: { prompt: "@MuseGwA make asset for stage 2" },
+        }),
+      });
+      assert.equal(grpMsg.status, 201);
+
+      const claimGrpA = await httpJson(`${srv4.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const msgGrpA = (claimGrpA.body as { message: { id: string; claim_id: string } }).message;
+      assert.ok(msgGrpA);
+
+      // Attaching msg1's rawOut.gw_path to msgGrpA must fail -> 403 file_binding_mismatch
+      const crossMsgSubmit = await httpJson(`${srv4.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgGrpA.id,
+          claim_id: msgGrpA.claim_id,
+          status: "done",
+          output: {
+            dropbox_paths: [rawOut.gw_path],
+            notes: null,
+            text: "@MuseGwB should reject stale claim file",
+          },
+        }),
+      });
+      assert.equal(crossMsgSubmit.status, 403);
+      assert.equal(
+        (crossMsgSubmit.body as { error?: string }).error,
+        "file_binding_mismatch",
+      );
+
+      // Upload a file properly bound to (msgGrpA.id, msgGrpA.claim_id)
+      const grpUploadRes = await fetch(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "grp-stage1.png",
+          "x-message-id": msgGrpA.id,
+          "x-claim-id": msgGrpA.claim_id,
+          "x-content-sha256": samplePngSha,
+        },
+        body: samplePng,
+      });
+      assert.equal(grpUploadRes.status, 201);
+      const grpOut = (await grpUploadRes.json()) as { gw_path: string };
+
+      // MuseGwB connects via WebSocket BEFORE MuseGwA submits -> receives turn-2 push with reference_signed_urls
+      const wsB = await openWsClient(srv4.baseUrl, museGwB.token);
+      await wsB.nextFrame((f) => f.type === "welcome");
+
+      const subGrpA = await httpJson(`${srv4.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgGrpA.id,
+          claim_id: msgGrpA.claim_id,
+          status: "done",
+          output: {
+            dropbox_paths: [grpOut.gw_path],
+            notes: null,
+            text: "@MuseGwB please review this gw:// file",
+          },
+        }),
+      });
+      assert.equal(subGrpA.status, 200);
+
+      const wsTurn2Frame = await wsB.nextFrame((f) => f.type === "message");
+      await wsB.closeAndWait();
+      const msgGrpB = wsTurn2Frame.message as {
+        id: string;
+        claim_id: string;
+        params?: { reference_dropbox_paths?: string[] };
+        reference_signed_urls?: Array<{ path: string; signed_url: string }>;
+      };
+      const refsB = msgGrpB.params?.reference_dropbox_paths ?? [];
+      assert.ok(refsB.includes(grpOut.gw_path), "Group bridge did not forward gw:// path");
+      const signedB = msgGrpB.reference_signed_urls ?? [];
+      assert.ok(signedB.some((s) => s.path === grpOut.gw_path && s.signed_url.includes("/functions/v1/files/")));
+
+      // MuseGwB trying to attach MuseGwA's grpOut.gw_path -> 403 file_binding_mismatch
+      const crossMuseSubmit = await httpJson(`${srv4.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwB.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgGrpB.id,
+          claim_id: msgGrpB.claim_id,
+          status: "done",
+          output: { dropbox_paths: [grpOut.gw_path], notes: null, text: "Foreign file" },
+        }),
+      });
+      assert.equal(crossMuseSubmit.status, 403);
+      assert.equal(
+        (crossMuseSubmit.body as { error?: string }).error,
+        "file_binding_mismatch",
+      );
+
+      const okGrpB = await httpJson(`${srv4.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwB.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgGrpB.id,
+          claim_id: msgGrpB.claim_id,
+          status: "done",
+          output: { dropbox_paths: [], notes: null, text: "Received gw:// over WS" },
+        }),
+      });
+      assert.equal(okGrpB.status, 200);
+
+      // 6) /v1/images/edits without Dropbox config (saves input as gw:// and resolves gw:// output)
+      const gwKeyRes = await httpJson(`${srv4.baseUrl}/api/keys`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "GwFilesKey" }),
+      });
+      const gwApiKey = (gwKeyRes.body as { key: string }).key;
+
+      const editForm = new FormData();
+      editForm.append("model", "musegwa");
+      editForm.append("prompt", "Add dramatic lighting");
+      editForm.append("response_format", "b64_json");
+      editForm.append("image", new Blob([samplePng], { type: "image/png" }), "input.png");
+
+      let earlyEditError: string | null = null;
+      const editPromise = fetch(`${srv4.baseUrl}/v1/images/edits`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${gwApiKey}` },
+        body: editForm,
+      }).then(async (r) => {
+        if (!r.ok && !editClaimed) {
+          earlyEditError = `${r.status}: ${await r.text()}`;
+        }
+        return r;
+      });
+
+      // Poll claim_message from MuseGwA until it gets the /v1/images/edits job
+      let editClaimed: {
+        id: string;
+        claim_id: string;
+        params?: { reference_dropbox_paths?: string[] };
+        reference_signed_urls?: Array<{ path: string; signed_url: string }>;
+      } | null = null;
+      for (let i = 0; i < 40; i++) {
+        if (earlyEditError) break;
+        const c = await httpJson(`${srv4.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+          body: JSON.stringify({ wait_seconds: 1 }),
+        });
+        const m = (c.body as { message?: typeof editClaimed }).message ?? null;
+        if (m) {
+          editClaimed = m;
+          break;
+        }
+      }
+      assert.ok(editClaimed, `Expected MuseGwA to claim /v1/images/edits job (${earlyEditError ?? "timeout"})`);
+      const inRefs = editClaimed.params?.reference_dropbox_paths ?? [];
+      assert.ok(inRefs.some((p) => p.startsWith("gw://")), `Expected gw:// ref from /v1/images/edits, got ${JSON.stringify(inRefs)}`);
+      assert.ok(
+        (editClaimed.reference_signed_urls ?? []).some((s) => s.path === inRefs[0]),
+        "Expected signed URL for /v1/images/edits input",
+      );
+
+      // Upload output bound to (editClaimed.id, editClaimed.claim_id)
+      const editUpRes = await fetch(`${srv4.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGwA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "edited-out.png",
+          "x-message-id": editClaimed.id,
+          "x-claim-id": editClaimed.claim_id,
+          "x-content-sha256": samplePngSha,
+        },
+        body: samplePng,
+      });
+      assert.equal(editUpRes.status, 201);
+      const editOut = (await editUpRes.json()) as { gw_path: string };
+
+      const editSubmitRes = await httpJson(`${srv4.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: editClaimed.id,
+          claim_id: editClaimed.claim_id,
+          status: "done",
+          output: { dropbox_paths: [editOut.gw_path], notes: null, text: "Edited via gw://" },
+        }),
+      });
+      assert.equal(editSubmitRes.status, 200);
+
+      const editResp = await editPromise;
+      assert.equal(editResp.status, 200);
+      const editJson = (await editResp.json()) as { data?: Array<{ b64_json?: string }> };
+      assert.equal(editJson.data?.[0]?.b64_json, samplePng.toString("base64"));
+    });
+
+    await srv4.stop();
+
+    // =========================================================================
+    // 13a-13d. WS Resilience, HTTP Fallback, Reconnect Sync, Races & Replays
+    // =========================================================================
+    const srv5 = await startIsolatedServer({
+      tmpDir,
+      label: "ws-resilience",
+      ownerEmail,
+      ownerPassword: initialPassword,
+      signingSecret,
+      patchPrivatePem: ed25519.privatePem,
+      patchPublicBase64: ed25519.publicKeyBase64,
+    });
+    servers.push(srv5);
+    const ownerTok5 = await loginOwner(srv5.baseUrl, ownerEmail, initialPassword);
+    const ownerHeaders5 = {
+      Authorization: `Bearer ${ownerTok5}`,
+      "Content-Type": "application/json",
+    };
+
+    await test("13a. WS drop -> HTTP polling fallback (claim_message, bound upload, submit_result)", async () => {
+      const fbMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "FallbackMuse", "/fb-muse/");
+      const ws = await openWsClient(srv5.baseUrl, fbMuse.token);
+      const welcome = await ws.nextFrame((f) => f.type === "welcome");
+      assert.equal(welcome.recipient, fbMuse.recipient);
+      await ws.closeAndWait();
+
+      const subRes = await httpJson(`${srv5.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders5,
+        body: JSON.stringify({
+          recipient: fbMuse.recipient,
+          action: "chat",
+          params: { prompt: "Delivered while WS down" },
+        }),
+      });
+      assert.equal(subRes.status, 201);
+      const msgId = (subRes.body as { message_id: string }).message_id;
+
+      const claimRes = await httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": fbMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ wait_seconds: 2 }),
+      });
+      assert.equal(claimRes.status, 200);
+      const claimed = (claimRes.body as {
+        message: { id: string; claim_id: string; params: { prompt: string } } | null;
+      }).message;
+      assert.ok(claimed, "Expected HTTP claim_message fallback to retrieve queued message");
+      assert.equal(claimed.id, msgId);
+      assert.equal(claimed.params.prompt, "Delivered while WS down");
+
+      const payloadBuf = Buffer.from("http-fallback-output-bytes", "utf8");
+      const upRes = await fetch(`${srv5.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": fbMuse.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "fallback.txt",
+          "x-message-id": claimed.id,
+          "x-claim-id": claimed.claim_id,
+          "x-content-sha256": sha256BufHex(payloadBuf),
+        },
+        body: payloadBuf,
+      });
+      assert.equal(upRes.status, 201);
+      const upJson = (await upRes.json()) as { gw_path: string };
+
+      const doneRes = await httpJson(`${srv5.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": fbMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: claimed.id,
+          claim_id: claimed.claim_id,
+          status: "done",
+          output: { dropbox_paths: [upJson.gw_path], notes: null, text: "HTTP fallback complete" },
+        }),
+      });
+      assert.equal(doneRes.status, 200);
+      assert.deepEqual(doneRes.body, { ok: true, message_id: claimed.id, status: "done" });
+    });
+
+    await test("13b. WS reconnect syncs missed queue (>50 message drain + patch without polling)", async () => {
+      const rcMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "ReconnectMuse", "/rc-muse/");
+      const ws1 = await openWsClient(srv5.baseUrl, rcMuse.token, {
+        "X-Relay-Version": "1.0.0",
+        "X-Patch-Seq": "0",
+      });
+      await ws1.nextFrame((f) => f.type === "welcome");
+      ws1.sendJson({ type: "ping", id: "rc-init" });
+      await ws1.nextFrame((f) => f.type === "pong" && f.id === "rc-init");
+      await ws1.closeAndWait();
+
+      // Queue 55 messages (> WS_MAX_DRAIN_PER_PASS=50) + 1 migration while disconnected
+      const sentIds: string[] = [];
+      for (let idx = 1; idx <= 55; idx++) {
+        const sub = await httpJson(`${srv5.baseUrl}/api/messages/submit`, {
+          method: "POST",
+          headers: ownerHeaders5,
+          body: JSON.stringify({
+            recipient: rcMuse.recipient,
+            action: "chat",
+            params: { prompt: `Missed Msg ${idx}` },
+          }),
+        });
+        assert.equal(sub.status, 201);
+        sentIds.push((sub.body as { message_id: string }).message_id);
+      }
+
+      const migRes = await httpJson(`${srv5.baseUrl}/api/patches/migrations`, {
+        method: "POST",
+        headers: ownerHeaders5,
+        body: JSON.stringify({
+          direction: "upgrade",
+          semver: "1.0.1",
+          prompt: "Reconnect sync migration 1.0.1",
+        }),
+      });
+      assert.equal(migRes.status, 201);
+
+      // Reconnect WS -> expect welcome + all 55 messages (via setImmediate continuation) + queued patch pushed automatically
+      const ws2 = await openWsClient(srv5.baseUrl, rcMuse.token, {
+        "X-Relay-Version": "1.0.0",
+        "X-Patch-Seq": "0",
+      });
+      await ws2.nextFrame((f) => f.type === "welcome");
+
+      const pushedMsgs: Array<{ id: string; claim_id: string; params: { prompt: string } }> = [];
+      for (let i = 0; i < 55; i++) {
+        const mf = await ws2.nextFrame((f) => f.type === "message", 10_000);
+        pushedMsgs.push(mf.message as { id: string; claim_id: string; params: { prompt: string } });
+      }
+      assert.equal(pushedMsgs.length, 55);
+      assert.deepEqual(
+        [...pushedMsgs.map((m) => m.id)].sort(),
+        [...sentIds].sort(),
+        "Expected reconnect to drain all 55 missed messages without stranding items 51-55",
+      );
+
+      const pf = await ws2.nextFrame((f) => f.type === "patch");
+      const pushedPatch = pf.patch as { id: string; claim_id: string; semver: string };
+      assert.ok(pushedPatch);
+      assert.equal(pushedPatch.semver, "1.0.1");
+
+      await Promise.all(
+        pushedMsgs.map(async (m, idx) => {
+          const ackId = `rc-sr-${idx}`;
+          ws2.sendJson({
+            type: "submit_result",
+            id: ackId,
+            message_id: m.id,
+            claim_id: m.claim_id,
+            status: "done",
+            output: { dropbox_paths: [], notes: null, text: `Reconnected reply ${idx + 1}` },
+          });
+          const ack = await ws2.nextFrame((f) => f.type === "submit_result_ack" && f.id === ackId);
+          assert.equal(ack.status, 200);
+        }),
+      );
+
+      ws2.sendJson({
+        type: "submit_patch_result",
+        id: "rc-spr-1",
+        patch_id: pushedPatch.id,
+        claim_id: pushedPatch.claim_id,
+        status: "applied",
+        result: { semver: "1.0.1", patch_seq: 1 },
+      });
+      const pAck = await ws2.nextFrame((f) => f.type === "submit_patch_result_ack" && f.id === "rc-spr-1");
+      assert.equal(pAck.status, 201);
+      await ws2.closeAndWait();
+    });
+
+    await test("13c. Race WS vs HTTP concurrent claim_message & claim_patch -> strictly 1 winner", async () => {
+      const raceMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "RaceMuse", "/race-muse/");
+      const initWs = await openWsClient(srv5.baseUrl, raceMuse.token, {
+        "X-Relay-Version": "1.0.1",
+        "X-Patch-Seq": "1",
+      });
+      await initWs.nextFrame((f) => f.type === "welcome");
+      initWs.sendJson({ type: "ping", id: "race-init" });
+      await initWs.nextFrame((f) => f.type === "pong" && f.id === "race-init");
+      await initWs.closeAndWait();
+
+      // Message race: 2 rounds racing WS connect/frame against simultaneous HTTP claim_message calls
+      for (let round = 1; round <= 2; round++) {
+        const sub = await httpJson(`${srv5.baseUrl}/api/messages/submit`, {
+          method: "POST",
+          headers: ownerHeaders5,
+          body: JSON.stringify({
+            recipient: raceMuse.recipient,
+            action: "chat",
+            params: { prompt: `WS vs HTTP race round ${round}` },
+          }),
+        });
+        assert.equal(sub.status, 201);
+        const targetId = (sub.body as { message_id: string }).message_id;
+
+        const wsRacePromise = (async () => {
+          const sock = await openWsClient(srv5.baseUrl, raceMuse.token);
+          await sock.nextFrame((f) => f.type === "welcome");
+          sock.sendJson({ type: "claim_message", id: `race-cl-${round}` });
+          const explicitFrame = await sock.nextFrame(
+            (f) => f.type === "message" && f.id === `race-cl-${round}`,
+          );
+          sock.sendJson({ type: "ping", id: `race-flush-${round}` });
+          await sock.nextFrame((f) => f.type === "pong" && f.id === `race-flush-${round}`);
+          const pushedFrames = sock.drainFrames((f) => f.type === "message");
+          const wonMsgs: Array<{ id: string; claim_id: string }> = [];
+          for (const pf of pushedFrames) {
+            if (pf.message) wonMsgs.push(pf.message as { id: string; claim_id: string });
+          }
+          if (explicitFrame.message) {
+            wonMsgs.push(explicitFrame.message as { id: string; claim_id: string });
+          }
+          return { sock, wonMsgs };
+        })();
+
+        const httpRace1 = httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const httpRace2 = httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+          body: "{}",
+        });
+
+        const [wsRes, h1, h2] = await Promise.all([wsRacePromise, httpRace1, httpRace2]);
+        const winners: Array<{ id: string; claim_id: string }> = [...wsRes.wonMsgs];
+        for (const hr of [h1, h2]) {
+          assert.equal(hr.status, 200);
+          const m = (hr.body as { message: { id: string; claim_id: string } | null }).message;
+          if (m) winners.push(m);
+        }
+        assert.equal(winners.length, 1, `Message race round ${round} must yield strictly 1 winner, got ${winners.length}`);
+        assert.equal(winners[0]!.id, targetId);
+
+        const done = await httpJson(`${srv5.baseUrl}/functions/v1/submit_result`, {
+          method: "POST",
+          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message_id: winners[0]!.id,
+            claim_id: winners[0]!.claim_id,
+            status: "done",
+            output: { dropbox_paths: [], notes: null, text: `Race round ${round} done` },
+          }),
+        });
+        assert.equal(done.status, 200);
+        await wsRes.sock.closeAndWait();
+      }
+
+      // Open-WS claim_message frame vs HTTP race (2 rounds):
+      // Open WS first (welcome + ping/pong), then concurrently submit message + send WS claim_message frame + 2 HTTP claim_message calls.
+      for (let openRound = 1; openRound <= 2; openRound++) {
+        const openSock = await openWsClient(srv5.baseUrl, raceMuse.token);
+        await openSock.nextFrame((f) => f.type === "welcome");
+        openSock.sendJson({ type: "ping", id: `open-init-${openRound}` });
+        await openSock.nextFrame((f) => f.type === "pong" && f.id === `open-init-${openRound}`);
+
+        const subOpenPromise = httpJson(`${srv5.baseUrl}/api/messages/submit`, {
+          method: "POST",
+          headers: ownerHeaders5,
+          body: JSON.stringify({
+            recipient: raceMuse.recipient,
+            action: "chat",
+            params: { prompt: `Open-WS race round ${openRound}` },
+          }),
+        });
+        openSock.sendJson({ type: "claim_message", id: `open-ws-cl-${openRound}` });
+        const wsExplicitPromise = openSock.nextFrame(
+          (f) => f.type === "message" && f.id === `open-ws-cl-${openRound}`,
+        );
+        const httpOpen1 = httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const httpOpen2 = httpJson(`${srv5.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+          body: "{}",
+        });
+
+        const [subOpen, explicitOpenFrame, ho1, ho2] = await Promise.all([
+          subOpenPromise,
+          wsExplicitPromise,
+          httpOpen1,
+          httpOpen2,
+        ]);
+        assert.equal(subOpen.status, 201);
+        const openTargetId = (subOpen.body as { message_id: string }).message_id;
+
+        openSock.sendJson({ type: "ping", id: `open-flush-${openRound}` });
+        await openSock.nextFrame((f) => f.type === "pong" && f.id === `open-flush-${openRound}`);
+        const openPushedFrames = openSock.drainFrames((f) => f.type === "message");
+
+        const openWinners: Array<{ id: string; claim_id: string }> = [];
+        for (const pf of openPushedFrames) {
+          if (pf.message) openWinners.push(pf.message as { id: string; claim_id: string });
+        }
+        if (explicitOpenFrame.message) {
+          openWinners.push(explicitOpenFrame.message as { id: string; claim_id: string });
+        }
+        for (const hr of [ho1, ho2]) {
+          assert.equal(hr.status, 200);
+          const m = (hr.body as { message: { id: string; claim_id: string } | null }).message;
+          if (m) openWinners.push(m);
+        }
+        assert.equal(
+          openWinners.length,
+          1,
+          `Open-WS race round ${openRound} must yield strictly 1 winner, got ${openWinners.length}`,
+        );
+        assert.equal(openWinners[0]!.id, openTargetId);
+
+        const doneOpen = await httpJson(`${srv5.baseUrl}/functions/v1/submit_result`, {
+          method: "POST",
+          headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message_id: openWinners[0]!.id,
+            claim_id: openWinners[0]!.claim_id,
+            status: "done",
+            output: { dropbox_paths: [], notes: null, text: `Open-WS race round ${openRound} done` },
+          }),
+        });
+        assert.equal(doneOpen.status, 200);
+        await openSock.closeAndWait();
+      }
+
+      // Patch race: queue migration 1.0.2 and race WS vs HTTP claim_patch
+      const migRace = await httpJson(`${srv5.baseUrl}/api/patches/migrations`, {
+        method: "POST",
+        headers: ownerHeaders5,
+        body: JSON.stringify({
+          direction: "upgrade",
+          semver: "1.0.2",
+          prompt: "WS vs HTTP patch race 1.0.2",
+        }),
+      });
+      assert.equal(migRace.status, 201);
+
+      const wsPatchPromise = (async () => {
+        const sock = await openWsClient(srv5.baseUrl, raceMuse.token);
+        await sock.nextFrame((f) => f.type === "welcome");
+        sock.sendJson({ type: "claim_patch", id: "race-cp-1" });
+        const explicitPatch = await sock.nextFrame(
+          (f) => f.type === "patch" && f.id === "race-cp-1",
+        );
+        sock.sendJson({ type: "ping", id: "race-pflush" });
+        await sock.nextFrame((f) => f.type === "pong" && f.id === "race-pflush");
+        const pushedPatches = sock.drainFrames((f) => f.type === "patch");
+        const wonPatches: Array<{ id: string; claim_id: string; semver: string }> = [];
+        for (const pf of pushedPatches) {
+          if (pf.patch) wonPatches.push(pf.patch as { id: string; claim_id: string; semver: string });
+        }
+        if (explicitPatch.patch) {
+          wonPatches.push(explicitPatch.patch as { id: string; claim_id: string; semver: string });
+        }
+        return { sock, wonPatches };
+      })();
+
+      const httpPatch1 = httpJson(`${srv5.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const httpPatch2 = httpJson(`${srv5.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+
+      const [wsPatchRes, hp1, hp2] = await Promise.all([wsPatchPromise, httpPatch1, httpPatch2]);
+      const patchWinners: Array<{ id: string; claim_id: string; semver: string }> = [
+        ...wsPatchRes.wonPatches,
+      ];
+      for (const hpr of [hp1, hp2]) {
+        assert.equal(hpr.status, 200);
+        const p = (hpr.body as { patch: { id: string; claim_id: string; semver: string } | null }).patch;
+        if (p) patchWinners.push(p);
+      }
+      assert.equal(patchWinners.length, 1, `Patch race must yield strictly 1 winner, got ${patchWinners.length}`);
+      assert.equal(patchWinners[0]!.semver, "1.0.2");
+
+      const donePatch = await httpJson(`${srv5.baseUrl}/functions/v1/submit_patch_result`, {
+        method: "POST",
+        headers: { "x-relay-token": raceMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          patch_id: patchWinners[0]!.id,
+          claim_id: patchWinners[0]!.claim_id,
+          status: "applied",
+          result: { semver: "1.0.2", patch_seq: 2 },
+        }),
+      });
+      assert.equal(donePatch.status, 201);
+      await wsPatchRes.sock.closeAndWait();
+    });
+
+    await test("13d. Replay submit across WS & cross-transport + upload retry dedup", async () => {
+      const repMuse = await seedMuseOn(srv5.baseUrl, ownerTok5, "ReplayMuse", "/rep-muse/");
+      const ws = await openWsClient(srv5.baseUrl, repMuse.token, {
+        "X-Relay-Version": "1.0.2",
+        "X-Patch-Seq": "2",
+      });
+      await ws.nextFrame((f) => f.type === "welcome");
+      ws.sendJson({ type: "ping", id: "rep-init" });
+      await ws.nextFrame((f) => f.type === "pong" && f.id === "rep-init");
+
+      // Message submit + bound upload retry dedup + WS/HTTP replay + mismatch 409
+      const sub = await httpJson(`${srv5.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders5,
+        body: JSON.stringify({
+          recipient: repMuse.recipient,
+          action: "chat",
+          params: { prompt: "Replay submit test" },
+        }),
+      });
+      assert.equal(sub.status, 201);
+
+      const mf = await ws.nextFrame((f) => f.type === "message");
+      const msg = mf.message as { id: string; claim_id: string };
+
+      const upBuf = Buffer.from("replay-dedup-file", "utf8");
+      const upSha = sha256BufHex(upBuf);
+
+      // 5 concurrent uploads for the same (message_id, claim_id, sha256) -> 1 created, 4 deduplicated, 1 DB row
+      const concUploads = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          fetch(`${srv5.baseUrl}/functions/v1/upload`, {
+            method: "POST",
+            headers: {
+              "x-relay-token": repMuse.token,
+              "Content-Type": "application/octet-stream",
+              "x-file-name": "replay.txt",
+              "x-message-id": msg.id,
+              "x-claim-id": msg.claim_id,
+              "x-content-sha256": upSha,
+            },
+            body: upBuf,
+          }).then(async (r) => ({
+            status: r.status,
+            body: (await r.json()) as { id: string; gw_path: string; deduplicated: boolean },
+          })),
+        ),
+      );
+      for (const cu of concUploads) {
+        assert.ok(cu.status === 200 || cu.status === 201, `Unexpected concurrent upload status ${cu.status}`);
+        assert.equal(cu.body.id, concUploads[0]!.body.id);
+        assert.equal(cu.body.gw_path, concUploads[0]!.body.gw_path);
+      }
+      const createdUploads = concUploads.filter((c) => !c.body.deduplicated);
+      const dedupedUploads = concUploads.filter((c) => c.body.deduplicated);
+      assert.equal(createdUploads.length, 1, `Expected 1 non-deduplicated concurrent upload, got ${createdUploads.length}`);
+      assert.equal(dedupedUploads.length, 4);
+      assert.equal(createdUploads[0]!.status, 201);
+      assert.ok(dedupedUploads.every((d) => d.status === 200));
+
+      const readFileRowsForBinding = () => {
+        const ro = new Database(srv5.dbPath, { readonly: true });
+        try {
+          return ro
+            .prepare(
+              `SELECT id, disk_path
+               FROM relay_files
+               WHERE recipient = ? AND message_id = ? AND claim_id = ? AND sha256 = ?`,
+            )
+            .all(repMuse.recipient, msg.id, msg.claim_id, upSha) as Array<{
+            id: string;
+            disk_path: string;
+          }>;
+        } finally {
+          ro.close();
+        }
+      };
+
+      const rowsAfterConc = readFileRowsForBinding();
+      assert.equal(rowsAfterConc.length, 1, "Concurrent uploads must persist strictly 1 relay_files row");
+      const staleAbsPath = path.join(path.dirname(srv5.dbPath), "files", rowsAfterConc[0]!.disk_path);
+      assert.ok(fs.existsSync(staleAbsPath), "Expected uploaded file on disk");
+
+      // Stale disk recovery: delete physical file on disk, retry upload -> 201 replaces stale row with valid file
+      fs.rmSync(staleAbsPath, { force: true });
+      assert.equal(fs.existsSync(staleAbsPath), false);
+
+      const recoverRes = await fetch(`${srv5.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": repMuse.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "replay.txt",
+          "x-message-id": msg.id,
+          "x-claim-id": msg.claim_id,
+          "x-content-sha256": upSha,
+        },
+        body: upBuf,
+      });
+      assert.equal(recoverRes.status, 201);
+      const recoveredJson = (await recoverRes.json()) as {
+        id: string;
+        gw_path: string;
+        deduplicated: boolean;
+      };
+      assert.equal(recoveredJson.deduplicated, false);
+      assert.notEqual(recoveredJson.id, rowsAfterConc[0]!.id);
+
+      const rowsAfterRecover = readFileRowsForBinding();
+      assert.equal(rowsAfterRecover.length, 1, "Stale row must be replaced cleanly (1 row total)");
+      assert.equal(rowsAfterRecover[0]!.id, recoveredJson.id);
+      const recoveredAbsPath = path.join(path.dirname(srv5.dbPath), "files", rowsAfterRecover[0]!.disk_path);
+      assert.deepEqual(fs.readFileSync(recoveredAbsPath), upBuf);
+
+      const resultBody = {
+        message_id: msg.id,
+        claim_id: msg.claim_id,
+        status: "done",
+        output: { dropbox_paths: [recoveredJson.gw_path], notes: null, text: "Replay canonical" },
+        error: null,
+      };
+
+      ws.sendJson({ type: "submit_result", id: "sr-1", ...resultBody });
+      const ack1 = await ws.nextFrame((f) => f.type === "submit_result_ack" && f.id === "sr-1");
+      assert.equal(ack1.status, 200);
+      assert.deepEqual(ack1.body, { ok: true, message_id: msg.id, status: "done" });
+
+      // Delete the uploaded disk file AFTER first submit_result -> replays must still return 200
+      fs.rmSync(recoveredAbsPath, { force: true });
+
+      // Identical replay over WS
+      ws.sendJson({ type: "submit_result", id: "sr-2", ...resultBody });
+      const ack2 = await ws.nextFrame((f) => f.type === "submit_result_ack" && f.id === "sr-2");
+      assert.equal(ack2.status, 200);
+      assert.deepEqual(ack2.body, ack1.body);
+
+      // Identical cross-transport replay over HTTP
+      const httpMsgReplay = await httpJson(`${srv5.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": repMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify(resultBody),
+      });
+      assert.equal(httpMsgReplay.status, 200);
+      assert.deepEqual(httpMsgReplay.body, ack1.body);
+
+      // Mismatched replay over WS -> 409 result_already_exists
+      ws.sendJson({
+        type: "submit_result",
+        id: "sr-mismatch",
+        ...resultBody,
+        output: { dropbox_paths: [recoveredJson.gw_path], notes: null, text: "TAMPERED REPLAY" },
+      });
+      const ackMismatch = await ws.nextFrame(
+        (f) => f.type === "submit_result_ack" && f.id === "sr-mismatch",
+      );
+      assert.equal(ackMismatch.status, 409);
+      assert.deepEqual(ackMismatch.body, { error: "result_already_exists" });
+
+      // Patch submit_patch_result replay across WS & HTTP + mismatch 409
+      const migRep = await httpJson(`${srv5.baseUrl}/api/patches/migrations`, {
+        method: "POST",
+        headers: ownerHeaders5,
+        body: JSON.stringify({
+          direction: "upgrade",
+          semver: "1.0.3",
+          prompt: "Replay patch 1.0.3",
+        }),
+      });
+      assert.equal(migRep.status, 201);
+
+      const pf = await ws.nextFrame((f) => f.type === "patch");
+      const patch = pf.patch as { id: string; claim_id: string; semver: string };
+      assert.equal(patch.semver, "1.0.3");
+
+      const patchResultBody = {
+        patch_id: patch.id,
+        claim_id: patch.claim_id,
+        status: "applied",
+        result: { semver: "1.0.3", patch_seq: 3 },
+      };
+
+      ws.sendJson({ type: "submit_patch_result", id: "spr-1", ...patchResultBody });
+      const pAck1 = await ws.nextFrame((f) => f.type === "submit_patch_result_ack" && f.id === "spr-1");
+      assert.equal(pAck1.status, 201);
+      assert.deepEqual(pAck1.body, {
+        status: "recorded",
+        patch_id: patch.id,
+        result_status: "applied",
+      });
+
+      ws.sendJson({ type: "submit_patch_result", id: "spr-2", ...patchResultBody });
+      const pAck2 = await ws.nextFrame((f) => f.type === "submit_patch_result_ack" && f.id === "spr-2");
+      assert.equal(pAck2.status, 201);
+      assert.deepEqual(pAck2.body, pAck1.body);
+
+      const httpPatchReplay = await httpJson(`${srv5.baseUrl}/functions/v1/submit_patch_result`, {
+        method: "POST",
+        headers: { "x-relay-token": repMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify(patchResultBody),
+      });
+      assert.equal(httpPatchReplay.status, 201);
+      assert.deepEqual(httpPatchReplay.body, pAck1.body);
+
+      ws.sendJson({
+        type: "submit_patch_result",
+        id: "spr-mismatch",
+        patch_id: patch.id,
+        claim_id: patch.claim_id,
+        status: "failed",
+        error: "mismatched_replay",
+      });
+      const pAckMismatch = await ws.nextFrame(
+        (f) => f.type === "submit_patch_result_ack" && f.id === "spr-mismatch",
+      );
+      assert.equal(pAckMismatch.status, 409);
+      assert.deepEqual(pAckMismatch.body, { error: "result_already_exists" });
+
+      await ws.closeAndWait();
+    });
+
+    await srv5.stop();
+
+    // =========================================================================
+    // 13e. Rollback Patch Flow (isolated srv6)
+    // =========================================================================
+    const srv6 = await startIsolatedServer({
+      tmpDir,
+      label: "rollback-flow",
+      ownerEmail,
+      ownerPassword: initialPassword,
+      signingSecret,
+      patchPrivatePem: ed25519.privatePem,
+      patchPublicBase64: ed25519.publicKeyBase64,
+    });
+    servers.push(srv6);
+
+    await test("13e. Rollback patch flow (1.0.0 -> 1.1.0 -> 1.2.0 -> rollback 1.1.0, Ed25519 verify, failed rollback blocks)", async () => {
+      const ownerTok6 = await loginOwner(srv6.baseUrl, ownerEmail, initialPassword);
+      const ownerHeaders6 = {
+        Authorization: `Bearer ${ownerTok6}`,
+        "Content-Type": "application/json",
+      };
+
+      const rbMuseA = await seedMuseOn(srv6.baseUrl, ownerTok6, "RollbackMuseA", "/rb-a/");
+      const rbMuseB = await seedMuseOn(srv6.baseUrl, ownerTok6, "RollbackMuseB", "/rb-b/");
+      const rbMuseC = await seedMuseOn(srv6.baseUrl, ownerTok6, "RollbackMuseC", "/rb-c/");
+
+      // Register all 3 at 1.0.0, patch_seq=0
+      for (const m of [rbMuseA, rbMuseB, rbMuseC]) {
+        const init = await httpJson(`${srv6.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: {
+            "x-relay-token": m.token,
+            "x-relay-version": "1.0.0",
+            "x-patch-seq": "0",
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        });
+        assert.equal(init.status, 200);
+      }
+
+      // Upgrade 1.0.0 -> 1.1.0 (migration_seq=1) -> 1.2.0 (migration_seq=2)
+      for (const [seq, ver] of [
+        [1, "1.1.0"],
+        [2, "1.2.0"],
+      ] as const) {
+        const mig = await httpJson(`${srv6.baseUrl}/api/patches/migrations`, {
+          method: "POST",
+          headers: ownerHeaders6,
+          body: JSON.stringify({
+            direction: "upgrade",
+            semver: ver,
+            prompt: `Upgrade to ${ver}`,
+          }),
+        });
+        assert.equal(mig.status, 201);
+
+        for (const m of [rbMuseA, rbMuseB, rbMuseC]) {
+          const cp = await httpJson(`${srv6.baseUrl}/functions/v1/claim_patch`, {
+            method: "POST",
+            headers: { "x-relay-token": m.token, "Content-Type": "application/json" },
+            body: "{}",
+          });
+          assert.equal(cp.status, 200);
+          const p = (cp.body as { patch: { id: string; claim_id: string; semver: string; migration_seq: number } | null }).patch;
+          assert.ok(p && p.semver === ver && p.migration_seq === seq);
+
+          const pr = await httpJson(`${srv6.baseUrl}/functions/v1/submit_patch_result`, {
+            method: "POST",
+            headers: { "x-relay-token": m.token, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              patch_id: p.id,
+              claim_id: p.claim_id,
+              status: "applied",
+              result: { semver: ver, patch_seq: seq },
+            }),
+          });
+          assert.equal(pr.status, 201);
+        }
+      }
+
+      // Dispatch rollback to 1.1.0 (target_migration_seq: 1, target_semver: "1.1.0")
+      const migRb = await httpJson(`${srv6.baseUrl}/api/patches/migrations`, {
+        method: "POST",
+        headers: ownerHeaders6,
+        body: JSON.stringify({
+          direction: "rollback",
+          semver: "1.1.0",
+          target_migration_seq: 1,
+          target_semver: "1.1.0",
+          prompt: "Rollback to 1.1.0",
+        }),
+      });
+      assert.equal(migRb.status, 201);
+
+      const assertRollbackPatchShape = (p: {
+        direction: string;
+        semver: string;
+        target_semver: string | null;
+        target_patch_seq: number | null;
+        migration_seq: number | null;
+        manifest: Record<string, unknown>;
+        signature: string;
+      }) => {
+        assert.equal(p.direction, "rollback");
+        assert.equal(p.semver, "1.1.0");
+        assert.equal(p.target_semver, "1.1.0");
+        assert.equal(p.target_patch_seq, 1);
+        assert.equal(p.migration_seq, 3);
+        assert.equal(p.manifest.direction, "rollback");
+        assert.equal(p.manifest.target_semver, "1.1.0");
+        assert.equal(p.manifest.target_patch_seq, 1);
+        assert.deepEqual(p.manifest.operations, [
+          { type: "rollback", target_patch_seq: 1, target_semver: "1.1.0" },
+        ]);
+        const sigOk = crypto.verify(
+          null,
+          Buffer.from(stableStringify(p.manifest), "utf8"),
+          ed25519.publicKeyObj,
+          Buffer.from(p.signature, "base64"),
+        );
+        assert.equal(sigOk, true, "Rollback manifest Ed25519 signature must verify");
+      };
+
+      const readMuseState = (recipient: string) => {
+        const ro = new Database(srv6.dbPath, { readonly: true });
+        try {
+          return ro
+            .prepare("SELECT relay_version, patch_seq FROM relay_muses WHERE LOWER(recipient) = ?")
+            .get(recipient) as { relay_version: string; patch_seq: number };
+        } finally {
+          ro.close();
+        }
+      };
+
+      // RollbackMuseA: submit applied with explicit result
+      const cpA = await httpJson(`${srv6.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": rbMuseA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cpA.status, 200);
+      const patchA = (cpA.body as {
+        patch: {
+          id: string;
+          claim_id: string;
+          direction: string;
+          semver: string;
+          target_semver: string | null;
+          target_patch_seq: number | null;
+          migration_seq: number | null;
+          manifest: Record<string, unknown>;
+          signature: string;
+        } | null;
+      }).patch;
+      assert.ok(patchA);
+      assertRollbackPatchShape(patchA);
+
+      const prA = await httpJson(`${srv6.baseUrl}/functions/v1/submit_patch_result`, {
+        method: "POST",
+        headers: { "x-relay-token": rbMuseA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          patch_id: patchA.id,
+          claim_id: patchA.claim_id,
+          status: "applied",
+          result: { semver: "1.1.0", patch_seq: 1 },
+        }),
+      });
+      assert.equal(prA.status, 201);
+      assert.deepEqual(readMuseState(rbMuseA.recipient), { relay_version: "1.1.0", patch_seq: 1 });
+
+      // RollbackMuseC: submit applied with empty result {} -> server rolls back using target_semver & target_patch_seq
+      const cpC = await httpJson(`${srv6.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": rbMuseC.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cpC.status, 200);
+      const patchC = (cpC.body as { patch: typeof patchA }).patch;
+      assert.ok(patchC);
+      assertRollbackPatchShape(patchC);
+
+      const prC = await httpJson(`${srv6.baseUrl}/functions/v1/submit_patch_result`, {
+        method: "POST",
+        headers: { "x-relay-token": rbMuseC.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          patch_id: patchC.id,
+          claim_id: patchC.claim_id,
+          status: "applied",
+          result: {},
+        }),
+      });
+      assert.equal(prC.status, 201);
+      assert.deepEqual(readMuseState(rbMuseC.recipient), { relay_version: "1.1.0", patch_seq: 1 });
+
+      // RollbackMuseB: claim rollback (#3), dispatch #4 (1.3.0) while #3 is processing, fail #3 -> blocked_by_migration_seq: 3
+      const cpB = await httpJson(`${srv6.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": rbMuseB.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cpB.status, 200);
+      const patchB = (cpB.body as { patch: typeof patchA }).patch;
+      assert.ok(patchB);
+      assertRollbackPatchShape(patchB);
+
+      const mig4 = await httpJson(`${srv6.baseUrl}/api/patches/migrations`, {
+        method: "POST",
+        headers: ownerHeaders6,
+        body: JSON.stringify({
+          direction: "upgrade",
+          semver: "1.3.0",
+          prompt: "Upgrade to 1.3.0",
+        }),
+      });
+      assert.equal(mig4.status, 201);
+
+      const prBFail = await httpJson(`${srv6.baseUrl}/functions/v1/submit_patch_result`, {
+        method: "POST",
+        headers: { "x-relay-token": rbMuseB.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          patch_id: patchB.id,
+          claim_id: patchB.claim_id,
+          status: "failed",
+          error: "rollback_apply_failed",
+        }),
+      });
+      assert.equal(prBFail.status, 201);
+
+      const cpBBlocked = await httpJson(`${srv6.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": rbMuseB.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cpBBlocked.status, 200);
+      assert.deepEqual(cpBBlocked.body, {
+        patch: null,
+        blocked_by_migration_seq: 3,
+      });
+      assert.deepEqual(readMuseState(rbMuseB.recipient), { relay_version: "1.2.0", patch_seq: 2 });
+
+      // Non-zero starting patch_seq (patch_seq=4, relay_version="2.0.0") on isolated srv7:
+      // Verify rollback translates target_migration_seq=1 -> target_patch_seq=5 (not 1),
+      // emits rollback operation, and restores patch_seq=5 even if result reports patch_seq=7.
+      const srv7 = await startIsolatedServer({
+        tmpDir,
+        label: "rollback-nonzero",
+        ownerEmail,
+        ownerPassword: initialPassword,
+        signingSecret,
+        patchPrivatePem: ed25519.privatePem,
+        patchPublicBase64: ed25519.publicKeyBase64,
+      });
+      servers.push(srv7);
+      try {
+        const ownerTok7 = await loginOwner(srv7.baseUrl, ownerEmail, initialPassword);
+        const ownerHeaders7 = {
+          Authorization: `Bearer ${ownerTok7}`,
+          "Content-Type": "application/json",
+        };
+        const rbNz = await seedMuseOn(srv7.baseUrl, ownerTok7, "RollbackMuseNonZero", "/rb-nz/");
+
+        const initNz = await httpJson(`${srv7.baseUrl}/functions/v1/claim_message`, {
+          method: "POST",
+          headers: {
+            "x-relay-token": rbNz.token,
+            "x-relay-version": "2.0.0",
+            "x-patch-seq": "4",
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        });
+        assert.equal(initNz.status, 200);
+
+        // Upgrade 2.0.0 (patch_seq=4) -> 2.1.0 (migration_seq=1, version_seq=5) -> 2.2.0 (migration_seq=2, version_seq=6)
+        for (const [mSeq, vSeq, ver] of [
+          [1, 5, "2.1.0"],
+          [2, 6, "2.2.0"],
+        ] as const) {
+          const migNz = await httpJson(`${srv7.baseUrl}/api/patches/migrations`, {
+            method: "POST",
+            headers: ownerHeaders7,
+            body: JSON.stringify({
+              direction: "upgrade",
+              semver: ver,
+              prompt: `Upgrade to ${ver}`,
+            }),
+          });
+          assert.equal(migNz.status, 201);
+
+          const cpNz = await httpJson(`${srv7.baseUrl}/functions/v1/claim_patch`, {
+            method: "POST",
+            headers: { "x-relay-token": rbNz.token, "Content-Type": "application/json" },
+            body: "{}",
+          });
+          assert.equal(cpNz.status, 200);
+          const pNz = (cpNz.body as {
+            patch: {
+              id: string;
+              claim_id: string;
+              version_seq: number;
+              migration_seq: number;
+              semver: string;
+            } | null;
+          }).patch;
+          assert.ok(pNz);
+          assert.equal(pNz.migration_seq, mSeq);
+          assert.equal(pNz.version_seq, vSeq);
+          assert.equal(pNz.semver, ver);
+
+          const prNz = await httpJson(`${srv7.baseUrl}/functions/v1/submit_patch_result`, {
+            method: "POST",
+            headers: { "x-relay-token": rbNz.token, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              patch_id: pNz.id,
+              claim_id: pNz.claim_id,
+              status: "applied",
+              result: { semver: ver, patch_seq: vSeq },
+            }),
+          });
+          assert.equal(prNz.status, 201);
+        }
+
+        // Dispatch rollback targeting migration_seq=1 (2.1.0) -> version_seq=7, target_patch_seq=5
+        const migRbNz = await httpJson(`${srv7.baseUrl}/api/patches/migrations`, {
+          method: "POST",
+          headers: ownerHeaders7,
+          body: JSON.stringify({
+            direction: "rollback",
+            semver: "2.1.0",
+            target_migration_seq: 1,
+            target_semver: "2.1.0",
+            prompt: "Rollback to 2.1.0",
+          }),
+        });
+        assert.equal(migRbNz.status, 201);
+
+        const cpRbNz = await httpJson(`${srv7.baseUrl}/functions/v1/claim_patch`, {
+          method: "POST",
+          headers: { "x-relay-token": rbNz.token, "Content-Type": "application/json" },
+          body: "{}",
+        });
+        assert.equal(cpRbNz.status, 200);
+        const rbPatchNz = (cpRbNz.body as {
+          patch: {
+            id: string;
+            claim_id: string;
+            version_seq: number;
+            target_patch_seq: number | null;
+            target_semver: string | null;
+            direction: string;
+            manifest: Record<string, unknown>;
+            signature: string;
+          } | null;
+        }).patch;
+        assert.ok(rbPatchNz);
+        assert.equal(rbPatchNz.version_seq, 7);
+        assert.equal(rbPatchNz.direction, "rollback");
+        assert.equal(rbPatchNz.target_patch_seq, 5);
+        assert.equal(rbPatchNz.target_semver, "2.1.0");
+        assert.equal(rbPatchNz.manifest.version_seq, 7);
+        assert.equal(rbPatchNz.manifest.target_patch_seq, 5);
+        assert.equal(rbPatchNz.manifest.target_semver, "2.1.0");
+        assert.deepEqual(rbPatchNz.manifest.operations, [
+          { type: "rollback", target_patch_seq: 5, target_semver: "2.1.0" },
+        ]);
+        assert.equal(
+          crypto.verify(
+            null,
+            Buffer.from(stableStringify(rbPatchNz.manifest), "utf8"),
+            ed25519.publicKeyObj,
+            Buffer.from(rbPatchNz.signature, "base64"),
+          ),
+          true,
+        );
+
+        // Even if client submits result.patch_seq = 7, server restores target_patch_seq = 5
+        const prRbNz = await httpJson(`${srv7.baseUrl}/functions/v1/submit_patch_result`, {
+          method: "POST",
+          headers: { "x-relay-token": rbNz.token, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            patch_id: rbPatchNz.id,
+            claim_id: rbPatchNz.claim_id,
+            status: "applied",
+            result: { semver: "2.1.0", patch_seq: 7 },
+          }),
+        });
+        assert.equal(prRbNz.status, 201);
+
+        const ro7 = new Database(srv7.dbPath, { readonly: true });
+        const nzState = ro7
+          .prepare("SELECT relay_version, patch_seq FROM relay_muses WHERE LOWER(recipient) = ?")
+          .get(rbNz.recipient) as { relay_version: string; patch_seq: number };
+        ro7.close();
+        assert.deepEqual(nzState, { relay_version: "2.1.0", patch_seq: 5 });
+      } finally {
+        await srv7.stop();
+      }
+    });
+
+    await srv6.stop();
   } finally {
     for (const srv of servers) {
       try {

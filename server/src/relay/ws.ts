@@ -1,6 +1,7 @@
 import type { Server as HttpServer, IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
+import { env } from "../env.js";
 import { relayEvents } from "../events.js";
 import { claimPatch, resolvePatchMuse, submitPatchResult } from "./patches.js";
 import {
@@ -20,12 +21,14 @@ import {
 const WS_PATH = "/functions/v1/ws";
 const WS_MAX_PAYLOAD_BYTES = 1024 * 1024;
 const WS_KEEPALIVE_INTERVAL_MS = 30_000;
+const WS_MAX_DRAIN_PER_PASS = 50;
 
 interface SocketState {
   ws: WebSocket;
   isAlive: boolean;
   token: string;
   recipient: string;
+  baseUrl: string | undefined;
   claimHeaders: { relayVersion: string | null; patchSeq: number | null };
   pushingMessage: boolean;
   messageDirty: boolean;
@@ -61,6 +64,26 @@ function getUpgradeClientIp(req: IncomingMessage): string {
     return fwd.split(",")[0]!.trim();
   }
   return req.socket.remoteAddress || "unknown";
+}
+
+function inferUpgradeBaseUrl(req: IncomingMessage): string | undefined {
+  if (env.publicBaseUrl) return env.publicBaseUrl;
+  const host = readSingleHeader(req.headers, "host")?.trim();
+  if (!host) return undefined;
+  const fwdProto = readSingleHeader(req.headers, "x-forwarded-proto")
+    ?.split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  let httpProto: string;
+  if (fwdProto === "https" || fwdProto === "wss") {
+    httpProto = "https";
+  } else if (fwdProto === "http" || fwdProto === "ws") {
+    httpProto = "http";
+  } else {
+    const encrypted = (req.socket as { encrypted?: boolean }).encrypted === true;
+    httpProto = encrypted ? "https" : "http";
+  }
+  return `${httpProto}://${host}`;
 }
 
 function safeSendJson(ws: WebSocket, payload: Record<string, unknown>): void {
@@ -109,27 +132,48 @@ function pushPendingMessage(state: SocketState): void {
   }
 
   state.pushingMessage = true;
+  let hitDrainLimit = false;
   try {
     do {
       state.messageDirty = false;
-      if (isRelayShuttingDown() || state.ws.readyState !== WebSocket.OPEN) {
-        break;
-      }
-      const freshMuse = refreshMuseOrClose(state);
-      if (!freshMuse) break;
+      hitDrainLimit = false;
+      let drained = 0;
+      for (; drained < WS_MAX_DRAIN_PER_PASS; drained++) {
+        if (isRelayShuttingDown() || state.ws.readyState !== WebSocket.OPEN) {
+          break;
+        }
+        const freshMuse = refreshMuseOrClose(state);
+        if (!freshMuse) {
+          state.messageDirty = false;
+          return;
+        }
 
-      const payload = claimMessage(freshMuse, state.claimHeaders);
-      if (payload["message"] !== null && payload["message"] !== undefined) {
+        const payload = claimMessage(freshMuse, state.claimHeaders, state.baseUrl);
+        if (payload["message"] === null || payload["message"] === undefined) {
+          break;
+        }
         safeSendJson(state.ws, {
           type: "message",
           ...payload,
         });
+      }
+      if (drained >= WS_MAX_DRAIN_PER_PASS) {
+        hitDrainLimit = true;
+        break;
       }
     } while (state.messageDirty);
   } catch (err) {
     console.error("[relay-ws] pushPendingMessage failed:", err);
   } finally {
     state.pushingMessage = false;
+  }
+
+  if (
+    hitDrainLimit &&
+    !isRelayShuttingDown() &&
+    state.ws.readyState === WebSocket.OPEN
+  ) {
+    setImmediate(() => pushPendingMessage(state));
   }
 }
 
@@ -226,7 +270,7 @@ async function handleClientFrame(
     }
     const freshMuse = refreshMuseOrClose(state);
     if (!freshMuse) return;
-    const payload = claimMessage(freshMuse, state.claimHeaders);
+    const payload = claimMessage(freshMuse, state.claimHeaders, state.baseUrl);
     safeSendJson(state.ws, withId({ type: "message", ...payload }));
     return;
   }
@@ -416,12 +460,14 @@ export function attachRelayWebSocket(server: HttpServer): void {
 
     wss.handleUpgrade(req, socket, head, (ws) => {
       const claimHeaders = parseClaimHeaders(req.headers);
+      const baseUrl = inferUpgradeBaseUrl(req);
 
       const state: SocketState = {
         ws,
         isAlive: true,
         token,
         recipient: muse.recipient,
+        baseUrl,
         claimHeaders,
         pushingMessage: false,
         messageDirty: false,

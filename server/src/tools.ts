@@ -2,7 +2,8 @@ import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
-import { copyDropboxFile, validateDropboxPath } from "./dropbox.js";
+import { validateResourcePath } from "./dropbox.js";
+import { getGatewayFileForOwner, parseGatewayFilePath } from "./files.js";
 import {
   insertMuseJob,
   isMuseLive,
@@ -2025,70 +2026,22 @@ async function handleProjectStoryboard(
   res.json({ storyboard, agent_name: agentName });
 }
 
-// ---- Muse Round-Robin Generation & Cross-Muse Reference Copy ----------------
-
-function buildCrossMuseRefDestPath(
-  targetDropboxRoot: string,
-  projectId: string,
-  jobIndex: number,
-  refIndex: number,
-  sourcePath: string,
-): string {
-  const normalizedRoot = targetDropboxRoot.trim().replace(/\/+$/, "");
-  const rawBase = sourcePath.slice(sourcePath.lastIndexOf("/") + 1) || "ref.png";
-  const fullPrefix = `${normalizedRoot}/tool-${projectId}/refs/${Date.now()}_${jobIndex}_${refIndex}_`;
-  const compactPrefix = `${normalizedRoot}/refs/${Date.now().toString(36)}_${jobIndex}_${refIndex}_`;
-  const minimalPrefix = `${normalizedRoot}/r/${jobIndex}_${refIndex}_`;
-  const prefix =
-    512 - fullPrefix.length >= 8
-      ? fullPrefix
-      : 512 - compactPrefix.length >= 8
-        ? compactPrefix
-        : 512 - minimalPrefix.length >= 4
-          ? minimalPrefix
-          : `${normalizedRoot}/`;
-  const maxBaseLen = Math.max(1, 512 - prefix.length);
-  let safeBase = rawBase;
-  if (safeBase.length > maxBaseLen) {
-    const dot = safeBase.lastIndexOf(".");
-    if (dot > 0 && safeBase.length - dot <= 16) {
-      const ext = safeBase.slice(dot);
-      if (ext.length < maxBaseLen) {
-        safeBase = `${safeBase.slice(0, maxBaseLen - ext.length)}${ext}`;
-      } else {
-        safeBase = safeBase.slice(0, maxBaseLen);
-      }
-    } else {
-      safeBase = safeBase.slice(0, maxBaseLen);
-    }
-  }
-  const dest = `${prefix}${safeBase}`;
-  return dest.length > 512 ? dest.slice(0, 512) : dest;
-}
+// ---- Muse Round-Robin Generation & Gateway Reference Validation -------------
 
 async function resolveRefsForTargetMuse(
   refPaths: string[],
-  targetMuse: MuseRow,
-  projectId: string,
-  jobIndex: number,
+  _targetMuse: MuseRow,
+  _projectId: string,
+  _jobIndex: number,
+  ownerId: string,
 ): Promise<string[]> {
   if (refPaths.length === 0) return [];
-  const rootWithSlash = `${targetMuse.dropbox_root.trim().replace(/\/+$/, "")}/`.toLowerCase();
   const resolved: string[] = [];
-  for (let i = 0; i < refPaths.length; i++) {
-    const src = refPaths[i]!;
-    if (src.toLowerCase().startsWith(rootWithSlash)) {
-      resolved.push(src);
-    } else {
-      const dest = buildCrossMuseRefDestPath(
-        targetMuse.dropbox_root,
-        projectId,
-        jobIndex,
-        i,
-        src,
-      );
-      resolved.push(await copyDropboxFile(src, dest));
+  for (const src of refPaths) {
+    if (!parseGatewayFilePath(src) || !getGatewayFileForOwner(src, ownerId)) {
+      throw new Error("gateway_file_not_found");
     }
+    resolved.push(src.trim());
   }
   return resolved;
 }
@@ -2175,6 +2128,7 @@ async function runSingleMuseGenerationJob(opts: {
       targetMuse,
       projectId,
       jobIndex,
+      ownerId,
     );
 
     if (signal?.aborted) {
@@ -2409,11 +2363,18 @@ async function handleProjectGenerate(
       return;
     }
     for (const rawPath of req.body.reference_dropbox_paths) {
-      const valid = validateDropboxPath(rawPath);
+      const valid = validateResourcePath(rawPath);
       if (!valid) {
         res.status(400).json({
           error: "invalid_dropbox_path",
           message: "Invalid path in reference_dropbox_paths",
+        });
+        return;
+      }
+      if (!getGatewayFileForOwner(valid, auth.userId)) {
+        res.status(404).json({
+          error: "file_not_found",
+          message: "Referenced gateway file was not found",
         });
         return;
       }

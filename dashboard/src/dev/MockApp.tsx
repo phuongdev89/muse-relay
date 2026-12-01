@@ -25,6 +25,7 @@ import { MuseRoom } from "../components/views/MuseRoom";
 import { OverviewView } from "../components/views/OverviewView";
 import { StudioView } from "../components/views/StudioView";
 import { getConfig } from "../lib/config";
+import { fileName, isGatewayPath } from "../lib/dropbox";
 import { summarizeMuseFleet } from "../lib/format";
 import { useLang } from "../lib/i18n";
 import {
@@ -374,6 +375,81 @@ export function installMockHarness(): void {
       headers: { "Content-Type": "application/json" },
     });
 
+  const mockGatewayFiles = new Map<
+    string,
+    { blob: Blob; objectUrl: string; name: string; size: number; contentType: string }
+  >();
+
+  const readHeader = (headers: HeadersInit | undefined, key: string): string | null => {
+    if (!headers) return null;
+    const target = key.toLowerCase();
+    if (headers instanceof Headers) return headers.get(key);
+    if (Array.isArray(headers)) {
+      const hit = headers.find(([k]) => k.toLowerCase() === target);
+      return hit ? hit[1] : null;
+    }
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target) return v;
+    }
+    return null;
+  };
+
+  const parseGatewayId = (mediaPath: string): string | null => {
+    if (!isGatewayPath(mediaPath)) return null;
+    const id = mediaPath.trim().slice("gw://".length).split("/").filter(Boolean)[0];
+    return id || null;
+  };
+
+  const handleMockUpload = (initReq: RequestInit | undefined, isFilesEndpoint: boolean) => {
+    const rawHeaderName = readHeader(initReq?.headers, "x-file-name");
+    let decodedHeaderName = "";
+    if (rawHeaderName) {
+      try {
+        decodedHeaderName = decodeURIComponent(rawHeaderName);
+      } catch {
+        decodedHeaderName = rawHeaderName;
+      }
+    }
+    const body = initReq?.body;
+    let blob: Blob | null = null;
+    let fallbackName = "upload.bin";
+    if (body instanceof FormData) {
+      const entry = body.get("file");
+      if (entry instanceof File) {
+        blob = entry;
+        fallbackName = entry.name || fallbackName;
+      }
+    } else if (body instanceof Blob) {
+      blob = body;
+      if (body instanceof File && body.name) fallbackName = body.name;
+    }
+    const rawName = decodedHeaderName || fallbackName;
+    const safeName = rawName.split(/[\\/]/).filter(Boolean).pop() || "upload.bin";
+    const size = blob ? blob.size : 1024;
+    const id = newUuid();
+    const gwPath = `gw://${id}/${safeName}`;
+    if (blob) {
+      mockGatewayFiles.set(id, {
+        blob,
+        objectUrl: URL.createObjectURL(blob),
+        name: safeName,
+        size,
+        contentType: blob.type || "application/octet-stream",
+      });
+    }
+    return respond(
+      {
+        id,
+        path: gwPath,
+        dropbox_path: gwPath,
+        url: `/api/files/${id}`,
+        name: safeName,
+        size,
+      },
+      isFilesEndpoint ? 201 : 200,
+    );
+  };
+
   window.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url =
       typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -394,7 +470,7 @@ export function installMockHarness(): void {
       return respond({
         publicBaseUrl: MOCK_PUBLIC_BASE_URL,
         ownerDisplayName: "QA Owner",
-        dropboxConfigured: true,
+        fileStorage: "gateway",
         patchPublicKey: "bW9jay1lZDI1NTE5LXB1YmtleS0zMmJ5dGVzMDAwMDAwMDA=",
         authConfigured: true,
       });
@@ -593,7 +669,57 @@ export function installMockHarness(): void {
       return respond({ queued: 1, errors: [] });
     }
 
-    // ---- Mock Dropbox thumb & temp-link (inline SVG data URLs for QA) -------
+    // ---- Mock Gateway file endpoints (inline SVG / Blob for QA) ---
+    if (path === "/api/files/upload" && method === "POST") {
+      return handleMockUpload(init, true);
+    }
+
+    if (path === "/api/dropbox/upload" && method === "POST") {
+      return handleMockUpload(init, false);
+    }
+
+    if (path === "/api/dropbox/distribute" && method === "POST") {
+      let sourcePaths: string[] = [];
+      let targetRecipients: string[] = [];
+      try {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          source_paths?: unknown;
+          target_recipients?: unknown;
+        };
+        if (Array.isArray(body.source_paths)) {
+          sourcePaths = body.source_paths.filter((p): p is string => typeof p === "string");
+        }
+        if (Array.isArray(body.target_recipients)) {
+          targetRecipients = body.target_recipients.filter((r): r is string => typeof r === "string");
+        }
+      } catch {
+        // default empty
+      }
+      const pathsByRecipient: Record<string, string[]> = {};
+      for (const r of targetRecipients) {
+        pathsByRecipient[r] = [...sourcePaths];
+      }
+      return respond({ paths_by_recipient: pathsByRecipient });
+    }
+
+    const mockFileGetMatch = path.match(/^\/api\/files\/([^/]+)$/);
+    if (mockFileGetMatch && method === "GET") {
+      const fileId = decodeURIComponent(mockFileGetMatch[1]);
+      const stored = mockGatewayFiles.get(fileId);
+      if (stored) {
+        return new Response(stored.blob, {
+          status: 200,
+          headers: { "Content-Type": stored.contentType },
+        });
+      }
+      const svgUrl = makeMockSvgDataUrl(fileId.slice(0, 12) || "FILE", "#0f172a", "#38bdf8");
+      const svgText = decodeURIComponent(svgUrl.replace(/^data:image\/svg\+xml;utf8,/, ""));
+      return new Response(new Blob([svgText], { type: "image/svg+xml" }), {
+        status: 200,
+        headers: { "Content-Type": "image/svg+xml" },
+      });
+    }
+
     if (path === "/api/dropbox/thumb" && method === "POST") {
       let mediaPath = "/mock/image.png";
       try {
@@ -602,7 +728,15 @@ export function installMockHarness(): void {
       } catch {
         // default path
       }
-      const label = mediaPath.split("/").pop()?.replace(/\.[^.]+$/, "") || "MOCK";
+      const gwId = parseGatewayId(mediaPath);
+      const stored = gwId ? mockGatewayFiles.get(gwId) : undefined;
+      if (stored && stored.blob.type.startsWith("image/")) {
+        return new Response(stored.blob, {
+          status: 200,
+          headers: { "Content-Type": stored.blob.type },
+        });
+      }
+      const label = fileName(mediaPath).replace(/\.[^.]+$/, "") || "MOCK";
       const svgUrl = makeMockSvgDataUrl(label);
       const svgText = decodeURIComponent(svgUrl.replace(/^data:image\/svg\+xml;utf8,/, ""));
       return new Response(new Blob([svgText], { type: "image/svg+xml" }), {
@@ -619,7 +753,17 @@ export function installMockHarness(): void {
       } catch {
         // default path
       }
-      const name = mediaPath.split("/").pop() || "mock.png";
+      const gwId = parseGatewayId(mediaPath);
+      const stored = gwId ? mockGatewayFiles.get(gwId) : undefined;
+      if (stored) {
+        return respond({
+          link: stored.objectUrl,
+          name: stored.name,
+          size: stored.size,
+          path: mediaPath,
+        });
+      }
+      const name = fileName(mediaPath) || "mock.png";
       const label = name.replace(/\.[^.]+$/, "");
       return respond({
         link: makeMockSvgDataUrl(label, "#0f172a", "#38bdf8"),
@@ -942,7 +1086,7 @@ function MockBubbles() {
           who="Nyx"
           timeLabel="10:26"
           state="done"
-          notes="queue wait 41s · render 2 clips @1080x1920 · s3→dropbox bridge ok"
+          notes="queue wait 41s · render 2 clips @1080x1920 · gateway files ok"
         >
           <p>Xong rồi nhé — 2 clip đã nằm trong thư mục /nyx/videos/intro/, mỗi clip 8s 1080x1920.</p>
         </MessageBubble>

@@ -429,6 +429,26 @@ export function initSchema(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS relay_patch_results_owner_idx
       ON relay_patch_results(owner_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS relay_files (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      uploader_kind TEXT NOT NULL CHECK (uploader_kind IN ('owner', 'muse', 'api')),
+      recipient TEXT,
+      thread_id TEXT,
+      message_id TEXT,
+      claim_id TEXT,
+      filename TEXT NOT NULL,
+      mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+      size_bytes INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      disk_path TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_files_owner_created
+      ON relay_files(owner_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_relay_files_recipient
+      ON relay_files(recipient, created_at DESC);
   `);
 
   ensureColumn(db, "relay_tool_projects", "state_revision", "INTEGER NOT NULL DEFAULT 0");
@@ -442,4 +462,13 @@ export function initSchema(db: Database.Database): void {
   ensureColumn(db, "relay_results", "payload_sha256", "TEXT");
   ensureColumn(db, "relay_patch_results", "claim_id", "TEXT");
   ensureColumn(db, "relay_patch_results", "payload_sha256", "TEXT");
+  ensureColumn(db, "relay_files", "message_id", "TEXT");
+  ensureColumn(db, "relay_files", "claim_id", "TEXT");
+  db.exec(`
+    DROP INDEX IF EXISTS idx_relay_files_binding;
+    DROP INDEX IF EXISTS idx_relay_files_binding_uniq;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_files_binding_file_uniq
+      ON relay_files(owner_id, recipient, message_id, claim_id, filename, sha256)
+      WHERE message_id IS NOT NULL AND claim_id IS NOT NULL AND recipient IS NOT NULL;
+  `);
 }

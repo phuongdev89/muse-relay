@@ -1,33 +1,5 @@
 import { getStoredLang, translate, type I18nKey, type Lang } from "./i18n";
 
-// Dropbox conventions: every muse owns exactly one root folder — `/<email>/` —
-// derived from the owner email the wizard collects. The server independently
-// enforces that result paths stay under the muse's root (relay_muses.dropbox_root),
-// so derivation here is a convenience, not the security boundary.
-
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-/** `Tên@domain.com` → `/tên@domain.com/`; null when the email is invalid. */
-export function emailToRoot(email: string): string | null {
-  const e = email.trim().toLowerCase();
-  return EMAIL_RE.test(e) ? `/${e}/` : null;
-}
-
-export function isValidMuseEmail(email: string): boolean {
-  return EMAIL_RE.test(email.trim().toLowerCase());
-}
-
-/** Mirror of the CHECK constraint on relay_muses.dropbox_root. */
-export function isValidDropboxRoot(root: string): boolean {
-  return (
-    root.startsWith("/") &&
-    root.endsWith("/") &&
-    root.length > 1 &&
-    root.length <= 256 &&
-    !root.includes("..")
-  );
-}
-
 export type ResourceKind =
   | "image"
   | "video"
@@ -58,9 +30,13 @@ const KIND_KEY: Record<ResourceKind, I18nKey> = {
 };
 
 function extOf(path: string): string {
-  const name = path.split("/").pop() ?? "";
+  const name = path.trim().split("/").pop() ?? "";
   const dot = name.lastIndexOf(".");
   return dot === -1 ? "" : name.slice(dot + 1).toLowerCase();
+}
+
+export function isGatewayPath(path: string): boolean {
+  return path.trim().startsWith("gw://");
 }
 
 export function resourceKind(path: string): ResourceKind {
@@ -73,13 +49,7 @@ export function resourceLabel(path: string, lang: Lang = getStoredLang()): strin
 
 /** Last path segment, for card titles. */
 export function fileName(path: string): string {
-  return path.split("/").filter(Boolean).pop() ?? path;
-}
-
-/** `https://www.dropbox.com/home/<segment>/<segment>` with each segment URL-encoded. */
-export function dropboxWebUrl(path: string): string {
-  const segments = path.split("/").filter(Boolean).map(encodeURIComponent);
-  return `https://www.dropbox.com/home/${segments.join("/")}`;
+  return path.trim().split("/").filter(Boolean).pop() ?? path;
 }
 
 const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif"]);

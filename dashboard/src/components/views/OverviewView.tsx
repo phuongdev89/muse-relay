@@ -22,7 +22,6 @@ import { BarChart, CHART_COLORS, type ChartSeries } from "../common/charts";
 import {
   ActivityIcon,
   ChevronRightIcon,
-  FolderIcon,
   ImageIcon,
   MessageIcon,
   PanelRightIcon,
@@ -399,8 +398,7 @@ export function OverviewView(props: {
                         <div className="fleet-name-wrap">
                           <span className="fleet-name">{m.name}</span>
                           <span className="fleet-root">
-                            <FolderIcon size={12} />
-                            <code>{m.dropbox_root || "/"}</code>
+                            <code>{m.relay_version ? `v${m.relay_version}` : m.recipient.slice(0, 8)}</code>
                           </span>
                         </div>
                       </div>

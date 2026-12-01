@@ -1,13 +1,14 @@
 import type { Request, Response } from "express";
 import { getOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
-import {
-  downloadDropboxBuffer,
-  fetchDropboxTempLink,
-  isDropboxConfigured,
-  validateDropboxPath,
-} from "./dropbox.js";
+import { validateResourcePath } from "./dropbox.js";
 import { env } from "./env.js";
+import {
+  buildGatewayApiProxyUrl,
+  getGatewayFileForOwner,
+  isGatewayFilePath,
+  readGatewayFileBuffer,
+} from "./files.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -545,7 +546,7 @@ function parseAttachmentDropboxPaths(raw: unknown): string[] | null {
   if (!Array.isArray(raw) || raw.length > MAX_ATTACHMENTS) return null;
   const out: string[] = [];
   for (const item of raw) {
-    const valid = validateDropboxPath(item);
+    const valid = validateResourcePath(item);
     if (!valid) return null;
     out.push(valid);
   }
@@ -568,24 +569,33 @@ function decodeUtf8TextIfNonBinary(buffer: Buffer): string | null {
   }
 }
 
-async function formatTempLinkNote(
-  dbxPath: string,
+function formatTempLinkNote(
+  resourcePath: string,
   fallbackName: string,
-): Promise<string> {
-  try {
-    const meta = await fetchDropboxTempLink(dbxPath);
-    const sizeLabel = meta.size !== null ? ` (${meta.size} bytes)` : "";
-    return `[Attachment: ${meta.name}${sizeLabel} — download link: ${meta.link}]`;
-  } catch {
-    return `[Attachment: ${fallbackName} (Dropbox path: ${dbxPath}; temporary link unavailable)]`;
+  ownerId?: string,
+): string {
+  if (isGatewayFilePath(resourcePath)) {
+    const record = ownerId
+      ? getGatewayFileForOwner(resourcePath, ownerId)
+      : null;
+    if (record) {
+      const rel = buildGatewayApiProxyUrl(record.id);
+      if (rel) {
+        const base = env.publicBaseUrl?.trim().replace(/\/+$/, "");
+        const link = base ? `${base}${rel}` : rel;
+        return `[Attachment: ${record.filename} (${record.size_bytes} bytes) — download link: ${link}]`;
+      }
+    }
   }
+  return `[Attachment: ${fallbackName} (Gateway path: ${resourcePath}; temporary link unavailable)]`;
 }
 
 async function hydrateAttachmentsIntoLastUserMessage(
   messages: ChatMessage[],
   attachmentPaths: string[],
+  ownerId: string,
 ): Promise<ChatMessage[]> {
-  if (attachmentPaths.length === 0 || !isDropboxConfigured()) {
+  if (attachmentPaths.length === 0) {
     return messages;
   }
 
@@ -603,17 +613,26 @@ async function hydrateAttachmentsIntoLastUserMessage(
   let remainingTextBudget = MAX_TEXT_CHARS_TOTAL;
 
   for (const dbxPath of attachmentPaths) {
+    if (!isGatewayFilePath(dbxPath)) {
+      continue;
+    }
+
     const ext = getLowerExtension(dbxPath);
     const fallbackName = dbxPath.split("/").pop() ?? dbxPath;
+    if (!getGatewayFileForOwner(dbxPath, ownerId)) {
+      textNotes.push(formatTempLinkNote(dbxPath, fallbackName, ownerId));
+      continue;
+    }
+
     const imageMime = IMAGE_MIME_BY_EXT[ext];
 
     if (imageMime) {
       try {
-        const dl = await downloadDropboxBuffer(dbxPath, MAX_IMAGE_BYTES);
+        const dl = readGatewayFileBuffer(dbxPath, MAX_IMAGE_BYTES);
         const dataUri = `data:${imageMime};base64,${dl.buffer.toString("base64")}`;
         imageParts.push({ type: "image_url", image_url: { url: dataUri } });
       } catch {
-        textNotes.push(await formatTempLinkNote(dbxPath, fallbackName));
+        textNotes.push(formatTempLinkNote(dbxPath, fallbackName, ownerId));
       }
       continue;
     }
@@ -621,7 +640,7 @@ async function hydrateAttachmentsIntoLastUserMessage(
     if (TEXT_EXTS.has(ext)) {
       let handledAsText = false;
       try {
-        const dl = await downloadDropboxBuffer(dbxPath, MAX_TEXT_BYTES);
+        const dl = readGatewayFileBuffer(dbxPath, MAX_TEXT_BYTES);
         const decoded = decodeUtf8TextIfNonBinary(dl.buffer);
         if (decoded !== null && remainingTextBudget > 0) {
           const maxForFile = Math.min(MAX_TEXT_CHARS_PER_FILE, remainingTextBudget);
@@ -636,15 +655,15 @@ async function hydrateAttachmentsIntoLastUserMessage(
           handledAsText = true;
         }
       } catch {
-        // Fall through to temp link fallback when oversized or download fails.
+        // Fall through to temp link fallback when oversized or read fails.
       }
       if (!handledAsText) {
-        textNotes.push(await formatTempLinkNote(dbxPath, fallbackName));
+        textNotes.push(formatTempLinkNote(dbxPath, fallbackName, ownerId));
       }
       continue;
     }
 
-    textNotes.push(await formatTempLinkNote(dbxPath, fallbackName));
+    textNotes.push(formatTempLinkNote(dbxPath, fallbackName, ownerId));
   }
 
   if (textNotes.length === 0 && imageParts.length === 0) {
@@ -856,6 +875,7 @@ export async function handleOpenAIChat(
   const hydratedMessages = await hydrateAttachmentsIntoLastUserMessage(
     messages,
     attachmentPaths,
+    auth.userId,
   );
 
   const finalMessages: ChatMessage[] = combinedSystemPrompt

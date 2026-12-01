@@ -197,7 +197,7 @@ export function ProjectView(props: {
                         ? "busy"
                         : "ok";
                 const subCode = isMuse
-                  ? liveMuse?.dropbox_root ?? null
+                  ? (liveMuse?.relay_version ? `v${liveMuse.relay_version}` : null)
                   : liveOai?.model ?? null;
 
                 return (

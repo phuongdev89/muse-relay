@@ -28,6 +28,8 @@ RUN npm --prefix server ci --omit=dev && npm cache clean --force
 COPY --from=builder /app/server/dist ./server/dist
 COPY --from=builder /app/dashboard/dist ./dashboard/dist
 
+RUN mkdir -p /app/data/files && chown -R node:node /app/data
+
 USER node
 
 EXPOSE 3000

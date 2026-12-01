@@ -42,30 +42,6 @@ function normalizeHttpUrl(raw: string, varName: string): string {
   return raw.replace(/\/+$/, "");
 }
 
-function normalizeDropboxRoot(
-  raw: string | undefined,
-  fallback: string,
-  varName: string,
-): string {
-  const value = (raw ?? fallback).trim();
-  if (
-    !value ||
-    value.includes("..") ||
-    value.includes("\\") ||
-    value.includes("\0") ||
-    value.includes("\r") ||
-    value.includes("\n")
-  ) {
-    throw new Error(`Invalid Dropbox root in environment variable: ${varName}`);
-  }
-  const withLeading = value.startsWith("/") ? value : `/${value}`;
-  const normalized = withLeading.endsWith("/") ? withLeading : `${withLeading}/`;
-  if (normalized.length > 256) {
-    throw new Error(`Dropbox root too long in environment variable: ${varName}`);
-  }
-  return normalized;
-}
-
 export interface EnvConfig {
   readonly port: number;
   readonly publicBaseUrl: string | undefined;
@@ -81,11 +57,6 @@ export interface EnvConfig {
   readonly relayOwnerId: string | undefined;
   readonly relaySigningSecret: string | undefined;
   readonly ownerDisplayName: string;
-  readonly ownerDropboxRoot: string;
-  readonly dropboxAppKey: string | undefined;
-  readonly dropboxAppSecret: string | undefined;
-  readonly dropboxRefreshToken: string | undefined;
-  readonly dropboxAccessToken: string | undefined;
   readonly patchPublicKey: string | undefined;
   readonly patchPrivateKey: string | undefined;
   readonly patchPrivateKeyPath: string;
@@ -112,15 +83,6 @@ export const env: EnvConfig = {
   relayOwnerId: optionalEnv("RELAY_OWNER_ID"),
   relaySigningSecret: optionalEnv("RELAY_SIGNING_SECRET"),
   ownerDisplayName: optionalEnv("OWNER_DISPLAY_NAME") ?? "Owner",
-  ownerDropboxRoot: normalizeDropboxRoot(
-    optionalEnv("OWNER_DROPBOX_ROOT"),
-    "/owner/",
-    "OWNER_DROPBOX_ROOT",
-  ),
-  dropboxAppKey: optionalEnv("DROPBOX_APP_KEY"),
-  dropboxAppSecret: optionalEnv("DROPBOX_APP_SECRET"),
-  dropboxRefreshToken: optionalEnv("DROPBOX_REFRESH_TOKEN"),
-  dropboxAccessToken: optionalEnv("DROPBOX_ACCESS_TOKEN"),
   patchPublicKey: optionalEnv("PATCH_PUBLIC_KEY"),
   patchPrivateKey: optionalEnv("PATCH_PRIVATE_KEY"),
   patchPrivateKeyPath: path.resolve(

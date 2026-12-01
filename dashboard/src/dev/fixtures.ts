@@ -235,7 +235,7 @@ export const mockFleetItems: FleetActivityItem[] = [
       messageId: "m-2",
       ok: true,
       createdMsAgo: 50 * MIN,
-      text: "Đã xuất 2 ảnh lên Dropbox.",
+      text: "Đã xuất 2 ảnh lên Gateway.",
     }),
   },
   {
