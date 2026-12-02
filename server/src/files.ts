@@ -155,8 +155,9 @@ function resolveSafeDiskPath(relativeOrAbs: string): string | null {
 
 /**
  * Persists a buffer to local Gateway disk storage (`data/files/`) and records
- * metadata in SQLite `relay_files`, with optional SHA-256 verification and
- * claim-bound retry deduplication.
+ * metadata in SQLite `relay_files`, with optional SHA-256 verification,
+ * owner-scoped SHA-256 deduplication/reuse, and claim-bound authorization via
+ * `relay_file_claims`.
  */
 export function saveGatewayFile(opts: {
   ownerId: string;
@@ -199,47 +200,41 @@ export function saveGatewayFile(opts: {
   }
 
   const persistTx = db.transaction((): SavedGatewayFile => {
-    if (messageId && claimId) {
-      const existingRows = (
-        recipient !== null
-          ? db
-              .prepare(
-                `SELECT id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at
-                 FROM relay_files
-                 WHERE owner_id = ? AND recipient = ? AND message_id = ? AND claim_id = ? AND filename = ? AND sha256 = ?
-                 ORDER BY created_at ASC
-                 LIMIT 5`,
-              )
-              .all(ownerId, recipient, messageId, claimId, safeName, sha256)
-          : db
-              .prepare(
-                `SELECT id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at
-                 FROM relay_files
-                 WHERE owner_id = ? AND recipient IS NULL AND message_id = ? AND claim_id = ? AND filename = ? AND sha256 = ?
-                 ORDER BY created_at ASC
-                 LIMIT 5`,
-              )
-              .all(ownerId, messageId, claimId, safeName, sha256)
-      ) as GatewayFileRecord[];
+    const existingRows = db
+      .prepare(
+        `SELECT id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at
+         FROM relay_files
+         WHERE owner_id = ? AND sha256 = ?
+         ORDER BY created_at ASC
+         LIMIT 5`,
+      )
+      .all(ownerId, sha256) as GatewayFileRecord[];
 
-      for (const existing of existingRows) {
-        const abs = resolveSafeDiskPath(existing.disk_path);
-        if (abs && fs.existsSync(abs)) {
-          return {
-            id: existing.id,
-            gwPath: `gw://${existing.id}/${existing.filename}`,
-            filename: existing.filename,
-            mimeType: existing.mime_type,
-            size: existing.size_bytes,
-            sha256: existing.sha256,
-            createdAt: existing.created_at,
-            messageId: existing.message_id ?? null,
-            claimId: existing.claim_id ?? null,
-            deduplicated: true,
-          };
-        }
+    for (const existing of existingRows) {
+      const abs = resolveSafeDiskPath(existing.disk_path);
+      if (!abs || !fs.existsSync(abs)) {
         db.prepare("DELETE FROM relay_files WHERE id = ?").run(existing.id);
+        continue;
       }
+      if (messageId && claimId && recipient) {
+        db.prepare(
+          `INSERT OR IGNORE INTO relay_file_claims
+             (owner_id, recipient, message_id, claim_id, file_id)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(ownerId, recipient, messageId, claimId, existing.id);
+      }
+      return {
+        id: existing.id,
+        gwPath: `gw://${existing.id}/${existing.filename}`,
+        filename: existing.filename,
+        mimeType: existing.mime_type,
+        size: existing.size_bytes,
+        sha256: existing.sha256,
+        createdAt: existing.created_at,
+        messageId: messageId ?? existing.message_id ?? null,
+        claimId: claimId ?? existing.claim_id ?? null,
+        deduplicated: true,
+      };
     }
 
     const id = randomUUID().toLowerCase();
@@ -275,6 +270,13 @@ export function saveGatewayFile(opts: {
         relPath,
         createdAt,
       );
+      if (messageId && claimId && recipient) {
+        db.prepare(
+          `INSERT OR IGNORE INTO relay_file_claims
+             (owner_id, recipient, message_id, claim_id, file_id)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(ownerId, recipient, messageId, claimId, id);
+      }
     } catch (err) {
       fs.rmSync(absPath, { force: true });
       throw err;
@@ -335,8 +337,8 @@ export function isGatewayFileOwnedBy(gwPath: string, ownerId: string): boolean {
 
 /**
  * Verifies that a `gw://` output path submitted by an agent exists on disk,
- * belongs to the expected owner, was uploaded by that agent (`uploader_kind === "muse"`),
- * and is bound to the exact `(recipient, messageId, claimId)`.
+ * belongs to the expected owner, and is authorized for `(recipient, messageId, claimId)`
+ * either via `relay_file_claims` or legacy direct binding on `relay_files`.
  */
 export function verifyMuseOutputGatewayFile(
   gwPath: string,
@@ -381,38 +383,51 @@ export function verifyMuseOutputGatewayFile(
       message: "Gateway file missing on disk",
     };
   }
-  if (record.owner_id.toLowerCase() !== expected.ownerId.trim().toLowerCase()) {
+  const expectedOwnerId = expected.ownerId.trim().toLowerCase();
+  const expectedRecipient = expected.recipient.trim().toLowerCase();
+  const expectedMessageId = expected.messageId.trim().toLowerCase();
+  const expectedClaimId = expected.claimId.trim().toLowerCase();
+
+  if (record.owner_id.toLowerCase() !== expectedOwnerId) {
     return {
       ok: false,
       code: "file_ownership_mismatch",
       message: "Gateway file belongs to another owner",
     };
   }
-  if (record.uploader_kind !== "muse") {
-    return {
-      ok: false,
-      code: "file_binding_mismatch",
-      message: "Gateway file was not uploaded by an agent",
-    };
+
+  const claimMatch = db
+    .prepare(
+      `SELECT 1
+       FROM relay_file_claims
+       WHERE owner_id = ? AND recipient = ? AND message_id = ? AND claim_id = ? AND file_id = ?
+       LIMIT 1`,
+    )
+    .get(
+      expectedOwnerId,
+      expectedRecipient,
+      expectedMessageId,
+      expectedClaimId,
+      record.id,
+    );
+  if (claimMatch) {
+    return { ok: true };
   }
-  if ((record.recipient ?? "").toLowerCase() !== expected.recipient.trim().toLowerCase()) {
-    return {
-      ok: false,
-      code: "file_binding_mismatch",
-      message: "Gateway file recipient does not match",
-    };
-  }
+
   if (
-    (record.message_id ?? "").toLowerCase() !== expected.messageId.trim().toLowerCase() ||
-    (record.claim_id ?? "").toLowerCase() !== expected.claimId.trim().toLowerCase()
+    record.uploader_kind === "muse" &&
+    (record.recipient ?? "").toLowerCase() === expectedRecipient &&
+    (record.message_id ?? "").toLowerCase() === expectedMessageId &&
+    (record.claim_id ?? "").toLowerCase() === expectedClaimId
   ) {
-    return {
-      ok: false,
-      code: "file_binding_mismatch",
-      message: "Gateway file is not bound to this message claim",
-    };
+    return { ok: true };
   }
-  return { ok: true };
+
+  return {
+    ok: false,
+    code: "file_binding_mismatch",
+    message: "Gateway file is not bound to this message claim",
+  };
 }
 
 export function readGatewayFileBuffer(
@@ -629,7 +644,7 @@ export function mountFiles(app: Express): void {
         buffer: req.body,
       });
 
-      res.status(201).json({
+      res.status(saved.deduplicated ? 200 : 201).json({
         file_id: saved.id,
         path: saved.gwPath,
         file_path: saved.gwPath,
@@ -637,6 +652,7 @@ export function mountFiles(app: Express): void {
         size: saved.size,
         sha256: saved.sha256,
         mime_type: saved.mimeType,
+        deduplicated: Boolean(saved.deduplicated),
       });
     },
   );

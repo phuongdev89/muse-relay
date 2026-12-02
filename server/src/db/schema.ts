@@ -15,7 +15,7 @@ function ensureColumn(
 }
 
 /**
- * Initializes all 22 SQLite tables (6 tool/API tables, 14 relay tables,
+ * Initializes all 23 SQLite tables (6 tool/API tables, 15 relay tables,
  * and 2 local owner auth tables), triggers, indexes, and idempotent
  * schema/JSON migrations.
  */
@@ -443,8 +443,22 @@ export function initSchema(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_relay_files_owner_created
       ON relay_files(owner_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_relay_files_owner_sha256
+      ON relay_files(owner_id, sha256);
     CREATE INDEX IF NOT EXISTS idx_relay_files_recipient
       ON relay_files(recipient, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS relay_file_claims (
+      owner_id TEXT NOT NULL,
+      recipient TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      claim_id TEXT NOT NULL,
+      file_id TEXT NOT NULL REFERENCES relay_files(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      PRIMARY KEY (owner_id, recipient, message_id, claim_id, file_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_file_claims_file
+      ON relay_file_claims(file_id);
   `);
 
   ensureColumn(db, "relay_tool_projects", "state_revision", "INTEGER NOT NULL DEFAULT 0");

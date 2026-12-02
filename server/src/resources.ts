@@ -311,7 +311,9 @@ export async function handleResourceUpload(
       path: saved.gwPath,
       name: saved.filename,
       size: saved.size,
+      sha256: saved.sha256,
       mime_type: saved.mimeType,
+      deduplicated: Boolean(saved.deduplicated),
     });
   } catch (err) {
     const code = err instanceof Error ? err.message : "gateway_upload_failed";

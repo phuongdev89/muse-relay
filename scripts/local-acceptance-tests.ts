@@ -2968,11 +2968,16 @@ async function main(): Promise<void> {
     servers.push(srv4);
 
     await test("12. Gateway-native gw:// upload/download, signed URLs, /api/resources/*, group bridge & /v1/images/edits", async () => {
-      // Tiny valid 1x1 transparent PNG bytes
+      // Tiny valid 1x1 transparent PNG bytes + distinct byte variants for distinct-file checks
       const samplePng = Buffer.from(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
         "base64",
       );
+      const resourcePng = Buffer.concat([samplePng, Buffer.from("resource-variant")]);
+      const rawPng = Buffer.concat([samplePng, Buffer.from("raw-variant")]);
+      const grpPng = Buffer.concat([samplePng, Buffer.from("grp-variant")]);
+      const editInPng = Buffer.concat([samplePng, Buffer.from("edit-in-variant")]);
+      const editOutPng = Buffer.concat([samplePng, Buffer.from("edit-out-variant")]);
       const sampleText = Buffer.from("gateway-native-text-payload-0123456789", "utf8");
 
       const cfgRes = await httpJson(`${srv4.baseUrl}/api/config`);
@@ -3023,9 +3028,17 @@ async function main(): Promise<void> {
         body: samplePng,
       });
       assert.equal(up1Res.status, 201);
-      const up1Json = (await up1Res.json()) as { file_id: string; path: string; size: number };
+      const up1Json = (await up1Res.json()) as {
+        file_id: string;
+        path: string;
+        size: number;
+        sha256: string;
+        deduplicated: boolean;
+      };
       assert.equal(up1Json.path, `gw://${up1Json.file_id}/ref_hero.png`);
       assert.equal(up1Json.size, samplePng.length);
+      assert.equal(up1Json.sha256, sha256BufHex(samplePng));
+      assert.equal(up1Json.deduplicated, false);
 
       const up2Res = await fetch(`${srv4.baseUrl}/api/resources/upload`, {
         method: "POST",
@@ -3035,7 +3048,7 @@ async function main(): Promise<void> {
           "x-file-name": "resource-upload.png",
           "x-recipient": museGwA.recipient,
         },
-        body: samplePng,
+        body: resourcePng,
       });
       assert.equal(up2Res.status, 200);
       const up2Json = (await up2Res.json()) as {
@@ -3044,12 +3057,16 @@ async function main(): Promise<void> {
         name: string;
         size: number;
         mime_type: string;
+        sha256: string;
+        deduplicated: boolean;
       };
       assert.ok(up2Json.file_path.startsWith("gw://"), up2Json.file_path);
       assert.equal(up2Json.path, up2Json.file_path);
       assert.equal(up2Json.name, "resource-upload.png");
-      assert.equal(up2Json.size, samplePng.length);
+      assert.equal(up2Json.size, resourcePng.length);
       assert.equal(up2Json.mime_type, "image/png");
+      assert.equal(up2Json.sha256, sha256BufHex(resourcePng));
+      assert.equal(up2Json.deduplicated, false);
 
       // Owner GET /api/files/:id with Range support
       const rangeOwner = await fetch(`${srv4.baseUrl}/api/files/${up1Json.file_id}`, {
@@ -3143,7 +3160,7 @@ async function main(): Promise<void> {
       assert.equal(badTokenFetch.status, 401);
 
       // 3) Muse uploads outputs via ALL 3 POST /functions/v1/upload encodings + strict claim binding & dedup
-      const samplePngSha = sha256BufHex(samplePng);
+      const rawPngSha = sha256BufHex(rawPng);
       const sampleMpBytes = Buffer.concat([samplePng, Buffer.from("mp-variant")]);
       const sampleMpSha = sha256BufHex(sampleMpBytes);
       const sampleTextSha = sha256BufHex(sampleText);
@@ -3186,9 +3203,9 @@ async function main(): Promise<void> {
           "x-file-name": "wrong-claim.png",
           "x-message-id": msg1.id,
           "x-claim-id": crypto.randomUUID(),
-          "x-content-sha256": samplePngSha,
+          "x-content-sha256": rawPngSha,
         },
-        body: samplePng,
+        body: rawPng,
       });
       assert.equal(wrongClaimRes.status, 409);
       assert.equal((wrongClaimRes.body as { error?: string }).error, "claim_mismatch");
@@ -3202,9 +3219,9 @@ async function main(): Promise<void> {
           "x-file-name": "foreign-muse.png",
           "x-message-id": msg1.id,
           "x-claim-id": msg1.claim_id,
-          "x-content-sha256": samplePngSha,
+          "x-content-sha256": rawPngSha,
         },
-        body: samplePng,
+        body: rawPng,
       });
       assert.equal(foreignMuseUploadRes.status, 403);
       assert.equal((foreignMuseUploadRes.body as { error?: string }).error, "recipient_mismatch");
@@ -3218,9 +3235,9 @@ async function main(): Promise<void> {
           "x-file-name": "raw-out.png",
           "x-message-id": msg1.id,
           "x-claim-id": msg1.claim_id,
-          "x-content-sha256": samplePngSha,
+          "x-content-sha256": rawPngSha,
         },
-        body: samplePng,
+        body: rawPng,
       });
       assert.equal(museUpRaw.status, 201);
       const rawOut = (await museUpRaw.json()) as {
@@ -3234,7 +3251,7 @@ async function main(): Promise<void> {
       };
       assert.equal(rawOut.ok, true);
       assert.equal(rawOut.deduplicated, false);
-      assert.equal(rawOut.sha256, samplePngSha);
+      assert.equal(rawOut.sha256, rawPngSha);
       assert.equal(rawOut.message_id, msg1.id);
       assert.equal(rawOut.claim_id, msg1.claim_id);
       assert.ok(rawOut.gw_path.startsWith("gw://"));
@@ -3248,9 +3265,9 @@ async function main(): Promise<void> {
           "x-file-name": "raw-out.png",
           "x-message-id": msg1.id,
           "x-claim-id": msg1.claim_id,
-          "x-content-sha256": samplePngSha,
+          "x-content-sha256": rawPngSha,
         },
-        body: samplePng,
+        body: rawPng,
       });
       assert.equal(museUpRawRetry.status, 200);
       const rawOutRetry = (await museUpRawRetry.json()) as {
@@ -3272,12 +3289,12 @@ async function main(): Promise<void> {
              FROM relay_files
              WHERE recipient = ? AND message_id = ? AND claim_id = ? AND sha256 = ?`,
           )
-          .get(museGwA.recipient, msg1.id, msg1.claim_id, samplePngSha) as { c: number }
+          .get(museGwA.recipient, msg1.id, msg1.claim_id, rawPngSha) as { c: number }
       ).c;
       roFilesDb.close();
       assert.equal(dedupCount, 1, "Expected strictly 1 relay_files row for deduplicated upload");
 
-      // Upload retry with same (message_id, claim_id, filename) WITHOUT X-Content-Sha256 -> server computes sha256 and still deduplicates (200)
+      // Upload retry with same (message_id, claim_id, filename) WITHOUT X-Content-Sha256 -> server computes sha256 and deduplicates (200)
       const museUpNoShaRetry = await fetch(`${srv4.baseUrl}/functions/v1/upload`, {
         method: "POST",
         headers: {
@@ -3287,7 +3304,7 @@ async function main(): Promise<void> {
           "x-message-id": msg1.id,
           "x-claim-id": msg1.claim_id,
         },
-        body: samplePng,
+        body: rawPng,
       });
       assert.equal(museUpNoShaRetry.status, 200);
       const noShaRetryJson = (await museUpNoShaRetry.json()) as {
@@ -3299,9 +3316,9 @@ async function main(): Promise<void> {
       assert.equal(noShaRetryJson.deduplicated, true);
       assert.equal(noShaRetryJson.id, rawOut.id);
       assert.equal(noShaRetryJson.gw_path, rawOut.gw_path);
-      assert.equal(noShaRetryJson.sha256, samplePngSha);
+      assert.equal(noShaRetryJson.sha256, rawPngSha);
 
-      // Same bytes (same sha256) in same job with DIFFERENT filename -> 201 separate file (dedup key includes filename)
+      // Same bytes (same sha256) with DIFFERENT filename -> 200 deduplicated (reuses existing gw:// file)
       const museUpDiffName = await fetch(`${srv4.baseUrl}/functions/v1/upload`, {
         method: "POST",
         headers: {
@@ -3311,19 +3328,21 @@ async function main(): Promise<void> {
           "x-message-id": msg1.id,
           "x-claim-id": msg1.claim_id,
         },
-        body: samplePng,
+        body: rawPng,
       });
-      assert.equal(museUpDiffName.status, 201);
+      assert.equal(museUpDiffName.status, 200);
       const diffNameOut = (await museUpDiffName.json()) as {
         ok: boolean;
         id: string;
         gw_path: string;
+        sha256: string;
         deduplicated: boolean;
       };
       assert.equal(diffNameOut.ok, true);
-      assert.equal(diffNameOut.deduplicated, false);
-      assert.notEqual(diffNameOut.id, rawOut.id);
-      assert.equal(diffNameOut.gw_path, `gw://${diffNameOut.id}/raw-out-copy.png`);
+      assert.equal(diffNameOut.deduplicated, true);
+      assert.equal(diffNameOut.id, rawOut.id);
+      assert.equal(diffNameOut.gw_path, rawOut.gw_path);
+      assert.equal(diffNameOut.sha256, rawPngSha);
 
       // (b) multipart/form-data with form fields message_id + claim_id + sha256
       const mpForm = new FormData();
@@ -3575,7 +3594,7 @@ async function main(): Promise<void> {
       });
       assert.equal(thumbPng.status, 200);
       assert.equal(thumbPng.headers.get("content-type"), "image/png");
-      assert.deepEqual(Buffer.from(await thumbPng.arrayBuffer()), samplePng);
+      assert.deepEqual(Buffer.from(await thumbPng.arrayBuffer()), rawPng);
 
       const thumbTxt = await fetch(`${srv4.baseUrl}/api/resources/thumb`, {
         method: "POST",
@@ -3663,9 +3682,9 @@ async function main(): Promise<void> {
           "x-file-name": "grp-stage1.png",
           "x-message-id": msgGrpA.id,
           "x-claim-id": msgGrpA.claim_id,
-          "x-content-sha256": samplePngSha,
+          "x-content-sha256": sha256BufHex(grpPng),
         },
-        body: samplePng,
+        body: grpPng,
       });
       assert.equal(grpUploadRes.status, 201);
       const grpOut = (await grpUploadRes.json()) as { gw_path: string };
@@ -3756,7 +3775,7 @@ async function main(): Promise<void> {
       editForm.append("model", "musegwa");
       editForm.append("prompt", "Add dramatic lighting");
       editForm.append("response_format", "b64_json");
-      editForm.append("image", new Blob([samplePng], { type: "image/png" }), "input.png");
+      editForm.append("image", new Blob([editInPng], { type: "image/png" }), "input.png");
 
       let earlyEditError: string | null = null;
       const editPromise = fetch(`${srv4.baseUrl}/v1/images/edits`, {
@@ -3807,9 +3826,9 @@ async function main(): Promise<void> {
           "x-file-name": "edited-out.png",
           "x-message-id": editClaimed.id,
           "x-claim-id": editClaimed.claim_id,
-          "x-content-sha256": samplePngSha,
+          "x-content-sha256": sha256BufHex(editOutPng),
         },
-        body: samplePng,
+        body: editOutPng,
       });
       assert.equal(editUpRes.status, 201);
       const editOut = (await editUpRes.json()) as { gw_path: string };
@@ -3829,7 +3848,7 @@ async function main(): Promise<void> {
       const editResp = await editPromise;
       assert.equal(editResp.status, 200);
       const editJson = (await editResp.json()) as { data?: Array<{ b64_json?: string }> };
-      assert.equal(editJson.data?.[0]?.b64_json, samplePng.toString("base64"));
+      assert.equal(editJson.data?.[0]?.b64_json, editOutPng.toString("base64"));
     });
 
     await srv4.stop();
@@ -5110,6 +5129,406 @@ async function main(): Promise<void> {
       assert.equal(grpResB.runner_id, "ws-upgrade-runner-b");
       assert.equal(grpResB.worker_chat_id?.length, 256);
       assert.ok(grpResB.worker_chat_id?.startsWith("ws-frame-chat-"));
+    });
+
+    await test("14b. Gateway SHA-256 deduplication & reuse (owner, agent quote, security isolation, pre-existing row reuse)", async () => {
+      const ownerTok8 = await loginOwner(srv8.baseUrl, ownerEmail, initialPassword);
+      const ownerHeaders8 = {
+        Authorization: `Bearer ${ownerTok8}`,
+        "Content-Type": "application/json",
+      };
+      const meRes = await httpJson(`${srv8.baseUrl}/api/auth/me`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${ownerTok8}` },
+      });
+      assert.equal(meRes.status, 200);
+      const ownerId = (meRes.body as { user: { id: string } }).user.id;
+
+      const quoteMuseA = await seedMuseOn(srv8.baseUrl, ownerTok8, "QuoteMuseA");
+      const quoteMuseB = await seedMuseOn(srv8.baseUrl, ownerTok8, "QuoteMuseB");
+
+      const ownerBytes = Buffer.from("sha256-dedup-owner-shared-payload-01", "utf8");
+      const ownerSha256 = sha256BufHex(ownerBytes);
+      const ownerFilesDir = path.join(path.dirname(srv8.dbPath), "files", ownerId);
+
+      // 1. Owner SHA-256 reuse across /api/files/upload and /api/resources/upload (even with different filenames)
+      const oUp1 = await fetch(`${srv8.baseUrl}/api/files/upload`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerTok8}`,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "owner-first.txt",
+        },
+        body: ownerBytes,
+      });
+      assert.equal(oUp1.status, 201);
+      const oUp1Json = (await oUp1.json()) as {
+        file_id: string;
+        path: string;
+        sha256: string;
+        deduplicated: boolean;
+      };
+      assert.equal(oUp1Json.deduplicated, false);
+      assert.equal(oUp1Json.sha256, ownerSha256);
+      assert.equal(oUp1Json.path, `gw://${oUp1Json.file_id}/owner-first.txt`);
+
+      const oUp2 = await fetch(`${srv8.baseUrl}/api/files/upload`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerTok8}`,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "owner-renamed.txt",
+        },
+        body: ownerBytes,
+      });
+      assert.equal(oUp2.status, 200);
+      const oUp2Json = (await oUp2.json()) as {
+        file_id: string;
+        path: string;
+        sha256: string;
+        deduplicated: boolean;
+      };
+      assert.equal(oUp2Json.deduplicated, true);
+      assert.equal(oUp2Json.file_id, oUp1Json.file_id);
+      assert.equal(oUp2Json.path, oUp1Json.path);
+      assert.equal(oUp2Json.sha256, ownerSha256);
+
+      const oResUp = await fetch(`${srv8.baseUrl}/api/resources/upload`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerTok8}`,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "owner-resource-alias.txt",
+          "x-recipient": quoteMuseA.recipient,
+        },
+        body: ownerBytes,
+      });
+      assert.equal(oResUp.status, 200);
+      const oResJson = (await oResUp.json()) as {
+        file_path: string;
+        path: string;
+        sha256: string;
+        deduplicated: boolean;
+      };
+      assert.equal(oResJson.deduplicated, true);
+      assert.equal(oResJson.path, oUp1Json.path);
+      assert.equal(oResJson.file_path, oUp1Json.path);
+      assert.equal(oResJson.sha256, ownerSha256);
+
+      const roCheck1 = new Database(srv8.dbPath, { readonly: true });
+      const ownerRowCount = (
+        roCheck1
+          .prepare("SELECT COUNT(*) AS c FROM relay_files WHERE owner_id = ? AND sha256 = ?")
+          .get(ownerId, ownerSha256) as { c: number }
+      ).c;
+      roCheck1.close();
+      assert.equal(ownerRowCount, 1, "Expected strictly 1 relay_files row after owner SHA-256 reuse");
+      assert.equal(
+        fs.readdirSync(ownerFilesDir).length,
+        1,
+        "Expected strictly 1 file on disk after owner SHA-256 reuse",
+      );
+
+      // 2. Agent ("quote lại") SHA-256 reuse + security isolation
+      const subQ1 = await httpJson(`${srv8.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          recipient: quoteMuseA.recipient,
+          action: "chat",
+          params: { prompt: "Quote owner file test", reference_file_paths: [oUp1Json.path] },
+        }),
+      });
+      assert.equal(subQ1.status, 201);
+      const clQ1 = await httpJson(`${srv8.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": quoteMuseA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const msgQ1 = (clQ1.body as { message: { id: string; claim_id: string } }).message;
+      assert.ok(msgQ1);
+
+      // Direct attach without uploading/quoting for active claim MUST fail with 403 file_binding_mismatch
+      const unquotedSubmit = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": quoteMuseA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgQ1.id,
+          claim_id: msgQ1.claim_id,
+          status: "done",
+          output: { file_paths: [oUp1Json.path], notes: null, text: "Unquoted owner file" },
+        }),
+      });
+      assert.equal(unquotedSubmit.status, 403);
+      assert.equal(
+        (unquotedSubmit.body as { error?: string }).error,
+        "file_binding_mismatch",
+      );
+
+      // Agent re-uploads ("quote lại") identical bytes for active (message_id, claim_id) -> 200 deduplicated + reuses gw://
+      const agentQuoteUp = await fetch(`${srv8.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": quoteMuseA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "muse-quoted-copy.txt",
+          "x-message-id": msgQ1.id,
+          "x-claim-id": msgQ1.claim_id,
+          "x-content-sha256": ownerSha256,
+        },
+        body: ownerBytes,
+      });
+      assert.equal(agentQuoteUp.status, 200);
+      const agentQuoteJson = (await agentQuoteUp.json()) as {
+        id: string;
+        gw_path: string;
+        sha256: string;
+        deduplicated: boolean;
+      };
+      assert.equal(agentQuoteJson.deduplicated, true);
+      assert.equal(agentQuoteJson.id, oUp1Json.file_id);
+      assert.equal(agentQuoteJson.gw_path, oUp1Json.path);
+      assert.equal(agentQuoteJson.sha256, ownerSha256);
+      assert.equal(fs.readdirSync(ownerFilesDir).length, 1, "Agent quote must not write duplicate file to disk");
+
+      const quotedSubmit = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": quoteMuseA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgQ1.id,
+          claim_id: msgQ1.claim_id,
+          status: "done",
+          output: { file_paths: [agentQuoteJson.gw_path], notes: null, text: "Quoted owner file OK" },
+        }),
+      });
+      assert.equal(quotedSubmit.status, 200);
+
+      // Another agent (QuoteMuseB) cannot attach that gw:// without uploading/quoting it for its own claim
+      const subQ2 = await httpJson(`${srv8.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          recipient: quoteMuseB.recipient,
+          action: "chat",
+          params: { prompt: "Cross-agent isolation and quote test" },
+        }),
+      });
+      assert.equal(subQ2.status, 201);
+      const clQ2 = await httpJson(`${srv8.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": quoteMuseB.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const msgQ2 = (clQ2.body as { message: { id: string; claim_id: string } }).message;
+      assert.ok(msgQ2);
+
+      const unquotedB = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": quoteMuseB.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgQ2.id,
+          claim_id: msgQ2.claim_id,
+          status: "done",
+          output: { file_paths: [oUp1Json.path], notes: null, text: "Should fail without quote" },
+        }),
+      });
+      assert.equal(unquotedB.status, 403);
+      assert.equal((unquotedB.body as { error?: string }).error, "file_binding_mismatch");
+
+      const agentBQuote = await fetch(`${srv8.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": quoteMuseB.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "b-quote.txt",
+          "x-message-id": msgQ2.id,
+          "x-claim-id": msgQ2.claim_id,
+        },
+        body: ownerBytes,
+      });
+      assert.equal(agentBQuote.status, 200);
+      const agentBQuoteJson = (await agentBQuote.json()) as { gw_path: string; deduplicated: boolean };
+      assert.equal(agentBQuoteJson.deduplicated, true);
+      assert.equal(agentBQuoteJson.gw_path, oUp1Json.path);
+
+      const okBSubmit = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": quoteMuseB.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgQ2.id,
+          claim_id: msgQ2.claim_id,
+          status: "done",
+          output: { file_paths: [agentBQuoteJson.gw_path], notes: null, text: "QuoteMuseB quoted OK" },
+        }),
+      });
+      assert.equal(okBSubmit.status, 200);
+
+      // Agent previous-job file reuse + fresh job isolation
+      const agentBytes = Buffer.from("sha256-dedup-agent-previous-job-bytes", "utf8");
+      const subQ3 = await httpJson(`${srv8.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          recipient: quoteMuseA.recipient,
+          action: "chat",
+          params: { prompt: "Job 3 fresh upload" },
+        }),
+      });
+      assert.equal(subQ3.status, 201);
+      const clQ3 = await httpJson(`${srv8.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": quoteMuseA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const msgQ3 = (clQ3.body as { message: { id: string; claim_id: string } }).message;
+
+      const upQ3 = await fetch(`${srv8.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": quoteMuseA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "job3.txt",
+          "x-message-id": msgQ3.id,
+          "x-claim-id": msgQ3.claim_id,
+        },
+        body: agentBytes,
+      });
+      assert.equal(upQ3.status, 201);
+      const upQ3Json = (await upQ3.json()) as { id: string; gw_path: string; deduplicated: boolean };
+      assert.equal(upQ3Json.deduplicated, false);
+
+      const okQ3 = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": quoteMuseA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgQ3.id,
+          claim_id: msgQ3.claim_id,
+          status: "done",
+          output: { file_paths: [upQ3Json.gw_path], notes: null, text: "Job 3 done" },
+        }),
+      });
+      assert.equal(okQ3.status, 200);
+
+      const subQ4 = await httpJson(`${srv8.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          recipient: quoteMuseA.recipient,
+          action: "chat",
+          params: { prompt: "Job 4 reuse job 3 bytes" },
+        }),
+      });
+      assert.equal(subQ4.status, 201);
+      const clQ4 = await httpJson(`${srv8.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": quoteMuseA.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const msgQ4 = (clQ4.body as { message: { id: string; claim_id: string } }).message;
+
+      // Without uploading in job 4, attaching job 3 file MUST fail 403
+      const failQ4 = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": quoteMuseA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgQ4.id,
+          claim_id: msgQ4.claim_id,
+          status: "done",
+          output: { file_paths: [upQ3Json.gw_path], notes: null, text: "Should fail" },
+        }),
+      });
+      assert.equal(failQ4.status, 403);
+      assert.equal((failQ4.body as { error?: string }).error, "file_binding_mismatch");
+
+      const upQ4 = await fetch(`${srv8.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": quoteMuseA.token,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "job4-reupload.txt",
+          "x-message-id": msgQ4.id,
+          "x-claim-id": msgQ4.claim_id,
+        },
+        body: agentBytes,
+      });
+      assert.equal(upQ4.status, 200);
+      const upQ4Json = (await upQ4.json()) as { id: string; gw_path: string; deduplicated: boolean };
+      assert.equal(upQ4Json.deduplicated, true);
+      assert.equal(upQ4Json.id, upQ3Json.id);
+      assert.equal(upQ4Json.gw_path, upQ3Json.gw_path);
+
+      const okQ4 = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": quoteMuseA.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: msgQ4.id,
+          claim_id: msgQ4.claim_id,
+          status: "done",
+          output: { file_paths: [upQ4Json.gw_path], notes: null, text: "Job 4 reused OK" },
+        }),
+      });
+      assert.equal(okQ4.status, 200);
+
+      // 3. Pre-existing relay_files row reuse by sha256 (plus stale missing-disk row pruning)
+      const legacyBytes = Buffer.from("preexisting-sha256-file-payload", "utf8");
+      const legacySha256 = sha256BufHex(legacyBytes);
+      const legacyId = crypto.randomUUID();
+      const staleLegacyId = crypto.randomUUID();
+      const legacyRelPath = path.join(ownerId, `${legacyId}_preexisting-old.txt`);
+      const legacyAbsPath = path.join(path.dirname(srv8.dbPath), "files", legacyRelPath);
+      fs.mkdirSync(path.dirname(legacyAbsPath), { recursive: true });
+      fs.writeFileSync(legacyAbsPath, legacyBytes);
+
+      const rwLegacyDb = new Database(srv8.dbPath);
+      rwLegacyDb
+        .prepare(
+          `INSERT INTO relay_files
+             (id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at)
+           VALUES (?, ?, 'owner', NULL, NULL, NULL, NULL, 'preexisting-old.txt', 'text/plain; charset=utf-8', ?, ?, ?, '2026-01-02T00:00:00.000Z')`,
+        )
+        .run(legacyId, ownerId, legacyBytes.length, legacySha256, legacyRelPath);
+      rwLegacyDb
+        .prepare(
+          `INSERT INTO relay_files
+             (id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at)
+           VALUES (?, ?, 'owner', NULL, NULL, NULL, NULL, 'stale-missing.txt', 'text/plain; charset=utf-8', ?, ?, ?, '2026-01-01T00:00:00.000Z')`,
+        )
+        .run(staleLegacyId, ownerId, legacyBytes.length, legacySha256, path.join(ownerId, `${staleLegacyId}_stale.txt`));
+      rwLegacyDb.close();
+
+      const diskCountBeforeReuse = fs.readdirSync(ownerFilesDir).length;
+      const legacyReupload = await fetch(`${srv8.baseUrl}/api/files/upload`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerTok8}`,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": "preexisting-reupload.txt",
+        },
+        body: legacyBytes,
+      });
+      assert.equal(legacyReupload.status, 200);
+      const legacyJson = (await legacyReupload.json()) as {
+        file_id: string;
+        path: string;
+        sha256: string;
+        deduplicated: boolean;
+      };
+      assert.equal(legacyJson.deduplicated, true);
+      assert.equal(legacyJson.file_id, legacyId);
+      assert.equal(legacyJson.path, `gw://${legacyId}/preexisting-old.txt`);
+      assert.equal(legacyJson.sha256, legacySha256);
+      assert.equal(
+        fs.readdirSync(ownerFilesDir).length,
+        diskCountBeforeReuse,
+        "Pre-existing sha256 row reuse must not write duplicate file to disk",
+      );
+
+      const roLegacyDb = new Database(srv8.dbPath, { readonly: true });
+      const staleRow = roLegacyDb
+        .prepare("SELECT id FROM relay_files WHERE id = ?")
+        .get(staleLegacyId) as { id: string } | undefined;
+      roLegacyDb.close();
+      assert.equal(staleRow, undefined, "Stale missing-disk row matching sha256 must be pruned");
     });
 
     await srv8.stop();
