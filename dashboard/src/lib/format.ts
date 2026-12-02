@@ -7,6 +7,17 @@ const TIME_OPTS: Intl.DateTimeFormatOptions = {
   hour12: false,
 };
 
+const FULL_TIME_OPTS: Intl.DateTimeFormatOptions = {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+  timeZoneName: "short",
+};
+
 function intlLocale(lang: Lang): string {
   return lang === "en" ? "en-US" : "vi-VN";
 }
@@ -30,6 +41,35 @@ export function fmtTime(iso: string, lang: Lang = getStoredLang()): string {
   return sameDay
     ? time
     : `${d.toLocaleDateString(locale, { day: "2-digit", month: "2-digit" })} ${time}`;
+}
+
+/** Full date, time with seconds, and short timezone — used in `.when` hover tooltips. */
+export function fmtFullTime(iso: string, lang: Lang = getStoredLang()): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "";
+  return d.toLocaleString(intlLocale(lang), FULL_TIME_OPTS);
+}
+
+/** Formats Muse verbose block with optional X-Worker-Chat-Id / X-Runner-Id headers and notes. */
+export function formatMuseVerboseNotes(
+  notes?: string | null,
+  workerChatId?: string | null,
+  runnerId?: string | null,
+): string | null {
+  const metaLines: string[] = [];
+  const trimmedChatId = typeof workerChatId === "string" ? workerChatId.trim() : "";
+  const trimmedRunnerId = typeof runnerId === "string" ? runnerId.trim() : "";
+  const trimmedNotes = typeof notes === "string" ? notes.trim() : "";
+
+  if (trimmedChatId) metaLines.push(`X-Worker-Chat-Id: ${trimmedChatId}`);
+  if (trimmedRunnerId) metaLines.push(`X-Runner-Id: ${trimmedRunnerId}`);
+
+  const metaBlock = metaLines.join("\n");
+  if (metaBlock && trimmedNotes) return `${metaBlock}\n\n${trimmedNotes}`;
+  if (metaBlock) return metaBlock;
+  if (trimmedNotes) return trimmedNotes;
+  return null;
 }
 
 /** Wall-clock with seconds, for "last refreshed" indicators. */

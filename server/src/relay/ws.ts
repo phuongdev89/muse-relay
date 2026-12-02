@@ -17,9 +17,11 @@ import {
 import {
   isRelayShuttingDown,
   parseClaimHeaders,
+  parseResultMetaHeaders,
   readSingleHeader,
   recordAuthFailureAndCheckLimit,
 } from "./routes.js";
+import { normalizeResultMetaValue } from "./validation.js";
 
 const WS_PATH = "/functions/v1/ws";
 const WS_MAX_PAYLOAD_BYTES = 1024 * 1024;
@@ -32,6 +34,7 @@ interface SocketState {
   token: string;
   recipient: string;
   claimHeaders: { relayVersion: string | null; patchSeq: number | null };
+  resultMeta: { workerChatId: string | null; runnerId: string | null };
   cleanup: () => void;
 }
 
@@ -223,8 +226,16 @@ async function handleClientFrame(
     const bodyObj = { ...frame };
     delete bodyObj.type;
     delete bodyObj.id;
+    const frameWorkerChatId = normalizeResultMetaValue(bodyObj.worker_chat_id);
+    const frameRunnerId = normalizeResultMetaValue(bodyObj.runner_id);
+    delete bodyObj.worker_chat_id;
+    delete bodyObj.runner_id;
+    const meta = {
+      workerChatId: frameWorkerChatId ?? state.resultMeta.workerChatId,
+      runnerId: frameRunnerId ?? state.resultMeta.runnerId,
+    };
     try {
-      const res = await submitResult(freshMuse, bodyObj);
+      const res = await submitResult(freshMuse, bodyObj, meta);
       safeSendJson(
         state.ws,
         withId({
@@ -373,6 +384,7 @@ export function attachRelayWebSocket(server: HttpServer): void {
 
     wss.handleUpgrade(req, socket, head, (ws) => {
       const claimHeaders = parseClaimHeaders(req.headers);
+      const resultMeta = parseResultMetaHeaders(req.headers);
 
       const state: SocketState = {
         ws,
@@ -380,6 +392,7 @@ export function attachRelayWebSocket(server: HttpServer): void {
         token,
         recipient: muse.recipient,
         claimHeaders,
+        resultMeta,
         cleanup: () => {},
       };
 

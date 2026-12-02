@@ -1069,6 +1069,8 @@ export async function fetchGroupThread(groupId: string): Promise<{
       paths: result?.output?.file_paths ?? [],
       refPaths: readRefPaths(msg.params),
       notes: result?.output?.notes ?? null,
+      workerChatId: result?.worker_chat_id ?? null,
+      runnerId: result?.runner_id ?? null,
       error: state === "failed" ? result?.error ?? tNow("api.failed") : null,
     });
   }

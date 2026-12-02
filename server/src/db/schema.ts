@@ -282,6 +282,8 @@ export function initSchema(db: Database.Database): void {
       error TEXT,
       claim_id TEXT,
       payload_sha256 TEXT,
+      worker_chat_id TEXT,
+      runner_id TEXT,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
     CREATE INDEX IF NOT EXISTS relay_results_owner_idx
@@ -454,6 +456,8 @@ export function initSchema(db: Database.Database): void {
   );
   ensureColumn(db, "relay_results", "claim_id", "TEXT");
   ensureColumn(db, "relay_results", "payload_sha256", "TEXT");
+  ensureColumn(db, "relay_results", "worker_chat_id", "TEXT");
+  ensureColumn(db, "relay_results", "runner_id", "TEXT");
   ensureColumn(db, "relay_patch_results", "claim_id", "TEXT");
   ensureColumn(db, "relay_patch_results", "payload_sha256", "TEXT");
   ensureColumn(db, "relay_files", "message_id", "TEXT");

@@ -31,7 +31,9 @@ import {
 } from "../../lib/resources";
 import {
   fmtClock,
+  fmtFullTime,
   fmtTime,
+  formatMuseVerboseNotes,
   memberDotColor,
   museEmailOf,
   ownerState,
@@ -124,6 +126,7 @@ interface UnifiedItem {
   who?: string;
   dotColor?: string;
   timeLabel: string;
+  timeTitle?: string;
   state?: string;
   failed?: boolean;
   isTyping?: boolean;
@@ -439,6 +442,7 @@ export function ConversationRoom(props: {
             : undefined,
           dotColor: "var(--color-accent)",
           timeLabel: fmtTime(new Date(o.sentAt).toISOString(), lang),
+          timeTitle: fmtFullTime(new Date(o.sentAt).toISOString(), lang),
           state: o.status === "failed" ? "failed" : "pending",
           failed: o.status === "failed",
           statusText: optStatus,
@@ -483,6 +487,7 @@ export function ConversationRoom(props: {
           sortMs: createdMs,
           side: "owner",
           timeLabel: fmtTime(it.message.created_at, lang),
+          timeTitle: fmtFullTime(it.message.created_at, lang),
           state: st,
           failed: st === "failed",
           statusText: st === "failed" ? null : statusText,
@@ -526,13 +531,18 @@ export function ConversationRoom(props: {
               who: singleMuseName,
               dotColor: participantColorMap.get(`muse:${singleMuseRef}`),
               timeLabel: fmtTime(it.result.created_at, lang),
+              timeTitle: fmtFullTime(it.result.created_at, lang),
               state: "failed",
               failed: true,
               copyValue: errText,
               text: "",
               isMarkdown: false,
               paths: [],
-              notes: it.result.output?.notes ?? null,
+              notes: formatMuseVerboseNotes(
+                it.result.output?.notes,
+                it.result.worker_chat_id,
+                it.result.runner_id,
+              ),
               errorText: errText,
               messageId: it.message.id,
             });
@@ -546,13 +556,18 @@ export function ConversationRoom(props: {
               who: singleMuseName,
               dotColor: participantColorMap.get(`muse:${singleMuseRef}`),
               timeLabel: t("museRoom.replyAt", { time: fmtTime(it.result.created_at, lang) }),
+              timeTitle: fmtFullTime(it.result.created_at, lang),
               state: "done",
               copyValue: text || undefined,
               footer: paths.length > 0 ? t("museRoom.attachedFiles", { count: paths.length }) : null,
               text,
               isMarkdown: Boolean(text),
               paths,
-              notes: it.result.output?.notes ?? null,
+              notes: formatMuseVerboseNotes(
+                it.result.output?.notes,
+                it.result.worker_chat_id,
+                it.result.runner_id,
+              ),
               errorText: null,
               messageId: it.message.id,
               extraLine:
@@ -590,6 +605,7 @@ export function ConversationRoom(props: {
             ? "var(--color-accent)"
             : participantColorMap.get(b.name) ?? "var(--color-busy)",
           timeLabel: isMuseTyping ? "" : fmtTime(b.time, lang),
+          timeTitle: isMuseTyping ? undefined : fmtFullTime(b.time, lang),
           state: b.state,
           failed,
           isTyping: isMuseTyping,
@@ -600,7 +616,7 @@ export function ConversationRoom(props: {
           isMarkdown: !isOwner && Boolean(b.text),
           paths: b.paths,
           refPaths: b.refPaths,
-          notes: b.notes,
+          notes: isOwner ? b.notes : formatMuseVerboseNotes(b.notes, b.workerChatId, b.runnerId),
           errorText: failed && !b.text ? b.error ?? t("api.failed") : null,
           replyTo: b.replyTo ?? null,
           messageId: b.batchId,
@@ -756,6 +772,7 @@ export function ConversationRoom(props: {
           who: conversation.mode === "mixed" ? m.agent_name : undefined,
           dotColor: "var(--color-accent)",
           timeLabel: fmtTime(m.created_at, lang),
+          timeTitle: fmtFullTime(m.created_at, lang),
           state,
           failed,
           statusText,
@@ -808,6 +825,7 @@ export function ConversationRoom(props: {
             participantColorMap.get(m.agent_name) ??
             "var(--color-busy)",
           timeLabel: fmtTime(m.created_at, lang),
+          timeTitle: fmtFullTime(m.created_at, lang),
           state: failed ? "failed" : "done",
           failed,
           copyValue: failed ? errText ?? undefined : m.content,
@@ -841,6 +859,7 @@ export function ConversationRoom(props: {
               who: ownerDisplayName,
               dotColor: "var(--color-accent)",
               timeLabel: fmtTime(it.message.created_at, lang),
+              timeTitle: fmtFullTime(it.message.created_at, lang),
               state: st,
               failed: st === "failed",
               statusText:
@@ -890,6 +909,7 @@ export function ConversationRoom(props: {
               who: singleMuseName,
               dotColor: participantColorMap.get(`muse:${singleMuseRef}`),
               timeLabel: fmtTime(it.result.created_at, lang),
+              timeTitle: fmtFullTime(it.result.created_at, lang),
               state: failed ? "failed" : "done",
               failed,
               copyValue: failed ? errText ?? undefined : text || undefined,
@@ -897,7 +917,11 @@ export function ConversationRoom(props: {
               text,
               isMarkdown: !failed && Boolean(text),
               paths,
-              notes: it.result.output?.notes ?? null,
+              notes: formatMuseVerboseNotes(
+                it.result.output?.notes,
+                it.result.worker_chat_id,
+                it.result.runner_id,
+              ),
               errorText: errText,
               messageId: it.message.id,
             });
@@ -919,6 +943,7 @@ export function ConversationRoom(props: {
               ? "var(--color-accent)"
               : participantColorMap.get(b.name) ?? "var(--color-busy)",
             timeLabel: isMuseTyping ? "" : fmtTime(b.time, lang),
+            timeTitle: isMuseTyping ? undefined : fmtFullTime(b.time, lang),
             state: b.state,
             failed,
             isTyping: isMuseTyping,
@@ -929,7 +954,7 @@ export function ConversationRoom(props: {
             isMarkdown: !isOwner && Boolean(b.text),
             paths: b.paths,
             refPaths: b.refPaths,
-            notes: b.notes,
+            notes: isOwner ? b.notes : formatMuseVerboseNotes(b.notes, b.workerChatId, b.runnerId),
             errorText: failed && !b.text ? b.error ?? t("api.failed") : null,
             replyTo: b.replyTo ?? null,
             messageId: b.batchId,
@@ -2069,6 +2094,7 @@ export function ConversationRoom(props: {
               state={it.state}
               failed={it.failed}
               timeLabel={it.timeLabel || undefined}
+              timeTitle={it.timeTitle}
               copyValue={it.copyValue}
               notes={it.notes}
               replyTo={it.replyTo}
@@ -2135,6 +2161,7 @@ export function ConversationRoom(props: {
               dotColor={participantColorMap.get(`openai:${inf.ref}`) ?? "var(--color-busy)"}
               state="processing"
               timeLabel={fmtTime(inf.startedAt, lang)}
+              timeTitle={fmtFullTime(inf.startedAt, lang)}
               statusText={t("convRoom.thinking", { name: inf.name })}
             >
               <div

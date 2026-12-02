@@ -9,6 +9,20 @@ const SEMVER_RE =
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const SAFE_REL_PATH_RE = /^[A-Za-z0-9._/-]{1,200}$/;
 const SAFE_IDENT_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const MAX_RESULT_META_LENGTH = 256;
+
+/**
+ * Best-effort normalizer for optional result metadata (`X-Worker-Chat-Id`,
+ * `X-Runner-Id`). Strips ASCII control characters, trims whitespace, caps
+ * length at 256 chars, and returns `null` for non-strings or empty values.
+ */
+export function normalizeResultMetaValue(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (!cleaned) return null;
+  const capped = cleaned.slice(0, MAX_RESULT_META_LENGTH).trim();
+  return capped.length > 0 ? capped : null;
+}
 
 export type PatchDirection = "upgrade" | "downgrade" | "rollback";
 

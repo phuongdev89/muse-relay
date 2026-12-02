@@ -15,7 +15,15 @@ import {
   stripResourceInputNote,
   stripReplyPrefix,
 } from "../../lib/resources";
-import { fmtClock, fmtTime, museConnectionInfo, ownerState, paramsSummary } from "../../lib/format";
+import {
+  fmtClock,
+  fmtFullTime,
+  fmtTime,
+  formatMuseVerboseNotes,
+  museConnectionInfo,
+  ownerState,
+  paramsSummary,
+} from "../../lib/format";
 import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
 import type { ActionMode, MessageParams, Muse, ReplyToMeta, ThreadItem } from "../../types";
@@ -565,6 +573,7 @@ export function MuseRoom(props: {
                   state={st}
                   failed={st === "failed"}
                   timeLabel={fmtTime(it.message.created_at, lang)}
+                  timeTitle={fmtFullTime(it.message.created_at, lang)}
                   copyValue={promptText}
                   replyTo={ownerReplyTo}
                   onReply={() => startReply(ownerDisplayName, promptText, it.message.id, refPaths.length)}
@@ -625,6 +634,7 @@ export function MuseRoom(props: {
                   state={o.status === "failed" ? "failed" : "pending"}
                   failed={o.status === "failed"}
                   timeLabel={fmtTime(new Date(o.sentAt).toISOString(), lang)}
+                  timeTitle={fmtFullTime(new Date(o.sentAt).toISOString(), lang)}
                   copyValue={o.prompt}
                   replyTo={o.replyTo}
                   footer={summary || null}
@@ -720,6 +730,11 @@ function MuseReply(props: {
   const { result, message } = props.item;
   const r = result;
   if (!r) return null;
+  const verboseNotes = formatMuseVerboseNotes(
+    r.output?.notes,
+    r.worker_chat_id,
+    r.runner_id,
+  );
   if (r.status === "failed") {
     const errText = r.error || t("api.failed");
     return (
@@ -728,8 +743,9 @@ function MuseReply(props: {
         state="failed"
         failed
         timeLabel={fmtTime(r.created_at, lang)}
+        timeTitle={fmtFullTime(r.created_at, lang)}
         copyValue={errText}
-        notes={r.output?.notes ?? null}
+        notes={verboseNotes}
         onReply={() => props.onReply(errText, 0)}
       >
         <div className="body err">{errText}</div>
@@ -743,8 +759,9 @@ function MuseReply(props: {
       side="muse"
       state="done"
       timeLabel={t("museRoom.replyAt", { time: fmtTime(r.created_at, lang) })}
+      timeTitle={fmtFullTime(r.created_at, lang)}
       copyValue={text || undefined}
-      notes={r.output?.notes ?? null}
+      notes={verboseNotes}
       onReply={() => props.onReply(text, paths.length)}
       footer={paths.length > 0 ? t("museRoom.attachedFiles", { count: paths.length }) : null}
     >

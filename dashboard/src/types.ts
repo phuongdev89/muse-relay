@@ -69,6 +69,8 @@ export interface RelayResult {
   status: "done" | "failed";
   output: ResultOutput;
   error: string | null;
+  worker_chat_id?: string | null;
+  runner_id?: string | null;
   created_at: string;
 }
 
@@ -116,6 +118,8 @@ export interface GroupBubble {
    * via /api/resources/temp-link. Empty for owner utterances. */
   refPaths: string[];
   notes: string | null;
+  workerChatId?: string | null;
+  runnerId?: string | null;
   error: string | null;
   replyTo?: ReplyToMeta | null;
 }

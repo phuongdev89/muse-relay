@@ -22,7 +22,9 @@ import {
   submitResult,
   verifyActiveMessageClaim,
   type ResolvedMuse,
+  type SubmitResultMeta,
 } from "./queue.js";
+import { normalizeResultMetaValue } from "./validation.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -31,7 +33,7 @@ const SHA256_RE = /^[0-9a-f]{64}$/i;
 const RELAY_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
-    "authorization, apikey, content-type, x-client-info, x-relay-token, x-patch-token, x-relay-version, x-patch-seq, x-file-name, x-thread-id, x-mime-type, x-message-id, x-claim-id, x-content-sha256, range",
+    "authorization, apikey, content-type, x-client-info, x-relay-token, x-patch-token, x-relay-version, x-patch-seq, x-file-name, x-thread-id, x-mime-type, x-message-id, x-claim-id, x-content-sha256, x-worker-chat-id, x-runner-id, range",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
 };
 
@@ -127,6 +129,24 @@ export function parseClaimHeaders(headers: IncomingHttpHeaders): {
     Number.isInteger(parsedSeq) && parsedSeq >= 0 ? parsedSeq : null;
 
   return { relayVersion, patchSeq };
+}
+
+/**
+ * Extracts and normalizes optional `X-Worker-Chat-Id` and `X-Runner-Id`
+ * headers without ever failing a request on malformed optional metadata.
+ */
+export function parseResultMetaHeaders(headers: IncomingHttpHeaders): {
+  workerChatId: string | null;
+  runnerId: string | null;
+} {
+  return {
+    workerChatId: normalizeResultMetaValue(
+      readSingleHeader(headers, "x-worker-chat-id"),
+    ),
+    runnerId: normalizeResultMetaValue(
+      readSingleHeader(headers, "x-runner-id"),
+    ),
+  };
 }
 
 function parseJsonBody(
@@ -706,9 +726,10 @@ export function mountRelayRoutes(app: Express): void {
     }
 
     try {
+      const meta: SubmitResultMeta = parseResultMetaHeaders(req.headers);
       const parsedBody = parseJsonBody(req);
       const bodyValue = parsedBody.ok ? parsedBody.value : null;
-      const result = await submitResult(muse, bodyValue);
+      const result = await submitResult(muse, bodyValue, meta);
       sendJson(res, result.status, result.body);
     } catch (err) {
       const message = err instanceof Error ? err.message : "internal_error";

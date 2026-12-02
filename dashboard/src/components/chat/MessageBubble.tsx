@@ -58,41 +58,54 @@ function PreviewSuspenseFallback() {
   );
 }
 
-// ---- status ticks (owner-side message states) ------------------------------
+// ---- status ticks (message states) ----------------------------------------
 
 export function Ticks({ state }: { state: string }) {
   const { t } = useLang();
   const stroke = "currentColor";
   if (state === "done") {
+    const label = t("ticks.done");
     return (
-      <svg className="ticks ticks-done" width="17" height="12" viewBox="0 0 20 12" fill="none" aria-label={t("ticks.done")}>
-        <path d="M1 6.5l3.5 3.5L11 2.5" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
-        <path d="M8.5 6.5L12 10l6.5-7.5" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" opacity="0.55" />
-      </svg>
+      <span className="ticks ticks-done" role="img" aria-label={label} title={label}>
+        <svg width="17" height="12" viewBox="0 0 20 12" fill="none" aria-hidden="true">
+          <path d="M1 6.5l3.5 3.5L11 2.5" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M8.5 6.5L12 10l6.5-7.5" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" opacity="0.55" />
+        </svg>
+      </span>
     );
   }
   if (state === "failed") {
+    const label = t("ticks.failed");
     return (
-      <svg className="ticks ticks-failed" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-label={t("ticks.failed")}>
-        <path d="M2 2l8 8M10 2l-8 8" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" />
-      </svg>
+      <span className="ticks ticks-failed" role="img" aria-label={label} title={label}>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+          <path d="M2 2l8 8M10 2l-8 8" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" />
+        </svg>
+      </span>
     );
   }
   if (state === "processing") {
-    return <span className="ticks tick-spin" role="status" aria-label={t("ticks.processing")} />;
+    const label = t("ticks.processing");
+    return <span className="ticks tick-spin" role="status" aria-label={label} title={label} />;
   }
   if (state === "expired") {
+    const label = t("ticks.expired");
     return (
-      <svg className="ticks ticks-expired" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-label={t("ticks.expired")}>
-        <circle cx="6" cy="6" r="4.6" stroke={stroke} strokeWidth="1.5" />
-        <path d="M6 3.6V6l1.8 1.2" stroke={stroke} strokeWidth="1.5" strokeLinecap="round" />
-      </svg>
+      <span className="ticks ticks-expired" role="img" aria-label={label} title={label}>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+          <circle cx="6" cy="6" r="4.6" stroke={stroke} strokeWidth="1.5" />
+          <path d="M6 3.6V6l1.8 1.2" stroke={stroke} strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+      </span>
     );
   }
+  const label = t("ticks.pending");
   return (
-    <svg className="ticks ticks-pending" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-label={t("ticks.pending")}>
-      <circle cx="6" cy="6" r="4.6" stroke={stroke} strokeWidth="1.5" strokeDasharray="2.2 1.8" />
-    </svg>
+    <span className="ticks ticks-pending" role="img" aria-label={label} title={label}>
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <circle cx="6" cy="6" r="4.6" stroke={stroke} strokeWidth="1.5" strokeDasharray="2.2 1.8" />
+      </svg>
+    </span>
   );
 }
 
@@ -104,7 +117,9 @@ export interface BubbleProps {
   dotColor?: string;
   who?: string;
   timeLabel?: string;
-  /** owner 1:1 → OwnerState · group → BatchState; renders ticks or chip */
+  /** full date + seconds + timezone shown on `.when` hover */
+  timeTitle?: string;
+  /** owner 1:1 → OwnerState · group → BatchState; renders ticks */
   state?: string;
   /** extra status sentence under the footer */
   statusText?: string | null;
@@ -226,14 +241,18 @@ export function MessageBubble(p: BubbleProps) {
         <div className={`bubble-foot${p.side === "muse" ? " muse-flow" : ""}`}>
           {/* Owner bubbles (right side): actions (copy · reply · verbose)
            * cluster on the LEFT, timestamp + ticks pushed to the RIGHT.
-           * Muse bubbles (left side): single flow — status chip → timestamp
+           * Muse bubbles (left side): single flow — status ticks → timestamp
            * → actions, per owner layout rule. Clusters wrap internally when
            * the bubble gets too narrow. */}
           {p.side === "muse" ? (
             <>
               <div className="bubble-foot-status">
-                {p.state ? <ChipOf state={p.state} /> : null}
-                {p.timeLabel && <span className="when">{p.timeLabel}</span>}
+                {p.state ? <Ticks state={p.state} /> : null}
+                {p.timeLabel && (
+                  <span className="when" title={p.timeTitle || undefined}>
+                    {p.timeLabel}
+                  </span>
+                )}
               </div>
               <div className="bubble-foot-actions">
                 {verboseBtn}
@@ -249,7 +268,11 @@ export function MessageBubble(p: BubbleProps) {
                 {verboseBtn}
               </div>
               <div className="bubble-foot-status">
-                {p.timeLabel && <span className="when">{p.timeLabel}</span>}
+                {p.timeLabel && (
+                  <span className="when" title={p.timeTitle || undefined}>
+                    {p.timeLabel}
+                  </span>
+                )}
                 {p.state ? <Ticks state={p.state} /> : null}
               </div>
             </>
@@ -266,21 +289,6 @@ export function MessageBubble(p: BubbleProps) {
       {p.after}
     </div>
   );
-}
-
-function ChipOf({ state }: { state: string }) {
-  const { t } = useLang();
-  const label =
-    state === "pending"
-      ? t("chip.shortPending")
-      : state === "processing"
-        ? t("chip.shortWriting")
-        : state === "failed"
-          ? t("chip.failed")
-          : state === "expired"
-            ? t("chip.expired")
-            : t("chip.done");
-  return <span className={`chip ${state}`}>{label}</span>;
 }
 
 // ---- gateway / resource cards + gallery -------------------------------------

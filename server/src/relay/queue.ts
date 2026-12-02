@@ -26,6 +26,7 @@ import {
   type GroupMemberLike,
 } from "./groups.js";
 import {
+  normalizeResultMetaValue,
   parseReferenceFilePathsByRecipient,
   prependReplyQuote,
   validateParams,
@@ -470,6 +471,11 @@ export function verifyActiveMessageClaim(
   };
 }
 
+export interface SubmitResultMeta {
+  workerChatId?: string | null;
+  runnerId?: string | null;
+}
+
 /**
  * Records a Muse's `submit_result` atomically with idempotent replay support,
  * wakes SSE/sync waiters via `relayEvents`, and triggers best-effort group
@@ -478,8 +484,11 @@ export function verifyActiveMessageClaim(
 export async function submitResult(
   muse: ResolvedMuse,
   body: unknown,
+  meta?: SubmitResultMeta,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const result = validateResultBody(body);
+  const workerChatId = normalizeResultMetaValue(meta?.workerChatId);
+  const runnerId = normalizeResultMetaValue(meta?.runnerId);
   const payloadSha256 = sha256Hex(
     stableStringify({
       message_id: result.message_id,
@@ -624,8 +633,8 @@ export async function submitResult(
     const nowIso = new Date().toISOString();
     db.prepare(
       `INSERT INTO relay_results
-         (id, message_id, owner_id, status, output, error, claim_id, payload_sha256)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, message_id, owner_id, status, output, error, claim_id, payload_sha256, worker_chat_id, runner_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       randomUUID(),
       result.message_id,
@@ -635,6 +644,8 @@ export async function submitResult(
       result.error,
       result.claim_id,
       payloadSha256,
+      workerChatId,
+      runnerId,
     );
 
     db.prepare(

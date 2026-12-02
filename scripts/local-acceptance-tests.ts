@@ -3670,7 +3670,7 @@ async function main(): Promise<void> {
       assert.equal(grpUploadRes.status, 201);
       const grpOut = (await grpUploadRes.json()) as { gw_path: string };
 
-      // MuseGwB connects via WebSocket BEFORE MuseGwA submits -> receives turn-2 push with reference_signed_urls
+      // MuseGwB connects via WebSocket BEFORE MuseGwA submits -> receives turn-2 message_available bell, then claims via HTTP with reference_signed_urls
       const wsB = await openWsClient(srv4.baseUrl, museGwB.token);
       await wsB.nextFrame((f) => f.type === "welcome");
 
@@ -3690,14 +3690,26 @@ async function main(): Promise<void> {
       });
       assert.equal(subGrpA.status, 200);
 
-      const wsTurn2Frame = await wsB.nextFrame((f) => f.type === "message");
+      const wsTurn2Bell = await wsB.nextFrame((f) => f.type === "message_available");
+      assert.equal(wsTurn2Bell.recipient, museGwB.recipient);
       await wsB.closeAndWait();
-      const msgGrpB = wsTurn2Frame.message as {
-        id: string;
-        claim_id: string;
-        params?: { reference_file_paths?: string[] };
-        reference_signed_urls?: Array<{ path: string; signed_url: string }>;
-      };
+
+      const claimGrpBRes = await httpJson(`${srv4.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": museGwB.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(claimGrpBRes.status, 200);
+      const msgGrpB = (claimGrpBRes.body as {
+        message: {
+          id: string;
+          claim_id: string;
+          params?: { reference_file_paths?: string[] };
+          reference_signed_urls?: Array<{ path: string; signed_url: string }>;
+        } | null;
+      }).message!;
+      assert.ok(msgGrpB, "Expected HTTP claim_message for MuseGwB turn-2");
+      assert.equal(msgGrpB.id, wsTurn2Bell.message_id);
       const refsB = msgGrpB.params?.reference_file_paths ?? [];
       assert.ok(refsB.includes(grpOut.gw_path), "Group bridge did not forward gw:// path");
       const signedB = msgGrpB.reference_signed_urls ?? [];
@@ -4841,6 +4853,266 @@ async function main(): Promise<void> {
     });
 
     await srv6.stop();
+
+    // =========================================================================
+    // 14. Submit Result Worker Metadata (X-Worker-Chat-Id & X-Runner-Id)
+    // =========================================================================
+    const srv8 = await startIsolatedServer({
+      tmpDir,
+      label: "submit-meta",
+      ownerEmail,
+      ownerPassword: initialPassword,
+      signingSecret,
+    });
+    servers.push(srv8);
+
+    await test("14a. submit_result captures X-Worker-Chat-Id & X-Runner-Id (HTTP, WS, group, null default, idempotent replay)", async () => {
+      const ownerTok8 = await loginOwner(srv8.baseUrl, ownerEmail, initialPassword);
+      const ownerHeaders8 = {
+        Authorization: `Bearer ${ownerTok8}`,
+        "Content-Type": "application/json",
+      };
+
+      const metaMuse = await seedMuseOn(srv8.baseUrl, ownerTok8, "MetaMuse");
+      const metaMuseB = await seedMuseOn(srv8.baseUrl, ownerTok8, "MetaMuseB");
+
+      // 0. CORS preflight exposes x-worker-chat-id and x-runner-id
+      const optRes = await fetch(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "OPTIONS",
+      });
+      assert.equal(optRes.status, 204);
+      const allowHeaders = (optRes.headers.get("access-control-allow-headers") ?? "").toLowerCase();
+      assert.ok(allowHeaders.includes("x-worker-chat-id"), "CORS must allow x-worker-chat-id");
+      assert.ok(allowHeaders.includes("x-runner-id"), "CORS must allow x-runner-id");
+
+      // 1. Direct message with X-Worker-Chat-Id & X-Runner-Id headers + idempotent replay with different X-Runner-Id
+      const sub1 = await httpJson(`${srv8.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          recipient: metaMuse.recipient,
+          action: "chat",
+          params: { prompt: "Direct with metadata" },
+        }),
+      });
+      assert.equal(sub1.status, 201);
+      const msg1Id = (sub1.body as { message_id: string }).message_id;
+
+      const cl1 = await httpJson(`${srv8.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": metaMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cl1.status, 200);
+      const claimed1 = (cl1.body as { message: { id: string; claim_id: string } }).message;
+      assert.equal(claimed1.id, msg1Id);
+
+      const res1Body = {
+        message_id: claimed1.id,
+        claim_id: claimed1.claim_id,
+        status: "done",
+        output: { file_paths: [], notes: null, text: "Direct reply 1" },
+      };
+
+      const sr1 = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": metaMuse.token,
+          "Content-Type": "application/json",
+          "X-Worker-Chat-Id": "  chat-alpha-01  ",
+          "X-Runner-Id": "  runner-host-a  ",
+        },
+        body: JSON.stringify(res1Body),
+      });
+      assert.equal(sr1.status, 200);
+
+      // Idempotent replay with a different X-Runner-Id (simulating runner restart/reconnect) -> 200
+      const sr1Replay = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": metaMuse.token,
+          "Content-Type": "application/json",
+          "X-Worker-Chat-Id": "chat-alpha-02",
+          "X-Runner-Id": "runner-host-b-restarted",
+        },
+        body: JSON.stringify(res1Body),
+      });
+      assert.equal(sr1Replay.status, 200);
+      assert.deepEqual(sr1Replay.body, sr1.body);
+
+      // 2. Direct message WITHOUT headers -> succeeds and yields null metadata
+      const sub2 = await httpJson(`${srv8.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          recipient: metaMuse.recipient,
+          action: "chat",
+          params: { prompt: "Direct without metadata" },
+        }),
+      });
+      assert.equal(sub2.status, 201);
+      const msg2Id = (sub2.body as { message_id: string }).message_id;
+
+      const cl2 = await httpJson(`${srv8.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": metaMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cl2.status, 200);
+      const claimed2 = (cl2.body as { message: { id: string; claim_id: string } }).message;
+      assert.equal(claimed2.id, msg2Id);
+
+      const sr2 = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": metaMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: claimed2.id,
+          claim_id: claimed2.claim_id,
+          status: "done",
+          output: { file_paths: [], notes: null, text: "Direct reply 2" },
+        }),
+      });
+      assert.equal(sr2.status, 200);
+
+      // Verify SQLite relay_results & /api/muses/:recipient/thread
+      const ro8 = new Database(srv8.dbPath, { readonly: true });
+      const dbRow1 = ro8
+        .prepare("SELECT worker_chat_id, runner_id FROM relay_results WHERE message_id = ?")
+        .get(msg1Id) as { worker_chat_id: string | null; runner_id: string | null };
+      const dbRow2 = ro8
+        .prepare("SELECT worker_chat_id, runner_id FROM relay_results WHERE message_id = ?")
+        .get(msg2Id) as { worker_chat_id: string | null; runner_id: string | null };
+      ro8.close();
+      assert.deepEqual(dbRow1, { worker_chat_id: "chat-alpha-01", runner_id: "runner-host-a" });
+      assert.deepEqual(dbRow2, { worker_chat_id: null, runner_id: null });
+
+      const threadRes = await httpJson(
+        `${srv8.baseUrl}/api/muses/${encodeURIComponent(metaMuse.recipient)}/thread`,
+        { method: "GET", headers: ownerHeaders8 },
+      );
+      assert.equal(threadRes.status, 200);
+      const threadItems = (threadRes.body as {
+        items: Array<{
+          message: { id: string };
+          result: { worker_chat_id: string | null; runner_id: string | null } | null;
+        }>;
+      }).items;
+      const item1 = threadItems.find((it) => it.message.id === msg1Id)?.result;
+      const item2 = threadItems.find((it) => it.message.id === msg2Id)?.result;
+      assert.ok(item1, "Expected result for msg1 in /api/muses/:recipient/thread");
+      assert.equal(item1.worker_chat_id, "chat-alpha-01");
+      assert.equal(item1.runner_id, "runner-host-a");
+      assert.ok(item2, "Expected result for msg2 in /api/muses/:recipient/thread");
+      assert.equal(item2.worker_chat_id, null);
+      assert.equal(item2.runner_id, null);
+
+      // 3. Group message -> surfaced via /api/groups/:groupId/thread (plus WS upgrade fallback & frame override)
+      const grpRes = await httpJson(`${srv8.baseUrl}/api/groups`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          name: "Meta Group",
+          members: [
+            { muse_recipient: metaMuse.recipient, name: "MetaMuse" },
+            { muse_recipient: metaMuseB.recipient, name: "MetaMuseB" },
+          ],
+        }),
+      });
+      assert.equal(grpRes.status, 201);
+      const groupId = (grpRes.body as { id: string }).id;
+
+      const grpSend = await httpJson(`${srv8.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          group_id: groupId,
+          action: "chat",
+          params: { prompt: "@MetaMuse @MetaMuseB report metadata" },
+        }),
+      });
+      assert.equal(grpSend.status, 201);
+
+      const clGrpA = await httpJson(`${srv8.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": metaMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(clGrpA.status, 200);
+      const msgGrpA = (clGrpA.body as { message: { id: string; claim_id: string } }).message;
+
+      const srGrpA = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": metaMuse.token,
+          "Content-Type": "application/json",
+          "X-Worker-Chat-Id": "grp-chat-a",
+          "X-Runner-Id": "grp-runner-a",
+        },
+        body: JSON.stringify({
+          message_id: msgGrpA.id,
+          claim_id: msgGrpA.claim_id,
+          status: "done",
+          output: { file_paths: [], notes: null, text: "Group reply from A" },
+        }),
+      });
+      assert.equal(srGrpA.status, 200);
+
+      // MetaMuseB submits via WebSocket with upgrade header fallback + frame override & control-char/length normalization
+      const clGrpB = await httpJson(`${srv8.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": metaMuseB.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(clGrpB.status, 200);
+      const msgGrpB = (clGrpB.body as { message: { id: string; claim_id: string } }).message;
+
+      const wsMetaB = await openWsClient(srv8.baseUrl, metaMuseB.token, {
+        "X-Worker-Chat-Id": "ws-upgrade-chat-b",
+        "X-Runner-Id": "ws-upgrade-runner-b",
+      });
+      await wsMetaB.nextFrame((f) => f.type === "welcome");
+
+      const longWorkerChat = `  \u0007ws-frame-chat-\u0000${"x".repeat(300)}  `;
+      wsMetaB.sendJson({
+        type: "submit_result",
+        id: "meta-ws-1",
+        message_id: msgGrpB.id,
+        claim_id: msgGrpB.claim_id,
+        status: "done",
+        worker_chat_id: longWorkerChat,
+        // omit runner_id so WS upgrade header fallback ("ws-upgrade-runner-b") applies
+        output: { file_paths: [], notes: null, text: "Group reply from B via WS" },
+      });
+      const ackMetaB = await wsMetaB.nextFrame(
+        (f) => f.type === "submit_result_ack" && f.id === "meta-ws-1",
+      );
+      assert.equal(ackMetaB.status, 200);
+      await wsMetaB.closeAndWait();
+
+      const grpThreadRes = await httpJson(`${srv8.baseUrl}/api/groups/${groupId}/thread`, {
+        method: "GET",
+        headers: ownerHeaders8,
+      });
+      assert.equal(grpThreadRes.status, 200);
+      const grpResults = (grpThreadRes.body as {
+        results: Array<{
+          message_id: string;
+          worker_chat_id: string | null;
+          runner_id: string | null;
+        }>;
+      }).results;
+      const grpResA = grpResults.find((r) => r.message_id === msgGrpA.id);
+      const grpResB = grpResults.find((r) => r.message_id === msgGrpB.id);
+      assert.ok(grpResA, "Expected msgGrpA result in /api/groups/:groupId/thread");
+      assert.equal(grpResA.worker_chat_id, "grp-chat-a");
+      assert.equal(grpResA.runner_id, "grp-runner-a");
+      assert.ok(grpResB, "Expected msgGrpB result in /api/groups/:groupId/thread");
+      assert.equal(grpResB.runner_id, "ws-upgrade-runner-b");
+      assert.equal(grpResB.worker_chat_id?.length, 256);
+      assert.ok(grpResB.worker_chat_id?.startsWith("ws-frame-chat-"));
+    });
+
+    await srv8.stop();
   } finally {
     for (const srv of servers) {
       try {

@@ -40,6 +40,7 @@ export {
   submitResult,
   sweepExpiredLeases,
   type ResolvedMuse,
+  type SubmitResultMeta,
 } from "./queue.js";
 
 export { beginRelayShutdown, mountRelayRoutes } from "./routes.js";
@@ -50,6 +51,7 @@ export {
   compareSemver,
   isValidFilePath,
   isVersionAlreadySatisfied,
+  normalizeResultMetaValue,
   parseReferenceFilePathsByRecipient,
   prependReplyQuote,
   validateParams,

@@ -138,6 +138,8 @@ interface RelayResultDbRow {
   status: string;
   output: string;
   error: string | null;
+  worker_chat_id: string | null;
+  runner_id: string | null;
   created_at: string;
 }
 
@@ -161,6 +163,8 @@ function mapRelayResult(row: RelayResultDbRow) {
     status: row.status,
     output: parseJsonObject(row.output),
     error: row.error,
+    worker_chat_id: row.worker_chat_id ?? null,
+    runner_id: row.runner_id ?? null,
     created_at: row.created_at,
   };
 }
@@ -173,7 +177,7 @@ function fetchResultsByMessageIds(
   const placeholders = messageIds.map(() => "?").join(",");
   const rows = db
     .prepare(
-      `SELECT message_id, status, output, error, created_at
+      `SELECT message_id, status, output, error, worker_chat_id, runner_id, created_at
        FROM relay_results
        WHERE message_id IN (${placeholders})`,
     )
@@ -966,7 +970,7 @@ export function mountOwnerApi(app: Express): void {
 
         const rawResults = db
           .prepare(
-            `SELECT message_id, status, output, error, created_at
+            `SELECT message_id, status, output, error, worker_chat_id, runner_id, created_at
              FROM relay_results
              WHERE message_id IN (${placeholders})`,
           )
