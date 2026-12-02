@@ -2,7 +2,7 @@ import { useState } from "react";
 import { createMuse, randomHex, rotateMuseToken, sha256Hex } from "../../lib/api";
 import { getConfig } from "../../lib/config";
 import { useLang } from "../../lib/i18n";
-import { buildInstructions } from "../../lib/instructions";
+import { buildInstructions, buildVerificationPrompt } from "../../lib/instructions";
 import { newUuid } from "../../lib/uuid";
 import type { Muse } from "../../types";
 import { CapsPicker, type MuseCaps } from "../common/CapsPicker";
@@ -10,7 +10,7 @@ import { CopyIcon, DownloadIcon, KeyIcon } from "../common/Icons";
 import { TokenPanel } from "../common/TokenPanel";
 import { copyText, ErrorMsg, Modal, toast } from "../common/ui";
 
-type WizardStep = 1 | 2;
+type WizardStep = 1 | 2 | 3;
 
 function slugifyMuseName(name: string): string {
   const ascii = name
@@ -25,12 +25,12 @@ function slugifyMuseName(name: string): string {
   return slug || "muse";
 }
 
-function downloadInstructionsFile(name: string, content: string): void {
+function downloadMarkdownFile(filename: string, content: string): void {
   const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `muse-relay-instruct-${slugifyMuseName(name)}.md`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -38,10 +38,11 @@ function downloadInstructionsFile(name: string, content: string): void {
 }
 
 /**
- * 2-step Add Muse onboarding wizard (also supports reopening directly at Step 2
- * for an existing unclaimed Muse):
+ * 3-step Add Muse onboarding wizard (also supports reopening directly at Step 2
+ * for an existing unclaimed Muse, with Step 3 as the post-setup verification prompt):
  *   1. Muse identity & capabilities -> Create
  *   2. Canonical v2.0.0 onboarding instructions (Copy + Download .md) & RELAY_TOKEN
+ *   3. Post-setup verification prompt checklist (Copy + Download .md)
  */
 export function AddMuseWizard(props: {
   ownerEmail: string;
@@ -69,6 +70,7 @@ export function AddMuseWizard(props: {
     recipient: string;
     token: string | null;
     instructions: string;
+    verificationPrompt: string;
   } | null>(() =>
     existingMuse
       ? {
@@ -76,6 +78,11 @@ export function AddMuseWizard(props: {
           recipient: existingMuse.recipient,
           token: null,
           instructions: buildInstructions({
+            name: existingMuse.name,
+            recipient: existingMuse.recipient,
+            patchPublicKey: cfg.patchPublicKey,
+          }),
+          verificationPrompt: buildVerificationPrompt({
             name: existingMuse.name,
             recipient: existingMuse.recipient,
             patchPublicKey: cfg.patchPublicKey,
@@ -109,6 +116,7 @@ export function AddMuseWizard(props: {
         setError(t("mm.rotateErr", { err }));
         return;
       }
+      const patchPublicKey = getConfig().patchPublicKey;
       setResult((prev) =>
         prev
           ? { ...prev, token: newToken }
@@ -119,7 +127,12 @@ export function AddMuseWizard(props: {
               instructions: buildInstructions({
                 name: existingMuse.name,
                 recipient: existingMuse.recipient,
-                patchPublicKey: getConfig().patchPublicKey,
+                patchPublicKey,
+              }),
+              verificationPrompt: buildVerificationPrompt({
+                name: existingMuse.name,
+                recipient: existingMuse.recipient,
+                patchPublicKey,
               }),
             },
       );
@@ -162,12 +175,18 @@ export function AddMuseWizard(props: {
         recipient,
         patchPublicKey,
       });
+      const verificationPrompt = buildVerificationPrompt({
+        name: trimmedName,
+        recipient,
+        patchPublicKey,
+      });
 
       setResult({
         name: trimmedName,
         recipient,
         token,
         instructions,
+        verificationPrompt,
       });
       setStep(2);
       props.onCreated({
@@ -188,15 +207,15 @@ export function AddMuseWizard(props: {
     }
   }
 
-  const totalSteps = isReopen ? 1 : 2;
-  const displayStep = isReopen ? 1 : step;
+  const totalSteps = isReopen ? 2 : 3;
+  const displayStep = isReopen ? step - 1 : step;
 
   return (
     <Modal
       open
       onClose={props.onClose}
-      // Step 2 holds a one-time token: Escape / backdrop click must not lose it
-      dismissable={step !== 2}
+      // Steps 2 & 3 preserve the one-time token in state: Escape / backdrop click must not lose it
+      dismissable={step === 1}
       labelledBy="wiz-title"
       wide
     >
@@ -269,8 +288,8 @@ export function AddMuseWizard(props: {
                 type="button"
                 className="btn-ghost btn-sm"
                 onClick={() => {
-                  downloadInstructionsFile(
-                    result?.name ?? name,
+                  downloadMarkdownFile(
+                    `muse-relay-instruct-${slugifyMuseName(result?.name ?? name)}.md`,
                     result?.instructions ?? "",
                   );
                   toast(t("wiz.downloadedContract"));
@@ -308,6 +327,59 @@ export function AddMuseWizard(props: {
             )}
           </div>
           <div className="actions">
+            <button type="button" className="btn" onClick={() => setStep(3)}>
+              {t("wiz.nextVerify")}
+            </button>
+            <button type="button" className="btn-ghost" onClick={props.onClose}>
+              {t("wiz.doneClose")}
+            </button>
+          </div>
+        </>
+      )}
+
+      {step === 3 && (
+        <>
+          <p className="lead">{t("wiz.leadVerify")}</p>
+          <div className="wiz-contract-head">
+            <label htmlFor="w-verify">{t("wiz.verifyLabel")}</label>
+            <div className="wiz-contract-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() =>
+                  void copyText(result?.verificationPrompt ?? "", t("wiz.copiedVerify"))
+                }
+              >
+                <CopyIcon size={13} />
+                <span>{t("wiz.copyVerify")}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={() => {
+                  downloadMarkdownFile(
+                    `muse-relay-verify-${slugifyMuseName(result?.name ?? name)}.md`,
+                    result?.verificationPrompt ?? "",
+                  );
+                  toast(t("wiz.downloadedVerify"));
+                }}
+              >
+                <DownloadIcon size={13} />
+                <span>{t("wiz.downloadVerify")}</span>
+              </button>
+            </div>
+          </div>
+          <textarea
+            id="w-verify"
+            className="contract"
+            readOnly
+            rows={18}
+            value={result?.verificationPrompt ?? ""}
+          />
+          <div className="actions">
+            <button type="button" className="btn-ghost" onClick={() => setStep(2)}>
+              {t("wiz.backStep")}
+            </button>
             <button type="button" className="btn" onClick={props.onClose}>
               {t("wiz.doneClose")}
             </button>

@@ -98,6 +98,7 @@ BƯỚC 3 — PHÍA AGENT TỰ DỰNG (CONNECTOR, HOOK, WATCHDOG, BURST & STAY-O
   + Chống wake lặp: mỗi message/patch chỉ đánh thức tối đa 1 lần / 120 giây (ghi last_wake_* trong thư mục state hook); khi nhận dồn dập, chặn wake thêm 60 giây sau mỗi lần wake (last_wake_any.txt).
   + Watchdog im lặng (hook poll 120s, dùng chung cơ chế rename nguyên tử): KHÔNG đánh thức định kỳ khi rảnh; chỉ đánh thức worker khi inbox tồn việc quá 240s, file .processing quá claim_expires_at (nhặt để đi đường claim lại), có patch chờ, hoặc WS heartbeat quá 180s cũ (để khởi động lại WS listener và kiểm tra heartbeat). Worker chỉ làm mới theo job hoặc khi rảnh, không theo heartbeat.
   + Prompt đánh thức của hook giữ dạng checklist ngắn; quy tắc chi tiết nằm trong instruction của chat worker để tiết kiệm thời gian nạp ngữ cảnh mỗi lần dậy (worker chỉ đọc lại tài liệu đầy đủ khi chưa chắc luật).
+  + Trong lúc dựng và chạy thử, giữ tất cả hook/lịch tự động ở trạng thái tắt (disabled) để tránh tự kích hoạt hoặc claim nhầm khi chưa hoàn thiện; chỉ bật chạy chính thức sau khi toàn bộ BƯỚC 9 đạt.
   + Chỉ khi submit thành công, hoặc nhận ack xác nhận result đã tồn tại với cùng payload, agent mới xóa .processing và sidecar (cùng file tạm). Nếu lỗi mạng hoặc mất ack, agent giữ .processing để retry đúng payload cũ, không thả file lại thành .json cho consumer khác xử lý từ đầu.
 - Gộp burst theo action (cùng thread):
   + Khi worker dậy: acquire hết toàn bộ tin .json cùng thread hiện có trong inbox, chờ thêm 10 giây quét lại để bắt tin đến muộn, rồi xử lý cả chùm trong MỘT lượt nhưng tách theo action:
@@ -105,7 +106,7 @@ BƯỚC 3 — PHÍA AGENT TỰ DỰNG (CONNECTOR, HOOK, WATCHDOG, BURST & STAY-O
     * NGOẠI LỆ — tin action = "chat" tạo tài nguyên: các tin có params.resource_type là image/video/document/archive, hoặc params.output_format khác "auto", hoặc resource_type = "auto" nhưng prompt yêu cầu tạo file/tài nguyên — KHÔNG được gộp và KHÔNG được trả emoji; xử lý RIÊNG và submit RIÊNG đầy đủ kèm file (nếu nghi ngờ thì xử lý riêng).
     * Tin action = "image" / "video" / "command": mỗi tin xử lý RIÊNG và submit RIÊNG đúng message_id + claim_id của tin đó cùng tài nguyên đầu ra tương ứng. Không gộp khác action, không gộp khác thread.
 - Stay-on (worker trực thêm 10 phút sau mỗi chùm):
-  + Sau khi xử lý xong một chùm, worker không thoát ngay mà trực thêm 10 phút (600 giây) tính từ tin cuối cùng (quét inbox + claim-save mỗi ~60s, chạm nhịp tim work/worker-alive.txt mỗi lượt và mỗi khi bắt đầu bước dài như render/upload).
+  + Sau khi xử lý xong một chùm, worker không thoát ngay mà trực thêm 10 phút (600 giây) tính từ tin cuối cùng (quét inbox + claim-save mỗi ~60s, chạm nhịp tim work/worker-alive.txt mỗi lượt và mỗi khi bắt đầu bước dài như render/upload; nếu lúc bắt đầu chờ đã có sẵn file .processing thì script chờ phải báo NEW ngay).
   + Có việc mới thì xử lý thành chùm mới theo quy tắc gộp ở trên rồi trực tiếp lượt 600s mới; hết 10 phút im lặng thì báo cáo rồi thoát (không xóa nhịp tim).
   + Hook claim: khi nhịp tim worker còn tươi (< 90s), bỏ qua wake để nhường worker đang trực (vẫn chạy claim-save kéo tin vào inbox; lỗi 401 không bị chặn). Nếu lượt chạy bị cắt giữa chừng thì hook claim/watchdog gọi worker mới như cũ.
   + Theo dõi runner: worker tạo UUID mới cho X-Runner-Id mỗi lần dậy (lưu đè work/runner-id.txt) để mọi submit_result trong cùng lượt stay-on mang cùng X-Runner-Id và X-Worker-Chat-Id của chat worker.
@@ -232,5 +233,57 @@ BƯỚC 9 — KIỂM TRA CHẤP NHẬN SAU KHI DỰNG XONG
    - Hai consumer cùng chạm một inbox <message_id>.json -> chỉ một consumer rename nguyên tử sang <message_id>.processing.json và xử lý, consumer còn lại bỏ qua; watchdog không xử lý file .processing còn trong claim_expires_at.
    - Tin về qua WS được hook claim phát hiện trong 1 chu kỳ poll (nhờ quét inbox local), không phải chờ watchdog; tin chat đơn giản kẹt quá 60s (hoặc .processing quá 240s) đánh thức đường tắt chat chính mà không phá batch đang chạy.
    - Gộp burst theo action: chùm chat thuần cùng thread chỉ 1 wake/1 lượt worker (tin mới nhất nhận câu đầy đủ, tin cũ nhận emoji ngẫu nhiên); chùm khác action [chat, image, video] hoặc chat có tạo tài nguyên xử lý và submit riêng đầy đủ từng tin; stay-on trực thêm 10 phút sau tin cuối (hook claim nhường wake khi nhịp tim còn tươi < 90s); mọi submit_result gửi kèm X-Worker-Chat-Id và X-Runner-Id.
-7. Nhắn lại owner là đã sẵn sàng; owner có thể thử khi muốn. Không tự gửi file thử trên tin đầu tiên.`;
+7. Sau khi toàn bộ kiểm tra ở trên đạt, bật chính thức listener WS và các hook/lịch tự động, tạo snapshot baseline "4-2.0.0", rồi nhắn lại owner là đã sẵn sàng; owner có thể thử khi muốn. Không tự gửi file thử trên tin đầu tiên.`;
+}
+
+// Owner-facing verification prompt checklist pasted into the new agent's chat
+// after setup completes so the agent audits its own implementation with concrete evidence.
+export function buildVerificationPrompt(opts: {
+  name: string;
+  recipient: string;
+  patchPublicKey?: string | null;
+}): string {
+  const cfg = getConfig();
+  const baseUrl = cfg.publicBaseUrl.replace(/\/+$/, "");
+  const parsedUrl = new URL(baseUrl);
+  const gatewayHost = parsedUrl.host;
+  const wsProto = parsedUrl.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${wsProto}//${gatewayHost}/functions/v1/ws`;
+  const patchPublicKey =
+    (opts.patchPublicKey ?? cfg.patchPublicKey)?.trim() || "(kiểm tra theo key đã cấu hình ở Bước 1)";
+
+  return `CHECKLIST KIỂM TRA SAU TRIỂN KHAI — ${opts.name} (bắt buộc chạy đủ, báo PASS/FAIL kèm bằng chứng từng mục; có FAIL thì dừng, chưa bật hook/lịch chạy chính thức)
+
+Thông số đối chiếu:
+- RELAY_BASE_URL: ${baseUrl}
+- RELAY_WS_URL: ${wsUrl}
+- Gateway host duy nhất: ${gatewayHost}
+- recipient: ${opts.recipient}
+- PATCH_PUBLIC_KEY: ${patchPublicKey}
+
+Checklist nghiệm thu:
+[ ] State = 2.0.0/4/4; fingerprint SHA-256 của 32 byte thô PATCH_PUBLIC_KEY khớp; snapshot baseline 4-2.0.0 tồn tại; RELAY_TOKEN chỉ nằm trong Secure Vault qua custom connector (không plaintext ở file/log/env/memory).
+[ ] Không token: claim_message và WS -> 401. Có token (kèm User-Agent: AgentRelayGateway/2.0.0, tắt redirect): WS nhận welcome đúng recipient.
+[ ] Owner xác nhận hàng đợi trống -> claim_message trả {"message":null} (kèm X-Relay-Version & X-Patch-Seq đọc từ state).
+[ ] Upload thiếu X-Message-Id/X-Claim-Id -> 400 (và upload trùng SHA-256 trả 200 deduplicated: true với gw_path cũ).
+[ ] version và usage trả đúng schema bằng code (8 trường cho usage) và KHÔNG tạo lượt worker mới.
+[ ] Patch sai chữ ký -> failed (invalid_signature), không đổi file; version_seq <= LAST_SEEN_PATCH_SEQ -> bị từ chối.
+[ ] Hai consumer cùng inbox: chỉ một rename thành công (.json -> .processing.json) và xử lý; submit thành công thì file .processing và sidecar .meta.json được dọn.
+[ ] Giả lập mất ack: retry đúng payload cũ chỉ tạo 1 result; retry payload khác bị chặn (409 result_already_exists), giữ held, không ghi đè.
+[ ] Tin về qua WS (message_available / patch_available, không tự claim) được hook claim phát hiện trong 1 chu kỳ poll (nhờ quét inbox local).
+[ ] Cùng một tin không bị wake quá 1 lần/120 giây (và burst chặn wake lặp 60 giây).
+[ ] Burst chat thuần: 3 tin chat cùng thread trong ~10 giây -> 1 wake, 1 lượt worker, 3 submit (câu đầy đủ ở tin mới nhất, emoji ngẫu nhiên trong {✅, 👍, 👌, 🙏, ✨, 😊} ở 2 tin cũ).
+[ ] Burst khác action [chat, image, video] cùng thread -> 3 submit riêng đúng uuid từng tin, không câu gộp chung.
+[ ] Burst có chat tạo tài nguyên [chat thuần, chat tạo file, chat thuần] cùng thread -> tin tạo file xử lý và submit riêng đầy đủ kèm gw://, 2 tin chat thuần gộp (mới nhất câu đầy đủ, cũ emoji).
+[ ] Stay-on: gửi 1 tin, đợi trả lời, 3 phút sau gửi tiếp -> tin thứ hai xong trong ~1 phút, không có wake mới, nhịp tim còn tươi (< 90s), và mọi submit_result gửi kèm X-Worker-Chat-Id + X-Runner-Id (hai tin cùng lượt có X-Runner-Id giống nhau để owner kiểm tra trong Verbose trên dashboard).
+[ ] Cứu tin kẹt: .processing có sẵn lúc bắt đầu chờ được script chờ báo NEW ngay; .processing quá 240 giây được wake lại; tin chat đơn giản trong inbox quá 60 giây chưa ai nhận được đường tắt chat chính cứu (không áp cho image/video/command, không phá batch đang chạy).
+[ ] Inbox bị gắn cờ an toàn -> submit failed safety_check_failed chỉ từ sidecar, không đọc nội dung bị gắn cờ.
+[ ] Luật nhóm: chỉ @mention trong output.text mới điều khiển tuyến (@ trong notes/code/email/trích dẫn không tính), tối đa 1 @Tên, cấm @all, không @ thì dừng cho owner; group.history chỉ là ngữ cảnh.
+[ ] Yêu cầu ngoài phạm vi -> failed out_of_scope; file tạm local bị xóa sau submit thành công; toàn bộ giao tiếp chỉ dùng ${gatewayHost} (không dùng lưu trữ bên thứ ba, không tạo link public).
+
+Báo cáo cuối mỗi giai đoạn / sau khi chạy xong:
+- Đã làm gì.
+- Từng mục checklist PASS/FAIL kèm bằng chứng cụ thể (thời điểm, message_id, tên file/hook hoặc state thực tế).
+- State hiện tại và danh sách hook/lịch đang bật/tắt.
+- Điểm đang dừng chờ owner xác nhận.`;
 }
