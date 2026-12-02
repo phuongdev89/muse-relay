@@ -2253,6 +2253,157 @@ async function main(): Promise<void> {
       assert.ok(skipStatuses.every((s) => s.status === "applied"));
     });
 
+    await test("6b. Patch overview & claim_patch reconcile pending/failed rows once Muse relay_version satisfies target", async () => {
+      // Muse A: queued at 1.0.0 for existing 1.1.0..1.3.0, upgrades out-of-band via claim_message -> overview marks skipped without claim_patch
+      const oobMuse = await seedMuse("OobVersionMuse");
+      await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": oobMuse.token,
+          "x-relay-version": "1.0.0",
+          "x-patch-seq": "0",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      await httpJson(`${srv1.baseUrl}/api/patches/sync`, {
+        method: "POST",
+        headers: ownerHeaders(),
+      });
+
+      // Verify pending before version bump
+      const ovBefore = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert.equal(ovBefore.status, 200);
+      const runsBefore = (ovBefore.body as { runs: Array<{ recipient: string; status: string }> }).runs
+        .filter((r) => r.recipient === oobMuse.recipient);
+      assert.equal(runsBefore.length, 3);
+      assert.ok(runsBefore.every((r) => r.status === "pending"));
+
+      // OOB upgrade reported via claim_message X-Relay-Version: 1.3.0 (never calls claim_patch)
+      await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": oobMuse.token,
+          "x-relay-version": "1.3.0",
+          "x-patch-seq": "3",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      const ovAfter = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert.equal(ovAfter.status, 200);
+      const runsAfter = (ovAfter.body as { runs: Array<{ recipient: string; status: string }> }).runs
+        .filter((r) => r.recipient === oobMuse.recipient);
+      assert.equal(runsAfter.length, 3);
+      assert.ok(runsAfter.every((r) => r.status === "skipped"), `Expected skipped runs, got ${JSON.stringify(runsAfter)}`);
+
+      // Muse B: failed #1 (1.1.0), manually upgraded to 1.1.0 -> #1 must not block #2 (1.2.0),
+      // and /version report of 1.3.0 reconciles #3 (1.3.0) without claim_patch; X-Relay-Version on claim_patch also auto-skips.
+      const unblockedMuse = await seedMuse("FailedThenUpgradedMuse");
+      await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": unblockedMuse.token,
+          "x-relay-version": "1.0.0",
+          "x-patch-seq": "0",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      await httpJson(`${srv1.baseUrl}/api/patches/sync`, {
+        method: "POST",
+        headers: ownerHeaders(),
+      });
+      const cpFail1 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": unblockedMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const pFail1 = (cpFail1.body as { patch: { id: string; claim_id: string; semver: string } | null }).patch;
+      assert.ok(pFail1 && pFail1.semver === "1.1.0");
+      await httpJson(`${srv1.baseUrl}/functions/v1/submit_patch_result`, {
+        method: "POST",
+        headers: { "x-relay-token": unblockedMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          patch_id: pFail1.id,
+          claim_id: pFail1.claim_id,
+          status: "failed",
+          error: "simulated_fail_before_oob",
+        }),
+      });
+      // Report 1.1.0 via /version command -> satisfies #1 (1.1.0) so #2 (1.2.0) is unblocked
+      const verCmd = await httpJson(`${srv1.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders(),
+        body: JSON.stringify({
+          recipient: unblockedMuse.recipient,
+          action: "command",
+          params: { command: "version" },
+        }),
+      });
+      assert.equal(verCmd.status, 201);
+      const clVer = await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "x-relay-token": unblockedMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const verMsg = (clVer.body as { message: { id: string; claim_id: string } }).message;
+      await httpJson(`${srv1.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "x-relay-token": unblockedMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message_id: verMsg.id,
+          claim_id: verMsg.claim_id,
+          status: "done",
+          output: {
+            file_paths: [],
+            notes: null,
+            text: JSON.stringify({ command: "version", semver: "1.2.0", patch_seq: 2 }),
+          },
+        }),
+      });
+      // Without calling claim_patch, #1 (failed->skipped) and #2 (pending->skipped) are now skipped, while #3 (1.3.0) remains pending
+      const ovMid = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      const runsMid = (ovMid.body as { runs: Array<{ recipient: string; migration_seq: number; status: string }> }).runs
+        .filter((r) => r.recipient === unblockedMuse.recipient)
+        .sort((a, b) => a.migration_seq - b.migration_seq);
+      assert.deepEqual(
+        runsMid.map((r) => [r.migration_seq, r.status]),
+        [[1, "skipped"], [2, "skipped"], [3, "pending"]],
+      );
+
+      // Now claim_patch with X-Relay-Version: 1.3.0 is NOT blocked by #1 and auto-skips #3!
+      const cpAfterUnblock = await httpJson(`${srv1.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": unblockedMuse.token,
+          "x-relay-version": "1.3.0",
+          "x-patch-seq": "3",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      assert.equal(cpAfterUnblock.status, 200);
+      assert.deepEqual(cpAfterUnblock.body, { patch: null });
+
+      const ovUnblocked = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      const runsUnblocked = (ovUnblocked.body as { runs: Array<{ recipient: string; status: string }> }).runs
+        .filter((r) => r.recipient === unblockedMuse.recipient);
+      assert.equal(runsUnblocked.length, 3);
+      assert.ok(
+        runsUnblocked.every((r) => r.status === "skipped"),
+        `Expected all skipped for unblockedMuse, got ${JSON.stringify(runsUnblocked)}`,
+      );
+    });
+
     // =========================================================================
     // 7. /v1 OpenAI Gateway & Instant Event Bus Wake
     // =========================================================================

@@ -25,6 +25,7 @@ import {
   truncateUtterance,
   type GroupMemberLike,
 } from "./groups.js";
+import { reconcileSatisfiedPendingPatchesForMuse } from "./patches.js";
 import {
   normalizeResultMetaValue,
   parseReferenceFilePathsByRecipient,
@@ -180,6 +181,14 @@ export function recordClaimHeartbeat(
       ...args,
     );
     lastHeartbeatWriteMs.set(muse.id, nowMs);
+
+    if (versionChanged && headerVersion !== null) {
+      reconcileSatisfiedPendingPatchesForMuse(
+        muse.recipient,
+        headerVersion,
+        muse.ownerId,
+      );
+    }
   } catch (err) {
     console.error("[relay] heartbeat update failed:", err);
   }
@@ -655,6 +664,7 @@ export async function submitResult(
     ).run(result.status, nowIso, result.message_id, result.claim_id);
 
     // Best-effort telemetry update on relay_muses.
+    let reportedVersion: string | null = null;
     try {
       const msgParams = safeJsonParseObject(message.params) ?? {};
       const sets = ["last_result_at = ?"];
@@ -683,8 +693,9 @@ export async function submitResult(
               typeof verRaw === "string" &&
               /^[0-9A-Za-z._+-]{1,64}$/.test(verRaw.trim())
             ) {
+              reportedVersion = verRaw.trim();
               sets.push("relay_version = ?");
-              args.push(verRaw.trim());
+              args.push(reportedVersion);
             }
             const seqRaw = parsed["patch_seq"];
             if (
@@ -743,12 +754,25 @@ export async function submitResult(
       idempotentReplay: false,
       messageAction: message.action,
       messageOwnerId: message.owner_id,
+      reportedVersion,
     };
   });
 
   const outcome = tx.immediate();
   if (outcome.status !== 200 || outcome.idempotentReplay) {
     return { status: outcome.status, body: outcome.body };
+  }
+
+  if (outcome.reportedVersion) {
+    try {
+      reconcileSatisfiedPendingPatchesForMuse(
+        muse.recipient,
+        outcome.reportedVersion,
+        outcome.messageOwnerId,
+      );
+    } catch {
+      // Best-effort reconciliation; never fail submit_result.
+    }
   }
 
   relayEvents.emitMessageResult(result.message_id);

@@ -752,7 +752,9 @@ export function isVersionAlreadySatisfied(
   currentRelayVersion: string | null | undefined,
 ): boolean {
   const rawVer =
-    typeof currentRelayVersion === "string" ? currentRelayVersion.trim() : "";
+    typeof currentRelayVersion === "string"
+      ? currentRelayVersion.trim().replace(/^v(?=\d)/i, "")
+      : "";
   if (!rawVer || !SEMVER_RE.test(rawVer)) return false;
 
   if (direction === "upgrade") {

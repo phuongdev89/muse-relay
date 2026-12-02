@@ -761,6 +761,7 @@ export function mountRelayRoutes(app: Express): void {
     }
 
     try {
+      const claimHeaders = parseClaimHeaders(req.headers);
       const parsedBody = parseJsonBody(req);
       const waitSeconds = parsedBody.ok ? parseWaitSeconds(parsedBody.value) : 0;
 
@@ -768,7 +769,7 @@ export function mountRelayRoutes(app: Express): void {
         res,
         waitSeconds,
         () => {
-          const result = claimPatch(muse);
+          const result = claimPatch(muse, claimHeaders);
           return {
             hit:
               result.body["patch"] !== null &&

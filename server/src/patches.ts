@@ -15,6 +15,7 @@ import { relayEvents } from "./events.js";
 import {
   canonicalManifest,
   isVersionAlreadySatisfied,
+  markPendingPatchSkipped,
   type PatchDirection,
 } from "./relay/index.js";
 
@@ -497,28 +498,49 @@ function loadOwnerFleetPatchState(ownerId: string): {
 
 const markPendingPatchSkippedTx = db.transaction(
   (patchId: string, ownerId: string, relayVersion: string, nowIso: string) => {
-    const upd = db
-      .prepare(
-        "UPDATE relay_patches SET status = 'applied', completed_at = ? WHERE id = ? AND status = 'pending'",
-      )
-      .run(nowIso, patchId);
-    if (upd.changes === 0) return;
+    markPendingPatchSkipped(patchId, ownerId, relayVersion, nowIso);
+  },
+);
 
-    db.prepare(
-      `INSERT OR IGNORE INTO relay_patch_results
-         (id, patch_id, owner_id, status, result, error, created_at)
-       VALUES (?, ?, ?, 'applied', ?, NULL, ?)`,
-    ).run(
-      randomUUID(),
-      patchId,
-      ownerId,
-      JSON.stringify({
-        skipped: true,
-        reason: "already_at_version",
-        semver: relayVersion,
-      }),
-      nowIso,
-    );
+/**
+ * Reconciles any `pending` `relay_patches` rows for setup-done Muses owned by
+ * `ownerId` whose `relay_muses.relay_version` already satisfies the patch.
+ */
+const reconcileOwnerSatisfiedPendingPatchesTx = db.transaction(
+  (ownerId: string, nowIso: string) => {
+    const rows = db
+      .prepare(
+        `SELECT rp.id, rp.owner_id, rp.direction, rp.semver, rp.target_semver,
+                rm.relay_version, rm.setup_done, rm.last_claim_at
+         FROM relay_patches rp
+         JOIN relay_muses rm
+           ON LOWER(rm.recipient) = LOWER(rp.recipient) AND rm.owner_id = rp.owner_id
+         WHERE rp.owner_id = ? AND rp.status = 'pending' AND rm.relay_version IS NOT NULL`,
+      )
+      .all(ownerId) as Array<{
+      id: string;
+      owner_id: string;
+      direction: PatchDirection;
+      semver: string;
+      target_semver: string | null;
+      relay_version: string;
+      setup_done: number;
+      last_claim_at: string | null;
+    }>;
+
+    for (const row of rows) {
+      if (!row.setup_done && !row.last_claim_at) continue;
+      if (
+        isVersionAlreadySatisfied(
+          row.direction,
+          row.semver,
+          row.target_semver,
+          row.relay_version,
+        )
+      ) {
+        markPendingPatchSkipped(row.id, row.owner_id, row.relay_version, nowIso);
+      }
+    }
   },
 );
 
@@ -692,7 +714,7 @@ async function runSyncMigrationsForOwner(
     const musePatches = patchesByRecipient.get(rec) ?? [];
     let maxVersionSeq = currentMuseMaxVersionSeq(muse, musePatches);
     const activeOrAppliedMigrations = new Set<string>();
-    const pendingPatchesByMigration = new Map<string, PatchRow>();
+    const pendingPatchesByMigration = new Map<string, PatchRow[]>();
     const failedMigrations = new Map<
       string,
       { patch: PatchRow; error: string | null }
@@ -703,10 +725,12 @@ async function runSyncMigrationsForOwner(
       if (p.status === "applied" || p.status === "processing") {
         activeOrAppliedMigrations.add(p.migration_id);
       } else if (p.status === "pending") {
+        const list = pendingPatchesByMigration.get(p.migration_id) ?? [];
+        list.push(p);
+        pendingPatchesByMigration.set(p.migration_id, list);
         const expMs = Date.parse(p.expires_at);
         if (!Number.isFinite(expMs) || expMs > nowMs) {
           activeOrAppliedMigrations.add(p.migration_id);
-          pendingPatchesByMigration.set(p.migration_id, p);
         }
       } else if (p.status === "failed") {
         const resErr = state.resultsByPatchId.get(p.id)?.error ?? null;
@@ -721,14 +745,16 @@ async function runSyncMigrationsForOwner(
     let recordedVersionSkip = false;
     for (const mig of state.migrations) {
       if (isMigrationSatisfiedByMuseVersion(muse, mig)) {
-        const stalePending = pendingPatchesByMigration.get(mig.id);
-        if (stalePending && muse.relay_version) {
-          markPendingPatchSkippedTx(
-            stalePending.id,
-            ownerId,
-            muse.relay_version,
-            nowIso,
-          );
+        const stalePendings = pendingPatchesByMigration.get(mig.id) ?? [];
+        if (muse.relay_version) {
+          for (const stalePending of stalePendings) {
+            markPendingPatchSkippedTx(
+              stalePending.id,
+              ownerId,
+              muse.relay_version,
+              nowIso,
+            );
+          }
         }
         if (!activeOrAppliedMigrations.has(mig.id) && !recordedVersionSkip) {
           summary.skippedAtVersion.push(muse.name);
@@ -848,8 +874,8 @@ function buildMigrationOverviewResponse(
     const wasSkippedResult =
       p.status === "applied" &&
       Boolean(res?.result && res.result["skipped"] === true);
-    const nowSatisfiedAfterFailure =
-      p.status === "failed" &&
+    const nowSatisfied =
+      (p.status === "failed" || p.status === "pending") &&
       Boolean(mig && muse && isMigrationSatisfiedByMuseVersion(muse, mig));
     return {
       patch_id: p.id,
@@ -860,10 +886,10 @@ function buildMigrationOverviewResponse(
       semver: p.semver,
       direction: p.direction,
       status:
-        wasSkippedResult || nowSatisfiedAfterFailure
+        wasSkippedResult || nowSatisfied
           ? ("skipped" as const)
           : p.status,
-      error: nowSatisfiedAfterFailure ? null : (res?.error ?? null),
+      error: nowSatisfied ? null : (res?.error ?? null),
       expires_at: p.expires_at,
       claimed_at: p.claimed_at,
       completed_at: p.completed_at,
@@ -934,6 +960,7 @@ export function mountPatches(app: Express): void {
         return;
       }
 
+      reconcileOwnerSatisfiedPendingPatchesTx(ownerId, new Date().toISOString());
       const state = loadOwnerFleetPatchState(ownerId);
       res.json(buildMigrationOverviewResponse(state, loadSigningKey()));
     },

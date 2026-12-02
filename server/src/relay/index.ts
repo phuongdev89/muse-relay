@@ -24,6 +24,8 @@ export {
 export {
   claimPatch,
   listPendingPatchIdsForRecipient,
+  markPendingPatchSkipped,
+  reconcileSatisfiedPendingPatchesForMuse,
   resolvePatchMuse,
   submitPatchResult,
   type ResolvedPatchMuse,

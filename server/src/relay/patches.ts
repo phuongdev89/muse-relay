@@ -82,6 +82,105 @@ export function resolvePatchMuse(headers: {
   };
 }
 
+/**
+ * Transitions a `pending` `relay_patches` row to `applied` with an
+ * `already_at_version` skip result inside the active transaction/caller.
+ */
+export function markPendingPatchSkipped(
+  patchId: string,
+  ownerId: string,
+  relayVersion: string,
+  nowIso: string = new Date().toISOString(),
+): boolean {
+  const upd = db
+    .prepare(
+      `UPDATE relay_patches
+       SET status = 'applied', completed_at = ?
+       WHERE id = ? AND status = 'pending'`,
+    )
+    .run(nowIso, patchId);
+  if (upd.changes === 0) return false;
+
+  db.prepare(
+    `INSERT OR IGNORE INTO relay_patch_results
+       (id, patch_id, owner_id, status, result, error, created_at)
+     VALUES (?, ?, ?, 'applied', ?, NULL, ?)`,
+  ).run(
+    randomUUID(),
+    patchId,
+    ownerId,
+    JSON.stringify({
+      skipped: true,
+      reason: "already_at_version",
+      semver: relayVersion,
+    }),
+    nowIso,
+  );
+  return true;
+}
+
+/**
+ * Marks any `pending` `relay_patches` rows for `recipient` whose version target
+ * is already satisfied by `relayVersion` as `applied` (`skipped: true`).
+ */
+export function reconcileSatisfiedPendingPatchesForMuse(
+  recipient: string,
+  relayVersion: string | null | undefined,
+  ownerId?: string | null,
+): number {
+  const normRecipient = recipient.trim().toLowerCase();
+  const trimmedVersion =
+    typeof relayVersion === "string" ? relayVersion.trim() : "";
+  if (!normRecipient || !trimmedVersion) return 0;
+
+  const scopedOwner = ownerId?.trim() || getAllowedOwnerId();
+  const nowIso = new Date().toISOString();
+
+  const tx = db.transaction(() => {
+    const sql = scopedOwner
+      ? `SELECT id, owner_id, direction, semver, target_semver
+         FROM relay_patches
+         WHERE LOWER(recipient) = ? AND status = 'pending' AND owner_id = ?
+         ORDER BY version_seq ASC`
+      : `SELECT id, owner_id, direction, semver, target_semver
+         FROM relay_patches
+         WHERE LOWER(recipient) = ? AND status = 'pending'
+         ORDER BY version_seq ASC`;
+    const rows = (
+      scopedOwner
+        ? db.prepare(sql).all(normRecipient, scopedOwner)
+        : db.prepare(sql).all(normRecipient)
+    ) as Array<{
+      id: string;
+      owner_id: string;
+      direction: PatchDirection;
+      semver: string;
+      target_semver: string | null;
+    }>;
+
+    let skipped = 0;
+    for (const row of rows) {
+      if (
+        isVersionAlreadySatisfied(
+          row.direction,
+          row.semver,
+          row.target_semver,
+          trimmedVersion,
+        )
+      ) {
+        if (
+          markPendingPatchSkipped(row.id, row.owner_id, trimmedVersion, nowIso)
+        ) {
+          skipped += 1;
+        }
+      }
+    }
+    return skipped;
+  });
+
+  return tx.immediate();
+}
+
 function recordPatchFailureResult(
   patchId: string,
   ownerId: string,
@@ -151,7 +250,10 @@ export function listPendingPatchIdsForRecipient(recipient: string): string[] {
  * enforcing single-active-patch + migration blocking, validating manifest +
  * Ed25519 signature, and auto-skipping already-satisfied versions.
  */
-export function claimPatch(muse: ResolvedPatchMuse): {
+export function claimPatch(
+  muse: ResolvedPatchMuse,
+  claimHeaders?: { relayVersion: string | null; patchSeq: number | null },
+): {
   status: number;
   body: Record<string, unknown>;
 } {
@@ -160,6 +262,50 @@ export function claimPatch(muse: ResolvedPatchMuse): {
   const nowIso = new Date(nowMs).toISOString();
 
   const tx = db.transaction(() => {
+    // 0. Read fresh version telemetry inside the immediate tx and sync any
+    //    updated X-Relay-Version / X-Patch-Seq headers sent on claim_patch.
+    const freshRow = db
+      .prepare(
+        `SELECT relay_version, patch_seq
+         FROM relay_muses
+         WHERE id = ?
+         LIMIT 1`,
+      )
+      .get(muse.id) as
+      | { relay_version: string | null; patch_seq: number | null }
+      | undefined;
+
+    let currentRelayVersion =
+      typeof freshRow?.relay_version === "string"
+        ? freshRow.relay_version
+        : muse.relayVersion;
+    const currentPatchSeq =
+      typeof freshRow?.patch_seq === "number" && Number.isInteger(freshRow.patch_seq)
+        ? freshRow.patch_seq
+        : muse.patchSeq;
+
+    const headerVer = claimHeaders?.relayVersion ?? null;
+    const headerSeq = claimHeaders?.patchSeq ?? null;
+    const verChanged = headerVer !== null && headerVer !== currentRelayVersion;
+    const seqChanged = headerSeq !== null && headerSeq !== currentPatchSeq;
+    if (verChanged || seqChanged) {
+      const sets = ["version_checked_at = ?"];
+      const args: unknown[] = [nowIso];
+      if (verChanged) {
+        sets.push("relay_version = ?");
+        args.push(headerVer);
+        currentRelayVersion = headerVer;
+      }
+      if (seqChanged) {
+        sets.push("patch_seq = ?");
+        args.push(headerSeq);
+      }
+      args.push(muse.id);
+      db.prepare(`UPDATE relay_muses SET ${sets.join(", ")} WHERE id = ?`).run(
+        ...args,
+      );
+    }
+
     // 1. Sweep expired pending patches for this Muse.
     const pendingSql = allowedOwner
       ? `SELECT id, owner_id, expires_at FROM relay_patches WHERE LOWER(recipient) = ? AND status = 'pending' AND owner_id = ?`
@@ -237,12 +383,12 @@ export function claimPatch(muse: ResolvedPatchMuse): {
          FROM relay_patches
          WHERE LOWER(recipient) = ? AND status = 'pending' AND owner_id = ?
          ORDER BY CASE WHEN migration_seq IS NULL THEN 1 ELSE 0 END ASC, migration_seq ASC, version_seq ASC
-         LIMIT 5`
+         LIMIT 50`
       : `SELECT id, owner_id, recipient, version_seq, migration_id, migration_seq, semver, direction, target_patch_seq, target_semver, manifest, signature, artifact_path, artifact_sha256, attempts, expires_at
          FROM relay_patches
          WHERE LOWER(recipient) = ? AND status = 'pending'
          ORDER BY CASE WHEN migration_seq IS NULL THEN 1 ELSE 0 END ASC, migration_seq ASC, version_seq ASC
-         LIMIT 5`;
+         LIMIT 50`;
     const allCandidates = (
       allowedOwner
         ? db.prepare(candidateSql).all(muse.recipient, allowedOwner)
@@ -254,17 +400,24 @@ export function claimPatch(muse: ResolvedPatchMuse): {
       return !Number.isNaN(expMs) && expMs > nowMs;
     });
 
-    // 5. Check if an un-recovered failed migration sits earlier in the sequence.
+    // 5. Check if an un-recovered failed migration sits earlier in the sequence
+    //    (skipping failures whose target version is now satisfied by relay_version).
     let failedMigrationSeq: number | null = null;
     if (candidates.some((c) => typeof c.migration_seq === "number")) {
       const failedSql = allowedOwner
-        ? `SELECT migration_id, migration_seq FROM relay_patches WHERE LOWER(recipient) = ? AND status = 'failed' AND migration_seq IS NOT NULL AND owner_id = ? ORDER BY migration_seq ASC LIMIT 20`
-        : `SELECT migration_id, migration_seq FROM relay_patches WHERE LOWER(recipient) = ? AND status = 'failed' AND migration_seq IS NOT NULL ORDER BY migration_seq ASC LIMIT 20`;
+        ? `SELECT migration_id, migration_seq, direction, semver, target_semver FROM relay_patches WHERE LOWER(recipient) = ? AND status = 'failed' AND migration_seq IS NOT NULL AND owner_id = ? ORDER BY migration_seq ASC LIMIT 20`
+        : `SELECT migration_id, migration_seq, direction, semver, target_semver FROM relay_patches WHERE LOWER(recipient) = ? AND status = 'failed' AND migration_seq IS NOT NULL ORDER BY migration_seq ASC LIMIT 20`;
       const failedRows = (
         allowedOwner
           ? db.prepare(failedSql).all(muse.recipient, allowedOwner)
           : db.prepare(failedSql).all(muse.recipient)
-      ) as Array<{ migration_id: string | null; migration_seq: number | null }>;
+      ) as Array<{
+        migration_id: string | null;
+        migration_seq: number | null;
+        direction: PatchDirection;
+        semver: string;
+        target_semver: string | null;
+      }>;
 
       if (failedRows.length > 0) {
         const appliedSql = allowedOwner
@@ -283,7 +436,13 @@ export function claimPatch(muse: ResolvedPatchMuse): {
         for (const f of failedRows) {
           const mid = typeof f.migration_id === "string" ? f.migration_id : "";
           const mseq = typeof f.migration_seq === "number" ? f.migration_seq : null;
-          if (mseq !== null && (!mid || !appliedIds.has(mid))) {
+          const satisfiedByVersion = isVersionAlreadySatisfied(
+            f.direction,
+            f.semver,
+            f.target_semver,
+            currentRelayVersion,
+          );
+          if (mseq !== null && (!mid || !appliedIds.has(mid)) && !satisfiedByVersion) {
             failedMigrationSeq = mseq;
             break;
           }
@@ -292,20 +451,6 @@ export function claimPatch(muse: ResolvedPatchMuse): {
     }
 
     for (const candidate of candidates) {
-      if (
-        failedMigrationSeq !== null &&
-        typeof candidate.migration_seq === "number" &&
-        candidate.migration_seq > failedMigrationSeq
-      ) {
-        return {
-          status: 200,
-          body: {
-            patch: null,
-            blocked_by_migration_seq: failedMigrationSeq,
-          },
-        };
-      }
-
       let parsedManifestObj: unknown = null;
       let validManifestRecipient: string | null = null;
       let sigOk = false;
@@ -350,37 +495,35 @@ export function claimPatch(muse: ResolvedPatchMuse): {
       }
 
       if (
+        currentRelayVersion &&
         isVersionAlreadySatisfied(
           candidate.direction,
           candidate.semver,
           candidate.target_semver,
-          muse.relayVersion,
+          currentRelayVersion,
         )
       ) {
-        const upd = db
-          .prepare(
-            `UPDATE relay_patches
-             SET status = 'applied', completed_at = ?
-             WHERE id = ? AND status = 'pending'`,
-          )
-          .run(nowIso, candidate.id);
-        if (upd.changes > 0) {
-          db.prepare(
-            `INSERT OR IGNORE INTO relay_patch_results
-               (id, patch_id, owner_id, status, result, error)
-             VALUES (?, ?, ?, 'applied', ?, NULL)`,
-          ).run(
-            randomUUID(),
-            candidate.id,
-            candidate.owner_id,
-            JSON.stringify({
-              skipped: true,
-              reason: "already_at_version",
-              semver: muse.relayVersion,
-            }),
-          );
-        }
+        markPendingPatchSkipped(
+          candidate.id,
+          candidate.owner_id,
+          currentRelayVersion,
+          nowIso,
+        );
         continue;
+      }
+
+      if (
+        failedMigrationSeq !== null &&
+        typeof candidate.migration_seq === "number" &&
+        candidate.migration_seq > failedMigrationSeq
+      ) {
+        return {
+          status: 200,
+          body: {
+            patch: null,
+            blocked_by_migration_seq: failedMigrationSeq,
+          },
+        };
       }
 
       const claimId = randomUUID();
