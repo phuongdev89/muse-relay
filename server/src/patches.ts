@@ -15,7 +15,7 @@ import { relayEvents } from "./events.js";
 import {
   canonicalManifest,
   isVersionAlreadySatisfied,
-  markPendingPatchSkipped,
+  markSatisfiedPatchReconciled,
   type PatchDirection,
 } from "./relay/index.js";
 
@@ -496,30 +496,38 @@ function loadOwnerFleetPatchState(ownerId: string): {
   return { migrations, muses, patches, resultsByPatchId };
 }
 
-const markPendingPatchSkippedTx = db.transaction(
-  (patchId: string, ownerId: string, relayVersion: string, nowIso: string) => {
-    markPendingPatchSkipped(patchId, ownerId, relayVersion, nowIso);
+const markSatisfiedPatchReconciledTx = db.transaction(
+  (
+    patchId: string,
+    ownerId: string,
+    status: "pending" | "processing",
+    relayVersion: string,
+    nowIso: string,
+  ) => {
+    markSatisfiedPatchReconciled(patchId, ownerId, status, relayVersion, nowIso);
   },
 );
 
 /**
- * Reconciles any `pending` `relay_patches` rows for setup-done Muses owned by
- * `ownerId` whose `relay_muses.relay_version` already satisfies the patch.
+ * Reconciles any `pending` or `processing` `relay_patches` rows for setup-done
+ * Muses owned by `ownerId` whose `relay_muses.relay_version` already satisfies
+ * the patch.
  */
 const reconcileOwnerSatisfiedPendingPatchesTx = db.transaction(
   (ownerId: string, nowIso: string) => {
     const rows = db
       .prepare(
-        `SELECT rp.id, rp.owner_id, rp.direction, rp.semver, rp.target_semver,
+        `SELECT rp.id, rp.owner_id, rp.status, rp.direction, rp.semver, rp.target_semver,
                 rm.relay_version, rm.setup_done, rm.last_claim_at
          FROM relay_patches rp
          JOIN relay_muses rm
            ON LOWER(rm.recipient) = LOWER(rp.recipient) AND rm.owner_id = rp.owner_id
-         WHERE rp.owner_id = ? AND rp.status = 'pending' AND rm.relay_version IS NOT NULL`,
+         WHERE rp.owner_id = ? AND rp.status IN ('pending', 'processing') AND rm.relay_version IS NOT NULL`,
       )
       .all(ownerId) as Array<{
       id: string;
       owner_id: string;
+      status: "pending" | "processing";
       direction: PatchDirection;
       semver: string;
       target_semver: string | null;
@@ -538,7 +546,13 @@ const reconcileOwnerSatisfiedPendingPatchesTx = db.transaction(
           row.relay_version,
         )
       ) {
-        markPendingPatchSkipped(row.id, row.owner_id, row.relay_version, nowIso);
+        markSatisfiedPatchReconciled(
+          row.id,
+          row.owner_id,
+          row.status,
+          row.relay_version,
+          nowIso,
+        );
       }
     }
   },
@@ -714,7 +728,10 @@ async function runSyncMigrationsForOwner(
     const musePatches = patchesByRecipient.get(rec) ?? [];
     let maxVersionSeq = currentMuseMaxVersionSeq(muse, musePatches);
     const activeOrAppliedMigrations = new Set<string>();
-    const pendingPatchesByMigration = new Map<string, PatchRow[]>();
+    const activePatchesByMigration = new Map<
+      string,
+      Array<{ id: string; status: "pending" | "processing" }>
+    >();
     const failedMigrations = new Map<
       string,
       { patch: PatchRow; error: string | null }
@@ -722,12 +739,17 @@ async function runSyncMigrationsForOwner(
 
     for (const p of musePatches) {
       if (!p.migration_id) continue;
-      if (p.status === "applied" || p.status === "processing") {
+      if (p.status === "applied") {
         activeOrAppliedMigrations.add(p.migration_id);
+      } else if (p.status === "processing") {
+        activeOrAppliedMigrations.add(p.migration_id);
+        const list = activePatchesByMigration.get(p.migration_id) ?? [];
+        list.push({ id: p.id, status: "processing" });
+        activePatchesByMigration.set(p.migration_id, list);
       } else if (p.status === "pending") {
-        const list = pendingPatchesByMigration.get(p.migration_id) ?? [];
-        list.push(p);
-        pendingPatchesByMigration.set(p.migration_id, list);
+        const list = activePatchesByMigration.get(p.migration_id) ?? [];
+        list.push({ id: p.id, status: "pending" });
+        activePatchesByMigration.set(p.migration_id, list);
         const expMs = Date.parse(p.expires_at);
         if (!Number.isFinite(expMs) || expMs > nowMs) {
           activeOrAppliedMigrations.add(p.migration_id);
@@ -745,12 +767,13 @@ async function runSyncMigrationsForOwner(
     let recordedVersionSkip = false;
     for (const mig of state.migrations) {
       if (isMigrationSatisfiedByMuseVersion(muse, mig)) {
-        const stalePendings = pendingPatchesByMigration.get(mig.id) ?? [];
+        const staleActives = activePatchesByMigration.get(mig.id) ?? [];
         if (muse.relay_version) {
-          for (const stalePending of stalePendings) {
-            markPendingPatchSkippedTx(
-              stalePending.id,
+          for (const stale of staleActives) {
+            markSatisfiedPatchReconciledTx(
+              stale.id,
               ownerId,
+              stale.status,
               muse.relay_version,
               nowIso,
             );
@@ -874,9 +897,12 @@ function buildMigrationOverviewResponse(
     const wasSkippedResult =
       p.status === "applied" &&
       Boolean(res?.result && res.result["skipped"] === true);
-    const nowSatisfied =
-      (p.status === "failed" || p.status === "pending") &&
-      Boolean(mig && muse && isMigrationSatisfiedByMuseVersion(muse, mig));
+    const satisfiedByVersion = Boolean(
+      mig && muse && isMigrationSatisfiedByMuseVersion(muse, mig),
+    );
+    const nowSkipped =
+      (p.status === "failed" || p.status === "pending") && satisfiedByVersion;
+    const nowApplied = p.status === "processing" && satisfiedByVersion;
     return {
       patch_id: p.id,
       recipient: rec,
@@ -886,10 +912,12 @@ function buildMigrationOverviewResponse(
       semver: p.semver,
       direction: p.direction,
       status:
-        wasSkippedResult || nowSatisfied
+        wasSkippedResult || nowSkipped
           ? ("skipped" as const)
-          : p.status,
-      error: nowSatisfied ? null : (res?.error ?? null),
+          : nowApplied
+            ? ("applied" as const)
+            : p.status,
+      error: nowSkipped || nowApplied ? null : (res?.error ?? null),
       expires_at: p.expires_at,
       claimed_at: p.claimed_at,
       completed_at: p.completed_at,

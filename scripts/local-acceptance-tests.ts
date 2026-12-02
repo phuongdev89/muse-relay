@@ -2404,6 +2404,77 @@ async function main(): Promise<void> {
       );
     });
 
+    await test("6c. Processing patch reconciles to applied when Muse reports target version (and late submit_patch_result succeeds)", async () => {
+      const procMuse = await seedMuse("ProcessingVersionMuse");
+      await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": procMuse.token,
+          "x-relay-version": "1.0.0",
+          "x-patch-seq": "0",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      await httpJson(`${srv1.baseUrl}/api/patches/sync`, {
+        method: "POST",
+        headers: ownerHeaders(),
+      });
+
+      const cp1 = await httpJson(`${srv1.baseUrl}/functions/v1/claim_patch`, {
+        method: "POST",
+        headers: { "x-relay-token": procMuse.token, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const p1 = (cp1.body as { patch: { id: string; claim_id: string; semver: string } | null }).patch;
+      assert.ok(p1 && p1.semver === "1.1.0");
+
+      // Muse upgrades locally and reports 1.3.0 / seq 3 via claim_message before submit_patch_result arrives
+      await httpJson(`${srv1.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": procMuse.token,
+          "x-relay-version": "1.3.0",
+          "x-patch-seq": "3",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+
+      const ovAfterBump = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert.equal(ovAfterBump.status, 200);
+      const runsAfterBump = (ovAfterBump.body as { runs: Array<{ recipient: string; migration_seq: number; status: string }> }).runs
+        .filter((r) => r.recipient === procMuse.recipient)
+        .sort((a, b) => a.migration_seq - b.migration_seq);
+      assert.deepEqual(
+        runsAfterBump.map((r) => [r.migration_seq, r.status]),
+        [[1, "applied"], [2, "skipped"], [3, "skipped"]],
+      );
+
+      // Late submit_patch_result for the matching claim_id still succeeds (201) rather than 409
+      const lateSubmit = await httpJson(`${srv1.baseUrl}/functions/v1/submit_patch_result`, {
+        method: "POST",
+        headers: { "x-relay-token": procMuse.token, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          patch_id: p1.id,
+          claim_id: p1.claim_id,
+          status: "applied",
+          result: { semver: "1.1.0", patch_seq: 1 },
+        }),
+      });
+      assert.equal(lateSubmit.status, 201);
+      assert.equal((lateSubmit.body as { status?: string }).status, "recorded");
+
+      const ovAfterLate = await httpJson(`${srv1.baseUrl}/api/patches/migrations`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      const procMuseAfter = (ovAfterLate.body as { muses: Array<{ recipient: string; relay_version: string | null }> }).muses
+        .find((m) => m.recipient === procMuse.recipient);
+      assert.equal(procMuseAfter?.relay_version, "1.3.0");
+    });
+
     // =========================================================================
     // 7. /v1 OpenAI Gateway & Instant Event Bus Wake
     // =========================================================================

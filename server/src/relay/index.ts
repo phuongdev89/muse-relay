@@ -25,6 +25,7 @@ export {
   claimPatch,
   listPendingPatchIdsForRecipient,
   markPendingPatchSkipped,
+  markSatisfiedPatchReconciled,
   reconcileSatisfiedPendingPatchesForMuse,
   resolvePatchMuse,
   submitPatchResult,

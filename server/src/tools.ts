@@ -2,6 +2,7 @@ import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
+import { cinemaManagerInfo, configureCinemaManager } from "./cinemaManager.js";
 import { validateResourcePath } from "./resources.js";
 import { getGatewayFileForOwner, parseGatewayFilePath } from "./files.js";
 import {
@@ -44,6 +45,7 @@ export interface RrCursors {
 }
 
 export interface ToolProjectSummary {
+  manager?: ReturnType<typeof cinemaManagerInfo>;
   id: string;
   tool_id: string;
   name: string;
@@ -58,6 +60,7 @@ export interface ToolProjectSummary {
 }
 
 export interface ToolProjectRecord {
+  manager?: ReturnType<typeof cinemaManagerInfo>;
   id: string;
   tool_id: string;
   name: string;
@@ -312,6 +315,7 @@ function extractSummaryFromState(state: Record<string, unknown>): {
 
 function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
   return {
+    manager: cinemaManagerInfo(row.id),
     id: row.id,
     tool_id: row.tool_id,
     name: row.name,
@@ -333,6 +337,7 @@ function rowToProjectSummary(row: ToolProjectDbRow): ToolProjectSummary {
   const state = parseJsonObject(row.state_json);
   const { topic, scene_count } = extractSummaryFromState(state);
   return {
+    manager: cinemaManagerInfo(row.id),
     id: row.id,
     tool_id: row.tool_id,
     name: row.name,
@@ -1352,7 +1357,10 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
   const now = new Date().toISOString();
   const initialRrCursors: RrCursors = { image: 0, video: 0, chat: 0 };
 
-  insertProjectStmt.run(
+  if (req.body.llm_managed !== undefined && typeof req.body.llm_managed !== "boolean") {
+    res.status(400).json({ error: "invalid_llm_managed" }); return;
+  }
+  db.transaction(() => { insertProjectStmt.run(
     id,
     auth.userId,
     toolId,
@@ -1365,10 +1373,13 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
     now,
     now,
   );
+  configureCinemaManager(id, auth.userId, req.body.llm_managed === true);
+  }).immediate();
 
   res.status(201).json({
     project: {
       id,
+      manager: cinemaManagerInfo(id),
       tool_id: toolId,
       name,
       description,
@@ -1766,6 +1777,13 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     return;
   }
 
+  if (req.body.llm_managed !== undefined && typeof req.body.llm_managed !== "boolean") {
+    res.status(400).json({ error: "invalid_llm_managed" }); return;
+  }
+  if (cinemaManagerInfo(existing.id)?.status === "running") {
+    res.status(409).json({ error: "Stop LLM production before editing this project" }); return;
+  }
+
   let nextName: string | undefined;
   if (req.body.name !== undefined) {
     if (typeof req.body.name !== "string") {
@@ -1893,6 +1911,7 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     res.status(404).json({ error: "project_not_found" });
     return;
   }
+  if (typeof req.body.llm_managed === "boolean") configureCinemaManager(existing.id, auth.userId, req.body.llm_managed);
   res.json({ project: rowToProjectRecord(updated) });
 }
 
@@ -1920,6 +1939,9 @@ async function handleProjectStoryboard(
   const auth = getOwnerAuth(req);
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
+  if (cinemaManagerInfo(project.id)?.status === "running") {
+    res.status(409).json({ error: "Stop LLM production before changing storyboard" }); return;
+  }
 
   if (!isRecord(req.body)) {
     res.status(400).json({ error: "invalid_body" });
@@ -2276,6 +2298,9 @@ async function handleProjectGenerate(
   const auth = getOwnerAuth(req);
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
+  if (cinemaManagerInfo(project.id)?.status === "running") {
+    res.status(409).json({ error: "Stop LLM production before manual generation" }); return;
+  }
 
   if (!isRecord(req.body)) {
     res.status(400).json({ error: "invalid_body" });

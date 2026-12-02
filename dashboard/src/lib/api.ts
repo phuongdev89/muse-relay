@@ -2033,6 +2033,7 @@ function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | 
     name: r.name,
     description: typeof r.description === "string" ? r.description : "",
     openai_agent_id: typeof r.openai_agent_id === "string" ? r.openai_agent_id : "",
+    manager: r.manager as ToolProject["manager"],
     muse_recipients: museRecipients,
     state: parseToolProjectState(r.state ?? r.state_json),
     topic: typeof r.topic === "string" ? r.topic : undefined,
@@ -2127,6 +2128,7 @@ export async function listToolProjects(
 }
 
 export async function createToolProject(input: {
+  llm_managed?: boolean;
   tool_id: string;
   name: string;
   description: string;
@@ -2162,6 +2164,7 @@ export async function updateToolProject(
     description?: string;
     openai_agent_id?: string;
     muse_recipients?: string[];
+    llm_managed?: boolean;
     state?: CinemaFlowProjectState | Record<string, unknown>;
     base_updated_at?: string;
     base_state_revision?: number;
@@ -2189,6 +2192,13 @@ export async function deleteToolProject(
   );
   if (error) return { ok: false, error };
   return { ok: payload?.ok !== false, error: null };
+}
+
+export async function controlCinemaManager(projectId: string, action: "start" | "stop"): Promise<{ manager?: ToolProject["manager"]; error: string | null }> {
+  const { payload, error } = await gatewayRequest(`/api/tools/projects/${encodeURIComponent(projectId)}/manager`, {
+    method: "POST", body: JSON.stringify({ action }),
+  });
+  return { manager: payload?.manager as ToolProject["manager"], error };
 }
 
 export async function generateToolStoryboard(

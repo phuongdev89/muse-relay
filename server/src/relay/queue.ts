@@ -25,13 +25,18 @@ import {
   truncateUtterance,
   type GroupMemberLike,
 } from "./groups.js";
-import { reconcileSatisfiedPendingPatchesForMuse } from "./patches.js";
 import {
+  markSatisfiedPatchReconciled,
+  reconcileSatisfiedPendingPatchesForMuse,
+} from "./patches.js";
+import {
+  isVersionAlreadySatisfied,
   normalizeResultMetaValue,
   parseReferenceFilePathsByRecipient,
   prependReplyQuote,
   validateParams,
   validateResultBody,
+  type PatchDirection,
   type ReplyToMeta,
 } from "./validation.js";
 
@@ -1483,22 +1488,51 @@ export function sweepExpiredLeases(): {
       }
     }
 
-    // 2. Expired processing patch leases (never auto-retry).
+    // 2. Expired processing patch leases (reconcile if Muse already upgraded, otherwise lease_expired).
     const processingPatches = db
       .prepare(
-        `SELECT id, owner_id, claim_expires_at
-         FROM relay_patches
-         WHERE status = 'processing' AND claim_expires_at IS NOT NULL`,
+        `SELECT rp.id, rp.owner_id, rp.claim_expires_at, rp.direction, rp.semver, rp.target_semver,
+                rm.relay_version
+         FROM relay_patches rp
+         LEFT JOIN relay_muses rm
+           ON LOWER(rm.recipient) = LOWER(rp.recipient) AND rm.owner_id = rp.owner_id
+         WHERE rp.status = 'processing' AND rp.claim_expires_at IS NOT NULL`,
       )
       .all() as Array<{
       id: string;
       owner_id: string;
       claim_expires_at: string;
+      direction: PatchDirection;
+      semver: string;
+      target_semver: string | null;
+      relay_version: string | null;
     }>;
 
     for (const row of processingPatches) {
       const expMs = Date.parse(row.claim_expires_at);
       if (Number.isNaN(expMs) || expMs >= nowMs) continue;
+      if (
+        row.relay_version &&
+        isVersionAlreadySatisfied(
+          row.direction,
+          row.semver,
+          row.target_semver,
+          row.relay_version,
+        )
+      ) {
+        if (
+          markSatisfiedPatchReconciled(
+            row.id,
+            row.owner_id,
+            "processing",
+            row.relay_version,
+            nowIso,
+          )
+        ) {
+          expiredPatches++;
+        }
+        continue;
+      }
       const upd = db
         .prepare(
           `UPDATE relay_patches

@@ -22,6 +22,7 @@ export function ToolProjectModal(props: {
 
   const [name, setName] = useState(project?.name ?? "");
   const [description, setDescription] = useState(project?.description ?? "");
+  const [llmManaged, setLlmManaged] = useState(Boolean(project?.manager?.enabled));
   const [openaiAgentId, setOpenaiAgentId] = useState<string>(() => {
     if (project?.openai_agent_id && openaiAgents.some((a) => a.id === project.openai_agent_id)) {
       return project.openai_agent_id;
@@ -92,6 +93,7 @@ export function ToolProjectModal(props: {
           description: trimmedDesc,
           openai_agent_id: openaiAgentId,
           muse_recipients: recipients,
+          llm_managed: llmManaged,
         })
       : await createToolProject({
           tool_id: toolId,
@@ -99,6 +101,7 @@ export function ToolProjectModal(props: {
           description: trimmedDesc,
           openai_agent_id: openaiAgentId,
           muse_recipients: recipients,
+          llm_managed: llmManaged,
         });
     setSaving(false);
 
@@ -113,6 +116,7 @@ export function ToolProjectModal(props: {
         : t("studio.createdToast", { name: res.project.name }),
     );
     onSaved(res.project, !isEdit);
+    if (res.project.manager?.enabled) window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
     onClose();
   }
 
@@ -177,6 +181,10 @@ export function ToolProjectModal(props: {
         </select>
       )}
 
+      <label className="checkbox-row">
+        <input type="checkbox" checked={llmManaged} onChange={e => setLlmManaged(e.target.checked)} />
+        {lang === "vi" ? "LLM quản trị" : "LLM production manager"}
+      </label>
       <label>{t("studio.modalMusesLabel", { count: selectedMuses.size })}</label>
       <div className="check-list">
         {muses.map((muse) => {

@@ -295,6 +295,10 @@ export default function App() {
   useEffect(() => {
     const apply = () => {
       const next = hashToRoom(window.location.hash);
+      if (next?.kind === "conversation") {
+        void Promise.all([loadProjects(), loadProjectAgents(), loadConversations()]).then(() => setActive(next));
+        return;
+      }
       setActive(next);
       if (next?.kind === "studio") {
         setRailCollapsed(true);
@@ -306,7 +310,13 @@ export default function App() {
       window.removeEventListener("hashchange", apply);
       window.removeEventListener("popstate", apply);
     };
-  }, []);
+  }, [loadProjects, loadProjectAgents, loadConversations]);
+
+  useEffect(() => {
+    const refresh = () => { void loadProjects(); void loadProjectAgents(); void loadConversations(); };
+    window.addEventListener("cinemaflow:conversation-updated", refresh);
+    return () => window.removeEventListener("cinemaflow:conversation-updated", refresh);
+  }, [loadProjects, loadProjectAgents, loadConversations]);
 
   useEffect(() => {
     (async () => {

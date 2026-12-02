@@ -120,8 +120,107 @@ export function markPendingPatchSkipped(
 }
 
 /**
- * Marks any `pending` `relay_patches` rows for `recipient` whose version target
- * is already satisfied by `relayVersion` as `applied` (`skipped: true`).
+ * Reconciles a `pending` or `processing` `relay_patches` row whose target
+ * version is already satisfied by `relayVersion` into `applied`.
+ * Pending rows record `skipped: true`; processing rows record
+ * `auto_reconciled: true` and clear `claim_expires_at` so active claims
+ * don't stay stuck or expire as `lease_expired`.
+ */
+export function markSatisfiedPatchReconciled(
+  patchId: string,
+  ownerId: string,
+  status: "pending" | "processing",
+  relayVersion: string,
+  nowIso: string = new Date().toISOString(),
+): boolean {
+  if (status === "pending") {
+    return markPendingPatchSkipped(patchId, ownerId, relayVersion, nowIso);
+  }
+
+  const upd = db
+    .prepare(
+      `UPDATE relay_patches
+       SET status = 'applied', completed_at = ?, claim_expires_at = NULL
+       WHERE id = ? AND status = 'processing'`,
+    )
+    .run(nowIso, patchId);
+  if (upd.changes === 0) return false;
+
+  db.prepare(
+    `INSERT OR IGNORE INTO relay_patch_results
+       (id, patch_id, owner_id, status, result, error, created_at)
+     VALUES (?, ?, ?, 'applied', ?, NULL, ?)`,
+  ).run(
+    randomUUID(),
+    patchId,
+    ownerId,
+    JSON.stringify({
+      auto_reconciled: true,
+      reason: "already_at_version",
+      semver: relayVersion,
+    }),
+    nowIso,
+  );
+  return true;
+}
+
+function reconcileSatisfiedPatchesForMuseTx(
+  normRecipient: string,
+  trimmedVersion: string,
+  scopedOwner: string | null,
+  nowIso: string,
+): number {
+  const sql = scopedOwner
+    ? `SELECT id, owner_id, status, direction, semver, target_semver
+       FROM relay_patches
+       WHERE LOWER(recipient) = ? AND status IN ('pending', 'processing') AND owner_id = ?
+       ORDER BY version_seq ASC`
+    : `SELECT id, owner_id, status, direction, semver, target_semver
+       FROM relay_patches
+       WHERE LOWER(recipient) = ? AND status IN ('pending', 'processing')
+       ORDER BY version_seq ASC`;
+  const rows = (
+    scopedOwner
+      ? db.prepare(sql).all(normRecipient, scopedOwner)
+      : db.prepare(sql).all(normRecipient)
+  ) as Array<{
+    id: string;
+    owner_id: string;
+    status: "pending" | "processing";
+    direction: PatchDirection;
+    semver: string;
+    target_semver: string | null;
+  }>;
+
+  let reconciled = 0;
+  for (const row of rows) {
+    if (
+      isVersionAlreadySatisfied(
+        row.direction,
+        row.semver,
+        row.target_semver,
+        trimmedVersion,
+      )
+    ) {
+      if (
+        markSatisfiedPatchReconciled(
+          row.id,
+          row.owner_id,
+          row.status,
+          trimmedVersion,
+          nowIso,
+        )
+      ) {
+        reconciled += 1;
+      }
+    }
+  }
+  return reconciled;
+}
+
+/**
+ * Marks any `pending` or `processing` `relay_patches` rows for `recipient`
+ * whose version target is already satisfied by `relayVersion` as `applied`.
  */
 export function reconcileSatisfiedPendingPatchesForMuse(
   recipient: string,
@@ -136,47 +235,14 @@ export function reconcileSatisfiedPendingPatchesForMuse(
   const scopedOwner = ownerId?.trim() || getAllowedOwnerId();
   const nowIso = new Date().toISOString();
 
-  const tx = db.transaction(() => {
-    const sql = scopedOwner
-      ? `SELECT id, owner_id, direction, semver, target_semver
-         FROM relay_patches
-         WHERE LOWER(recipient) = ? AND status = 'pending' AND owner_id = ?
-         ORDER BY version_seq ASC`
-      : `SELECT id, owner_id, direction, semver, target_semver
-         FROM relay_patches
-         WHERE LOWER(recipient) = ? AND status = 'pending'
-         ORDER BY version_seq ASC`;
-    const rows = (
-      scopedOwner
-        ? db.prepare(sql).all(normRecipient, scopedOwner)
-        : db.prepare(sql).all(normRecipient)
-    ) as Array<{
-      id: string;
-      owner_id: string;
-      direction: PatchDirection;
-      semver: string;
-      target_semver: string | null;
-    }>;
-
-    let skipped = 0;
-    for (const row of rows) {
-      if (
-        isVersionAlreadySatisfied(
-          row.direction,
-          row.semver,
-          row.target_semver,
-          trimmedVersion,
-        )
-      ) {
-        if (
-          markPendingPatchSkipped(row.id, row.owner_id, trimmedVersion, nowIso)
-        ) {
-          skipped += 1;
-        }
-      }
-    }
-    return skipped;
-  });
+  const tx = db.transaction(() =>
+    reconcileSatisfiedPatchesForMuseTx(
+      normRecipient,
+      trimmedVersion,
+      scopedOwner,
+      nowIso,
+    ),
+  );
 
   return tx.immediate();
 }
@@ -303,6 +369,17 @@ export function claimPatch(
       args.push(muse.id);
       db.prepare(`UPDATE relay_muses SET ${sets.join(", ")} WHERE id = ?`).run(
         ...args,
+      );
+    }
+
+    // 0b. Reconcile any pending/processing rows already satisfied by currentRelayVersion
+    //     so they neither stall behind activeRow nor expire as lease_expired.
+    if (typeof currentRelayVersion === "string" && currentRelayVersion.trim()) {
+      reconcileSatisfiedPatchesForMuseTx(
+        muse.recipient,
+        currentRelayVersion.trim(),
+        allowedOwner,
+        nowIso,
       );
     }
 
@@ -575,6 +652,77 @@ export function claimPatch(
   return tx.immediate();
 }
 
+function syncMuseVersionAfterPatchApply(
+  recipient: string,
+  patch: {
+    semver: string;
+    version_seq: number;
+    direction: PatchDirection;
+    target_patch_seq: number | null;
+    target_semver: string | null;
+  },
+  parsedResult: Record<string, unknown>,
+  nowIso: string,
+): void {
+  try {
+    const nextVersion =
+      typeof parsedResult["semver"] === "string" &&
+      parsedResult["semver"].length > 0 &&
+      parsedResult["semver"].length <= 64
+        ? parsedResult["semver"]
+        : patch.target_semver &&
+            patch.target_semver.length > 0 &&
+            patch.target_semver.length <= 64
+          ? patch.target_semver
+          : String(patch.semver);
+    const reportedSeq =
+      typeof parsedResult["patch_seq"] === "number" &&
+      Number.isInteger(parsedResult["patch_seq"]) &&
+      parsedResult["patch_seq"] >= 0
+        ? parsedResult["patch_seq"]
+        : null;
+    const nextSeq =
+      patch.direction === "rollback" && patch.target_patch_seq !== null
+        ? patch.target_patch_seq
+        : reportedSeq !== null
+          ? reportedSeq
+          : Number(patch.version_seq);
+
+    const sets = [
+      "relay_version = ?",
+      "patch_seq = ?",
+      "version_checked_at = ?",
+    ];
+    const args: unknown[] = [nextVersion, nextSeq, nowIso];
+
+    if (
+      typeof parsedResult["relay_code_sha256"] === "string" &&
+      /^[0-9a-f]{64}$/i.test(parsedResult["relay_code_sha256"])
+    ) {
+      sets.push("relay_code_sha256 = ?");
+      args.push(parsedResult["relay_code_sha256"].toLowerCase());
+    }
+
+    args.push(recipient);
+    db.prepare(
+      `UPDATE relay_muses SET ${sets.join(", ")} WHERE LOWER(recipient) = ?`,
+    ).run(...args);
+  } catch {
+    // Best-effort version sync after patch completion.
+  }
+}
+
+function isAutoReconciledResultJson(raw: string): boolean {
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown> | null;
+    return Boolean(
+      obj && typeof obj === "object" && obj.auto_reconciled === true,
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Records a patch execution result atomically inside `BEGIN IMMEDIATE` with
  * replay idempotency (`claim_id` + `payload_sha256` match -> `201 recorded`).
@@ -642,7 +790,7 @@ export function submitPatchResult(
 
     const existingResult = db
       .prepare(
-        `SELECT status, claim_id, payload_sha256
+        `SELECT status, claim_id, payload_sha256, result
          FROM relay_patch_results
          WHERE patch_id = ?`,
       )
@@ -651,6 +799,7 @@ export function submitPatchResult(
           status: string;
           claim_id: string | null;
           payload_sha256: string | null;
+          result: string;
         }
       | undefined;
 
@@ -665,6 +814,44 @@ export function submitPatchResult(
             status: "recorded",
             patch_id: parsed.patch_id,
             result_status: existingResult.status,
+          },
+          newlyApplied: false,
+        };
+      }
+      if (
+        existingResult.claim_id === null &&
+        existingResult.status === "applied" &&
+        parsed.status === "applied" &&
+        patch.claim_id === parsed.claim_id &&
+        isAutoReconciledResultJson(existingResult.result)
+      ) {
+        db.prepare(
+          `UPDATE relay_patch_results
+           SET result = ?, error = NULL, claim_id = ?, payload_sha256 = ?
+           WHERE patch_id = ? AND claim_id IS NULL`,
+        ).run(
+          JSON.stringify(parsed.result),
+          parsed.claim_id,
+          payloadSha256,
+          patch.id,
+        );
+        if (
+          typeof parsed.result["relay_code_sha256"] === "string" &&
+          /^[0-9a-f]{64}$/i.test(parsed.result["relay_code_sha256"])
+        ) {
+          db.prepare(
+            `UPDATE relay_muses SET relay_code_sha256 = ? WHERE LOWER(recipient) = ?`,
+          ).run(
+            parsed.result["relay_code_sha256"].toLowerCase(),
+            muse.recipient,
+          );
+        }
+        return {
+          status: 201,
+          body: {
+            status: "recorded",
+            patch_id: parsed.patch_id,
+            result_status: "applied",
           },
           newlyApplied: false,
         };
@@ -720,52 +907,12 @@ export function submitPatchResult(
     ).run(parsed.status, nowIso, patch.id, parsed.claim_id);
 
     if (parsed.status === "applied") {
-      try {
-        const nextVersion =
-          typeof parsed.result["semver"] === "string" &&
-          parsed.result["semver"].length > 0 &&
-          parsed.result["semver"].length <= 64
-            ? parsed.result["semver"]
-            : patch.target_semver &&
-                patch.target_semver.length > 0 &&
-                patch.target_semver.length <= 64
-              ? patch.target_semver
-              : String(patch.semver);
-        const reportedSeq =
-          typeof parsed.result["patch_seq"] === "number" &&
-          Number.isInteger(parsed.result["patch_seq"]) &&
-          parsed.result["patch_seq"] >= 0
-            ? parsed.result["patch_seq"]
-            : null;
-        const nextSeq =
-          patch.direction === "rollback" && patch.target_patch_seq !== null
-            ? patch.target_patch_seq
-            : reportedSeq !== null
-              ? reportedSeq
-              : Number(patch.version_seq);
-
-        const sets = [
-          "relay_version = ?",
-          "patch_seq = ?",
-          "version_checked_at = ?",
-        ];
-        const args: unknown[] = [nextVersion, nextSeq, nowIso];
-
-        if (
-          typeof parsed.result["relay_code_sha256"] === "string" &&
-          /^[0-9a-f]{64}$/i.test(parsed.result["relay_code_sha256"])
-        ) {
-          sets.push("relay_code_sha256 = ?");
-          args.push(parsed.result["relay_code_sha256"].toLowerCase());
-        }
-
-        args.push(muse.recipient);
-        db.prepare(
-          `UPDATE relay_muses SET ${sets.join(", ")} WHERE LOWER(recipient) = ?`,
-        ).run(...args);
-      } catch {
-        // Best-effort version sync after patch completion.
-      }
+      syncMuseVersionAfterPatchApply(
+        muse.recipient,
+        patch,
+        parsed.result,
+        nowIso,
+      );
     }
 
     return {

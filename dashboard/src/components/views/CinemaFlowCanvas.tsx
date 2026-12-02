@@ -12,6 +12,8 @@ import {
 import {
   cancelAllToolProjectJobs,
   cancelToolProjectJob,
+  controlCinemaManager,
+  getToolProject,
   fetchToolProjectJobs,
   generateToolMediaStream,
   generateToolStoryboard,
@@ -1367,7 +1369,11 @@ export function CinemaFlowCanvas(props: {
 }) {
   const { project, muses, openaiAgents, inspectorOpen, onToggleInspector, onBack, onEditAgents } =
     props;
-  const { t } = useLang();
+  const { t, lang } = useLang();
+  const [manager, setManager] = useState(project.manager);
+  const [managerBusy, setManagerBusy] = useState(false);
+  const managerRunning = manager?.status === "running";
+  useEffect(() => { setManager(project.manager); }, [project.manager]);
 
   const initialHydrated = useMemo(() => hydrateState(project.state), [project.id]);
 
@@ -2047,6 +2053,7 @@ export function CinemaFlowCanvas(props: {
   }, [applyJobBatch, hasTrackedJobs, project.id, syncProjectCursor]);
 
   useEffect(() => {
+    if (managerRunning) return;
     if (serializedSnapshot === lastSavedSnapshotRef.current) return;
     setSaveStatus("dirty");
     const timer = window.setTimeout(() => {
@@ -2054,7 +2061,30 @@ export function CinemaFlowCanvas(props: {
       void saveSnapshotNow(persistableSnapshotRef.current, serializedSnapshotRef.current);
     }, 1200);
     return () => window.clearTimeout(timer);
-  }, [serializedSnapshot, saveSnapshotNow]);
+  }, [serializedSnapshot, saveSnapshotNow, managerRunning]);
+
+  useEffect(() => {
+    if (!project.manager?.enabled) return;
+    let cancelled = false;
+    const refresh = async () => {
+      const result = await getToolProject(project.id);
+      if (cancelled || !result.project) return;
+      const fresh = result.project;
+      if (managerRunning || fresh.manager?.status === "running") {
+        const next = hydrateState(fresh.state);
+        const snapshot = buildPersistableSnapshot({ ...persistableSnapshotRef.current, scenes: next.scenes });
+        lastSavedSnapshotRef.current = JSON.stringify(snapshot);
+        lastSavedSnapshotObjRef.current = snapshot;
+        setScenes(next.scenes);
+        syncProjectCursor(fresh.updated_at, fresh.state_revision);
+        setSaveStatus("saved");
+      }
+      setManager(fresh.manager);
+      if (managerRunning) window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
+    };
+    const id = setInterval(() => void refresh(), 5000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [project.id, project.manager?.enabled, managerRunning, syncProjectCursor]);
 
   const handleBackClick = async () => {
     const targetProjectId = project.id;
@@ -4973,6 +5003,25 @@ export function CinemaFlowCanvas(props: {
               </button>
 
               {planningError && <div className="cf-error-banner">{planningError}</div>}
+
+              {manager?.enabled ? (
+                <div className="cf-field">
+                  <button type="button" className="btn cf-full-btn" disabled={managerBusy || (!managerRunning && (!storyboard || saveStatus !== "saved"))}
+                    onClick={() => {
+                      setManagerBusy(true);
+                      void controlCinemaManager(project.id, managerRunning ? "stop" : "start").then(result => {
+                        if (result.error) toast(result.error);
+                        else setManager(result.manager);
+                      }).finally(() => setManagerBusy(false));
+                    }}>
+                    <BotIcon size={14} />
+                    <span>{managerRunning ? (lang === "vi" ? "Dừng LLM" : "Stop LLM") : (lang === "vi" ? "Giao việc cho LLM" : "Assign to LLM")}</span>
+                  </button>
+                  <a className="btn-ghost btn-sm" href={`#/project/${manager.chat_project_id}/conv/${manager.conversation_id}`}>
+                    {lang === "vi" ? "Lịch sử điều phối" : "Production conversation"} · {manager.status}
+                  </a>
+                </div>
+              ) : null}
 
               <div className="cf-root-io">
                 <div className="cf-row-actions">

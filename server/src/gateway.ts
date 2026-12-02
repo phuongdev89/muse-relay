@@ -382,6 +382,15 @@ export async function insertMuseJob(opts: {
   action: "chat" | "image" | "video";
   params: Record<string, unknown>;
 }): Promise<{ id: string; created_at: string } | null> {
+  return insertMuseJobSync(opts);
+}
+
+export function insertMuseJobSync(opts: {
+  ownerId: string;
+  recipient: string;
+  action: "chat" | "image" | "video" | "command";
+  params: Record<string, unknown>;
+}): { id: string; created_at: string } | null {
   if (!relayConfigured() || isSubmitFrozen()) return null;
   const id = randomUUID();
   const nonce = randomUUID();

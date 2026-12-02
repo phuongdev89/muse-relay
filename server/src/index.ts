@@ -37,6 +37,8 @@ import {
   stopLeaseSweeper,
 } from "./relay/index.js";
 import { mountTools } from "./tools.js";
+import { mountCinemaManagers, startCinemaManagers, stopCinemaManagers } from "./cinemaManager.js";
+import { startUsageScheduler, stopUsageScheduler } from "./usageScheduler.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -106,6 +108,7 @@ app.post(
 app.post("/api/openai/test", requireOwnerAuth, jsonParser, handleOpenAITest);
 app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
 mountTools(app);
+mountCinemaManagers(app);
 mountAgents(app);
 mountPatches(app);
 mountOwnerApi(app);
@@ -157,6 +160,8 @@ await bootstrapOwnerUser();
 startMaintenance();
 startPatchSyncLoop();
 startLeaseSweeper();
+startUsageScheduler();
+startCinemaManagers();
 
 const server = app.listen(env.port, () => {
   console.log(
@@ -183,6 +188,8 @@ function handleShutdown(signal: string): void {
   beginRelayShutdown();
   stopLeaseSweeper();
   stopPatchSyncLoop();
+  stopUsageScheduler();
+  stopCinemaManagers();
 
   // Phase 2: keep HTTP/WS server open during grace window so in-flight
   // submit_result / submit_patch_result completions can land, then close cleanly.

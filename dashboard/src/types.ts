@@ -366,6 +366,7 @@ export interface ToolGenerationJob {
 }
 
 export interface ToolProject {
+  manager?: { enabled: number; status: string; conversation_id: string; group_id: string; chat_project_id: string };
   id: string;
   tool_id: string;
   name: string;
