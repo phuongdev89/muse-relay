@@ -4,7 +4,14 @@ const MESSAGE_RESULT_PREFIX = "message_result:";
 const MESSAGE_QUEUED_PREFIX = "message_queued:";
 const PATCH_QUEUED_PREFIX = "patch_queued:";
 const PATCH_SYNC_EVENT = "patch_sync_requested";
+const TOOL_PROJECT_UPDATED_PREFIX = "tool_project_updated:";
 const RELAY_SHUTDOWN_EVENT = "relay_shutdown";
+
+export interface ToolProjectUpdateEvent {
+  project_id: string;
+  state_revision?: number;
+  updated_at: string;
+}
 
 class RelayEventBus {
   private readonly emitter = new EventEmitter();
@@ -160,6 +167,34 @@ class RelayEventBus {
     this.emitter.on(PATCH_SYNC_EVENT, cb);
     return () => {
       this.emitter.removeListener(PATCH_SYNC_EVENT, cb);
+    };
+  }
+
+  /** Notifies SSE listeners that a tool project state or manager status changed. */
+  emitToolProjectUpdated(
+    projectId: string,
+    meta?: { state_revision?: number; updated_at?: string },
+  ): void {
+    const key = projectId.trim().toLowerCase();
+    if (!key) return;
+    this.emitter.emit(`${TOOL_PROJECT_UPDATED_PREFIX}${key}`, {
+      project_id: projectId,
+      ...(typeof meta?.state_revision === "number" && Number.isFinite(meta.state_revision)
+        ? { state_revision: meta.state_revision }
+        : {}),
+      updated_at: meta?.updated_at || new Date().toISOString(),
+    } satisfies ToolProjectUpdateEvent);
+  }
+
+  /** Subscribes to tool project update notifications; returns an unsubscribe fn. */
+  onToolProjectUpdated(
+    projectId: string,
+    cb: (payload: ToolProjectUpdateEvent) => void,
+  ): () => void {
+    const eventName = `${TOOL_PROJECT_UPDATED_PREFIX}${projectId.trim().toLowerCase()}`;
+    this.emitter.on(eventName, cb);
+    return () => {
+      this.emitter.removeListener(eventName, cb);
     };
   }
 

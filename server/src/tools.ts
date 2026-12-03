@@ -2,9 +2,24 @@ import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
-import { cinemaManagerInfo, configureCinemaManager } from "./cinemaManager.js";
+import { relayEvents } from "./events.js";
+import {
+  cancelProjectWaiters,
+  cinemaManagerInfo,
+  configureCinemaManager,
+  resetCinemaManagerProgress,
+} from "./cinemaManager.js";
+import {
+  buildStudioLlmPrefix,
+  deleteStudioWorkspace,
+  ensureStudioWorkspace,
+} from "./studioWorkspace.js";
 import { validateResourcePath } from "./resources.js";
-import { getGatewayFileForOwner, parseGatewayFilePath } from "./files.js";
+import {
+  getGatewayFileForOwner,
+  parseGatewayFilePath,
+  readGatewayFileBuffer,
+} from "./files.js";
 import {
   insertMuseJob,
   isMuseLive,
@@ -29,12 +44,19 @@ const UUID_RE =
 const FIXED_TOOL_IDS = new Set(["cinemaflow"]);
 const SUPPORTED_ASPECT_RATIOS = new Set(["9:16", "16:9", "1:1", "4:5", "3:4"]);
 const SCENE_ROLES = new Set(["hook", "setup", "body", "reward"]);
+const ASSET_KINDS = new Set(["product", "prop", "setting", "other"]);
 
 const MUSE_JOB_TIMEOUT_MS = 300_000;
-const OPENAI_CHAT_TIMEOUT_MS = 180_000;
+const rawStoryboardTimeoutMs = Number(process.env.OPENAI_STORYBOARD_TIMEOUT_MS);
+const OPENAI_STORYBOARD_TIMEOUT_MS =
+  Number.isFinite(rawStoryboardTimeoutMs) && rawStoryboardTimeoutMs >= 60_000
+    ? Math.floor(rawStoryboardTimeoutMs)
+    : 600_000;
 const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
+const PROJECT_EVENTS_KEEPALIVE_MS = 25_000;
 const MIN_SCENE_COUNT = 4;
 const MAX_SCENE_COUNT = 50;
+const MAX_ASSET_COUNT = 8;
 const MAX_MUSE_RECIPIENTS = 32;
 const MAX_PROMPT_CHARS = 4000;
 
@@ -131,6 +153,22 @@ interface ToolGenerationJobDbRow {
 
 const activeJobControllers = new Map<string, AbortController>();
 
+export type CinemaFlowAssetKind = "product" | "prop" | "setting" | "other";
+
+export interface CinemaFlowAssetPlan {
+  id: string;
+  nameVi: string;
+  kind: CinemaFlowAssetKind;
+  prompt: string;
+  usesCharacterRef?: boolean;
+}
+
+export interface CinemaFlowImageEdge {
+  id: string;
+  from: string;
+  to: string;
+}
+
 export interface CinemaFlowScenePlan {
   id: string;
   nameVi: string;
@@ -148,7 +186,9 @@ export interface CinemaFlowStoryboard {
   topic: string;
   category: string;
   totalDurationSeconds: number;
+  assets?: CinemaFlowAssetPlan[];
   scenes: CinemaFlowScenePlan[];
+  imageEdges?: CinemaFlowImageEdge[];
   dependencyExplanation: string;
 }
 
@@ -379,6 +419,13 @@ const selectProjectByIdOwnerStmt = db.prepare(`
   SELECT id, owner_id, tool_id, name, description, openai_agent_id,
          muse_recipients_json, state_json, state_revision, rr_cursors_json,
          created_at, updated_at
+  FROM relay_tool_projects
+  WHERE id = ? AND owner_id = ?
+  LIMIT 1
+`);
+
+const selectProjectRevisionStmt = db.prepare(`
+  SELECT state_revision, updated_at
   FROM relay_tool_projects
   WHERE id = ? AND owner_id = ?
   LIMIT 1
@@ -1122,27 +1169,238 @@ function parseAspectRatio(raw: unknown, res: Response): string | null {
   return candidate;
 }
 
+interface SseStream {
+  writeEvent: (event: string, data: unknown) => void;
+  isClosed: () => boolean;
+  close: () => void;
+}
+
+/**
+ * Configures HTTP headers for Server-Sent Events, sends periodic keepalive
+ * comments, and cleans up resources on completion or client disconnect.
+ */
+function openSseStream(
+  res: Response,
+  opts?: { onClientDisconnect?: () => void; keepaliveIntervalMs?: number },
+): SseStream {
+  res.status(200);
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+
+  let closed = false;
+  let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+  const cleanup = (notifyDisconnect: boolean): void => {
+    const wasClosed = closed;
+    closed = true;
+    if (keepaliveTimer !== null) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+    if (!wasClosed && notifyDisconnect) {
+      opts?.onClientDisconnect?.();
+    }
+  };
+
+  // Listen on `res` rather than `req`: in Node 22+, `req` emits `close` as soon
+  // as `express.json()` finishes reading the POST body, before work finishes.
+  res.on("close", () => {
+    cleanup(!res.writableEnded);
+  });
+  res.on("error", () => {
+    cleanup(true);
+  });
+
+  const writeRaw = (chunk: string): void => {
+    if (closed || res.writableEnded || res.destroyed) return;
+    try {
+      res.write(chunk);
+    } catch {
+      cleanup(true);
+    }
+  };
+
+  const writeEvent = (event: string, data: unknown): void => {
+    writeRaw(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  keepaliveTimer = setInterval(() => {
+    if (closed || res.writableEnded || res.destroyed) {
+      cleanup(!res.writableEnded);
+      return;
+    }
+    writeRaw(": keepalive\n\n");
+  }, opts?.keepaliveIntervalMs ?? SSE_KEEPALIVE_INTERVAL_MS);
+
+  const close = (): void => {
+    const shouldEnd = !closed && !res.writableEnded && !res.destroyed;
+    cleanup(false);
+    if (shouldEnd) {
+      try {
+        res.end();
+      } catch {
+        // Ignore socket errors during final SSE close
+      }
+    }
+  };
+
+  return {
+    writeEvent,
+    isClosed: () => closed || res.writableEnded || res.destroyed,
+    close,
+  };
+}
+
+const MAX_STORYBOARD_CHAR_IMAGES = 2;
+const MAX_STORYBOARD_CHAR_IMAGE_BYTES = 10 * 1024 * 1024;
+const STORYBOARD_CHAR_IMAGE_MIME_RE = /^image\/(png|jpeg|webp|gif)$/i;
+
+function resolveStoryboardCharacterImageUrls(
+  rawBodyCharImages: unknown,
+  stateJson: string,
+  ownerId: string,
+):
+  | { ok: true; urls: string[] }
+  | { ok: false; status: number; error: string; message: string } {
+  const rawList: string[] = [];
+
+  if (rawBodyCharImages !== undefined && rawBodyCharImages !== null) {
+    if (!Array.isArray(rawBodyCharImages)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_character_images",
+        message: "character_images must be an array of up to 2 gw:// file paths",
+      };
+    }
+    if (rawBodyCharImages.length > MAX_STORYBOARD_CHAR_IMAGES) {
+      return {
+        ok: false,
+        status: 400,
+        error: "too_many_character_images",
+        message: `character_images accepts at most ${MAX_STORYBOARD_CHAR_IMAGES} file paths`,
+      };
+    }
+    for (const item of rawBodyCharImages) {
+      const fp = nonEmptyString(item);
+      if (!fp || !parseGatewayFilePath(fp)) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_character_images",
+          message: "Each entry in character_images must be a valid gw:// file path",
+        };
+      }
+      if (!rawList.includes(fp)) rawList.push(fp);
+    }
+  } else {
+    const state = parseJsonObject(stateJson);
+    if (Array.isArray(state.characterImages)) {
+      for (const item of state.characterImages) {
+        const fp =
+          typeof item === "string"
+            ? nonEmptyString(item)
+            : isRecord(item)
+              ? nonEmptyString(item.file_path)
+              : undefined;
+        if (!fp) continue;
+        if (!parseGatewayFilePath(fp)) {
+          return {
+            ok: false,
+            status: 400,
+            error: "invalid_character_images",
+            message: "Invalid gw:// file path in project characterImages",
+          };
+        }
+        if (!rawList.includes(fp)) rawList.push(fp);
+        if (rawList.length >= MAX_STORYBOARD_CHAR_IMAGES) break;
+      }
+    }
+  }
+
+  const urls: string[] = [];
+  for (const fp of rawList.slice(0, MAX_STORYBOARD_CHAR_IMAGES)) {
+    if (!getGatewayFileForOwner(fp, ownerId)) {
+      return {
+        ok: false,
+        status: 404,
+        error: "file_not_found",
+        message: "Referenced character image file was not found",
+      };
+    }
+    try {
+      const file = readGatewayFileBuffer(fp, MAX_STORYBOARD_CHAR_IMAGE_BYTES);
+      if (!STORYBOARD_CHAR_IMAGE_MIME_RE.test(file.mimeType)) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_character_image_type",
+          message: "Character reference images must be png, jpeg, webp, or gif",
+        };
+      }
+      urls.push(`data:${file.mimeType};base64,${file.buffer.toString("base64")}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to load character image";
+      return {
+        ok: false,
+        status: message.includes("too_large") ? 400 : 404,
+        error: message.includes("too_large")
+          ? "character_image_too_large"
+          : "file_not_found",
+        message,
+      };
+    }
+  }
+
+  return { ok: true, urls };
+}
+
 function buildCinemaFlowDirectorPrompt(
   topic: string,
   sceneCount: number,
   aspectRatio = "9:16",
+  hasCharacterRefs = false,
 ): string {
   const lastCode = `S${String(sceneCount).padStart(2, "0")}`;
   const dimensionHeader =
     ASPECT_DIMENSION_HEADERS[aspectRatio] ?? "9:16 vertical 1080x1920";
   const orientation = ASPECT_ORIENTATIONS[aspectRatio] ?? "vertical";
+  const characterGuidance = hasCharacterRefs
+    ? "CRITICAL CHARACTER IDENTITY LOCK: Character reference image(s) are attached. Match the exact person's face, hair color/style, skin tone, age, and wardrobe from the attached character reference image(s) 100% faithfully across all startPrompt, endPrompt, videoPrompt, and any character-linked asset prompts. NEVER invent a conflicting ethnicity, hair color, or appearance."
+    : "Character adaptability note: No character reference image is attached. Avoid hardcoding narrow or overly rigid human ethnicity, hair color, or facial details unless explicitly required by the topic so subject descriptions stay adaptable if character reference images are added later.";
 
   return `You are a world-class creative video director and storyboard architect for "CinemaFlow 2026-11-26".
 You plan and design realistic cinematic video sequences for ANY topic, genre, or creative vision (cinematic narratives, commercial ads, DIY & craftsmanship, product showcases, culinary mastery, nature & travel, documentaries, etc.). Adapt cleanly to the given topic without hardcoding any unrelated character, brand, or setting.
 
-Strict storyboard structural rules:
+${characterGuidance}
+
+User Reference Context & Shared Asset Budgeting (Pre-Production):
+- The user supplies ONLY KOC/actor character reference image(s) (or none at all) — the user does NOT supply product, prop, or setting photos.
+- To guarantee rock-solid visual consistency across multiple shots WITHOUT forcing scenes into a slow sequential chain, budget shared recurring production assets in "assets" (0 to ${MAX_ASSET_COUNT} items; omit or use [] if no recurring hero item/prop/setting is needed):
+  - Examples: the finished hero product ("product"), recurring tools/objects ("prop"), or a consistent recurring environment/studio set ("setting").
+  - Use sequential 0-based IDs: "asset_0", "asset_1", ...
+  - Set "usesCharacterRef": false for isolated products, props, and environments (include "No people in frame, no hands, no silhouette or reflection." in their prompt). Set "usesCharacterRef": true ONLY when the KOC/character must appear inside that asset reference image.
+  - Each asset "prompt" must be photorealistic in English, starting with "${dimensionHeader}, ...", clean framing/lighting/material anchors, and ending with "\\nNegative: subtitles, captions, on-screen text, typography, numbers, watermark, logo, ...".
+- Phase 1 generates and QA-approves all budgeted "assets" in parallel BEFORE scenes begin, then Phase 2 passes selected asset images into scene frames via "imageEdges".
+
+Strict storyboard structural & parallel DAG rules:
 1. Exact scene count: ${sceneCount} scenes (S01 to ${lastCode}).
 2. Hook: Scene 01 must be an attention-grabbing hook (durationSeconds: 5 to 6).
-3. Body scenes: Progressive, coherent storytelling with clear visual transitions from scene to scene.
+3. Body scenes: Coherent story progression with clear visual transitions.
 4. Reward: Final scene (${lastCode}) must deliver a satisfying visual payoff, culmination, or climactic result.
-5. Strict continuity: S01 starts the story; each subsequent scene S(n) naturally develops and builds upon the preceding scene S(n-1).
+5. Non-linear parallel dependency graph ("imageEdges"):
+   - Do NOT linearly chain every S(n) from S(n-1) by default! Instead, output "imageEdges": [{ "from": "...", "to": "..." }] representing ONLY real visual reference dependencies so independent shots and scenes run in parallel.
+   - Valid 0-based node keys: scene S01 = "start_0"/"end_0", S02 = "start_1"/"end_1", ..., ${lastCode} = "start_${sceneCount - 1}"/"end_${sceneCount - 1}"; assets = "asset_0", "asset_1", ...
+   - "from" can be "asset_k", "start_k", or "end_k"; "to" can be "start_i" or "end_i". Must form a valid acyclic DAG (no self-loops, no cycles).
+   - Connect "asset_k" -> "start_i" or "end_i" whenever that shot shows that shared asset.
+   - Connect "start_i" -> "end_i" for continuous single-camera shots where the End Frame must preserve the exact Start Frame setup. Omit "start_i" -> "end_i" only if start and end are visually independent cuts.
+   - Connect "end_i" -> "start_j" ONLY when scene j is an exact direct physical/frame continuation from scene i's ending frame. Independent scenes/angles should NOT depend on prior scenes' end frames so they generate in parallel.
+   - Keep incoming edges concise (<= 4 total visual refs per frame including character refs).
 6. Model durations: Supported integer seconds clamped strictly between 5 and 10 (5, 6, 7, 8, 9, 10) for Muse video relay compatibility.
-7. Output budget & escaping: Keep every startPrompt, endPrompt, and videoPrompt vivid, complete, and strictly under 3000 characters. Inside JSON strings, escape newlines properly as \\n before Negative: (e.g., "...\\nNegative: ...").
+7. Output budget & escaping: Keep every asset prompt, startPrompt, endPrompt, and videoPrompt vivid, complete, and strictly under 3000 characters. Inside JSON strings, escape newlines properly as \\n before Negative: (e.g., "...\\nNegative: ...").
 
 Mandatory prompt engineering standard (Star Topology + First->Last Context Locking + Frames-to-Video 3A):
 - startPrompt (First Frame — Photorealistic Still):
@@ -1155,7 +1413,7 @@ Mandatory prompt engineering standard (Star Topology + First->Last Context Locki
     - Shot-specific physical failure bans relevant to that scene (e.g., floating tools, clipped props, premature spill, melted geometry).
 
 - endPrompt (Last Frame — Star Topology & First->Last Reference Lock):
-  - MUST start verbatim with:
+  - When linked from start_i ("start_i" -> "end_i"), MUST start verbatim with:
     "Using the provided Start Frame reference image as the exact scene, camera framing, lighting, and prop placement reference (combined with any character reference images to lock exact identity and wardrobe without drift), keep the background and props 100% consistent and transition smoothly to the end action state: "
   - Keep camera framing, background, lighting, and untouched props 100% identical while describing ONLY the exact physical progression / state change (new angles, fill levels, positions, intact vs altered objects, hand/tool end positions).
   - End with \\nNegative: ... containing the universal text/UI/anatomy/drift bans plus shot-specific physical failure bans.
@@ -1173,6 +1431,15 @@ Target aspect ratio: ${aspectRatio} (${dimensionHeader}).
 Return ONLY valid JSON (no markdown fences, no commentary) matching this structure:
 {
   "category": "creative",
+  "assets": [
+    {
+      "id": "asset_0",
+      "nameVi": "Sản phẩm / đạo cụ / bối cảnh chung",
+      "kind": "product",
+      "usesCharacterRef": false,
+      "prompt": "${dimensionHeader}, studio product hero shot, ... No people in frame, no hands, no silhouette or reflection.\\nNegative: subtitles, captions, on-screen text, typography, numbers, watermark, logo, split screen, collage"
+    }
+  ],
   "scenes": [
     {
       "id": "S01",
@@ -1187,7 +1454,11 @@ Return ONLY valid JSON (no markdown fences, no commentary) matching this structu
       "stateChange": "Mô tả cụ thể sự biến chuyển hành động/trạng thái trong cảnh"
     }
   ],
-  "dependencyExplanation": "Giải thích cấu trúc diễn tiến tuần tự của toàn bộ kịch bản..."
+  "imageEdges": [
+    { "from": "asset_0", "to": "start_0" },
+    { "from": "start_0", "to": "end_0" }
+  ],
+  "dependencyExplanation": "Giải thích cấu trúc tài sản dùng chung và luồng phụ thuộc song song DAG của toàn bộ kịch bản..."
 }`;
 }
 
@@ -1198,6 +1469,118 @@ function stripMarkdownFences(raw: string): string {
     cleaned = fenceMatch[1].trim();
   }
   return cleaned;
+}
+
+function parseStoryboardEdgeEndpoint(
+  raw: unknown,
+  sceneCount: number,
+  assetCount: number,
+  allowAsset: boolean,
+  assetIdMap?: Map<string, string>,
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (allowAsset && assetIdMap) {
+    const mapped = assetIdMap.get(trimmed) ?? assetIdMap.get(trimmed.toLowerCase());
+    if (mapped) return mapped;
+  }
+
+  const assetMatch = /^asset_(\d+)$/i.exec(trimmed);
+  if (assetMatch) {
+    if (!allowAsset) return null;
+    const idx = Number(assetMatch[1]);
+    return Number.isInteger(idx) && idx >= 0 && idx < assetCount ? `asset_${idx}` : null;
+  }
+
+  const frameMatch = /^(start|end)_(\d+)$/i.exec(trimmed);
+  if (frameMatch) {
+    const idx = Number(frameMatch[2]);
+    return Number.isInteger(idx) && idx >= 0 && idx < sceneCount
+      ? `${frameMatch[1]!.toLowerCase()}_${idx}`
+      : null;
+  }
+
+  return null;
+}
+
+function wouldStoryboardEdgeCreateCycle(
+  edges: CinemaFlowImageEdge[],
+  from: string,
+  to: string,
+): boolean {
+  if (from === to) return true;
+  const adj = new Map<string, string[]>();
+  for (const edge of edges) {
+    const list = adj.get(edge.from);
+    if (list) list.push(edge.to);
+    else adj.set(edge.from, [edge.to]);
+  }
+  const visited = new Set<string>();
+  const stack = [to];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur === from) return true;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    for (const next of adj.get(cur) ?? []) {
+      if (!visited.has(next)) stack.push(next);
+    }
+  }
+  return false;
+}
+
+function normalizeAndValidateImageEdges(
+  rawEdges: unknown,
+  sceneCount: number,
+  assetCount: number,
+  assetIdMap: Map<string, string>,
+): CinemaFlowImageEdge[] {
+  if (rawEdges === undefined || rawEdges === null) {
+    const defaults: CinemaFlowImageEdge[] = [];
+    for (let i = 0; i < sceneCount; i++) {
+      defaults.push({
+        id: `edge-start_${i}-end_${i}`,
+        from: `start_${i}`,
+        to: `end_${i}`,
+      });
+    }
+    return defaults;
+  }
+
+  if (!Array.isArray(rawEdges)) {
+    return [];
+  }
+
+  const edges: CinemaFlowImageEdge[] = [];
+  const seenPairs = new Set<string>();
+  const seenIds = new Set<string>();
+
+  for (const entry of rawEdges) {
+    if (!isRecord(entry)) continue;
+    const from = parseStoryboardEdgeEndpoint(
+      entry.from,
+      sceneCount,
+      assetCount,
+      true,
+      assetIdMap,
+    );
+    const to = parseStoryboardEdgeEndpoint(entry.to, sceneCount, assetCount, false);
+    if (!from || !to || from === to) continue;
+
+    const pairKey = `${from}->${to}`;
+    if (seenPairs.has(pairKey)) continue;
+    if (wouldStoryboardEdgeCreateCycle(edges, from, to)) continue;
+
+    seenPairs.add(pairKey);
+    const rawId = nonEmptyString(entry.id);
+    const id = rawId && !seenIds.has(rawId) ? rawId : `edge-${from}-${to}`;
+    seenIds.add(id);
+    edges.push({ id, from, to });
+  }
+
+  return edges;
 }
 
 function normalizeCinemaFlowStoryboard(
@@ -1213,6 +1596,34 @@ function normalizeCinemaFlowStoryboard(
   const parsed = parsedRes.value;
   if (!Array.isArray(parsed.scenes) || parsed.scenes.length === 0) {
     return null;
+  }
+
+  const assetIdMap = new Map<string, string>();
+  const assets: CinemaFlowAssetPlan[] = [];
+  if (Array.isArray(parsed.assets)) {
+    for (const entry of parsed.assets) {
+      if (assets.length >= MAX_ASSET_COUNT) break;
+      if (!isRecord(entry)) continue;
+      const prompt = nonEmptyString(entry.prompt);
+      if (!prompt) continue;
+      const normalizedId = `asset_${assets.length}`;
+      const rawId = nonEmptyString(entry.id);
+      if (rawId) {
+        assetIdMap.set(rawId, normalizedId);
+        assetIdMap.set(rawId.toLowerCase(), normalizedId);
+      }
+      const rawKind = typeof entry.kind === "string" ? entry.kind.trim().toLowerCase() : "";
+      const kind: CinemaFlowAssetKind = ASSET_KINDS.has(rawKind)
+        ? (rawKind as CinemaFlowAssetKind)
+        : "other";
+      assets.push({
+        id: normalizedId,
+        nameVi: nonEmptyString(entry.nameVi) ?? `Tài sản ${assets.length + 1}`,
+        kind,
+        prompt: prompt.slice(0, MAX_PROMPT_CHARS),
+        usesCharacterRef: entry.usesCharacterRef === true,
+      });
+    }
   }
 
   const rawScenes = parsed.scenes.slice(0, MAX_SCENE_COUNT);
@@ -1252,6 +1663,13 @@ function normalizeCinemaFlowStoryboard(
     };
   });
 
+  const imageEdges = normalizeAndValidateImageEdges(
+    parsed.imageEdges,
+    scenes.length,
+    assets.length,
+    assetIdMap,
+  );
+
   const totalDurationSeconds = scenes.reduce(
     (sum, scene) => sum + scene.durationSeconds,
     0,
@@ -1261,10 +1679,12 @@ function normalizeCinemaFlowStoryboard(
     topic,
     category: nonEmptyString(parsed.category) ?? "creative",
     totalDurationSeconds,
+    ...(assets.length > 0 ? { assets } : {}),
     scenes,
+    imageEdges,
     dependencyExplanation:
       nonEmptyString(parsed.dependencyExplanation) ??
-      "Kịch bản phân cảnh điện ảnh CinemaFlow tuần tự.",
+      "Kịch bản phân cảnh điện ảnh CinemaFlow tối ưu song song DAG.",
   };
 }
 
@@ -1375,6 +1795,8 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
   );
   configureCinemaManager(id, auth.userId, req.body.llm_managed === true);
   }).immediate();
+
+  await ensureStudioWorkspace(id, auth.userId);
 
   res.status(201).json({
     project: {
@@ -1716,6 +2138,87 @@ function mergeIncomingProjectState(
   return mutated ? { ...incomingState, scenes: nextScenes } : incomingState;
 }
 
+function canonicalJson(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(canonicalJson);
+  if (isRecord(val)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(val).sort()) {
+      out[key] = canonicalJson(val[key]);
+    }
+    return out;
+  }
+  return val;
+}
+
+function extractSelectedFilePath(nodeObj: unknown): string {
+  if (!isRecord(nodeObj) || !isRecord(nodeObj.selected)) return "";
+  return typeof nodeObj.selected.file_path === "string"
+    ? nodeObj.selected.file_path.trim()
+    : "";
+}
+
+function storyboardContentSignature(state: Record<string, unknown>): string {
+  const assets = Array.isArray(state.assets)
+    ? state.assets.map((rawAsset) => {
+        const a = isRecord(rawAsset) ? rawAsset : {};
+        return {
+          id: typeof a.id === "string" ? a.id.trim() : "",
+          kind: typeof a.kind === "string" ? a.kind.trim() : "",
+          usesCharacterRef: a.usesCharacterRef === true,
+          prompt: typeof a.prompt === "string" ? a.prompt : "",
+          selected: extractSelectedFilePath(a),
+        };
+      })
+    : [];
+  const imageEdges = Array.isArray(state.imageEdges)
+    ? state.imageEdges.map((rawEdge) => {
+        const e = isRecord(rawEdge) ? rawEdge : {};
+        return {
+          from: typeof e.from === "string" ? e.from.trim() : "",
+          to: typeof e.to === "string" ? e.to.trim() : "",
+        };
+      })
+    : null;
+  const scenes = Array.isArray(state.scenes)
+    ? state.scenes.map((rawScene) => {
+        const s = isRecord(rawScene) ? rawScene : {};
+        const startFrame = isRecord(s.startFrame) ? s.startFrame : {};
+        const endFrame = isRecord(s.endFrame) ? s.endFrame : {};
+        const video = isRecord(s.video) ? s.video : {};
+        return {
+          plan: canonicalJson(isRecord(s.plan) ? s.plan : null),
+          startPrompt: typeof startFrame.prompt === "string" ? startFrame.prompt : "",
+          startSelected: extractSelectedFilePath(startFrame),
+          endPrompt: typeof endFrame.prompt === "string" ? endFrame.prompt : "",
+          endSelected: extractSelectedFilePath(endFrame),
+          videoFilePath: typeof video.file_path === "string" ? video.file_path.trim() : "",
+          videoCustomPrompt:
+            typeof video.customVideoPrompt === "string" ? video.customVideoPrompt : "",
+        };
+      })
+    : [];
+  const characterImages = Array.isArray(state.characterImages)
+    ? state.characterImages.map((item) =>
+        typeof item === "string"
+          ? item.trim()
+          : isRecord(item) && typeof item.file_path === "string"
+            ? item.file_path.trim()
+            : "",
+      )
+    : [];
+  return JSON.stringify({ assets, imageEdges, scenes, characterImages });
+}
+
+function didStoryboardContentChange(
+  existingState: Record<string, unknown>,
+  mergedState: Record<string, unknown>,
+): boolean {
+  return (
+    storyboardContentSignature(existingState) !==
+    storyboardContentSignature(mergedState)
+  );
+}
+
 const updateProjectTx = db.transaction(
   (opts: {
     projectId: string;
@@ -1728,7 +2231,7 @@ const updateProjectTx = db.transaction(
     baseStateRevision?: number;
     baseUpdatedAt?: string;
     now: string;
-  }): ToolProjectDbRow | undefined => {
+  }): { prevStateJson: string; row: ToolProjectDbRow } | undefined => {
     const latest = selectProjectByIdOwnerStmt.get(opts.projectId, opts.ownerId) as
       | ToolProjectDbRow
       | undefined;
@@ -1761,9 +2264,10 @@ const updateProjectTx = db.transaction(
       opts.ownerId,
     );
 
-    return selectProjectByIdOwnerStmt.get(opts.projectId, opts.ownerId) as
+    const row = selectProjectByIdOwnerStmt.get(opts.projectId, opts.ownerId) as
       | ToolProjectDbRow
       | undefined;
+    return row ? { prevStateJson: latest.state_json, row } : undefined;
   },
 );
 
@@ -1911,11 +2415,25 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     res.status(404).json({ error: "project_not_found" });
     return;
   }
+  if (
+    incomingState &&
+    didStoryboardContentChange(
+      parseJsonObject(updated.prevStateJson),
+      parseJsonObject(updated.row.state_json),
+    )
+  ) {
+    resetCinemaManagerProgress(existing.id);
+  }
   if (typeof req.body.llm_managed === "boolean") configureCinemaManager(existing.id, auth.userId, req.body.llm_managed);
-  res.json({ project: rowToProjectRecord(updated) });
+  await ensureStudioWorkspace(existing.id, auth.userId);
+  relayEvents.emitToolProjectUpdated(existing.id, {
+    state_revision: updated.row.state_revision,
+    updated_at: updated.row.updated_at,
+  });
+  res.json({ project: rowToProjectRecord(updated.row) });
 }
 
-function handleDeleteProject(req: Request, res: Response): void {
+async function handleDeleteProject(req: Request, res: Response): Promise<void> {
   const auth = getOwnerAuth(req);
   const projectId = String(req.params.id ?? "").trim();
   if (!UUID_RE.test(projectId)) {
@@ -1927,6 +2445,8 @@ function handleDeleteProject(req: Request, res: Response): void {
     res.status(404).json({ error: "project_not_found" });
     return;
   }
+  cancelProjectWaiters(projectId);
+  await deleteStudioWorkspace(projectId);
   res.json({ ok: true });
 }
 
@@ -2001,32 +2521,146 @@ async function handleProjectStoryboard(
     return;
   }
 
+  const charRefsResult = resolveStoryboardCharacterImageUrls(
+    req.body.character_images,
+    project.state_json,
+    auth.userId,
+  );
+  if (!charRefsResult.ok) {
+    res.status(charRefsResult.status).json({
+      error: charRefsResult.error,
+      message: charRefsResult.message,
+    });
+    return;
+  }
+  const characterImageUrls = charRefsResult.urls;
+
+  const studioPrefix = await buildStudioLlmPrefix(project.id, auth.userId);
   const directorDirective =
     "You are an expert creative video director and storyboard designer for CinemaFlow 2026-11-26. Output strictly valid JSON without markdown fences.";
-  const systemPrompt = agentSystemPrompt
-    ? `${agentSystemPrompt}\n\n${directorDirective}`
-    : directorDirective;
+  const systemPrompt = [studioPrefix, agentSystemPrompt, directorDirective]
+    .filter(Boolean)
+    .join("\n\n");
   const userPrompt = buildCinemaFlowDirectorPrompt(
     topic,
     sceneCount,
     aspectRatio,
+    characterImageUrls.length > 0,
   );
+
+  const userContent =
+    characterImageUrls.length > 0
+      ? [
+          { type: "text" as const, text: userPrompt },
+          ...characterImageUrls.map((url) => ({
+            type: "image_url" as const,
+            image_url: { url },
+          })),
+        ]
+      : userPrompt;
+
+  const messages = [
+    { role: "system" as const, content: systemPrompt },
+    { role: "user" as const, content: userContent },
+  ];
+
+  if (req.body.stream === true) {
+    const abortController = new AbortController();
+    const sse = openSseStream(res, {
+      onClientDisconnect: () => {
+        if (!abortController.signal.aborted) {
+          abortController.abort();
+        }
+      },
+    });
+
+    const PROGRESS_THROTTLE_MS = 500;
+    let lastProgressEmitAt = 0;
+    let lastProgressPhase: "thinking" | "writing" | null = null;
+
+    try {
+      sse.writeEvent("started", {
+        agent_name: agentName,
+        model,
+        scene_count: sceneCount,
+      });
+
+      const result = await fetchOpenAIChatStreamed({
+        targetUrl,
+        apiKey,
+        model,
+        messages,
+        idleTimeoutMs: OPENAI_STORYBOARD_TIMEOUT_MS,
+        signal: abortController.signal,
+        onProgress: ({ chars, phase }) => {
+          if (sse.isClosed()) return;
+          const now = Date.now();
+          const phaseChanged = lastProgressPhase !== phase;
+          if (phaseChanged || now - lastProgressEmitAt >= PROGRESS_THROTTLE_MS) {
+            lastProgressEmitAt = now;
+            lastProgressPhase = phase;
+            sse.writeEvent("progress", { chars, phase });
+          }
+        },
+      });
+
+      if (!result.ok) {
+        if (
+          abortController.signal.aborted ||
+          result.error === "aborted" ||
+          sse.isClosed()
+        ) {
+          return;
+        }
+        if (result.isTimeout) {
+          console.error(
+            `storyboard timeout after ${Math.round(OPENAI_STORYBOARD_TIMEOUT_MS / 1000)}s: host=${new URL(targetUrl).host} model=${model}`,
+          );
+        }
+        sse.writeEvent("error", {
+          error: result.error,
+          message: result.message,
+        });
+        return;
+      }
+
+      const storyboard = normalizeCinemaFlowStoryboard(result.content, topic);
+      if (!storyboard) {
+        sse.writeEvent("error", {
+          error: "invalid_storyboard_json",
+          message: "OpenAI agent did not return valid storyboard JSON with scenes",
+        });
+        return;
+      }
+
+      resetCinemaManagerProgress(project.id);
+      sse.writeEvent("done", { storyboard, agent_name: agentName });
+    } catch (err) {
+      if (!abortController.signal.aborted && !sse.isClosed()) {
+        sse.writeEvent("error", {
+          error: "storyboard_failed",
+          message:
+            err instanceof Error ? err.message : "Storyboard generation failed",
+        });
+      }
+    } finally {
+      sse.close();
+    }
+    return;
+  }
 
   const result = await fetchOpenAIChatStreamed({
     targetUrl,
     apiKey,
     model,
-    messages: [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: userPrompt },
-    ],
-    idleTimeoutMs: OPENAI_CHAT_TIMEOUT_MS,
+    messages,
+    idleTimeoutMs: OPENAI_STORYBOARD_TIMEOUT_MS,
   });
 
   if (!result.ok) {
     if (result.isTimeout) {
       console.error(
-        `storyboard timeout after 180s: host=${new URL(targetUrl).host} model=${model}`,
+        `storyboard timeout after ${Math.round(OPENAI_STORYBOARD_TIMEOUT_MS / 1000)}s: host=${new URL(targetUrl).host} model=${model}`,
       );
     }
     res.status(502).json({
@@ -2045,6 +2679,7 @@ async function handleProjectStoryboard(
     return;
   }
 
+  resetCinemaManagerProgress(project.id);
   res.json({ storyboard, agent_name: agentName });
 }
 
@@ -2494,64 +3129,21 @@ async function handleProjectGenerate(
     });
 
   if (req.body.stream === true) {
-    res.status(200);
-    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-    res.setHeader("Cache-Control", "no-cache, no-transform");
-    res.setHeader("Connection", "keep-alive");
-    res.setHeader("X-Accel-Buffering", "no");
-    res.flushHeaders?.();
-
-    let closed = false;
-    const sseAbort = target ? null : new AbortController();
-    let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
-
-    const markSseClosed = (abortPendingIfEphemeral: boolean): void => {
-      closed = true;
-      if (keepaliveTimer !== null) {
-        clearInterval(keepaliveTimer);
-        keepaliveTimer = null;
-      }
-      if (abortPendingIfEphemeral && sseAbort && !sseAbort.signal.aborted) {
-        sseAbort.abort();
-      }
-    };
-
-    // Listen on `res` rather than `req`: in Node 22+, `req` emits `close` as soon
-    // as `express.json()` finishes reading the POST body, before jobs finish.
     // For detached targeted jobs, disconnect only closes SSE writes and never
     // aborts the background Muse job controller.
-    res.on("close", () => {
-      markSseClosed(!res.writableEnded);
+    const sseAbort = target ? null : new AbortController();
+    const sse = openSseStream(res, {
+      onClientDisconnect: () => {
+        if (sseAbort && !sseAbort.signal.aborted) {
+          sseAbort.abort();
+        }
+      },
     });
-    res.on("error", () => {
-      markSseClosed(true);
-    });
-
-    const writeRaw = (chunk: string): void => {
-      if (closed || res.writableEnded || res.destroyed) return;
-      try {
-        res.write(chunk);
-      } catch {
-        markSseClosed(true);
-      }
-    };
-
-    const writeEvent = (event: string, data: unknown): void => {
-      writeRaw(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
-
-    keepaliveTimer = setInterval(() => {
-      if (closed || res.writableEnded || res.destroyed) {
-        markSseClosed(!res.writableEnded);
-        return;
-      }
-      writeRaw(": keepalive\n\n");
-    }, SSE_KEEPALIVE_INTERVAL_MS);
 
     const jobSignal = detachedController ? detachedController.signal : sseAbort!.signal;
 
     try {
-      writeEvent(
+      sse.writeEvent(
         "started",
         detachedJobId ? { job_id: detachedJobId, jobs: jobsMeta } : { jobs: jobsMeta },
       );
@@ -2571,8 +3163,14 @@ async function handleProjectGenerate(
                 target,
                 result,
               );
+              if (mergeMeta) {
+                relayEvents.emitToolProjectUpdated(project.id, {
+                  state_revision: mergeMeta.state_revision,
+                  updated_at: mergeMeta.updated_at,
+                });
+              }
             }
-            writeEvent(
+            sse.writeEvent(
               "result",
               mergeMeta
                 ? {
@@ -2595,8 +3193,14 @@ async function handleProjectGenerate(
           target,
           results,
         );
+        if (finalizeMeta) {
+          relayEvents.emitToolProjectUpdated(project.id, {
+            state_revision: finalizeMeta.state_revision,
+            updated_at: finalizeMeta.updated_at,
+          });
+        }
       }
-      writeEvent(
+      sse.writeEvent(
         "done",
         detachedJobId
           ? {
@@ -2615,17 +3219,7 @@ async function handleProjectGenerate(
       if (detachedJobId) {
         activeJobControllers.delete(detachedJobId);
       }
-      if (keepaliveTimer !== null) {
-        clearInterval(keepaliveTimer);
-        keepaliveTimer = null;
-      }
-      if (!closed && !res.writableEnded && !res.destroyed) {
-        try {
-          res.end();
-        } catch {
-          closed = true;
-        }
-      }
+      sse.close();
     }
     return;
   }
@@ -2638,13 +3232,19 @@ async function handleProjectGenerate(
           .catch((err: unknown) => toGenerateErrorResult(jobIndex, targetMuse, err))
           .then((result) => {
             results[jobIndex] = result;
-            mergeGenerationResultTx.immediate(
+            const mergeMeta = mergeGenerationResultTx.immediate(
               detachedJobId,
               project.id,
               auth.userId,
               target,
               result,
             );
+            if (mergeMeta) {
+              relayEvents.emitToolProjectUpdated(project.id, {
+                state_revision: mergeMeta.state_revision,
+                updated_at: mergeMeta.updated_at,
+              });
+            }
           }),
       );
 
@@ -2656,6 +3256,12 @@ async function handleProjectGenerate(
         target,
         results,
       );
+      if (finalizeMeta) {
+        relayEvents.emitToolProjectUpdated(project.id, {
+          state_revision: finalizeMeta.state_revision,
+          updated_at: finalizeMeta.updated_at,
+        });
+      }
       if (!res.writableEnded && !res.destroyed) {
         res.json({
           job_id: detachedJobId,
@@ -2689,6 +3295,49 @@ async function handleProjectGenerate(
   res.json({ results });
 }
 
+function handleProjectEvents(req: Request, res: Response): void {
+  const auth = getOwnerAuth(req);
+  const project = getOwnedProjectOr404(req, res, auth.userId);
+  if (!project) return;
+
+  const sse = openSseStream(res, {
+    keepaliveIntervalMs: PROJECT_EVENTS_KEEPALIVE_MS,
+  });
+
+  const unsubUpdate = relayEvents.onToolProjectUpdated(project.id, (evt) => {
+    if (sse.isClosed()) return;
+    let stateRevision = evt.state_revision;
+    let updatedAt = evt.updated_at;
+    if (typeof stateRevision !== "number" || !Number.isFinite(stateRevision)) {
+      const latest = selectProjectRevisionStmt.get(project.id, auth.userId) as
+        | { state_revision: number; updated_at: string }
+        | undefined;
+      stateRevision = latest?.state_revision ?? project.state_revision;
+      updatedAt = latest?.updated_at ?? updatedAt;
+    }
+    sse.writeEvent("update", {
+      project_id: project.id,
+      state_revision: stateRevision,
+      updated_at: updatedAt,
+    });
+  });
+
+  const unsubShutdown = relayEvents.onRelayShutdown(() => {
+    unsubUpdate();
+    unsubShutdown();
+    sse.close();
+  });
+
+  res.on("close", () => {
+    unsubUpdate();
+    unsubShutdown();
+  });
+  res.on("error", () => {
+    unsubUpdate();
+    unsubShutdown();
+  });
+}
+
 /** Mounts the fixed-tool project CRUD and CinemaFlow execution routes. */
 export function mountTools(app: Express): void {
   const jsonParser = express.json({ limit: "10mb" });
@@ -2700,6 +3349,7 @@ export function mountTools(app: Express): void {
     handleCreateProject,
   );
   app.get("/api/tools/projects/:id", requireOwnerAuth, handleGetProject);
+  app.get("/api/tools/projects/:id/events", requireOwnerAuth, handleProjectEvents);
   app.get(
     "/api/tools/projects/:id/jobs",
     requireOwnerAuth,

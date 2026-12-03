@@ -5753,6 +5753,297 @@ async function main(): Promise<void> {
       assert.equal(staleRow, undefined, "Stale missing-disk row matching sha256 must be pruned");
     });
 
+    await test("14c. Reverse paged infinite scroll (/thread, /groups/:id/thread batch boundary, /openai-messages >300 rows)", async () => {
+      const ownerTok8 = await loginOwner(srv8.baseUrl, ownerEmail, initialPassword);
+      const ownerHeaders8 = {
+        Authorization: `Bearer ${ownerTok8}`,
+        "Content-Type": "application/json",
+      };
+      const meRes = await httpJson(`${srv8.baseUrl}/api/auth/me`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${ownerTok8}` },
+      });
+      assert.equal(meRes.status, 200);
+      const ownerId = (meRes.body as { user: { id: string } }).user.id;
+
+      // 1. Private thread /api/muses/:recipient/thread reverse keyset pagination
+      const pageMuse = await seedMuseOn(srv8.baseUrl, ownerTok8, "PageMuse");
+      const museMsgIds: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        const sub = await httpJson(`${srv8.baseUrl}/api/messages/submit`, {
+          method: "POST",
+          headers: ownerHeaders8,
+          body: JSON.stringify({
+            recipient: pageMuse.recipient,
+            action: "chat",
+            params: { prompt: `dm-page-${i}` },
+          }),
+        });
+        assert.equal(sub.status, 201);
+        museMsgIds.push((sub.body as { id: string }).id);
+      }
+
+      const rwDb1 = new Database(srv8.dbPath);
+      rwDb1.transaction(() => {
+        for (let i = 0; i < museMsgIds.length; i++) {
+          const ts = new Date(Date.UTC(2026, 1, 1, 0, 0, i)).toISOString();
+          rwDb1
+            .prepare("UPDATE relay_messages SET created_at = ? WHERE id = ?")
+            .run(ts, museMsgIds[i]);
+        }
+      })();
+      rwDb1.close();
+
+      type MusePageBody = {
+        items: Array<{ message: { id: string; params: { prompt?: string } } }>;
+        has_more: boolean;
+        next_cursor: { before: string; before_id: string } | null;
+      };
+      const dmP1 = await httpJson(
+        `${srv8.baseUrl}/api/muses/${encodeURIComponent(pageMuse.recipient)}/thread?limit=2`,
+        { method: "GET", headers: ownerHeaders8 },
+      );
+      assert.equal(dmP1.status, 200);
+      const dmB1 = dmP1.body as MusePageBody;
+      assert.deepEqual(
+        dmB1.items.map((it) => it.message.params.prompt),
+        ["dm-page-3", "dm-page-4"],
+      );
+      assert.equal(dmB1.has_more, true);
+      assert.ok(dmB1.next_cursor);
+
+      const dmP2 = await httpJson(
+        `${srv8.baseUrl}/api/muses/${encodeURIComponent(pageMuse.recipient)}/thread?limit=2&before=${encodeURIComponent(dmB1.next_cursor.before)}&before_id=${encodeURIComponent(dmB1.next_cursor.before_id)}`,
+        { method: "GET", headers: ownerHeaders8 },
+      );
+      assert.equal(dmP2.status, 200);
+      const dmB2 = dmP2.body as MusePageBody;
+      assert.deepEqual(
+        dmB2.items.map((it) => it.message.params.prompt),
+        ["dm-page-1", "dm-page-2"],
+      );
+      assert.equal(dmB2.has_more, true);
+      assert.ok(dmB2.next_cursor);
+
+      const dmP3 = await httpJson(
+        `${srv8.baseUrl}/api/muses/${encodeURIComponent(pageMuse.recipient)}/thread?limit=2&before=${encodeURIComponent(dmB2.next_cursor.before)}&before_id=${encodeURIComponent(dmB2.next_cursor.before_id)}`,
+        { method: "GET", headers: ownerHeaders8 },
+      );
+      assert.equal(dmP3.status, 200);
+      const dmB3 = dmP3.body as MusePageBody;
+      assert.deepEqual(
+        dmB3.items.map((it) => it.message.params.prompt),
+        ["dm-page-0"],
+      );
+      assert.equal(dmB3.has_more, false);
+      assert.equal(dmB3.next_cursor, null);
+
+      // 2. Group thread /api/groups/:id/thread preserves fan-out batch_id across boundary
+      const grpA = await seedMuseOn(srv8.baseUrl, ownerTok8, "PageGrpA");
+      const grpB = await seedMuseOn(srv8.baseUrl, ownerTok8, "PageGrpB");
+      const grpCreate = await httpJson(`${srv8.baseUrl}/api/groups`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          name: "Paging Fanout Group",
+          members: [
+            { muse_recipient: grpA.recipient, name: grpA.name },
+            { muse_recipient: grpB.recipient, name: grpB.name },
+          ],
+        }),
+      });
+      assert.equal(grpCreate.status, 201);
+      const grpId = (grpCreate.body as { id: string }).id;
+
+      const firstMsgIds: string[] = [];
+      for (let b = 0; b < 3; b++) {
+        const sub = await httpJson(`${srv8.baseUrl}/api/messages/submit`, {
+          method: "POST",
+          headers: ownerHeaders8,
+          body: JSON.stringify({
+            group_id: grpId,
+            action: "chat",
+            params: { prompt: `@${grpA.name} @${grpB.name} batch-${b}` },
+          }),
+        });
+        assert.equal(sub.status, 201);
+        const msgIds = (sub.body as { message_ids: string[] }).message_ids;
+        assert.equal(msgIds.length, 2);
+        firstMsgIds.push(msgIds[0]);
+      }
+
+      const batchIds: string[] = [];
+      const rwDb2 = new Database(srv8.dbPath);
+      rwDb2.transaction(() => {
+        for (let b = 0; b < firstMsgIds.length; b++) {
+          const row = rwDb2
+            .prepare("SELECT batch_id FROM relay_group_posts WHERE message_id = ? LIMIT 1")
+            .get(firstMsgIds[b]) as { batch_id: string };
+          assert.ok(row?.batch_id);
+          batchIds.push(row.batch_id);
+          const ts = new Date(Date.UTC(2026, 1, 1, 1, 0, b)).toISOString();
+          rwDb2
+            .prepare("UPDATE relay_group_posts SET created_at = ? WHERE group_id = ? AND batch_id = ?")
+            .run(ts, grpId, row.batch_id);
+          rwDb2
+            .prepare(
+              "UPDATE relay_messages SET created_at = ? WHERE id IN (SELECT message_id FROM relay_group_posts WHERE group_id = ? AND batch_id = ?)",
+            )
+            .run(ts, grpId, row.batch_id);
+        }
+      })();
+      rwDb2.close();
+
+      type GroupPageBody = {
+        posts: Array<{ message_id: string; batch_id: string }>;
+        messages: Array<{ id: string; recipient: string }>;
+        has_more: boolean;
+        next_cursor: { before: string; before_id: string } | null;
+      };
+      // 3 batches * 2 fan-out rows = 6 rows. limit=3 cuts mid-batch-1 unless expanded to complete batch!
+      const gp1 = await httpJson(`${srv8.baseUrl}/api/groups/${grpId}/thread?limit=3`, {
+        method: "GET",
+        headers: ownerHeaders8,
+      });
+      assert.equal(gp1.status, 200);
+      const gb1 = gp1.body as GroupPageBody;
+      assert.equal(
+        gb1.posts.length,
+        4,
+        "Group fan-out batch_id must not split across page boundary",
+      );
+      assert.equal(gb1.messages.length, 4);
+      assert.equal(gb1.has_more, true);
+      assert.ok(gb1.next_cursor);
+      const p1Batches = new Set(gb1.posts.map((p) => p.batch_id));
+      assert.equal(p1Batches.size, 2);
+      assert.ok(p1Batches.has(batchIds[1]) && p1Batches.has(batchIds[2]));
+
+      const gp2 = await httpJson(
+        `${srv8.baseUrl}/api/groups/${grpId}/thread?limit=3&before=${encodeURIComponent(gb1.next_cursor.before)}&before_id=${encodeURIComponent(gb1.next_cursor.before_id)}`,
+        { method: "GET", headers: ownerHeaders8 },
+      );
+      assert.equal(gp2.status, 200);
+      const gb2 = gp2.body as GroupPageBody;
+      assert.equal(gb2.posts.length, 2);
+      assert.equal(gb2.messages.length, 2);
+      assert.equal(gb2.has_more, false);
+      assert.equal(gb2.next_cursor, null);
+      assert.ok(gb2.posts.every((p) => p.batch_id === batchIds[0]));
+
+      // 3. OpenAI messages >300 rows returns newest first and pages cleanly to the oldest
+      const projCreate = await httpJson(`${srv8.baseUrl}/api/projects`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({ name: "Paging OpenAI Project" }),
+      });
+      assert.equal(projCreate.status, 201);
+      const projId = (projCreate.body as { data: { id: string } }).data.id;
+
+      const oaCreate = await httpJson(`${srv8.baseUrl}/api/openai-agents`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          name: "PagingGPT",
+          base_url: "https://api.openai.com/v1",
+          model: "gpt-4o-mini",
+          api_key: "sk-test-paging",
+          system_prompt: "Paging test",
+        }),
+      });
+      assert.equal(oaCreate.status, 201);
+      const oaId = (oaCreate.body as { data: { id: string } }).data.id;
+
+      await httpJson(`${srv8.baseUrl}/api/projects/${projId}/agents`, {
+        method: "PUT",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          desired: [{ agent_kind: "openai", agent_ref: oaId, agent_name: "PagingGPT" }],
+        }),
+      });
+
+      const convCreate = await httpJson(`${srv8.baseUrl}/api/conversations`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          project_id: projId,
+          title: "Long OpenAI Paging Conv",
+          mode: "openai",
+          participants: [{ kind: "openai", ref: oaId, name: "PagingGPT" }],
+        }),
+      });
+      assert.equal(convCreate.status, 201);
+      const convId = (convCreate.body as { data: { id: string } }).data.id;
+
+      const totalOai = 310;
+      const rwDb3 = new Database(srv8.dbPath);
+      const insOai = rwDb3.prepare(
+        `INSERT INTO relay_openai_messages
+           (id, conversation_id, owner_id, role, agent_ref, agent_name, content, status, file_paths, created_at)
+         VALUES (?, ?, ?, 'agent', ?, 'PagingGPT', ?, 'done', '[]', ?)`,
+      );
+      rwDb3.transaction(() => {
+        for (let i = 0; i < totalOai; i++) {
+          const ts = new Date(Date.UTC(2026, 1, 2, 0, 0, i)).toISOString();
+          insOai.run(
+            `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+            convId,
+            ownerId,
+            oaId,
+            `oai-msg-${String(i).padStart(3, "0")}`,
+            ts,
+          );
+        }
+      })();
+      rwDb3.close();
+
+      type OaiPageBody = {
+        data: Array<{ id: string; content: string }>;
+        has_more: boolean;
+        next_cursor: { before: string; before_id: string } | null;
+      };
+      const oaiLatest = await httpJson(
+        `${srv8.baseUrl}/api/conversations/${convId}/openai-messages`,
+        { method: "GET", headers: ownerHeaders8 },
+      );
+      assert.equal(oaiLatest.status, 200);
+      const oaiLatestBody = oaiLatest.body as OaiPageBody;
+      assert.equal(oaiLatestBody.data.length, 40);
+      assert.equal(oaiLatestBody.data[0].content, "oai-msg-270");
+      assert.equal(
+        oaiLatestBody.data[39].content,
+        "oai-msg-309",
+        "Must return newest messages above old 300-row cap",
+      );
+      assert.equal(oaiLatestBody.has_more, true);
+
+      // Walk backwards across full 310-row history in chunks of 100
+      const collected: string[] = [];
+      let cursor: { before: string; before_id: string } | null = null;
+      for (let guard = 0; guard < 10; guard++) {
+        const qs = cursor
+          ? `limit=100&before=${encodeURIComponent(cursor.before)}&before_id=${encodeURIComponent(cursor.before_id)}`
+          : "limit=100";
+        const pg = await httpJson(
+          `${srv8.baseUrl}/api/conversations/${convId}/openai-messages?${qs}`,
+          { method: "GET", headers: ownerHeaders8 },
+        );
+        assert.equal(pg.status, 200);
+        const body = pg.body as OaiPageBody;
+        // Prepend older slice
+        collected.unshift(...body.data.map((r) => r.content));
+        if (!body.has_more) {
+          assert.equal(body.next_cursor, null);
+          break;
+        }
+        assert.ok(body.next_cursor);
+        cursor = body.next_cursor;
+      }
+      assert.equal(collected.length, totalOai);
+      assert.equal(collected[0], "oai-msg-000");
+      assert.equal(collected[totalOai - 1], "oai-msg-309");
+    });
+
     await srv8.stop();
   } finally {
     for (const srv of servers) {

@@ -3,7 +3,12 @@ import express, { type Express, type Request, type Response } from "express";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { isSubmitFrozen } from "./env.js";
+import { cancelProjectWaiters } from "./cinemaManager.js";
 import { submitRelayMessage } from "./relay/index.js";
+import {
+  analyzeAndMergeOwnerMessageToRules,
+  findCinemaProjectByGroup,
+} from "./studioWorkspace.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -39,6 +44,47 @@ function parseIntBounded(
   const parsed = Number(raw);
   if (!Number.isInteger(parsed)) return fallback;
   return Math.max(min, Math.min(max, parsed));
+}
+
+const DEFAULT_THREAD_PAGE_LIMIT = 40;
+const MAX_THREAD_PAGE_LIMIT = 200;
+
+interface ThreadCursor {
+  before: string;
+  beforeId: string | null;
+}
+
+function parseThreadCursor(req: Request): { limit: number; cursor: ThreadCursor | null } {
+  const limit = parseIntBounded(
+    queryStr(req.query.limit),
+    1,
+    MAX_THREAD_PAGE_LIMIT,
+    DEFAULT_THREAD_PAGE_LIMIT,
+  );
+  const beforeRaw = queryStr(req.query.before)?.trim() ?? "";
+  const beforeIdRaw = queryStr(req.query.before_id)?.trim() ?? "";
+  if (!beforeRaw) return { limit, cursor: null };
+  return {
+    limit,
+    cursor: {
+      before: beforeRaw,
+      beforeId: beforeIdRaw || null,
+    },
+  };
+}
+
+function buildKeysetBeforeFilter(
+  cursor: ThreadCursor | null,
+  idColumn: "id" | "message_id" = "id",
+): { sql: string; params: unknown[] } {
+  if (!cursor) return { sql: "", params: [] };
+  if (cursor.beforeId) {
+    return {
+      sql: ` AND (created_at < ? OR (created_at = ? AND ${idColumn} < ?))`,
+      params: [cursor.before, cursor.before, cursor.beforeId],
+    };
+  }
+  return { sql: " AND created_at < ?", params: [cursor.before] };
 }
 
 function isValidRecipient(raw: string): boolean {
@@ -574,34 +620,44 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
 
-      const rows = threadId
+      const { limit, cursor } = parseThreadCursor(req);
+      const beforeFilter = buildKeysetBeforeFilter(cursor, "id");
+
+      const rawRows = threadId
         ? (db
             .prepare(
               `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at
                FROM relay_messages
                WHERE owner_id = ? AND LOWER(recipient) = ? AND action != 'command'
-                 AND json_extract(params, '$.thread_id') = ?
-               ORDER BY created_at DESC
-               LIMIT 50`,
+                 AND json_extract(params, '$.thread_id') = ?${beforeFilter.sql}
+               ORDER BY created_at DESC, id DESC
+               LIMIT ?`,
             )
-            .all(auth.userId, recipient, threadId) as RelayMessageDbRow[])
+            .all(auth.userId, recipient, threadId, ...beforeFilter.params, limit + 1) as RelayMessageDbRow[])
         : (db
             .prepare(
               `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at
                FROM relay_messages
                WHERE owner_id = ? AND LOWER(recipient) = ? AND action != 'command'
-                 AND json_extract(params, '$.thread_id') IS NULL
-               ORDER BY created_at DESC
-               LIMIT 50`,
+                 AND json_extract(params, '$.thread_id') IS NULL${beforeFilter.sql}
+               ORDER BY created_at DESC, id DESC
+               LIMIT ?`,
             )
-            .all(auth.userId, recipient) as RelayMessageDbRow[]);
+            .all(auth.userId, recipient, ...beforeFilter.params, limit + 1) as RelayMessageDbRow[]);
 
-      const byMessage = fetchResultsByMessageIds(rows.map((r) => r.id));
-      const items = [...rows].reverse().map((m) => ({
+      const hasMore = rawRows.length > limit;
+      const rowsDesc = hasMore ? rawRows.slice(0, limit) : rawRows;
+      const rowsAsc = [...rowsDesc].reverse();
+      const byMessage = fetchResultsByMessageIds(rowsAsc.map((r) => r.id));
+      const items = rowsAsc.map((m) => ({
         message: mapRelayMessage(m),
         result: byMessage.get(m.id) ?? null,
       }));
-      res.json({ items });
+      const nextCursor =
+        hasMore && rowsAsc.length > 0
+          ? { before: rowsAsc[0]!.created_at, before_id: rowsAsc[0]!.id }
+          : null;
+      res.json({ items, has_more: hasMore, next_cursor: nextCursor });
     },
   );
 
@@ -618,6 +674,37 @@ export function mountOwnerApi(app: Express): void {
       }
       const auth = getOwnerAuth(req);
       const result = await submitRelayMessage(auth.userId, req.body);
+      if (
+        result.status === 201 &&
+        result.body.status === "pending" &&
+        req.body &&
+        typeof req.body === "object" &&
+        !Array.isArray(req.body) &&
+        !(req.body as { speaker?: unknown }).speaker &&
+        typeof (req.body as { group_id?: unknown }).group_id === "string"
+      ) {
+        const groupId = (req.body as { group_id: string }).group_id;
+        const params = (req.body as { params?: unknown }).params;
+        const prompt =
+          params &&
+          typeof params === "object" &&
+          !Array.isArray(params) &&
+          typeof (params as { prompt?: unknown }).prompt === "string"
+            ? (params as { prompt: string }).prompt
+            : "";
+        if (prompt.includes("@")) {
+          const cinemaProj = findCinemaProjectByGroup(groupId, auth.userId);
+          if (cinemaProj) {
+            void analyzeAndMergeOwnerMessageToRules({
+              projectId: cinemaProj.project_id,
+              ownerId: auth.userId,
+              ownerMessage: prompt,
+              conversationId: cinemaProj.conversation_id,
+              logToChat: true,
+            });
+          }
+        }
+      }
       res.status(result.status).json(result.body);
     },
   );
@@ -901,15 +988,10 @@ export function mountOwnerApi(app: Express): void {
           ? group.rules
           : null;
 
-      const posts = db
-        .prepare(
-          `SELECT message_id, group_id, from_kind, from_name, turn, batch_id, created_at
-           FROM relay_group_posts
-           WHERE group_id = ? AND owner_id = ?
-           ORDER BY created_at ASC
-           LIMIT 400`,
-        )
-        .all(groupId, auth.userId) as Array<{
+      const { limit, cursor } = parseThreadCursor(req);
+      const beforeFilter = buildKeysetBeforeFilter(cursor, "message_id");
+
+      type GroupPostDbRow = {
         message_id: string;
         group_id: string;
         from_kind: string;
@@ -917,7 +999,66 @@ export function mountOwnerApi(app: Express): void {
         turn: number;
         batch_id: string;
         created_at: string;
-      }>;
+      };
+
+      const rawPosts = db
+        .prepare(
+          `SELECT message_id, group_id, from_kind, from_name, turn, batch_id, created_at
+           FROM relay_group_posts
+           WHERE group_id = ? AND owner_id = ?${beforeFilter.sql}
+           ORDER BY created_at DESC, message_id DESC
+           LIMIT ?`,
+        )
+        .all(groupId, auth.userId, ...beforeFilter.params, limit + 1) as GroupPostDbRow[];
+
+      const hasMoreInitial = rawPosts.length > limit;
+      const postsDesc = hasMoreInitial ? rawPosts.slice(0, limit) : rawPosts;
+      const seenPostIds = new Set(postsDesc.map((p) => p.message_id));
+      const oldestInSlice = postsDesc[postsDesc.length - 1];
+      if (hasMoreInitial && oldestInSlice && oldestInSlice.from_kind === "owner") {
+        const siblings = db
+          .prepare(
+            `SELECT message_id, group_id, from_kind, from_name, turn, batch_id, created_at
+             FROM relay_group_posts
+             WHERE group_id = ? AND owner_id = ? AND batch_id = ? AND from_kind = 'owner'`,
+          )
+          .all(groupId, auth.userId, oldestInSlice.batch_id) as GroupPostDbRow[];
+        for (const sib of siblings) {
+          if (!seenPostIds.has(sib.message_id)) {
+            seenPostIds.add(sib.message_id);
+            postsDesc.push(sib);
+          }
+        }
+      }
+
+      const posts = [...postsDesc].sort(
+        (a, b) =>
+          a.created_at.localeCompare(b.created_at) ||
+          a.message_id.localeCompare(b.message_id),
+      );
+      const oldestIncluded = posts[0];
+      let hasMore = false;
+      if (oldestIncluded) {
+        const moreRow = db
+          .prepare(
+            `SELECT 1 FROM relay_group_posts
+             WHERE group_id = ? AND owner_id = ?
+               AND (created_at < ? OR (created_at = ? AND message_id < ?))
+             LIMIT 1`,
+          )
+          .get(
+            groupId,
+            auth.userId,
+            oldestIncluded.created_at,
+            oldestIncluded.created_at,
+            oldestIncluded.message_id,
+          );
+        hasMore = Boolean(moreRow);
+      }
+      const nextCursor =
+        hasMore && oldestIncluded
+          ? { before: oldestIncluded.created_at, before_id: oldestIncluded.message_id }
+          : null;
 
       const members = db
         .prepare(
@@ -978,7 +1119,16 @@ export function mountOwnerApi(app: Express): void {
         results = rawResults.map(mapRelayResult);
       }
 
-      res.json({ posts, members, rules, messages, results, muses });
+      res.json({
+        posts,
+        members,
+        rules,
+        messages,
+        results,
+        muses,
+        has_more: hasMore,
+        next_cursor: nextCursor,
+      });
     },
   );
 
@@ -1183,18 +1333,33 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
 
-      const rows = db
+      const { limit, cursor } = parseThreadCursor(req);
+      const beforeFilter = buildKeysetBeforeFilter(cursor, "id");
+
+      const rawRows = db
         .prepare(
           `SELECT id, conversation_id, role, agent_ref, agent_name, content,
                   file_paths, reply_to, status, error, turn, claimed_at, created_at
            FROM relay_openai_messages
-           WHERE conversation_id = ? AND owner_id = ?
-           ORDER BY created_at ASC
-           LIMIT 300`,
+           WHERE conversation_id = ? AND owner_id = ?${beforeFilter.sql}
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?`,
         )
-        .all(convId, auth.userId) as OpenAIMessageDbRow[];
+        .all(convId, auth.userId, ...beforeFilter.params, limit + 1) as OpenAIMessageDbRow[];
 
-      res.json({ data: rows.map(mapOpenAIMessageRow) });
+      const hasMore = rawRows.length > limit;
+      const rowsDesc = hasMore ? rawRows.slice(0, limit) : rawRows;
+      const rowsAsc = [...rowsDesc].reverse();
+      const nextCursor =
+        hasMore && rowsAsc.length > 0
+          ? { before: rowsAsc[0]!.created_at, before_id: rowsAsc[0]!.id }
+          : null;
+
+      res.json({
+        data: rowsAsc.map(mapOpenAIMessageRow),
+        has_more: hasMore,
+        next_cursor: nextCursor,
+      });
     },
   );
 
@@ -1901,7 +2066,7 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
 
-      const deleted = db.transaction(() => {
+      const outcome = db.transaction(() => {
         const conv = db
           .prepare(
             "SELECT id, group_id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
@@ -1909,7 +2074,13 @@ export function mountOwnerApi(app: Express): void {
           .get(id, auth.userId) as
           | { id: string; group_id: string | null }
           | undefined;
-        if (!conv) return false;
+        if (!conv) return { deleted: false as const, managerProjectId: null as string | null };
+
+        const mgr = db
+          .prepare(
+            "SELECT project_id FROM relay_cinema_managers WHERE conversation_id = ? AND owner_id = ? LIMIT 1",
+          )
+          .get(id, auth.userId) as { project_id: string } | undefined;
 
         db.prepare(
           "DELETE FROM relay_conversations WHERE id = ? AND owner_id = ?",
@@ -1927,12 +2098,15 @@ export function mountOwnerApi(app: Express): void {
           "DELETE FROM relay_messages WHERE owner_id = ? AND json_extract(params, '$.thread_id') = ?",
         ).run(auth.userId, id);
 
-        return true;
+        return { deleted: true as const, managerProjectId: mgr?.project_id ?? null };
       })();
 
-      if (!deleted) {
+      if (!outcome.deleted) {
         res.status(404).json({ error: "conversation_not_found" });
         return;
+      }
+      if (outcome.managerProjectId) {
+        cancelProjectWaiters(outcome.managerProjectId);
       }
       res.json({ ok: true });
     },

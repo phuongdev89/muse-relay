@@ -169,6 +169,7 @@ const server = app.listen(env.port, () => {
       `(fileStorage=gateway, staticDashboard=${hasStaticDashboard})`,
   );
 });
+server.requestTimeout = 0;
 attachRelayWebSocket(server);
 
 const rawGraceMs = Number(process.env.SHUTDOWN_GRACE_MS);

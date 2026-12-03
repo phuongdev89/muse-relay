@@ -254,6 +254,28 @@ export function parseConsoleTab(raw: string | undefined): ConsoleTab {
 
 export type CinemaFlowSceneRole = "hook" | "setup" | "body" | "reward";
 
+export type CinemaFlowAssetKind = "product" | "prop" | "setting" | "other";
+
+export interface CinemaFlowAssetPlan {
+  id: string;
+  nameVi: string;
+  kind: CinemaFlowAssetKind;
+  prompt: string;
+  usesCharacterRef?: boolean;
+}
+
+export interface CinemaFlowAssetState {
+  id: string;
+  nameVi: string;
+  kind: CinemaFlowAssetKind;
+  prompt: string;
+  usesCharacterRef?: boolean;
+  candidates: CinemaFlowMediaRef[];
+  selected: CinemaFlowMediaRef | null;
+  isGenerating?: boolean;
+  error?: string | null;
+}
+
 export interface CinemaFlowScenePlan {
   id: string;
   nameVi: string;
@@ -273,7 +295,9 @@ export interface CinemaFlowStoryboard {
   topic: string;
   category: string;
   totalDurationSeconds: number;
+  assets?: CinemaFlowAssetPlan[];
   scenes: CinemaFlowScenePlan[];
+  imageEdges?: CinemaFlowEdge[];
   dependencyExplanation: string;
 }
 
@@ -335,7 +359,9 @@ export interface CinemaFlowProjectState {
   defaultVideoDuration: number;
   autoSequential: boolean;
   autoReuseImages: boolean;
+  managerTimeoutSeconds?: number;
   characterImages: CinemaFlowMediaRef[];
+  assets?: CinemaFlowAssetState[];
   storyboard: CinemaFlowStoryboard | null;
   scenes: CinemaFlowSceneState[];
   nodePositions: Record<string, CinemaFlowNodePosition>;

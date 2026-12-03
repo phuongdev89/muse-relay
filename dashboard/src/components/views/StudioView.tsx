@@ -23,6 +23,7 @@ import {
 import { ErrorMsg, Modal, toast } from "../common/ui";
 import { ToolProjectModal } from "../modals/ToolProjectModal";
 import { CinemaFlowCanvas } from "./CinemaFlowCanvas";
+import { CinemaFlowLlmCanvas } from "./CinemaFlowLlmCanvas";
 import "./StudioView.css";
 
 function extractProjectSummary(project: ToolProject): {
@@ -247,10 +248,12 @@ export function StudioView(props: {
   }
 
   if (canRenderActiveCanvas && activeProject) {
+    const isLlmManaged = Boolean(activeProject.manager?.enabled);
+    const CanvasComponent = isLlmManaged ? CinemaFlowLlmCanvas : CinemaFlowCanvas;
     return (
       <section className="studio-pane studio-canvas-mode" aria-label={tool.name}>
-        <CinemaFlowCanvas
-          key={activeProject.id}
+        <CanvasComponent
+          key={`${activeProject.id}:${isLlmManaged ? "llm" : "manual"}`}
           project={activeProject}
           muses={muses}
           openaiAgents={openaiAgents}

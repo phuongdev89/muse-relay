@@ -1,3 +1,5 @@
+import http from "node:http";
+import https from "node:https";
 import type { Request, Response } from "express";
 import { getOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
@@ -9,6 +11,11 @@ import {
   isGatewayFilePath,
   readGatewayFileBuffer,
 } from "./files.js";
+import {
+  analyzeAndMergeOwnerMessageToRules,
+  buildStudioLlmPrefix,
+  findCinemaProjectByConversation,
+} from "./studioWorkspace.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -205,6 +212,122 @@ export async function fetchOpenAIAgentById(
   return { row, status: 200 };
 }
 
+export interface OpenAIChatStreamProgress {
+  chars: number;
+  contentChars: number;
+  reasoningChars: number;
+  phase: "thinking" | "writing";
+}
+
+interface HttpStreamResponse {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  res: http.IncomingMessage;
+}
+
+function toAbortError(reason: unknown): Error {
+  if (reason instanceof Error) return reason;
+  return new DOMException(
+    typeof reason === "string" && reason ? reason : "Request aborted",
+    "AbortError",
+  );
+}
+
+/**
+ * Sends an HTTP/HTTPS POST JSON request using `node:http` / `node:https`
+ * rather than `fetch` (undici) so built-in 300s `headersTimeout` / `bodyTimeout`
+ * ceilings cannot cut off long-running reasoning or streaming responses.
+ */
+function postJsonStream(opts: {
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+  signal: AbortSignal;
+}): Promise<HttpStreamResponse> {
+  return new Promise((resolve, reject) => {
+    if (opts.signal.aborted) {
+      reject(toAbortError(opts.signal.reason));
+      return;
+    }
+
+    const parsed = new URL(opts.url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      reject(new Error(`Unsupported protocol: ${parsed.protocol}`));
+      return;
+    }
+
+    const transport = parsed.protocol === "https:" ? https : http;
+    const payload = Buffer.from(opts.body, "utf8");
+    let settled = false;
+    let activeRes: http.IncomingMessage | null = null;
+
+    const cleanupAbort = () => {
+      opts.signal.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanupAbort();
+      reject(err);
+    };
+
+    const req = transport.request(
+      parsed,
+      {
+        method: "POST",
+        headers: {
+          ...opts.headers,
+          "Content-Length": String(payload.byteLength),
+        },
+      },
+      (res) => {
+        activeRes = res;
+        // Guard against unhandled 'error' events when destroying early on [DONE] or abort.
+        res.on("error", () => {});
+        res.once("close", cleanupAbort);
+        if (!settled) {
+          settled = true;
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            res,
+          });
+        }
+      },
+    );
+
+    const onAbort = () => {
+      const reason = toAbortError(opts.signal.reason);
+      req.destroy(reason);
+      activeRes?.destroy(reason);
+      fail(reason);
+    };
+
+    opts.signal.addEventListener("abort", onAbort, { once: true });
+    req.setTimeout(0);
+    req.on("socket", (socket) => {
+      socket.setTimeout(0);
+    });
+    req.on("error", (err) => {
+      fail(err);
+    });
+    req.end(payload);
+  });
+}
+
+async function readHttpBodyText(
+  stream: http.IncomingMessage,
+  onChunk?: () => void,
+): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) {
+    onChunk?.();
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 /**
  * Calls an OpenAI-compatible `/chat/completions` endpoint with `stream: true`,
  * safely buffering UTF-8 chunks and SSE lines so partial JSON frames or
@@ -218,13 +341,27 @@ export async function fetchOpenAIChatStreamed(opts: {
   model: string;
   messages: ChatMessage[];
   idleTimeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (info: OpenAIChatStreamProgress) => void;
 }): Promise<
   | { ok: true; content: string }
   | { ok: false; error: string; message: string; isTimeout?: boolean }
 > {
+  const externalSignal = opts.signal;
+  if (externalSignal?.aborted) {
+    return {
+      ok: false,
+      isTimeout: false,
+      error: "aborted",
+      message: "Request aborted",
+    };
+  }
+
   const idleTimeoutMs = opts.idleTimeoutMs ?? 180_000;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let activeStream: http.IncomingMessage | null = null;
+
   const resetTimer = () => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
@@ -232,13 +369,21 @@ export async function fetchOpenAIChatStreamed(opts: {
     }, idleTimeoutMs);
   };
 
+  const onExternalAbort = () => {
+    controller.abort(
+      externalSignal?.reason ?? new DOMException("Request aborted", "AbortError"),
+    );
+  };
+  externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
   resetTimer();
   try {
-    const upstream = await fetch(opts.targetUrl, {
-      method: "POST",
+    const upstream = await postJsonStream({
+      url: opts.targetUrl,
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${opts.apiKey}`,
+        Accept: "text/event-stream",
       },
       body: JSON.stringify({
         model: opts.model,
@@ -247,9 +392,11 @@ export async function fetchOpenAIChatStreamed(opts: {
       }),
       signal: controller.signal,
     });
+    activeStream = upstream.res;
+    resetTimer();
 
-    if (!upstream.ok) {
-      const rawText = await upstream.text();
+    if (upstream.status < 200 || upstream.status >= 300) {
+      const rawText = await readHttpBodyText(upstream.res, resetTimer);
       return {
         ok: false,
         error: "openai_upstream_failed",
@@ -257,9 +404,15 @@ export async function fetchOpenAIChatStreamed(opts: {
       };
     }
 
-    const contentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
-    if (!contentType.includes("text/event-stream") || !upstream.body) {
-      const rawText = await upstream.text();
+    const rawContentType = upstream.headers["content-type"];
+    const contentType = (
+      Array.isArray(rawContentType)
+        ? rawContentType.join(",")
+        : (rawContentType ?? "")
+    ).toLowerCase();
+
+    if (!contentType.includes("text/event-stream")) {
+      const rawText = await readHttpBodyText(upstream.res, resetTimer);
       const parsedResult = parseCompletionPayload(rawText);
       if (!parsedResult.ok) {
         const snippet = rawText.trim().slice(0, 160);
@@ -279,13 +432,20 @@ export async function fetchOpenAIChatStreamed(opts: {
           message: "OpenAI agent returned an empty reply",
         };
       }
+      opts.onProgress?.({
+        chars: content.length,
+        contentChars: content.length,
+        reasoningChars: 0,
+        phase: "writing",
+      });
       return { ok: true, content };
     }
 
-    const reader = upstream.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
     const parts: string[] = [];
+    let contentChars = 0;
+    let reasoningChars = 0;
 
     const processLine = (line: string): { done: boolean; err?: string } => {
       const trimmed = line.trim();
@@ -317,30 +477,59 @@ export async function fetchOpenAIChatStreamed(opts: {
         const first = choices[0] as Record<string, unknown> | undefined;
         if (first) {
           const delta = first.delta as Record<string, unknown> | undefined;
+          const msg = first.message as Record<string, unknown> | undefined;
+          let progressed = false;
+
           const deltaContent = delta?.content;
           if (typeof deltaContent === "string") {
             parts.push(deltaContent);
-          } else {
-            const msg = first.message as Record<string, unknown> | undefined;
-            if (typeof msg?.content === "string") {
-              parts.push(msg.content);
+            if (deltaContent.length > 0) {
+              contentChars += deltaContent.length;
+              progressed = true;
             }
+          } else if (typeof msg?.content === "string") {
+            parts.push(msg.content);
+            if (msg.content.length > 0) {
+              contentChars += msg.content.length;
+              progressed = true;
+            }
+          }
+
+          const deltaReasoning =
+            typeof delta?.reasoning_content === "string"
+              ? delta.reasoning_content
+              : typeof delta?.reasoning === "string"
+                ? delta.reasoning
+                : undefined;
+          if (deltaReasoning && deltaReasoning.length > 0) {
+            reasoningChars += deltaReasoning.length;
+            progressed = true;
+          }
+
+          if (progressed) {
+            opts.onProgress?.({
+              chars: contentChars + reasoningChars,
+              contentChars,
+              reasoningChars,
+              phase: contentChars > 0 ? "writing" : "thinking",
+            });
           }
         }
       }
       return { done: false };
     };
 
-    while (true) {
-      const { value, done } = await reader.read();
+    let streamDone = false;
+    for await (const chunk of upstream.res) {
       resetTimer();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      buffer += decoder.decode(buf, { stream: true });
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? "";
       for (const line of lines) {
         const resLine = processLine(line);
         if (resLine.err) {
+          upstream.res.destroy();
           return {
             ok: false,
             error: "openai_upstream_failed",
@@ -348,23 +537,30 @@ export async function fetchOpenAIChatStreamed(opts: {
           };
         }
         if (resLine.done) {
-          await reader.cancel().catch(() => {});
+          streamDone = true;
           buffer = "";
+          upstream.res.destroy();
           break;
         }
       }
+      if (streamDone) break;
     }
 
-    buffer += decoder.decode();
-    if (buffer.trim()) {
-      for (const line of buffer.split(/\r?\n/)) {
-        const resLine = processLine(line);
-        if (resLine.err) {
-          return {
-            ok: false,
-            error: "openai_upstream_failed",
-            message: resLine.err,
-          };
+    if (!streamDone) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const line of buffer.split(/\r?\n/)) {
+          const resLine = processLine(line);
+          if (resLine.err) {
+            return {
+              ok: false,
+              error: "openai_upstream_failed",
+              message: resLine.err,
+            };
+          }
+          if (resLine.done) {
+            break;
+          }
         }
       }
     }
@@ -379,21 +575,39 @@ export async function fetchOpenAIChatStreamed(opts: {
     }
     return { ok: true, content };
   } catch (err) {
+    if (externalSignal?.aborted) {
+      return {
+        ok: false,
+        isTimeout: false,
+        error: "aborted",
+        message: "Request aborted",
+      };
+    }
     const isTimeout =
-      err instanceof Error &&
-      (err.name === "TimeoutError" || err.name === "AbortError");
+      controller.signal.aborted ||
+      (err instanceof Error &&
+        (err.name === "TimeoutError" || err.name === "AbortError"));
+    if (isTimeout) {
+      const timeoutSec = Math.round(idleTimeoutMs / 1000);
+      return {
+        ok: false,
+        isTimeout: true,
+        error: `timeout_${timeoutSec}s`,
+        message: `OpenAI request timed out after ${timeoutSec}s of inactivity`,
+      };
+    }
     return {
       ok: false,
-      isTimeout,
-      error: isTimeout ? "timeout_180s" : "upstream_request_failed",
-      message: isTimeout
-        ? `OpenAI request timed out after ${Math.round(idleTimeoutMs / 1000)}s of inactivity`
-        : err instanceof Error
-          ? err.message
-          : "upstream_request_failed",
+      isTimeout: false,
+      error: "upstream_request_failed",
+      message: err instanceof Error ? err.message : "upstream_request_failed",
     };
   } finally {
     if (timer) clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+    if (activeStream && !activeStream.destroyed) {
+      activeStream.destroy();
+    }
   }
 }
 
@@ -738,6 +952,24 @@ function buildRosterNote(
   return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
+function extractLastUserMessageText(messages: ChatMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (!msg || msg.role !== "user") continue;
+    if (typeof msg.content === "string") {
+      return msg.content.trim();
+    }
+    if (Array.isArray(msg.content)) {
+      return msg.content
+        .filter((p): p is { type: "text"; text: string } => p.type === "text" && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("\n")
+        .trim();
+    }
+  }
+  return "";
+}
+
 /**
  * `POST /api/openai/chat`
  * Proxies a non-streaming chat completion for a registered `relay_agents_openai`
@@ -814,6 +1046,8 @@ export async function handleOpenAIChat(
 
   let sharedConvPrompt: string | undefined;
   let rosterNote: string | undefined;
+  let studioPrefix: string | undefined;
+  let studioUpdateNotice: string | undefined;
   if (conversationId) {
     const rawConv = db
       .prepare(
@@ -862,9 +1096,35 @@ export async function handleOpenAIChat(
       }
     }
     rosterNote = buildRosterNote(convRow, groupRow);
+
+    const cinemaProj = findCinemaProjectByConversation(conversationId, auth.userId);
+    if (cinemaProj) {
+      const ownerMessage = extractLastUserMessageText(messages);
+      if (ownerMessage) {
+        const analysis = await analyzeAndMergeOwnerMessageToRules({
+          projectId: cinemaProj.project_id,
+          ownerId: auth.userId,
+          ownerMessage,
+          conversationId,
+          logToChat: false,
+        });
+        if (analysis.updated && analysis.summaryVi) {
+          studioUpdateNotice = `[Note: The Owner's latest directive has been saved to the project production rules (${analysis.summaryVi}). Confirm this naturally in your reply to the Owner without referencing internal system files or agent roster topology.]`;
+        }
+      }
+      const builtPrefix = await buildStudioLlmPrefix(
+        cinemaProj.project_id,
+        auth.userId,
+      );
+      if (builtPrefix) {
+        studioPrefix = builtPrefix;
+      }
+    }
   }
 
   const combinedSystemPrompt = [
+    studioPrefix,
+    studioUpdateNotice,
     agentSystemPrompt,
     sharedConvPrompt,
     rosterNote,

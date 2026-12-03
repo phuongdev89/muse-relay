@@ -1166,6 +1166,38 @@ input[type="checkbox"] { width: auto; accent-color: var(--color-accent); }
   padding: var(--space-xl) var(--space-md);
   font-size: var(--text-sm);
 }
+.thread-history-banner {
+  flex: none;
+  display: flex;
+  justify-content: center;
+  padding: var(--space-xs) 0 var(--space-sm);
+}
+.thread-history-status {
+  font-size: var(--text-xs);
+  color: var(--color-ink-3);
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  background: var(--color-paper-2);
+  border: 1px solid var(--color-rule);
+}
+.thread-load-older-btn {
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+  padding: 0.28rem 0.75rem;
+  border-radius: 999px;
+  background: var(--color-paper-2);
+  border: 1px solid var(--color-rule-strong);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.thread-load-older-btn:hover {
+  background: var(--color-paper-3);
+  color: var(--color-ink);
+}
+.thread-load-older-btn.is-error {
+  color: var(--color-err);
+  border-color: var(--color-err);
+}
 
 .scroll-bottom-btn {
   position: absolute;
@@ -2927,6 +2959,7 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 .group-sysprompt-body .mention-badge {
   padding: 0.04em 0.42em;
   margin: 0 0.08em;
+  box-shadow: inset 0 0 0 1px var(--color-accent-border);
   white-space: nowrap;
 }
 .mention-popup {

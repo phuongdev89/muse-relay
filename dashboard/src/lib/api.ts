@@ -1,6 +1,9 @@
 import { sha256HexPure } from "./sha256";
 import type {
   AgentKind,
+  CinemaFlowAssetKind,
+  CinemaFlowAssetPlan,
+  CinemaFlowEdge,
   CinemaFlowProjectState,
   CinemaFlowScenePlan,
   CinemaFlowSceneRole,
@@ -647,20 +650,75 @@ export async function distributeGatewayFiles(input: {
 
 // ---- muse thread (1:1 chat) ------------------------------------------------
 
+export const CHAT_PAGE_SIZE = 40;
+
+export interface ThreadPageCursor {
+  before: string;
+  before_id?: string | null;
+}
+
+function buildThreadPageQuery(
+  opts?: { limit?: number; cursor?: ThreadPageCursor | null },
+  extra?: Record<string, string | undefined>,
+): string {
+  const qs = new URLSearchParams();
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (v) qs.set(k, v);
+    }
+  }
+  qs.set("limit", String(opts?.limit ?? CHAT_PAGE_SIZE));
+  if (opts?.cursor?.before) {
+    qs.set("before", opts.cursor.before);
+    if (opts.cursor.before_id) qs.set("before_id", opts.cursor.before_id);
+  }
+  const encoded = qs.toString();
+  return encoded ? `?${encoded}` : "";
+}
+
+function parseThreadPageMeta(payload: Record<string, unknown> | null | undefined): {
+  hasMore: boolean;
+  nextCursor: ThreadPageCursor | null;
+} {
+  const hasMore = payload?.has_more === true;
+  const rawCursor = payload?.next_cursor;
+  if (
+    hasMore &&
+    rawCursor &&
+    typeof rawCursor === "object" &&
+    !Array.isArray(rawCursor) &&
+    typeof (rawCursor as Record<string, unknown>).before === "string"
+  ) {
+    const c = rawCursor as Record<string, unknown>;
+    return {
+      hasMore: true,
+      nextCursor: {
+        before: c.before as string,
+        before_id: typeof c.before_id === "string" ? c.before_id : null,
+      },
+    };
+  }
+  return { hasMore: false, nextCursor: null };
+}
+
 export async function fetchMuseThread(
   recipient: string,
   threadId?: string,
+  opts?: { limit?: number; cursor?: ThreadPageCursor | null },
 ): Promise<{
   items: ThreadItem[];
+  hasMore: boolean;
+  nextCursor: ThreadPageCursor | null;
   error: string | null;
 }> {
-  const qs = threadId ? `?thread_id=${encodeURIComponent(threadId)}` : "";
+  const qs = buildThreadPageQuery(opts, { thread_id: threadId });
   const { payload, error } = await gatewayRequest(
     `/api/muses/${encodeURIComponent(recipient)}/thread${qs}`,
   );
-  if (error) return { items: [], error };
+  if (error) return { items: [], hasMore: false, nextCursor: null, error };
   const items = Array.isArray(payload?.items) ? (payload.items as ThreadItem[]) : [];
-  return { items, error: null };
+  const { hasMore, nextCursor } = parseThreadPageMeta(payload);
+  return { items, hasMore, nextCursor, error: null };
 }
 
 /** Page size for the Overview "Recent activity" infinite scroll feed. */
@@ -949,17 +1007,32 @@ function batchState(
 // nobody (no fan-out rows are created for it).
 // v9: also returns the group regulation text (system prompt) for the
 // collapsed prepended block; null while the group has no rules yet.
-export async function fetchGroupThread(groupId: string): Promise<{
+export async function fetchGroupThread(
+  groupId: string,
+  opts?: { limit?: number; cursor?: ThreadPageCursor | null },
+): Promise<{
   bubbles: GroupBubble[];
   rules: string | null;
+  hasMore: boolean;
+  nextCursor: ThreadPageCursor | null;
   error: string | null;
 }> {
+  const qs = buildThreadPageQuery(opts);
   const { payload, error } = await gatewayRequest(
-    `/api/groups/${encodeURIComponent(groupId)}/thread`,
+    `/api/groups/${encodeURIComponent(groupId)}/thread${qs}`,
   );
-  if (error) return { bubbles: [], rules: null, error };
-  if (!payload) return { bubbles: [], rules: null, error: tNow("api.invalidJson") };
+  if (error) return { bubbles: [], rules: null, hasMore: false, nextCursor: null, error };
+  if (!payload) {
+    return {
+      bubbles: [],
+      rules: null,
+      hasMore: false,
+      nextCursor: null,
+      error: tNow("api.invalidJson"),
+    };
+  }
 
+  const { hasMore, nextCursor } = parseThreadPageMeta(payload);
   const rules = typeof payload.rules === "string" && payload.rules.length > 0 ? payload.rules : null;
   const postRows = (Array.isArray(payload.posts) ? payload.posts : []) as GroupPost[];
   const memberRows = Array.isArray(payload.members)
@@ -975,7 +1048,7 @@ export async function fetchGroupThread(groupId: string): Promise<{
   for (const m of memberRows) {
     nameByRecipient.set(String(m.muse_recipient).toLowerCase(), String(m.name));
   }
-  if (postRows.length === 0) return { bubbles: [], rules, error: null };
+  if (postRows.length === 0) return { bubbles: [], rules, hasMore, nextCursor, error: null };
 
   // Registry names fill gaps for members removed after they replied.
   for (const m of museRows) {
@@ -1076,7 +1149,7 @@ export async function fetchGroupThread(groupId: string): Promise<{
   }
 
   bubbles.sort((a, b) => a.time.localeCompare(b.time));
-  return { bubbles, rules, error: null };
+  return { bubbles, rules, hasMore, nextCursor, error: null };
 }
 
 // ---- v7: OpenAI Compatible Agents ------------------------------------------
@@ -1506,17 +1579,26 @@ function normalizeOpenAIMessage(row: Record<string, unknown>): OpenAIMessage {
   };
 }
 
-export async function fetchOpenAIMessages(conversationId: string): Promise<{
+export async function fetchOpenAIMessages(
+  conversationId: string,
+  opts?: { limit?: number; cursor?: ThreadPageCursor | null },
+): Promise<{
   data: OpenAIMessage[];
+  hasMore: boolean;
+  nextCursor: ThreadPageCursor | null;
   error: string | null;
 }> {
+  const qs = buildThreadPageQuery(opts);
   const { payload, error } = await gatewayRequest(
-    `/api/conversations/${encodeURIComponent(conversationId)}/openai-messages`,
+    `/api/conversations/${encodeURIComponent(conversationId)}/openai-messages${qs}`,
   );
-  if (error) return { data: [], error };
+  if (error) return { data: [], hasMore: false, nextCursor: null, error };
   const rawList = Array.isArray(payload?.data) ? payload.data : [];
+  const { hasMore, nextCursor } = parseThreadPageMeta(payload);
   return {
     data: rawList.map((r) => normalizeOpenAIMessage(r as Record<string, unknown>)),
+    hasMore,
+    nextCursor,
     error: null,
   };
 }
@@ -2060,10 +2142,114 @@ function normalizeSceneRole(raw: unknown, idx: number, total: number): CinemaFlo
   return "body";
 }
 
+function normalizeAssetKind(raw: unknown): CinemaFlowAssetKind {
+  if (raw === "product" || raw === "prop" || raw === "setting" || raw === "other") {
+    return raw;
+  }
+  return "other";
+}
+
+function parseStoryboardImageEdges(
+  raw: unknown,
+  numScenes: number,
+  numAssets: number,
+  assetIdAliases: Map<string, string>,
+): CinemaFlowEdge[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parseFrameKey = (key: string): number | null => {
+    const m = /^(?:start|end)_(\d+)$/.exec(key);
+    if (!m) return null;
+    const idx = Number(m[1]);
+    return idx >= 0 && idx < numScenes ? idx : null;
+  };
+  const parseAssetKey = (key: string): number | null => {
+    const m = /^asset_(\d+)$/.exec(key);
+    if (!m) return null;
+    const idx = Number(m[1]);
+    return idx >= 0 && idx < numAssets ? idx : null;
+  };
+  const isValidFrom = (key: string): boolean =>
+    parseFrameKey(key) !== null || parseAssetKey(key) !== null;
+  const isValidTo = (key: string): boolean => parseFrameKey(key) !== null;
+
+  const seen = new Set<string>();
+  const adj = new Map<string, string[]>();
+  const out: CinemaFlowEdge[] = [];
+
+  const canReach = (start: string, target: string): boolean => {
+    if (start === target) return true;
+    const visited = new Set<string>([start]);
+    const queue = [start];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const next of adj.get(cur) ?? []) {
+        if (next === target) return true;
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  };
+
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const rawFrom = typeof obj.from === "string" ? obj.from.trim() : "";
+    const rawTo = typeof obj.to === "string" ? obj.to.trim() : "";
+    const from = assetIdAliases.get(rawFrom) ?? rawFrom;
+    const to = rawTo;
+    if (!from || !to || from === to) continue;
+    if (!isValidFrom(from) || !isValidTo(to)) continue;
+    const pairKey = `${from}->${to}`;
+    if (seen.has(pairKey)) continue;
+    if (canReach(to, from)) continue;
+    seen.add(pairKey);
+    const list = adj.get(from);
+    if (list) list.push(to);
+    else adj.set(from, [to]);
+    const id =
+      typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : `sb_${out.length}_${from}_${to}`;
+    out.push({ id, from, to });
+  }
+  return out;
+}
+
 function parseCinemaFlowStoryboard(raw: unknown, fallbackTopic = ""): CinemaFlowStoryboard | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   if (!Array.isArray(r.scenes) || r.scenes.length === 0) return null;
+
+  const assets: CinemaFlowAssetPlan[] = [];
+  const assetIdAliases = new Map<string, string>();
+  if (Array.isArray(r.assets)) {
+    for (const item of r.assets) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const a = item as Record<string, unknown>;
+      const normalizedId = `asset_${assets.length}`;
+      assetIdAliases.set(normalizedId, normalizedId);
+      if (typeof a.id === "string" && a.id.trim()) {
+        const rawId = a.id.trim();
+        if (!assetIdAliases.has(rawId) && !/^(start|end|video)_\d+$/.test(rawId)) {
+          assetIdAliases.set(rawId, normalizedId);
+        }
+      }
+      assets.push({
+        id: normalizedId,
+        nameVi:
+          typeof a.nameVi === "string" && a.nameVi.trim()
+            ? a.nameVi.trim()
+            : `Tài sản ${assets.length + 1}`,
+        kind: normalizeAssetKind(a.kind),
+        prompt: typeof a.prompt === "string" ? a.prompt : "",
+        ...(typeof a.usesCharacterRef === "boolean"
+          ? { usesCharacterRef: a.usesCharacterRef }
+          : {}),
+      });
+    }
+  }
+
   const total = r.scenes.length;
   const scenes: CinemaFlowScenePlan[] = [];
   for (let idx = 0; idx < total; idx++) {
@@ -2094,6 +2280,12 @@ function parseCinemaFlowStoryboard(raw: unknown, fallbackTopic = ""): CinemaFlow
     });
   }
   if (scenes.length === 0) return null;
+  const imageEdges = parseStoryboardImageEdges(
+    r.imageEdges,
+    scenes.length,
+    assets.length,
+    assetIdAliases,
+  );
   const totalDurationSeconds =
     typeof r.totalDurationSeconds === "number" && Number.isFinite(r.totalDurationSeconds)
       ? r.totalDurationSeconds
@@ -2102,7 +2294,9 @@ function parseCinemaFlowStoryboard(raw: unknown, fallbackTopic = ""): CinemaFlow
     topic: typeof r.topic === "string" && r.topic.trim() ? r.topic : fallbackTopic,
     category: typeof r.category === "string" && r.category.trim() ? r.category : "creative",
     totalDurationSeconds,
+    ...(Array.isArray(r.assets) ? { assets } : {}),
     scenes,
+    ...(imageEdges !== undefined ? { imageEdges } : {}),
     dependencyExplanation:
       typeof r.dependencyExplanation === "string" ? r.dependencyExplanation : "",
   };
@@ -2194,28 +2388,280 @@ export async function deleteToolProject(
   return { ok: payload?.ok !== false, error: null };
 }
 
-export async function controlCinemaManager(projectId: string, action: "start" | "stop"): Promise<{ manager?: ToolProject["manager"]; error: string | null }> {
-  const { payload, error } = await gatewayRequest(`/api/tools/projects/${encodeURIComponent(projectId)}/manager`, {
-    method: "POST", body: JSON.stringify({ action }),
-  });
+export async function controlCinemaManager(
+  projectId: string,
+  action: "start" | "stop",
+  opts?: { timeout_seconds?: number },
+): Promise<{ manager?: ToolProject["manager"]; error: string | null }> {
+  const body: Record<string, unknown> = { action };
+  if (opts?.timeout_seconds !== undefined) {
+    body.timeout_seconds = opts.timeout_seconds;
+  }
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/manager`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
   return { manager: payload?.manager as ToolProject["manager"], error };
 }
 
+export interface ToolStoryboardProgress {
+  chars: number;
+  phase?: string;
+}
+
+export interface GenerateToolStoryboardCallbacks {
+  onProgress?: (info: ToolStoryboardProgress) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Reads an SSE ReadableStream, parses JSON data frames, and invokes `onEvent`
+ * with the event name and parsed JSON payload.
+ */
+async function readSseJsonStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (eventName: string, parsed: unknown) => void,
+): Promise<void> {
+  const processSseFrame = (rawFrame: string) => {
+    const trimmed = rawFrame.trim();
+    if (!trimmed) return;
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of rawFrame.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        const val = line.slice(5);
+        dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
+      }
+    }
+    if (dataLines.length === 0) return;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return;
+    }
+
+    onEvent(eventName, parsed);
+  };
+
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() ?? "";
+        for (const frame of frames) {
+          processSseFrame(frame);
+        }
+      }
+      if (done) break;
+    }
+
+    buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
+    if (buffer.trim()) {
+      for (const frame of buffer.split("\n\n")) {
+        processSseFrame(frame);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export interface ToolProjectUpdateEvent {
+  project_id: string;
+  state_revision?: number;
+  updated_at?: string;
+}
+
+/**
+ * Subscribes to realtime project state/manager update events via authenticated
+ * fetch SSE (`GET /api/tools/projects/:id/events`) with exponential reconnect
+ * backoff. Returns an unsubscribe function that aborts the active stream.
+ */
+export function subscribeToolProjectEvents(
+  projectId: string,
+  callbacks: {
+    onUpdate: (event: ToolProjectUpdateEvent) => void;
+    onError?: (err: unknown) => void;
+  },
+): () => void {
+  const controller = new AbortController();
+  let stopped = false;
+  let retryTimer: number | null = null;
+  let backoffMs = 1000;
+
+  const connect = async () => {
+    if (stopped || controller.signal.aborted) return;
+    try {
+      const res = await fetch(
+        `/api/tools/projects/${encodeURIComponent(projectId)}/events`,
+        {
+          method: "GET",
+          credentials: "same-origin",
+          headers: buildAuthHeaders({
+            Accept: "text/event-stream",
+          }),
+          signal: controller.signal,
+        },
+      );
+      if (stopped || controller.signal.aborted) return;
+      if (res.status === 401 || res.status === 403 || res.status === 404) {
+        callbacks.onError?.(new Error(`HTTP ${res.status}`));
+        return;
+      }
+      const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+      if (!res.ok || !res.body || !contentType.includes("text/event-stream")) {
+        throw new Error(`Unexpected SSE response (${res.status})`);
+      }
+
+      backoffMs = 1500;
+      await readSseJsonStream(res.body, (eventName, parsed) => {
+        if (stopped || controller.signal.aborted) return;
+        if (eventName !== "update") return;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+        const obj = parsed as Record<string, unknown>;
+        callbacks.onUpdate({
+          project_id: typeof obj.project_id === "string" ? obj.project_id : projectId,
+          ...(typeof obj.state_revision === "number" && Number.isFinite(obj.state_revision)
+            ? { state_revision: obj.state_revision }
+            : {}),
+          ...(typeof obj.updated_at === "string" ? { updated_at: obj.updated_at } : {}),
+        });
+      });
+    } catch (err) {
+      if (stopped || controller.signal.aborted) return;
+      callbacks.onError?.(err);
+    }
+
+    if (stopped || controller.signal.aborted) return;
+    const waitMs = Math.max(1500, backoffMs);
+    backoffMs = Math.min(15000, Math.round(backoffMs * 1.8));
+    retryTimer = window.setTimeout(() => {
+      void connect();
+    }, waitMs);
+  };
+
+  void connect();
+
+  return () => {
+    stopped = true;
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    controller.abort();
+  };
+}
+
+/** Plans a CinemaFlow storyboard via SSE streaming with synchronous JSON fallback. */
 export async function generateToolStoryboard(
   projectId: string,
-  input: { topic: string; scene_count: number; aspect_ratio?: string },
+  input: {
+    topic: string;
+    scene_count: number;
+    aspect_ratio?: string;
+    character_images?: string[];
+  },
+  callbacks?: GenerateToolStoryboardCallbacks,
 ): Promise<{ storyboard: CinemaFlowStoryboard | null; error: string | null }> {
-  const { payload, error } = await gatewayRequest(
-    `/api/tools/projects/${encodeURIComponent(projectId)}/storyboard`,
-    {
-      method: "POST",
-      body: JSON.stringify(input),
-    },
-  );
-  if (error) return { storyboard: null, error };
-  const storyboard = parseCinemaFlowStoryboard(payload?.storyboard ?? payload, input.topic);
-  if (!storyboard) return { storyboard: null, error: tNow("api.invalidJson") };
-  return { storyboard, error: null };
+  try {
+    const res = await fetch(
+      `/api/tools/projects/${encodeURIComponent(projectId)}/storyboard`,
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: buildAuthHeaders({
+          "Content-Type": "application/json",
+        }),
+        body: JSON.stringify({ ...input, stream: true }),
+        signal: callbacks?.signal,
+      },
+    );
+
+    const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+    if (!res.ok || !contentType.includes("text/event-stream")) {
+      if (res.status === 401) {
+        return { storyboard: null, error: tNow("api.sessionExpired") };
+      }
+      const payload = await readJsonPayload(res);
+      if (!res.ok) {
+        return { storyboard: null, error: extractGatewayError(payload, res.status) };
+      }
+      const storyboard = parseCinemaFlowStoryboard(payload?.storyboard ?? payload, input.topic);
+      if (!storyboard) return { storyboard: null, error: tNow("api.invalidJson") };
+      return { storyboard, error: null };
+    }
+
+    if (!res.body) {
+      return { storyboard: null, error: tNow("api.invalidJson") };
+    }
+
+    let storyboard: CinemaFlowStoryboard | null = null;
+    let streamError: string | null = null;
+    let sawDoneEvent = false;
+    let sawErrorEvent = false;
+
+    await readSseJsonStream(res.body, (eventName, parsed) => {
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const obj = parsed as Record<string, unknown>;
+
+      if (eventName === "progress") {
+        const chars =
+          typeof obj.chars === "number" && Number.isFinite(obj.chars) ? obj.chars : 0;
+        const phase =
+          typeof obj.phase === "string" && obj.phase.trim() ? obj.phase.trim() : undefined;
+        callbacks?.onProgress?.({ chars, ...(phase ? { phase } : {}) });
+        return;
+      }
+
+      if (eventName === "done") {
+        sawDoneEvent = true;
+        storyboard = parseCinemaFlowStoryboard(obj.storyboard ?? obj, input.topic);
+        return;
+      }
+
+      if (eventName === "error") {
+        sawErrorEvent = true;
+        const errMsg =
+          typeof obj.message === "string" && obj.message.trim() ? obj.message.trim() : "";
+        const errCode =
+          typeof obj.error === "string" && obj.error.trim() ? obj.error.trim() : "";
+        streamError = errMsg || errCode || null;
+      }
+    });
+
+    if (sawErrorEvent) {
+      return { storyboard: null, error: streamError || tNow("api.failed") };
+    }
+    if (callbacks?.signal?.aborted) {
+      return { storyboard: null, error: "Aborted" };
+    }
+    if (!sawDoneEvent) {
+      return { storyboard: null, error: tNow("api.failed") };
+    }
+    if (!storyboard) {
+      return { storyboard: null, error: tNow("api.invalidJson") };
+    }
+    return { storyboard, error: null };
+  } catch (err) {
+    if (callbacks?.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      return { storyboard: null, error: "Aborted" };
+    }
+    return { storyboard: null, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export interface ToolGeneratedMediaItem {
@@ -2481,29 +2927,7 @@ export async function generateToolMediaStream(
       }
     };
 
-    const processSseFrame = (rawFrame: string) => {
-      const trimmed = rawFrame.trim();
-      if (!trimmed) return;
-      let eventName = "message";
-      const dataLines: string[] = [];
-      for (const line of rawFrame.split("\n")) {
-        if (!line || line.startsWith(":")) continue;
-        if (line.startsWith("event:")) {
-          eventName = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          const val = line.slice(5);
-          dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
-        }
-      }
-      if (dataLines.length === 0) return;
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(dataLines.join("\n"));
-      } catch {
-        return;
-      }
-
+    await readSseJsonStream(res.body, (eventName, parsed) => {
       if (eventName === "started") {
         const startedObj =
           parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -2574,31 +2998,7 @@ export async function generateToolMediaStream(
         const msg = extractGatewayError(obj, res.status);
         if (msg) streamError = msg;
       }
-    };
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (value) {
-        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
-        const frames = buffer.split("\n\n");
-        buffer = frames.pop() ?? "";
-        for (const frame of frames) {
-          processSseFrame(frame);
-        }
-      }
-      if (done) break;
-    }
-
-    buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
-    if (buffer.trim()) {
-      for (const frame of buffer.split("\n\n")) {
-        processSseFrame(frame);
-      }
-    }
+    });
 
     const streamIncomplete =
       !sawDoneEvent && !sawErrorEvent && !callbacks?.signal?.aborted;

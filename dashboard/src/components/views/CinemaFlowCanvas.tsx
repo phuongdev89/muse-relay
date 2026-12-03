@@ -1410,6 +1410,9 @@ export function CinemaFlowCanvas(props: {
   );
 
   const [isPlanning, setIsPlanning] = useState(false);
+  const [planningProgress, setPlanningProgress] = useState<{ chars: number; phase?: string } | null>(
+    null,
+  );
   const [planningError, setPlanningError] = useState<string | null>(null);
   const [jsonStatus, setJsonStatus] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [isUploadingChar, setIsUploadingChar] = useState(false);
@@ -1497,6 +1500,7 @@ export function CinemaFlowCanvas(props: {
   const genAbortRef = useRef<Record<string, AbortController>>({});
   const vidTokenRef = useRef<Record<string, number>>({});
   const vidAbortRef = useRef<Record<string, AbortController>>({});
+  const planningAbortRef = useRef<AbortController | null>(null);
   const frameJobIdRef = useRef<Record<string, string>>({});
   const vidJobIdRef = useRef<Record<string, string>>({});
   const jobMetaRef = useRef<
@@ -1535,11 +1539,19 @@ export function CinemaFlowCanvas(props: {
    * Aborts only local SSE fetch controllers & polling timers without cancelling
    * server-side jobs (used on Back navigation, unmount, or project switching).
    */
-  const cleanupLocalListeners = useCallback(() => {
+  const cleanupLocalListeners = useCallback((opts?: { keepPlanning?: boolean }) => {
     pipelineRunIdRef.current += 1;
     batchRunIdRef.current += 1;
     cancelAutoRef.current = true;
     cancelBatchVideoRef.current = true;
+    if (planningAbortRef.current) {
+      planningAbortRef.current.abort();
+      planningAbortRef.current = null;
+    }
+    if (!opts?.keepPlanning) {
+      setIsPlanning(false);
+      setPlanningProgress(null);
+    }
     cancelAllFrameGenerations();
     cancelAllVideoGenerations();
     sseOwnedJobIdsRef.current.clear();
@@ -2299,9 +2311,9 @@ export function CinemaFlowCanvas(props: {
 
   // Build scene states from plans
   const applyStoryboardPlans = useCallback(
-    async (sb: CinemaFlowStoryboard): Promise<void> => {
+    async (sb: CinemaFlowStoryboard, opts?: { keepPlanning?: boolean }): Promise<void> => {
       const targetProjectId = activeProjectIdRef.current;
-      cleanupLocalListeners();
+      cleanupLocalListeners(opts);
       for (const id of Object.keys(jobMetaRef.current)) {
         cancelledJobIdsRef.current.add(id);
       }
@@ -2369,20 +2381,65 @@ export function CinemaFlowCanvas(props: {
       return;
     }
     const targetProjectId = project.id;
+    planningAbortRef.current?.abort();
+    const controller = new AbortController();
+    planningAbortRef.current = controller;
+
     setIsPlanning(true);
+    setPlanningProgress(null);
     setPlanningError(null);
-    const res = await generateToolStoryboard(targetProjectId, {
-      topic: clean,
-      scene_count: sceneCount,
-      aspect_ratio: aspectRatio,
-    });
-    if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
-    setIsPlanning(false);
-    if (res.error || !res.storyboard) {
-      setPlanningError(res.error || tNow("api.failed"));
-      return;
+
+    try {
+      const res = await generateToolStoryboard(
+        targetProjectId,
+        {
+          topic: clean,
+          scene_count: sceneCount,
+          aspect_ratio: aspectRatio,
+          character_images: characterImages.map((c) => c.file_path),
+        },
+        {
+          signal: controller.signal,
+          onProgress: (info) => {
+            if (
+              controller.signal.aborted ||
+              !isMountedRef.current ||
+              activeProjectIdRef.current !== targetProjectId
+            ) {
+              return;
+            }
+            setPlanningProgress(info);
+          },
+        },
+      );
+      if (
+        controller.signal.aborted ||
+        !isMountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
+      if (res.error || !res.storyboard) {
+        setPlanningError(res.error || tNow("api.failed"));
+        return;
+      }
+      if (planningAbortRef.current === controller) {
+        planningAbortRef.current = null;
+      }
+      await applyStoryboardPlans(res.storyboard, { keepPlanning: true });
+    } finally {
+      if (planningAbortRef.current === controller) {
+        planningAbortRef.current = null;
+      }
+      if (
+        !controller.signal.aborted &&
+        isMountedRef.current &&
+        activeProjectIdRef.current === targetProjectId
+      ) {
+        setIsPlanning(false);
+        setPlanningProgress(null);
+      }
     }
-    await applyStoryboardPlans(res.storyboard);
   };
 
   // Character upload
@@ -4997,7 +5054,15 @@ export function CinemaFlowCanvas(props: {
                 <WandIcon size={14} />
                 <span>
                   {isPlanning
-                    ? t("cf.planningBtn")
+                    ? planningProgress?.phase === "thinking"
+                      ? t("cf.planningThinking")
+                      : planningProgress && planningProgress.chars > 0
+                        ? t("cf.planningWriting", {
+                            chars: planningProgress.chars.toLocaleString(
+                              lang === "vi" ? "vi-VN" : "en-US",
+                            ),
+                          })
+                        : t("cf.planningBtn")
                     : t("cf.planBtn", { count: sceneCount })}
                 </span>
               </button>

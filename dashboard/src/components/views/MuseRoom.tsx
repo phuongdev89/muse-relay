@@ -5,8 +5,13 @@ import {
   sendUsageRequest,
   sendVersionRequest,
   uploadGatewayFile,
+  type ThreadPageCursor,
   type UsageReport,
 } from "../../lib/api";
+import {
+  mergeMuseThreadItems,
+  useReverseScrollRestore,
+} from "../../lib/threadPaging";
 import { getConfig } from "../../lib/config";
 import {
   buildReplyToMeta,
@@ -28,6 +33,7 @@ import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
 import type { ActionMode, MessageParams, Muse, ReplyToMeta, ThreadItem } from "../../types";
 import { Composer } from "../chat/Composer";
+import { ThreadHistoryBanner } from "../chat/ThreadHistoryBanner";
 import {
   ArrowDownIcon,
   KeyIcon,
@@ -86,6 +92,9 @@ export function MuseRoom(props: {
   const [items, setItems] = useState<ThreadItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState("");
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [pending, setPending] = useState<OptimisticSend[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
@@ -97,10 +106,20 @@ export function MuseRoom(props: {
   const threadRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const forceScrollRef = useRef(true);
+  const initialScrolledRef = useRef(false);
+  const cursorRef = useRef<ThreadPageCursor | null>(null);
+  const cursorInitializedRef = useRef(false);
+  const loadingOlderRef = useRef(false);
+  const roomEpochRef = useRef(0);
   const lastPathsKeyRef = useRef("");
   const dragDepthRef = useRef(0);
   const recipientRef = useRef(muse.recipient);
   recipientRef.current = muse.recipient;
+
+  const { captureBeforePrepend, hasPendingRestore } = useReverseScrollRestore(
+    threadRef,
+    items.length,
+  );
 
   const scrollToBottom = useCallback((smooth = false) => {
     const el = threadRef.current;
@@ -112,20 +131,30 @@ export function MuseRoom(props: {
       });
       isNearBottomRef.current = true;
       setIsNearBottom(true);
+      initialScrolledRef.current = true;
     });
   }, []);
 
   const load = useCallback(async () => {
     const targetRecipient = muse.recipient;
-    const { items: fresh, error } = await fetchMuseThread(targetRecipient);
-    if (recipientRef.current !== targetRecipient) return;
+    const targetEpoch = roomEpochRef.current;
+    const { items: fresh, hasMore: freshHasMore, nextCursor, error } =
+      await fetchMuseThread(targetRecipient);
+    if (recipientRef.current !== targetRecipient || roomEpochRef.current !== targetEpoch) {
+      return;
+    }
     setLoading(false);
     if (error) {
       setLoadError(error);
       return;
     }
     setLoadError("");
-    setItems(fresh);
+    if (!cursorInitializedRef.current) {
+      cursorInitializedRef.current = true;
+      cursorRef.current = nextCursor;
+      setHasMore(freshHasMore && Boolean(nextCursor));
+    }
+    setItems((prev) => mergeMuseThreadItems(prev, fresh));
     setUpdatedAt(new Date());
     setPending((cur) =>
       cur.filter((o) => {
@@ -143,8 +172,40 @@ export function MuseRoom(props: {
     );
   }, [muse.recipient]);
 
+  const loadOlder = useCallback(async () => {
+    const targetRecipient = muse.recipient;
+    const targetEpoch = roomEpochRef.current;
+    if (loading || loadingOlderRef.current || !cursorRef.current) return;
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    setOlderError("");
+    const { items: older, hasMore: olderHasMore, nextCursor, error } =
+      await fetchMuseThread(targetRecipient, undefined, { cursor: cursorRef.current });
+    if (recipientRef.current !== targetRecipient || roomEpochRef.current !== targetEpoch) {
+      loadingOlderRef.current = false;
+      return;
+    }
+    loadingOlderRef.current = false;
+    setLoadingOlder(false);
+    if (error) {
+      setOlderError(error);
+      return;
+    }
+    cursorRef.current = nextCursor;
+    setHasMore(olderHasMore && Boolean(nextCursor));
+    if (older.length > 0) {
+      captureBeforePrepend();
+      setItems((prev) => mergeMuseThreadItems(prev, older));
+    }
+  }, [captureBeforePrepend, loading, muse.recipient]);
+
   // Poll + reload on room switch or explicit clear (paused when tab is hidden)
   useEffect(() => {
+    roomEpochRef.current += 1;
+    cursorRef.current = null;
+    cursorInitializedRef.current = false;
+    loadingOlderRef.current = false;
+    initialScrolledRef.current = false;
     setItems([]);
     setPending([]);
     setAttachedFiles([]);
@@ -153,6 +214,9 @@ export function MuseRoom(props: {
     dragDepthRef.current = 0;
     setUpdatedAt(null);
     setLoadError("");
+    setHasMore(false);
+    setLoadingOlder(false);
+    setOlderError("");
     setLoading(true);
     forceScrollRef.current = true;
     isNearBottomRef.current = true;
@@ -174,11 +238,14 @@ export function MuseRoom(props: {
   // Smart auto-scroll
   useEffect(() => {
     if (loading) return;
+    if (hasPendingRestore()) return;
     if (forceScrollRef.current || isNearBottomRef.current) {
       forceScrollRef.current = false;
       scrollToBottom(false);
+    } else {
+      initialScrolledRef.current = true;
     }
-  }, [items.length, pending.length, loading, muse.recipient, scrollToBottom]);
+  }, [items.length, pending.length, loading, muse.recipient, scrollToBottom, hasPendingRestore]);
 
   // Typing indicator tracking: the processing flip doesn't change items.length,
   // so the effect above never fires on it. Force-scroll when the muse starts
@@ -232,6 +299,16 @@ export function MuseRoom(props: {
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
     isNearBottomRef.current = near;
     setIsNearBottom(near);
+    if (
+      initialScrolledRef.current &&
+      !loading &&
+      !loadingOlderRef.current &&
+      !olderError &&
+      hasMore &&
+      el.scrollTop <= 140
+    ) {
+      void loadOlder();
+    }
   }
 
   async function dispatchOptimisticSend(
@@ -559,6 +636,14 @@ export function MuseRoom(props: {
               {t("museRoom.empty", { name: muse.name })}
             </div>
           )}
+
+          <ThreadHistoryBanner
+            visible={items.length > 0}
+            loadingOlder={loadingOlder}
+            olderError={olderError}
+            hasMore={hasMore}
+            onLoadOlder={() => void loadOlder()}
+          />
 
           {items.map((it) => {
             const st = ownerState(it.message.status, it.message.expires_at, it.message.claim_expires_at);
