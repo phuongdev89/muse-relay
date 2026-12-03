@@ -24,6 +24,7 @@ import { ErrorMsg, Modal, toast } from "../common/ui";
 import { ToolProjectModal } from "../modals/ToolProjectModal";
 import { CinemaFlowCanvas } from "./CinemaFlowCanvas";
 import { CinemaFlowLlmCanvas } from "./CinemaFlowLlmCanvas";
+import { Office3DView } from "../office/Office3DView";
 import "./StudioView.css";
 
 function extractProjectSummary(project: ToolProject): {
@@ -79,6 +80,7 @@ export function StudioView(props: {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [activeProject, setActiveProject] = useState<ToolProject | null>(null);
+  const [viewMode, setViewMode] = useState<"canvas" | "office">("canvas");
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [deepLinkLoading, setDeepLinkLoading] = useState<boolean>(() => Boolean(projectId));
   const [failedDeepLinkId, setFailedDeepLinkId] = useState<string | null>(null);
@@ -162,7 +164,7 @@ export function StudioView(props: {
     };
   }, [projectId]);
 
-  async function handleOpenProject(proj: ToolProject) {
+  async function handleOpenProject(proj: ToolProject, mode: "canvas" | "office" = "canvas") {
     openRequestIdRef.current = proj.id;
     setOpeningId(proj.id);
     const res = await getToolProject(proj.id);
@@ -173,6 +175,7 @@ export function StudioView(props: {
       return;
     }
     if (projectIdRef.current && projectIdRef.current !== res.project.id) return;
+    setViewMode(mode);
     activeProjectRef.current = res.project;
     setActiveProject(res.project);
     onSelectProjectRef.current?.(res.project.id);
@@ -248,6 +251,25 @@ export function StudioView(props: {
   }
 
   if (canRenderActiveCanvas && activeProject) {
+    if (viewMode === "office") {
+      return (
+        <section className="studio-pane studio-canvas-mode" aria-label={tool.name}>
+          <Office3DView
+            project={activeProject}
+            muses={muses}
+            openaiAgents={openaiAgents}
+            onBack={() => {
+              openRequestIdRef.current = null;
+              activeProjectRef.current = null;
+              setActiveProject(null);
+              setViewMode("canvas");
+              onSelectProjectRef.current?.(null);
+              void loadProjects();
+            }}
+          />
+        </section>
+      );
+    }
     const isLlmManaged = Boolean(activeProject.manager?.enabled);
     const CanvasComponent = isLlmManaged ? CinemaFlowLlmCanvas : CinemaFlowCanvas;
     return (
@@ -447,10 +469,18 @@ export function StudioView(props: {
                         type="button"
                         className="btn btn-sm"
                         disabled={openingId === proj.id}
-                        onClick={() => void handleOpenProject(proj)}
+                        onClick={() => void handleOpenProject(proj, "canvas")}
                       >
                         <PlayIcon size={12} />
                         <span>{t("studio.openCanvas")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        disabled={openingId === proj.id}
+                        onClick={() => void handleOpenProject(proj, "office")}
+                      >
+                        <span>{t("office3d.viewOffice")}</span>
                       </button>
                       <button
                         type="button"

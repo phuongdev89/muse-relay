@@ -1,0 +1,474 @@
+.office3d-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 620px;
+  background: #050814;
+  color: #e2e8f0;
+}
+
+.office3d-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background: #0b1120;
+  border-bottom: 1px solid #1e293b;
+}
+
+.office3d-topbar-left,
+.office3d-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.office3d-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.office3d-stats {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.office3d-alert-banner {
+  background: #f59e0b;
+  color: #0f172a;
+  border: none;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.office3d-body {
+  display: grid;
+  grid-template-columns: 1fr 400px;
+  flex: 1;
+  min-height: 0;
+}
+
+@media (max-width: 1024px) {
+  .office3d-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: 420px 1fr;
+  }
+}
+
+.office3d-canvas-pane {
+  position: relative;
+  min-height: 420px;
+  overflow: hidden;
+}
+
+.office-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.office-nameplates-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.office-nameplate {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid #334155;
+  color: #f8fafc;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.office-nameplate.is-selected {
+  border-color: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.5);
+}
+
+.office-nameplate-quota {
+  color: #94a3b8;
+  font-size: 10px;
+}
+
+.office-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+}
+
+.office-status-dot.status-sleeping {
+  background: #64748b;
+}
+
+.office-status-dot.status-working {
+  background: #38bdf8;
+}
+
+.office-status-dot.status-presenting {
+  background: #f59e0b;
+}
+
+.office-badge-alert {
+  background: #ef4444;
+  color: #fff;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+
+.office3d-drawer {
+  display: flex;
+  flex-direction: column;
+  background: #0f172a;
+  border-left: 1px solid #1e293b;
+  min-height: 0;
+}
+
+.office3d-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 8px;
+  background: #0b1120;
+  border-bottom: 1px solid #1e293b;
+}
+
+.office3d-tab {
+  background: transparent;
+  border: 1px solid transparent;
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.office3d-tab.is-active {
+  background: #1e293b;
+  color: #38bdf8;
+  border-color: #334155;
+}
+
+.office3d-drawer-content {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+}
+
+.office-tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.office-card {
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.office-card.is-selected {
+  border-color: #38bdf8;
+}
+
+.office-card.status-needs_approval {
+  border-color: #f59e0b;
+}
+
+.office-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.office-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.office-color-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.office-pill,
+.office-state-badge {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: #0f172a;
+  color: #cbd5e1;
+}
+
+.office-card-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.office-result-preview {
+  background: #0b1120;
+  padding: 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  white-space: pre-wrap;
+  max-height: 140px;
+  overflow-y: auto;
+  margin: 0;
+}
+
+.office-actions-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.office-btn-sm,
+.office-btn-primary,
+.office-btn-approve,
+.office-btn-reject {
+  border: none;
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.office-btn-sm {
+  background: #334155;
+  color: #f8fafc;
+}
+
+.office-btn-primary {
+  background: #0284c7;
+  color: #fff;
+}
+
+.office-btn-approve {
+  background: #16a34a;
+  color: #fff;
+}
+
+.office-btn-reject {
+  background: #dc2626;
+  color: #fff;
+}
+
+.office-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: #0b1120;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  padding: 6px 8px;
+  color: #f8fafc;
+  font-size: 12px;
+}
+
+.office-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.office-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+.office-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.office-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.office-briefing-notice {
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid #0284c7;
+  border-radius: 6px;
+  padding: 8px;
+  font-size: 12px;
+  color: #7dd3fc;
+}
+
+.office-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.office-kpi {
+  background: #1e293b;
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.office-kpi-val {
+  font-size: 20px;
+  font-weight: 700;
+  color: #38bdf8;
+}
+
+.office-kpi-lbl {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.office-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.office-table th,
+.office-table td {
+  text-align: left;
+  padding: 6px;
+  border-bottom: 1px solid #1e293b;
+}
+
+.office-chat-pane {
+  height: 100%;
+}
+
+.office-chat-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.office-chat-msg {
+  background: #1e293b;
+  border-radius: 6px;
+  padding: 8px;
+  font-size: 12px;
+}
+
+.office-chat-sender {
+  font-weight: 700;
+  color: #38bdf8;
+  margin-bottom: 2px;
+}
+
+.office-chat-form {
+  display: flex;
+  gap: 6px;
+}
+
+.office-mention-box {
+  display: flex;
+  flex-direction: column;
+  background: #0b1120;
+  border: 1px solid #334155;
+  border-radius: 6px;
+}
+
+.office-mention-item {
+  background: transparent;
+  border: none;
+  color: #e2e8f0;
+  text-align: left;
+  padding: 6px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.office-mention-item:hover {
+  background: #1e293b;
+}
+
+.office-empty {
+  color: #64748b;
+  font-size: 12px;
+  text-align: center;
+  padding: 20px 8px;
+}
+
+/* Three.js 3D Chibi Overlay Tags */
+.office-3d-tag {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  pointer-events: none;
+}
+.office-3d-name {
+  background: rgba(15, 23, 42, 0.84);
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  white-space: nowrap;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.office-3d-bar {
+  width: 44px;
+  height: 5px;
+  background: rgba(15, 23, 42, 0.85);
+  border-radius: 3px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+}
+.office-3d-fill {
+  height: 100%;
+  border-radius: 3px;
+}
+.office-3d-zzz {
+  color: #93c5fd;
+  font-weight: 800;
+  font-size: 12px;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+  animation: office3dFloatZ 1.6s ease-in-out infinite;
+}
+@keyframes office3dFloatZ {
+  0%, 100% { transform: translateY(0); opacity: 0.7; }
+  50% { transform: translateY(-6px); opacity: 1; }
+}

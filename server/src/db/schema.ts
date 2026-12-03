@@ -782,4 +782,69 @@ function migrateLegacyColumnsAndJson(db: Database.Database): void {
       }
     }
   })();
+
+  db.exec(`
+    -- ---- Agent Office 3D tables (3) ---------------------------------------
+
+    CREATE TABLE IF NOT EXISTS office_rooms (
+      project_id TEXT PRIMARY KEY REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
+      owner_id TEXT NOT NULL,
+      room_title TEXT NOT NULL,
+      conversation_id TEXT,
+      briefing_active INTEGER NOT NULL DEFAULT 0,
+      sound_enabled INTEGER NOT NULL DEFAULT 1,
+      approved_docs_count INTEGER NOT NULL DEFAULT 0,
+      zones_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS office_members (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
+      owner_id TEXT NOT NULL,
+      member_kind TEXT NOT NULL CHECK (member_kind IN ('muse','openai','human')),
+      member_ref TEXT NOT NULL DEFAULT '',
+      display_name TEXT NOT NULL,
+      login_handle TEXT NOT NULL DEFAULT '',
+      role_label TEXT NOT NULL DEFAULT '',
+      zone_id TEXT NOT NULL DEFAULT 'workroom',
+      avatar_color TEXT NOT NULL DEFAULT '#38bdf8',
+      desk_slot INTEGER NOT NULL DEFAULT 0,
+      bunk_slot INTEGER NOT NULL DEFAULT 0,
+      mood_state TEXT NOT NULL DEFAULT 'neutral',
+      mood_until TEXT,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_office_members_project
+      ON office_members(project_id, owner_id);
+
+    CREATE TABLE IF NOT EXISTS office_tasks (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
+      owner_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      task_type TEXT NOT NULL DEFAULT 'general',
+      urgent INTEGER NOT NULL DEFAULT 0,
+      assigner_name TEXT NOT NULL DEFAULT 'Owner',
+      assignee_member_id TEXT NOT NULL REFERENCES office_members(id) ON DELETE CASCADE,
+      total_count INTEGER NOT NULL DEFAULT 1,
+      done_count INTEGER NOT NULL DEFAULT 0,
+      source_ref TEXT NOT NULL DEFAULT '',
+      dest_ref TEXT NOT NULL DEFAULT '',
+      deadline_at TEXT,
+      completion_rule TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'working',
+      review_note TEXT NOT NULL DEFAULT '',
+      linked_message_id TEXT,
+      last_reminded_at TEXT,
+      read_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_office_tasks_project
+      ON office_tasks(project_id, owner_id, status);
+    CREATE INDEX IF NOT EXISTS idx_office_tasks_linked_msg
+      ON office_tasks(linked_message_id);
+  `);
 }

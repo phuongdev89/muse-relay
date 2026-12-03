@@ -18,6 +18,10 @@ import type {
   MigrationOverview,
   MigrationSyncSummary,
   Muse,
+  OfficeMember,
+  OfficeRoomSnapshot,
+  OfficeTask,
+  OfficeZone,
   OpenAIAgent,
   OpenAIMessage,
   PatchDirection,
@@ -3180,4 +3184,180 @@ export async function clearAllMigrations(): Promise<{ error: string | null }> {
     method: "DELETE",
   });
   return { error };
+}
+
+
+// ---- Agent Office 3D API ---------------------------------------------------
+
+export async function getOfficeRoom(projectId: string): Promise<{
+  snapshot: OfficeRoomSnapshot | null;
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest(
+    `/api/office/rooms/${encodeURIComponent(projectId)}`,
+  );
+  if (error || !payload) {
+    return { snapshot: null, error: error ?? "Failed to load office room" };
+  }
+  return { snapshot: payload as unknown as OfficeRoomSnapshot, error: null };
+}
+
+export async function updateOfficeRoom(
+  projectId: string,
+  patch: {
+    room_title?: string;
+    conversation_id?: string | null;
+    briefing_active?: boolean;
+    sound_enabled?: boolean;
+    zones?: OfficeZone[];
+  },
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest(
+    `/api/office/rooms/${encodeURIComponent(projectId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+  return { ok: !error, error };
+}
+
+export async function addOfficeMember(
+  projectId: string,
+  body: {
+    member_kind: "muse" | "openai" | "human";
+    member_ref: string;
+    display_name: string;
+    login_handle?: string;
+    role_label?: string;
+    zone_id?: string;
+    avatar_color?: string;
+    desk_slot?: number;
+    bunk_slot?: number;
+  },
+): Promise<{ member: OfficeMember | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/office/rooms/${encodeURIComponent(projectId)}/members`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+  if (error || !payload) {
+    return { member: null, error: error ?? "Failed to add member" };
+  }
+  return { member: (payload.member ?? payload) as unknown as OfficeMember, error: null };
+}
+
+export async function updateOfficeMember(
+  memberId: string,
+  patch: Partial<{
+    display_name: string;
+    login_handle: string;
+    role_label: string;
+    zone_id: string;
+    avatar_color: string;
+    desk_slot: number;
+    bunk_slot: number;
+    mood_state: "neutral" | "happy" | "sad";
+    is_active: boolean;
+  }>,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest(
+    `/api/office/members/${encodeURIComponent(memberId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+  return { ok: !error, error };
+}
+
+export async function deleteOfficeMember(
+  memberId: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest(
+    `/api/office/members/${encodeURIComponent(memberId)}`,
+    {
+      method: "DELETE",
+    },
+  );
+  return { ok: !error, error };
+}
+
+export async function createOfficeTask(
+  projectId: string,
+  body: {
+    title: string;
+    task_type?: string;
+    urgent?: boolean;
+    assigner_name?: string;
+    assignee_member_id: string;
+    total_count?: number;
+    source_ref?: string;
+    dest_ref?: string;
+    deadline_at?: string | null;
+    completion_rule?: string;
+    dispatch_to_muse?: boolean;
+    action?: "chat" | "image" | "video";
+  },
+): Promise<{ task: OfficeTask | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/office/rooms/${encodeURIComponent(projectId)}/tasks`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+  if (error || !payload) {
+    return { task: null, error: error ?? "Failed to create task" };
+  }
+  return { task: (payload.task ?? payload) as unknown as OfficeTask, error: null };
+}
+
+export async function reviewOfficeTask(
+  taskId: string,
+  body: {
+    decision: "approve" | "reject";
+    review_note?: string;
+  },
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest(
+    `/api/office/tasks/${encodeURIComponent(taskId)}/review`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+  return { ok: !error, error };
+}
+
+export async function llmReviewOfficeTask(
+  taskId: string,
+): Promise<{ ok: boolean; suggestion?: string; decision?: "approve" | "reject"; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/office/tasks/${encodeURIComponent(taskId)}/llm-review`,
+    {
+      method: "POST",
+    },
+  );
+  if (error) return { ok: false, error };
+  return {
+    ok: true,
+    suggestion: typeof payload?.suggestion === "string" ? payload.suggestion : undefined,
+    decision: payload?.decision === "approve" || payload?.decision === "reject" ? payload.decision : undefined,
+    error: null,
+  };
+}
+
+export async function remindOfficeTask(
+  taskId: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest(
+    `/api/office/tasks/${encodeURIComponent(taskId)}/remind`,
+    {
+      method: "POST",
+    },
+  );
+  return { ok: !error, error };
 }

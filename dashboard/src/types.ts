@@ -469,3 +469,96 @@ export interface MigrationSyncSummary {
   failedBlocked: string[];
   errors: string[];
 }
+
+
+// ---- Agent Office 3D -------------------------------------------------------
+
+export interface OfficeZone {
+  id: string;
+  label: string;
+  color: string;
+}
+
+export interface OfficeRoom {
+  project_id: string;
+  room_title: string;
+  conversation_id: string | null;
+  briefing_active: boolean;
+  sound_enabled: boolean;
+  approved_docs_count: number;
+  zones: OfficeZone[];
+  updated_at: string;
+}
+
+export interface OfficeMember {
+  id: string;
+  project_id: string;
+  member_kind: "muse" | "openai" | "human";
+  member_ref: string;
+  display_name: string;
+  login_handle: string;
+  role_label: string;
+  zone_id: string;
+  avatar_color: string;
+  desk_slot: number;
+  bunk_slot: number;
+  mood_state: "neutral" | "happy" | "sad";
+  mood_until: string | null;
+  is_active: boolean;
+  created_at: string;
+  // Computed live state from backend
+  live_status?: "sleeping" | "idle_awake" | "working" | "presenting" | "briefing";
+  muse_online?: boolean;
+  setup_done?: boolean;
+  last_claim_at?: string | null;
+}
+
+export type OfficeTaskStatus =
+  | "working"
+  | "waiting"
+  | "blocked"
+  | "needs_approval"
+  | "approved"
+  | "rejected"
+  | "done";
+
+export interface OfficeTask {
+  id: string;
+  project_id: string;
+  title: string;
+  task_type: string;
+  urgent: boolean;
+  assigner_name: string;
+  assignee_member_id: string | null;
+  total_count: number;
+  done_count: number;
+  source_ref: string;
+  dest_ref: string;
+  deadline_at: string | null;
+  completion_rule: string;
+  status: OfficeTaskStatus;
+  review_note: string;
+  linked_message_id: string | null;
+  linked_result?: {
+    status: string;
+    output?: {
+      text?: string | null;
+      notes?: string | null;
+      files?: Array<{ url?: string; name?: string; mime?: string }>;
+    } | null;
+    error?: string | null;
+  } | null;
+  last_reminded_at: string | null;
+  read_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OfficeRoomSnapshot {
+  room: OfficeRoom;
+  director: OfficeMember | null;
+  members: OfficeMember[];
+  tasks: OfficeTask[];
+  pendingApprovals: OfficeTask[];
+  approvedDocsCount: number;
+}

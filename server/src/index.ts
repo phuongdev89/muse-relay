@@ -37,6 +37,7 @@ import {
   stopLeaseSweeper,
 } from "./relay/index.js";
 import { mountTools } from "./tools.js";
+import { registerOfficeRoutes } from "./office.js";
 import { mountCinemaManagers, startCinemaManagers, stopCinemaManagers } from "./cinemaManager.js";
 import { startUsageScheduler, stopUsageScheduler } from "./usageScheduler.js";
 
@@ -108,6 +109,7 @@ app.post(
 app.post("/api/openai/test", requireOwnerAuth, jsonParser, handleOpenAITest);
 app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
 mountTools(app);
+registerOfficeRoutes(app);
 mountCinemaManagers(app);
 mountAgents(app);
 mountPatches(app);
