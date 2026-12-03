@@ -279,6 +279,7 @@ interface ConversationDbRow {
   participants: string;
   system_prompt: string | null;
   created_at: string;
+  is_production?: number;
 }
 
 function mapConversationRow(row: ConversationDbRow) {
@@ -294,6 +295,7 @@ function mapConversationRow(row: ConversationDbRow) {
         ? row.system_prompt
         : null,
     created_at: row.created_at,
+    is_production: Boolean(row.is_production),
   };
 }
 
@@ -1903,7 +1905,12 @@ export function mountOwnerApi(app: Express): void {
       const auth = getOwnerAuth(req);
       const rows = db
         .prepare(
-          `SELECT id, project_id, title, mode, group_id, participants, system_prompt, created_at
+          `SELECT id, project_id, title, mode, group_id, participants, system_prompt, created_at,
+                  EXISTS(
+                    SELECT 1 FROM relay_cinema_managers m
+                    WHERE m.group_id = relay_conversations.group_id
+                      AND m.owner_id = relay_conversations.owner_id
+                  ) AS is_production
            FROM relay_conversations
            WHERE owner_id = ?
            ORDER BY created_at ASC`,

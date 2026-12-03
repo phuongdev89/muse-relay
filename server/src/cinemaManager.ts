@@ -1372,9 +1372,13 @@ async function processQaJob(
           : [...existingCandidates, candidate];
 
         const verdictVi = review.approved ? "ĐẠT" : "TỪ CHỐI";
+        const revisedSuffix =
+          !review.approved && candidate.revisedPrompt
+            ? `\nPrompt mới: ${candidate.revisedPrompt}`
+            : "";
         log(
           freshMgr,
-          `QA ${freshTargetLabel} (${job.museName}): ${verdictVi} (${score}/100) — ${candidate.reason}`,
+          `QA ${freshTargetLabel} (${job.museName}): ${verdictVi} (${score}/100) — ${candidate.reason}${revisedSuffix}`,
           [filePath],
         );
         qaHistoryEntries.push({
