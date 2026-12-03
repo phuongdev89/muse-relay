@@ -357,6 +357,7 @@ export async function sendGroupMessage(input: {
    * owner registry + conversation participants and enforces the 1-tag chain
    * discipline on its behalf. */
   speaker?: SpeakerContext;
+  ownerApprove?: boolean;
 }): Promise<{ error: string | null }> {
   const params: Record<string, unknown> = { prompt: input.prompt };
   if (input.referenceFilePaths && input.referenceFilePaths.length > 0) {
@@ -373,6 +374,9 @@ export async function sendGroupMessage(input: {
   };
   if (input.speaker) {
     body.speaker = input.speaker;
+  }
+  if (input.ownerApprove) {
+    body.owner_approve = true;
   }
   if (
     input.referenceFilePathsByRecipient &&
@@ -1497,6 +1501,7 @@ function normalizeConversation(row: Record<string, unknown>): Conversation {
       typeof row.system_prompt === "string" && row.system_prompt.length > 0
         ? row.system_prompt
         : null,
+    is_production: Boolean(row.is_production),
     created_at: String(row.created_at),
   };
 }

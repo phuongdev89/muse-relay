@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const serverRequire = createRequire(path.resolve(import.meta.dirname, "../server/package.json"));
 const express = serverRequire("express") as typeof import("../server/node_modules/@types/express/index.js");
@@ -29,7 +33,7 @@ const {
   stopCinemaManagers,
   waitForIdleCinemaManagersForTest,
 } = await import("../server/src/cinemaManager.js");
-const { saveGatewayFile } = await import("../server/src/files.js");
+const { imageBufferToVisionDataUrl, saveGatewayFile } = await import("../server/src/files.js");
 const { handleOpenAIChat } = await import("../server/src/openai.js");
 const { mountOwnerApi } = await import("../server/src/ownerApi.js");
 const { TOPOLOGY_LEAK_RE } = await import("../server/src/studioWorkspace.js");
@@ -2652,12 +2656,91 @@ try {
     "project deletion removes studio-projects/<id> folder",
   );
 
+  // 10c. Oversized (>10 MB) KOC character image auto-compresses cleanly on storyboard generation (no gateway_file_too_large).
+  const bigPngPath = path.join(dir, "oversized-koc.png");
+  await execFileAsync(
+    "ffmpeg",
+    [
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc2=size=2048x2048:duration=1",
+      "-frames:v",
+      "1",
+      "-compression_level",
+      "0",
+      bigPngPath,
+    ],
+    { timeout: 15_000 },
+  );
+  const bigPngBuf = await readFile(bigPngPath);
+  assert.ok(bigPngBuf.length > 10 * 1024 * 1024, `test PNG exceeds 10 MB (${bigPngBuf.length} bytes)`);
+
+  const visionScaled = await imageBufferToVisionDataUrl(bigPngBuf, "image/png");
+  assert.equal(visionScaled.compressed, true, "oversized PNG is compressed for Vision API");
+  assert.equal(visionScaled.mimeType, "image/jpeg");
+  assert.ok(visionScaled.size <= 10 * 1024 * 1024 && visionScaled.dataUrl.startsWith("data:image/jpeg;base64,"));
+  await assert.rejects(
+    () => imageBufferToVisionDataUrl(Buffer.from("<svg/>"), "image/svg+xml"),
+    /invalid_image_type/,
+  );
+
+  const bigCharFile = saveGatewayFile({
+    ownerId: owner,
+    uploaderKind: "owner",
+    filename: "oversized-koc.png",
+    mimeType: "image/png",
+    buffer: bigPngBuf,
+  });
+  const bigSbProjRes = await fetch(`${apiBaseUrl}/api/tools/projects`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({
+      tool_id: "cinemaflow",
+      name: "Large KOC Photo Storyboard",
+      openai_agent_id: openaiAgentId,
+      muse_recipients: [studioImgMuse],
+      llm_managed: false,
+    }),
+  });
+  assert.equal(bigSbProjRes.status, 201);
+  const bigSbProjId = ((await bigSbProjRes.json()) as { project: { id: string } }).project.id;
+  const sbCallsBeforeBig = storyboardCalls.length;
+  const bigSbRes = await fetch(`${apiBaseUrl}/api/tools/projects/${bigSbProjId}/storyboard`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({
+      topic: "KOC Skincare Routine",
+      scene_count: 4,
+      aspect_ratio: "9:16",
+      character_images: [bigCharFile.gwPath],
+    }),
+  });
+  assert.equal(bigSbRes.status, 200, "storyboard succeeds with >10MB character reference image");
+  assert.equal(storyboardCalls.length, sbCallsBeforeBig + 1);
+  const bigUserContent = storyboardCalls[storyboardCalls.length - 1]!.userContent as Array<{
+    type: string;
+    image_url?: { url: string };
+  }>;
+  assert.ok(Array.isArray(bigUserContent) && bigUserContent.length === 2, "multimodal storyboard includes text + 1 image");
+  assert.ok(
+    bigUserContent[1]?.image_url?.url.startsWith("data:image/jpeg;base64,"),
+    "oversized PNG character ref sent as compressed JPEG data URL",
+  );
+  await fetch(`${apiBaseUrl}/api/tools/projects/${bigSbProjId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+
   // 11. Conversation deletion cleanup.
   db.prepare("DELETE FROM relay_conversations").run();
   assert.equal(cinemaManagerInfo(project), undefined, "deleting conversation removes worker");
 
   console.log(
-    "PASS CinemaFlow: storyboard characterImages multimodal, character prompt reconciliation & reference lock, round timeout cutoff & re-dispatch, low-score (<70) supplement, genCountPerNode=4 & videoGenCountPerNode=2 parallel rounds, QA 0-100 scoring, imageEdges, scarce-agent slot filling, silent chat keepalive, warm priority, legacy Pizza migration, epoch guard, QA error recovery, 3-attempt memory reset & agent rotation, studio workspace & dynamic rules, topology check, HTTP start/stop & cleanup",
+    "PASS CinemaFlow: storyboard characterImages multimodal, oversized character image compression, character prompt reconciliation & reference lock, round timeout cutoff & re-dispatch, low-score (<70) supplement, genCountPerNode=4 & videoGenCountPerNode=2 parallel rounds, QA 0-100 scoring, imageEdges, scarce-agent slot filling, silent chat keepalive, warm priority, legacy Pizza migration, epoch guard, QA error recovery, 3-attempt memory reset & agent rotation, studio workspace & dynamic rules, topology check, HTTP start/stop & cleanup",
   );
 } finally {
   stopCinemaManagers();

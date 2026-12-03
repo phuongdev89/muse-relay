@@ -18,7 +18,7 @@ import { validateResourcePath } from "./resources.js";
 import {
   getGatewayFileForOwner,
   parseGatewayFilePath,
-  readGatewayFileBuffer,
+  readGatewayImageAsDataUrl,
 } from "./files.js";
 import {
   insertMuseJob,
@@ -1255,16 +1255,15 @@ function openSseStream(
 }
 
 const MAX_STORYBOARD_CHAR_IMAGES = 2;
-const MAX_STORYBOARD_CHAR_IMAGE_BYTES = 10 * 1024 * 1024;
-const STORYBOARD_CHAR_IMAGE_MIME_RE = /^image\/(png|jpeg|webp|gif)$/i;
 
-function resolveStoryboardCharacterImageUrls(
+async function resolveStoryboardCharacterImageUrls(
   rawBodyCharImages: unknown,
   stateJson: string,
   ownerId: string,
-):
+): Promise<
   | { ok: true; urls: string[] }
-  | { ok: false; status: number; error: string; message: string } {
+  | { ok: false; status: number; error: string; message: string }
+> {
   const rawList: string[] = [];
 
   if (rawBodyCharImages !== undefined && rawBodyCharImages !== null) {
@@ -1332,25 +1331,24 @@ function resolveStoryboardCharacterImageUrls(
       };
     }
     try {
-      const file = readGatewayFileBuffer(fp, MAX_STORYBOARD_CHAR_IMAGE_BYTES);
-      if (!STORYBOARD_CHAR_IMAGE_MIME_RE.test(file.mimeType)) {
-        return {
-          ok: false,
-          status: 400,
-          error: "invalid_character_image_type",
-          message: "Character reference images must be png, jpeg, webp, or gif",
-        };
-      }
-      urls.push(`data:${file.mimeType};base64,${file.buffer.toString("base64")}`);
+      const img = await readGatewayImageAsDataUrl(fp);
+      urls.push(img.dataUrl);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to load character image";
+      const error =
+        message === "invalid_image_type"
+          ? "invalid_character_image_type"
+          : message.includes("too_large")
+            ? "character_image_too_large"
+            : "file_not_found";
       return {
         ok: false,
-        status: message.includes("too_large") ? 400 : 404,
-        error: message.includes("too_large")
-          ? "character_image_too_large"
-          : "file_not_found",
-        message,
+        status: error === "file_not_found" ? 404 : 400,
+        error,
+        message:
+          error === "invalid_character_image_type"
+            ? "Character reference images must be raster images (png, jpeg, webp, gif, etc.)"
+            : message,
       };
     }
   }
@@ -2521,7 +2519,7 @@ async function handleProjectStoryboard(
     return;
   }
 
-  const charRefsResult = resolveStoryboardCharacterImageUrls(
+  const charRefsResult = await resolveStoryboardCharacterImageUrls(
     req.body.character_images,
     project.state_json,
     auth.userId,

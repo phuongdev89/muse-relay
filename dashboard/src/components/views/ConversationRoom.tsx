@@ -141,6 +141,7 @@ interface UnifiedItem {
   retryTempId?: string;
   retryError?: string | null;
   attachedFileNames?: string[];
+  isLlmAgent?: boolean;
 }
 
 export function ConversationRoom(props: {
@@ -175,6 +176,7 @@ export function ConversationRoom(props: {
   const [inflightOai, setInflightOai] = useState<InflightOpenAI[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
   const [replyTo, setReplyTo] = useState<ReplyToMeta | null>(null);
+  const [ownerApprove, setOwnerApprove] = useState(false);
   const [replyFocusTick, setReplyFocusTick] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -945,6 +947,7 @@ export function ConversationRoom(props: {
           errorText: errText,
           replyTo: m.reply_to ?? null,
           messageId: m.id,
+          isLlmAgent: true,
         });
       }
     }
@@ -1844,12 +1847,15 @@ export function ConversationRoom(props: {
           if (!distMap) return;
           byRecipient = distMap;
         }
+        const activeOwnerApprove = ownerApprove;
+        if (activeOwnerApprove) setOwnerApprove(false);
         const { error: gErr } = await sendGroupMessage({
           groupId: conversation.group_id,
           prompt: rawPrompt,
           ownerName: ownerDisplayName,
           referenceFilePathsByRecipient: byRecipient,
           replyTo: activeReplyTo,
+          ownerApprove: activeOwnerApprove,
         });
         if (convIdRef.current !== convId) return;
         if (gErr) {
@@ -1972,9 +1978,16 @@ export function ConversationRoom(props: {
     void dispatchOpenAI(rawPrompt, priorSnapshot, ownerPaths, activeReplyTo);
   }
 
-  function startReply(sender: string, rawText: string, messageId?: string, fileCount = 0) {
+  function startReply(
+    sender: string,
+    rawText: string,
+    messageId?: string,
+    fileCount = 0,
+    isOwnerApprove = false,
+  ) {
     const fallbackText =
       fileCount > 0 ? t("res.attachedFiles", { count: fileCount }) : undefined;
+    setOwnerApprove(isOwnerApprove);
     setReplyTo(buildReplyToMeta(sender, rawText, { messageId, fallbackText }));
     setReplyFocusTick((n) => n + 1);
   }
@@ -2436,6 +2449,23 @@ export function ConversationRoom(props: {
                       )
                   : undefined
               }
+              onOwnerApprove={
+                Boolean(conversation.group_id && conversation.is_production) &&
+                it.isLlmAgent &&
+                !it.isTyping &&
+                !it.failed &&
+                !it.id.startsWith("opt-") &&
+                !it.retryTempId
+                  ? () =>
+                      startReply(
+                        it.who ?? ownerDisplayName,
+                        it.text || it.errorText || "",
+                        it.messageId,
+                        it.paths.length,
+                        true,
+                      )
+                  : undefined
+              }
               onRetry={it.retryTempId ? () => retrySend(it.retryTempId!) : undefined}
               footer={it.footer}
               statusText={it.statusText}
@@ -2536,7 +2566,11 @@ export function ConversationRoom(props: {
         // OpenAI side (owner bubble appears), so they keep sending.
         requireMention={conversation.mode === "muse_group"}
         replyTo={replyTo}
-        onCancelReply={() => setReplyTo(null)}
+        ownerApprove={ownerApprove}
+        onCancelReply={() => {
+          setReplyTo(null);
+          setOwnerApprove(false);
+        }}
         focusSignal={replyFocusTick}
       />
 

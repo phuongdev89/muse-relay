@@ -174,6 +174,7 @@ export interface Conversation {
   group_id: string | null;
   participants: ConversationParticipant[];
   system_prompt?: string | null;
+  is_production?: boolean;
   created_at: string;
 }
 

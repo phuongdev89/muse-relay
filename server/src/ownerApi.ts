@@ -3,7 +3,7 @@ import express, { type Express, type Request, type Response } from "express";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { isSubmitFrozen } from "./env.js";
-import { cancelProjectWaiters } from "./cinemaManager.js";
+import { cancelProjectWaiters, handleCinemaOwnerChat } from "./cinemaManager.js";
 import { submitRelayMessage } from "./relay/index.js";
 import {
   analyzeAndMergeOwnerMessageToRules,
@@ -692,15 +692,25 @@ export function mountOwnerApi(app: Express): void {
           typeof (params as { prompt?: unknown }).prompt === "string"
             ? (params as { prompt: string }).prompt
             : "";
-        if (prompt.includes("@")) {
+        const replyToRaw =
+          params &&
+          typeof params === "object" &&
+          !Array.isArray(params) &&
+          (params as { reply_to?: unknown }).reply_to &&
+          typeof (params as { reply_to?: unknown }).reply_to === "object" &&
+          !Array.isArray((params as { reply_to?: unknown }).reply_to)
+            ? ((params as { reply_to: { sender?: string; excerpt?: string; message_id?: string } }).reply_to)
+            : null;
+        if (prompt) {
           const cinemaProj = findCinemaProjectByGroup(groupId, auth.userId);
           if (cinemaProj) {
-            void analyzeAndMergeOwnerMessageToRules({
+            void handleCinemaOwnerChat({
               projectId: cinemaProj.project_id,
               ownerId: auth.userId,
-              ownerMessage: prompt,
               conversationId: cinemaProj.conversation_id,
-              logToChat: true,
+              groupId,
+              prompt,
+              replyTo: replyToRaw,
             });
           }
         }

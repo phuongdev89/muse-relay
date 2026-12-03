@@ -1,12 +1,21 @@
 import fs from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import express, { type Express, type Request, type Response } from "express";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db, dbPath } from "./db.js";
 import { env } from "./env.js";
 
+const execFileAsync = promisify(execFile);
+
 export const MAX_GATEWAY_FILE_BYTES = 100 * 1024 * 1024;
+export const MAX_VISION_IMAGE_BYTES = 10 * 1024 * 1024;
+const DIRECT_VISION_IMAGE_MIME_RE = /^image\/(png|jpeg|webp|gif)$/i;
+const RASTER_IMAGE_MIME_RE = /^image\/(png|jpeg|webp|gif|bmp|tiff|avif|heic|heif)$/i;
 const FILE_TOKEN_TTL_SEC = 4 * 3600;
 const FILE_TOKEN_LEEWAY_SEC = 30;
 const UUID_RE =
@@ -455,6 +464,102 @@ export function readGatewayFileBuffer(
     name: record.filename,
     size: buffer.length,
     mimeType: record.mime_type,
+  };
+}
+
+/** Converts a Gateway raster image buffer into a Vision-safe data URI, resizing/re-encoding to JPEG when > maxDirectBytes. */
+export async function imageBufferToVisionDataUrl(
+  buffer: Buffer,
+  mimeType: string,
+  opts?: {
+    maxDirectBytes?: number;
+    maxOutputBytes?: number;
+    maxDimension?: number;
+  },
+): Promise<{ dataUrl: string; mimeType: string; size: number; compressed: boolean }> {
+  const cleanMime = mimeType.split(";")[0]?.trim().toLowerCase() || "";
+  if (!RASTER_IMAGE_MIME_RE.test(cleanMime)) {
+    throw new Error("invalid_image_type");
+  }
+  const maxDirectBytes = opts?.maxDirectBytes ?? MAX_VISION_IMAGE_BYTES;
+  const maxOutputBytes = opts?.maxOutputBytes ?? MAX_VISION_IMAGE_BYTES;
+  const maxDimension = opts?.maxDimension ?? 2048;
+
+  if (DIRECT_VISION_IMAGE_MIME_RE.test(cleanMime) && buffer.length <= maxDirectBytes) {
+    return {
+      dataUrl: `data:${cleanMime};base64,${buffer.toString("base64")}`,
+      mimeType: cleanMime,
+      size: buffer.length,
+      compressed: false,
+    };
+  }
+
+  const dir = await mkdtemp(path.join(tmpdir(), "gw-vision-"));
+  try {
+    const input = path.join(dir, "input");
+    const output = path.join(dir, "out.jpg");
+    await writeFile(input, buffer);
+
+    const passes: Array<{ dim: number; q: string }> = [
+      { dim: maxDimension, q: "2" },
+      { dim: Math.min(maxDimension, 1280), q: "4" },
+    ];
+    let lastSize = buffer.length;
+    for (const pass of passes) {
+      await execFileAsync(
+        "ffmpeg",
+        [
+          "-y",
+          "-v",
+          "error",
+          "-nostdin",
+          "-i",
+          input,
+          "-vf",
+          `scale=w=min(${pass.dim}\\,iw):h=min(${pass.dim}\\,ih):force_original_aspect_ratio=decrease,format=yuvj420p`,
+          "-frames:v",
+          "1",
+          "-q:v",
+          pass.q,
+          output,
+        ],
+        { timeout: 30_000 },
+      );
+      const outBuf = await readFile(output);
+      lastSize = outBuf.length;
+      if (outBuf.length <= maxOutputBytes) {
+        return {
+          dataUrl: `data:image/jpeg;base64,${outBuf.toString("base64")}`,
+          mimeType: "image/jpeg",
+          size: outBuf.length,
+          compressed: true,
+        };
+      }
+    }
+    throw new Error(`gateway_file_too_large (${lastSize} > ${maxOutputBytes})`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+export async function readGatewayImageAsDataUrl(
+  gwPath: string,
+  opts?: {
+    maxSourceBytes?: number;
+    maxDirectBytes?: number;
+    maxOutputBytes?: number;
+    maxDimension?: number;
+    fallbackMimeType?: string;
+  },
+): Promise<{ dataUrl: string; name: string; mimeType: string; size: number; compressed: boolean }> {
+  const file = readGatewayFileBuffer(gwPath, opts?.maxSourceBytes ?? MAX_GATEWAY_FILE_BYTES);
+  const mime = RASTER_IMAGE_MIME_RE.test(file.mimeType.split(";")[0]?.trim() || "")
+    ? file.mimeType
+    : (opts?.fallbackMimeType ?? file.mimeType);
+  const vision = await imageBufferToVisionDataUrl(file.buffer, mime, opts);
+  return {
+    ...vision,
+    name: file.name,
   };
 }
 

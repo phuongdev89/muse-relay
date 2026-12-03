@@ -10,6 +10,7 @@ import {
   getGatewayFileForOwner,
   isGatewayFilePath,
   readGatewayFileBuffer,
+  readGatewayImageAsDataUrl,
 } from "./files.js";
 import {
   analyzeAndMergeOwnerMessageToRules,
@@ -22,7 +23,6 @@ const UUID_RE =
 const ALLOWED_ROLES = new Set(["system", "user", "assistant"]);
 
 const MAX_ATTACHMENTS = 4;
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_CHARS_PER_FILE = 24_000;
 const MAX_TEXT_CHARS_TOTAL = 60_000;
@@ -842,9 +842,10 @@ async function hydrateAttachmentsIntoLastUserMessage(
 
     if (imageMime) {
       try {
-        const dl = readGatewayFileBuffer(filePath, MAX_IMAGE_BYTES);
-        const dataUri = `data:${imageMime};base64,${dl.buffer.toString("base64")}`;
-        imageParts.push({ type: "image_url", image_url: { url: dataUri } });
+        const dl = await readGatewayImageAsDataUrl(filePath, {
+          fallbackMimeType: imageMime,
+        });
+        imageParts.push({ type: "image_url", image_url: { url: dl.dataUrl } });
       } catch {
         textNotes.push(formatTempLinkNote(filePath, fallbackName, ownerId));
       }

@@ -132,6 +132,8 @@ export interface BubbleProps {
   replyTo?: ReplyToMeta | null;
   /** click handler for the Reply button in the footer */
   onReply?: () => void;
+  /** click handler for the Owner approve ("Chủ duyệt") button in production group chats */
+  onOwnerApprove?: () => void;
   onRetry?: () => void;
   children?: ReactNode;
   /** muted params line under owner bubbles */
@@ -182,6 +184,19 @@ export function MessageBubble(p: BubbleProps) {
     </button>
   ) : null;
 
+  const ownerApproveBtn = p.onOwnerApprove ? (
+    <button
+      type="button"
+      className="bubble-foot-btn bubble-owner-approve-btn"
+      onClick={p.onOwnerApprove}
+      title={t("msg.ownerApproveAria")}
+      aria-label={t("msg.ownerApproveAria")}
+    >
+      <CheckIcon size={12} />
+      <span>{t("msg.ownerApprove")}</span>
+    </button>
+  ) : null;
+
   const retryBtn = p.onRetry ? (
     <button
       type="button"
@@ -209,7 +224,7 @@ export function MessageBubble(p: BubbleProps) {
     </button>
   ) : null;
 
-  const hasFoot = Boolean(p.state || p.timeLabel || copyBtn || replyBtn || retryBtn || verboseBtn);
+  const hasFoot = Boolean(p.state || p.timeLabel || copyBtn || replyBtn || ownerApproveBtn || retryBtn || verboseBtn);
 
   return (
     <div className={`bubble ${p.side}${p.failed ? " failed" : ""}`}>
@@ -258,6 +273,7 @@ export function MessageBubble(p: BubbleProps) {
                 {verboseBtn}
                 {copyBtn}
                 {retryBtn ?? replyBtn}
+                {ownerApproveBtn}
               </div>
             </>
           ) : (
@@ -265,6 +281,7 @@ export function MessageBubble(p: BubbleProps) {
               <div className="bubble-foot-actions">
                 {copyBtn}
                 {retryBtn ?? replyBtn}
+                {ownerApproveBtn}
                 {verboseBtn}
               </div>
               <div className="bubble-foot-status">
