@@ -23,6 +23,14 @@ export interface Muse {
   relay_features?: Record<string, unknown> | string[] | null;
   relay_code_sha256?: string | null;
   version_checked_at?: string | null;
+  runner_progress?: {
+    runner_id: string;
+    stage: "booting" | "idle" | "processing" | "done" | "stuck" | "sleeping";
+    message_id: string | null;
+    message_ids: string[];
+    note: string | null;
+    at: string;
+  } | null;
   created_at: string;
 }
 
@@ -220,34 +228,37 @@ export interface SpeakerContext {
 }
 
 /** Mission Control sub-tabs — one room per section, driven by the sidebar
- * submenu (no in-page tab bar). "dashboard" = usage charts home. */
-export type ConsoleTab = "dashboard" | "agents" | "migrations" | "keys" | "docs" | "logs";
+ * submenu (no in-page tab bar). Dashboard lives in Overview; Request History
+ * lives inside API Keys. */
+export type ConsoleTab = "agents" | "migrations" | "keys" | "docs";
 
-/** Sidebar submenu order (Dashboard | Agents | API Keys | History).
- * Migrations lives under Agents header; API Docs lives inside API Keys. */
-export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "keys", "logs"];
+/** Sidebar submenu order (Agents | API Keys).
+ * Migrations lives under Agents header; API Docs & Request History live inside API Keys. */
+export const MC_TABS: ConsoleTab[] = ["agents", "keys"];
 
 export type ActiveRoom =
   | { kind: "overview" }
-  | { kind: "studio"; toolId: string; projectId?: string }
+  | { kind: "settings" }
+  | { kind: "studio"; toolId: string; projectId?: string; viewMode?: "canvas" | "office" }
   | { kind: "agents"; tab: ConsoleTab }
   | { kind: "project"; projectId: string }
   | { kind: "conversation"; projectId: string; conversationId: string }
   | { kind: "muse"; recipient: string }
   | null;
 
-/** Valid Mission Control hash fragments: "#/agents" (legacy → dashboard),
- * "#/agents/migrations", "#/agents/keys", "#/agents/docs", "#/agents/logs", … */
+/** Valid Mission Control hash fragments: "#/agents" (agents),
+ * "#/agents/migrations", "#/agents/keys", "#/agents/docs".
+ * Legacy "#/agents/logs" resolves to "keys". */
 export function parseConsoleTab(raw: string | undefined): ConsoleTab {
   switch (raw) {
-    case "agents":
     case "migrations":
     case "keys":
     case "docs":
-    case "logs":
       return raw;
+    case "logs":
+      return "keys";
     default:
-      return "dashboard";
+      return "agents";
   }
 }
 
@@ -361,6 +372,7 @@ export interface CinemaFlowProjectState {
   autoSequential: boolean;
   autoReuseImages: boolean;
   managerTimeoutSeconds?: number;
+  qaPassScore?: number;
   characterImages: CinemaFlowMediaRef[];
   assets?: CinemaFlowAssetState[];
   storyboard: CinemaFlowStoryboard | null;
@@ -507,7 +519,21 @@ export interface OfficeMember {
   is_active: boolean;
   created_at: string;
   // Computed live state from backend
-  live_status?: "sleeping" | "idle_awake" | "working" | "presenting" | "briefing";
+  live_status?:
+    | "sleeping"
+    | "idle_awake"
+    | "receiving"
+    | "working"
+    | "presenting"
+    | "briefing"
+    | "assigning"
+    | "thinking"
+    | "speaking"
+    | "error";
+  activity_state?: "working" | "receiving" | "presenting" | "offline" | "idle";
+  bubble_text?: string | null;
+  bubble_kind?: "assign" | "receive" | "work" | "present" | "error" | "chat" | null;
+  event_id?: string | null;
   muse_online?: boolean;
   setup_done?: boolean;
   last_claim_at?: string | null;
@@ -561,4 +587,21 @@ export interface OfficeRoomSnapshot {
   tasks: OfficeTask[];
   pendingApprovals: OfficeTask[];
   approvedDocsCount: number;
+  conversation?: Conversation | null;
+  chatProject?: Project | null;
 }
+
+export interface RuntimeSettingMeta {
+  key: string;
+  labelVi: string;
+  labelEn: string;
+  category: string;
+  type: "number" | string;
+  min: number;
+  max: number;
+  defaultValue: number;
+  value: number;
+  descriptionVi: string;
+  descriptionEn: string;
+}
+

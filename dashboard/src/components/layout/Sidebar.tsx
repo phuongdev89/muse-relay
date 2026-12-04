@@ -35,6 +35,7 @@ import {
 import { usageTone } from "../chat/UsageBar";
 import { MarqueeText } from "../common/MarqueeText";
 import { LangToggle } from "../common/ui";
+import { NavigationLink } from "../common/NavigationLink";
 
 const CONV_MODE_SHORT_KEY: Record<ConversationMode, I18nKey> = {
   muse_single: "convModeShort.muse_single",
@@ -359,8 +360,8 @@ export function Sidebar(props: {
         </div>
 
         <nav className="rail-top-nav" aria-label={t("sidebar.topNavAria")}>
-          <button
-            type="button"
+          <NavigationLink
+            room={{ kind: "overview" }}
             className={`rail-nav-item${active?.kind === "overview" ? " active" : ""}`}
             onClick={() => selectRoom({ kind: "overview" })}
             title={t("sidebar.overview")}
@@ -375,7 +376,9 @@ export function Sidebar(props: {
                 {totalActiveJobs}
               </span>
             )}
-          </button>
+          </NavigationLink>
+
+
 
           {/* Mission Control — expandable node (same chevron pattern as the
            * project tree) with one sub-item per section; the in-page tab bar
@@ -407,18 +410,18 @@ export function Sidebar(props: {
               >
                 {mcExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
               </button>
-              <button
-                type="button"
+              <NavigationLink
+                room={{ kind: "agents", tab: activeMcTab ?? "agents" }}
                 className="proj-link mc-inline-trigger"
                 onClick={() => {
                   expandMc();
-                  selectRoom({ kind: "agents", tab: activeMcTab ?? "dashboard" });
+                  selectRoom({ kind: "agents", tab: activeMcTab ?? "agents" });
                 }}
                 title={t("sidebar.agents")}
               >
                 <SlidersIcon size={14} className="proj-icon" />
                 <span className="nm">{t("sidebar.agents")}</span>
-              </button>
+              </NavigationLink>
               <button
                 type="button"
                 ref={mcFlyoutTrigger}
@@ -446,9 +449,9 @@ export function Sidebar(props: {
                     (tab === "agents" && activeMcTab === "migrations") ||
                     (tab === "keys" && activeMcTab === "docs");
                   return (
-                    <button
+                    <NavigationLink
                       key={tab}
-                      type="button"
+                      room={{ kind: "agents", tab }}
                       className={`conv-nav-item${isTabActive ? " active" : ""}`}
                       onClick={() => {
                         if (mcFlyoutOpen) mcFlyoutTrigger.current?.focus();
@@ -458,9 +461,21 @@ export function Sidebar(props: {
                       title={t(MC_TAB_LABEL_KEY[tab])}
                     >
                       <span className="nm">{t(MC_TAB_LABEL_KEY[tab])}</span>
-                    </button>
+                    </NavigationLink>
                   );
                 })}
+                <NavigationLink
+                  room={{ kind: "settings" }}
+                  className={`conv-nav-item${active?.kind === "settings" ? " active" : ""}`}
+                  onClick={() => {
+                    if (mcFlyoutOpen) mcFlyoutTrigger.current?.focus();
+                    setMcFlyoutOpen(false);
+                    selectRoom({ kind: "settings" });
+                  }}
+                  title={t("sidebar.settings")}
+                >
+                  <span className="nm">{t("sidebar.settings")}</span>
+                </NavigationLink>
               </div>
             )}
           </div>
@@ -477,8 +492,8 @@ export function Sidebar(props: {
               >
                 {studioExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
               </button>
-              <button
-                type="button"
+              <NavigationLink
+                room={{ kind: "studio", toolId: activeStudioToolId ?? DEFAULT_STUDIO_TOOL_ID }}
                 className="proj-link"
                 onClick={() => {
                   expandStudio();
@@ -491,21 +506,21 @@ export function Sidebar(props: {
               >
                 <WandIcon size={14} className="proj-icon" />
                 <span className="nm">{t("sidebar.studio")}</span>
-              </button>
+              </NavigationLink>
             </div>
             {studioExpanded && (
               <div className="proj-convs" role="group" aria-label={t("studio.aria")}>
                 {STUDIO_TOOLS.map((tool) => (
-                  <button
+                  <NavigationLink
                     key={tool.id}
-                    type="button"
+                    room={{ kind: "studio", toolId: tool.id }}
                     className={`conv-nav-item${activeStudioToolId === tool.id ? " active" : ""}`}
                     onClick={() => selectRoom({ kind: "studio", toolId: tool.id })}
                     title={tool.name}
                   >
                     <span className="nm">{tool.name}</span>
                     <span className="conv-nav-hint">{tool.versionBadge}</span>
-                  </button>
+                  </NavigationLink>
                 ))}
               </div>
             )}
@@ -581,8 +596,8 @@ export function Sidebar(props: {
                         {isExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
                       </button>
 
-                      <button
-                        type="button"
+                      <NavigationLink
+                        room={{ kind: "project", projectId: project.id }}
                         className="proj-link"
                         onClick={() => {
                           expandProject(project.id);
@@ -600,7 +615,7 @@ export function Sidebar(props: {
                         >
                           {agentCount}
                         </span>
-                      </button>
+                      </NavigationLink>
 
                       <div className="proj-quick-actions">
                         <button
@@ -647,9 +662,9 @@ export function Sidebar(props: {
                             // (App markRead clears its id from the set).
                             const isConvUnread = unreadConvIds.has(c.id);
                             return (
-                              <button
+                              <NavigationLink
                                 key={c.id}
-                                type="button"
+                                room={{ kind: "conversation", projectId: project.id, conversationId: c.id }}
                                 className={`conv-nav-item${isConvActive ? " active" : ""}${
                                   isConvUnread ? " unread" : ""
                                 }`}
@@ -681,7 +696,7 @@ export function Sidebar(props: {
                                 <span className="conv-nav-hint">
                                   {t(CONV_MODE_SHORT_KEY[c.mode])} · {c.participants.length}
                                 </span>
-                              </button>
+                              </NavigationLink>
                             );
                           })
                         )}
@@ -721,9 +736,9 @@ export function Sidebar(props: {
                 const report = usageReports.get(m.recipient.toLowerCase()) ?? null;
 
                 return (
-                  <button
+                  <NavigationLink
                     key={m.recipient}
-                    type="button"
+                    room={{ kind: "muse", recipient: m.recipient }}
                     className={`room${isMuseActive ? " active" : ""}`}
                     onClick={() => selectRoom({ kind: "muse", recipient: m.recipient })}
                     title={`${m.name}${email ? ` (${email})` : ""} · ${conn.label} (${conn.detail})`}
@@ -765,7 +780,7 @@ export function Sidebar(props: {
                         {conn.shortLabel}
                       </span>
                     )}
-                  </button>
+                  </NavigationLink>
                 );
               })}
 

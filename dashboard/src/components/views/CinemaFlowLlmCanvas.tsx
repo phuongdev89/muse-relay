@@ -84,6 +84,10 @@ const DEFAULT_MANAGER_TIMEOUT_SECONDS = 600;
 const MIN_MANAGER_TIMEOUT_SECONDS = 60;
 const MAX_MANAGER_TIMEOUT_SECONDS = 3600;
 
+const DEFAULT_QA_PASS_SCORE = 75;
+const MIN_QA_PASS_SCORE = 1;
+const MAX_QA_PASS_SCORE = 100;
+
 const WONDER_MINIS_KNOWLEDGE = {
   version: "CINEMAFLOW - 2026-11-26",
   principles: {
@@ -112,6 +116,11 @@ function clampSceneCount(raw: unknown, fallback = 8): number {
 function clampManagerTimeout(raw: unknown, fallback = DEFAULT_MANAGER_TIMEOUT_SECONDS): number {
   const num = typeof raw === "number" && Number.isFinite(raw) ? Math.round(raw) : fallback;
   return Math.max(MIN_MANAGER_TIMEOUT_SECONDS, Math.min(MAX_MANAGER_TIMEOUT_SECONDS, num));
+}
+
+function clampQaPassScore(raw: unknown, fallback = DEFAULT_QA_PASS_SCORE): number {
+  const num = typeof raw === "number" && Number.isFinite(raw) ? Math.round(raw) : fallback;
+  return Math.max(MIN_QA_PASS_SCORE, Math.min(MAX_QA_PASS_SCORE, num));
 }
 
 function parseFrameNodeKey(key: string): { type: "start" | "end"; index: number } | null {
@@ -404,6 +413,10 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
     r.managerTimeoutSeconds,
     DEFAULT_MANAGER_TIMEOUT_SECONDS,
   );
+  const qaPassScore = clampQaPassScore(
+    r.qaPassScore,
+    DEFAULT_QA_PASS_SCORE,
+  );
 
   const characterImages = Array.isArray(r.characterImages)
     ? r.characterImages
@@ -654,6 +667,7 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
     autoSequential: true,
     autoReuseImages: false,
     managerTimeoutSeconds,
+    qaPassScore,
     characterImages,
     assets,
     storyboard,
@@ -673,6 +687,7 @@ function buildPersistableSnapshot(params: {
   videoGenCountPerNode?: number;
   defaultVideoDuration: number;
   managerTimeoutSeconds?: number;
+  qaPassScore?: number;
   characterImages: CinemaFlowMediaRef[];
   assets?: CinemaFlowAssetState[];
   storyboard: CinemaFlowStoryboard | null;
@@ -695,6 +710,10 @@ function buildPersistableSnapshot(params: {
     managerTimeoutSeconds: clampManagerTimeout(
       params.managerTimeoutSeconds,
       DEFAULT_MANAGER_TIMEOUT_SECONDS,
+    ),
+    qaPassScore: clampQaPassScore(
+      params.qaPassScore,
+      DEFAULT_QA_PASS_SCORE,
     ),
     characterImages: params.characterImages,
     assets: (params.assets ?? []).map((a) => ({
@@ -1391,6 +1410,7 @@ export function CinemaFlowLlmCanvas(props: {
 
   const initialHydrated = useMemo(() => hydrateState(project.state), [project.id]);
   const initialTimeout = initialHydrated.managerTimeoutSeconds ?? DEFAULT_MANAGER_TIMEOUT_SECONDS;
+  const initialQaPassScore = initialHydrated.qaPassScore ?? DEFAULT_QA_PASS_SCORE;
 
   const [topicInput, setTopicInput] = useState<string>(initialHydrated.topicInput);
   const [sceneCount, setSceneCount] = useState<number>(initialHydrated.sceneCount);
@@ -1407,6 +1427,8 @@ export function CinemaFlowLlmCanvas(props: {
   );
   const [managerTimeoutSeconds, setManagerTimeoutSeconds] = useState<number>(initialTimeout);
   const [timeoutDraft, setTimeoutDraft] = useState<string>(String(initialTimeout));
+  const [qaPassScore, setQaPassScore] = useState<number>(initialQaPassScore);
+  const [qaPassScoreDraft, setQaPassScoreDraft] = useState<string>(String(initialQaPassScore));
   const [characterImages, setCharacterImages] = useState<CinemaFlowMediaRef[]>(
     initialHydrated.characterImages,
   );
@@ -1636,6 +1658,7 @@ export function CinemaFlowLlmCanvas(props: {
         videoGenCountPerNode,
         defaultVideoDuration,
         managerTimeoutSeconds,
+        qaPassScore,
         characterImages,
         assets,
         storyboard,
@@ -1653,6 +1676,7 @@ export function CinemaFlowLlmCanvas(props: {
       videoGenCountPerNode,
       defaultVideoDuration,
       managerTimeoutSeconds,
+      qaPassScore,
       characterImages,
       assets,
       storyboard,
@@ -2492,6 +2516,25 @@ export function CinemaFlowLlmCanvas(props: {
     setTimeoutDraft(String(clamped));
   };
 
+  const handleQaPassScoreChange = (raw: string) => {
+    setQaPassScoreDraft(raw);
+    if (raw.trim() === "") return;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= MIN_QA_PASS_SCORE && parsed <= MAX_QA_PASS_SCORE) {
+      setQaPassScore(Math.round(parsed));
+    }
+  };
+
+  const handleQaPassScoreBlur = () => {
+    const parsed = Number(qaPassScoreDraft);
+    const clamped = clampQaPassScore(
+      Number.isFinite(parsed) && qaPassScoreDraft.trim() !== "" ? parsed : qaPassScore,
+      DEFAULT_QA_PASS_SCORE,
+    );
+    setQaPassScore(clamped);
+    setQaPassScoreDraft(String(clamped));
+  };
+
   const handleToggleManager = async () => {
     const targetProjectId = project.id;
     const stopping = managerRunning;
@@ -2526,14 +2569,26 @@ export function CinemaFlowLlmCanvas(props: {
       setManagerTimeoutSeconds(clampedTimeout);
       setTimeoutDraft(String(clampedTimeout));
 
+      const clampedQaPassScore = clampQaPassScore(
+        qaPassScoreDraft.trim() !== "" && Number.isFinite(Number(qaPassScoreDraft))
+          ? Number(qaPassScoreDraft)
+          : qaPassScore,
+        DEFAULT_QA_PASS_SCORE,
+      );
+      const qaPassScoreChanged = clampedQaPassScore !== qaPassScore;
+      setQaPassScore(clampedQaPassScore);
+      setQaPassScoreDraft(String(clampedQaPassScore));
+
       const nextSnapshot = buildPersistableSnapshot({
         ...persistableSnapshotRef.current,
         managerTimeoutSeconds: clampedTimeout,
+        qaPassScore: clampedQaPassScore,
       });
       const nextJson = JSON.stringify(nextSnapshot);
 
       if (
         timeoutChanged ||
+        qaPassScoreChanged ||
         nextJson !== lastSavedSnapshotRef.current ||
         saveStatus !== "saved"
       ) {
@@ -2659,6 +2714,73 @@ export function CinemaFlowLlmCanvas(props: {
       startX: transform.x,
       startY: transform.y,
     };
+  };
+
+  const handleTouchStartCanvas = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const t0 = e.touches[0]!;
+    const target = e.target as HTMLElement;
+    const dragHandle = target.closest("[data-drag-node]") as HTMLElement | null;
+    if (dragHandle) {
+      const nodeKey = dragHandle.getAttribute("data-drag-node");
+      if (nodeKey) {
+        const cur = getNodePos(nodeKey);
+        activeDragNodeRef.current = {
+          nodeKey,
+          startClientX: t0.clientX,
+          startClientY: t0.clientY,
+          startNodeX: cur.x,
+          startNodeY: cur.y,
+        };
+      }
+      return;
+    }
+    if (
+      target.closest(".nodrag") ||
+      target.closest("button") ||
+      target.closest("a") ||
+      target.closest("textarea") ||
+      target.closest("input") ||
+      target.closest("select")
+    ) {
+      return;
+    }
+    isPanningRef.current = true;
+    panStartRef.current = {
+      clientX: t0.clientX,
+      clientY: t0.clientY,
+      startX: transform.x,
+      startY: transform.y,
+    };
+  };
+
+  const handleTouchMoveCanvas = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const t0 = e.touches[0]!;
+    if (activeDragNodeRef.current) {
+      const { nodeKey, startClientX, startClientY, startNodeX, startNodeY } =
+        activeDragNodeRef.current;
+      const dx = (t0.clientX - startClientX) / transform.zoom;
+      const dy = (t0.clientY - startClientY) / transform.zoom;
+      setNodePositions((prev) => ({
+        ...prev,
+        [nodeKey]: { x: startNodeX + dx, y: startNodeY + dy },
+      }));
+      return;
+    }
+    if (!isPanningRef.current) return;
+    const dx = t0.clientX - panStartRef.current.clientX;
+    const dy = t0.clientY - panStartRef.current.clientY;
+    setTransform((prev) => ({
+      ...prev,
+      x: panStartRef.current.startX + dx,
+      y: panStartRef.current.startY + dy,
+    }));
+  };
+
+  const handleTouchEndCanvas = () => {
+    activeDragNodeRef.current = null;
+    isPanningRef.current = false;
   };
 
   const handleMouseMoveCanvas = (e: ReactMouseEvent<HTMLDivElement>) => {
@@ -3049,6 +3171,10 @@ export function CinemaFlowLlmCanvas(props: {
         onMouseMove={handleMouseMoveCanvas}
         onMouseUp={handleMouseUpCanvas}
         onMouseLeave={handleMouseUpCanvas}
+        onTouchStart={handleTouchStartCanvas}
+        onTouchMove={handleTouchMoveCanvas}
+        onTouchEnd={handleTouchEndCanvas}
+        onTouchCancel={handleTouchEndCanvas}
         onWheel={handleWheelCanvas}
       >
         <div
@@ -3481,25 +3607,50 @@ export function CinemaFlowLlmCanvas(props: {
 
               {planningError && <div className="cf-error-banner">{planningError}</div>}
 
-              <div className="cf-field">
-                <div className="cf-field-row">
-                  <label htmlFor="cf-manager-timeout" className="cf-field-label">
-                    {t("cf.managerTimeoutLabel")}
-                  </label>
-                  <span className="cf-node-badge amber">{managerTimeoutSeconds}s</span>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <div className="cf-field">
+                  <div className="cf-field-row">
+                    <label htmlFor="cf-manager-timeout" className="cf-field-label">
+                      {t("cf.managerTimeoutLabel")}
+                    </label>
+                    <span className="cf-node-badge amber">{managerTimeoutSeconds}s</span>
+                  </div>
+                  <input
+                    id="cf-manager-timeout"
+                    type="number"
+                    min={MIN_MANAGER_TIMEOUT_SECONDS}
+                    max={MAX_MANAGER_TIMEOUT_SECONDS}
+                    step={30}
+                    disabled={managerRunning}
+                    value={timeoutDraft}
+                    onChange={(e) => handleTimeoutChange(e.target.value)}
+                    onBlur={handleTimeoutBlur}
+                  />
+                  <span className="cf-node-hint">{t("cf.managerTimeoutHint")}</span>
                 </div>
-                <input
-                  id="cf-manager-timeout"
-                  type="number"
-                  min={MIN_MANAGER_TIMEOUT_SECONDS}
-                  max={MAX_MANAGER_TIMEOUT_SECONDS}
-                  step={30}
-                  disabled={managerRunning}
-                  value={timeoutDraft}
-                  onChange={(e) => handleTimeoutChange(e.target.value)}
-                  onBlur={handleTimeoutBlur}
-                />
-                <span className="cf-node-hint">{t("cf.managerTimeoutHint")}</span>
+
+                <div className="cf-field">
+                  <div className="cf-field-row">
+                    <label htmlFor="cf-qa-pass-score" className="cf-field-label">
+                      Điểm QA đạt
+                    </label>
+                    <span className="cf-node-badge amber">{qaPassScore}/100</span>
+                  </div>
+                  <input
+                    id="cf-qa-pass-score"
+                    type="number"
+                    min={MIN_QA_PASS_SCORE}
+                    max={MAX_QA_PASS_SCORE}
+                    step={1}
+                    disabled={managerRunning}
+                    value={qaPassScoreDraft}
+                    onChange={(e) => handleQaPassScoreChange(e.target.value)}
+                    onBlur={handleQaPassScoreBlur}
+                  />
+                  <span className="cf-node-hint">
+                    Ngưỡng điểm QA (1–100, mặc định 75) để chốt sớm kết quả đạt chuẩn.
+                  </span>
+                </div>
               </div>
 
               <div className="cf-field">

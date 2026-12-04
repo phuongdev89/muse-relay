@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRailPreference } from "./lib/useRailPreference";
+import { PwaInstallPrompt } from "./components/layout/PwaInstallPrompt";
 import {
   fetchFleetActivity,
   fetchMe,
@@ -49,6 +51,7 @@ import {
 import { MuseRoom } from "./components/views/MuseRoom";
 import { NewConversationModal } from "./components/modals/NewConversationModal";
 import { OverviewView } from "./components/views/OverviewView";
+import { RuntimeSettingsView } from "./components/views/RuntimeSettingsView";
 import { ProjectView } from "./components/views/ProjectView";
 import { ProjectWizard } from "./components/modals/ProjectWizard";
 import { Sidebar } from "./components/layout/Sidebar";
@@ -56,7 +59,6 @@ import { StudioView } from "./components/views/StudioView";
 import { ToastHost, toast } from "./components/common/ui";
 
 const INSPECTOR_KEY = "muse_relay_inspector";
-const RAIL_COLLAPSED_KEY = "mr_rail_collapsed";
 const FLEET_POLL_MS = 10000;
 const USAGE_REPORTS_POLL_MS = 60000;
 
@@ -65,14 +67,6 @@ function readDesktopInspectorPref(): boolean {
     return localStorage.getItem(INSPECTOR_KEY) !== "false";
   } catch {
     return true;
-  }
-}
-
-function readRailCollapsedPref(): boolean {
-  try {
-    return localStorage.getItem(RAIL_COLLAPSED_KEY) === "1";
-  } catch {
-    return false;
   }
 }
 
@@ -85,16 +79,17 @@ function readRailCollapsedPref(): boolean {
 
 function roomToHash(room: ActiveRoom): string {
   if (!room || room.kind === "overview") return "#/overview";
+  if (room.kind === "settings") return "#/settings";
   if (room.kind === "studio") {
     const tool = room.toolId || DEFAULT_STUDIO_TOOL_ID;
-    return room.projectId
-      ? `#/studio/${tool}/${encodeURIComponent(room.projectId)}`
-      : `#/studio/${tool}`;
+    if (room.projectId) {
+      const base = `#/studio/${tool}/${encodeURIComponent(room.projectId)}`;
+      return room.viewMode === "office" ? `${base}/office` : base;
+    }
+    return `#/studio/${tool}`;
   }
   if (room.kind === "agents") {
-    // dashboard keeps the legacy bare fragment so old "#/agents" links stay
-    // alive; every other tab appends its slug ("#/agents/keys", …).
-    return room.tab === "dashboard" ? "#/agents" : `#/agents/${room.tab}`;
+    return room.tab === "agents" ? "#/agents" : `#/agents/${room.tab}`;
   }
   if (room.kind === "conversation") {
     return `#/project/${room.projectId}/conv/${room.conversationId}`;
@@ -105,6 +100,7 @@ function roomToHash(room: ActiveRoom): string {
 
 function hashToRoom(hash: string): ActiveRoom {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+  if (parts[0] === "settings") return { kind: "settings" };
   if (parts[0] === "studio") {
     const toolId = findStudioTool(parts[1]).id;
     let projectId: string | undefined;
@@ -115,9 +111,29 @@ function hashToRoom(hash: string): ActiveRoom {
         projectId = parts[2];
       }
     }
-    return projectId ? { kind: "studio", toolId, projectId } : { kind: "studio", toolId };
+    const viewMode = parts[3] === "office" ? "office" : undefined;
+    return projectId
+      ? { kind: "studio", toolId, projectId, ...(viewMode ? { viewMode } : {}) }
+      : { kind: "studio", toolId };
   }
-  if (parts[0] === "agents") return { kind: "agents", tab: parseConsoleTab(parts[1]) };
+  if (parts[0] === "office" && parts[1]) {
+    let projectId: string;
+    try {
+      projectId = decodeURIComponent(parts[1]);
+    } catch {
+      projectId = parts[1];
+    }
+    return {
+      kind: "studio",
+      toolId: DEFAULT_STUDIO_TOOL_ID,
+      projectId,
+      viewMode: "office",
+    };
+  }
+  if (parts[0] === "agents") {
+    if (parts[1] === "dashboard") return { kind: "overview" };
+    return { kind: "agents", tab: parseConsoleTab(parts[1]) };
+  }
   if (parts[0] === "muse" && parts[1]) {
     return { kind: "muse", recipient: parts[1] };
   }
@@ -173,7 +189,7 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   // Initialized straight from localStorage so the rail never flashes wide on
   // first paint for users who collapsed it in a previous session.
-  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => readRailCollapsedPref());
+  const [railCollapsed, toggleRailCollapse] = useRailPreference();
   const [desktopInspectorOpen, setDesktopInspectorOpen] = useState<boolean>(() =>
     readDesktopInspectorPref(),
   );
@@ -274,9 +290,6 @@ export default function App() {
       // Restore the room encoded in the URL hash (F5 / pasted link). Invalid
       // ids fall back to the overview via App's render guards.
       const restored = hashToRoom(window.location.hash);
-      if (restored?.kind === "studio") {
-        setRailCollapsed(true);
-      }
       setActive((cur) => cur ?? restored);
     },
     [
@@ -300,9 +313,6 @@ export default function App() {
         return;
       }
       setActive(next);
-      if (next?.kind === "studio") {
-        setRailCollapsed(true);
-      }
     };
     window.addEventListener("hashchange", apply);
     window.addEventListener("popstate", apply);
@@ -418,9 +428,6 @@ export default function App() {
     setActive(room);
     setMuseDialog(null);
     setThreadPaths([]);
-    if (room?.kind === "studio") {
-      setRailCollapsed(true);
-    }
     const hash = roomToHash(room);
     if (window.location.hash !== hash) {
       if (opts?.replace) {
@@ -445,18 +452,6 @@ export default function App() {
     } else {
       setMobileInspectorOpen((cur) => !cur);
     }
-  }
-
-  function toggleRailCollapse() {
-    setRailCollapsed((cur) => {
-      const next = !cur;
-      try {
-        localStorage.setItem(RAIL_COLLAPSED_KEY, next ? "1" : "0");
-      } catch {
-        // ignore
-      }
-      return next;
-    });
   }
 
   // ---- muse & openai mutations ---------------------------------------------
@@ -587,7 +582,9 @@ export default function App() {
       : null;
 
   const mobileTitle =
-    active?.kind === "studio"
+    active?.kind === "settings"
+      ? t("app.navSettings")
+      : active?.kind === "studio"
       ? findStudioTool(active.toolId).name
       : active?.kind === "agents"
         ? t(MC_TAB_LABEL_KEY[active.tab])
@@ -603,6 +600,7 @@ export default function App() {
 
   return (
     <div id="app-view" className={`fade${railCollapsed ? " rail-collapsed" : ""}`}>
+      <PwaInstallPrompt />
       <Sidebar
         muses={muses}
         projects={projects}
@@ -650,10 +648,13 @@ export default function App() {
 
         <div className="workspace-body">
           <main className="main">
-            {active?.kind === "studio" ? (
+            {active?.kind === "settings" ? (
+              <RuntimeSettingsView />
+            ) : active?.kind === "studio" ? (
               <StudioView
                 toolId={active.toolId}
                 projectId={active.projectId ?? null}
+                viewMode={active.viewMode ?? "canvas"}
                 muses={muses}
                 openaiAgents={openaiAgents}
                 inspectorOpen={effectiveInspectorOpen}
@@ -663,7 +664,12 @@ export default function App() {
                     {
                       kind: "studio",
                       toolId: active.toolId,
-                      ...(projectId ? { projectId } : {}),
+                      ...(projectId
+                        ? {
+                            projectId,
+                            ...(opts?.viewMode ? { viewMode: opts.viewMode } : {}),
+                          }
+                        : {}),
                     },
                     opts,
                   )
@@ -775,8 +781,14 @@ export default function App() {
           </main>
 
           <InspectorPanel
-            desktopOpen={desktopInspectorOpen}
-            mobileOpen={mobileInspectorOpen}
+            desktopOpen={
+              desktopInspectorOpen &&
+              !(active?.kind === "studio" && active?.viewMode === "office")
+            }
+            mobileOpen={
+              mobileInspectorOpen &&
+              !(active?.kind === "studio" && active?.viewMode === "office")
+            }
             onCloseMobile={() => setMobileInspectorOpen(false)}
             active={active}
             muse={activeMuse}

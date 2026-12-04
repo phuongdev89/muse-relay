@@ -128,6 +128,7 @@ export interface BubbleProps {
   copyValue?: string;
   /** verbose notes hidden behind a toggle button in the footer */
   notes?: string | null;
+  loadVerbose?: () => Promise<string>;
   /** quoted parent message rendered above the bubble body */
   replyTo?: ReplyToMeta | null;
   /** click handler for the Reply button in the footer */
@@ -145,6 +146,9 @@ export interface BubbleProps {
 export function MessageBubble(p: BubbleProps) {
   const [copied, setCopied] = useState(false);
   const [verboseOpen, setVerboseOpen] = useState(false);
+  const [remoteVerbose, setRemoteVerbose] = useState<string | null>(null);
+  const [verboseLoading, setVerboseLoading] = useState(false);
+  const [verboseError, setVerboseError] = useState<string | null>(null);
   const { t } = useLang();
 
   async function handleCopy() {
@@ -156,7 +160,17 @@ export function MessageBubble(p: BubbleProps) {
     }
   }
 
-  const hasNotes = Boolean(p.notes && p.notes.trim().length > 0);
+  const hasNotes = Boolean(p.loadVerbose || (p.notes && p.notes.trim().length > 0));
+  async function toggleVerbose() {
+    const next = !verboseOpen;
+    setVerboseOpen(next);
+    if (!next || !p.loadVerbose || remoteVerbose !== null || verboseLoading) return;
+    setVerboseLoading(true);
+    setVerboseError(null);
+    try { setRemoteVerbose(await p.loadVerbose()); }
+    catch (error) { setVerboseError(String(error)); }
+    finally { setVerboseLoading(false); }
+  }
 
   const copyBtn = p.copyValue ? (
     <button
@@ -214,7 +228,7 @@ export function MessageBubble(p: BubbleProps) {
     <button
       type="button"
       className={`bubble-foot-btn bubble-verbose-btn${verboseOpen ? " active" : ""}`}
-      onClick={() => setVerboseOpen((v) => !v)}
+      onClick={() => void toggleVerbose()}
       aria-expanded={verboseOpen}
       title={t("msg.verboseAria")}
       aria-label={t("msg.verboseAria")}
@@ -298,7 +312,12 @@ export function MessageBubble(p: BubbleProps) {
       )}
 
       {verboseOpen && hasNotes && (
-        <div className="bubble-verbose-notes">{p.notes}</div>
+        <div className="bubble-verbose-notes" aria-busy={verboseLoading}>
+          {p.notes}
+          {verboseLoading && <span role="status">{t("ov.loading")}</span>}
+          {verboseError && <span role="alert">{verboseError}</span>}
+          {remoteVerbose && <pre>{remoteVerbose}</pre>}
+        </div>
       )}
 
       {p.footer && <div className="paramsline">{p.footer}</div>}

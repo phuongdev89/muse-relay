@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import express, { type Express, type Request, type Response } from "express";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
+import { latestRunnerProgress } from "./relay/progress.js";
+import { appendProductionVerbose, linkProductionExchange } from "./productionVerbose.js";
 import { isSubmitFrozen } from "./env.js";
 import { cancelProjectWaiters, handleCinemaOwnerChat } from "./cinemaManager.js";
 import { submitRelayMessage } from "./relay/index.js";
@@ -9,6 +11,11 @@ import {
   analyzeAndMergeOwnerMessageToRules,
   findCinemaProjectByGroup,
 } from "./studioWorkspace.js";
+import {
+  getAllRuntimeSettingsWithMeta,
+  resetRuntimeSettings,
+  updateRuntimeSettings,
+} from "./runtimeSettings.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -324,7 +331,10 @@ export function mountOwnerApi(app: Express): void {
          ORDER BY created_at ASC, id ASC`,
       )
       .all(auth.userId) as MuseDbRow[];
-    res.json({ data: rows.map(mapMuseRow) });
+    res.json({ data: rows.map(row => ({
+      ...mapMuseRow(row),
+      runner_progress: latestRunnerProgress(auth.userId, row.recipient),
+    })) });
   });
 
   app.post(
@@ -675,7 +685,21 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
       const auth = getOwnerAuth(req);
+      const verboseGroup = typeof req.body?.group_id === "string"
+        ? findCinemaProjectByGroup(req.body.group_id, auth.userId) : null;
+      if (verboseGroup) {
+        appendProductionVerbose(verboseGroup.project_id, {
+          ts: new Date().toISOString(), type: "group_submit_request",
+          conversationId: verboseGroup.conversation_id, request: req.body,
+        });
+      }
       const result = await submitRelayMessage(auth.userId, req.body);
+      if (verboseGroup) {
+        appendProductionVerbose(verboseGroup.project_id, {
+          ts: new Date().toISOString(), type: "group_submit_response",
+          conversationId: verboseGroup.conversation_id, response: result,
+        });
+      }
       if (
         result.status === 201 &&
         result.body.status === "pending" &&
@@ -1487,6 +1511,7 @@ export function mountOwnerApi(app: Express): void {
         )
         .get(id) as OpenAIMessageDbRow;
 
+      linkProductionExchange(convId, auth.userId, id, body.verbose_exchange_id);
       res.status(201).json({ data: mapOpenAIMessageRow(created) });
     },
   );
@@ -1550,6 +1575,9 @@ export function mountOwnerApi(app: Express): void {
         res.status(404).json({ error: "message_not_found" });
         return;
       }
+      const message = db.prepare("SELECT conversation_id FROM relay_openai_messages WHERE id = ? AND owner_id = ?")
+        .get(id, auth.userId) as { conversation_id: string } | undefined;
+      if (message) linkProductionExchange(message.conversation_id, auth.userId, id, body.verbose_exchange_id);
       res.json({ ok: true });
     },
   );
@@ -2128,4 +2156,27 @@ export function mountOwnerApi(app: Express): void {
       res.json({ ok: true });
     },
   );
+
+  app.get("/api/settings/runtime", requireOwnerAuth, (_req: Request, res: Response) => {
+    res.json({ data: getAllRuntimeSettingsWithMeta() });
+  });
+
+  app.patch("/api/settings/runtime", requireOwnerAuth, jsonParser, (req: Request, res: Response) => {
+    const body = req.body;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      res.status(400).json({ error: "invalid_request_body" });
+      return;
+    }
+    try {
+      const updated = updateRuntimeSettings(body as Record<string, unknown>);
+      res.json({ data: updated });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "invalid_runtime_settings";
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post("/api/settings/runtime/reset", requireOwnerAuth, (_req: Request, res: Response) => {
+    res.json({ data: resetRuntimeSettings() });
+  });
 }

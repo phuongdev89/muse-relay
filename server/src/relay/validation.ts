@@ -257,8 +257,8 @@ export function validateParams(
 
   if (action === "command") {
     rejectUnknownKeys(params, ["command", "prompt", "thread_id"]);
-    const command = readCommand(params, ["usage", "version"]);
-    if (!command) throw new Error("command must be 'usage' or 'version'");
+    const command = readCommand(params, ["usage", "version", "stop", "new"]);
+    if (!command) throw new Error("command must be 'usage', 'version', 'stop', or 'new'");
     const expectedPrompt = `/${command}`;
     const prompt =
       params["prompt"] === undefined ? expectedPrompt : readPrompt(params);

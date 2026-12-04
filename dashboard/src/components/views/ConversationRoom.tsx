@@ -6,6 +6,7 @@ import {
   fetchGroupThread,
   fetchMuseThread,
   fetchOpenAIMessages,
+  fetchMessageVerbose,
   fetchUsageReports,
   claimPendingOpenAIMessage,
   insertOpenAIMessage,
@@ -53,7 +54,6 @@ import {
 } from "../../lib/groupRules";
 import { parseMentionSpans, splitAgentBadgeSegments } from "../../lib/mentions";
 import type {
-  ActionMode,
   Conversation,
   ConversationMode,
   GroupBubble,
@@ -62,6 +62,7 @@ import type {
   OpenAIAgent,
   OpenAIMessage,
   Project,
+  RelayMessageAction,
   ReplyToMeta,
   ThreadItem,
 } from "../../types";
@@ -93,7 +94,7 @@ const MODE_KEY: Record<ConversationMode, I18nKey> = {
 
 interface OptimisticConvSend {
   tempId: string;
-  action: ActionMode;
+  action: RelayMessageAction;
   params: MessageParams;
   prompt: string;
   finalPrompt?: string;
@@ -155,10 +156,14 @@ export function ConversationRoom(props: {
   onConversationDeleted: (projectId: string, conversationId: string) => void;
   onConversationUpdated?: () => void;
   onMessageSent?: () => void;
+  onThreadActivity?: () => void;
+  embedded?: boolean;
 }) {
-  const { project, conversation, muses, openaiAgents, onPathsChange } = props;
+  const { project, conversation, muses, openaiAgents, onPathsChange, embedded = false } = props;
   const { lang, t } = useLang();
   const ownerDisplayName = getConfig().ownerDisplayName;
+  const onThreadActivityRef = useRef(props.onThreadActivity);
+  onThreadActivityRef.current = props.onThreadActivity;
 
   const [museItems, setMuseItems] = useState<ThreadItem[]>([]);
   const [groupBubbles, setGroupBubbles] = useState<GroupBubble[]>([]);
@@ -423,6 +428,7 @@ export function ConversationRoom(props: {
     setLoading(false);
     setLoadError(errs.join(" · "));
     setUpdatedAt(new Date());
+    onThreadActivityRef.current?.();
   }, [
     conversation.id,
     conversation.group_id,
@@ -473,11 +479,11 @@ export function ConversationRoom(props: {
     setIsNearBottom(true);
 
     void load();
-    const shouldPoll = usesSingleMuse || usesGroupMuse;
+    const shouldPoll = usesSingleMuse || usesGroupMuse || embedded;
     if (!shouldPoll) return;
-    const tmr = setInterval(() => void load(), POLL_MS);
+    const tmr = setInterval(() => void load(), embedded ? 3000 : POLL_MS);
     return () => clearInterval(tmr);
-  }, [load, usesSingleMuse, usesGroupMuse]);
+  }, [load, usesSingleMuse, usesGroupMuse, embedded]);
 
   const paginationMeta = useMemo(() => {
     const oldestMuseMs =
@@ -1381,6 +1387,7 @@ export function ConversationRoom(props: {
     priorHistory: UnifiedItem[],
     attachmentPaths?: string[],
     activeReplyTo?: ReplyToMeta,
+    ownerMessageId?: string,
   ) {
     const targets = openaiParticipants.map((p) => ({
       reqId: newUuid(),
@@ -1438,6 +1445,7 @@ export function ConversationRoom(props: {
             {
               conversationId: conversation.id,
               attachmentFilePaths: attachmentPaths,
+              messageId: ownerMessageId,
             },
           );
 
@@ -1450,6 +1458,7 @@ export function ConversationRoom(props: {
               content: "",
               status: "failed",
               error: res.error ?? t("convRoom.noResponse"),
+              verbose_exchange_id: res.verboseExchangeId,
             });
           } else {
             const saved = await insertOpenAIMessage({
@@ -1460,6 +1469,7 @@ export function ConversationRoom(props: {
               content: res.content,
               status: "done",
               error: null,
+              verbose_exchange_id: res.verboseExchangeId,
             });
             // v10 cross-tag: the collaborator's reply may hand work to exactly
             // ONE tagged live muse. The edge re-validates the speaker identity
@@ -1584,18 +1594,21 @@ export function ConversationRoom(props: {
 
     const res = await callOpenAIChatCompletion(liveAgent, historyTurns, row.content, {
       conversationId: conversation.id,
+      messageId: row.id,
     });
 
     if (res.error || !res.content) {
       await updateOpenAIMessage(row.id, {
         status: "failed",
         error: res.error ?? t("convRoom.noResponse"),
+        verbose_exchange_id: res.verboseExchangeId,
       });
     } else {
       await updateOpenAIMessage(row.id, {
         status: "done",
         content: res.content,
         error: null,
+        verbose_exchange_id: res.verboseExchangeId,
       });
       // Turn provenance: the edge resolves the chain turn from the pending
       // row itself (owner-scoped, status-checked) — the client never supplies
@@ -1702,7 +1715,7 @@ export function ConversationRoom(props: {
   async function dispatchConvSend(
     tempId: string,
     convId: string,
-    action: ActionMode,
+    action: RelayMessageAction,
     params: MessageParams,
     files: File[],
     priorSnapshot: UnifiedItem[],
@@ -1975,7 +1988,7 @@ export function ConversationRoom(props: {
     }
 
     // Dispatch OpenAI side in background
-    void dispatchOpenAI(rawPrompt, priorSnapshot, ownerPaths, activeReplyTo);
+    void dispatchOpenAI(rawPrompt, priorSnapshot, ownerPaths, activeReplyTo, savedOwner?.id);
   }
 
   function startReply(
@@ -1992,7 +2005,7 @@ export function ConversationRoom(props: {
     setReplyFocusTick((n) => n + 1);
   }
 
-  function handleSend(action: ActionMode, params: MessageParams, files: File[]) {
+  function handleSend(action: RelayMessageAction, params: MessageParams, files: File[]) {
     const trimmedPrompt = (params.prompt ?? "").trim();
     if (
       conversation.mode === "muse_single" &&
@@ -2200,7 +2213,7 @@ export function ConversationRoom(props: {
 
   return (
     <section
-      className="room-pane fade"
+      className={`room-pane fade${embedded ? " is-embedded" : ""}`}
       aria-label={t("convRoom.aria", { title: conversation.title })}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -2277,18 +2290,20 @@ export function ConversationRoom(props: {
           />
         )}
         <div className="pane-actions">
-          <button
-            type="button"
-            className="btn-ghost btn-icon-only danger-text"
-            onClick={() => {
-              setDelError("");
-              setConfirmDelete(true);
-            }}
-            title={t("convRoom.deleteTitle")}
-            aria-label={t("convRoom.deleteTitle")}
-          >
-            <TrashIcon size={14} />
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              className="btn-ghost btn-icon-only danger-text"
+              onClick={() => {
+                setDelError("");
+                setConfirmDelete(true);
+              }}
+              title={t("convRoom.deleteTitle")}
+              aria-label={t("convRoom.deleteTitle")}
+            >
+              <TrashIcon size={14} />
+            </button>
+          )}
           <button
             type="button"
             className="btn-ghost btn-icon-only"
@@ -2298,16 +2313,18 @@ export function ConversationRoom(props: {
           >
             <RefreshIcon size={14} />
           </button>
-          <button
-            type="button"
-            className={`btn-ghost btn-icon-only btn-inspector-toggle${props.inspectorOpen ? " active" : ""}`}
-            onClick={props.onToggleInspector}
-            aria-pressed={props.inspectorOpen}
-            title={t("convRoom.toggleDetailsTitle")}
-            aria-label={t("convRoom.toggleDetailsTitle")}
-          >
-            <PanelRightIcon size={15} />
-          </button>
+          {!embedded && (
+            <button
+              type="button"
+              className={`btn-ghost btn-icon-only btn-inspector-toggle${props.inspectorOpen ? " active" : ""}`}
+              onClick={props.onToggleInspector}
+              aria-pressed={props.inspectorOpen}
+              title={t("convRoom.toggleDetailsTitle")}
+              aria-label={t("convRoom.toggleDetailsTitle")}
+            >
+              <PanelRightIcon size={15} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -2437,6 +2454,9 @@ export function ConversationRoom(props: {
               timeTitle={it.timeTitle}
               copyValue={it.copyValue}
               notes={it.notes}
+              loadVerbose={conversation.group_id && it.messageId && !it.isTyping
+                ? () => fetchMessageVerbose(conversation.id, it.messageId!)
+                : undefined}
               replyTo={it.replyTo}
               onReply={
                 !it.isTyping && !it.id.startsWith("opt-") && !it.retryTempId
@@ -2552,7 +2572,9 @@ export function ConversationRoom(props: {
       </div>
 
       <Composer
-        placeholder={t("convRoom.composerPlaceholder", { title: conversation.title })}
+        compact={embedded}
+        slashCommands={conversation.mode === "muse_single"}
+        placeholder={lang === "vi" ? "Nhắn tin…" : "Message…"}
         onSend={handleSend}
         mediaModes={conversation.mode === "muse_single"}
         hideThreadInput={conversation.mode === "muse_single"}

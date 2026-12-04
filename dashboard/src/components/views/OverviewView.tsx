@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchFleetActivity,
   fetchRelayUsageSummary,
+  fetchUsageSummary,
   FLEET_ACTIVITY_PAGE_SIZE,
   type RelayUsageSummary,
+  type UsageSummary,
 } from "../../lib/api";
 import {
   fmtClock,
@@ -18,7 +20,7 @@ import {
 } from "../../lib/format";
 import { tNow, useLang, type I18nKey } from "../../lib/i18n";
 import type { Conversation, FleetActivityItem, Muse } from "../../types";
-import { BarChart, CHART_COLORS, type ChartSeries } from "../common/charts";
+import { BarChart, CHART_COLORS, HBarChart, LineChart, type ChartSeries } from "../common/charts";
 import {
   ActivityIcon,
   ChevronRightIcon,
@@ -62,81 +64,269 @@ function ActionIcon({ action }: { action: string }) {
   return <MessageIcon size={14} />;
 }
 
-// ---- Relay activity chart card (self-contained loading/error) ---------------
-// Sits above the fleet grid, below the KPI strip; its own fetch never blocks
-// or breaks the overview's overall loading state.
+// ---- Integrated Dashboard section (API v1 usage KPIs + charts) -------------
 
-const ACTIVITY_SERIES: ChartSeries[] = [
-  { key: "chat", label: "", color: CHART_COLORS[0] },
-  { key: "image", label: "", color: CHART_COLORS[1] },
-  { key: "video", label: "", color: CHART_COLORS[2] },
-];
+type NumDays = 7 | 14 | 30;
+const DAY_OPTIONS: NumDays[] = [7, 14, 30];
 
-function RelayActivityCard() {
+function dashboardDayData(
+  lang: "vi" | "en",
+  days: { date: string; chat?: number; image?: number; video?: number; requests?: number; errors?: number }[],
+  pick: (row: Record<string, number>) => Record<string, number>,
+): { label: string; values: Record<string, number> }[] {
+  return days.map((d) => ({
+    label: fmtDayLabel(d.date, lang),
+    values: pick(d as unknown as Record<string, number>),
+  }));
+}
+
+function DashboardSection({ refreshTick }: { refreshTick: number }) {
   const { lang, t } = useLang();
+  const [days, setDays] = useState<NumDays>(14);
+  const [summary, setSummary] = useState<UsageSummary | null>(null);
   const [relay, setRelay] = useState<RelayUsageSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const loadSeqRef = useRef(0);
 
-  useEffect(() => {
-    let alive = true;
-    (async () => {
-      const res = await fetchRelayUsageSummary(14);
-      if (!alive) return;
-      setLoading(false);
-      if (res.error) {
-        setError(res.error);
-        return;
-      }
-      setRelay(res.summary);
-    })();
-    return () => {
-      alive = false;
-    };
+  const load = useCallback(async (d: NumDays) => {
+    const seq = ++loadSeqRef.current;
+    setLoading(true);
+    const [s, r] = await Promise.all([fetchUsageSummary(d), fetchRelayUsageSummary(d)]);
+    if (seq !== loadSeqRef.current) return;
+    if (s.error || r.error) {
+      setError(s.error || r.error || tNow("api.failed"));
+    } else {
+      setError("");
+      setSummary(s.summary);
+      setRelay(r.summary);
+    }
+    setLoading(false);
   }, []);
 
-  const series: ChartSeries[] = useMemo(
+  useEffect(() => {
+    void load(days);
+  }, [days, refreshTick, load]);
+
+  const requestSeries: ChartSeries[] = useMemo(
     () => [
-      { ...ACTIVITY_SERIES[0], label: t("chart.seriesChat") },
-      { ...ACTIVITY_SERIES[1], label: t("chart.seriesImage") },
-      { ...ACTIVITY_SERIES[2], label: t("chart.seriesVideo") },
+      { key: "requests", label: t("chart.seriesRequests"), color: CHART_COLORS[0] },
+      { key: "errors", label: t("chart.seriesErrors"), color: CHART_COLORS[3] },
+    ],
+    [t],
+  );
+  const relaySeries: ChartSeries[] = useMemo(
+    () => [
+      { key: "chat", label: t("chart.seriesChat"), color: CHART_COLORS[0] },
+      { key: "image", label: t("chart.seriesImage"), color: CHART_COLORS[1] },
+      { key: "video", label: t("chart.seriesVideo"), color: CHART_COLORS[2] },
     ],
     [t],
   );
 
-  const data = useMemo(
+  const requestData = useMemo(
     () =>
-      (relay?.days ?? []).map((d) => ({
-        label: fmtDayLabel(d.date, lang),
-        values: { chat: d.chat, image: d.image, video: d.video },
-      })),
+      summary
+        ? dashboardDayData(lang, summary.days, (row) => ({
+            requests: row.requests ?? 0,
+            errors: row.errors ?? 0,
+          }))
+        : [],
+    [summary, lang],
+  );
+
+  const relayData = useMemo(
+    () =>
+      relay
+        ? dashboardDayData(lang, relay.days, (row) => ({
+            chat: row.chat ?? 0,
+            image: row.image ?? 0,
+            video: row.video ?? 0,
+          }))
+        : [],
     [relay, lang],
   );
 
+  const avgLatency = useMemo(() => {
+    if (!summary || summary.days.length === 0) return null;
+    const totalRequests = summary.days.reduce((s, d) => s + d.requests, 0);
+    if (totalRequests <= 0) return null;
+    return Math.round(
+      summary.days.reduce((s, d) => s + d.avg_latency_ms * d.requests, 0) / totalRequests,
+    );
+  }, [summary]);
+
+  const hasAnyDays = (summary?.days.length ?? 0) > 0 || (relay?.days.length ?? 0) > 0;
+
   return (
-    <section className="ov-section" aria-label={t("ov.activityAria")}>
+    <section className="ov-section" aria-label={t("mc.tabDashboard")}>
       <div className="ov-section-head">
         <div className="ov-section-title">
           <ActivityIcon size={16} />
-          <h3>{t("ov.activityTitle")}</h3>
+          <h3>{t("mc.tabDashboard")}</h3>
+        </div>
+        <div className="filter-pills" role="group" aria-label={t("console.daysAria")}>
+          {DAY_OPTIONS.map((option) => (
+            <button
+              key={option}
+              type="button"
+              aria-pressed={days === option}
+              className={`filter-pill${days === option ? " on" : ""}`}
+              onClick={() => setDays(option)}
+            >
+              {t("console.days", { days: option })}
+            </button>
+          ))}
         </div>
       </div>
-      <div className="chart-card">
-        {loading ? (
-          <div className="chart-skeleton" role="status" aria-label={t("ov.loading")}>
-            <div className="skeleton-line w-70" />
-            <div className="skeleton-line w-40" />
-          </div>
-        ) : error ? (
-          <div className="banner-error" role="alert">
-            <span>{t("ov.activityErr", { err: error })}</span>
-          </div>
-        ) : data.length === 0 ? (
-          <p className="chart-empty">{tNow("console.emptyData")}</p>
-        ) : (
-          <BarChart data={data} series={series} ariaLabel={t("ov.activityAria")} height={180} />
-        )}
+
+      {error && (
+        <div className="banner-error" role="alert">
+          <span>{t("console.loadErr", { err: error })}</span>
+          <button type="button" className="btn-ghost btn-sm" onClick={() => void load(days)}>
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
+
+      <div className="kpi-grid">
+        <div className="kpi-card">
+          <span className="kpi-label">{t("console.kpiRequests")}</span>
+          <strong className="kpi-value">
+            {loading || !summary ? "—" : summary.totals.requests}
+          </strong>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">{t("console.kpiSuccess")}</span>
+          <strong className="kpi-value">
+            {/* server contract: success_rate is a 0–1 ratio (4 decimals) */}
+            {loading || !summary
+              ? "—"
+              : `${Math.round(summary.totals.success_rate * 100)}%`}
+          </strong>
+        </div>
+        <div className="kpi-card kpi-bad">
+          <span className="kpi-label">{t("console.kpiErrors")}</span>
+          <strong className="kpi-value">
+            {loading || !summary ? "—" : summary.totals.errors}
+          </strong>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">{t("console.kpiLatency")}</span>
+          <strong className="kpi-value">
+            {!loading && summary && avgLatency !== null ? (
+              <>
+                {avgLatency} <span className="kpi-unit">{t("console.unitMs")}</span>
+              </>
+            ) : (
+              "—"
+            )}
+          </strong>
+        </div>
       </div>
+
+      {!loading && !error && !hasAnyDays ? (
+        <div className="ov-empty-card">
+          <p>{t("console.emptyData")}</p>
+        </div>
+      ) : (
+        <div className="ov-charts-grid">
+          <div className="ov-chart-panel">
+            <h4 className="ov-chart-title">{t("console.chartRequestsTitle")}</h4>
+            <div className="chart-card">
+              {loading ? (
+                <div className="chart-skeleton">
+                  <div className="skeleton-line w-70" />
+                  <div className="skeleton-line w-40" />
+                </div>
+              ) : requestData.length === 0 ? (
+                <p className="chart-empty">{t("console.emptyData")}</p>
+              ) : (
+                <LineChart
+                  data={requestData}
+                  series={requestSeries}
+                  ariaLabel={t("console.chartRequestsAria")}
+                  area
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="ov-chart-panel">
+            <h4 className="ov-chart-title">{t("console.chartRelayTitle")}</h4>
+            <div className="chart-card">
+              {loading ? (
+                <div className="chart-skeleton">
+                  <div className="skeleton-line w-70" />
+                  <div className="skeleton-line w-40" />
+                </div>
+              ) : relayData.length === 0 ? (
+                <p className="chart-empty">{t("console.emptyData")}</p>
+              ) : (
+                <BarChart
+                  data={relayData}
+                  series={relaySeries}
+                  ariaLabel={t("console.chartRelayAria")}
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="ov-chart-panel">
+            <h4 className="ov-chart-title">{t("console.chartModelTitle")}</h4>
+            <div className="chart-card">
+              {loading ? (
+                <div className="chart-skeleton">
+                  <div className="skeleton-line w-70" />
+                  <div className="skeleton-line w-40" />
+                </div>
+              ) : (summary?.by_model ?? []).length === 0 ? (
+                <p className="chart-empty">{t("console.emptyData")}</p>
+              ) : (
+                <HBarChart
+                  data={(summary?.by_model ?? []).map((m) => ({
+                    label: m.model,
+                    value: m.requests,
+                  }))}
+                  ariaLabel={t("console.chartModelAria")}
+                  color={CHART_COLORS[0]}
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="ov-chart-panel">
+            <h4 className="ov-chart-title">{t("console.byKeyTitle")}</h4>
+            <div className="chart-card">
+              {!loading && (summary?.by_key ?? []).length === 0 ? (
+                <p className="chart-empty">{t("console.byKeyEmpty")}</p>
+              ) : (
+                <div className="keys-table keys-table-compact" role="table" aria-label={t("console.byKeyAria")}>
+                  <div className="keys-head" role="row">
+                    <span role="columnheader">{t("console.colKey")}</span>
+                    <span role="columnheader" className="keys-num">
+                      {t("console.colRequests")}
+                    </span>
+                  </div>
+                  {(summary?.by_key ?? []).map((row) => (
+                    <div className="keys-row" role="row" key={row.key_id || "deleted"}>
+                      {/* deleted keys ride usage rows with key_id null (FK on
+                       * delete set null) — show an explicit placeholder, never
+                       * an empty cell */}
+                      <span role="cell" className="keys-name">
+                        {row.key_name || row.key_id || t("keys.deletedKey")}
+                      </span>
+                      <span role="cell" className="keys-num">
+                        {row.requests}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
@@ -171,6 +361,7 @@ export function OverviewView(props: {
   } = props;
   const { lang, t } = useLang();
   const [filter, setFilter] = useState<ActivityFilter>("all");
+  const [usageRefreshTick, setUsageRefreshTick] = useState(0);
 
   // ---- infinite scroll accumulation ----------------------------------------
   // props.fleetItems is the live-polled first page (App refreshes it every
@@ -299,7 +490,14 @@ export function OverviewView(props: {
         </div>
         <span className="grow" />
         <div className="pane-actions">
-          <button type="button" className="btn-ghost" onClick={props.onRefresh}>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => {
+              props.onRefresh();
+              setUsageRefreshTick((n) => n + 1);
+            }}
+          >
             <RefreshIcon size={14} />
             <span>{t("common.refresh")}</span>
           </button>
@@ -321,7 +519,14 @@ export function OverviewView(props: {
         {error && (
           <div className="banner-error" role="alert">
             <span>{t("ov.loadErr", { err: error })}</span>
-            <button type="button" className="btn-ghost btn-sm" onClick={props.onRefresh}>
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={() => {
+                props.onRefresh();
+                setUsageRefreshTick((n) => n + 1);
+              }}
+            >
               {t("common.retry")}
             </button>
           </div>
@@ -349,9 +554,6 @@ export function OverviewView(props: {
             <strong className="kpi-value">{showSkeleton ? "—" : kpis.errorOrExpired}</strong>
           </div>
         </div>
-
-        {/* Relay activity chart (14 days) — chat / image / video stacked */}
-        <RelayActivityCard />
 
         {/* Muse Fleet Status Cards */}
         <section className="ov-section" aria-label={t("ov.fleetAria")}>
@@ -408,7 +610,9 @@ export function OverviewView(props: {
                     <div className="fleet-conn-row">
                       <Chip state={conn.chipClass} label={conn.shortLabel} />
                       <span className="fleet-conn-age">
-                        {conn.state === "reconnecting"
+                        {m.runner_progress
+                          ? m.runner_progress.note || m.runner_progress.runner_id
+                          : conn.state === "reconnecting"
                           ? t("ov.awaitingToken")
                           : m.last_claim_at
                             ? t("conn.pollDetail", { age: fmtRelativeAge(m.last_claim_at, lang) })
@@ -442,6 +646,9 @@ export function OverviewView(props: {
             </div>
           )}
         </section>
+
+        {/* Integrated Dashboard: API v1 usage KPIs & charts */}
+        <DashboardSection refreshTick={usageRefreshTick} />
 
         {/* Filterable Recent Activity Feed */}
         <section className="ov-section" aria-label={t("ov.recentAria")}>

@@ -39,11 +39,8 @@ import {
   type PatchDirection,
   type ReplyToMeta,
 } from "./validation.js";
-
-const CLAIM_LEASE_SECONDS = 30 * 60;
-const CANDIDATE_LIMIT = 5;
-const HEARTBEAT_THROTTLE_MS = 60_000;
-const LEASE_SWEEP_INTERVAL_MS = 30_000;
+import { getRuntimeSetting } from "../runtimeSettings.js";
+import { recordProductionMessageExchange } from "../productionVerbose.js";
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -159,7 +156,7 @@ export function recordClaimHeartbeat(
     seqChanged;
   const lastWritten = lastHeartbeatWriteMs.get(muse.id) ?? 0;
 
-  if (!mustWriteNow && nowMs - lastWritten < HEARTBEAT_THROTTLE_MS) {
+  if (!mustWriteNow && nowMs - lastWritten < getRuntimeSetting("HEARTBEAT_THROTTLE_MS")) {
     return;
   }
 
@@ -302,8 +299,8 @@ export function claimMessage(
 
     const candidates = (
       ownerAllowlist
-        ? db.prepare(sql).all(muse.recipient, nowUnix, ownerAllowlist, CANDIDATE_LIMIT)
-        : db.prepare(sql).all(muse.recipient, nowUnix, CANDIDATE_LIMIT)
+        ? db.prepare(sql).all(muse.recipient, nowUnix, ownerAllowlist, getRuntimeSetting("CANDIDATE_LIMIT"))
+        : db.prepare(sql).all(muse.recipient, nowUnix, getRuntimeSetting("CANDIDATE_LIMIT"))
     ) as CandidateMessageRow[];
 
     for (const candidate of candidates) {
@@ -344,7 +341,9 @@ export function claimMessage(
 
       const claimId = randomUUID();
       const claimExpiresAt = new Date(
-        (nowUnix + CLAIM_LEASE_SECONDS) * 1000,
+        (nowUnix + getRuntimeSetting(
+          candidate.action === "chat" ? "CHAT_CLAIM_LEASE_SECONDS" : "CLAIM_LEASE_SECONDS",
+        )) * 1000,
       ).toISOString();
       const claimedAt = new Date().toISOString();
 
@@ -423,10 +422,12 @@ export function claimMessage(
     console.error("[relay] group context failed:", contextError);
   }
 
-  return {
+  const response = {
     message: claimed.message,
     ...(groupContext ? { group: groupContext } : {}),
   };
+  recordProductionMessageExchange(claimed.message.id, claimed.ownerId, "claim_response", response);
+  return response;
 }
 
 /**
@@ -764,6 +765,10 @@ export async function submitResult(
   });
 
   const outcome = tx.immediate();
+  recordProductionMessageExchange(result.message_id, muse.ownerId, "submit_result_exchange", {
+    request: result, meta: { workerChatId, runnerId },
+    response: { status: outcome.status, body: outcome.body },
+  });
   if (outcome.status !== 200 || outcome.idempotentReplay) {
     return { status: outcome.status, body: outcome.body };
   }
@@ -1287,7 +1292,7 @@ export async function submitRelayMessage(
       // No valid mention: record-only `done` utterance addressed to ownerId.
       const id = randomUUID();
       const nonce = randomUUID();
-      const expiresAtUnix = Math.floor(Date.now() / 1000) + CLAIM_LEASE_SECONDS;
+      const expiresAtUnix = Math.floor(Date.now() / 1000) + getRuntimeSetting("CLAIM_LEASE_SECONDS");
       const expiresAt = new Date(expiresAtUnix * 1000).toISOString();
       const recordRefs = Array.isArray(
         validated.params["reference_file_paths"],
@@ -1390,7 +1395,7 @@ export async function submitRelayMessage(
 
     const id = randomUUID();
     const nonce = randomUUID();
-    const expiresAtUnix = Math.floor(Date.now() / 1000) + CLAIM_LEASE_SECONDS;
+    const expiresAtUnix = Math.floor(Date.now() / 1000) + getRuntimeSetting("CLAIM_LEASE_SECONDS");
     const expiresAt = new Date(expiresAtUnix * 1000).toISOString();
 
     const signature = signMessage({
@@ -1449,17 +1454,55 @@ export function sweepExpiredLeases(): {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const expiredMessageIds: string[] = [];
+  const reclaimed: Array<{ id: string; recipient: string }> = [];
 
   const counts = db.transaction(() => {
     let expiredMessages = 0;
     let expiredPatches = 0;
 
-    // 1. Expired processing message leases.
+    // Progress-enabled clients may recover a local stuck claim until reports
+    // stop for five minutes. Never apply this policy to legacy silent clients.
+    const silent = db.prepare(`
+      SELECT m.id, m.owner_id, m.recipient, m.action, m.params, m.nonce, m.expires_at_unix
+      FROM relay_messages m
+      JOIN relay_claim_progress p ON p.message_id=m.id AND p.claim_id=m.claim_id
+      WHERE m.status='processing' AND p.at < ?
+    `).all(new Date(nowMs - 5 * 60_000).toISOString()) as Array<{
+      id: string; owner_id: string; recipient: string; action: string;
+      params: string; nonce: string; expires_at_unix: number;
+    }>;
+    for (const row of silent) {
+      // A long-running job may have outlived its original queue envelope.
+      // Re-sign a fresh pending window so recovery is actually claimable.
+      if (row.expires_at_unix <= Math.floor(nowMs / 1000)) {
+        const expiresAtUnix = Math.floor(nowMs / 1000) + getRuntimeSetting("CLAIM_LEASE_SECONDS");
+        const signature = signMessage({
+          id: row.id, owner_id: row.owner_id, recipient: row.recipient,
+          action: row.action, params: JSON.parse(row.params), nonce: row.nonce,
+          expires_at_unix: expiresAtUnix,
+        });
+        db.prepare(`
+          UPDATE relay_messages SET expires_at=?, expires_at_unix=?, signature=? WHERE id=?
+        `).run(new Date(expiresAtUnix * 1000).toISOString(), expiresAtUnix, signature, row.id);
+      }
+      db.prepare(`
+        UPDATE relay_messages SET status='pending', claim_id=NULL,
+          claim_expires_at=NULL, claimed_at=NULL WHERE id=? AND status='processing'
+      `).run(row.id);
+      db.prepare("DELETE FROM relay_claim_progress WHERE message_id=?").run(row.id);
+      reclaimed.push(row);
+    }
+
+    // 1. Expired processing message leases (legacy expiry behavior).
     const processingMessages = db
       .prepare(
         `SELECT id, owner_id, claim_expires_at
          FROM relay_messages
-         WHERE status = 'processing' AND claim_expires_at IS NOT NULL`,
+         WHERE status = 'processing' AND claim_expires_at IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM relay_claim_progress p
+             WHERE p.message_id=relay_messages.id AND p.claim_id=relay_messages.claim_id
+           )`,
       )
       .all() as Array<{
       id: string;
@@ -1589,6 +1632,9 @@ export function sweepExpiredLeases(): {
   for (const id of expiredMessageIds) {
     relayEvents.emitMessageResult(id);
   }
+  for (const row of reclaimed) {
+    relayEvents.emitMessageQueued(row.recipient, row.id);
+  }
 
   return counts;
 }
@@ -1602,7 +1648,7 @@ export function startLeaseSweeper(): void {
     } catch (err) {
       console.error("[relay] lease sweeper failed:", err);
     }
-  }, LEASE_SWEEP_INTERVAL_MS);
+  }, getRuntimeSetting("LEASE_SWEEP_INTERVAL_MS"));
   leaseSweeperTimer.unref();
 }
 

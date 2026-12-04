@@ -270,7 +270,13 @@ export type MuseConnectionState =
   | "reconnecting"
   | "live"
   | "standby"
-  | "offline";
+  | "offline"
+  | "booting"
+  | "idle"
+  | "processing"
+  | "done"
+  | "stuck"
+  | "sleeping";
 
 export interface MuseConnectionInfo {
   setupDone: boolean;
@@ -279,7 +285,7 @@ export interface MuseConnectionInfo {
   shortLabel: string;
   label: string;
   detail: string;
-  chipClass: "pending" | "idle" | "processing" | "failed";
+  chipClass: "pending" | "idle" | "processing" | "failed" | "done";
   dotClass: "dot-pending" | "dot-live" | "dot-standby" | "dot-error";
 }
 
@@ -289,6 +295,29 @@ export function museConnectionInfo(
   lang: Lang = getStoredLang(),
   nowMs = Date.now(),
 ): MuseConnectionInfo {
+  const progress = muse.runner_progress;
+  if (progress && Number.isFinite(Date.parse(progress.at)) &&
+      (!muse.token_rotated_at || Date.parse(progress.at) >= Date.parse(muse.token_rotated_at))) {
+    const ageSeconds = Math.max(0, Math.floor((nowMs - Date.parse(progress.at)) / 1000));
+    const age = ageSeconds < 60 ? `${ageSeconds}s`
+      : ageSeconds < 3600 ? `${Math.floor(ageSeconds / 60)}m ${ageSeconds % 60}s`
+      : `${Math.floor(ageSeconds / 3600)}h ${Math.floor(ageSeconds % 3600 / 60)}m`;
+    const active = progress.stage !== "stuck" && progress.stage !== "sleeping";
+    return {
+      setupDone: true,
+      connected: active,
+      state: progress.stage,
+      shortLabel: `${progress.stage} · ${age}`,
+      label: `${progress.stage} · ${age}`,
+      detail: [progress.runner_id, progress.note, progress.message_id,
+        ...progress.message_ids].filter(Boolean).join(" · "),
+      chipClass: progress.stage === "stuck" ? "failed"
+        : progress.stage === "booting" ? "pending"
+        : progress.stage === "sleeping" ? "idle" : progress.stage,
+      dotClass: progress.stage === "stuck" ? "dot-error"
+        : progress.stage === "sleeping" ? "dot-standby" : "dot-live",
+    };
+  }
   if (!muse.setup_done && !muse.last_claim_at) {
     return {
       setupDone: false,

@@ -28,7 +28,9 @@ export function OfficeMembersTab({
   onSelectMember,
   onAssignToMember,
 }: OfficeMembersTabProps) {
-  const list = director ? [director, ...members] : members;
+  const list = director
+    ? [director, ...members.filter((m) => m.id !== director.id)]
+    : members;
 
   return (
     <div className="office-tab-pane">
@@ -36,10 +38,15 @@ export function OfficeMembersTab({
         <div className="office-empty">Chưa có thành viên nào. Hãy thêm ở tab QUẢN LÝ.</div>
       )}
       {list.map((m) => {
-        const state = m.live_status ?? (m.muse_online === false ? "sleeping" : "idle_awake");
         const activeTasks = tasks.filter(
           (t) => t.assignee_member_id === m.id && t.status !== "done" && t.status !== "approved",
         );
+        const isWorking =
+          m.live_status === "working" ||
+          activeTasks.some((t) => t.status === "working");
+        const state = isWorking
+          ? "working"
+          : (m.live_status ?? (m.muse_online === false ? "sleeping" : "idle_awake"));
         const report = usageReports?.get(m.member_ref.toLowerCase());
 
         return (

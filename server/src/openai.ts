@@ -1,10 +1,12 @@
 import http from "node:http";
 import https from "node:https";
+import { randomUUID } from "node:crypto";
 import type { Request, Response } from "express";
 import { getOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { validateResourcePath } from "./resources.js";
 import { env } from "./env.js";
+import { appendProductionVerbose, linkProductionExchange } from "./productionVerbose.js";
 import {
   buildGatewayApiProxyUrl,
   getGatewayFileForOwner,
@@ -986,6 +988,7 @@ export async function handleOpenAIChat(
     messages?: unknown;
     conversation_id?: unknown;
     attachment_file_paths?: unknown;
+    message_id?: unknown;
   };
 
   const agentId = nonEmptyString(body.agent_id);
@@ -1019,6 +1022,14 @@ export async function handleOpenAIChat(
   }
 
   const auth = getOwnerAuth(req);
+  if (body.message_id !== undefined && (
+    typeof body.message_id !== "string" || !UUID_RE.test(body.message_id) || !conversationId ||
+    !db.prepare("SELECT id FROM relay_openai_messages WHERE id = ? AND conversation_id = ? AND owner_id = ?")
+      .get(body.message_id, conversationId, auth.userId)
+  )) {
+    res.status(400).json({ error: "invalid_message_id" });
+    return;
+  }
   const lookup = await fetchOpenAIAgentById(agentId, auth.userId);
   if (lookup.error) {
     res.status(502).json({ error: "db_lookup_failed" });
@@ -1143,6 +1154,18 @@ export async function handleOpenAIChat(
     ? [{ role: "system", content: combinedSystemPrompt }, ...hydratedMessages]
     : hydratedMessages;
 
+  const verboseProject = conversationId
+    ? findCinemaProjectByConversation(conversationId, auth.userId) : null;
+  const verboseExchangeId = randomUUID();
+  if (conversationId && typeof body.message_id === "string") {
+    linkProductionExchange(conversationId, auth.userId, body.message_id, verboseExchangeId);
+  }
+  if (verboseProject) {
+    appendProductionVerbose(verboseProject.project_id, {
+      ts: new Date().toISOString(), type: "chat_request", conversationId, exchangeId: verboseExchangeId,
+      request: { targetUrl, model, messages: finalMessages },
+    });
+  }
   const result = await fetchOpenAIChatStreamed({
     targetUrl,
     apiKey,
@@ -1150,6 +1173,15 @@ export async function handleOpenAIChat(
     messages: finalMessages,
     idleTimeoutMs: 180_000,
   });
+  if (conversationId) {
+    const project = findCinemaProjectByConversation(conversationId, auth.userId);
+    if (project) {
+      appendProductionVerbose(project.project_id, {
+        ts: new Date().toISOString(), type: "chat_exchange", conversationId, exchangeId: verboseExchangeId,
+        request: { targetUrl, model, messages: finalMessages }, response: result,
+      });
+    }
+  }
 
   if (!result.ok) {
     if (result.isTimeout) {
@@ -1159,6 +1191,7 @@ export async function handleOpenAIChat(
     }
     res.status(502).json({
       content: null,
+      verbose_exchange_id: verboseExchangeId,
       error: result.isTimeout
         ? "timeout_180s"
         : result.error === "empty_openai_reply"
@@ -1168,5 +1201,5 @@ export async function handleOpenAIChat(
     return;
   }
 
-  res.json({ content: result.content, error: null });
+  res.json({ content: result.content, error: null, verbose_exchange_id: verboseExchangeId });
 }

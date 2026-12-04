@@ -14,6 +14,8 @@
 //      Sidebar + ConsoleView (Mission Control) + OverviewView — bypassing
 //      App.tsx's login/boot flow entirely.
 import { useEffect, useMemo, useState } from "react";
+import { useRailPreference } from "../lib/useRailPreference";
+import { PwaInstallPrompt } from "../components/layout/PwaInstallPrompt";
 import { setAuthToken, type ApiKeyRow } from "../lib/api";
 import { MessageBubble } from "../components/chat/MessageBubble";
 import { MenuIcon, StarIcon } from "../components/common/Icons";
@@ -1111,7 +1113,10 @@ function MockBubbles() {
 
 function parseMockRoomFromHash(hash: string): ActiveRoom {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-  if (parts[0] === "agents") return { kind: "agents", tab: parseConsoleTab(parts[1]) };
+  if (parts[0] === "agents") {
+    if (parts[1] === "dashboard") return { kind: "overview" };
+    return { kind: "agents", tab: parseConsoleTab(parts[1]) };
+  }
   if (parts[0] === "studio") {
     const toolId = parts[1] || "cinemaflow";
     let projectId: string | undefined;
@@ -1122,7 +1127,19 @@ function parseMockRoomFromHash(hash: string): ActiveRoom {
         projectId = parts[2];
       }
     }
-    return projectId ? { kind: "studio", toolId, projectId } : { kind: "studio", toolId };
+    const viewMode = parts[3] === "office" ? "office" : undefined;
+    return projectId
+      ? { kind: "studio", toolId, projectId, ...(viewMode ? { viewMode } : {}) }
+      : { kind: "studio", toolId };
+  }
+  if (parts[0] === "office" && parts[1]) {
+    let projectId: string;
+    try {
+      projectId = decodeURIComponent(parts[1]);
+    } catch {
+      projectId = parts[1];
+    }
+    return { kind: "studio", toolId: "cinemaflow", projectId, viewMode: "office" };
   }
   return { kind: "overview" };
 }
@@ -1150,24 +1167,7 @@ export function MockApp() {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   // Same mr_rail_collapsed persistence contract as App.tsx so QA can verify
   // the collapsed-rail reload behaviour too.
-  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("mr_rail_collapsed") === "1";
-    } catch {
-      return false;
-    }
-  });
-
-  const toggleRailCollapse = () =>
-    setRailCollapsed((cur) => {
-      const next = !cur;
-      try {
-        localStorage.setItem("mr_rail_collapsed", next ? "1" : "0");
-      } catch {
-        // ignore
-      }
-      return next;
-    });
+  const [railCollapsed, toggleRailCollapse] = useRailPreference();
 
   // Mirror App.tsx back/forward handling so QA can drive the room via hash.
   useEffect(() => {
@@ -1216,12 +1216,13 @@ export function MockApp() {
             kind: "studio",
             toolId: active.toolId,
             ...(active.projectId ? { projectId: active.projectId } : {}),
+            ...(active.viewMode ? { viewMode: active.viewMode } : {}),
           }
         : { kind: "overview" };
   const switchRoom = (next: ActiveRoom, opts?: { replace?: boolean }) => {
     if (next && next.kind === "agents") {
       setActive({ kind: "agents", tab: next.tab });
-      const hash = next.tab === "dashboard" ? "#/agents" : `#/agents/${next.tab}`;
+      const hash = next.tab === "agents" ? "#/agents" : `#/agents/${next.tab}`;
       if (window.location.hash !== hash) {
         if (opts?.replace) history.replaceState(null, "", hash);
         else history.pushState(null, "", hash);
@@ -1231,10 +1232,12 @@ export function MockApp() {
         kind: "studio",
         toolId: next.toolId,
         ...(next.projectId ? { projectId: next.projectId } : {}),
+        ...(next.viewMode ? { viewMode: next.viewMode } : {}),
       });
-      const hash = next.projectId
+      const base = next.projectId
         ? `#/studio/${next.toolId}/${encodeURIComponent(next.projectId)}`
         : `#/studio/${next.toolId}`;
+      const hash = next.projectId && next.viewMode === "office" ? `${base}/office` : base;
       if (window.location.hash !== hash) {
         if (opts?.replace) history.replaceState(null, "", hash);
         else history.pushState(null, "", hash);
@@ -1246,6 +1249,7 @@ export function MockApp() {
 
   return (
     <div id="app-view" className={`fade${railCollapsed ? " rail-collapsed" : ""}`}>
+      <PwaInstallPrompt />
       <Sidebar
         muses={mockMuses}
         projects={mockProjects}
@@ -1288,6 +1292,7 @@ export function MockApp() {
             <StudioView
               toolId={room.toolId}
               projectId={room.projectId ?? null}
+              viewMode={room.viewMode ?? "canvas"}
               muses={mockMuses}
               openaiAgents={mockOpenAIAgents}
               inspectorOpen={inspectorOpen}
@@ -1297,7 +1302,12 @@ export function MockApp() {
                   {
                     kind: "studio",
                     toolId: room.toolId,
-                    ...(projectId ? { projectId } : {}),
+                    ...(projectId
+                      ? {
+                          projectId,
+                          ...(opts?.viewMode ? { viewMode: opts.viewMode } : {}),
+                        }
+                      : {}),
                   },
                   opts,
                 )

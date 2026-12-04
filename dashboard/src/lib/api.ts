@@ -31,6 +31,7 @@ import type {
   RelayMigration,
   RelayResult,
   ReplyToMeta,
+  RuntimeSettingMeta,
   SpeakerContext,
   ThreadItem,
   ToolGenerationJob,
@@ -108,6 +109,15 @@ function buildAuthHeaders(extra?: Record<string, string>): Record<string, string
     headers.Authorization = `Bearer ${token}`;
   }
   return headers;
+}
+
+export async function fetchMessageVerbose(conversationId: string, messageId: string): Promise<string> {
+  const res = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/verbose`, {
+    headers: buildAuthHeaders(), credentials: "same-origin",
+  });
+  if (!res.ok) throw new Error(`Verbose: HTTP ${res.status}`);
+  const payload = await res.json() as { content: string };
+  return payload.content;
 }
 
 function parseOwnerUser(raw: unknown): OwnerUser | null {
@@ -1317,6 +1327,7 @@ export interface OpenAIChatOptions {
   signal?: AbortSignal;
   conversationId?: string;
   attachmentFilePaths?: string[];
+  messageId?: string;
 }
 
 export async function callOpenAIChatCompletion(
@@ -1324,7 +1335,7 @@ export async function callOpenAIChatCompletion(
   history: OpenAIChatHistoryTurn[],
   prompt: string,
   options?: AbortSignal | OpenAIChatOptions,
-): Promise<{ content?: string; error?: string }> {
+): Promise<{ content?: string; error?: string; verboseExchangeId?: string }> {
   const opts: OpenAIChatOptions =
     options && options instanceof AbortSignal ? { signal: options } : (options ?? {});
   const signal = opts.signal;
@@ -1358,6 +1369,7 @@ export async function callOpenAIChatCompletion(
         agent_id: agent.id,
         messages,
         ...(opts.conversationId ? { conversation_id: opts.conversationId } : {}),
+        ...(opts.messageId ? { message_id: opts.messageId } : {}),
         ...(opts.attachmentFilePaths && opts.attachmentFilePaths.length > 0
           ? { attachment_file_paths: opts.attachmentFilePaths }
           : {}),
@@ -1375,15 +1387,16 @@ export async function callOpenAIChatCompletion(
     }
 
     const rawErr = typeof payload.error === "string" && payload.error ? payload.error : "";
+    const verboseExchangeId = typeof payload.verbose_exchange_id === "string" ? payload.verbose_exchange_id : undefined;
     if (!res.ok || rawErr) {
-      return { error: mapOpenAIProxyError(rawErr || `HTTP ${res.status}`) };
+      return { error: mapOpenAIProxyError(rawErr || `HTTP ${res.status}`), verboseExchangeId };
     }
 
     const content = typeof payload.content === "string" ? payload.content : "";
     if (!content.trim()) {
-      return { error: tNow("api.emptyReply") };
+      return { error: tNow("api.emptyReply"), verboseExchangeId };
     }
-    return { content };
+    return { content, verboseExchangeId };
   } catch (err) {
     if (isAbortError(err)) {
       return { error: tNow("api.timeoutChat") };
@@ -1622,6 +1635,7 @@ export async function insertOpenAIMessage(input: {
   reply_to?: ReplyToMeta | null;
   status?: "done" | "failed";
   error?: string | null;
+  verbose_exchange_id?: string;
 }): Promise<{ data?: OpenAIMessage; error: string | null }> {
   const { payload, error } = await gatewayRequest(
     `/api/conversations/${encodeURIComponent(input.conversation_id)}/openai-messages`,
@@ -1636,6 +1650,7 @@ export async function insertOpenAIMessage(input: {
         ...(input.reply_to !== undefined ? { reply_to: input.reply_to } : {}),
         status: input.status ?? "done",
         error: input.error ?? null,
+        verbose_exchange_id: input.verbose_exchange_id,
       }),
     },
   );
@@ -1653,7 +1668,7 @@ export async function insertOpenAIMessage(input: {
  * the dashboard dispatched the tagged collaborator. */
 export async function updateOpenAIMessage(
   id: string,
-  patch: { status: "done" | "failed" | "pending"; content?: string; error?: string | null },
+  patch: { status: "done" | "failed" | "pending"; content?: string; error?: string | null; verbose_exchange_id?: string },
 ): Promise<string | null> {
   if (Object.keys(patch).length === 0) return null;
   const { error } = await gatewayRequest(`/api/openai-messages/${encodeURIComponent(id)}`, {
@@ -3361,3 +3376,43 @@ export async function remindOfficeTask(
   );
   return { ok: !error, error };
 }
+
+function extractRuntimeSettingsList(payload: unknown): RuntimeSettingMeta[] {
+  if (!payload || typeof payload !== "object") return [];
+  const obj = payload as { data?: unknown; settings?: unknown };
+  if (Array.isArray(obj.data)) return obj.data as RuntimeSettingMeta[];
+  if (Array.isArray(obj.settings)) return obj.settings as RuntimeSettingMeta[];
+  return [];
+}
+
+export async function fetchRuntimeSettings(): Promise<{
+  settings: RuntimeSettingMeta[];
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest("/api/settings/runtime");
+  if (error) return { settings: [], error };
+  return { settings: extractRuntimeSettingsList(payload), error: null };
+}
+
+export async function updateRuntimeSettings(
+  patch: Record<string, number>,
+): Promise<{ settings: RuntimeSettingMeta[]; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/settings/runtime", {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+  if (error) return { settings: [], error };
+  return { settings: extractRuntimeSettingsList(payload), error: null };
+}
+
+export async function resetRuntimeSettings(): Promise<{
+  settings: RuntimeSettingMeta[];
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest("/api/settings/runtime/reset", {
+    method: "POST",
+  });
+  if (error) return { settings: [], error };
+  return { settings: extractRuntimeSettingsList(payload), error: null };
+}
+

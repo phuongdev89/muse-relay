@@ -40,6 +40,7 @@ import { mountTools } from "./tools.js";
 import { registerOfficeRoutes } from "./office.js";
 import { mountCinemaManagers, startCinemaManagers, stopCinemaManagers } from "./cinemaManager.js";
 import { startUsageScheduler, stopUsageScheduler } from "./usageScheduler.js";
+import { mountProductionVerbose, startProductionVerbose } from "./productionVerbose.js";
 
 const app = express();
 app.disable("x-powered-by");
@@ -114,6 +115,7 @@ mountCinemaManagers(app);
 mountAgents(app);
 mountPatches(app);
 mountOwnerApi(app);
+mountProductionVerbose(app);
 mountFiles(app);
 
 // API key management (/api/keys, /api/usage/*) and the OpenAI-compatible /v1
@@ -164,6 +166,7 @@ startPatchSyncLoop();
 startLeaseSweeper();
 startUsageScheduler();
 startCinemaManagers();
+const stopProductionVerbose = startProductionVerbose();
 
 const server = app.listen(env.port, () => {
   console.log(
@@ -193,6 +196,7 @@ function handleShutdown(signal: string): void {
   stopPatchSyncLoop();
   stopUsageScheduler();
   stopCinemaManagers();
+  stopProductionVerbose();
 
   // Phase 2: keep HTTP/WS server open during grace window so in-flight
   // submit_result / submit_patch_result completions can land, then close cleanly.

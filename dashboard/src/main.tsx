@@ -8,6 +8,25 @@ import { applyTheme, getStoredTheme } from "./lib/theme";
 import "./styles/tokens.css";
 import "./styles/app.css";
 
+// Safari's keyboard changes the visual viewport without resizing the layout viewport.
+function syncVisualViewport() {
+  const viewport = window.visualViewport;
+  if (viewport && viewport.scale !== 1) return;
+  document.documentElement.style.setProperty("--app-viewport-height", `${Math.round(viewport?.height ?? window.innerHeight)}px`);
+  document.documentElement.style.setProperty("--app-viewport-top", `${Math.round(viewport?.offsetTop ?? 0)}px`);
+}
+syncVisualViewport();
+window.visualViewport?.addEventListener("resize", syncVisualViewport);
+window.visualViewport?.addEventListener("scroll", syncVisualViewport);
+window.addEventListener("resize", syncVisualViewport);
+window.addEventListener("orientationchange", () => requestAnimationFrame(syncVisualViewport));
+
+if (import.meta.env.PROD && "serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    void navigator.serviceWorker.register("/sw.js").catch((error) => console.error("PWA registration failed", error));
+  });
+}
+
 function BootErrorCard({ message }: { message: string }) {
   const lang = getStoredLang();
   const t = (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>

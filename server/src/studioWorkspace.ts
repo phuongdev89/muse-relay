@@ -3,6 +3,7 @@ import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/prom
 import path from "node:path";
 import { db, dbPath } from "./db.js";
 import { relayEvents } from "./events.js";
+import { appendProductionVerbose } from "./productionVerbose.js";
 import {
   fetchOpenAIAgentById,
   fetchOpenAIChatStreamed,
@@ -839,6 +840,14 @@ export async function analyzeAndMergeOwnerMessageToRules(opts: {
             { role: "user", content: userPayload },
           ],
           idleTimeoutMs: 60_000,
+        });
+        appendProductionVerbose(opts.projectId, {
+          ts: new Date().toISOString(), type: "rules_exchange",
+          request: { targetUrl, model, messages: [
+            { role: "system", content: directive },
+            { role: "user", content: userPayload },
+          ] },
+          response: llmRes,
         });
 
         if (!llmRes.ok) {

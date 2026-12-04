@@ -31,7 +31,7 @@ import {
 } from "../../lib/format";
 import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
-import type { ActionMode, MessageParams, Muse, ReplyToMeta, ThreadItem } from "../../types";
+import type { MessageParams, Muse, RelayMessageAction, ReplyToMeta, ThreadItem } from "../../types";
 import { Composer } from "../chat/Composer";
 import { ThreadHistoryBanner } from "../chat/ThreadHistoryBanner";
 import {
@@ -53,7 +53,7 @@ import { Chip, toast } from "../common/ui";
 
 interface OptimisticSend {
   tempId: string;
-  action: ActionMode;
+  action: RelayMessageAction;
   params: MessageParams;
   prompt: string;
   finalPrompt?: string;
@@ -314,7 +314,7 @@ export function MuseRoom(props: {
   async function dispatchOptimisticSend(
     tempId: string,
     targetRecipient: string,
-    action: ActionMode,
+    action: RelayMessageAction,
     params: MessageParams,
     files: File[],
   ) {
@@ -405,9 +405,9 @@ export function MuseRoom(props: {
     setReplyFocusTick((n) => n + 1);
   }
 
-  function handleSend(action: ActionMode, params: MessageParams, files: File[]) {
+  function handleSend(action: RelayMessageAction, params: MessageParams, files: File[]) {
     const trimmedPrompt = (params.prompt ?? "").trim();
-    if (action === "chat" && files.length === 0 && (trimmedPrompt === "/usage" || trimmedPrompt === "/version")) {
+    if ((action === "chat" || action === "command") && files.length === 0 && (trimmedPrompt === "/usage" || trimmedPrompt === "/version")) {
       const isVersion = trimmedPrompt === "/version";
       const targetRecipient = muse.recipient;
       void (async () => {
@@ -769,6 +769,7 @@ export function MuseRoom(props: {
       </div>
 
       <Composer
+        slashCommands
         placeholder={
           isLocked
             ? t("museRoom.composerLockedPlaceholder", { name: muse.name })

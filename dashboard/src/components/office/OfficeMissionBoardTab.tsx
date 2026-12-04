@@ -11,8 +11,13 @@ export function OfficeMissionBoardTab({
   tasks,
   approvedDocsCount,
 }: OfficeMissionBoardTabProps) {
-  const working = members.filter((m) => m.live_status === "working").length;
-  const sleeping = members.filter((m) => m.live_status === "sleeping" || m.muse_online === false).length;
+  const isMemberWorking = (m: (typeof members)[number]) =>
+    m.live_status === "working" ||
+    tasks.some((t) => t.assignee_member_id === m.id && t.status === "working");
+  const working = members.filter(isMemberWorking).length;
+  const sleeping = members.filter(
+    (m) => !isMemberWorking(m) && (m.live_status === "sleeping" || m.muse_online === false),
+  ).length;
   const presenting = tasks.filter((t) => t.status === "needs_approval").length;
   const rejected = tasks.filter((t) => t.status === "rejected").length;
 

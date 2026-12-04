@@ -4,6 +4,77 @@ export interface OfficePositions {
   desks: Array<{ x: number; z: number }>;
   meetingSeats: Array<{ x: number; z: number; rot: number }>;
   beds: Array<{ x: number; y: number; z: number }>;
+  plants: Array<{ x: number; z: number }>;
+  windows: Array<{ x: number; z: number; view: THREE.Mesh }>;
+}
+
+function makeScenery(kind: number): THREE.CanvasTexture {
+  const canvas = document.createElement("canvas");
+  canvas.width = 512;
+  canvas.height = 192;
+  const ctx = canvas.getContext("2d")!;
+  ctx.fillStyle = "#8bd5f5";
+  ctx.fillRect(0, 0, 512, 192);
+  ctx.fillStyle = "#fff4a3";
+  ctx.beginPath();
+  ctx.arc(420, 36, 20, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  for (const x of [50, 175, 300]) {
+    ctx.beginPath();
+    ctx.ellipse(x, 38, 32, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  if (kind === 0) {
+    ctx.fillStyle = "#168fbf";
+    ctx.fillRect(0, 90, 512, 102);
+    ctx.strokeStyle = "#b8f2ff";
+    ctx.lineWidth = 3;
+    for (let y = 103; y < 180; y += 18) {
+      ctx.beginPath();
+      for (let x = 0; x <= 512; x += 8) {
+        ctx.lineTo(x, y + Math.sin(x / 22 + y) * 3);
+      }
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#f5d98b";
+    ctx.beginPath();
+    ctx.moveTo(0, 155); ctx.quadraticCurveTo(240, 205, 512, 160);
+    ctx.lineTo(512, 192); ctx.lineTo(0, 192); ctx.fill();
+  } else if (kind === 1) {
+    ctx.fillStyle = "#526370";
+    ctx.fillRect(0, 159, 512, 33);
+    for (let i = 0; i < 9; i++) {
+      const height = 48 + (i * 29 % 71);
+      ctx.fillStyle = ["#eabf84", "#c4d9df", "#e2b7b9"][i % 3]!;
+      ctx.fillRect(i * 60, 159 - height, 47, height);
+      ctx.fillStyle = "#fff6bc";
+      for (let y = 169 - height; y < 150; y += 18) {
+        for (let x = i * 60 + 7; x < i * 60 + 40; x += 14) ctx.fillRect(x, y, 7, 10);
+      }
+    }
+    ctx.fillStyle = "#ffffff";
+    for (let x = 12; x < 512; x += 62) ctx.fillRect(x, 176, 31, 3);
+  } else {
+    ctx.fillStyle = kind === 2 ? "#75b653" : "#7c9baa";
+    ctx.beginPath();
+    ctx.moveTo(0, 130);
+    for (let x = 0; x <= 512; x += 16) ctx.lineTo(x, 108 - Math.sin(x / 80) * 32);
+    ctx.lineTo(512, 192); ctx.lineTo(0, 192); ctx.fill();
+    ctx.fillStyle = kind === 2 ? "#bad46a" : "#437d66";
+    ctx.beginPath();
+    ctx.moveTo(0, 165);
+    for (let x = 0; x <= 512; x += 16) ctx.lineTo(x, 151 - Math.sin(x / 95 + 2) * 19);
+    ctx.lineTo(512, 192); ctx.lineTo(0, 192); ctx.fill();
+    if (kind === 2) {
+      ctx.fillStyle = "#fff2d9"; ctx.fillRect(310, 126, 54, 35);
+      ctx.fillStyle = "#d8655b"; ctx.beginPath();
+      ctx.moveTo(302, 126); ctx.lineTo(337, 103); ctx.lineTo(372, 126); ctx.fill();
+    }
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
 }
 
 function makeWoodTexture(): THREE.CanvasTexture {
@@ -161,19 +232,22 @@ export function buildOfficeEnvironment(scene: THREE.Scene): OfficePositions {
   // Panoramic Windows
   const matWinFrame = new THREE.MeshStandardMaterial({ color: "#1e293b", roughness: 0.35, metalness: 0.7 });
   const matWinGlass = new THREE.MeshPhysicalMaterial({ color: "#e0f2fe", transparent: true, opacity: 0.25, roughness: 0.05, metalness: 0.1 });
-  const matSkyBg = new THREE.MeshBasicMaterial({ color: "#7dd3fc" });
-  [-1.5, 4.5, 10.5].forEach((wx) => {
+  const windows: OfficePositions["windows"] = [];
+  const scenery = Array.from({ length: 4 }, (_, i) => makeScenery(i));
+  [-1.5, 4.5, 10.5].forEach((wx, index) => {
     const wg = new THREE.Group();
     wg.position.set(wx, 1.85, -9.85);
     wg.add(box(4.8, 1.95, 0.14, matWinFrame, 0, 0, 0));
-    wg.add(box(4.5, 1.72, 0.04, matSkyBg, 0, 0, -0.04, false));
-    wg.add(box(0.8, 0.65, 0.02, new THREE.MeshBasicMaterial({ color: "#64748b" }), -1.3, -0.52, -0.02, false));
-    wg.add(box(0.9, 0.9, 0.02, new THREE.MeshBasicMaterial({ color: "#475569" }), 0.2, -0.4, -0.02, false));
-    wg.add(box(0.7, 0.55, 0.02, new THREE.MeshBasicMaterial({ color: "#64748b" }), 1.4, -0.58, -0.02, false));
-    wg.add(box(0.08, 1.75, 0.16, matWinFrame, -0.75, 0, 0.02));
-    wg.add(box(0.08, 1.75, 0.16, matWinFrame, 0.75, 0, 0.02));
+    const view = new THREE.Mesh(new THREE.PlaneGeometry(4.5, 1.72),
+      new THREE.MeshBasicMaterial({ map: scenery[index], side: THREE.DoubleSide }));
+    view.position.z = 0.08;
+    view.userData.scenery = scenery;
+    wg.add(view);
+    windows.push({ x: wx, z: -8.5, view });
+    wg.add(box(0.08, 1.75, 0.16, matWinFrame, -0.75, 0, 0.13));
+    wg.add(box(0.08, 1.75, 0.16, matWinFrame, 0.75, 0, 0.13));
     wg.add(box(4.95, 0.08, 0.28, matWall, 0, -0.98, 0.08));
-    wg.add(box(4.5, 1.72, 0.03, matWinGlass, 0, 0, 0.05, false));
+    wg.add(box(4.5, 1.72, 0.03, matWinGlass, 0, 0, 0.1, false));
     scene.add(wg);
   });
 
@@ -193,7 +267,9 @@ export function buildOfficeEnvironment(scene: THREE.Scene): OfficePositions {
   const matStem = new THREE.MeshStandardMaterial({ color: "#365314", roughness: 0.8 });
   const matLeaf = new THREE.MeshStandardMaterial({ color: "#16a34a", roughness: 0.5, side: THREE.DoubleSide });
   const matLeafDark = new THREE.MeshStandardMaterial({ color: "#15803d", roughness: 0.55, side: THREE.DoubleSide });
+  const plants: OfficePositions["plants"] = [];
   function addPlant(x: number, z: number, scale = 1) {
+    plants.push({ x, z });
     const p = new THREE.Group();
     p.position.set(x, 0, z);
     p.scale.setScalar(scale);
@@ -382,5 +458,5 @@ export function buildOfficeEnvironment(scene: THREE.Scene): OfficePositions {
   scene.add(box(2.4, 2.8, 0.15, matGlass, 13.5, 1.4, 9.8));
   createChair(11.6, 8.6, -Math.PI / 4, "#1e3a8a");
 
-  return { desks, meetingSeats, beds };
+  return { desks, meetingSeats, beds, plants, windows };
 }

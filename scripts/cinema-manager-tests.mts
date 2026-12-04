@@ -38,6 +38,9 @@ const { handleOpenAIChat } = await import("../server/src/openai.js");
 const { mountOwnerApi } = await import("../server/src/ownerApi.js");
 const { TOPOLOGY_LEAK_RE } = await import("../server/src/studioWorkspace.js");
 const { mountTools } = await import("../server/src/tools.js");
+const { mountProductionVerbose, flushProductionVerboseJournal } = await import("../server/src/productionVerbose.js");
+const { updateRuntimeSettings } = await import("../server/src/runtimeSettings.js");
+updateRuntimeSettings({ DEFAULT_QA_PASS_SCORE: 85 });
 
 let rejectQa = false;
 let holdQa = false;
@@ -284,6 +287,8 @@ const server = http.createServer(async (req, res) => {
 
   const content = directive.includes("Name this")
     ? { title: "Approved film", summary: "Plan" }
+    : directive.includes("Rewrite the production prompt")
+      ? { revised_prompt: "A peaceful miniature garden in bright daylight" }
     : directive.includes("Review the")
       ? (qaContent ?? {
           approved: !rejectQa,
@@ -308,6 +313,7 @@ const app = express();
 app.post("/api/openai/chat", requireOwnerAuth, express.json({ limit: "2mb" }), handleOpenAIChat);
 mountTools(app);
 mountCinemaManagers(app);
+mountProductionVerbose(app);
 mountOwnerApi(app);
 const apiServer = http.createServer(app);
 await new Promise<void>((resolve) => {
@@ -1420,6 +1426,97 @@ try {
     "no identity lock when character_images is empty",
   );
 
+  // Safety must produce a revised prompt before any retry; timeouts must never reuse an agent.
+  const safetyProject = randomUUID();
+  db.prepare(`INSERT INTO relay_tool_projects
+    (id, owner_id, tool_id, name, openai_agent_id, muse_recipients_json, state_json, created_at, updated_at)
+    VALUES (?, ?, 'cinemaflow', 'Safety regression', ?, ?, ?, ?, ?)`).run(
+    safetyProject, owner, openaiAgentId, JSON.stringify([recipients[0], recipients[1]]),
+    JSON.stringify({ storyboard: { topic: "Safety regression" }, genCountPerNode: 1,
+      scenes: [makeScene(1)], aspectRatio: "9:16" }), nowIso, nowIso,
+  );
+  configureCinemaManager(safetyProject, owner, true);
+  db.prepare("UPDATE relay_messages SET status = 'failed' WHERE status IN ('pending', 'processing')").run();
+  const safetyStart = await fetch(`${apiBaseUrl}/api/tools/projects/${safetyProject}/manager`, {
+    method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({ action: "start", timeout_seconds: 60 }),
+  });
+  assert.equal(safetyStart.status, 200);
+  await waitForIdleCinemaManagersForTest(safetyProject);
+  let safetyProgress = JSON.parse(cinemaManagerInfo(safetyProject)!.progress_json);
+  const safetyJob = Object.values(safetyProgress.jobs).find((job: any) => job.node === "startFrame") as any;
+  assert.ok(safetyJob);
+  db.prepare("INSERT INTO relay_results (id, message_id, owner_id, status, output, error) VALUES (?, ?, ?, 'failed', ?, 'safety_check_failed')")
+    .run(randomUUID(), safetyJob.id, owner, JSON.stringify({ notes: "Full safety response", file_paths: [] }));
+  db.prepare("UPDATE relay_messages SET status = 'failed' WHERE id = ?").run(safetyJob.id);
+  await runCinemaManager(cinemaManagerInfo(safetyProject)!);
+  await waitForIdleCinemaManagersForTest(safetyProject);
+  safetyProgress = JSON.parse(cinemaManagerInfo(safetyProject)!.progress_json);
+  const revisedJob = Object.values(safetyProgress.jobs).find((job: any) => job.node === "startFrame") as any;
+  assert.ok(revisedJob, "safety rejection is followed by revised dispatch");
+  assert.notEqual(revisedJob.prompt, safetyJob.prompt, "safety never retries the unchanged prompt");
+
+  // Exhaust both agents by timing out each round. There must be no fallback to the first one.
+  const timedOutAgents = new Set<string>();
+  for (let round = 0; round < 2; round++) {
+    safetyProgress = JSON.parse(cinemaManagerInfo(safetyProject)!.progress_json);
+    const job = Object.values(safetyProgress.jobs).find((entry: any) => entry.node === "startFrame") as any;
+    assert.ok(job);
+    assert.ok(!timedOutAgents.has(job.recipient), "never redispatch to an agent that timed out");
+    timedOutAgents.add(job.recipient);
+    safetyProgress.nodes["0:startFrame"].roundStartedAt = Date.now() - 65_000;
+    db.prepare("UPDATE relay_cinema_managers SET progress_json = ? WHERE project_id = ?")
+      .run(JSON.stringify(safetyProgress), safetyProject);
+    await runCinemaManager(cinemaManagerInfo(safetyProject)!);
+    await waitForIdleCinemaManagersForTest(safetyProject);
+  }
+  assert.equal(cinemaManagerInfo(safetyProject)!.status, "paused", "pauses when every alternative timed out");
+  safetyProgress = JSON.parse(cinemaManagerInfo(safetyProject)!.progress_json);
+  assert.equal(Object.keys(safetyProgress.jobs).length, 0);
+  assert.equal(safetyProgress.nodes["0:startFrame"].excludedRecipients.length, 2);
+  flushProductionVerboseJournal();
+  const verboseRes = await fetch(`${apiBaseUrl}/api/conversations/${cinemaManagerInfo(safetyProject)!.conversation_id}/verbose`, {
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(verboseRes.status, 200);
+  const verboseBody = await verboseRes.json() as { content: string };
+  assert.ok(verboseBody.content.includes(safetyJob.prompt), "verbose retains the complete original prompt");
+  assert.ok(verboseBody.content.includes("Full safety response"), "verbose retains complete failed response");
+  assert.ok(verboseBody.content.includes("manager_exchange"), "verbose retains LLM requests and responses");
+  assert.ok(!verboseBody.content.includes('"apiKey"'), "verbose excludes transport credentials");
+  const messageVerboseRes = await fetch(`${apiBaseUrl}/api/conversations/${cinemaManagerInfo(safetyProject)!.conversation_id}/messages/${safetyJob.id}/verbose`, {
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(messageVerboseRes.status, 200);
+  const messageVerbose = JSON.parse((await messageVerboseRes.json() as { content: string }).content);
+  assert.equal(messageVerbose.request.length, 1, "verbose is scoped to one message");
+  assert.equal(messageVerbose.request[0].id, safetyJob.id);
+  assert.ok(JSON.stringify(messageVerbose.response).includes("Full safety response"));
+  assert.ok(!JSON.stringify(messageVerbose.request).includes(revisedJob.id), "other dispatches stay out of this message's verbose");
+  const ownerBatchId = randomUUID();
+  db.prepare(`INSERT INTO relay_group_posts (message_id, group_id, owner_id, from_kind, from_name, turn, batch_id)
+    VALUES (?, ?, ?, 'owner', 'Owner', 1, ?)`)
+    .run(safetyJob.id, cinemaManagerInfo(safetyProject)!.group_id, owner, ownerBatchId);
+  const batchVerboseRes = await fetch(`${apiBaseUrl}/api/conversations/${cinemaManagerInfo(safetyProject)!.conversation_id}/messages/${ownerBatchId}/verbose`, {
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(batchVerboseRes.status, 200, "owner batch bubbles resolve to their delivery requests");
+  const qaLog = db.prepare(`SELECT id FROM relay_openai_messages
+    WHERE conversation_id = ? AND content LIKE 'QA %' ORDER BY created_at LIMIT 1`).get(mgrInit.conversation_id) as { id: string };
+  const qaVerboseRes = await fetch(`${apiBaseUrl}/api/conversations/${mgrInit.conversation_id}/messages/${qaLog.id}/verbose`, {
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(qaVerboseRes.status, 200);
+  const qaVerbose = JSON.parse((await qaVerboseRes.json() as { content: string }).content);
+  assert.ok(qaVerbose.exchanges.some((entry: any) => entry.type === "manager_exchange" && entry.request && entry.response),
+    "QA message verbose includes the exact LLM request and response");
+  const wrongConversationVerbose = await fetch(`${apiBaseUrl}/api/conversations/${mgrInit.conversation_id}/messages/${safetyJob.id}/verbose`, {
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(wrongConversationVerbose.status, 404, "message verbose cannot cross conversations");
+  const deniedVerbose = await fetch(`${apiBaseUrl}/api/conversations/${cinemaManagerInfo(safetyProject)!.conversation_id}/verbose`);
+  assert.equal(deniedVerbose.status, 401, "verbose requires owner authentication");
+
   // 9. Round timeout cutoff, late-candidate ignore, re-dispatch to non-hanging agents,
   //    low-score (<70) supplemental dispatch, and timeout_seconds persistence via HTTP start.
   const timeoutProject = randomUUID();
@@ -1488,6 +1585,7 @@ try {
   assert.ok(typeof toProg.nodes["0:startFrame"].roundStartedAt === "number", "roundStartedAt recorded on dispatch");
   const hangingRecipient = toJob1.recipient;
   const otherImageRecipient = hangingRecipient === recipients[0] ? recipients[1] : recipients[0];
+  db.prepare("UPDATE relay_messages SET status = 'processing' WHERE id = ?").run(toJob1.id);
 
   // Simulate round timeout elapsed (65s > 60s) with 0 returns:
   toProg.nodes["0:startFrame"].roundStartedAt = Date.now() - 65_000;
@@ -1503,7 +1601,7 @@ try {
   const msgAfterTimeout = db
     .prepare("SELECT status FROM relay_messages WHERE id = ?")
     .get(toJob1.id) as { status: string };
-  assert.equal(msgAfterTimeout.status, "failed", "pending timed-out relay_message marked failed");
+  assert.equal(msgAfterTimeout.status, "failed", "processing timed-out relay_message marked failed to prevent lease requeue");
   assert.ok(
     toProg.nodes["0:startFrame"].timedOutRecipients.includes(hangingRecipient.toLowerCase()),
     "hanging recipient added to timedOutRecipients",

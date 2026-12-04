@@ -1,5 +1,6 @@
-// Request History — Mission Control "logs" tab. Reads the frozen server
-// contract GET /api/usage/logs?days&key_id&outcome&limit&offset → {logs,total}
+// Request History — embedded section inside Mission Control's API Keys view.
+// Reads the frozen server contract
+// GET /api/usage/logs?days&key_id&outcome&limit&offset → {logs,total}
 // (400 invalid_key_id / invalid_outcome on bad params — the UI only sends
 // valid shapes). Filter bar (days / key / outcome) + status-chip table with
 // offset pagination and a real empty state.
@@ -22,13 +23,14 @@ const DAY_OPTIONS: Days[] = [7, 14, 30];
 
 type Outcome = "all" | "ok" | "error";
 
-export function ApiLogsTab() {
+export function ApiLogsTab(props?: { keys?: ApiKeyRow[]; refreshTick?: number }) {
   const { lang, t } = useLang();
 
   const [days, setDays] = useState<Days>(14);
   const [keyId, setKeyId] = useState("");
   const [outcome, setOutcome] = useState<Outcome>("all");
-  const [keys, setKeys] = useState<ApiKeyRow[]>([]);
+  const [fetchedKeys, setFetchedKeys] = useState<ApiKeyRow[]>([]);
+  const keys = props?.keys ?? fetchedKeys;
 
   const [logs, setLogs] = useState<UsageLogRow[]>([]);
   const [total, setTotal] = useState(0);
@@ -39,7 +41,7 @@ export function ApiLogsTab() {
   const loadKeys = useCallback(async () => {
     const res = await fetchApiKeys();
     if (res.error) return; // dropdown stays on "all keys" — non-fatal
-    setKeys(res.keys);
+    setFetchedKeys(res.keys);
   }, []);
 
   // Monotonic sequence guard: rapid filter changes fire overlapping requests
@@ -71,14 +73,33 @@ export function ApiLogsTab() {
   );
 
   useEffect(() => {
-    void loadKeys();
-  }, [loadKeys]);
+    if (props?.keys === undefined) {
+      void loadKeys();
+    }
+  }, [props?.keys, loadKeys]);
+
+  // Clear selected key filter if that key was deleted from the parent list.
+  useEffect(() => {
+    if (props?.keys && keyId && !props.keys.some((k) => k.id === keyId)) {
+      setKeyId("");
+    }
+  }, [props?.keys, keyId]);
 
   // Any filter change resets to page 0 and refetches.
   useEffect(() => {
     setOffset(0);
     void load(0);
   }, [load]);
+
+  const offsetRef = useRef(0);
+  offsetRef.current = offset;
+  const lastRefreshTickRef = useRef(props?.refreshTick ?? 0);
+  useEffect(() => {
+    const tick = props?.refreshTick ?? 0;
+    if (tick === lastRefreshTickRef.current) return;
+    lastRefreshTickRef.current = tick;
+    void load(offsetRef.current);
+  }, [props?.refreshTick, load]);
 
   const goTo = (next: number) => {
     setOffset(next);
@@ -91,7 +112,14 @@ export function ApiLogsTab() {
   const hasNext = offset + PAGE_SIZE < total;
 
   return (
-    <div className="overview-scroll">
+    <section className="ov-section logs-section" aria-label={t("logs.aria")}>
+      <div className="ov-section-head">
+        <div className="ov-section-title">
+          <h3>{t("logs.title")}</h3>
+        </div>
+        <span className="ov-section-sub">{t("logs.sub")}</span>
+      </div>
+
       <div className="filter-bar logs-filter" role="group" aria-label={t("logs.filtersAria")}>
         <div className="filter-pills" role="group" aria-label={t("console.daysAria")}>
           {DAY_OPTIONS.map((option) => (
@@ -254,6 +282,6 @@ export function ApiLogsTab() {
           </button>
         </div>
       )}
-    </div>
+    </section>
   );
 }

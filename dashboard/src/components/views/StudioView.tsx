@@ -25,6 +25,7 @@ import { ToolProjectModal } from "../modals/ToolProjectModal";
 import { CinemaFlowCanvas } from "./CinemaFlowCanvas";
 import { CinemaFlowLlmCanvas } from "./CinemaFlowLlmCanvas";
 import { Office3DView } from "../office/Office3DView";
+import { NavigationLink } from "../common/NavigationLink";
 import "./StudioView.css";
 
 function extractProjectSummary(project: ToolProject): {
@@ -56,16 +57,21 @@ function extractProjectSummary(project: ToolProject): {
 export function StudioView(props: {
   toolId: string;
   projectId?: string | null;
+  viewMode?: "canvas" | "office";
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
   inspectorOpen: boolean;
   onToggleInspector: () => void;
-  onSelectProject?: (projectId: string | null, opts?: { replace?: boolean }) => void;
+  onSelectProject?: (
+    projectId: string | null,
+    opts?: { replace?: boolean; viewMode?: "canvas" | "office" },
+  ) => void;
   onOpenAgentsTab: () => void;
 }) {
   const {
     toolId,
     projectId = null,
+    viewMode = "canvas",
     muses,
     openaiAgents,
     inspectorOpen,
@@ -80,7 +86,6 @@ export function StudioView(props: {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [activeProject, setActiveProject] = useState<ToolProject | null>(null);
-  const [viewMode, setViewMode] = useState<"canvas" | "office">("canvas");
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [deepLinkLoading, setDeepLinkLoading] = useState<boolean>(() => Boolean(projectId));
   const [failedDeepLinkId, setFailedDeepLinkId] = useState<string | null>(null);
@@ -175,10 +180,9 @@ export function StudioView(props: {
       return;
     }
     if (projectIdRef.current && projectIdRef.current !== res.project.id) return;
-    setViewMode(mode);
     activeProjectRef.current = res.project;
     setActiveProject(res.project);
-    onSelectProjectRef.current?.(res.project.id);
+    onSelectProjectRef.current?.(res.project.id, { viewMode: mode });
   }
 
   function handleProjectSaved(saved: ToolProject, isNew: boolean) {
@@ -262,7 +266,6 @@ export function StudioView(props: {
               openRequestIdRef.current = null;
               activeProjectRef.current = null;
               setActiveProject(null);
-              setViewMode("canvas");
               onSelectProjectRef.current?.(null);
               void loadProjects();
             }}
@@ -465,23 +468,23 @@ export function StudioView(props: {
                     </span>
 
                     <div className="studio-project-actions">
-                      <button
-                        type="button"
+                      <NavigationLink
+                        room={{ kind: "studio", toolId, projectId: proj.id }}
                         className="btn btn-sm"
                         disabled={openingId === proj.id}
                         onClick={() => void handleOpenProject(proj, "canvas")}
                       >
                         <PlayIcon size={12} />
                         <span>{t("studio.openCanvas")}</span>
-                      </button>
-                      <button
-                        type="button"
+                      </NavigationLink>
+                      <NavigationLink
+                        room={{ kind: "studio", toolId, projectId: proj.id, viewMode: "office" }}
                         className="btn-ghost btn-sm"
                         disabled={openingId === proj.id}
                         onClick={() => void handleOpenProject(proj, "office")}
                       >
                         <span>{t("office3d.viewOffice")}</span>
-                      </button>
+                      </NavigationLink>
                       <button
                         type="button"
                         className="btn-ghost btn-sm"

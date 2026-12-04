@@ -25,6 +25,7 @@ import {
   type SubmitResultMeta,
 } from "./queue.js";
 import { normalizeResultMetaValue } from "./validation.js";
+import { reportProgress } from "./progress.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -676,6 +677,26 @@ export function mountRelayRoutes(app: Express): void {
   });
 
   router.use(express.text({ type: "*/*", limit: "2mb" }));
+
+  router.all("/report_progress", (req: Request, res: Response) => {
+    if (rejectNonPost(req, res)) return;
+    const muse = resolveMuse(readSingleHeader(req.headers, "x-relay-token"));
+    if (!muse) {
+      sendUnauthorized(req, res);
+      return;
+    }
+    const parsed = parseJsonBody(req);
+    if (!parsed.ok) {
+      sendJson(res, 400, { error: "invalid_json" });
+      return;
+    }
+    try {
+      const result = reportProgress(muse, parsed.value, parseClaimHeaders(req.headers));
+      sendJson(res, result.status, result.body);
+    } catch {
+      sendJson(res, 500, { error: "internal_error" });
+    }
+  });
 
   router.all("/claim_message", async (req: Request, res: Response) => {
     if (rejectNonPost(req, res)) return;

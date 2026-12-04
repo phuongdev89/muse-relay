@@ -8,12 +8,10 @@ const LANG_EVENT = "muse-lang-change";
 
 /** Sidebar submenu / mobile-title labels per Mission Control tab. */
 export const MC_TAB_LABEL_KEY: Record<ConsoleTab, I18nKey> = {
-  dashboard: "mc.tabDashboard",
   agents: "mc.tabAgents",
   migrations: "mc.tabMigrations",
   keys: "mc.tabKeys",
   docs: "mc.tabDocs",
-  logs: "mc.tabLogs",
 };
 
 const VI = {
@@ -44,6 +42,7 @@ const VI = {
   // App shell & toasts
   "app.navAdmin": "Trung Tâm Điều Phối",
   "app.navOverview": "Tổng quan",
+  "app.navSettings": "Cài đặt",
   "app.openNavAria": "Mở menu điều hướng",
   "app.openInspectorAria": "Mở bảng thông tin chi tiết",
   "app.errLoadMuses": "Lỗi tải danh sách Muse: {err}",
@@ -149,6 +148,7 @@ const VI = {
   "sidebar.closeAria": "Đóng thanh điều hướng",
   "sidebar.topNavAria": "Điều hướng cấp cao",
   "sidebar.overview": "Tổng quan",
+  "sidebar.settings": "Cài đặt",
   "sidebar.agents": "Trung Tâm Điều Phối",
   "sidebar.studio": "Tool Studio",
   "sidebar.collapseRail": "Thu gọn thanh điều hướng",
@@ -1169,6 +1169,7 @@ const EN: Record<I18nKey, string> = {
   // App shell & toasts
   "app.navAdmin": "Mission Control",
   "app.navOverview": "Overview",
+  "app.navSettings": "Settings",
   "app.openNavAria": "Open navigation menu",
   "app.openInspectorAria": "Open details panel",
   "app.errLoadMuses": "Failed to load Muses: {err}",
@@ -1274,6 +1275,7 @@ const EN: Record<I18nKey, string> = {
   "sidebar.closeAria": "Close navigation",
   "sidebar.topNavAria": "Primary navigation",
   "sidebar.overview": "Overview",
+  "sidebar.settings": "Settings",
   "sidebar.agents": "Mission Control",
   "sidebar.studio": "Tool Studio",
   "sidebar.collapseRail": "Collapse sidebar",

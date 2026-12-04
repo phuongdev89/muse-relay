@@ -88,18 +88,21 @@ BƯỚC 2 — KẾT NỐI LAI (WS CHUÔNG THUẦN + HTTP CLAIM/SUBMIT) & KÊNH V
 BƯỚC 3 — PHÍA AGENT TỰ DỰNG (CONNECTOR, HOOK, WATCHDOG, SUPERVISOR 5 PHÚT, BURST & STAY-ON)
 - Custom connector custom.agent-relay với helper relay.py có lệnh ws-listen, claim, submit-result, upload-file, download-file, claim-patch, submit-patch-result và supervisor-check:
   + Đọc RELAY_TOKEN qua connector đã đăng ký ở Bước 1 và lưu PATCH_PUBLIC_KEY trong state file.
-  + Chỉ gọi đúng host của gateway (${gatewayHost}), luôn gửi User-Agent: AgentRelayGateway/2.0.1 và tắt redirect cho mọi request mang credential.
+  + Chỉ gọi đúng host của gateway (${gatewayHost}), luôn gửi User-Agent: AgentRelayGateway/2.0.2 và tắt redirect cho mọi request mang credential.
   + _ws_on_bell: khi nhận chuông message_available / patch_available, kiểm tra recipient khớp recipient của bạn (sai recipient thì bỏ qua, không gọi HTTP), rồi gọi ngay HTTP claim_message (save=True; nếu là command thì xử lý inline bằng code) / claim_patch và ghi inbox/sidecar hoặc patch envelope; nếu claim trả null thì không ghi gì.
-- Version, Usage & Heartbeat (bắt buộc):
-  + Khởi tạo state cục bộ thẳng tại baseline RELAY_VERSION="2.0.1", PATCH_SEQ=5, LAST_SEEN_PATCH_SEQ=5.
+- Version, Usage, Stop, New & Heartbeat (bắt buộc):
+  + Khởi tạo state cục bộ thẳng tại baseline RELAY_VERSION="2.0.2", PATCH_SEQ=6, LAST_SEEN_PATCH_SEQ=6.
   + Mọi kết nối WS và request claim_message / claim_patch bắt buộc gửi kèm X-Relay-Version và X-Patch-Seq đọc từ state tại thời điểm gọi.
+  + Ưu tiên command (bắt buộc cho stop và new): luôn claim và xử lý TRƯỚC mọi tin khác ngay khi claim được, bất kể đang có tin treo/kẹt; thực thi bằng code trong đường claim + supervisor (không giao cho worker đang treo, không áp ngưỡng chờ 60s, không bị chặn bởi burst window 60s hay worker bận). Worker khi drain inbox cũng phải xử lý command trước tin thường.
   + Command version: khi nhận message có action = "command" và params.command === "version" (hoặc prompt = "/version"), helper relay.py bắt ngay trong đường claim và trả lời trực tiếp bằng code trong vài giây / tiệm cận realtime (KHÔNG gọi AI/LLM, KHÔNG đánh thức worker), submit status "done" với output.notes = null, output.file_paths = [], và output.text là đúng một JSON object string (không code fence):
-    {"command":"version","semver":"2.0.1","patch_seq":5,"features":{"usage":true,"version":true,"patch_ed25519":true,"websocket":true,"long_poll":true,"gateway_files":true},"code_sha256":"<sha256-of-relay.py>","checked_at":"<ISO-8601-with-tz>"}
+    {"command":"version","semver":"2.0.2","patch_seq":6,"features":{"usage":true,"version":true,"stop":true,"new":true,"patch_ed25519":true,"websocket":true,"long_poll":true,"gateway_files":true},"code_sha256":"<sha256-of-relay.py>","checked_at":"<ISO-8601-with-tz>"}
     Sau khi submit xong, helper trả {"message": null} để hook không ghi inbox trùng.
   + Command usage: cũng bắt ngay trong đường claim bằng code (ví dụ qua subscription-status, trả đúng 8 trường ở Bước 5 trong vài giây / tiệm cận realtime), KHÔNG gọi AI/LLM và KHÔNG bao giờ đánh thức worker.
     * Parse múi giờ: ưu tiên parse đúng múi giờ Asia/Ho_Chi_Minh (+07:00) và UTC/GMT trước khi xuất ISO-8601 kèm múi giờ.
     * Fallback an toàn: nếu dữ liệu nguồn không parse chắc chắn được, được dùng giá trị mặc định hợp lệ theo schema (không ném lỗi hoặc treo task /usage).
     * Sau khi submit xong trả {"message": null}.
+  + Command stop (params.command === "stop"): bắt ngay trong đường claim/supervisor. Dừng toàn bộ các tin đang ở trạng thái .processing (trừ chính tin stop): nếu lease đã hết hạn thì chỉ dọn file local và ghi nhận hết hạn; nếu còn lease thì submit kết quả với status stopped (nếu server không chấp nhận stopped thì fallback sang status failed với output.text ghi rõ "stopped by owner stop command", output.file_paths = [], output.notes = null và báo rõ fallback), dùng đúng message_id + claim_id của từng tin (409 result_already_exists coi như đã xong từ trước) rồi dọn .processing/sidecar; báo worker chat dừng việc đang làm; giữ nguyên tin .json chưa claim trong inbox; cuối cùng submit kết quả cho chính tin stop với status done và output.text là JSON object liệt kê các message_id đã stop / hết hạn / đã có kết quả từ trước / lỗi (nếu có), kèm số tin còn xếp hàng, rồi trả {"message": null}.
+  + Command new (params.command === "new"): bắt ngay trong đường claim/supervisor. Đóng worker hiện tại (nhắn worker chat dừng việc đang làm và kết thúc ca trực, kill vòng stay-on wait-for-work.sh nếu còn chạy, làm mất hiệu lực heartbeat worker-alive.txt) và tạo worker mới (sinh UUID mới ghi vào work/runner-session.txt, reset work/turn-count.txt về 0). KHÔNG submit kết quả cho các tin đang .processing (giữ nguyên claim/lease để hết hạn tự nhiên). Cuối cùng submit kết quả cho chính tin new với status done và output.text là JSON object ghi runner cũ -> runner mới, thời điểm rotate, và số tin .processing đang chờ hết hạn, rồi trả {"message": null}.
 - Cơ chế inbox một consumer duy nhất, hook im lặng & watchdog:
   + Khi nhận message != null từ HTTP claim (do hook claim-save, supervisor hoặc WS _ws_on_bell gọi), ghi sidecar <message_id>.meta.json (CHỈ chứa message_id, claim_id, action, claim_expires_at) và ghi inbox bằng file tạm rồi rename nguyên tử thành <message_id>.json; nếu <message_id>.json (hoặc <message_id>.processing.json) đã tồn tại thì không ghi đè, tránh tạo bản trùng.
   + Trước khi xử lý, consumer phải rename nguyên tử <message_id>.json thành <message_id>.processing.json. Chỉ consumer rename thành công mới được đọc params, xử lý và submit; consumer rename thất bại phải bỏ qua ngay, không xử lý trùng.
@@ -208,9 +211,11 @@ Body JSON:
 - Mọi HTTP submit_result gửi kèm header X-Worker-Chat-Id và X-Runner-Id (nếu submit qua WebSocket frame submit_result thì truyền worker_chat_id và runner_id trong frame hoặc upgrade headers) để dashboard hiển thị chi tiết lượt chạy.
 - action chat (nói chuyện): output.text KHÔNG được rỗng. Tin ngắn/cụt vẫn trả lời qua submit_result.
 - action chat (tạo tài nguyên) / image / video: upload file lên ${baseUrl}/functions/v1/upload (bắt buộc kèm X-Message-Id / message_id và X-Claim-Id / claim_id của job đang claim, khuyến nghị kèm X-Content-Sha256 / sha256) lấy gw_path đưa vào output.file_paths (tối thiểu 1 path cho image/video). submit_result chỉ chấp nhận các gw:// path do chính agent upload và khớp đúng message_id + claim_id đang xử lý (không gắn file từ job khác).
-- action command (helper bắt bằng code trong đường claim, tiệm cận realtime trong vài giây, không qua worker):
-  + params.command = "version": output.text là đúng 1 JSON object string theo schema ở Bước 3 (semver "2.0.1", patch_seq 5 khi cài mới), output.notes = null, output.file_paths = [].
+- action command (helper bắt bằng code trong đường claim/supervisor, tiệm cận realtime trong vài giây, không qua worker):
+  + params.command = "version": output.text là đúng 1 JSON object string theo schema ở Bước 3 (semver "2.0.2", patch_seq 6 khi cài mới), output.notes = null, output.file_paths = [].
   + params.command = "usage": submit status "done" với output.notes = null, output.file_paths = [], và output.text là đúng một JSON object string, không code fence, không tóm tắt, không nội dung khác. JSON gồm đúng 8 trường: command ("usage"), plan (string), weekly_used_percent (number 0-100), weekly_remaining_percent (number 0-100), weekly_reset_at (ISO 8601 kèm múi giờ — ưu tiên parse đúng Asia/Ho_Chi_Minh và UTC/GMT trước, fallback số/chuỗi mặc định hợp lệ nếu không chắc chắn để tránh treo task), additional_tokens_used_percent (number 0-100), additional_tokens_remaining (string hiển thị số token còn lại, ví dụ "31B"), checked_at (ISO 8601 kèm múi giờ). Lệnh usage chỉ đọc, không đổi thiết lập, đăng ký hay mua gói.
+  + params.command = "stop": submit status "done" cho chính tin stop với output.notes = null, output.file_paths = [], và output.text là JSON object liệt kê các message_id đã stop / hết hạn / đã có kết quả từ trước / lỗi (nếu có) cùng số tin còn xếp hàng. Với từng tin .processing còn lease: ưu tiên submit status stopped (nếu server từ chối thì fallback failed với output.text ghi rõ "stopped by owner stop command").
+  + params.command = "new": submit status "done" cho chính tin new với output.notes = null, output.file_paths = [], và output.text là JSON object ghi runner cũ -> runner mới, thời điểm rotate, và số tin .processing đang chờ hết hạn (không submit cho các tin .processing).
 - Reconnect & submit retry khi mất ack:
   + Mỗi claim chỉ tạo một result; retry cùng payload để lấy lại ack không phải là submit một result mới. Trước khi submit (qua WS submit_result hoặc HTTP POST /functions/v1/submit_result), lưu payload sẽ gửi gồm message_id, claim_id, status, output và error/error_code vào trạng thái processing/held.
   + Nếu mất ack, timeout hoặc mất WebSocket sau khi đã gửi submit: không gen lại, không upload file mới và không đổi payload; reconnect rồi retry đúng payload cũ qua WebSocket hoặc HTTP. Server xử lý idempotent theo (message_id, claim_id): lần đầu tạo result, lần retry cùng payload trả ack thành công xác nhận result đã tồn tại và không tạo result thứ hai -> coi như submit thành công và dọn .processing, sidecar cùng file tạm.
@@ -246,10 +251,10 @@ BƯỚC 8 — CHAT NHÓM (RELAY GROUP)
 
 BƯỚC 9 — KIỂM TRA CHẤP NHẬN SAU KHI DỰNG XONG
 1. Gọi thử claim_message và mở thử WS không có x-relay-token -> phải bị từ chối 401.
-2. Kết nối WebSocket ${wsUrl} nhận welcome + ping/pong; đồng thời gọi HTTP claim_message với {} và X-Relay-Version: 2.0.1, X-Patch-Seq: 5 -> trả {"message": null} (WS chỉ báo chuông message_available/patch_available, claim chỉ đi qua HTTP).
+2. Kết nối WebSocket ${wsUrl} nhận welcome + ping/pong; đồng thời gọi HTTP claim_message với {} và X-Relay-Version: 2.0.2, X-Patch-Seq: 6 -> trả {"message": null} (WS chỉ báo chuông message_available/patch_available, claim chỉ đi qua HTTP).
 3. Kiểm tra gọi POST ${baseUrl}/functions/v1/upload thiếu X-Message-Id/X-Claim-Id -> phải bị từ chối 400.
-4. Command version và usage xử lý code-only trong đường claim trong vài giây (không đánh thức worker): version trả JSON với semver "2.0.1", patch_seq 5, websocket/long_poll/gateway_files = true; usage trả status "done", output.notes = null, output.file_paths = [], và output.text là đúng 1 JSON object string gồm đủ 8 trường đúng kiểu dữ liệu ở Bước 5 (parse đúng TZ Asia/Ho_Chi_Minh và UTC/GMT trước, fallback số mặc định an toàn nếu parse không chắc chắn).
-5. Patch chữ ký sai -> submit failed (invalid_signature), không đổi file; version_seq <= LAST_SEEN_PATCH_SEQ (<= 5 với baseline 2.0.1/5/5) -> bị từ chối; rollback khôi phục đúng snapshot đã lưu và không tái dùng seq/nonce đã tiêu thụ.
+4. Command version, usage, stop, new xử lý code-only trong đường claim/supervisor trong vài giây (không đánh thức worker): version trả JSON với semver "2.0.2", patch_seq 6, features gồm usage/version/stop/new/websocket/long_poll/gateway_files = true; usage trả status "done", output.notes = null, output.file_paths = [], và output.text là đúng 1 JSON object string gồm đủ 8 trường đúng kiểu dữ liệu ở Bước 5; stop dừng các tin .processing (submit stopped hoặc fallback failed nếu server không nhận stopped, dọn local, giữ nguyên .json chưa claim) và trả JSON tổng hợp; new đóng worker cũ, rotate runner-session.txt, reset turn-count.txt về 0, giữ nguyên .processing và trả JSON thông tin rotate.
+5. Patch chữ ký sai -> submit failed (invalid_signature), không đổi file; version_seq <= LAST_SEEN_PATCH_SEQ (<= 6 với baseline 2.0.2/6/6) -> bị từ chối; rollback khôi phục đúng snapshot đã lưu và không tái dùng seq/nonce đã tiêu thụ.
 6. Kiểm tra chấp nhận bổ sung phía agent:
    - Giả lập mất ack sau khi gửi submit rồi reconnect/retry bằng đúng payload cũ đã lưu trong .processing/held -> chỉ tạo một result và dọn được .processing, sidecar cùng file tạm sau ack; giả lập retry payload khác (409 result_already_exists) -> bị chặn, giữ processing/held, không ghi đè và báo owner.
    - Hai consumer cùng chạm một inbox <message_id>.json -> chỉ một consumer rename nguyên tử sang <message_id>.processing.json và xử lý, consumer còn lại bỏ qua; watchdog và supervisor không xóa file .processing còn trong claim_expires_at khi dọn 24 giờ.
@@ -257,7 +262,7 @@ BƯỚC 9 — KIỂM TRA CHẤP NHẬN SAU KHI DỰNG XONG
    - Gộp burst theo action: chùm chat thuần cùng thread chỉ 1 wake/1 lượt worker (tin mới nhất nhận câu đầy đủ, tin cũ nhận emoji ngẫu nhiên); chùm khác action [chat, image, video] hoặc chat có tạo tài nguyên xử lý và submit riêng đầy đủ từng tin; stay-on trực thêm 10 phút sau tin cuối (hook claim nhường wake khi nhịp tim còn tươi < 90s); mọi submit_result gửi kèm X-Worker-Chat-Id và X-Runner-Id.
    - Watchdog tự hồi WS listener: khi WS listener tắt hoặc heartbeat quá 180s cũ, watchdog tự khởi động lại listener trong tối đa ~2 phút (tối đa 1 lần/10 phút) mà không cần worker dậy; chỉ wake worker nếu đã tự restart trong 10 phút mà nhịp vẫn cũ.
    - Supervisor 5 phút: chạy supervisor-check đạt (heartbeat riêng, gap > 600s catch-up, phát hiện hook stale/disabled để dry-run/enable lại đúng quy trình, cleanup 24h không đụng lease, held payload resubmit, claim fallback, processing > 240s / hết lease re-claim/wake, patch inbox wake, lượt khỏe không báo chat).
-7. Sau khi toàn bộ kiểm tra ở trên đạt, bật chính thức listener WS, các hook và schedule task supervisor 5 phút (kiểm tra có next run), tạo snapshot baseline "5-2.0.1" (patch OTA tiếp theo phải version_seq >= 6), rồi báo kết quả theo cổng phase cho owner trước khi kết thúc (không tự gửi file thử trên tin đầu tiên).`;
+7. Sau khi toàn bộ kiểm tra ở trên đạt, bật chính thức listener WS, các hook và schedule task supervisor 5 phút (kiểm tra có next run), tạo snapshot baseline "6-2.0.2" (patch OTA tiếp theo phải version_seq >= 7), rồi báo kết quả theo cổng phase cho owner trước khi kết thúc (không tự gửi file thử trên tin đầu tiên).`;
 }
 
 // Owner-facing post-deployment verification checklist pasted into the agent's chat
@@ -284,20 +289,20 @@ Thông số đối chiếu:
 - Gateway host duy nhất: ${gatewayHost}
 - recipient: ${opts.recipient}
 - PATCH_PUBLIC_KEY: ${patchPublicKey}
-- Baseline chuẩn (cài mới hoặc sau OTA seq 5): RELAY_VERSION="2.0.1", PATCH_SEQ=5, LAST_SEEN_PATCH_SEQ=5, snapshot="5-2.0.1", OTA kế tiếp version_seq >= 6
+- Baseline chuẩn (cài mới hoặc sau OTA seq 6): RELAY_VERSION="2.0.2", PATCH_SEQ=6, LAST_SEEN_PATCH_SEQ=6, snapshot="6-2.0.2", OTA kế tiếp version_seq >= 7
 
 Checklist hậu triển khai:
-[ ] State = 2.0.1/5/5; fingerprint SHA-256 của 32 byte thô PATCH_PUBLIC_KEY khớp; RELAY_TOKEN chỉ nằm trong Secure Vault qua custom connector (không plaintext ở file/log/env/memory).
-[ ] Snapshot "5-2.0.1" tồn tại (nếu nâng OTA từ 2.0.0/4/4: có snapshot "4-2.0.0" trước khi áp, bản vá version_seq=5 direction="upgrade" semver="2.0.1" target fields null hợp lệ đạt checklist mới record applied + snapshot "5-2.0.1").
+[ ] State = 2.0.2/6/6; fingerprint SHA-256 của 32 byte thô PATCH_PUBLIC_KEY khớp; RELAY_TOKEN chỉ nằm trong Secure Vault qua custom connector (không plaintext ở file/log/env/memory).
+[ ] Snapshot "6-2.0.2" tồn tại (nếu nâng OTA từ 2.0.1/5/5: có snapshot "5-2.0.1" trước khi áp, bản vá version_seq=6 direction="upgrade" semver="2.0.2" target fields null hợp lệ đạt checklist mới record applied + snapshot "6-2.0.2").
 [ ] Schedule task supervisor 5 phút đang ENABLED và có thời điểm next run rõ ràng; supervisor có heartbeat riêng; lượt khỏe không báo ra chat chính.
 [ ] supervisor-check đạt: gap > 600 giây kích hoạt catch-up; kiểm tra liveness hook; cleanup 24 giờ không đụng file còn lease (claim_expires_at); claim fallback + pre-claim/wake worker; processing > 240s hoặc hết lease re-claim/wake; patch inbox wake.
 [ ] Hook stale / disabled được phát hiện và sửa đúng quy trình (dry-run kiểm tra và enable lại thành công, ghi rõ thời điểm & tên hook).
-[ ] Không token: claim_message và WS -> 401. Có token (kèm User-Agent: AgentRelayGateway/2.0.1, tắt redirect): WS nhận welcome đúng recipient.
-[ ] Owner xác nhận hàng đợi trống -> claim_message trả {"message":null} (kèm X-Relay-Version: 2.0.1 & X-Patch-Seq: 5 đọc từ state).
+[ ] Không token: claim_message và WS -> 401. Có token (kèm User-Agent: AgentRelayGateway/2.0.2, tắt redirect): WS nhận welcome đúng recipient.
+[ ] Owner xác nhận hàng đợi trống -> claim_message trả {"message":null} (kèm X-Relay-Version: 2.0.2 & X-Patch-Seq: 6 đọc từ state).
 [ ] Upload thiếu X-Message-Id/X-Claim-Id -> 400 (và upload trùng SHA-256 trả 200 deduplicated: true với gw_path cũ).
-[ ] version và usage chạy bằng code trong vài giây (không tạo lượt worker mới): version đúng 2.0.1/5; usage đúng schema 8 trường, parse đúng TZ Asia/Ho_Chi_Minh và UTC/GMT trước và dùng số mặc định an toàn nếu parse không chắc chắn.
-[ ] Patch sai chữ ký -> failed (invalid_signature), không đổi file; version_seq <= LAST_SEEN_PATCH_SEQ (<= 5) bị từ chối.
-[ ] Rollback khôi phục được snapshot (4-2.0.0 nếu nâng từ 2.0.0 fail, hoặc snapshot trước đó); khi fail ghi status failed và seq/nonce đã tiêu thụ không tái dùng.
+[ ] version, usage, stop, new chạy bằng code trong vài giây (không tạo lượt worker mới) và được ưu tiên trước tin thường: version đúng 2.0.2/6; usage đúng schema 8 trường; stop dừng .processing (submit stopped hoặc fallback failed với "stopped by owner stop command"), dọn local, giữ nguyên .json chưa claim; new đóng worker cũ, rotate runner-session.txt, reset turn-count.txt về 0, giữ nguyên .processing và worker mới nhận việc với heartbeat tươi.
+[ ] Patch sai chữ ký -> failed (invalid_signature), không đổi file; version_seq <= LAST_SEEN_PATCH_SEQ (<= 6) bị từ chối.
+[ ] Rollback khôi phục được snapshot (5-2.0.1 nếu nâng từ 2.0.1 fail, hoặc snapshot trước đó); khi fail ghi status failed và seq/nonce đã tiêu thụ không tái dùng.
 [ ] Hai consumer cùng inbox: chỉ một rename thành công (.json -> .processing.json) và xử lý; submit thành công thì file .processing và sidecar .meta.json được dọn.
 [ ] Giả lập mất ack (held payload): retry đúng payload cũ chỉ tạo đúng một kết quả; retry payload khác bị chặn (409 result_already_exists), giữ held, không ghi đè.
 [ ] Tin về qua WS (message_available / patch_available, không tự claim) được hook claim phát hiện trong 1 chu kỳ poll (nhờ quét inbox local).

@@ -21,6 +21,26 @@ function ensureColumn(
  */
 export function initSchema(db: Database.Database): void {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS relay_runner_progress (
+      owner_id TEXT NOT NULL,
+      recipient TEXT NOT NULL,
+      runner_id TEXT NOT NULL,
+      stage TEXT NOT NULL CHECK(stage IN ('booting','idle','processing','done','stuck','sleeping')),
+      message_id TEXT,
+      message_ids TEXT NOT NULL DEFAULT '[]',
+      note TEXT,
+      at TEXT NOT NULL,
+      PRIMARY KEY(owner_id, recipient, runner_id)
+    );
+    CREATE INDEX IF NOT EXISTS relay_runner_progress_latest
+      ON relay_runner_progress(owner_id, recipient, at DESC);
+    CREATE TABLE IF NOT EXISTS relay_claim_progress (
+      message_id TEXT PRIMARY KEY,
+      claim_id TEXT NOT NULL,
+      at TEXT NOT NULL
+    );
+  `);
+  db.exec(`
     -- ---- Existing local tables (6) ----------------------------------------
 
     CREATE TABLE IF NOT EXISTS relay_api_keys (

@@ -1,7 +1,18 @@
 import * as THREE from "three";
 import { box } from "./officeScene3D";
 
-export type ChibiState = "idle" | "work" | "sit" | "sleep" | "present" | "cheer" | "sad" | "stand";
+export type ChibiState =
+  | "idle"
+  | "work"
+  | "sit"
+  | "sleep"
+  | "present"
+  | "cheer"
+  | "sad"
+  | "stand"
+  | "assign"
+  | "thinking"
+  | "receive";
 
 export interface ChibiConfig {
   id: string;
@@ -31,6 +42,7 @@ export interface ChibiActor {
   docMesh: THREE.Mesh;
   tag: HTMLDivElement;
   zzzEl: HTMLElement;
+  bubbleEl: HTMLDivElement;
   tx: number;
   ty: number;
   tz: number;
@@ -195,13 +207,36 @@ export function createChibi3D(
 
   const tag = document.createElement("div");
   tag.className = "office-3d-tag";
-  const barHtml =
-    cfg.quota !== undefined
-      ? `<div class="office-3d-bar"><div class="office-3d-fill" style="width:${cfg.quota}%;background:${
-          cfg.quota > 60 ? "#22c55e" : cfg.quota > 30 ? "#f59e0b" : "#ef4444"
-        }"></div></div>`
-      : "";
-  tag.innerHTML = `<div class="office-3d-zzz" style="display:none">Zzz</div>${barHtml}<div class="office-3d-name">${cfg.name}</div>`;
+
+  const bubbleDiv = document.createElement("div");
+  bubbleDiv.className = "office-3d-bubble";
+  bubbleDiv.style.display = "none";
+  tag.appendChild(bubbleDiv);
+
+  const zzzDiv = document.createElement("div");
+  zzzDiv.className = "office-3d-zzz";
+  zzzDiv.style.display = "none";
+  zzzDiv.textContent = "Zzz";
+  tag.appendChild(zzzDiv);
+
+  if (cfg.quota !== undefined) {
+    const safeQuota = Number.isFinite(cfg.quota) ? Math.max(0, Math.min(100, cfg.quota)) : 0;
+    const barDiv = document.createElement("div");
+    barDiv.className = "office-3d-bar";
+    const fillDiv = document.createElement("div");
+    fillDiv.className = "office-3d-fill";
+    fillDiv.style.width = `${safeQuota}%`;
+    fillDiv.style.background =
+      safeQuota > 60 ? "#22c55e" : safeQuota > 30 ? "#f59e0b" : "#ef4444";
+    barDiv.appendChild(fillDiv);
+    tag.appendChild(barDiv);
+  }
+
+  const nameDiv = document.createElement("div");
+  nameDiv.className = "office-3d-name";
+  nameDiv.textContent = cfg.name;
+  tag.appendChild(nameDiv);
+
   labelsEl.appendChild(tag);
 
   scene.add(root);
@@ -217,11 +252,49 @@ export function createChibi3D(
     legR,
     docMesh,
     tag,
-    zzzEl: tag.querySelector(".office-3d-zzz") as HTMLElement,
+    zzzEl: zzzDiv,
+    bubbleEl: bubbleDiv,
     tx: cfg.x,
     ty: 0,
     tz: cfg.z,
     tRot: cfg.rot || 0,
     state: cfg.state || "idle",
   };
+}
+
+export function setActorBubble(
+  actor: ChibiActor,
+  text: string | null | undefined,
+  kind?: "assign" | "receive" | "work" | "present" | "error" | "chat" | null,
+): void {
+  let clean = typeof text === "string" ? text.trim() : "";
+  if (kind === "error") {
+    if (/lease_expired/i.test(clean)) clean = "lease_expired: ôi mất mạng";
+    else if (/safety/i.test(clean)) clean = "safety: bị chặn nội dung rồi";
+    else if (/timeout|timed[_ -]?out/i.test(clean)) clean = "timeout: máy đơ rồi";
+  }
+  if (!clean) {
+    actor.bubbleEl.style.display = "none";
+    actor.bubbleEl.textContent = "";
+    actor.bubbleEl.className = "office-3d-bubble";
+    delete actor.bubbleEl.dataset.text;
+    return;
+  }
+  actor.bubbleEl.style.display = "block";
+  const bubble = actor.bubbleEl;
+  if (bubble.dataset.text !== clean) {
+    bubble.dataset.text = clean;
+    bubble.title = clean;
+    bubble.setAttribute("aria-label", clean);
+    const inner = document.createElement("span");
+    inner.className = "office-3d-bubble-text";
+    inner.textContent = clean;
+    bubble.replaceChildren(inner);
+  }
+  const inner = bubble.firstElementChild as HTMLElement;
+  const overflow = Math.max(0, inner.scrollWidth - (bubble.clientWidth - 16));
+  const className = `office-3d-bubble${kind ? ` kind-${kind}` : ""}${overflow > 2 ? " is-scrolling" : ""}`;
+  if (bubble.className !== className) bubble.className = className;
+  bubble.style.setProperty("--bubble-shift", `-${overflow}px`);
+  bubble.style.setProperty("--bubble-duration", `${Math.max(4, overflow / 32 + 2)}s`);
 }
