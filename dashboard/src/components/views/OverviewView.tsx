@@ -1,3 +1,5 @@
+import { fmtTimeWithAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchFleetActivity,
@@ -11,7 +13,6 @@ import {
   fmtClock,
   fmtDayLabel,
   fmtRelativeAge,
-  fmtTime,
   initialsOf,
   museConnectionInfo,
   ownerState,
@@ -360,6 +361,7 @@ export function OverviewView(props: {
     updatedAt,
   } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const [filter, setFilter] = useState<ActivityFilter>("all");
   const [usageRefreshTick, setUsageRefreshTick] = useState(0);
 
@@ -483,7 +485,7 @@ export function OverviewView(props: {
           <h2>{t("ov.title")}</h2>
           <span className="sub">
             {updatedAt
-              ? t("ov.updated", { time: fmtClock(updatedAt, lang) })
+              ? t("ov.updated", { time: `${fmtClock(updatedAt, lang)} · ${fmtRelativeAge(updatedAt.toISOString(), lang, now)}` })
               : t("ov.loading")}{" "}
             · {t("ov.autoRefresh")}
           </span>
@@ -578,7 +580,7 @@ export function OverviewView(props: {
               {muses.map((m) => {
                 const summary = fleetSummary.get(m.recipient);
                 const status = summary?.status ?? "idle";
-                const conn = museConnectionInfo(m, lang);
+                const conn = museConnectionInfo(m, lang, now);
                 const latest = summary?.latest ?? null;
                 const latestPreview =
                   latest?.result?.error ||
@@ -610,23 +612,28 @@ export function OverviewView(props: {
                     <div className="fleet-conn-row">
                       <Chip state={conn.chipClass} label={conn.shortLabel} />
                       <span className="fleet-conn-age">
-                        {m.runner_progress
-                          ? m.runner_progress.note || m.runner_progress.runner_id
-                          : conn.state === "reconnecting"
+                        {conn.state === "reconnecting"
                           ? t("ov.awaitingToken")
                           : m.last_claim_at
-                            ? t("conn.pollDetail", { age: fmtRelativeAge(m.last_claim_at, lang) })
+                            ? t("conn.pollDetail", { age: fmtRelativeAge(m.last_claim_at, lang, now) })
                             : t("ov.notPolled")}
                       </span>
                     </div>
+
+                    {m.runner_progress && (
+                      <div className="fleet-conn-age">
+                        {lang === "vi" ? "Báo cáo lần thức" : "Wake activity report"}
+                        {` · ${m.runner_progress.stage} · ${fmtTimeWithAge(m.runner_progress.at, lang, now)}`}
+                      </div>
+                    )}
 
                     <p className="fleet-preview">{latestPreview}</p>
 
                     <div className="fleet-card-foot">
                       <span className="fleet-time">
                         {latest
-                          ? t("ov.activeAt", { time: fmtTime(latest.message.created_at, lang) })
-                          : t("ov.createdAt", { time: fmtTime(m.created_at, lang) })}
+                          ? t("ov.activeAt", { time: fmtTimeWithAge(latest.message.created_at, lang, now) })
+                          : t("ov.createdAt", { time: fmtTimeWithAge(m.created_at, lang, now) })}
                       </span>
                       <span className="fleet-cta">
                         {summary && summary.activeCount > 0 ? (
@@ -720,7 +727,7 @@ export function OverviewView(props: {
                       <span className="activity-top">
                         <span className="activity-muse">{muse?.name ?? item.recipient.slice(0, 8)}</span>
                         <span className="activity-mode">{item.message.action}</span>
-                        <span className="activity-time">{fmtTime(item.message.created_at, lang)}</span>
+                        <span className="activity-time">{fmtTimeWithAge(item.message.created_at, lang, now)}</span>
                       </span>
                       <span className="activity-prompt">{promptText}</span>
                       {replySnippet && (

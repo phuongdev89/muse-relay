@@ -16,7 +16,8 @@ export default defineConfig({
       },
       "/api": {
         target: process.env.VITE_API_ORIGIN || "http://127.0.0.1:3000",
-        changeOrigin: true,
+        // Keep the browser-facing Host so the backend can validate Origin.
+        changeOrigin: false,
       },
       "/functions": {
         target: process.env.VITE_API_ORIGIN || "http://127.0.0.1:3000",

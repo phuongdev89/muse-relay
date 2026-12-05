@@ -12,11 +12,13 @@ const owner = randomUUID();
 process.env.RELAY_OWNER_ID = owner;
 const { db } = await import("../server/src/db.js");
 const { configureCinemaManager, cinemaManagerInfo, stopCinemaManagers } = await import("../server/src/cinemaManager.js");
-const { registerOfficeRoutes } = await import("../server/src/office.js");
+const { registerOfficeRoutes, recordOfficeApprovalsFromStateDiff } = await import("../server/src/office.js");
+const { mountTools } = await import("../server/src/tools.js");
 const require = createRequire(path.resolve(import.meta.dirname, "../server/package.json"));
 const express = require("express");
 const app = express();
 registerOfficeRoutes(app);
+mountTools(app);
 const server = app.listen(0, "127.0.0.1");
 await new Promise<void>((resolve) => server.once("listening", resolve));
 const address = server.address() as { port: number };
@@ -74,6 +76,7 @@ try {
     .run(null, new Date(Date.now() + 20 * 60_000).toISOString(), now, messageId);
   worker = await getWorker();
   assert.equal(worker.live_status, "working", "a valid active claim keeps the worker at the desk");
+  assert.equal(worker.active_jobs_count, 1, "active claim sets active_jobs_count to 1 in room");
 
   const progress = { epoch: 0, nodes: {}, pendingQa: {}, jobs: {
     [messageId]: { id: messageId, recipient, prompt: "Stale work", startedAt: Date.now() - 149 * 60_000 },
@@ -83,11 +86,403 @@ try {
   db.prepare("UPDATE relay_messages SET created_at = ?, claim_expires_at = ? WHERE id = ?").run(old, old, messageId);
   worker = await getWorker();
   assert.equal(worker.live_status, "sleeping", "paused manager and expired processing jobs cannot keep the avatar working");
+  assert.equal(worker.active_jobs_count, 0, "expired processing job gives active_jobs_count = 0 in room");
 
   db.prepare("UPDATE relay_cinema_managers SET status = 'running' WHERE project_id = ?").run(project);
   worker = await getWorker();
   assert.equal(worker.live_status, "sleeping", "running manager cannot revive an expired job");
-  console.log("PASS office presence: heartbeat, idle sleep, standby, recent work, active claims, paused and expired jobs");
+  assert.equal(worker.active_jobs_count, 0);
+
+  // ---- Fleet-wide Office endpoint (GET /api/office/fleet) ----
+  const unauthFleet = await fetch(`http://127.0.0.1:${address.port}/api/office/fleet`);
+  assert.equal(unauthFleet.status, 401, "fleet endpoint requires owner auth");
+
+  const secondRecipient = randomUUID();
+  const secondMuseCreatedAt = new Date(Date.now() + 1000).toISOString();
+  db.prepare(
+    "INSERT INTO relay_muses (id, owner_id, recipient, name, setup_done, last_claim_at, cap_image, created_at) VALUES (?, ?, ?, 'Artist', 1, ?, 1, ?)",
+  ).run(randomUUID(), owner, secondRecipient, now, secondMuseCreatedAt);
+
+  // Another owner's Muse must never leak into this owner's fleet
+  const otherOwner = randomUUID();
+  db.prepare(
+    "INSERT INTO relay_muses (id, owner_id, recipient, name, setup_done, last_claim_at, cap_image) VALUES (?, ?, ?, 'Outsider', 1, ?, 1)",
+  ).run(randomUUID(), otherOwner, randomUUID(), now);
+
+  const getFleet = async () => {
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/office/fleet`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()) as any;
+  };
+
+  let fleet = await getFleet();
+  assert.equal(fleet.room.project_id, "fleet");
+  assert.equal(fleet.room.room_title, "Agent Office 3D");
+  assert.equal(fleet.room.conversation_id, null);
+  assert.deepEqual(fleet.tasks, []);
+  assert.deepEqual(fleet.pendingApprovals, []);
+  assert.equal(fleet.approvedDocsCount, 0);
+  assert.equal(fleet.conversation, null);
+  assert.equal(fleet.chatProject, null);
+  assert.equal(fleet.director, null);
+  assert.equal(fleet.members.length, 2, "fleet includes all owner Muses even without a project");
+  assert.equal(fleet.members[0].display_name, "Worker");
+  assert.equal(fleet.members[0].active_jobs_count, 0, "sleeping fleet Muse has active_jobs_count = 0");
+  assert.equal(fleet.members[1].display_name, "Artist");
+  assert.equal(fleet.members[1].active_jobs_count, 0, "idle/sleeping fleet Muse has active_jobs_count = 0");
+  assert.equal(fleet.members[1].project_id, "fleet");
+  assert.equal(fleet.members[1].member_kind, "muse");
+  assert.equal(fleet.members[1].role_label, "Specialist");
+  assert.equal(fleet.members[1].zone_id, "workroom");
+
+  // Standby ping ignored on fleet (both done and active pending standby ping)
+  const standbyId = randomUUID();
+  db.prepare(
+    `INSERT INTO relay_messages
+      (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature, created_at, completed_at)
+     VALUES (?, ?, ?, 'chat', ?, 'done', ?, ?, ?, 'test', ?, ?)`,
+  ).run(
+    standbyId,
+    owner,
+    secondRecipient,
+    JSON.stringify({ prompt: "Agent, confirm standby for upcoming production work. Reply briefly with OK." }),
+    randomUUID(),
+    now,
+    Math.floor(Date.now() / 1000) + 1800,
+    now,
+    now,
+  );
+  const standbyPendingId = randomUUID();
+  db.prepare(
+    `INSERT INTO relay_messages
+      (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature, created_at)
+     VALUES (?, ?, ?, 'chat', ?, 'pending', ?, ?, ?, 'test', ?)`,
+  ).run(
+    standbyPendingId,
+    owner,
+    secondRecipient,
+    JSON.stringify({ prompt: "Agent, confirm standby for upcoming production work. Reply briefly with OK." }),
+    randomUUID(),
+    now,
+    Math.floor(Date.now() / 1000) + 1800,
+    now,
+  );
+  fleet = await getFleet();
+  let artist = fleet.members.find((m: any) => m.display_name === "Artist");
+  assert.equal(artist.connection_state, "live");
+  assert.equal(artist.live_status, "sleeping", "standby ping must not wake fleet Muse");
+  assert.equal(artist.active_jobs_count, 0, "standby ping must not increment active_jobs_count");
+  db.prepare("DELETE FROM relay_messages WHERE id = ?").run(standbyPendingId);
+
+  // Active claim -> working (active_jobs_count = 1, deduplicated across progress.jobs & relay_messages)
+  const artistMsgId = randomUUID();
+  db.prepare(
+    `INSERT INTO relay_messages
+      (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature, claim_expires_at, created_at)
+     VALUES (?, ?, ?, 'image', ?, 'processing', ?, ?, ?, 'test', ?, ?)`,
+  ).run(
+    artistMsgId,
+    owner,
+    secondRecipient,
+    JSON.stringify({ prompt: "Paint sunset skyline" }),
+    randomUUID(),
+    now,
+    Math.floor(Date.now() / 1000) + 1800,
+    new Date(Date.now() + 20 * 60_000).toISOString(),
+    now,
+  );
+  fleet = await getFleet();
+  artist = fleet.members.find((m: any) => m.display_name === "Artist");
+  assert.equal(artist.live_status, "working", "active claim marks fleet Muse as working");
+  assert.equal(artist.activity_state, "working");
+  assert.equal(artist.active_jobs_count, 1, "active processing message yields active_jobs_count = 1");
+
+  const progressWithArtistJob = {
+    epoch: 0,
+    nodes: {},
+    pendingQa: {},
+    jobs: {
+      ...progress.jobs,
+      [artistMsgId]: { id: artistMsgId, recipient: secondRecipient, prompt: "Paint sunset skyline", startedAt: Date.now() - 10_000 },
+    },
+  };
+  db.prepare("UPDATE relay_cinema_managers SET progress_json = ? WHERE project_id = ?")
+    .run(JSON.stringify(progressWithArtistJob), project);
+  fleet = await getFleet();
+  artist = fleet.members.find((m: any) => m.display_name === "Artist");
+  assert.equal(artist.active_jobs_count, 1, "same job in progress.jobs and relay_messages must not double-count");
+
+  // Second distinct active job for the same Muse -> active_jobs_count = 2
+  const artistMsgId2 = randomUUID();
+  db.prepare(
+    `INSERT INTO relay_messages
+      (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature, created_at)
+     VALUES (?, ?, ?, 'image', ?, 'pending', ?, ?, ?, 'test', ?)`,
+  ).run(
+    artistMsgId2,
+    owner,
+    secondRecipient,
+    JSON.stringify({ prompt: "Paint mountain dawn" }),
+    randomUUID(),
+    now,
+    Math.floor(Date.now() / 1000) + 1800,
+    now,
+  );
+  fleet = await getFleet();
+  artist = fleet.members.find((m: any) => m.display_name === "Artist");
+  assert.equal(artist.active_jobs_count, 2, "two distinct active jobs for same Muse yield active_jobs_count = 2");
+
+  db.prepare("DELETE FROM relay_messages WHERE id = ?").run(artistMsgId2);
+  db.prepare("UPDATE relay_cinema_managers SET progress_json = ? WHERE project_id = ?")
+    .run(JSON.stringify(progress), project);
+
+  // Recent done -> presenting
+  db.prepare("UPDATE relay_messages SET status = 'done', completed_at = ?, claim_expires_at = NULL WHERE id = ?")
+    .run(now, artistMsgId);
+  fleet = await getFleet();
+  artist = fleet.members.find((m: any) => m.display_name === "Artist");
+  assert.equal(artist.live_status, "presenting", "recent done within 25s shows presenting");
+  assert.equal(artist.activity_state, "presenting");
+  assert.equal(artist.active_jobs_count, 0, "done job yields active_jobs_count = 0");
+
+  // Done >25s ago but <10m ago -> idle_awake
+  const fiveMinAgo = new Date(Date.now() - 5 * 60_000).toISOString();
+  db.prepare("UPDATE relay_messages SET created_at = ?, completed_at = ? WHERE id = ?")
+    .run(fiveMinAgo, fiveMinAgo, artistMsgId);
+  fleet = await getFleet();
+  artist = fleet.members.find((m: any) => m.display_name === "Artist");
+  assert.equal(artist.live_status, "idle_awake", "work within 10m keeps fleet Muse idle_awake");
+  assert.equal(artist.activity_state, "idle");
+  assert.equal(artist.active_jobs_count, 0, "idle_awake Muse has active_jobs_count = 0");
+
+  // Stale/expired processing -> sleeping
+  db.prepare("UPDATE relay_messages SET status = 'processing', completed_at = NULL, created_at = ?, claim_expires_at = ? WHERE id = ?")
+    .run(old, old, artistMsgId);
+  fleet = await getFleet();
+  artist = fleet.members.find((m: any) => m.display_name === "Artist");
+  assert.equal(artist.live_status, "sleeping", "stale/expired message leaves fleet Muse sleeping");
+  assert.equal(artist.activity_state, "offline");
+  assert.equal(artist.active_jobs_count, 0, "sleeping Muse with expired job has active_jobs_count = 0");
+
+  // Fleet director summary from relay_openai_messages
+  const oaiMsgId = randomUUID();
+  db.prepare(
+    `INSERT INTO relay_openai_messages
+      (id, conversation_id, owner_id, role, agent_name, content, status, created_at)
+     VALUES (?, ?, ?, 'agent', 'Director', '', 'pending', ?)`,
+  ).run(oaiMsgId, manager.conversation_id, owner, now);
+  fleet = await getFleet();
+  assert.ok(fleet.director, "pending OpenAI message populates fleet director");
+  assert.equal(fleet.director.agent_name, "Director");
+  assert.equal(fleet.director.live_status, "thinking");
+  assert.ok(fleet.director.bubble_text);
+  assert.equal(fleet.director.bubble_kind, "chat");
+  assert.equal(fleet.director.event_id, `oai-pending-${oaiMsgId}`);
+
+  db.prepare("UPDATE relay_openai_messages SET status = 'done', content = 'Ready for scene 2' WHERE id = ?")
+    .run(oaiMsgId);
+  fleet = await getFleet();
+  assert.ok(fleet.director);
+  assert.equal(fleet.director.live_status, "speaking");
+
+  db.prepare("UPDATE relay_openai_messages SET created_at = ? WHERE id = ?").run(old, oaiMsgId);
+  fleet = await getFleet();
+  assert.equal(fleet.director, null, "expired OpenAI activity clears fleet director");
+
+  // Fleet zones & projects isolation (0 -> 1 -> 2 projects)
+  assert.deepEqual(
+    fleet.room.zones.map((z: any) => z.id),
+    ["workroom", "lounge", "canteen", "dorm"],
+    "fleet zones reflect new office layout",
+  );
+  assert.deepEqual(fleet.projects, [{ id: project, name: "Office presence" }]);
+
+  // Another owner's project must never leak into this owner's fleet
+  const foreignProject = randomUUID();
+  db.prepare(`INSERT INTO relay_tool_projects
+    (id, owner_id, tool_id, name, openai_agent_id, muse_recipients_json, state_json, created_at, updated_at)
+    VALUES (?, ?, 'cinemaflow', 'Foreign Film', ?, '[]', '{}', ?, ?)`)
+    .run(foreignProject, otherOwner, agent, now, now);
+
+  // 0 -> 1 -> 2 projects progression for owner
+  db.prepare("DELETE FROM relay_tool_projects WHERE id = ? AND owner_id = ?").run(project, owner);
+  fleet = await getFleet();
+  assert.deepEqual(fleet.projects, [], "owner with 0 projects gets empty projects list");
+  assert.deepEqual(fleet.recentApprovals, []);
+
+  const proj1 = randomUUID();
+  const proj2 = randomUUID();
+  const t1 = new Date(Date.now() + 1000).toISOString();
+  const t2 = new Date(Date.now() + 2000).toISOString();
+  db.prepare(`INSERT INTO relay_tool_projects
+    (id, owner_id, tool_id, name, openai_agent_id, muse_recipients_json, state_json, created_at, updated_at)
+    VALUES (?, ?, 'cinemaflow', 'Alpha Film', ?, '[]', '{}', ?, ?)`)
+    .run(proj1, owner, agent, t1, t1);
+
+  fleet = await getFleet();
+  assert.deepEqual(fleet.projects, [{ id: proj1, name: "Alpha Film" }]);
+
+  db.prepare(`INSERT INTO relay_tool_projects
+    (id, owner_id, tool_id, name, openai_agent_id, muse_recipients_json, state_json, created_at, updated_at)
+    VALUES (?, ?, 'cinemaflow', 'Beta Film', ?, '[]', '{}', ?, ?)`)
+    .run(proj2, owner, agent, t2, t2);
+
+  fleet = await getFleet();
+  assert.deepEqual(fleet.projects, [
+    { id: proj1, name: "Alpha Film" },
+    { id: proj2, name: "Beta Film" },
+  ]);
+
+  // Recent resource approvals from state diff (and no duplicate emission when unchanged)
+  const prevState = {
+    assets: [{ nameVi: "Chú mèo cam", selected: null }],
+    scenes: [
+      {
+        plan: { nameVi: "Mở màn" },
+        startFrame: { selected: null },
+        endFrame: { selected: null },
+        video: { file_path: "" },
+      },
+    ],
+  };
+  const nextState = {
+    assets: [{ nameVi: "Chú mèo cam", selected: { file_path: "/files/cat.png" } }],
+    scenes: [
+      {
+        plan: { nameVi: "Mở màn" },
+        startFrame: { selected: { file_path: "/files/s1_start.png" } },
+        endFrame: { selected: { file_path: "/files/s1_end.png" } },
+        video: { file_path: "/files/s1.mp4" },
+      },
+    ],
+  };
+
+  // Approvals for otherOwner must not leak into owner's fleet
+  recordOfficeApprovalsFromStateDiff(
+    otherOwner,
+    foreignProject,
+    "Foreign Film",
+    JSON.stringify(prevState),
+    JSON.stringify(nextState),
+  );
+
+  const emitted = recordOfficeApprovalsFromStateDiff(
+    owner,
+    proj1,
+    "Alpha Film",
+    JSON.stringify(prevState),
+    JSON.stringify(nextState),
+  );
+  assert.equal(emitted.length, 4);
+
+  const duplicateEmitted = recordOfficeApprovalsFromStateDiff(
+    owner,
+    proj1,
+    "Alpha Film",
+    JSON.stringify(nextState),
+    JSON.stringify(nextState),
+  );
+  assert.equal(duplicateEmitted.length, 0, "unchanged state must not emit duplicate approval events");
+
+  fleet = await getFleet();
+  assert.equal(fleet.recentApprovals.length, 4);
+  for (const ev of fleet.recentApprovals) {
+    assert.ok(typeof ev.event_id === "string" && ev.event_id.length > 0);
+    assert.equal(ev.project_id, proj1);
+    assert.equal(ev.project_name, "Alpha Film");
+    assert.ok(typeof ev.created_at === "string" && ev.created_at.length > 0);
+  }
+  assert.deepEqual(
+    fleet.recentApprovals.map((e: any) => ({ kind: e.kind, label: e.label })),
+    [
+      { kind: "asset", label: "ảnh Chú mèo cam" },
+      { kind: "startFrame", label: "shot đầu Cảnh 1 (Mở màn)" },
+      { kind: "endFrame", label: "shot cuối Cảnh 1 (Mở màn)" },
+      { kind: "video", label: "video Cảnh 1 (Mở màn)" },
+    ],
+  );
+
+  // Deleting an earlier approved asset/scene with stable IDs must not emit false approvals for shifted items
+  const twoItemState = {
+    assets: [
+      { id: "asset-1", nameVi: "A1", selected: { file_path: "/files/a1.png" } },
+      { id: "asset-2", nameVi: "A2", selected: { file_path: "/files/a2.png" } },
+    ],
+    scenes: [
+      { plan: { id: "S01", nameVi: "C1" }, startFrame: { selected: { file_path: "/files/s1.png" } }, endFrame: { selected: null }, video: { file_path: "" } },
+      { plan: { id: "S02", nameVi: "C2" }, startFrame: { selected: { file_path: "/files/s2.png" } }, endFrame: { selected: null }, video: { file_path: "" } },
+    ],
+  };
+  const afterDeleteFirstState = {
+    assets: [twoItemState.assets[1]],
+    scenes: [twoItemState.scenes[1]],
+  };
+  const shiftEmitted = recordOfficeApprovalsFromStateDiff(
+    owner,
+    proj1,
+    "Alpha Film",
+    JSON.stringify(twoItemState),
+    JSON.stringify(afterDeleteFirstState),
+  );
+  assert.equal(shiftEmitted.length, 0, "deleting an earlier asset/scene must not falsely trigger approvals for remaining items");
+
+  // Project completion status ("active" | "done") & Office fleet filtering
+  const patchProject = async (id: string, payload: Record<string, unknown>) => {
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/tools/projects/${id}`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    return { status: response.status, body: (await response.json()) as any };
+  };
+
+  const getProjectResp = await fetch(`http://127.0.0.1:${address.port}/api/tools/projects/${proj1}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(getProjectResp.status, 200);
+  const proj1Record = ((await getProjectResp.json()) as any).project;
+  assert.equal(proj1Record.status, "active", "newly inserted project defaults to status 'active'");
+
+  // Invalid status returns 400 without mutating DB
+  const invalidPatch = await patchProject(proj1, { status: "invalid" });
+  assert.equal(invalidPatch.status, 400);
+  assert.equal(invalidPatch.body.error, "invalid_status");
+  const statusAfterInvalid = db.prepare("SELECT status FROM relay_tool_projects WHERE id = ?").get(proj1) as { status: string };
+  assert.equal(statusAfterInvalid.status, "active", "invalid status must not mutate DB");
+
+  // Status-only Done patch succeeds even while manager is running, pauses manager, and hides project + approvals from fleet
+  configureCinemaManager(proj1, owner, true);
+  db.prepare("UPDATE relay_cinema_managers SET status = 'running' WHERE project_id = ?").run(proj1);
+  const blockedMixedPatch = await patchProject(proj1, { name: "Blocked Rename", status: "done" });
+  assert.equal(blockedMixedPatch.status, 409, "non-status-only patch still blocked while manager is running");
+
+  const donePatch = await patchProject(proj1, { status: "done" });
+  assert.equal(donePatch.status, 200);
+  assert.equal(donePatch.body.project.status, "done");
+  assert.equal(donePatch.body.project.manager?.status, "paused", "marking Done pauses running manager");
+
+  fleet = await getFleet();
+  assert.deepEqual(fleet.projects, [{ id: proj2, name: "Beta Film" }], "Done project is hidden from fleet");
+  assert.deepEqual(fleet.recentApprovals, [], "recentApprovals from Done project are hidden from fleet");
+
+  // Re-activating restores project and its recent approvals in fleet
+  const activePatch = await patchProject(proj1, { status: "active" });
+  assert.equal(activePatch.status, 200);
+  assert.equal(activePatch.body.project.status, "active");
+
+  fleet = await getFleet();
+  assert.deepEqual(fleet.projects, [
+    { id: proj1, name: "Alpha Film" },
+    { id: proj2, name: "Beta Film" },
+  ]);
+  assert.equal(fleet.recentApprovals.length, 4, "restored active project approvals appear in fleet again");
+
+  console.log("PASS office presence: heartbeat, idle sleep, standby, recent work, active claims, paused and expired jobs, plus fleet endpoint");
 } finally {
   stopCinemaManagers();
   await new Promise<void>((resolve) => server.close(() => resolve()));

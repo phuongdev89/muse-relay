@@ -24,12 +24,14 @@ import { ToastHost } from "../components/common/ui";
 import { ConsoleView } from "../components/views/ConsoleView";
 import { ConversationRoom } from "../components/views/ConversationRoom";
 import { MuseRoom } from "../components/views/MuseRoom";
+import { Office3DView } from "../components/office/Office3DView";
 import { OverviewView } from "../components/views/OverviewView";
 import { StudioView } from "../components/views/StudioView";
 import { getConfig } from "../lib/config";
 import { fileName, isGatewayPath } from "../lib/resources";
 import { summarizeMuseFleet } from "../lib/format";
 import { useLang } from "../lib/i18n";
+import { locationToRoom, roomToPath } from "../lib/routes";
 import {
   computeUnreadConvIds,
   getReadCursor,
@@ -38,7 +40,7 @@ import {
 } from "../lib/reads";
 import { newUuid } from "../lib/uuid";
 import type { ActiveRoom, CinemaFlowProjectState, ToolProject } from "../types";
-import { parseConsoleTab, type MigrationPatchRun, type RelayMigration } from "../types";
+import type { MigrationPatchRun, RelayMigration } from "../types";
 import {
   MOCK_OWNER_EMAIL,
   MOCK_PUBLIC_BASE_URL,
@@ -301,6 +303,7 @@ function buildMockCinemaFlowProject(): ToolProject {
     description: "Mock 3-scene workflow for visual node-height and edge QA",
     openai_agent_id: mockOpenAIAgents[0].id,
     muse_recipients: mockMuses.map((m) => m.recipient),
+    status: "active",
     state,
     topic: state.topicInput,
     scene_count: 3,
@@ -798,6 +801,7 @@ export function installMockHarness(): void {
           muse_recipients: Array.isArray(body.muse_recipients)
             ? (body.muse_recipients as string[])
             : mockMuses.map((m) => m.recipient),
+          status: body.status === "done" ? "done" : "active",
           state: null,
           state_revision: 0,
           created_at: new Date().toISOString(),
@@ -828,6 +832,17 @@ export function installMockHarness(): void {
           p.id === projId
             ? {
                 ...p,
+                ...(typeof body.name === "string" ? { name: body.name } : {}),
+                ...(typeof body.description === "string" ? { description: body.description } : {}),
+                ...(typeof body.openai_agent_id === "string"
+                  ? { openai_agent_id: body.openai_agent_id }
+                  : {}),
+                ...(Array.isArray(body.muse_recipients)
+                  ? { muse_recipients: body.muse_recipients as string[] }
+                  : {}),
+                ...(body.status === "active" || body.status === "done"
+                  ? { status: body.status }
+                  : {}),
                 ...(body.state !== undefined
                   ? { state: body.state as ToolProject["state"] }
                   : {}),
@@ -945,6 +960,53 @@ export function installMockHarness(): void {
     }
     if (path === "/api/fleet/command-states" && method === "GET") {
       return respond({ rows: [] });
+    }
+    if (path === "/api/office/fleet" && method === "GET") {
+      return respond({
+        room: {
+          project_id: "fleet",
+          room_title: "Agent Office 3D",
+          conversation_id: null,
+          briefing_active: false,
+          sound_enabled: true,
+          approved_docs_count: 0,
+          zones: [],
+          updated_at: new Date().toISOString(),
+        },
+        director: null,
+        members: mockMuseRows.map((m, idx) => ({
+          id: `mock-member-${m.recipient}`,
+          project_id: "fleet",
+          member_kind: "muse",
+          member_ref: m.recipient,
+          display_name: m.name,
+          login_handle: m.recipient,
+          role_label: "Muse",
+          zone_id: "default",
+          avatar_color: idx % 2 === 0 ? "#38bdf8" : "#f59e0b",
+          desk_slot: idx,
+          bunk_slot: idx,
+          mood_state: "neutral",
+          mood_until: null,
+          is_active: true,
+          created_at: m.created_at,
+          live_status: idx === 0 ? "working" : "idle_awake",
+          activity_state: idx === 0 ? "working" : "idle",
+          active_jobs_count: idx === 0 ? 3 : 0,
+          bubble_text: idx === 0 ? "Đang xử lý 3 hồ sơ cùng lúc" : null,
+          bubble_kind: idx === 0 ? "work" : null,
+          muse_online: true,
+          setup_done: m.setup_done,
+          last_claim_at: m.last_claim_at,
+        })),
+        tasks: [],
+        pendingApprovals: [],
+        approvedDocsCount: 0,
+        projects: mockToolProjects
+          .filter((p) => p.status !== "done")
+          .map((p) => ({ id: p.id, name: p.name })),
+        recentApprovals: [],
+      });
     }
 
     if (/^\/api\/muses\/[^/]+\/thread$/.test(path) && method === "GET") {
@@ -1111,39 +1173,6 @@ function MockBubbles() {
   );
 }
 
-function parseMockRoomFromHash(hash: string): ActiveRoom {
-  const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-  if (parts[0] === "agents") {
-    if (parts[1] === "dashboard") return { kind: "overview" };
-    return { kind: "agents", tab: parseConsoleTab(parts[1]) };
-  }
-  if (parts[0] === "studio") {
-    const toolId = parts[1] || "cinemaflow";
-    let projectId: string | undefined;
-    if (parts[2]) {
-      try {
-        projectId = decodeURIComponent(parts[2]);
-      } catch {
-        projectId = parts[2];
-      }
-    }
-    const viewMode = parts[3] === "office" ? "office" : undefined;
-    return projectId
-      ? { kind: "studio", toolId, projectId, ...(viewMode ? { viewMode } : {}) }
-      : { kind: "studio", toolId };
-  }
-  if (parts[0] === "office" && parts[1]) {
-    let projectId: string;
-    try {
-      projectId = decodeURIComponent(parts[1]);
-    } catch {
-      projectId = parts[1];
-    }
-    return { kind: "studio", toolId: "cinemaflow", projectId, viewMode: "office" };
-  }
-  return { kind: "overview" };
-}
-
 /** Minimal app shell with fixture data — Sidebar + Mission Control + Overview. */
 export function MockApp() {
   // Bubbles fixture view (?mock=1&bubbles=1): Verbose-toggle i18n evidence.
@@ -1159,8 +1188,8 @@ export function MockApp() {
     [],
   );
   const [active, setActive] = useState<ActiveRoom>(() =>
-    // Mirror App.tsx hash routing so QA can verify #/agents/<tab> and #/studio/<toolId>/<projectId> deep links.
-    parseMockRoomFromHash(window.location.hash),
+    // Mirror App.tsx path routing so QA can verify /agents/<tab>, /office, and /studio/<toolId>/<projectId> deep links.
+    locationToRoom(window.location),
   );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const { t } = useLang();
@@ -1169,15 +1198,13 @@ export function MockApp() {
   // the collapsed-rail reload behaviour too.
   const [railCollapsed, toggleRailCollapse] = useRailPreference();
 
-  // Mirror App.tsx back/forward handling so QA can drive the room via hash.
+  // Mirror App.tsx back/forward handling so QA can drive the room via History API.
   useEffect(() => {
     const apply = () => {
-      setActive(parseMockRoomFromHash(window.location.hash));
+      setActive(locationToRoom(window.location));
     };
-    window.addEventListener("hashchange", apply);
     window.addEventListener("popstate", apply);
     return () => {
-      window.removeEventListener("hashchange", apply);
       window.removeEventListener("popstate", apply);
     };
   }, []);
@@ -1207,43 +1234,38 @@ export function MockApp() {
   if (showBubbles) return <MockBubbles />;
   if (roomSpec) return <MockRoom spec={roomSpec} />;
 
-  // QA shell exposes overview, admin surfaces, and Tool Studio (#/studio/cinemaflow/<projectId>).
+  // QA shell exposes overview, office, admin surfaces, and Tool Studio (/studio/cinemaflow/<projectId>).
   const room: ActiveRoom =
     active?.kind === "agents"
       ? { kind: "agents", tab: active.tab }
-      : active?.kind === "studio"
-        ? {
-            kind: "studio",
-            toolId: active.toolId,
-            ...(active.projectId ? { projectId: active.projectId } : {}),
-            ...(active.viewMode ? { viewMode: active.viewMode } : {}),
-          }
-        : { kind: "overview" };
+      : active?.kind === "office"
+        ? { kind: "office" }
+        : active?.kind === "studio"
+          ? {
+              kind: "studio",
+              toolId: active.toolId,
+              ...(active.projectId ? { projectId: active.projectId } : {}),
+            }
+          : { kind: "overview" };
   const switchRoom = (next: ActiveRoom, opts?: { replace?: boolean }) => {
-    if (next && next.kind === "agents") {
-      setActive({ kind: "agents", tab: next.tab });
-      const hash = next.tab === "agents" ? "#/agents" : `#/agents/${next.tab}`;
-      if (window.location.hash !== hash) {
-        if (opts?.replace) history.replaceState(null, "", hash);
-        else history.pushState(null, "", hash);
-      }
-    } else if (next && next.kind === "studio") {
-      setActive({
-        kind: "studio",
-        toolId: next.toolId,
-        ...(next.projectId ? { projectId: next.projectId } : {}),
-        ...(next.viewMode ? { viewMode: next.viewMode } : {}),
-      });
-      const base = next.projectId
-        ? `#/studio/${next.toolId}/${encodeURIComponent(next.projectId)}`
-        : `#/studio/${next.toolId}`;
-      const hash = next.projectId && next.viewMode === "office" ? `${base}/office` : base;
-      if (window.location.hash !== hash) {
-        if (opts?.replace) history.replaceState(null, "", hash);
-        else history.pushState(null, "", hash);
-      }
-    } else {
-      setActive({ kind: "overview" });
+    const normalized: ActiveRoom =
+      next?.kind === "agents"
+        ? { kind: "agents", tab: next.tab }
+        : next?.kind === "office"
+          ? { kind: "office" }
+          : next?.kind === "studio"
+            ? {
+                kind: "studio",
+                toolId: next.toolId,
+                ...(next.projectId ? { projectId: next.projectId } : {}),
+              }
+            : { kind: "overview" };
+    setActive(normalized);
+    const targetPath = roomToPath(normalized);
+    const targetUrl = `${targetPath}${window.location.search}`;
+    if (window.location.pathname !== targetPath || Boolean(window.location.hash)) {
+      if (opts?.replace) history.replaceState(null, "", targetUrl);
+      else history.pushState(null, "", targetUrl);
     }
   };
 
@@ -1259,7 +1281,6 @@ export function MockApp() {
         fleetSummary={fleetSummary}
         usageReports={usageReports}
         active={room}
-        ownerEmail={MOCK_OWNER_EMAIL}
         mobileOpen={mobileNavOpen}
         collapsed={railCollapsed}
         onToggleCollapse={toggleRailCollapse}
@@ -1288,11 +1309,16 @@ export function MockApp() {
           </div>
         </header>
         <main className="main">
-          {room.kind === "studio" ? (
+          {room.kind === "office" ? (
+            <Office3DView
+              muses={mockMuses}
+              usageReports={usageReports}
+              onOpenMuse={() => switchRoom({ kind: "overview" })}
+            />
+          ) : room.kind === "studio" ? (
             <StudioView
               toolId={room.toolId}
               projectId={room.projectId ?? null}
-              viewMode={room.viewMode ?? "canvas"}
               muses={mockMuses}
               openaiAgents={mockOpenAIAgents}
               inspectorOpen={inspectorOpen}
@@ -1302,12 +1328,7 @@ export function MockApp() {
                   {
                     kind: "studio",
                     toolId: room.toolId,
-                    ...(projectId
-                      ? {
-                          projectId,
-                          ...(opts?.viewMode ? { viewMode: opts.viewMode } : {}),
-                        }
-                      : {}),
+                    ...(projectId ? { projectId } : {}),
                   },
                   opts,
                 )

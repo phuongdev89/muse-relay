@@ -44,6 +44,7 @@ import type {
   ToolGenerationJob,
   ToolProject,
 } from "../../types";
+import { NavigationLink } from "../common/NavigationLink";
 import {
   BotIcon,
   CheckIcon,
@@ -63,6 +64,7 @@ import {
   XIcon,
 } from "../common/Icons";
 import { Modal, toast } from "../common/ui";
+import { ProjectDoneButton } from "../studio/ProjectDoneButton";
 import "./CinemaFlowCanvas.css";
 
 const CARD_WIDTH = 320;
@@ -3139,6 +3141,8 @@ export function CinemaFlowLlmCanvas(props: {
             </button>
           </div>
 
+          <ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} />
+
           <button
             type="button"
             className="btn-ghost btn-sm"
@@ -3664,12 +3668,16 @@ export function CinemaFlowLlmCanvas(props: {
                   <span>{managerRunning ? t("cf.managerStopBtn") : t("cf.managerStartBtn")}</span>
                 </button>
                 {manager?.chat_project_id && manager?.conversation_id && (
-                  <a
+                  <NavigationLink
+                    room={{
+                      kind: "conversation",
+                      projectId: manager.chat_project_id,
+                      conversationId: manager.conversation_id,
+                    }}
                     className="btn-ghost btn-sm"
-                    href={`#/project/${manager.chat_project_id}/conv/${manager.conversation_id}`}
                   >
                     {t("cf.managerHistoryLink")} · {manager.status}
-                  </a>
+                  </NavigationLink>
                 )}
               </div>
 

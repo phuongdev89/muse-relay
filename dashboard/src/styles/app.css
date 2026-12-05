@@ -583,17 +583,14 @@ body:has(#app-view) { position: fixed; inset: 0; width: 100%; }
 
 .rail-foot {
   margin-top: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2xs);
-  padding-top: var(--space-2xs);
+  padding-top: 4px;
   border-top: 1px solid var(--color-rule);
 }
 
 .rail-controls-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 
 .theme-toggle {
@@ -661,20 +658,11 @@ body:has(#app-view) { position: fixed; inset: 0; width: 100%; }
   color: var(--color-accent-strong);
 }
 
-.owner-chip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2xs);
-  padding: 0.45rem 0.6rem;
-  border-radius: 10px;
-  background: var(--color-paper-2);
-  border: 1px solid var(--color-rule);
-  color: var(--color-ink-3);
-  font-size: var(--text-xs);
+.rail-foot .btn-logout {
+  flex: none;
+  margin-inline-start: auto;
+  padding: 0.25rem;
 }
-.owner-chip .em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.btn-logout { flex: none; padding: 0.25rem 0.45rem; }
 
 /* ---- Main Content Pane ---- */
 .main {
@@ -1218,6 +1206,13 @@ body:has(#app-view) { position: fixed; inset: 0; width: 100%; }
   gap: var(--space-md);
   padding: var(--space-xs) var(--space-2xs) var(--space-md) 0;
   width: 100%;
+}
+.thread-content {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--space-md);
+  min-width: 0;
 }
 .thread-empty {
   flex: none;
@@ -5380,9 +5375,6 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   #app-view.rail-collapsed .proj-quick-actions,
   #app-view.rail-collapsed .proj-convs,
   #app-view.rail-collapsed .proj-link .nm,
-  #app-view.rail-collapsed .owner-chip .em,
-  #app-view.rail-collapsed .btn-logout span,
-  #app-view.rail-collapsed .theme-opt span,
   #app-view.rail-collapsed .lang-toggle { display: none; }
   #app-view.rail-collapsed .rail-nav-item,
   #app-view.rail-collapsed .room,
@@ -5444,18 +5436,20 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
     font-variant-numeric: tabular-nums;
     line-height: 1;
   }
-  #app-view.rail-collapsed .rail-controls-row { gap: 0; }
+  #app-view.rail-collapsed .rail-controls-row { gap: 2px; }
   #app-view.rail-collapsed .theme-toggle {
-    width: 100%;
+    flex: 1;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     justify-content: center;
-    overflow: hidden;
+    padding-inline: 1px;
+    gap: 0;
   }
   #app-view.rail-collapsed .theme-opt {
     min-width: 0;
     padding-inline: 0;
   }
-  #app-view.rail-collapsed .owner-chip { justify-content: center; }
+  #app-view.rail-collapsed .theme-opt svg { width: 10px; }
+  #app-view.rail-collapsed .rail-foot .btn-logout { padding-inline: 1px; }
 }
 
 /* ---- Mission Control (Console) ---- */
@@ -5874,3 +5868,93 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   background: var(--color-ink-3);
   transform: rotate(-45deg);
 }
+
+/* Agent registry table view */
+.agent-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-card);
+  background: var(--color-paper-2);
+}
+
+.agent-table {
+  width: 100%;
+  min-width: 1100px;
+  border-collapse: collapse;
+  font-size: var(--text-xs);
+  text-align: left;
+}
+
+.agent-table th,
+.agent-table td {
+  padding: 0.85rem 0.9rem;
+  border-bottom: 1px solid var(--color-rule);
+  vertical-align: top;
+}
+
+.agent-table thead th {
+  background: var(--color-paper-3);
+  color: var(--color-ink-2);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.agent-table tbody th {
+  min-width: 190px;
+  font-weight: 400;
+}
+
+.agent-table tbody tr:last-child > * { border-bottom: 0; }
+.agent-table tbody tr:hover { background: var(--color-paper-3); }
+.agent-table code { overflow-wrap: anywhere; }
+
+.agent-table-secondary,
+.agent-table-prompt {
+  display: block;
+  margin-top: 0.3rem;
+  color: var(--color-ink-3);
+  font-size: 0.72rem;
+  overflow-wrap: anywhere;
+}
+
+.agent-table-prompt {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-table-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  min-width: 200px;
+}
+
+.agent-table-usage { min-width: 180px; }
+
+/* Compact registry and sidebar controls. */
+.agent-table { min-width: 900px; }
+.agent-table th,
+.agent-table td { padding: 0.55rem 0.65rem; }
+.agent-table tbody th { min-width: 155px; }
+.agent-table-actions { min-width: 120px; gap: 0.2rem; }
+.agent-table-actions .btn-sm { padding: 0.3rem; }
+.agent-table-usage { min-width: 145px; }
+.agent-table-openai { min-width: 640px; }
+
+.rail-direct-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  width: 100%;
+  padding: 0;
+  text-align: left;
+  color: var(--color-ink-3);
+}
+.rail-rooms[hidden] { display: none; }
+.rail-foot .theme-toggle { flex: none; padding: 2px; gap: 2px; }
+.rail-foot .theme-opt { padding: 0.25rem 0.4rem; }
+.rail-foot .lang-toggle { padding: 2px; }
+.rail-foot .lang-opt { padding: 0.22rem 0.4rem; }

@@ -138,7 +138,10 @@ const hasStaticDashboard = fs.existsSync(indexHtmlPath);
 if (hasStaticDashboard) {
   app.use(express.static(dashboardDistDir));
   app.use((req, res, next) => {
-    if (req.method !== "GET" || req.path.startsWith("/api/")) {
+    if (
+      req.method !== "GET" ||
+      /^\/(?:api|v1|functions)(?:\/|$)/.test(req.path)
+    ) {
       next();
       return;
     }

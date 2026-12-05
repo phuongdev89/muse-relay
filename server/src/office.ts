@@ -122,12 +122,211 @@ interface OfficeTaskRow {
   updated_at: string;
 }
 
+const DEFAULT_OFFICE_ZONES = [
+  { id: "workroom", name: "Main Workroom" },
+  { id: "lounge", name: "Lounge" },
+  { id: "canteen", name: "Canteen" },
+  { id: "dorm", name: "Dormitory" },
+];
+
+const MAX_APPROVAL_EVENTS_PER_OWNER = 50;
+const APPROVAL_RETENTION_MS = 45_000;
+
+export type OfficeApprovalKind = "asset" | "startFrame" | "endFrame" | "video" | "task";
+
+export interface OfficeApprovalEvent {
+  event_id: string;
+  project_id: string;
+  project_name: string;
+  kind: OfficeApprovalKind;
+  label: string;
+  created_at: string;
+}
+
+interface StoredApprovalEntry {
+  event: OfficeApprovalEvent;
+  ts: number;
+}
+
+const officeApprovalsByOwner = new Map<string, StoredApprovalEntry[]>();
+
+function pruneOwnerApprovals(ownerId: string, nowMs: number): StoredApprovalEntry[] {
+  const existing = officeApprovalsByOwner.get(ownerId);
+  if (!existing || existing.length === 0) return [];
+  const valid = existing.filter((entry) => nowMs - entry.ts <= APPROVAL_RETENTION_MS);
+  if (valid.length === 0) {
+    officeApprovalsByOwner.delete(ownerId);
+  } else if (valid.length !== existing.length) {
+    officeApprovalsByOwner.set(ownerId, valid);
+  }
+  return valid;
+}
+
+function getRecentOfficeApprovals(ownerId: string, nowMs = Date.now()): OfficeApprovalEvent[] {
+  return pruneOwnerApprovals(ownerId, nowMs).map((entry) => entry.event);
+}
+
+/** Records an office approval event into the owner's in-memory retention ring buffer. */
+export function recordOfficeApproval(opts: {
+  ownerId: string;
+  projectId: string;
+  projectName: string;
+  kind: OfficeApprovalKind;
+  label: string;
+}): OfficeApprovalEvent {
+  const nowMs = Date.now();
+  const event: OfficeApprovalEvent = {
+    event_id: randomUUID(),
+    project_id: opts.projectId,
+    project_name: opts.projectName,
+    kind: opts.kind,
+    label: opts.label,
+    created_at: new Date(nowMs).toISOString(),
+  };
+  const valid = pruneOwnerApprovals(opts.ownerId, nowMs);
+  const next = [...valid, { event, ts: nowMs }];
+  const bounded =
+    next.length > MAX_APPROVAL_EVENTS_PER_OWNER
+      ? next.slice(-MAX_APPROVAL_EVENTS_PER_OWNER)
+      : next;
+  officeApprovalsByOwner.set(opts.ownerId, bounded);
+  return event;
+}
+
+function asRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
+function parseStateRecord(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw === "string") {
+    if (!raw.trim()) return null;
+    try {
+      return asRecord(JSON.parse(raw) as unknown);
+    } catch {
+      return null;
+    }
+  }
+  return asRecord(raw);
+}
+
+function readTrimmedString(val: unknown): string {
+  return typeof val === "string" ? val.trim() : "";
+}
+
+function readSelectedFilePath(nodeRaw: unknown): string {
+  const node = asRecord(nodeRaw);
+  const selected = asRecord(node?.selected);
+  return readTrimmedString(selected?.file_path);
+}
+
+function readVideoFilePath(videoRaw: unknown): string {
+  const selectedPath = readSelectedFilePath(videoRaw);
+  if (selectedPath) return selectedPath;
+  const video = asRecord(videoRaw);
+  return readTrimmedString(video?.file_path);
+}
+
+/** Detects newly selected asset/frame/video approvals between two CinemaFlow states and records them. */
+export function recordOfficeApprovalsFromStateDiff(
+  ownerId: string,
+  projectId: string,
+  projectName: string,
+  prevStateRaw: unknown,
+  nextStateRaw: unknown,
+): OfficeApprovalEvent[] {
+  const nextState = parseStateRecord(nextStateRaw);
+  if (!nextState) return [];
+  const prevState = parseStateRecord(prevStateRaw) ?? {};
+  const recorded: OfficeApprovalEvent[] = [];
+
+  const nextAssets = Array.isArray(nextState.assets) ? nextState.assets : [];
+  const prevAssets = Array.isArray(prevState.assets) ? prevState.assets : [];
+  const prevAssetById = new Map<string, Record<string, unknown>>();
+  for (const item of prevAssets) {
+    const rec = asRecord(item);
+    const id = readTrimmedString(rec?.id);
+    if (rec && id) prevAssetById.set(id, rec);
+  }
+  for (let i = 0; i < nextAssets.length; i++) {
+    const nextAsset = asRecord(nextAssets[i]);
+    const nextAssetId = readTrimmedString(nextAsset?.id);
+    const prevAsset = nextAssetId
+      ? (prevAssetById.get(nextAssetId) ?? null)
+      : asRecord(prevAssets[i]);
+    const nextPath = readSelectedFilePath(nextAsset);
+    const prevPath = readSelectedFilePath(prevAsset);
+    if (nextPath && nextPath !== prevPath) {
+      const nameVi = readTrimmedString(nextAsset?.nameVi);
+      recorded.push(
+        recordOfficeApproval({
+          ownerId,
+          projectId,
+          projectName,
+          kind: "asset",
+          label: `ảnh ${nameVi || `tài nguyên #${i + 1}`}`,
+        }),
+      );
+    }
+  }
+
+  const nextScenes = Array.isArray(nextState.scenes) ? nextState.scenes : [];
+  const prevScenes = Array.isArray(prevState.scenes) ? prevState.scenes : [];
+  const prevSceneById = new Map<string, Record<string, unknown>>();
+  for (const item of prevScenes) {
+    const rec = asRecord(item);
+    const planRec = asRecord(rec?.plan);
+    const id = readTrimmedString(planRec?.id);
+    if (rec && id) prevSceneById.set(id, rec);
+  }
+  const sceneTargets: Array<{
+    kind: "startFrame" | "endFrame" | "video";
+    prefix: string;
+    readPath: (scene: Record<string, unknown> | null) => string;
+  }> = [
+    { kind: "startFrame", prefix: "shot đầu", readPath: (s) => readSelectedFilePath(s?.startFrame) },
+    { kind: "endFrame", prefix: "shot cuối", readPath: (s) => readSelectedFilePath(s?.endFrame) },
+    { kind: "video", prefix: "video", readPath: (s) => readVideoFilePath(s?.video) },
+  ];
+
+  for (let i = 0; i < nextScenes.length; i++) {
+    const nextScene = asRecord(nextScenes[i]);
+    const plan = asRecord(nextScene?.plan);
+    const nextSceneId = readTrimmedString(plan?.id);
+    const prevScene = nextSceneId
+      ? (prevSceneById.get(nextSceneId) ?? null)
+      : asRecord(prevScenes[i]);
+    const sceneTitle = readTrimmedString(plan?.nameVi) || readTrimmedString(nextScene?.nameVi);
+    const titleSuffix = sceneTitle ? ` (${sceneTitle})` : "";
+
+    for (const target of sceneTargets) {
+      const nextPath = target.readPath(nextScene);
+      const prevPath = target.readPath(prevScene);
+      if (nextPath && nextPath !== prevPath) {
+        recorded.push(
+          recordOfficeApproval({
+            ownerId,
+            projectId,
+            projectName,
+            kind: target.kind,
+            label: `${target.prefix} Cảnh ${i + 1}${titleSuffix}`,
+          }),
+        );
+      }
+    }
+  }
+
+  return recorded;
+}
+
 interface MuseInfoRow {
   id: string;
   recipient: string;
   name: string;
   last_claim_at: string | null;
   setup_done: number;
+  created_at: string;
 }
 
 interface LinkedResultFile {
@@ -348,11 +547,7 @@ function ensureProvisionedRoom(project: ToolProjectRow, ownerId: string): Office
     .get(project.id, ownerId) as OfficeRoomRow | undefined;
 
   if (!room) {
-    const defaultZones = JSON.stringify([
-      { id: "workroom", name: "Main Workroom" },
-      { id: "meeting", name: "Meeting Room" },
-      { id: "dorm", name: "Dormitory" },
-    ]);
+    const defaultZones = JSON.stringify(DEFAULT_OFFICE_ZONES);
     db.prepare(
       `INSERT INTO office_rooms
        (project_id, owner_id, room_title, conversation_id, briefing_active, sound_enabled, approved_docs_count, zones_json, updated_at)
@@ -485,6 +680,442 @@ function parseJsonArraySafe(raw: string | null | undefined): unknown[] {
   }
 }
 
+interface RecentRelayMessageRow {
+  id: string;
+  recipient: string;
+  action: string;
+  params: string | null;
+  status: string;
+  created_at: string;
+  expires_at_unix: number;
+  claim_expires_at: string | null;
+  result_status: string | null;
+  result_output: string | null;
+  result_error: string | null;
+  result_created_at: string | null;
+}
+
+interface CinemaManagerProgressRow {
+  progress_json: string | null;
+}
+
+interface OpenAIMessageSummaryRow {
+  id: string;
+  role: string;
+  agent_name: string;
+  content: string;
+  status: string;
+  created_at: string;
+}
+
+/** Load all Muses belonging to an owner ordered deterministically by creation time and name. */
+function loadOwnerMuses(ownerId: string) {
+  const muses = db
+    .prepare(
+      `SELECT id, recipient, name, last_claim_at, setup_done, created_at
+       FROM relay_muses
+       WHERE owner_id = ?
+       ORDER BY created_at ASC, name ASC`,
+    )
+    .all(ownerId) as MuseInfoRow[];
+  const museMap = new Map<string, MuseInfoRow>();
+  const museNameByRecipient = new Map<string, string>();
+  for (const m of muses) {
+    museMap.set(m.recipient.toLowerCase(), m);
+    museMap.set(m.id.toLowerCase(), m);
+    museNameByRecipient.set(m.recipient.toLowerCase(), m.name);
+  }
+  return { muses, museMap, museNameByRecipient };
+}
+
+/** Return lowercase Muse recipients with non-standby relay activity within IDLE_SLEEP_AFTER_MS. */
+function computeAwakeRecipients(ownerId: string, nowMs: number): Set<string> {
+  // Polling proves connectivity, not work. Only task/message activity resets sleep.
+  const cutoffIso = new Date(nowMs - IDLE_SLEEP_AFTER_MS).toISOString();
+  const recentWork = db
+    .prepare(
+      `SELECT m.recipient, m.action, m.params,
+              m.created_at, m.completed_at, r.created_at AS result_created_at
+       FROM relay_messages m
+       LEFT JOIN relay_results r ON r.message_id = m.id
+       WHERE m.owner_id = ?
+         AND (m.created_at >= ? OR m.completed_at >= ? OR r.created_at >= ?)`,
+    )
+    .all(ownerId, cutoffIso, cutoffIso, cutoffIso) as Array<{
+    recipient: string;
+    action: string;
+    params: string | null;
+    created_at: string;
+    completed_at: string | null;
+    result_created_at: string | null;
+  }>;
+  return new Set(
+    recentWork
+      .filter((message) => !isStandbyMessage(message.action, message.params))
+      .map((message) => message.recipient.toLowerCase()),
+  );
+}
+
+/** Compute live per-Muse activity and receiving target names from running managers and relay messages. */
+function computeMuseActivity(args: {
+  ownerId: string;
+  runningManagers: CinemaManagerProgressRow[];
+  recentMsgs: RecentRelayMessageRow[];
+  museNameByRecipient: Map<string, string>;
+  nowMs: number;
+}): {
+  museActivity: Map<string, MemberChatActivity>;
+  receivingTargets: string[];
+  activeJobsCount: Map<string, number>;
+} {
+  const { ownerId, runningManagers, recentMsgs, museNameByRecipient, nowMs } = args;
+  const museActivity = new Map<string, MemberChatActivity>();
+  const activeJobsCount = new Map<string, number>();
+  const seenJobIdsByMuse = new Map<string, Set<string>>();
+  const setMuseActivity = (recipientLower: string, next: MemberChatActivity) => {
+    if (!museActivity.has(recipientLower)) {
+      museActivity.set(recipientLower, next);
+    }
+  };
+  const recordActiveJob = (recipientLower: string, jobId: string | undefined) => {
+    if (!recipientLower) return;
+    let seen = seenJobIdsByMuse.get(recipientLower);
+    if (!seen) {
+      seen = new Set<string>();
+      seenJobIdsByMuse.set(recipientLower, seen);
+    }
+    if (jobId) {
+      if (seen.has(jobId)) return;
+      seen.add(jobId);
+    }
+    activeJobsCount.set(recipientLower, (activeJobsCount.get(recipientLower) ?? 0) + 1);
+  };
+
+  // 1. Inspect running CinemaManager active jobs & pending QA
+  const findJobMessage = db.prepare(
+    `SELECT m.action, m.params, m.status, m.created_at, m.expires_at_unix,
+            m.claim_expires_at, r.status AS result_status
+     FROM relay_messages m
+     LEFT JOIN relay_results r ON r.message_id = m.id
+     WHERE m.id = ? AND m.owner_id = ?`,
+  );
+
+  for (const manager of runningManagers) {
+    if (!manager.progress_json) continue;
+    try {
+      const progress = JSON.parse(manager.progress_json) as {
+        jobs?: Record<string, { id?: string; recipient?: string; prompt?: string; startedAt?: number }>;
+        pendingQa?: Record<string, { id?: string; recipient?: string; prompt?: string }>;
+      };
+      if (progress.jobs && typeof progress.jobs === "object") {
+        for (const job of Object.values(progress.jobs)) {
+          const rec = typeof job.recipient === "string" ? job.recipient.trim().toLowerCase() : "";
+          if (!rec) continue;
+          const message = findJobMessage.get(job.id ?? "", ownerId) as
+            | (Parameters<typeof hasActiveLease>[0] & { action: string; params: string | null })
+            | undefined;
+          if (!message || isStandbyMessage(message.action, message.params) || !hasActiveLease(message, nowMs)) continue;
+          const jobId = typeof job.id === "string" && job.id.trim() ? job.id.trim() : undefined;
+          recordActiveJob(rec, jobId);
+          const ageMs = typeof job.startedAt === "number" ? nowMs - job.startedAt : 999_999;
+          const isBrandNew = ageMs >= 0 && ageMs < 6_000;
+          const snippet = cleanBubbleText(String(job.prompt || "Xử lý tác vụ"));
+          setMuseActivity(rec, {
+            liveStatus: isBrandNew ? "receiving" : "working",
+            bubbleText: isBrandNew ? `📩 Nhận việc: ${snippet}` : `💻 ${snippet}`,
+            bubbleKind: isBrandNew ? "receive" : "work",
+            eventId: job.id ? `job-${job.id}` : null,
+          });
+        }
+      }
+      if (progress.pendingQa && typeof progress.pendingQa === "object") {
+        for (const qa of Object.values(progress.pendingQa)) {
+          const rec = typeof qa.recipient === "string" ? qa.recipient.trim().toLowerCase() : "";
+          if (!rec) continue;
+          const qaId = typeof qa.id === "string" && qa.id.trim() ? qa.id.trim() : undefined;
+          recordActiveJob(rec, qaId);
+          setMuseActivity(rec, {
+            liveStatus: "presenting",
+            bubbleText: "✅ Trình kết quả chờ duyệt",
+            bubbleKind: "present",
+            eventId: qa.id ? `qa-${qa.id}` : null,
+          });
+        }
+      }
+    } catch {
+      // ignore malformed progress_json
+    }
+  }
+
+  // 2. Inspect recent non-standby relay_messages
+  // Priority: processing > pending > recent done > recent failed
+  const receivingTargets: string[] = [];
+  for (const msg of recentMsgs) {
+    const rec = msg.recipient.trim().toLowerCase();
+    if (!isStandbyMessage(msg.action, msg.params) && msg.status === "processing" && hasActiveLease(msg, nowMs)) {
+      recordActiveJob(rec, msg.id);
+      const snippet = extractPromptSnippet(msg.params) || `Đang xử lý (${msg.action})`;
+      setMuseActivity(rec, {
+        liveStatus: "working",
+        bubbleText: `💻 ${snippet}`,
+        bubbleKind: "work",
+        eventId: `msg-${msg.id}`,
+      });
+    }
+  }
+  for (const msg of recentMsgs) {
+    const rec = msg.recipient.trim().toLowerCase();
+    if (!isStandbyMessage(msg.action, msg.params) && msg.status === "pending" && hasActiveLease(msg, nowMs)) {
+      recordActiveJob(rec, msg.id);
+      const snippet = extractPromptSnippet(msg.params) || "Việc mới";
+      const mName = museNameByRecipient.get(rec);
+      if (mName && !receivingTargets.includes(mName)) receivingTargets.push(mName);
+      setMuseActivity(rec, {
+        liveStatus: "receiving",
+        bubbleText: `📩 Nhận việc: ${snippet}`,
+        bubbleKind: "receive",
+        eventId: `msg-${msg.id}`,
+      });
+    }
+  }
+  for (const msg of recentMsgs) {
+    if (isStandbyMessage(msg.action, msg.params)) continue;
+    const rec = msg.recipient.trim().toLowerCase();
+    const resMs = msg.result_created_at
+      ? Date.parse(msg.result_created_at)
+      : Date.parse(msg.created_at);
+    if (!Number.isFinite(resMs) || nowMs - resMs > RECENT_RESULT_WINDOW_MS) continue;
+    if (msg.status === "done") {
+      const parsedRes = parseLinkedResult(
+        msg.result_status
+          ? { status: msg.result_status, output: msg.result_output, error: msg.result_error }
+          : undefined,
+        ownerId,
+      );
+      const replySnippet =
+        parsedRes.linked_result?.output?.text ||
+        parsedRes.linked_result?.output?.notes ||
+        (parsedRes.result_files.length > 0
+          ? `Xong ${parsedRes.result_files.length} tệp`
+          : "Hoàn thành!");
+      setMuseActivity(rec, {
+        liveStatus: "presenting",
+        bubbleText: `✅ ${replySnippet}`,
+        bubbleKind: "present",
+        eventId: `done-${msg.id}`,
+      });
+    } else if (msg.status === "failed") {
+      const errSnippet = msg.result_error || "Thất bại";
+      setMuseActivity(rec, {
+        liveStatus: "error",
+        bubbleText: `⚠️ ${errSnippet}`,
+        bubbleKind: "error",
+        eventId: `err-${msg.id}`,
+      });
+    }
+  }
+
+  return { museActivity, receivingTargets, activeJobsCount };
+}
+
+/** Compute Director live activity and active agent name from recent OpenAI messages and assignments. */
+function computeDirectorActivity(
+  oaiMsgs: OpenAIMessageSummaryRow[],
+  receivingTargets: string[],
+  nowMs: number,
+): { activity: MemberChatActivity; agentName: string | null } {
+  let activity: MemberChatActivity = {
+    bubbleText: null,
+    bubbleKind: null,
+    eventId: null,
+  };
+  let agentName: string | null = null;
+
+  const pendingAgent = oaiMsgs.find((m) => m.role === "agent" && m.status === "pending");
+  const latestAgent = oaiMsgs.find((m) => m.role === "agent" && m.status === "done");
+  const latestOwner = oaiMsgs.find((m) => m.role === "owner");
+
+  if (pendingAgent) {
+    agentName = pendingAgent.agent_name;
+    activity = {
+      liveStatus: "thinking",
+      bubbleText: "🤔 Đang soạn lệnh...",
+      bubbleKind: "chat",
+      eventId: `oai-pending-${pendingAgent.id}`,
+    };
+  } else if (latestAgent) {
+    const ageMs = nowMs - Date.parse(latestAgent.created_at);
+    if (Number.isFinite(ageMs) && ageMs <= RECENT_CHAT_WINDOW_MS) {
+      const isAssignment =
+        receivingTargets.length > 0 ||
+        /@\S+|giao việc|→/i.test(latestAgent.content);
+      const snippet = cleanBubbleText(latestAgent.content);
+      agentName = latestAgent.agent_name;
+      activity = {
+        liveStatus: isAssignment ? "assigning" : "speaking",
+        bubbleText: isAssignment ? `📋 ${snippet}` : `💬 ${snippet}`,
+        bubbleKind: isAssignment ? "assign" : "chat",
+        eventId: `oai-${latestAgent.id}`,
+      };
+    }
+  }
+
+  if (!activity.liveStatus && receivingTargets.length > 0) {
+    agentName = latestAgent?.agent_name ?? "Director";
+    activity = {
+      liveStatus: "assigning",
+      bubbleText: `📋 Giao việc → ${cleanBubbleText(receivingTargets.join(", "))}`,
+      bubbleKind: "assign",
+      eventId: `assign-${receivingTargets.join(",")}`,
+    };
+  } else if (!activity.liveStatus && latestOwner) {
+    const ownerAge = nowMs - Date.parse(latestOwner.created_at);
+    if (Number.isFinite(ownerAge) && ownerAge <= 10_000 && /@\S+/.test(latestOwner.content)) {
+      agentName = latestAgent?.agent_name ?? "Director";
+      activity = {
+        liveStatus: "assigning",
+        bubbleText: `📋 ${cleanBubbleText(latestOwner.content)}`,
+        bubbleKind: "assign",
+        eventId: `owner-assign-${latestOwner.id}`,
+      };
+    }
+  }
+
+  return { activity, agentName };
+}
+
+function computeActivityState(liveStatus: LiveStatus): ActivityState {
+  if (liveStatus === "working") return "working";
+  if (liveStatus === "receiving") return "receiving";
+  if (liveStatus === "presenting") return "presenting";
+  if (liveStatus === "sleeping") return "offline";
+  return "idle";
+}
+
+/** Enrich a Muse member with live connection, sleep, task, and relay activity state. */
+function enrichMusePresence(args: {
+  muse: MuseInfoRow | undefined;
+  recipientRef: string;
+  museActivity: Map<string, MemberChatActivity>;
+  activeJobsCount?: number;
+  awakeRecipients: Set<string>;
+  nowMs: number;
+  memberTasks?: OfficeTaskRow[];
+  briefingActive?: boolean;
+}) {
+  const {
+    muse,
+    recipientRef,
+    museActivity,
+    activeJobsCount = 0,
+    awakeRecipients,
+    nowMs,
+    memberTasks = [],
+    briefingActive = false,
+  } = args;
+  const recipientKey = (muse?.recipient || recipientRef || "").toLowerCase();
+  const connection_state: ConnectionState = computeConnectionState(muse, nowMs);
+  const muse_online = connection_state !== "offline";
+  const setup_done = Boolean(muse?.setup_done);
+  const last_claim_at = muse?.last_claim_at ?? null;
+  const presentingTask = memberTasks.find((t) => t.status === "needs_approval");
+  const workingTask = memberTasks.find((t) => t.status === "working");
+  const activeTaskCount = memberTasks.filter(
+    (t) => t.status === "working" || t.status === "needs_approval",
+  ).length;
+  const active_jobs_count = Math.max(0, activeJobsCount, activeTaskCount);
+  const chatAct = museActivity.get(recipientKey);
+
+  let live_status: LiveStatus;
+  let bubble_text: string | null = chatAct?.bubbleText ?? null;
+  let bubble_kind: BubbleKind | null = chatAct?.bubbleKind ?? null;
+  let event_id: string | null = chatAct?.eventId ?? null;
+
+  if (chatAct?.liveStatus) {
+    live_status = chatAct.liveStatus;
+  } else if (presentingTask) {
+    live_status = "presenting";
+    bubble_text = bubble_text ?? `✅ ${cleanBubbleText(presentingTask.title)}`;
+    bubble_kind = bubble_kind ?? "present";
+    event_id = event_id ?? `task-pres-${presentingTask.id}`;
+  } else if (workingTask) {
+    live_status = "working";
+    bubble_text = bubble_text ?? `💻 ${cleanBubbleText(workingTask.title)}`;
+    bubble_kind = bubble_kind ?? "work";
+    event_id = event_id ?? `task-work-${workingTask.id}`;
+  } else if (briefingActive) {
+    live_status = "briefing";
+  } else if (connection_state === "offline" || !awakeRecipients.has(recipientKey)) {
+    live_status = "sleeping";
+  } else {
+    live_status = "idle_awake";
+  }
+
+  return {
+    connection_state,
+    muse_online,
+    setup_done,
+    last_claim_at,
+    live_status,
+    activity_state: computeActivityState(live_status),
+    active_jobs_count,
+    bubble_text,
+    bubble_kind,
+    event_id,
+  };
+}
+
+/** Build fleet-wide Director summary when recent/pending OpenAI or dispatch activity exists. */
+function buildFleetDirector(
+  ownerId: string,
+  receivingTargets: string[],
+  nowMs: number,
+) {
+  const oaiMsgs = db
+    .prepare(
+      `SELECT id, role, agent_name, content, status, created_at
+       FROM relay_openai_messages
+       WHERE owner_id = ?
+       ORDER BY created_at DESC
+       LIMIT 8`,
+    )
+    .all(ownerId) as OpenAIMessageSummaryRow[];
+
+  const { activity, agentName } = computeDirectorActivity(oaiMsgs, receivingTargets, nowMs);
+  if (!activity.liveStatus || !agentName) {
+    return null;
+  }
+
+  return {
+    id: "__fleet_director__",
+    project_id: "fleet",
+    owner_id: ownerId,
+    member_kind: "openai" as const,
+    member_ref: toHandle(agentName),
+    display_name: agentName,
+    agent_name: agentName,
+    login_handle: toHandle(agentName),
+    role_label: "Director",
+    zone_id: "meeting",
+    avatar_color: "#f59e0b",
+    desk_slot: 0,
+    bunk_slot: 0,
+    mood_state: "neutral",
+    mood_until: null,
+    is_active: true,
+    created_at: new Date(nowMs).toISOString(),
+    connection_state: "live" as ConnectionState,
+    muse_online: true,
+    setup_done: true,
+    last_claim_at: null,
+    live_status: activity.liveStatus,
+    activity_state: computeActivityState(activity.liveStatus),
+    bubble_text: activity.bubbleText,
+    bubble_kind: activity.bubbleKind,
+    event_id: activity.eventId,
+  };
+}
+
 function loadCompanionChatAndActivity(
   projectId: string,
   ownerId: string,
@@ -562,67 +1193,18 @@ function loadCompanionChatAndActivity(
     }
   }
 
-  const museActivity = new Map<string, MemberChatActivity>();
-  const setMuseActivity = (recipientLower: string, next: MemberChatActivity) => {
-    if (!museActivity.has(recipientLower)) {
-      museActivity.set(recipientLower, next);
-    }
-  };
+  const runningManagers: CinemaManagerProgressRow[] =
+    manager?.status === "running" && manager.progress_json
+      ? [{ progress_json: manager.progress_json }]
+      : [];
 
-  // 1. Inspect CinemaManager active jobs & pending QA (if any)
-  if (manager?.status === "running" && manager.progress_json) {
-    try {
-      const progress = JSON.parse(manager.progress_json) as {
-        jobs?: Record<string, { id?: string; recipient?: string; prompt?: string; startedAt?: number }>;
-        pendingQa?: Record<string, { id?: string; recipient?: string; prompt?: string }>;
-      };
-      if (progress.jobs && typeof progress.jobs === "object") {
-        for (const job of Object.values(progress.jobs)) {
-          const rec = typeof job.recipient === "string" ? job.recipient.trim().toLowerCase() : "";
-          if (!rec) continue;
-          const message = db.prepare(`SELECT m.status, m.created_at, m.expires_at_unix,
-            m.claim_expires_at, r.status AS result_status
-            FROM relay_messages m LEFT JOIN relay_results r ON r.message_id = m.id
-            WHERE m.id = ? AND m.owner_id = ?`).get(job.id ?? "", ownerId) as
-            Parameters<typeof hasActiveLease>[0] | undefined;
-          if (!message || !hasActiveLease(message, nowMs)) continue;
-          const ageMs = typeof job.startedAt === "number" ? nowMs - job.startedAt : 999_999;
-          const isBrandNew = ageMs >= 0 && ageMs < 6_000;
-          const snippet = cleanBubbleText(String(job.prompt || "Xử lý tác vụ"));
-          setMuseActivity(rec, {
-            liveStatus: isBrandNew ? "receiving" : "working",
-            bubbleText: isBrandNew ? `📩 Nhận việc: ${snippet}` : `💻 ${snippet}`,
-            bubbleKind: isBrandNew ? "receive" : "work",
-            eventId: job.id ? `job-${job.id}` : null,
-          });
-        }
-      }
-      if (progress.pendingQa && typeof progress.pendingQa === "object") {
-        for (const qa of Object.values(progress.pendingQa)) {
-          const rec = typeof qa.recipient === "string" ? qa.recipient.trim().toLowerCase() : "";
-          if (!rec) continue;
-          setMuseActivity(rec, {
-            liveStatus: "presenting",
-            bubbleText: "✅ Trình kết quả chờ duyệt",
-            bubbleKind: "present",
-            eventId: qa.id ? `qa-${qa.id}` : null,
-          });
-        }
-      }
-    } catch {
-      // ignore malformed progress_json
-    }
-  }
-
-  // 2. Inspect companion chat relay_messages (group posts + thread_id messages)
-  const receivingTargets: string[] = [];
+  let recentMsgs: RecentRelayMessageRow[] = [];
   if (conversationId || groupId) {
     const threadNeedle = conversationId ? `%"thread_id":"${conversationId}"%` : "__never__";
-    const recentMsgs = db
+    recentMsgs = db
       .prepare(
         `SELECT m.id, m.recipient, m.action, m.params, m.status, m.created_at,
                 m.expires_at_unix, m.claim_expires_at,
-                gp.from_kind, gp.from_name,
                 r.status AS result_status, r.output AS result_output, r.error AS result_error, r.created_at AS result_created_at
          FROM relay_messages m
          LEFT JOIN relay_group_posts gp ON gp.message_id = m.id
@@ -635,90 +1217,18 @@ function loadCompanionChatAndActivity(
          ORDER BY m.created_at DESC
          LIMIT 50`,
       )
-      .all(ownerId, groupId, groupId, threadNeedle) as Array<{
-      id: string;
-      recipient: string;
-      action: string;
-      params: string | null;
-      status: string;
-      created_at: string;
-      expires_at_unix: number;
-      claim_expires_at: string | null;
-      from_kind: string | null;
-      from_name: string | null;
-      result_status: string | null;
-      result_output: string | null;
-      result_error: string | null;
-      result_created_at: string | null;
-    }>;
-
-    // Priority: processing > pending > recent done > recent failed
-    for (const msg of recentMsgs) {
-      const rec = msg.recipient.trim().toLowerCase();
-      if (!isStandbyMessage(msg.action, msg.params) && msg.status === "processing" && hasActiveLease(msg, nowMs)) {
-        const snippet = extractPromptSnippet(msg.params) || `Đang xử lý (${msg.action})`;
-        setMuseActivity(rec, {
-          liveStatus: "working",
-          bubbleText: `💻 ${snippet}`,
-          bubbleKind: "work",
-          eventId: `msg-${msg.id}`,
-        });
-      }
-    }
-    for (const msg of recentMsgs) {
-      const rec = msg.recipient.trim().toLowerCase();
-      if (!isStandbyMessage(msg.action, msg.params) && msg.status === "pending" && hasActiveLease(msg, nowMs)) {
-        const snippet = extractPromptSnippet(msg.params) || "Việc mới";
-        const mName = museNameByRecipient.get(rec);
-        if (mName) receivingTargets.push(mName);
-        setMuseActivity(rec, {
-          liveStatus: "receiving",
-          bubbleText: `📩 Nhận việc: ${snippet}`,
-          bubbleKind: "receive",
-          eventId: `msg-${msg.id}`,
-        });
-      }
-    }
-    for (const msg of recentMsgs) {
-      if (isStandbyMessage(msg.action, msg.params)) continue;
-      const rec = msg.recipient.trim().toLowerCase();
-      const resMs = msg.result_created_at
-        ? Date.parse(msg.result_created_at)
-        : Date.parse(msg.created_at);
-      if (!Number.isFinite(resMs) || nowMs - resMs > RECENT_RESULT_WINDOW_MS) continue;
-      if (msg.status === "done") {
-        const parsedRes = parseLinkedResult(
-          msg.result_status
-            ? { status: msg.result_status, output: msg.result_output, error: msg.result_error }
-            : undefined,
-          ownerId,
-        );
-        const replySnippet = (
-          parsedRes.linked_result?.output?.text ||
-            parsedRes.linked_result?.output?.notes ||
-            (parsedRes.result_files.length > 0
-              ? `Xong ${parsedRes.result_files.length} tệp`
-              : "Hoàn thành!")
-        );
-        setMuseActivity(rec, {
-          liveStatus: "presenting",
-          bubbleText: `✅ ${replySnippet}`,
-          bubbleKind: "present",
-          eventId: `done-${msg.id}`,
-        });
-      } else if (msg.status === "failed") {
-        const errSnippet = msg.result_error || "Thất bại";
-        setMuseActivity(rec, {
-          liveStatus: "error",
-          bubbleText: `⚠️ ${errSnippet}`,
-          bubbleKind: "error",
-          eventId: `err-${msg.id}`,
-        });
-      }
-    }
+      .all(ownerId, groupId, groupId, threadNeedle) as RecentRelayMessageRow[];
   }
 
-  // 3. Inspect Director (OpenAI) messages in the companion conversation
+  const { museActivity, receivingTargets, activeJobsCount } = computeMuseActivity({
+    ownerId,
+    runningManagers,
+    recentMsgs,
+    museNameByRecipient,
+    nowMs,
+  });
+
+  // Inspect Director (OpenAI) messages in the companion conversation
   let directorActivity: MemberChatActivity = {
     bubbleText: null,
     bubbleKind: null,
@@ -734,71 +1244,127 @@ function loadCompanionChatAndActivity(
          ORDER BY created_at DESC
          LIMIT 8`,
       )
-      .all(conversationId, ownerId) as Array<{
-      id: string;
-      role: string;
-      agent_name: string;
-      content: string;
-      status: string;
-      created_at: string;
-    }>;
-
-    const pendingAgent = oaiMsgs.find((m) => m.role === "agent" && m.status === "pending");
-    const latestAgent = oaiMsgs.find((m) => m.role === "agent" && m.status === "done");
-    const latestOwner = oaiMsgs.find((m) => m.role === "owner");
-
-    if (pendingAgent) {
-      directorActivity = {
-        liveStatus: "thinking",
-        bubbleText: "🤔 Đang soạn lệnh...",
-        bubbleKind: "chat",
-        eventId: `oai-pending-${pendingAgent.id}`,
-      };
-    } else if (latestAgent) {
-      const ageMs = nowMs - Date.parse(latestAgent.created_at);
-      if (Number.isFinite(ageMs) && ageMs <= RECENT_CHAT_WINDOW_MS) {
-        const isAssignment =
-          receivingTargets.length > 0 ||
-          /@\S+|giao việc|→/i.test(latestAgent.content);
-        const snippet = cleanBubbleText(latestAgent.content);
-        directorActivity = {
-          liveStatus: isAssignment ? "assigning" : "speaking",
-          bubbleText: isAssignment ? `📋 ${snippet}` : `💬 ${snippet}`,
-          bubbleKind: isAssignment ? "assign" : "chat",
-          eventId: `oai-${latestAgent.id}`,
-        };
-      }
-    }
-
-    if (!directorActivity.liveStatus && receivingTargets.length > 0) {
-      directorActivity = {
-        liveStatus: "assigning",
-        bubbleText: `📋 Giao việc → ${cleanBubbleText(receivingTargets.join(", "))}`,
-        bubbleKind: "assign",
-        eventId: `assign-${receivingTargets.join(",")}`,
-      };
-    } else if (!directorActivity.liveStatus && latestOwner) {
-      const ownerAge = nowMs - Date.parse(latestOwner.created_at);
-      if (Number.isFinite(ownerAge) && ownerAge <= 10_000 && /@\S+/.test(latestOwner.content)) {
-        directorActivity = {
-          liveStatus: "assigning",
-          bubbleText: `📋 ${cleanBubbleText(latestOwner.content)}`,
-          bubbleKind: "assign",
-          eventId: `owner-assign-${latestOwner.id}`,
-        };
-      }
-    }
+      .all(conversationId, ownerId) as OpenAIMessageSummaryRow[];
+    directorActivity = computeDirectorActivity(oaiMsgs, receivingTargets, nowMs).activity;
   }
 
   return {
     conversation,
     chatProject,
     museActivity,
+    activeJobsCount,
     directorActivity,
   };
 }
 
 export function registerOfficeRoutes(app: Express): void {
+  app.get("/api/office/fleet", requireOwnerAuth, (req: Request, res: Response) => {
+    const auth = getOwnerAuth(req);
+    if (!auth) {
+      res.status(401).json({ error: "unauthorized" });
+      return;
+    }
+
+    const nowMs = Date.now();
+    const { muses, museNameByRecipient } = loadOwnerMuses(auth.userId);
+    const awakeRecipients = computeAwakeRecipients(auth.userId, nowMs);
+
+    const runningManagers = db
+      .prepare(
+        `SELECT progress_json
+         FROM relay_cinema_managers
+         WHERE owner_id = ? AND status = 'running'`,
+      )
+      .all(auth.userId) as CinemaManagerProgressRow[];
+
+    const recentMsgs = db
+      .prepare(
+        `SELECT m.id, m.recipient, m.action, m.params, m.status, m.created_at,
+                m.expires_at_unix, m.claim_expires_at,
+                r.status AS result_status, r.output AS result_output, r.error AS result_error, r.created_at AS result_created_at
+         FROM relay_messages m
+         LEFT JOIN relay_results r ON r.message_id = m.id
+         WHERE m.owner_id = ?
+         ORDER BY m.created_at DESC
+         LIMIT 100`,
+      )
+      .all(auth.userId) as RecentRelayMessageRow[];
+
+    const { museActivity, receivingTargets, activeJobsCount } = computeMuseActivity({
+      ownerId: auth.userId,
+      runningManagers,
+      recentMsgs,
+      museNameByRecipient,
+      nowMs,
+    });
+
+    const director = buildFleetDirector(auth.userId, receivingTargets, nowMs);
+
+    const enrichedMembers = muses.map((muse, idx) => ({
+      id: muse.id,
+      project_id: "fleet",
+      owner_id: auth.userId,
+      member_kind: "muse" as const,
+      member_ref: muse.recipient.toLowerCase(),
+      display_name: muse.name,
+      login_handle: toHandle(muse.name),
+      role_label: "Specialist",
+      zone_id: "workroom",
+      avatar_color: AVATAR_PALETTE[idx % AVATAR_PALETTE.length]!,
+      desk_slot: idx,
+      bunk_slot: idx,
+      mood_state: "neutral",
+      mood_until: null,
+      is_active: true,
+      created_at: muse.created_at,
+      ...enrichMusePresence({
+        muse,
+        recipientRef: muse.recipient,
+        museActivity,
+        activeJobsCount: activeJobsCount.get(muse.recipient.toLowerCase()) ?? 0,
+        awakeRecipients,
+        nowMs,
+      }),
+    }));
+
+    const projects = db
+      .prepare(
+        `SELECT id, name
+         FROM relay_tool_projects
+         WHERE owner_id = ? AND COALESCE(status, 'active') != 'done'
+         ORDER BY created_at ASC`,
+      )
+      .all(auth.userId) as Array<{ id: string; name: string }>;
+
+    const activeProjectIds = new Set(projects.map((p) => p.id));
+    const recentApprovals = getRecentOfficeApprovals(auth.userId, nowMs).filter(
+      (ev) => !ev.project_id || activeProjectIds.has(ev.project_id),
+    );
+
+    res.json({
+      room: {
+        project_id: "fleet",
+        owner_id: auth.userId,
+        room_title: "Agent Office 3D",
+        conversation_id: null,
+        briefing_active: false,
+        sound_enabled: true,
+        approved_docs_count: 0,
+        zones: DEFAULT_OFFICE_ZONES,
+        updated_at: new Date(nowMs).toISOString(),
+      },
+      projects,
+      recentApprovals,
+      director,
+      members: enrichedMembers,
+      tasks: [],
+      pendingApprovals: [],
+      approvedDocsCount: 0,
+      conversation: null,
+      chatProject: null,
+    });
+  });
+
   app.get("/api/office/rooms/:projectId", requireOwnerAuth, (req: Request, res: Response) => {
     const auth = getOwnerAuth(req);
     if (!auth) {
@@ -827,18 +1393,7 @@ export function registerOfficeRoutes(app: Express): void {
       )
       .all(projectId, auth.userId) as OfficeMemberRow[];
 
-    const muses = db
-      .prepare(
-        "SELECT id, recipient, name, last_claim_at, setup_done FROM relay_muses WHERE owner_id = ?",
-      )
-      .all(auth.userId) as MuseInfoRow[];
-    const museMap = new Map<string, MuseInfoRow>();
-    const museNameByRecipient = new Map<string, string>();
-    for (const m of muses) {
-      museMap.set(m.recipient.toLowerCase(), m);
-      museMap.set(m.id.toLowerCase(), m);
-      museNameByRecipient.set(m.recipient.toLowerCase(), m.name);
-    }
+    const { museMap, museNameByRecipient } = loadOwnerMuses(auth.userId);
 
     const tasks = db
       .prepare(
@@ -865,42 +1420,36 @@ export function registerOfficeRoutes(app: Express): void {
       museNameByRecipient,
       nowMs,
     );
-    // Polling proves connectivity, not work. Only task/message activity resets sleep.
-    const recentWork = db.prepare(`SELECT m.recipient, m.action, m.params,
-        m.created_at, m.completed_at, r.created_at AS result_created_at
-      FROM relay_messages m LEFT JOIN relay_results r ON r.message_id = m.id
-      WHERE m.owner_id = ? AND
-        (m.created_at >= ? OR m.completed_at >= ? OR r.created_at >= ?)`)
-      .all(auth.userId, new Date(nowMs - IDLE_SLEEP_AFTER_MS).toISOString(),
-        new Date(nowMs - IDLE_SLEEP_AFTER_MS).toISOString(),
-        new Date(nowMs - IDLE_SLEEP_AFTER_MS).toISOString()) as Array<{
-          recipient: string; action: string; params: string | null;
-          created_at: string; completed_at: string | null; result_created_at: string | null;
-        }>;
-    const awakeRecipients = new Set(recentWork
-      .filter((message) => !isStandbyMessage(message.action, message.params))
-      .map((message) => message.recipient.toLowerCase()));
+    const awakeRecipients = computeAwakeRecipients(auth.userId, nowMs);
 
     const enrichedMembers = members.map((m) => {
       const moodActive =
         m.mood_until && Date.parse(m.mood_until) > nowMs ? m.mood_state : "neutral";
-      const muse =
-        m.member_kind === "muse" && m.member_ref
-          ? museMap.get(m.member_ref.toLowerCase())
-          : undefined;
-      const connection_state: ConnectionState =
-        m.member_kind === "muse" ? computeConnectionState(muse, nowMs) : "live";
-      const muse_online = m.member_kind === "muse" ? connection_state !== "offline" : true;
-      const setup_done = Boolean(muse?.setup_done);
-      const last_claim_at = muse?.last_claim_at ?? null;
       const memberTasks = taskStatusesByMember.get(m.id) ?? [];
+
+      if (m.member_kind === "muse") {
+        const muse = m.member_ref ? museMap.get(m.member_ref.toLowerCase()) : undefined;
+        const recipientKey = (muse?.recipient || m.member_ref || "").toLowerCase();
+        return {
+          ...m,
+          is_active: Boolean(m.is_active),
+          mood_state: moodActive,
+          ...enrichMusePresence({
+            muse,
+            recipientRef: m.member_ref,
+            museActivity: companion.museActivity,
+            activeJobsCount: companion.activeJobsCount.get(recipientKey) ?? 0,
+            awakeRecipients,
+            nowMs,
+            memberTasks,
+            briefingActive: Boolean(room.briefing_active),
+          }),
+        };
+      }
+
       const presentingTask = memberTasks.find((t) => t.status === "needs_approval");
       const workingTask = memberTasks.find((t) => t.status === "working");
-
-      const chatAct =
-        m.member_kind === "openai"
-          ? companion.directorActivity
-          : companion.museActivity.get((muse?.recipient || m.member_ref || "").toLowerCase());
+      const chatAct = m.member_kind === "openai" ? companion.directorActivity : undefined;
 
       let live_status: LiveStatus;
       let bubble_text: string | null = chatAct?.bubbleText ?? null;
@@ -910,8 +1459,6 @@ export function registerOfficeRoutes(app: Express): void {
       if (m.member_kind === "openai") {
         live_status =
           chatAct?.liveStatus ?? (room.briefing_active ? "briefing" : "idle_awake");
-      } else if (chatAct?.liveStatus) {
-        live_status = chatAct.liveStatus;
       } else if (presentingTask) {
         live_status = "presenting";
         bubble_text = bubble_text ?? `✅ ${cleanBubbleText(presentingTask.title)}`;
@@ -924,36 +1471,20 @@ export function registerOfficeRoutes(app: Express): void {
         event_id = event_id ?? `task-work-${workingTask.id}`;
       } else if (room.briefing_active) {
         live_status = "briefing";
-      } else if (connection_state === "offline") {
-        live_status = "sleeping";
-      } else if (m.member_kind === "muse" &&
-        !awakeRecipients.has((muse?.recipient || m.member_ref).toLowerCase())) {
-        live_status = "sleeping";
       } else {
         live_status = "idle_awake";
       }
-
-      const activity_state: ActivityState =
-        live_status === "working"
-          ? "working"
-          : live_status === "receiving"
-            ? "receiving"
-            : live_status === "presenting"
-              ? "presenting"
-              : live_status === "sleeping"
-                ? "offline"
-                : "idle";
 
       return {
         ...m,
         is_active: Boolean(m.is_active),
         mood_state: moodActive,
-        connection_state,
-        muse_online,
-        setup_done,
-        last_claim_at,
+        connection_state: "live" as ConnectionState,
+        muse_online: true,
+        setup_done: false,
+        last_claim_at: null,
         live_status,
-        activity_state,
+        activity_state: computeActivityState(live_status),
         bubble_text,
         bubble_kind,
         event_id,

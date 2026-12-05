@@ -41,6 +41,7 @@ import {
   TOPOLOGY_LEAK_RE,
   type StudioHistoryEntry,
 } from "./studioWorkspace.js";
+import { recordOfficeApprovalsFromStateDiff } from "./office.js";
 
 type Obj = Record<string, any>;
 type SceneNodeType = "startFrame" | "endFrame" | "video";
@@ -1076,6 +1077,20 @@ function applyTargetWinner(
   return true;
 }
 
+function safeRecordOfficeApprovals(
+  ownerId: string,
+  projectId: string,
+  projectName: string,
+  prevStateRaw: unknown,
+  nextStateRaw: unknown,
+): void {
+  try {
+    recordOfficeApprovalsFromStateDiff(ownerId, projectId, projectName, prevStateRaw, nextStateRaw);
+  } catch {
+    // Never fail production if office approval tracking fails
+  }
+}
+
 function applyTargetError(
   state: Obj,
   target: { targetType: "asset"; assetIndex: number } | { targetType: "scene"; scene: number; node: SceneNodeType },
@@ -1411,15 +1426,20 @@ async function processQaJob(
     const cancelledJobIds: string[] = [];
     const qaHistoryEntries: StudioHistoryEntry[] = [];
     let stateModified = false;
+    let prevStateJsonForApproval: string | null = null;
+    let nextStateJsonForApproval: string | null = null;
+    let projectNameForApproval = "";
 
     db.transaction(() => {
       const freshMgr = cinemaManagerInfo(projectId);
       if (!freshMgr || freshMgr.status !== "running") return;
       const freshTool = db
-        .prepare("SELECT state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
-        .get(projectId, ownerId) as Obj | undefined;
+        .prepare("SELECT name, state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+        .get(projectId, ownerId) as { name?: string; state_json: string } | undefined;
       if (!freshTool) return;
 
+      prevStateJsonForApproval = freshTool.state_json;
+      projectNameForApproval = typeof freshTool.name === "string" ? freshTool.name : "";
       const freshState = JSON.parse(freshTool.state_json) as Obj;
       const freshProgress = parseProgress(freshMgr.progress_json);
       if (freshProgress.epoch !== expectedEpoch) return;
@@ -1566,9 +1586,10 @@ async function processQaJob(
       }
 
       if (stateModified) {
+        nextStateJsonForApproval = JSON.stringify(freshState);
         db.prepare(
           "UPDATE relay_tool_projects SET state_json = ?, state_revision = state_revision + 1, updated_at = ? WHERE id = ? AND owner_id = ?",
-        ).run(JSON.stringify(freshState), nowIso, projectId, ownerId);
+        ).run(nextStateJsonForApproval, nowIso, projectId, ownerId);
       }
 
       save(freshMgr, freshProgress);
@@ -1583,6 +1604,15 @@ async function processQaJob(
       );
     }
     if (stateModified) {
+      if (prevStateJsonForApproval !== null && nextStateJsonForApproval !== null) {
+        safeRecordOfficeApprovals(
+          ownerId,
+          projectId,
+          projectNameForApproval,
+          prevStateJsonForApproval,
+          nextStateJsonForApproval,
+        );
+      }
       relayEvents.emitToolProjectUpdated(projectId);
     }
   } catch (error) {
@@ -2892,6 +2922,9 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
     let progressEpoch = 0;
     let postTxError: Error | null = null;
     let shouldEmitProjectUpdate = false;
+    let prevStateJsonForApproval: string | null = null;
+    let nextStateJsonForApproval: string | null = null;
+    let projectNameForApproval = typeof initialTool.name === "string" ? initialTool.name : "";
 
     db.transaction(() => {
       const freshMgr = cinemaManagerInfo(m.project_id);
@@ -2901,6 +2934,8 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
         .get(m.project_id, m.owner_id) as Obj | undefined;
       if (!tool) return;
 
+      prevStateJsonForApproval = typeof tool.state_json === "string" ? tool.state_json : null;
+      if (typeof tool.name === "string") projectNameForApproval = tool.name;
       const state = JSON.parse(tool.state_json) as Obj;
       if (!Array.isArray(state.scenes) || !state.scenes.length) {
         throw new Error("storyboard_required");
@@ -3137,6 +3172,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
         })
       ) {
         shouldEmitProjectUpdate = true;
+        nextStateJsonForApproval = JSON.stringify(state);
       }
 
       // 4. Check full storyboard & asset completion.
@@ -3312,6 +3348,16 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
         nextRoundTimeoutDelayMs = Math.max(1, earliestDeadline - Date.now());
       }
     }).immediate();
+
+    if (prevStateJsonForApproval !== null && nextStateJsonForApproval !== null) {
+      safeRecordOfficeApprovals(
+        m.owner_id,
+        m.project_id,
+        projectNameForApproval,
+        prevStateJsonForApproval,
+        nextStateJsonForApproval,
+      );
+    }
 
     for (const job of safetyToRevise) {
       const revised = await ask(
@@ -3676,12 +3722,15 @@ export async function handleCinemaOwnerChat(opts: {
     if (quotedContent.includes("QA ") || quotedFilePaths.length > 0) {
       const cancelledIds: string[] = [];
       let approvedLabel = "";
+      let prevStateJsonForApproval: string | null = null;
+      let nextStateJsonForApproval: string | null = null;
+      let projectNameForApproval = "";
 
       db.transaction(() => {
         const freshMgr = cinemaManagerInfo(opts.projectId);
         const tool = db
-          .prepare("SELECT state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
-          .get(opts.projectId, opts.ownerId) as { state_json: string } | undefined;
+          .prepare("SELECT name, state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+          .get(opts.projectId, opts.ownerId) as { name?: string; state_json: string } | undefined;
         if (!freshMgr || !tool) return;
         const state = JSON.parse(tool.state_json) as Obj;
         const progress = parseProgress(freshMgr.progress_json);
@@ -3703,9 +3752,12 @@ export async function handleCinemaOwnerChat(opts: {
             c.id === match.id ? approvedCandidate : c,
           );
           if (applyTargetWinner(state, targetSpec, approvedCandidate, updatedCandidates)) {
+            prevStateJsonForApproval = tool.state_json;
+            projectNameForApproval = typeof tool.name === "string" ? tool.name : "";
+            nextStateJsonForApproval = JSON.stringify(state);
             db.prepare(
               "UPDATE relay_tool_projects SET state_json = ?, state_revision = state_revision + 1, updated_at = ? WHERE id = ? AND owner_id = ?",
-            ).run(JSON.stringify(state), new Date().toISOString(), opts.projectId, opts.ownerId);
+            ).run(nextStateJsonForApproval, new Date().toISOString(), opts.projectId, opts.ownerId);
           }
           progress.nodes[key] = { attempts: 0 };
           for (const job of Object.values(progress.jobs)) {
@@ -3736,6 +3788,15 @@ export async function handleCinemaOwnerChat(opts: {
 
       for (const cid of cancelledIds) cancelJobWaiter(cid);
       if (approvedLabel) {
+        if (prevStateJsonForApproval !== null && nextStateJsonForApproval !== null) {
+          safeRecordOfficeApprovals(
+            opts.ownerId,
+            opts.projectId,
+            projectNameForApproval,
+            prevStateJsonForApproval,
+            nextStateJsonForApproval,
+          );
+        }
         relayEvents.emitToolProjectUpdated(opts.projectId);
       }
 

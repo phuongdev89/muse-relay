@@ -36,6 +36,7 @@ import type {
   ThreadItem,
   ToolGenerationJob,
   ToolProject,
+  ToolProjectStatus,
 } from "../types";
 import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./resources";
 import { ownerState, type OwnerState } from "./format";
@@ -2141,6 +2142,7 @@ function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | 
     openai_agent_id: typeof r.openai_agent_id === "string" ? r.openai_agent_id : "",
     manager: r.manager as ToolProject["manager"],
     muse_recipients: museRecipients,
+    status: r.status === "done" ? "done" : "active",
     state: parseToolProjectState(r.state ?? r.state_json),
     topic: typeof r.topic === "string" ? r.topic : undefined,
     scene_count:
@@ -2383,6 +2385,7 @@ export async function updateToolProject(
     openai_agent_id?: string;
     muse_recipients?: string[];
     llm_managed?: boolean;
+    status?: ToolProjectStatus;
     state?: CinemaFlowProjectState | Record<string, unknown>;
     base_updated_at?: string;
     base_state_revision?: number;
@@ -3203,6 +3206,17 @@ export async function clearAllMigrations(): Promise<{ error: string | null }> {
 
 
 // ---- Agent Office 3D API ---------------------------------------------------
+
+export async function getOfficeFleet(): Promise<{
+  snapshot: OfficeRoomSnapshot | null;
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest("/api/office/fleet");
+  if (error || !payload) {
+    return { snapshot: null, error: error ?? "Failed to load fleet office" };
+  }
+  return { snapshot: payload as unknown as OfficeRoomSnapshot, error: null };
+}
 
 export async function getOfficeRoom(projectId: string): Promise<{
   snapshot: OfficeRoomSnapshot | null;

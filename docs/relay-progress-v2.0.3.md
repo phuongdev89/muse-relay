@@ -13,7 +13,7 @@
 ```
 
 - Stages: `booting`, `idle`, `processing`, `done`, `stuck`, `sleeping`.
-- `runner_id` is a nonempty string up to 256 characters.
+- `runner_id` is a nonempty string up to 256 characters. A `sleeping` report may set `runner_id` to `null` when no runner is alive and omit message and claim IDs.
 - `processing` requires `message_id` and `claim_id`. Other stages may omit both; supplied IDs must always be paired.
 - Success: HTTP 200 `{"ok":true,"stage":"processing","at":"<server ISO timestamp>"}`. Repeated reports also return 200.
 - Unknown, replaced or foreign claims return HTTP 409 `{"error":"claim_mismatch"}`. The caller ignores this telemetry conflict without failing its job.
@@ -38,7 +38,7 @@ The existing lease sweeper requeues a progress-enabled processing message only a
 
 Clients which never report progress keep their existing expiry behavior. The only initial lease change is chat: ten minutes. Claim/submit/upload/download payloads and WS bell frames are unchanged.
 
-Owner `/api/muses` includes `runner_progress` (latest report, or null). Dashboard status chips prefer its exact stage and show elapsed time since `at`; clients without reports retain the existing connection display.
+Owner `/api/muses` includes `runner_progress` (latest report, or null). The dashboard shows the report as activity from a wake cycle, with its stage and report time. Connection status uses the heartbeat recorded in `last_claim_at`.
 
 Verification: `node --import ./server/node_modules/tsx/dist/loader.mjs scripts/relay-progress-tests.mts` (real Express middleware and Node HTTP streams, isolated temporary database, no listening socket).
 

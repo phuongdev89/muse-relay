@@ -673,8 +673,13 @@ export async function submitResult(
     let reportedVersion: string | null = null;
     try {
       const msgParams = safeJsonParseObject(message.params) ?? {};
-      const sets = ["last_result_at = ?"];
+      const isConnectionCheck = message.action === "command" &&
+        (msgParams["command"] === "version" || msgParams["command"] === "usage");
+      const sets = [isConnectionCheck
+        ? "last_claim_at = MAX(COALESCE(last_claim_at, ?), ?)"
+        : "last_result_at = ?"];
       const args: unknown[] = [nowIso];
+      if (isConnectionCheck) args.push(nowIso);
 
       if (
         result.status === "done" &&
@@ -738,7 +743,7 @@ export async function submitResult(
             args.push(checkedAt);
           }
         } catch {
-          // Invalid JSON in version reply — keep last_result_at intact.
+          // A malformed version reply still counts as connection activity.
         }
       }
 

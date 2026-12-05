@@ -25,7 +25,7 @@ import {
   type SubmitResultMeta,
 } from "./queue.js";
 import { normalizeResultMetaValue } from "./validation.js";
-import { reportProgress } from "./progress.js";
+import { recordReportedStatus, reportProgress } from "./progress.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -716,6 +716,10 @@ export function mountRelayRoutes(app: Express): void {
       const baseUrl = inferRequestBaseUrl(req);
       const parsedBody = parseJsonBody(req);
       const waitSeconds = parsedBody.ok ? parseWaitSeconds(parsedBody.value) : 0;
+      if (parsedBody.ok) {
+        try { recordReportedStatus(muse.id, parsedBody.value); }
+        catch { /* Optional telemetry must not interrupt a claim. */ }
+      }
 
       await handleLongPollClaim(
         res,

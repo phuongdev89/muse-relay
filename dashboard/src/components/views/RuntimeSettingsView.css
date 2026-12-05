@@ -1,0 +1,76 @@
+.runtime-privacy {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  margin-bottom: 20px;
+  padding: 16px 18px;
+  border: 1px solid var(--color-rule);
+  border-radius: 12px;
+  background: var(--color-paper-2);
+  color: var(--color-ink);
+  text-align: start;
+  cursor: pointer;
+}
+
+.runtime-privacy:hover {
+  border-color: var(--color-rule-strong);
+}
+
+.runtime-privacy:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 3px;
+}
+
+.runtime-privacy-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.runtime-privacy-copy {
+  display: grid;
+  flex: 1;
+  gap: 4px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.runtime-privacy-copy > :last-child {
+  color: var(--color-ink-2);
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+.runtime-privacy-track {
+  display: flex;
+  align-items: center;
+  flex: 0 0 42px;
+  height: 24px;
+  padding: 3px;
+  border: 1px solid var(--color-rule-strong);
+  border-radius: 999px;
+  background: var(--color-input);
+}
+
+.runtime-privacy-track::before {
+  content: "";
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--color-ink-2);
+}
+
+.runtime-privacy[aria-checked="true"] .runtime-privacy-track {
+  justify-content: flex-end;
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+}
+
+.runtime-privacy[aria-checked="true"] .runtime-privacy-track::before {
+  background: var(--color-accent-ink);
+}

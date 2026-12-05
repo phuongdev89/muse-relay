@@ -90,6 +90,16 @@
   box-shadow: var(--shadow-float);
 }
 
+.studio-project-card.is-done {
+  border-color: rgba(52, 211, 153, 0.28);
+  opacity: 0.88;
+}
+
+.studio-project-card.is-done:hover {
+  opacity: 1;
+  border-color: rgba(52, 211, 153, 0.5);
+}
+
 .studio-project-card-head {
   display: flex;
   align-items: flex-start;
@@ -119,6 +129,28 @@
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.studio-project-badges {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.studio-done-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.16rem 0.52rem;
+  border-radius: var(--radius-pill);
+  font: 600 0.6875rem var(--font-mono);
+  background: var(--color-ok-bg);
+  color: var(--color-ok);
+  border: 1px solid rgba(52, 211, 153, 0.35);
 }
 
 .studio-scene-badge {

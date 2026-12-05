@@ -42,6 +42,7 @@ import type {
   ToolGenerationJob,
   ToolProject,
 } from "../../types";
+import { NavigationLink } from "../common/NavigationLink";
 import {
   BotIcon,
   CheckIcon,
@@ -65,6 +66,7 @@ import {
   XIcon,
 } from "../common/Icons";
 import { Modal, copyText, toast } from "../common/ui";
+import { ProjectDoneButton } from "../studio/ProjectDoneButton";
 import "./CinemaFlowCanvas.css";
 
 const CARD_WIDTH = 320;
@@ -4550,6 +4552,8 @@ export function CinemaFlowCanvas(props: {
             </button>
           </div>
 
+          <ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} />
+
           <button
             type="button"
             className="btn-ghost btn-sm"
@@ -5082,9 +5086,16 @@ export function CinemaFlowCanvas(props: {
                     <BotIcon size={14} />
                     <span>{managerRunning ? (lang === "vi" ? "Dừng LLM" : "Stop LLM") : (lang === "vi" ? "Giao việc cho LLM" : "Assign to LLM")}</span>
                   </button>
-                  <a className="btn-ghost btn-sm" href={`#/project/${manager.chat_project_id}/conv/${manager.conversation_id}`}>
+                  <NavigationLink
+                    room={{
+                      kind: "conversation",
+                      projectId: manager.chat_project_id,
+                      conversationId: manager.conversation_id,
+                    }}
+                    className="btn-ghost btn-sm"
+                  >
                     {lang === "vi" ? "Lịch sử điều phối" : "Production conversation"} · {manager.status}
-                  </a>
+                  </NavigationLink>
                 </div>
               ) : null}
 

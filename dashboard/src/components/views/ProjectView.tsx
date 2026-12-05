@@ -1,6 +1,8 @@
+import { fmtTimeWithAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useMemo, useState } from "react";
 import { deleteConversation, deleteProject, removeProjectAgent } from "../../lib/api";
-import { fmtTime, initialsOf, memberDotColor, type MuseFleetSummary } from "../../lib/format";
+import { initialsOf, memberDotColor, type MuseFleetSummary } from "../../lib/format";
 import { useLang, type I18nKey } from "../../lib/i18n";
 import type {
   Conversation,
@@ -48,6 +50,7 @@ export function ProjectView(props: {
 }) {
   const { project, projectAgents, conversations, muses, openaiAgents, fleetSummary } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const [confirmDeleteProject, setConfirmDeleteProject] = useState(false);
   const [confirmDeleteConv, setConfirmDeleteConv] = useState<Conversation | null>(null);
   const [busy, setBusy] = useState(false);
@@ -105,7 +108,7 @@ export function ProjectView(props: {
             {t("proj.meta", {
               agents: projectAgents.length,
               convs: conversations.length,
-              time: fmtTime(project.created_at, lang),
+              time: fmtTimeWithAge(project.created_at, lang, now),
             })}
           </span>
         </div>
@@ -287,7 +290,7 @@ export function ProjectView(props: {
                         <span className="conv-row-top">
                           <strong className="conv-row-title">{c.title}</strong>
                           <Chip state="idle" label={t(MODE_KEY[c.mode])} />
-                          <span className="conv-row-time">{fmtTime(c.created_at, lang)}</span>
+                          <span className="conv-row-time">{fmtTimeWithAge(c.created_at, lang, now)}</span>
                         </span>
                         <span className="conv-row-parts">
                           {c.participants.map((p, idx) => {

@@ -1,3 +1,5 @@
+import { fmtTimeWithAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 // Request History — embedded section inside Mission Control's API Keys view.
 // Reads the frozen server contract
 // GET /api/usage/logs?days&key_id&outcome&limit&offset → {logs,total}
@@ -11,7 +13,6 @@ import {
   type ApiKeyRow,
   type UsageLogRow,
 } from "../../lib/api";
-import { fmtTime } from "../../lib/format";
 import { useLang } from "../../lib/i18n";
 import { Chip } from "../common/ui";
 import { ChevronLeftIcon, ChevronRightIcon, RefreshIcon } from "../common/Icons";
@@ -25,6 +26,7 @@ type Outcome = "all" | "ok" | "error";
 
 export function ApiLogsTab(props?: { keys?: ApiKeyRow[]; refreshTick?: number }) {
   const { lang, t } = useLang();
+  const now = useDashboardClock();
 
   const [days, setDays] = useState<Days>(14);
   const [keyId, setKeyId] = useState("");
@@ -218,7 +220,7 @@ export function ApiLogsTab(props?: { keys?: ApiKeyRow[]; refreshTick?: number })
               {logs.map((row) => (
                 <div className="keys-row" role="row" key={row.id}>
                   <span role="cell" className="keys-time">
-                    {fmtTime(row.created_at, lang)}
+                    {fmtTimeWithAge(row.created_at, lang, now)}
                   </span>
                   <span role="cell" className="keys-name" title={row.key_name ?? row.key_id ?? ""}>
                     {row.key_name ?? row.key_id ?? t("logs.unknownKey")}

@@ -3,6 +3,8 @@ import { createToolProject, updateToolProject } from "../../lib/api";
 import { museConnectionInfo } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
 import type { Muse, OpenAIAgent, ToolProject } from "../../types";
+import { CheckIcon, ImageIcon, MessageIcon, VideoIcon, XIcon } from "../common/Icons";
+import "./ToolProjectModal.css";
 import { ErrorMsg, Modal, toast } from "../common/ui";
 
 export function ToolProjectModal(props: {
@@ -122,135 +124,105 @@ export function ToolProjectModal(props: {
 
   return (
     <Modal open onClose={onClose} labelledBy="tool-proj-modal-title">
-      <h2 id="tool-proj-modal-title">
-        {isEdit
-          ? t("studio.modalEditTitle", { name: project?.name ?? "" })
-          : t("studio.modalCreateTitle", { tool: toolName })}
-      </h2>
-      <p className="lead">{t("studio.modalLead")}</p>
+      <form className="cinema-project-form" onSubmit={(event) => {
+        event.preventDefault();
+        void submit();
+      }}>
+        <header className="cinema-project-heading">
+          <h2 id="tool-proj-modal-title">
+            {isEdit
+              ? t("studio.modalEditTitle", { name: project?.name ?? "" })
+              : t("studio.modalCreateTitle", { tool: toolName })}
+          </h2>
+          <button type="button" className="btn-quiet" aria-label={t("common.close")} onClick={onClose}>
+            <XIcon size={18} />
+          </button>
+        </header>
 
-      <label htmlFor="tp-name">{t("studio.modalNameLabel")}</label>
-      <input
-        id="tp-name"
-        value={name}
-        maxLength={80}
-        placeholder={t("studio.modalNamePlaceholder")}
-        onChange={(e) => setName(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") void submit();
-        }}
-      />
-
-      <label htmlFor="tp-desc">{t("studio.modalDescLabel")}</label>
-      <textarea
-        id="tp-desc"
-        rows={2}
-        value={description}
-        placeholder={t("studio.modalDescPlaceholder")}
-        onChange={(e) => setDescription(e.target.value)}
-      />
-
-      <label htmlFor="tp-openai">{t("studio.modalOpenaiLabel")}</label>
-      {openaiAgents.length === 0 ? (
-        <div className="studio-callout-warn" style={{ margin: "0.25rem 0 0" }}>
-          <span>{t("studio.modalOpenaiEmpty")}</span>
-          {onOpenAgentsTab && (
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              onClick={() => {
-                onClose();
-                onOpenAgentsTab();
-              }}
-            >
-              {t("studio.openAgentsTab")}
-            </button>
-          )}
+        <div className="cinema-project-fields">
+          <label htmlFor="tp-name">{t("studio.modalNameLabel")}
+            <input id="tp-name" value={name} maxLength={80} required
+              placeholder={t("studio.modalNamePlaceholder")} onChange={(e) => setName(e.target.value)} />
+          </label>
+          <label htmlFor="tp-desc">{t("studio.modalDescLabel")}
+            <textarea id="tp-desc" rows={1} value={description}
+              placeholder={t("studio.modalDescPlaceholder")} onChange={(e) => setDescription(e.target.value)} />
+          </label>
         </div>
-      ) : (
-        <select
-          id="tp-openai"
-          value={openaiAgentId}
-          onChange={(e) => setOpenaiAgentId(e.target.value)}
-        >
-          {openaiAgents.map((agent) => (
-            <option key={agent.id} value={agent.id}>
-              {agent.name} ({agent.model})
-            </option>
-          ))}
-        </select>
-      )}
 
-      <label className="checkbox-row">
-        <input type="checkbox" checked={llmManaged} onChange={e => setLlmManaged(e.target.checked)} />
-        {lang === "vi" ? "LLM quản trị" : "LLM production manager"}
-      </label>
-      <label>{t("studio.modalMusesLabel", { count: selectedMuses.size })}</label>
-      <div className="check-list">
-        {muses.map((muse) => {
-          const conn = museConnectionInfo(muse, lang);
-          const checked = selectedMuses.has(muse.recipient);
-          return (
-            <label key={muse.recipient} className="check-item check-item-split">
-              <span className="check-item-left">
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={() => toggleMuse(muse.recipient)}
-                />
-                <span className="check-item-name">{muse.name}</span>
-                <span className={`rail-direct-badge state-${conn.state}`}>
-                  {conn.shortLabel}
-                </span>
-              </span>
-              <span className="check-item-right studio-cap-tags">
-                {muse.cap_image && (
-                  <span className="studio-cap-tag cap-image">{t("studio.capImage")}</span>
+        <div className="cinema-project-model">
+          <div className="cinema-project-model-field">
+            {openaiAgents.length === 0 ? (
+              <div className="studio-callout-warn">
+                <span>{t("studio.modalOpenaiEmpty")}</span>
+                {onOpenAgentsTab && (
+                  <button type="button" className="btn-ghost btn-sm" onClick={() => {
+                    onClose();
+                    onOpenAgentsTab();
+                  }}>
+                    {t("studio.openAgentsTab")}
+                  </button>
                 )}
-                {muse.cap_video && (
-                  <span className="studio-cap-tag cap-video">{t("studio.capVideo")}</span>
-                )}
-                {muse.cap_chat && (
-                  <span className="studio-cap-tag cap-chat">{t("studio.capChat")}</span>
-                )}
-              </span>
-            </label>
-          );
-        })}
-        {muses.length === 0 && <span className="hint">{t("studio.modalMusesEmpty")}</span>}
-      </div>
+              </div>
+            ) : (
+              <label htmlFor="tp-openai">{t("studio.modalOpenaiLabel")}
+                <select id="tp-openai" value={openaiAgentId} onChange={(e) => setOpenaiAgentId(e.target.value)}>
+                  {openaiAgents.map((agent) => (
+                    <option key={agent.id} value={agent.id}>{agent.name} ({agent.model})</option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+          <label className="cinema-manager-toggle">
+            <span>{lang === "vi" ? "LLM quản trị" : "LLM production manager"}</span>
+            <input type="checkbox" role="switch" checked={llmManaged} onChange={(e) => setLlmManaged(e.target.checked)} />
+            <span className="cinema-switch-track" aria-hidden="true" />
+          </label>
+        </div>
 
-      {selectedMuses.size > 0 && (
-        <div className="studio-coverage-box">
-          <div className="studio-coverage-ok">
-            {t("studio.modalCoverageOk", {
-              img: coverage.imageCount,
-              vid: coverage.videoCount,
+        <fieldset className="cinema-project-muses">
+          <legend>{t("studio.modalMusesLabel", { count: selectedMuses.size })}</legend>
+          <div className="cinema-muse-grid">
+            {muses.map((muse) => {
+              const conn = museConnectionInfo(muse, lang);
+              return (
+                <label key={muse.recipient} className="cinema-muse-card">
+                  <input type="checkbox" checked={selectedMuses.has(muse.recipient)}
+                    onChange={() => toggleMuse(muse.recipient)} aria-label={muse.name} />
+                  <span className="cinema-muse-check" aria-hidden="true"><CheckIcon size={12} /></span>
+                  <span className="cinema-muse-info">
+                    <strong title={muse.name}>{muse.name}</strong>
+                    <span className={`cinema-muse-status state-${conn.state}`}>{conn.shortLabel}</span>
+                  </span>
+                  <span className="cinema-muse-caps">
+                    {muse.cap_image && <span role="img" aria-label={t("studio.capImage")} title={t("studio.capImage")}><ImageIcon size={13} /></span>}
+                    {muse.cap_video && <span role="img" aria-label={t("studio.capVideo")} title={t("studio.capVideo")}><VideoIcon size={13} /></span>}
+                    {muse.cap_chat && <span role="img" aria-label={t("studio.capChat")} title={t("studio.capChat")}><MessageIcon size={13} /></span>}
+                  </span>
+                </label>
+              );
             })}
           </div>
-          {coverage.imageCount === 0 && (
-            <div className="studio-coverage-warn">{t("studio.modalCoverageWarnNoImg")}</div>
+          {muses.length === 0 && <p className="hint">{t("studio.modalMusesEmpty")}</p>}
+          {selectedMuses.size > 0 && (
+            <div className="cinema-project-coverage" aria-live="polite">
+              <span>{t("studio.modalCoverageOk", { img: coverage.imageCount, vid: coverage.videoCount })}</span>
+              {coverage.imageCount === 0 && <span className="studio-coverage-warn">{t("studio.modalCoverageWarnNoImg")}</span>}
+              {coverage.videoCount === 0 && <span className="studio-coverage-warn">{t("studio.modalCoverageWarnNoVid")}</span>}
+            </div>
           )}
-          {coverage.videoCount === 0 && (
-            <div className="studio-coverage-warn">{t("studio.modalCoverageWarnNoVid")}</div>
-          )}
-        </div>
-      )}
+        </fieldset>
 
-      <ErrorMsg text={error} />
-      <div className="actions">
-        <button
-          type="button"
-          className={`btn${saving ? " is-loading" : ""}`}
-          disabled={saving || openaiAgents.length === 0 || muses.length === 0}
-          onClick={() => void submit()}
-        >
-          {saving ? t("common.saving") : isEdit ? t("common.saveChanges") : t("studio.newProject")}
-        </button>
-        <button type="button" className="btn-ghost" onClick={onClose}>
-          {t("common.cancel")}
-        </button>
-      </div>
+        <ErrorMsg text={error} />
+        <footer className="actions">
+          <button type="button" className="btn-ghost" onClick={onClose}>{t("common.cancel")}</button>
+          <button type="submit" className={`btn${saving ? " is-loading" : ""}`}
+            disabled={saving || openaiAgents.length === 0 || muses.length === 0}>
+            {saving ? t("common.saving") : isEdit ? t("common.saveChanges") : t("studio.newProject")}
+          </button>
+        </footer>
+      </form>
     </Modal>
   );
 }

@@ -72,11 +72,10 @@ const report = async (body: unknown, status = 200) => {
   assert.equal(res.status, status, JSON.stringify(body));
   return await res.json() as Record<string, any>;
 };
-const seed = (action = "chat") => {
+const seed = (action = "chat", params: Record<string, unknown> = { prompt: "progress isolated test" }) => {
   const id = randomUUID();
   const nonce = randomUUID();
   const expiresAtUnix = Math.floor(Date.now() / 1000) + 1800;
-  const params = { prompt: "progress isolated test" };
   const signature = signMessage({
     id, owner_id: owner, recipient, action, params, nonce, expires_at_unix: expiresAtUnix,
   });
@@ -115,6 +114,8 @@ try {
   for (const body of [
     {}, [], { runner_id: "r", stage: "bogus" }, { runner_id: "", stage: "idle" },
     { runner_id: "r", stage: "processing" },
+    { runner_id: null, stage: "idle" },
+    { runner_id: null, stage: "sleeping", message_id: randomUUID(), claim_id: randomUUID() },
     { runner_id: "r", stage: "idle", note: "a".repeat(201) },
     { runner_id: "r", stage: "idle", note: 42 },
     { runner_id: "r", stage: "idle", message_id: randomUUID() },
@@ -161,6 +162,22 @@ try {
   await report({ ...binding, stage: "done" });
   await report({ ...binding, stage: "done" });
   console.log("PASS 10-minute chat lease, renewal, claim isolation, stuck recovery with original claim, completed replay");
+
+  const telemetry = db.prepare("SELECT last_claim_at, last_result_at FROM relay_muses WHERE id=?");
+  const chatResultAt = telemetry.get(muse.id).last_result_at;
+  assert.ok(chatResultAt);
+  const staleHeartbeat = "2000-01-01T00:00:00.000Z";
+  for (const command of ["version", "usage"]) {
+    const id = seed("command", { command });
+    const commandClaim = claimMessage(muse, headers).message as any;
+    assert.equal(commandClaim.id, id);
+    db.prepare("UPDATE relay_muses SET last_claim_at=? WHERE id=?").run(staleHeartbeat, muse.id);
+    assert.equal((await submit(commandClaim)).status, 200);
+    const after = telemetry.get(muse.id);
+    assert.ok(after.last_claim_at > staleHeartbeat);
+    assert.equal(after.last_result_at, chatResultAt);
+  }
+  console.log("PASS version and usage refresh connection without replacing the last result");
 
   const secondId = seed();
   const second = claimMessage(muse, headers).message as any;
@@ -215,23 +232,31 @@ try {
   db.prepare("INSERT INTO owner_users (id,email,password_hash) VALUES (?, 'progress@test.local', 'hash')").run(owner);
   db.prepare("INSERT INTO owner_sessions (id,user_id,token_hash,expires_at) VALUES (?,?,?,?)")
     .run(randomUUID(), owner, sha256Hex(ownerToken), new Date(Date.now() + 3600_000).toISOString());
-  await report({ runner_id: "runner", stage: "sleeping", note: "watcher" });
+  await report({ runner_id: null, stage: "sleeping", note: "watcher" });
   const fleet = await fetch(`${base}/api/muses`, { headers: { Authorization: `Bearer ${ownerToken}` } });
   assert.equal(fleet.status, 200);
   const data = (await fleet.json()).data;
   assert.equal(data.length, 1);
   assert.equal(data[0].runner_progress.stage, "sleeping");
-  const info = museConnectionInfo(data[0], "vi", Date.parse(data[0].runner_progress.at) + 65_000);
-  assert.equal(info.state, "sleeping");
-  assert.equal(info.label, "sleeping · 1m 5s");
+  assert.equal(data[0].runner_progress.runner_id, null);
+  const now = Date.now();
   for (const stage of ["booting", "idle", "processing", "done", "stuck", "sleeping"]) {
-    const derived = museConnectionInfo({
-      ...data[0], last_claim_at: new Date().toISOString(),
-      runner_progress: { ...data[0].runner_progress, stage },
-    }, "vi");
-    assert.equal(derived.state, stage, "reported stage wins over poll heartbeat");
+    const muse = { ...data[0], runner_progress: { ...data[0].runner_progress, stage } };
+    for (const [age, state] of [[0, "live"], [5, "live"], [5 + 1 / 60_000, "offline"]] as const) {
+      const info = museConnectionInfo({
+        ...muse, last_claim_at: new Date(now - age * 60_000).toISOString(),
+      }, "vi", now);
+      assert.equal(info.state, state, `wake report ${stage} must not override heartbeat`);
+    }
   }
-  console.log("PASS owner-scoped dashboard telemetry, exact reported stages and elapsed time");
+  await report({ relay_version: "2.0.3", patch_seq: 7, status: "Live" });
+  await report({ runner_id: "runner", stage: "idle" });
+  const refreshed = await fetch(`${base}/api/muses`, { headers: { Authorization: `Bearer ${ownerToken}` } });
+  const [reported] = (await refreshed.json()).data;
+  const reportedAt = Date.parse(reported.reported_status.at);
+  assert.equal(museConnectionInfo(reported, "vi", reportedAt + 300_000).shortLabel, "Live");
+  assert.equal(museConnectionInfo(reported, "vi", reportedAt + 300_001).shortLabel, "Error");
+  console.log("PASS owner-scoped wake reports and heartbeat-only connection status");
 } finally {
   db.close();
   await rm(dir, { recursive: true, force: true });

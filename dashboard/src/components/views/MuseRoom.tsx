@@ -1,3 +1,5 @@
+import { fmtRelativeAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   fetchMuseThread,
@@ -11,6 +13,7 @@ import {
 import {
   mergeMuseThreadItems,
   useReverseScrollRestore,
+  useReplyScroll,
 } from "../../lib/threadPaging";
 import { getConfig } from "../../lib/config";
 import {
@@ -81,6 +84,7 @@ export function MuseRoom(props: {
 }) {
   const { muse, onPathsChange } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const ownerDisplayName = getConfig().ownerDisplayName;
 
   // Direct-channel routing gates: only the action tabs the muse's caps allow.
@@ -234,6 +238,13 @@ export function MuseRoom(props: {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [load, props.refreshTrigger]);
+
+  const latestReplyAt = items.reduce((latest, item) => (
+    item.result ? Math.max(latest, Date.parse(item.result.created_at) || 0) : latest
+  ), 0);
+  const threadContentRef = useReplyScroll(
+    muse.recipient, latestReplyAt, loading, isNearBottomRef, hasPendingRestore, scrollToBottom,
+  );
 
   // Smart auto-scroll
   useEffect(() => {
@@ -489,7 +500,7 @@ export function MuseRoom(props: {
 
   const showSkeleton = loading && items.length === 0 && pending.length === 0 && !loadError;
   const hasContent = items.length > 0 || pending.length > 0;
-  const conn = museConnectionInfo(muse, lang);
+  const conn = museConnectionInfo(muse, lang, now);
   const isLocked = !conn.setupDone;
 
   function hasFilePayload(e: DragEvent<HTMLElement>): boolean {
@@ -573,7 +584,7 @@ export function MuseRoom(props: {
             {loadError
               ? t("museRoom.loadErr", { err: loadError })
               : updatedAt
-                ? `${conn.detail} · ${t("ov.updated", { time: fmtClock(updatedAt, lang) })}`
+                ? `${conn.detail} · ${t("ov.updated", { time: `${fmtClock(updatedAt, lang)} · ${fmtRelativeAge(updatedAt.toISOString(), lang, now)}` })}`
                 : `${conn.detail} · ${t("ov.loading")}`}
           </span>
         </div>
@@ -622,6 +633,7 @@ export function MuseRoom(props: {
           onScroll={handleScroll}
           aria-live="polite"
         >
+          <div className="thread-content" ref={threadContentRef}>
           {showSkeleton && (
             <div className="thread-skeleton" aria-label={t("museRoom.loadingAria")}>
               <div className="skel-bubble owner" />
@@ -659,6 +671,7 @@ export function MuseRoom(props: {
                   failed={st === "failed"}
                   timeLabel={fmtTime(it.message.created_at, lang)}
                   timeTitle={fmtFullTime(it.message.created_at, lang)}
+                  timeIso={it.message.created_at}
                   copyValue={promptText}
                   replyTo={ownerReplyTo}
                   onReply={() => startReply(ownerDisplayName, promptText, it.message.id, refPaths.length)}
@@ -720,6 +733,7 @@ export function MuseRoom(props: {
                   failed={o.status === "failed"}
                   timeLabel={fmtTime(new Date(o.sentAt).toISOString(), lang)}
                   timeTitle={fmtFullTime(new Date(o.sentAt).toISOString(), lang)}
+                  timeIso={new Date(o.sentAt).toISOString()}
                   copyValue={o.prompt}
                   replyTo={o.replyTo}
                   footer={summary || null}
@@ -753,6 +767,7 @@ export function MuseRoom(props: {
               </div>
             );
           })}
+          </div>
         </div>
 
         {!isNearBottom && hasContent && (
@@ -830,6 +845,7 @@ function MuseReply(props: {
         failed
         timeLabel={fmtTime(r.created_at, lang)}
         timeTitle={fmtFullTime(r.created_at, lang)}
+        timeIso={r.created_at}
         copyValue={errText}
         notes={verboseNotes}
         onReply={() => props.onReply(errText, 0)}
@@ -846,6 +862,7 @@ function MuseReply(props: {
       state="done"
       timeLabel={t("museRoom.replyAt", { time: fmtTime(r.created_at, lang) })}
       timeTitle={fmtFullTime(r.created_at, lang)}
+      timeIso={r.created_at}
       copyValue={text || undefined}
       notes={verboseNotes}
       onReply={() => props.onReply(text, paths.length)}

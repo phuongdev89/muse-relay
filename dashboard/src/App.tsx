@@ -17,7 +17,8 @@ import {
 import { getConfig } from "./lib/config";
 import { summarizeMuseFleet } from "./lib/format";
 import { MC_TAB_LABEL_KEY, tNow, useLang } from "./lib/i18n";
-import { DEFAULT_STUDIO_TOOL_ID, findStudioTool } from "./lib/studioTools";
+import { locationToRoom, roomToPath } from "./lib/routes";
+import { findStudioTool } from "./lib/studioTools";
 import {
   computeUnreadConvIds,
   getReadCursor,
@@ -35,7 +36,6 @@ import type {
   Project,
   ProjectAgent,
 } from "./types";
-import { parseConsoleTab } from "./types";
 import { AddMuseWizard } from "./components/modals/AddMuseWizard";
 import { ConsoleView } from "./components/views/ConsoleView";
 import { ConversationRoom } from "./components/views/ConversationRoom";
@@ -50,6 +50,7 @@ import {
 } from "./components/modals/MuseManage";
 import { MuseRoom } from "./components/views/MuseRoom";
 import { NewConversationModal } from "./components/modals/NewConversationModal";
+import { Office3DView } from "./components/office/Office3DView";
 import { OverviewView } from "./components/views/OverviewView";
 import { RuntimeSettingsView } from "./components/views/RuntimeSettingsView";
 import { ProjectView } from "./components/views/ProjectView";
@@ -68,86 +69,6 @@ function readDesktopInspectorPref(): boolean {
   } catch {
     return true;
   }
-}
-
-// ---- hash routing -----------------------------------------------------------
-// The active room is mirrored into the URL hash so F5 (and back/forward, or
-// pasting a link) restores the exact room instead of dropping to the overview.
-// pushState in switchRoom keeps the history stack; a popstate/hashchange
-// listener applies user-driven navigation. Unknown ids degrade gracefully:
-// App's render guards fall back to the overview for unresolved rooms.
-
-function roomToHash(room: ActiveRoom): string {
-  if (!room || room.kind === "overview") return "#/overview";
-  if (room.kind === "settings") return "#/settings";
-  if (room.kind === "studio") {
-    const tool = room.toolId || DEFAULT_STUDIO_TOOL_ID;
-    if (room.projectId) {
-      const base = `#/studio/${tool}/${encodeURIComponent(room.projectId)}`;
-      return room.viewMode === "office" ? `${base}/office` : base;
-    }
-    return `#/studio/${tool}`;
-  }
-  if (room.kind === "agents") {
-    return room.tab === "agents" ? "#/agents" : `#/agents/${room.tab}`;
-  }
-  if (room.kind === "conversation") {
-    return `#/project/${room.projectId}/conv/${room.conversationId}`;
-  }
-  if (room.kind === "project") return `#/project/${room.projectId}`;
-  return `#/muse/${room.recipient}`;
-}
-
-function hashToRoom(hash: string): ActiveRoom {
-  const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-  if (parts[0] === "settings") return { kind: "settings" };
-  if (parts[0] === "studio") {
-    const toolId = findStudioTool(parts[1]).id;
-    let projectId: string | undefined;
-    if (parts[2]) {
-      try {
-        projectId = decodeURIComponent(parts[2]);
-      } catch {
-        projectId = parts[2];
-      }
-    }
-    const viewMode = parts[3] === "office" ? "office" : undefined;
-    return projectId
-      ? { kind: "studio", toolId, projectId, ...(viewMode ? { viewMode } : {}) }
-      : { kind: "studio", toolId };
-  }
-  if (parts[0] === "office" && parts[1]) {
-    let projectId: string;
-    try {
-      projectId = decodeURIComponent(parts[1]);
-    } catch {
-      projectId = parts[1];
-    }
-    return {
-      kind: "studio",
-      toolId: DEFAULT_STUDIO_TOOL_ID,
-      projectId,
-      viewMode: "office",
-    };
-  }
-  if (parts[0] === "agents") {
-    if (parts[1] === "dashboard") return { kind: "overview" };
-    return { kind: "agents", tab: parseConsoleTab(parts[1]) };
-  }
-  if (parts[0] === "muse" && parts[1]) {
-    return { kind: "muse", recipient: parts[1] };
-  }
-  if (parts[0] === "project" && parts[1]) {
-    if (parts[2] === "conv" && parts[3]) {
-      return {
-        kind: "conversation",
-        projectId: parts[1],
-        conversationId: parts[3],
-      };
-    }
-    return { kind: "project", projectId: parts[1] };
-  }
-  return { kind: "overview" };
 }
 
 export default function App() {
@@ -287,9 +208,11 @@ export default function App() {
         loadFleet(),
         loadUsageReports(),
       ]);
-      // Restore the room encoded in the URL hash (F5 / pasted link). Invalid
-      // ids fall back to the overview via App's render guards.
-      const restored = hashToRoom(window.location.hash);
+      // Restore the room encoded in the URL pathname (or legacy #/... hash).
+      const restored = locationToRoom(window.location);
+      if (window.location.hash.startsWith("#/") || window.location.pathname === "/") {
+        history.replaceState(null, "", roomToPath(restored));
+      }
       setActive((cur) => cur ?? restored);
     },
     [
@@ -303,21 +226,19 @@ export default function App() {
     ],
   );
 
-  // Back/forward + manual hash edits drive the active room (switchRoom's
-  // pushState does not fire these events, so no echo loop).
+  // Back/forward drives the active room (switchRoom's pushState does not fire
+  // popstate, so no echo loop).
   useEffect(() => {
     const apply = () => {
-      const next = hashToRoom(window.location.hash);
+      const next = locationToRoom(window.location);
       if (next?.kind === "conversation") {
         void Promise.all([loadProjects(), loadProjectAgents(), loadConversations()]).then(() => setActive(next));
         return;
       }
       setActive(next);
     };
-    window.addEventListener("hashchange", apply);
     window.addEventListener("popstate", apply);
     return () => {
-      window.removeEventListener("hashchange", apply);
       window.removeEventListener("popstate", apply);
     };
   }, [loadProjects, loadProjectAgents, loadConversations]);
@@ -382,29 +303,36 @@ export default function App() {
 
   const activeConvId = active?.kind === "conversation" ? active.conversationId : null;
 
-  // While a conversation is open, keep advancing its cursor: on every fleet
-  // refresh, mark it read up to its latest counted activity (or "now" when
-  // the feed page carries nothing for it). Bumping readsVersion only when the
-  // cursor really moved keeps this effect loop-free.
+  const [tabVisible, setTabVisible] = useState(() => !document.hidden);
   useEffect(() => {
-    if (!activeConvId) return;
+    const updateVisibility = () => setTabVisible(!document.hidden);
+    document.addEventListener("visibilitychange", updateVisibility);
+    return () => document.removeEventListener("visibilitychange", updateVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (!activeConvId || !tabVisible || document.hidden) return;
     const conv = conversations.find((c) => c.id === activeConvId);
     if (!conv) return;
     const latest = latestConversationActivity(fleetItems, conv, ownerPrefix);
     if (markRead(activeConvId, latest ?? new Date().toISOString())) {
       setReadsVersion((v) => v + 1);
     }
-  }, [activeConvId, conversations, fleetItems, ownerPrefix]);
+  }, [activeConvId, conversations, fleetItems, ownerPrefix, tabVisible]);
 
-  // Unread set handed to the Sidebar. The open conversation is cleared at
-  // render time too — belt & braces against the 10s poll window before the
-  // markRead effect above runs.
   const unreadConvIds = useMemo(() => {
     void readsVersion; // recompute whenever a cursor advances
     const unread = computeUnreadConvIds(conversations, fleetItems, ownerPrefix, getReadCursor);
-    if (activeConvId) unread.delete(activeConvId);
+    if (activeConvId && tabVisible) unread.delete(activeConvId);
     return unread;
-  }, [conversations, fleetItems, ownerPrefix, readsVersion, activeConvId]);
+  }, [conversations, fleetItems, ownerPrefix, readsVersion, activeConvId, tabVisible]);
+
+  const unreadCount = ownerEmail ? unreadConvIds.size : 0;
+  useEffect(() => {
+    const originalTitle = document.title;
+    if (unreadCount > 0) document.title = `(${unreadCount}) ${originalTitle}`;
+    return () => { document.title = originalTitle; };
+  }, [unreadCount]);
 
   async function logout() {
     await logoutOwner();
@@ -428,12 +356,12 @@ export default function App() {
     setActive(room);
     setMuseDialog(null);
     setThreadPaths([]);
-    const hash = roomToHash(room);
-    if (window.location.hash !== hash) {
+    const path = roomToPath(room);
+    if (window.location.pathname !== path || Boolean(window.location.hash)) {
       if (opts?.replace) {
-        history.replaceState(null, "", hash);
+        history.replaceState(null, "", path);
       } else {
-        history.pushState(null, "", hash);
+        history.pushState(null, "", path);
       }
     }
   }
@@ -584,17 +512,19 @@ export default function App() {
   const mobileTitle =
     active?.kind === "settings"
       ? t("app.navSettings")
-      : active?.kind === "studio"
-      ? findStudioTool(active.toolId).name
-      : active?.kind === "agents"
-        ? t(MC_TAB_LABEL_KEY[active.tab])
-        : activeConversation
-          ? activeConversation.title
-          : activeProject
-            ? activeProject.name
-            : activeMuse
-              ? activeMuse.name
-              : t("app.navOverview");
+      : active?.kind === "office"
+        ? t("office3d.title")
+        : active?.kind === "studio"
+          ? findStudioTool(active.toolId).name
+          : active?.kind === "agents"
+            ? t(MC_TAB_LABEL_KEY[active.tab])
+            : activeConversation
+              ? activeConversation.title
+              : activeProject
+                ? activeProject.name
+                : activeMuse
+                  ? activeMuse.name
+                  : t("app.navOverview");
 
   const effectiveInspectorOpen = isDesktop ? desktopInspectorOpen : mobileInspectorOpen;
 
@@ -610,7 +540,6 @@ export default function App() {
         fleetSummary={fleetSummary}
         usageReports={usageReports}
         active={active}
-        ownerEmail={ownerEmail}
         mobileOpen={mobileNavOpen}
         collapsed={railCollapsed}
         onToggleCollapse={toggleRailCollapse}
@@ -650,11 +579,16 @@ export default function App() {
           <main className="main">
             {active?.kind === "settings" ? (
               <RuntimeSettingsView />
+            ) : active?.kind === "office" ? (
+              <Office3DView
+                muses={muses}
+                usageReports={usageReports}
+                onOpenMuse={(recipient) => switchRoom({ kind: "muse", recipient })}
+              />
             ) : active?.kind === "studio" ? (
               <StudioView
                 toolId={active.toolId}
                 projectId={active.projectId ?? null}
-                viewMode={active.viewMode ?? "canvas"}
                 muses={muses}
                 openaiAgents={openaiAgents}
                 inspectorOpen={effectiveInspectorOpen}
@@ -664,12 +598,7 @@ export default function App() {
                     {
                       kind: "studio",
                       toolId: active.toolId,
-                      ...(projectId
-                        ? {
-                            projectId,
-                            ...(opts?.viewMode ? { viewMode: opts.viewMode } : {}),
-                          }
-                        : {}),
+                      ...(projectId ? { projectId } : {}),
                     },
                     opts,
                   )
@@ -781,14 +710,8 @@ export default function App() {
           </main>
 
           <InspectorPanel
-            desktopOpen={
-              desktopInspectorOpen &&
-              !(active?.kind === "studio" && active?.viewMode === "office")
-            }
-            mobileOpen={
-              mobileInspectorOpen &&
-              !(active?.kind === "studio" && active?.viewMode === "office")
-            }
+            desktopOpen={desktopInspectorOpen && active?.kind !== "office"}
+            mobileOpen={mobileInspectorOpen && active?.kind !== "office"}
             onCloseMobile={() => setMobileInspectorOpen(false)}
             active={active}
             muse={activeMuse}

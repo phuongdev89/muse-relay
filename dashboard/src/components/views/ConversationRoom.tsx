@@ -1,3 +1,6 @@
+import { fmtRelativeAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
+import { useHideMuseEmail } from "../../lib/useMuseEmailPreference";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   callOpenAIChatCompletion,
@@ -27,6 +30,7 @@ import {
   mergeMuseThreadItems,
   mergeOpenAIMessages,
   useReverseScrollRestore,
+  useReplyScroll,
 } from "../../lib/threadPaging";
 import { getConfig } from "../../lib/config";
 import { newUuid } from "../../lib/uuid";
@@ -122,6 +126,7 @@ interface UnifiedItem {
   dotColor?: string;
   timeLabel: string;
   timeTitle?: string;
+  timeIso?: string;
   state?: string;
   failed?: boolean;
   isTyping?: boolean;
@@ -161,6 +166,8 @@ export function ConversationRoom(props: {
 }) {
   const { project, conversation, muses, openaiAgents, onPathsChange, embedded = false } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
+  const hideMuseEmail = useHideMuseEmail();
   const ownerDisplayName = getConfig().ownerDisplayName;
   const onThreadActivityRef = useRef(props.onThreadActivity);
   onThreadActivityRef.current = props.onThreadActivity;
@@ -560,6 +567,7 @@ export function ConversationRoom(props: {
           dotColor: "var(--color-accent)",
           timeLabel: fmtTime(new Date(o.sentAt).toISOString(), lang),
           timeTitle: fmtFullTime(new Date(o.sentAt).toISOString(), lang),
+          timeIso: new Date(o.sentAt).toISOString(),
           state: o.status === "failed" ? "failed" : "pending",
           failed: o.status === "failed",
           statusText: optStatus,
@@ -605,6 +613,7 @@ export function ConversationRoom(props: {
           side: "owner",
           timeLabel: fmtTime(it.message.created_at, lang),
           timeTitle: fmtFullTime(it.message.created_at, lang),
+          timeIso: it.message.created_at,
           state: st,
           failed: st === "failed",
           statusText: st === "failed" ? null : statusText,
@@ -649,6 +658,7 @@ export function ConversationRoom(props: {
               dotColor: participantColorMap.get(`muse:${singleMuseRef}`),
               timeLabel: fmtTime(it.result.created_at, lang),
               timeTitle: fmtFullTime(it.result.created_at, lang),
+              timeIso: it.result.created_at,
               state: "failed",
               failed: true,
               copyValue: errText,
@@ -674,6 +684,7 @@ export function ConversationRoom(props: {
               dotColor: participantColorMap.get(`muse:${singleMuseRef}`),
               timeLabel: t("museRoom.replyAt", { time: fmtTime(it.result.created_at, lang) }),
               timeTitle: fmtFullTime(it.result.created_at, lang),
+              timeIso: it.result.created_at,
               state: "done",
               copyValue: text || undefined,
               footer: paths.length > 0 ? t("museRoom.attachedFiles", { count: paths.length }) : null,
@@ -723,6 +734,7 @@ export function ConversationRoom(props: {
             : participantColorMap.get(b.name) ?? "var(--color-busy)",
           timeLabel: isMuseTyping ? "" : fmtTime(b.time, lang),
           timeTitle: isMuseTyping ? undefined : fmtFullTime(b.time, lang),
+          timeIso: isMuseTyping ? undefined : b.time,
           state: b.state,
           failed,
           isTyping: isMuseTyping,
@@ -890,6 +902,7 @@ export function ConversationRoom(props: {
           dotColor: "var(--color-accent)",
           timeLabel: fmtTime(m.created_at, lang),
           timeTitle: fmtFullTime(m.created_at, lang),
+          timeIso: m.created_at,
           state,
           failed,
           statusText,
@@ -943,6 +956,7 @@ export function ConversationRoom(props: {
             "var(--color-busy)",
           timeLabel: fmtTime(m.created_at, lang),
           timeTitle: fmtFullTime(m.created_at, lang),
+          timeIso: m.created_at,
           state: failed ? "failed" : "done",
           failed,
           copyValue: failed ? errText ?? undefined : m.content,
@@ -978,6 +992,7 @@ export function ConversationRoom(props: {
               dotColor: "var(--color-accent)",
               timeLabel: fmtTime(it.message.created_at, lang),
               timeTitle: fmtFullTime(it.message.created_at, lang),
+              timeIso: it.message.created_at,
               state: st,
               failed: st === "failed",
               statusText:
@@ -1028,6 +1043,7 @@ export function ConversationRoom(props: {
               dotColor: participantColorMap.get(`muse:${singleMuseRef}`),
               timeLabel: fmtTime(it.result.created_at, lang),
               timeTitle: fmtFullTime(it.result.created_at, lang),
+              timeIso: it.result.created_at,
               state: failed ? "failed" : "done",
               failed,
               copyValue: failed ? errText ?? undefined : text || undefined,
@@ -1062,6 +1078,7 @@ export function ConversationRoom(props: {
               : participantColorMap.get(b.name) ?? "var(--color-busy)",
             timeLabel: isMuseTyping ? "" : fmtTime(b.time, lang),
             timeTitle: isMuseTyping ? undefined : fmtFullTime(b.time, lang),
+            timeIso: isMuseTyping ? undefined : b.time,
             state: b.state,
             failed,
             isTyping: isMuseTyping,
@@ -1322,6 +1339,13 @@ export function ConversationRoom(props: {
       void claimAndDispatchPending(row);
     }
   }, [openaiMsgs, conversation.group_id, conversation.mode]);
+
+  const latestReplyAt = unifiedItems.reduce((latest, item) => (
+    item.side === "muse" && !item.isTyping ? Math.max(latest, item.sortMs || 0) : latest
+  ), 0);
+  const threadContentRef = useReplyScroll(
+    conversation.id, latestReplyAt, loading, isNearBottomRef, hasPendingRestore, scrollToBottom,
+  );
 
   // Smart auto-scroll
   useEffect(() => {
@@ -2240,7 +2264,7 @@ export function ConversationRoom(props: {
             loadError
               ? t("museRoom.loadErr", { err: loadError })
               : updatedAt
-                ? t("ov.updated", { time: fmtClock(updatedAt, lang) })
+                ? t("ov.updated", { time: `${fmtClock(updatedAt, lang)} · ${fmtRelativeAge(updatedAt.toISOString(), lang, now)}` })
                 : t("ov.loading")
           }`}
         >
@@ -2258,7 +2282,7 @@ export function ConversationRoom(props: {
             const deleted = !liveMuse && !liveOai;
             const subtitle =
               p.kind === "muse"
-                ? museEmailOf(liveMuse)
+                ? museEmailOf(liveMuse, hideMuseEmail)
                 : liveOai?.model?.trim() || null;
             return (
               <span
@@ -2335,6 +2359,7 @@ export function ConversationRoom(props: {
           onScroll={handleScroll}
           aria-live="polite"
         >
+          <div className="thread-content" ref={threadContentRef}>
           {showSkeleton && (
             <div className="thread-skeleton" aria-label={t("museRoom.loadingAria")}>
               <div className="skel-bubble owner" />
@@ -2452,6 +2477,7 @@ export function ConversationRoom(props: {
               failed={it.failed}
               timeLabel={it.timeLabel || undefined}
               timeTitle={it.timeTitle}
+              timeIso={it.timeIso}
               copyValue={it.copyValue}
               notes={it.notes}
               loadVerbose={conversation.group_id && it.messageId && !it.isTyping
@@ -2543,6 +2569,7 @@ export function ConversationRoom(props: {
               state="processing"
               timeLabel={fmtTime(inf.startedAt, lang)}
               timeTitle={fmtFullTime(inf.startedAt, lang)}
+              timeIso={inf.startedAt}
               statusText={t("convRoom.thinking", { name: inf.name })}
             >
               <div
@@ -2556,6 +2583,7 @@ export function ConversationRoom(props: {
               </div>
             </MessageBubble>
           ))}
+          </div>
         </div>
 
         {!isNearBottom && hasContent && (

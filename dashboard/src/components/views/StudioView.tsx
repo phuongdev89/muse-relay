@@ -1,3 +1,4 @@
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { deleteToolProject, getToolProject, listToolProjects } from "../../lib/api";
 import { fmtRelativeAge, fmtTime } from "../../lib/format";
@@ -11,6 +12,7 @@ import type {
 } from "../../types";
 import {
   BotIcon,
+  CheckIcon,
   EditIcon,
   LayersIcon,
   PanelRightIcon,
@@ -22,9 +24,9 @@ import {
 } from "../common/Icons";
 import { ErrorMsg, Modal, toast } from "../common/ui";
 import { ToolProjectModal } from "../modals/ToolProjectModal";
+import { ProjectDoneButton } from "../studio/ProjectDoneButton";
 import { CinemaFlowCanvas } from "./CinemaFlowCanvas";
 import { CinemaFlowLlmCanvas } from "./CinemaFlowLlmCanvas";
-import { Office3DView } from "../office/Office3DView";
 import { NavigationLink } from "../common/NavigationLink";
 import "./StudioView.css";
 
@@ -57,21 +59,19 @@ function extractProjectSummary(project: ToolProject): {
 export function StudioView(props: {
   toolId: string;
   projectId?: string | null;
-  viewMode?: "canvas" | "office";
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
   inspectorOpen: boolean;
   onToggleInspector: () => void;
   onSelectProject?: (
     projectId: string | null,
-    opts?: { replace?: boolean; viewMode?: "canvas" | "office" },
+    opts?: { replace?: boolean },
   ) => void;
   onOpenAgentsTab: () => void;
 }) {
   const {
     toolId,
     projectId = null,
-    viewMode = "canvas",
     muses,
     openaiAgents,
     inspectorOpen,
@@ -80,6 +80,7 @@ export function StudioView(props: {
     onOpenAgentsTab,
   } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const tool = useMemo(() => findStudioTool(toolId), [toolId]);
 
   const [projects, setProjects] = useState<ToolProject[]>([]);
@@ -169,7 +170,7 @@ export function StudioView(props: {
     };
   }, [projectId]);
 
-  async function handleOpenProject(proj: ToolProject, mode: "canvas" | "office" = "canvas") {
+  async function handleOpenProject(proj: ToolProject) {
     openRequestIdRef.current = proj.id;
     setOpeningId(proj.id);
     const res = await getToolProject(proj.id);
@@ -182,7 +183,15 @@ export function StudioView(props: {
     if (projectIdRef.current && projectIdRef.current !== res.project.id) return;
     activeProjectRef.current = res.project;
     setActiveProject(res.project);
-    onSelectProjectRef.current?.(res.project.id, { viewMode: mode });
+    onSelectProjectRef.current?.(res.project.id);
+  }
+
+  function applyUpdatedProject(updated: ToolProject) {
+    setProjects((cur) => cur.map((p) => (p.id === updated.id ? updated : p)));
+    if (activeProjectRef.current?.id === updated.id) {
+      activeProjectRef.current = updated;
+      setActiveProject(updated);
+    }
   }
 
   function handleProjectSaved(saved: ToolProject, isNew: boolean) {
@@ -255,24 +264,6 @@ export function StudioView(props: {
   }
 
   if (canRenderActiveCanvas && activeProject) {
-    if (viewMode === "office") {
-      return (
-        <section className="studio-pane studio-canvas-mode" aria-label={tool.name}>
-          <Office3DView
-            project={activeProject}
-            muses={muses}
-            openaiAgents={openaiAgents}
-            onBack={() => {
-              openRequestIdRef.current = null;
-              activeProjectRef.current = null;
-              setActiveProject(null);
-              onSelectProjectRef.current?.(null);
-              void loadProjects();
-            }}
-          />
-        </section>
-      );
-    }
     const isLlmManaged = Boolean(activeProject.manager?.enabled);
     const CanvasComponent = isLlmManaged ? CinemaFlowLlmCanvas : CinemaFlowCanvas;
     return (
@@ -295,11 +286,7 @@ export function StudioView(props: {
           onProjectUpdated={(updated) => {
             if (activeProjectRef.current?.id !== updated.id) return;
             if (projectIdRef.current && projectIdRef.current !== updated.id) return;
-            activeProjectRef.current = updated;
-            setActiveProject(updated);
-            setProjects((cur) =>
-              cur.map((p) => (p.id === updated.id ? updated : p)),
-            );
+            applyUpdatedProject(updated);
           }}
         />
         {modalNode}
@@ -402,8 +389,12 @@ export function StudioView(props: {
               const summary = extractProjectSummary(proj);
               const oai = openaiMap.get(proj.openai_agent_id);
               const stamp = proj.updated_at || proj.created_at;
+              const isDone = proj.status === "done";
               return (
-                <article key={proj.id} className="studio-project-card">
+                <article
+                  key={proj.id}
+                  className={`studio-project-card${isDone ? " is-done" : ""}`}
+                >
                   <div className="studio-project-card-head">
                     <div className="studio-project-titles">
                       <h3>{proj.name}</h3>
@@ -411,14 +402,22 @@ export function StudioView(props: {
                         <p className="studio-project-desc">{proj.description}</p>
                       )}
                     </div>
-                    <span className="studio-scene-badge">
-                      <LayersIcon size={12} />
-                      <span>
-                        {summary.sceneCount > 0
-                          ? t("studio.scenesBadge", { count: summary.sceneCount })
-                          : t("studio.noPlanYet")}
+                    <div className="studio-project-badges">
+                      {isDone && (
+                        <span className="studio-done-badge">
+                          <CheckIcon size={12} />
+                          <span>{t("studio.doneBadge")}</span>
+                        </span>
+                      )}
+                      <span className="studio-scene-badge">
+                        <LayersIcon size={12} />
+                        <span>
+                          {summary.sceneCount > 0
+                            ? t("studio.scenesBadge", { count: summary.sceneCount })
+                            : t("studio.noPlanYet")}
+                        </span>
                       </span>
-                    </span>
+                    </div>
                   </div>
 
                   {summary.topic && (
@@ -463,7 +462,7 @@ export function StudioView(props: {
                       title={stamp ? fmtTime(stamp, lang) : ""}
                     >
                       {stamp
-                        ? t("studio.updatedAt", { time: fmtRelativeAge(stamp, lang) })
+                        ? t("studio.updatedAt", { time: fmtRelativeAge(stamp, lang, now) })
                         : ""}
                     </span>
 
@@ -472,18 +471,10 @@ export function StudioView(props: {
                         room={{ kind: "studio", toolId, projectId: proj.id }}
                         className="btn btn-sm"
                         disabled={openingId === proj.id}
-                        onClick={() => void handleOpenProject(proj, "canvas")}
+                        onClick={() => void handleOpenProject(proj)}
                       >
                         <PlayIcon size={12} />
                         <span>{t("studio.openCanvas")}</span>
-                      </NavigationLink>
-                      <NavigationLink
-                        room={{ kind: "studio", toolId, projectId: proj.id, viewMode: "office" }}
-                        className="btn-ghost btn-sm"
-                        disabled={openingId === proj.id}
-                        onClick={() => void handleOpenProject(proj, "office")}
-                      >
-                        <span>{t("office3d.viewOffice")}</span>
                       </NavigationLink>
                       <button
                         type="button"
@@ -493,6 +484,7 @@ export function StudioView(props: {
                         <EditIcon size={12} />
                         <span>{t("studio.editProject")}</span>
                       </button>
+                      <ProjectDoneButton project={proj} onUpdated={applyUpdatedProject} />
                       <button
                         type="button"
                         className="btn-ghost btn-sm danger"

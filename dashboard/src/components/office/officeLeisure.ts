@@ -21,3 +21,85 @@ export const HOST_REPLIES = {
     "Đi đứng cẩn thận, đừng va nhau.", "Có bác ở đây rồi, cứ yên tâm làm việc.",
   ],
 } as const;
+
+export type LeisureKind =
+  | "walk"
+  | "window"
+  | "chat"
+  | "drink"
+  | "coffee"
+  | "snack"
+  | "guard"
+  | "sneak"
+  | "secretary"
+  | "boss"
+  | "leaves"
+  | "teaseBarista"
+  | "restroom"
+  | "washFace"
+  | "fight";
+
+export const LEISURE_LABELS: Record<LeisureKind, string> = {
+  walk: "Đi dạo một vòng",
+  window: "Ngắm cảnh bên cửa sổ",
+  chat: "Tám chuyện một chút",
+  drink: "Đi uống nước",
+  coffee: "Đi pha cà phê",
+  snack: "Mua đồ ăn vặt",
+  guard: "Hỏi thăm bảo vệ",
+  sneak: "Thử trốn đi chơi",
+  fight: "Va nhau rồi cãi cọ!",
+  secretary: "Đi hỏi thăm thư ký",
+  boss: "Đi chào sếp",
+  leaves: "Lén vặt lá cây",
+  teaseBarista: "Đi trêu pha chế tí",
+  restroom: "Đi vệ sinh chút",
+  washFace: "Đi rửa mặt cho tỉnh",
+};
+
+export const NPC_RESTROOM_LINES = {
+  restroom: [
+    "Xin phép đi vệ sinh chút nhé.",
+    "Uống nhiều trà quá, đi WC cái đã.",
+    "Ra phòng vệ sinh một lát nhé.",
+  ],
+  washFace: [
+    "Đi rửa mặt cho tỉnh táo nào.",
+    "Rửa tay rửa mặt chút rồi quay lại.",
+  ],
+} as const;
+
+export const BARISTA_REACTIONS = [
+  "Này, đừng trêu chị đang pha đồ nhé!",
+  "Ủa làm gì vậy, để chị còn phục vụ khách!",
+  "Hư quá nha, gọi bác bảo vệ giờ!",
+  "Đừng phá quầy bar của chị chứ!",
+  "Trêu nữa là hết phần trà sữa nhé!",
+] as const;
+
+export const BARISTA_SERVE_LINES = [
+  "Mời anh dùng tách trà nóng nhé!",
+  "Em mang bánh ngọt với trà mời anh ạ.",
+  "Anh dùng tạm ly cà phê sữa đá nhé?",
+  "Gửi anh gói thuốc với ly trà đậm vị ạ.",
+  "Trà thơm mới pha xong, mời anh thưởng thức!",
+  "Chút bánh quy và trà chiều cho đỡ mệt anh nhé.",
+] as const;
+
+export const GUEST_THANKS_LINES = [
+  "Cảm ơn em nhé, thơm quá!",
+  "Tuyệt vời, đúng lúc anh đang khát.",
+  "Cảm ơn nhé, quán pha chuẩn vị đấy!",
+  "Ngon quá, cảm ơn em nhiều!",
+  "Đúng gu anh luôn, cảm ơn em!",
+] as const;
+
+export const GUEST_APPROVAL_OK_REPLIES = [
+  "Ok, quá tuyệt!",
+  "Ok em, duyệt luôn nhé!",
+  "Ok, ổn áp đấy!",
+  "Ok nha, đúng ý anh rồi!",
+  "Ok luôn, làm tốt lắm!",
+  "Ok, tiếp tục cảnh tiếp theo nhé!",
+] as const;
+

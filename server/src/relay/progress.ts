@@ -8,13 +8,31 @@ export const PROGRESS_STAGES = [
 export type ProgressStage = typeof PROGRESS_STAGES[number];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export function recordReportedStatus(museId: string, body: unknown): boolean {
+  if (!body || typeof body !== "object") return false;
+  const { status, relay_version, patch_seq } = body as Record<string, unknown>;
+  if (typeof status !== "string" || !/^[a-z][a-z _-]{0,31}$/i.test(status.trim())) return false;
+  const version = typeof relay_version === "string" && /^[0-9A-Za-z._+-]{1,64}$/.test(relay_version) ? relay_version : null;
+  const seq = typeof patch_seq === "number" && Number.isInteger(patch_seq) && patch_seq >= 0 && patch_seq <= 9999999 ? patch_seq : null;
+  const at = new Date().toISOString();
+  db.transaction(() => {
+    db.prepare(`INSERT INTO relay_reported_status (muse_id, status, at) VALUES (?, ?, ?)
+      ON CONFLICT(muse_id) DO UPDATE SET status=excluded.status, at=excluded.at`).run(museId, status.trim(), at);
+    if (version !== null || seq !== null) {
+      db.prepare(`UPDATE relay_muses SET relay_version=COALESCE(?, relay_version),
+        patch_seq=COALESCE(?, patch_seq), version_checked_at=? WHERE id=?`).run(version, seq, at, museId);
+    }
+  })();
+  return true;
+}
+
 export function latestRunnerProgress(ownerId: string, recipient: string) {
   const row = db.prepare(`
-    SELECT runner_id, stage, message_id, message_ids, note, at
+    SELECT NULLIF(runner_id, '') AS runner_id, stage, message_id, message_ids, note, at
     FROM relay_runner_progress WHERE owner_id = ? AND recipient = ?
     ORDER BY at DESC, rowid DESC LIMIT 1
   `).get(ownerId, recipient.toLowerCase()) as {
-    runner_id: string; stage: ProgressStage; message_id: string | null;
+    runner_id: string | null; stage: ProgressStage; message_id: string | null;
     message_ids: string; note: string | null; at: string;
   } | undefined;
   return row ? { ...row, message_ids: JSON.parse(row.message_ids) as string[] } : null;
@@ -32,11 +50,17 @@ export function reportProgress(
   const invalid = () => ({ status: 400, body: { error: "invalid_progress" } });
   if (!body || typeof body !== "object" || Array.isArray(body)) return invalid();
   const b = body as Record<string, unknown>;
-  if (typeof b.runner_id !== "string" || !b.runner_id.trim() ||
-      b.runner_id.length > 256 || /[\u0000-\u001f\u007f]/.test(b.runner_id) ||
-      !PROGRESS_STAGES.includes(b.stage as ProgressStage)) return invalid();
-  const runnerId = b.runner_id.trim();
+  if (!("stage" in b) && !("runner_id" in b)) {
+    return recordReportedStatus(muse.id, b) ? { status: 200, body: { ok: true } } : invalid();
+  }
   const stage = b.stage as ProgressStage;
+  if (!PROGRESS_STAGES.includes(stage)) return invalid();
+  const runnerlessSleep = stage === "sleeping" && b.runner_id === null;
+  if (!runnerlessSleep && (typeof b.runner_id !== "string" || !b.runner_id.trim() ||
+      b.runner_id.length > 256 || /[\u0000-\u001f\u007f]/.test(b.runner_id))) return invalid();
+  // Empty IDs are reserved for runnerless reports in the existing storage key.
+  const runnerId = typeof b.runner_id === "string" ? b.runner_id.trim() : "";
+  if (runnerlessSleep && (b.message_id != null || b.claim_id != null)) return invalid();
   if (b.note != null && (typeof b.note !== "string" || [...b.note].length > 200)) {
     return invalid();
   }
@@ -112,6 +136,7 @@ export function reportProgress(
         version_checked_at=CASE WHEN ? IS NOT NULL OR ? IS NOT NULL THEN ? ELSE version_checked_at END
       WHERE id=?
     `).run(headers.relayVersion, headers.patchSeq, headers.relayVersion, headers.patchSeq, at, muse.id);
+    recordReportedStatus(muse.id, b);
     return { status: 200, body: { ok: true, stage, at } };
   }).immediate();
 }

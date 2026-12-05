@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, type RefObject } from "react";
+import { useCallback, useLayoutEffect, useRef, type MutableRefObject, type RefObject } from "react";
 import type { GroupBubble, OpenAIMessage, ThreadItem } from "../types";
 
 /**
@@ -101,4 +101,39 @@ export function useReverseScrollRestore(
   }, [containerRef, itemCount]);
 
   return { captureBeforePrepend, hasPendingRestore };
+}
+
+/** Keep the thread at the end as previews resolve and change its height. */
+export function useReplyScroll(
+  roomId: string,
+  latestReplyAt: number,
+  loading: boolean,
+  followBottom: MutableRefObject<boolean>,
+  hasPendingRestore: () => boolean,
+  scrollToBottom: () => void,
+) {
+  const contentRef = useRef<HTMLDivElement>(null);
+  const previous = useRef({ roomId, latestReplyAt });
+
+  useLayoutEffect(() => {
+    if (loading) return;
+    const last = previous.current;
+    previous.current = { roomId, latestReplyAt };
+    if (last.roomId === roomId && latestReplyAt > last.latestReplyAt) {
+      followBottom.current = true;
+      scrollToBottom();
+    }
+  }, [roomId, latestReplyAt, loading, followBottom, scrollToBottom]);
+
+  useLayoutEffect(() => {
+    const content = contentRef.current;
+    if (!content || loading) return;
+    const observer = new ResizeObserver(() => {
+      if (followBottom.current && !hasPendingRestore()) scrollToBottom();
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [roomId, loading, followBottom, hasPendingRestore, scrollToBottom]);
+
+  return contentRef;
 }

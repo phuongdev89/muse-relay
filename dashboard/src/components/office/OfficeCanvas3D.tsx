@@ -1,10 +1,26 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import type { UsageReport } from "../../lib/api";
-import { buildOfficeEnvironment, type OfficePositions } from "./officeScene3D";
+import type { OfficeApprovalEvent, OfficeFleetProject } from "../../types";
+import {
+  buildOfficeEnvironment,
+  disposeObject3D,
+  type OfficeFacingPoint,
+  type OfficePositions,
+  type OfficeWaypoint,
+} from "./officeScene3D";
 import { createChibi3D, setActorBubble, type ChibiActor } from "./officeChibi3D";
-import { HOST_REPLIES } from "./officeLeisure";
+import {
+  BARISTA_REACTIONS,
+  BARISTA_SERVE_LINES,
+  GUEST_APPROVAL_OK_REPLIES,
+  GUEST_THANKS_LINES,
+  HOST_REPLIES,
+  LEISURE_LABELS,
+  NPC_RESTROOM_LINES,
+  type LeisureKind,
+} from "./officeLeisure";
 
 export interface OfficeCanvas3DMember {
   id: string;
@@ -21,6 +37,7 @@ export interface OfficeCanvas3DMember {
   desk_slot?: number;
   bunk_slot?: number;
   avatar_color?: string;
+  active_jobs_count?: number;
 }
 
 export interface OfficeCanvas3DProps {
@@ -36,8 +53,10 @@ export interface OfficeCanvas3DProps {
     assignee_member_id: string | null;
     status: string;
   }>;
-  briefingActive: boolean;
+  briefingActive?: boolean;
   approvedDocsCount: number;
+  projects?: OfficeFleetProject[];
+  recentApprovals?: OfficeApprovalEvent[];
   usageReports?: Map<string, UsageReport>;
   selectedMemberId: string | null;
   onSelectMember: (id: string | null) => void;
@@ -50,27 +69,49 @@ interface SecretaryWaypoint {
 }
 
 interface SecretaryQueuedTask {
+  kind: "muse_task" | "approval_report";
+  destZone: "work" | "lounge";
   targetX: number;
   targetZ: number;
   targetRot: number;
   bubbleText: string;
+  guestActorId?: string;
+  guestReplyText?: string;
 }
 
 interface SecretaryDeliveryState {
+  kind: "muse_task" | "approval_report";
   waypoints: SecretaryWaypoint[];
   wpIndex: number;
   phase: "to_desk" | "handing_over" | "returning";
   holdTimer: number;
   bubbleText: string;
+  guestActorId?: string;
+  guestReplyText?: string;
+}
+
+interface BaristaServiceState {
+  route: OfficeWaypoint[];
+  returnRoute: OfficeWaypoint[];
+  wpIndex: number;
+  phase: "outbound" | "serve" | "return";
+  until: number;
+  guestId: string;
+  serveX: number;
+  serveZ: number;
+  serveRot: number;
+  line: string;
+  thanked?: boolean;
+  isHost?: boolean;
 }
 
 interface LeisurePlan {
-  kind: "walk" | "window" | "chat" | "drink" | "guard" | "sneak" | "secretary" | "boss" | "leaves" | "fight";
-  route: Array<{ x: number; z: number }>;
+  kind: LeisureKind;
+  route: OfficeWaypoint[];
   waypoint: number;
   phase: "outbound" | "rest" | "return";
   until: number;
-  home: { x: number; z: number };
+  home: OfficeWaypoint;
   facing: number;
   labelUntil: number;
   peerId?: string;
@@ -84,7 +125,14 @@ interface ResultDelivery {
   waypoint: number;
   phase: "outbound" | "handover" | "return";
   holdUntil: number;
-  home: { x: number; z: number };
+  home: OfficeWaypoint;
+}
+
+interface SleepTransition {
+  until: number;
+  bed: { x: number; y: number; z: number; rot: number };
+  route: OfficeWaypoint[];
+  wpIndex: number;
 }
 
 const COLORS = [
@@ -102,29 +150,281 @@ const COLORS = [
   "#a855f7",
 ];
 const HAIRS = ["#1e293b", "#451a03", "#78350f", "#b45309", "#334155", "#7c2d12"];
-const SECRETARY_HOME: SecretaryWaypoint = { x: -7.6, z: -7.2, rot: -0.3 };
-const SECRETARY_BOSS_PICKUP: SecretaryWaypoint = { x: -9.0, z: -6.5 };
-const DOOR_BOSS_SIDE: SecretaryWaypoint = { x: -6.0, z: 1.5 };
-const DOOR_WORK_SIDE: SecretaryWaypoint = { x: -4.2, z: 1.5 };
-const GUARD_HOME = { x: 11.6, z: 8.6 };
-const LEISURE_LABELS: Record<LeisurePlan["kind"], string> = {
-  walk: "Đi dạo một vòng",
-  window: "Ngắm cảnh bên cửa sổ",
-  chat: "Tám chuyện một chút",
-  drink: "Đi uống nước",
-  guard: "Hỏi thăm bảo vệ",
-  sneak: "Thử trốn đi chơi",
-  fight: "Va nhau rồi cãi cọ!",
-  secretary: "Đi hỏi thăm thư ký",
-  boss: "Đi chào sếp",
-  leaves: "Lén vặt lá cây",
-};
+
+interface NpcRestroomVisit {
+  kind: "restroom" | "washFace";
+  phase: "outbound" | "rest" | "return";
+  route: OfficeWaypoint[];
+  returnRoute: OfficeWaypoint[];
+  wpIndex: number;
+  until: number;
+  targetRot: number;
+  homePos: OfficeWaypoint;
+  homeRot: number;
+  line: string;
+}
+
+function getZoneForX(
+  x: number,
+  z: number,
+  pos: OfficePositions,
+): "boss" | "lounge" | "work" | "dorm" | "restroom" {
+  if (x < pos.workDivX) {
+    return z < pos.bossDivZ ? "boss" : "lounge";
+  }
+  if (x < pos.dormDivX) return "work";
+  return z >= pos.restroom.bounds.minZ ? "restroom" : "dorm";
+}
+
+function buildSecretaryPath(
+  fromX: number,
+  fromZ: number,
+  toZone: "boss" | "lounge" | "work",
+  target: SecretaryWaypoint,
+  pickupFirst: boolean,
+  pos: OfficePositions,
+): SecretaryWaypoint[] {
+  const waypoints: SecretaryWaypoint[] = [];
+  let curZone = getZoneForX(fromX, fromZ, pos);
+  if (curZone === "dorm") curZone = "work";
+  let curX = fromX;
+  let curZ = fromZ;
+  const secExitPoint = { x: pos.secretaryHome.seatX, z: pos.secretaryHome.deskZ + 1.85 };
+  const bossFrontAisle = { x: pos.secretaryBossPickup.x, z: pos.bossDivZ - 0.9 };
+
+  // If Secretary is currently seated behind her rotated wall-side desk, step south around the desk first
+  if (curZone === "boss" && curX > pos.secretaryHome.deskX - 0.3 && curZ < pos.secretaryHome.deskZ + 1.4) {
+    waypoints.push(secExitPoint);
+    curX = secExitPoint.x;
+    curZ = secExitPoint.z;
+  }
+
+  // If Secretary is inside the restroom, step directly into the Workroom first
+  if (curZone === "restroom") {
+    waypoints.push(
+      pos.doorRestroomToWork,
+      pos.doorWorkToRestroom,
+      { x: pos.workLeftAisleX, z: pos.doorWorkToRestroom.z },
+      { x: pos.workLeftAisleX, z: pos.workAisleZ },
+    );
+    curZone = "work";
+    curX = pos.workLeftAisleX;
+    curZ = pos.workAisleZ;
+  }
+
+  const pushToBoss = (zFrom: "boss" | "lounge" | "work", startX: number, startZ: number) => {
+    if (zFrom === "lounge") {
+      waypoints.push(
+        { x: startX, z: startZ + 0.85 },
+        { x: pos.loungeAisleX, z: startZ + 0.85 },
+        { x: pos.loungeAisleX, z: pos.bossDivZ + 0.9 },
+        pos.doorBossToLounge,
+        { x: pos.doorBossToLounge.x, z: pos.bossDivZ - 0.9 },
+      );
+    } else if (zFrom === "work") {
+      waypoints.push(
+        { x: startX, z: pos.workAisleZ },
+        pos.doorWorkToBoss,
+        pos.doorBossToWork,
+      );
+    }
+  };
+
+  if (pickupFirst) {
+    pushToBoss(curZone, curX, curZ);
+    if (curZone !== "boss" || curZ > pos.bossDivZ - 1.5) {
+      waypoints.push(bossFrontAisle);
+    }
+    waypoints.push(pos.secretaryBossPickup);
+    curZone = "boss";
+    curX = pos.secretaryBossPickup.x;
+    curZ = pos.secretaryBossPickup.z;
+  }
+
+  if (toZone === "boss") {
+    if (curZone !== "boss") {
+      pushToBoss(curZone, curX, curZ);
+    }
+    if (target.x >= pos.secretaryHome.deskX - 0.2 && target.z < pos.secretaryHome.deskZ + 1.4) {
+      waypoints.push(secExitPoint);
+    }
+    waypoints.push(target);
+    return waypoints;
+  }
+
+  if (toZone === "work") {
+    if (curZone === "lounge") {
+      waypoints.push(
+        { x: curX, z: curZ + 0.85 },
+        { x: pos.loungeAisleX, z: curZ + 0.85 },
+        { x: pos.loungeAisleX, z: pos.doorLoungeToWork.z },
+        pos.doorLoungeToWork,
+        pos.doorWorkToLounge,
+        { x: pos.doorWorkToLounge.x, z: pos.workAisleZ },
+      );
+    } else if (curZone === "boss") {
+      if (curX < pos.secretaryHome.deskX - 1.2 && curZ < pos.bossDivZ - 0.9) {
+        waypoints.push(bossFrontAisle);
+      }
+      waypoints.push(pos.doorBossToWork, pos.doorWorkToBoss);
+    } else {
+      waypoints.push({ x: curX, z: pos.workAisleZ });
+    }
+    waypoints.push({ x: target.x, z: pos.workAisleZ }, target);
+    return waypoints;
+  }
+
+  // toZone === "lounge"
+  if (curZone === "work") {
+    waypoints.push(
+      { x: curX, z: pos.workAisleZ },
+      { x: pos.doorWorkToLounge.x, z: pos.workAisleZ },
+      pos.doorWorkToLounge,
+      pos.doorLoungeToWork,
+      { x: pos.loungeAisleX, z: pos.doorLoungeToWork.z },
+    );
+  } else if (curZone === "boss") {
+    if (curX < pos.secretaryHome.deskX - 1.2 && curZ < pos.bossDivZ - 0.9) {
+      waypoints.push(bossFrontAisle);
+    }
+    waypoints.push(
+      { x: pos.doorBossToLounge.x, z: pos.bossDivZ - 0.9 },
+      pos.doorBossToLounge,
+    );
+  } else {
+    waypoints.push(
+      { x: curX, z: curZ + 0.85 },
+      { x: pos.loungeAisleX, z: curZ + 0.85 },
+    );
+  }
+  waypoints.push(
+    { x: pos.loungeAisleX, z: target.z + 0.85 },
+    { x: target.x, z: target.z + 0.85 },
+    target,
+  );
+  return waypoints;
+}
+
+/** Route Guard cleanly across zone partitions using doorways without wall clipping. */
+function stepGuardToward(
+  guard: ChibiActor,
+  destX: number,
+  destZ: number,
+  pos: OfficePositions,
+): void {
+  const gx = guard.root.position.x;
+  const gz = guard.root.position.z;
+  const curZone = getZoneForX(gx, gz, pos);
+  const destZone = getZoneForX(destX, destZ, pos);
+
+  if (curZone === destZone) {
+    guard.tx = destX;
+    guard.tz = destZ;
+    return;
+  }
+
+  const stepDoorX = (wallX: number, entry: OfficeWaypoint, exit: OfficeWaypoint) => {
+    const aligned =
+      Math.abs(gx - wallX) <= Math.abs(entry.x - wallX) + 0.35 &&
+      Math.abs(gz - entry.z) <= 0.45;
+    const wp = aligned ? exit : entry;
+    guard.tx = wp.x;
+    guard.tz = wp.z;
+  };
+
+  const stepDoorZ = (wallZ: number, entry: OfficeWaypoint, exit: OfficeWaypoint) => {
+    const aligned =
+      Math.abs(gz - wallZ) <= Math.abs(entry.z - wallZ) + 0.35 &&
+      Math.abs(gx - entry.x) <= 0.45;
+    const wp = aligned ? exit : entry;
+    guard.tx = wp.x;
+    guard.tz = wp.z;
+  };
+
+  if (curZone === "dorm") {
+    stepDoorX(pos.dormDivX, pos.doorDormToWork, pos.doorWorkToDorm);
+  } else if (curZone === "restroom") {
+    stepDoorX(pos.dormDivX, pos.doorRestroomToWork, pos.doorWorkToRestroom);
+  } else if (curZone === "lounge") {
+    if (destZone === "boss") {
+      stepDoorZ(pos.bossDivZ, pos.doorBossToLounge, {
+        x: pos.doorBossToLounge.x,
+        z: pos.bossDivZ - 1.0,
+      });
+    } else {
+      stepDoorX(pos.workDivX, pos.doorLoungeToWork, pos.doorWorkToLounge);
+    }
+  } else if (curZone === "boss") {
+    if (destZone === "lounge") {
+      stepDoorZ(
+        pos.bossDivZ,
+        { x: pos.doorBossToLounge.x, z: pos.bossDivZ - 1.0 },
+        pos.doorBossToLounge,
+      );
+    } else {
+      stepDoorX(pos.workDivX, pos.doorBossToWork, pos.doorWorkToBoss);
+    }
+  } else {
+    // curZone === "work"
+    if (destZone === "dorm") {
+      stepDoorX(pos.dormDivX, pos.doorWorkToDorm, pos.doorDormToWork);
+    } else if (destZone === "restroom") {
+      stepDoorX(pos.dormDivX, pos.doorWorkToRestroom, pos.doorRestroomToWork);
+    } else if (destZone === "boss") {
+      stepDoorX(pos.workDivX, pos.doorWorkToBoss, pos.doorBossToWork);
+    } else {
+      stepDoorX(pos.workDivX, pos.doorWorkToLounge, pos.doorLoungeToWork);
+    }
+  }
+}
+
+function buildNpcRestroomRoute(
+  role: "director" | "secretary" | "guest",
+  homePos: OfficeWaypoint,
+  target: OfficeFacingPoint,
+  pos: OfficePositions,
+): { outbound: OfficeWaypoint[]; returnRoute: OfficeWaypoint[] } {
+  const outbound: OfficeWaypoint[] = [];
+  if (role === "director") {
+    outbound.push(
+      pos.bossFront,
+      { x: pos.doorBossToWork.x, z: pos.bossDivZ - 0.9 },
+      pos.doorBossToWork,
+      pos.doorWorkToBoss,
+    );
+  } else if (role === "secretary") {
+    outbound.push(
+      { x: pos.secretaryHome.seatX, z: pos.secretaryHome.deskZ + 1.85 },
+      pos.doorBossToWork,
+      pos.doorWorkToBoss,
+    );
+  } else {
+    outbound.push(
+      { x: homePos.x + 1.32, z: homePos.z + 0.15 },
+      { x: homePos.x + 1.32, z: homePos.z + 2.0 },
+      { x: pos.loungeAisleX, z: homePos.z + 2.0 },
+      { x: pos.loungeAisleX, z: pos.doorLoungeToWork.z },
+      pos.doorLoungeToWork,
+      pos.doorWorkToLounge,
+    );
+  }
+  outbound.push(
+    { x: pos.workLeftAisleX, z: role === "guest" ? pos.doorWorkToLounge.z : pos.workAisleZ },
+    { x: pos.workLeftAisleX, z: pos.doorWorkToRestroom.z },
+    pos.doorWorkToRestroom,
+    pos.doorRestroomToWork,
+    { x: target.x, z: target.z },
+  );
+  const returnRoute = [...outbound].reverse().slice(1).concat(homePos);
+  return { outbound, returnRoute };
+}
 
 export function OfficeCanvas3D({
   director,
   members,
   tasks,
-  briefingActive,
+  projects = [],
+  recentApprovals = [],
   usageReports,
   selectedMemberId,
   onSelectMember,
@@ -133,22 +433,53 @@ export function OfficeCanvas3D({
   const labelsRef = useRef<HTMLDivElement>(null);
   const actorsRef = useRef<Map<string, ChibiActor>>(new Map());
   const positionsRef = useRef<OfficePositions | null>(null);
+  const envGroupRef = useRef<THREE.Group | null>(null);
+  const envSigRef = useRef<string>("");
   const sceneRef = useRef<THREE.Scene | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const dirLightRef = useRef<THREE.DirectionalLight | null>(null);
+
   const secretaryQueueRef = useRef<SecretaryQueuedTask[]>([]);
   const secretaryDeliveryRef = useRef<SecretaryDeliveryState | null>(null);
+  const baristaServiceRef = useRef<BaristaServiceState | null>(null);
+  const nextBaristaServeRef = useRef<number>(0);
+  const bossApprovalAnnounceRef = useRef<{ text: string; until: number } | null>(null);
+  const directorStateRef = useRef<{
+    displayName: string;
+    liveStatus?: string;
+    bubbleText?: string | null;
+    bubbleKind?: "assign" | "receive" | "work" | "present" | "error" | "chat" | null;
+  }>({ displayName: "Sếp LLM" });
+
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const seededInitialEventsRef = useRef(false);
+  const seenApprovalIdsRef = useRef<Set<string>>(new Set());
+  const seededInitialApprovalsRef = useRef(false);
+
   const onSelectMemberRef = useRef(onSelectMember);
-  const idleHomesRef = useRef(new Map<string, { x: number; z: number }>());
+  const idleHomesRef = useRef(new Map<string, OfficeWaypoint>());
   const leisurePlansRef = useRef(new Map<string, LeisurePlan>());
   const nextLeisureRef = useRef(new Map<string, number>());
   const resultDeliveriesRef = useRef(new Map<string, ResultDelivery>());
-  const sleepTransitionsRef = useRef(new Map<string, {
-    until: number;
-    bed: { x: number; y: number; z: number };
-  }>());
+  const sleepTransitionsRef = useRef(new Map<string, SleepTransition>());
+  const wakeTransitionsRef = useRef(new Map<string, { route: OfficeWaypoint[]; wpIndex: number }>());
   const presentedEventsRef = useRef(new Map<string, string>());
+  const jobBubbleTimersRef = useRef(new Map<string, { key: string; expiresAt: number }>());
+  const npcRestroomVisitsRef = useRef(new Map<string, NpcRestroomVisit>());
+  const nextNpcRestroomRef = useRef(new Map<string, number>());
+  const workingDeskIndicesRef = useRef(new Set<number>());
+  const guestRepliesRef = useRef(
+    new Map<string, { text: string; until: number; isApprovalOk?: boolean }>(),
+  );
   onSelectMemberRef.current = onSelectMember;
+
+  const staffMembers = useMemo(
+    () => members.filter((m) => m.member_kind !== "openai"),
+    [members],
+  );
+  const museCount = staffMembers.length;
+  const projectsSig = projects.map((p) => `${p.id}:${p.name}`).join("|");
 
   // Initialize Three.js Scene once
   useEffect(() => {
@@ -162,16 +493,16 @@ export function OfficeCanvas3D({
 
     const w = wrap.clientWidth || 800;
     const h = wrap.clientHeight || 600;
-    const camera = new THREE.PerspectiveCamera(38, w / h, 0.1, 200);
+    const camera = new THREE.PerspectiveCamera(38, w / h, 0.1, 260);
+    cameraRef.current = camera;
     const fitCamera = (width: number, height: number) => {
       camera.aspect = width / height;
       camera.fov = THREE.MathUtils.radToDeg(
-        2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(38 / 2)) * Math.max(1, 1.65 * height / width)),
+        2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(38 / 2)) * Math.max(1, (1.65 * height) / width)),
       );
       camera.updateProjectionMatrix();
     };
     fitCamera(w, h);
-    camera.position.set(0, 26, 26);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setSize(w, h);
@@ -186,32 +517,46 @@ export function OfficeCanvas3D({
     controls.maxPolarAngle = Math.PI / 2.25;
     controls.minPolarAngle = 0.35;
     controls.minDistance = 14;
-    controls.maxDistance = 45;
-    controls.target.set(0, 0, 0);
+    controlsRef.current = controls;
 
     const hemi = new THREE.HemisphereLight("#fff7ed", "#334155", 1.15);
     scene.add(hemi);
 
     const dirLight = new THREE.DirectionalLight("#fffbeb", 1.55);
-    dirLight.position.set(14, 26, 16);
+    dirLight.position.set(16, 30, 18);
     dirLight.castShadow = true;
     dirLight.shadow.mapSize.set(2048, 2048);
-    dirLight.shadow.camera.left = -22;
-    dirLight.shadow.camera.right = 22;
-    dirLight.shadow.camera.top = 16;
-    dirLight.shadow.camera.bottom = -16;
     dirLight.shadow.bias = -0.0005;
     scene.add(dirLight);
+    dirLightRef.current = dirLight;
 
-    positionsRef.current = buildOfficeEnvironment(scene);
+    const initialEnv = buildOfficeEnvironment(scene, { museCount, projects });
+    envGroupRef.current = initialEnv.group;
+    positionsRef.current = initialEnv.positions;
+    envSigRef.current = `${museCount}::${projectsSig}`;
 
-    // Static NPCs: Director, Secretary, Guard
+    const { bounds } = initialEnv.positions;
+    controls.maxDistance = bounds.maxCameraDist;
+    controls.target.set(bounds.centerX, 0, bounds.centerZ);
+    camera.position.set(
+      bounds.centerX,
+      Math.max(26, bounds.depth * 1.1),
+      bounds.centerZ + Math.max(28, bounds.width * 0.62),
+    );
+    dirLight.shadow.camera.left = bounds.minX - 6;
+    dirLight.shadow.camera.right = bounds.maxX + 6;
+    dirLight.shadow.camera.top = bounds.maxZ + 6;
+    dirLight.shadow.camera.bottom = bounds.minZ - 6;
+    dirLight.shadow.camera.updateProjectionMatrix();
+
+    // Static NPCs: Director, Secretary, Guard, Barista
+    const pos = initialEnv.positions;
     const dirActor = createChibi3D(scene, labelsEl, {
       id: "__director__",
       name: director?.display_name || "Sếp LLM",
-      x: -10.5,
-      z: -7.8,
-      rot: 0,
+      x: pos.bossHome.x,
+      z: pos.bossHome.z,
+      rot: pos.bossHome.rot,
       color: "#1e293b",
       glasses: true,
       state: "sit",
@@ -219,29 +564,44 @@ export function OfficeCanvas3D({
     const secActor = createChibi3D(scene, labelsEl, {
       id: "__secretary__",
       name: "Thư ký",
-      x: SECRETARY_HOME.x,
-      z: SECRETARY_HOME.z,
-      rot: SECRETARY_HOME.rot,
+      x: pos.secretaryHome.seatX,
+      z: pos.secretaryHome.seatZ,
+      rot: pos.secretaryHome.rot,
       color: "#e11d48",
       head: "ponytail",
       hair: "#3b2f2f",
       female: true,
-      state: "stand",
+      state: "sit",
     });
     const guardActor = createChibi3D(scene, labelsEl, {
       id: "__guard__",
       name: "Bảo vệ",
-      x: GUARD_HOME.x,
-      z: GUARD_HOME.z,
-      rot: -Math.PI / 4,
+      x: pos.guardHome.x,
+      z: pos.guardHome.z,
+      rot: pos.guardHome.rot,
       color: "#1e3a8a",
       head: "cap",
       state: "sleep",
+    });
+    const baristaActor = createChibi3D(scene, labelsEl, {
+      id: "__barista__",
+      name: "Pha chế",
+      x: pos.baristaHome.x,
+      z: pos.baristaHome.z,
+      rot: pos.baristaHome.rot,
+      color: "#7c2d12",
+      head: "ponytail",
+      hair: "#451a03",
+      female: true,
+      accessories: ["tray"],
+      state: pos.loungeGuests.length === 0 ? "sleep" : "idle",
     });
 
     actorsRef.current.set("__director__", dirActor);
     actorsRef.current.set("__secretary__", secActor);
     actorsRef.current.set("__guard__", guardActor);
+    actorsRef.current.set("__barista__", baristaActor);
+    nextBaristaServeRef.current = performance.now() / 1000 + 18 + Math.random() * 14;
 
     const clock = new THREE.Clock();
     const projVec = new THREE.Vector3();
@@ -256,29 +616,33 @@ export function OfficeCanvas3D({
     const sparkMaterial = new THREE.MeshBasicMaterial({ color: "#ffcf33" });
     const touchingPairs = new Map<string, [string, string]>();
 
-    const advanceSecretaryDelivery = (dt: number) => {
+    const advanceSecretaryDelivery = (dt: number, now: number) => {
       const secretary = actorsRef.current.get("__secretary__");
-      if (!secretary) return;
+      const curPos = positionsRef.current;
+      if (!secretary || !curPos) return;
 
       const startNextQueued = () => {
         const next = secretaryQueueRef.current.shift();
         if (!next) return false;
-        const onBossSide = secretary.root.position.x < -5.2;
-        const waypoints: SecretaryWaypoint[] = onBossSide
-          ? [
-              SECRETARY_BOSS_PICKUP,
-              DOOR_BOSS_SIDE,
-              DOOR_WORK_SIDE,
-              { x: next.targetX, z: next.targetZ, rot: next.targetRot },
-            ]
-          : [{ x: next.targetX, z: next.targetZ, rot: next.targetRot }];
+        npcRestroomVisitsRef.current.delete("__secretary__");
+        const waypoints = buildSecretaryPath(
+          secretary.root.position.x,
+          secretary.root.position.z,
+          next.destZone,
+          { x: next.targetX, z: next.targetZ, rot: next.targetRot },
+          true,
+          curPos,
+        );
 
         secretaryDeliveryRef.current = {
+          kind: next.kind,
           waypoints,
           wpIndex: 0,
           phase: "to_desk",
           holdTimer: 0,
           bubbleText: next.bubbleText,
+          guestActorId: next.guestActorId,
+          guestReplyText: next.guestReplyText,
         };
         secretary.docMesh.visible = true;
         secretary.state = "present";
@@ -287,7 +651,18 @@ export function OfficeCanvas3D({
       };
 
       if (!secretaryDeliveryRef.current) {
-        startNextQueued();
+        if (!startNextQueued()) {
+          if (npcRestroomVisitsRef.current.has("__secretary__")) {
+            return;
+          }
+          // Sit at Secretary's desk when idle
+          secretary.tx = curPos.secretaryHome.seatX;
+          secretary.tz = curPos.secretaryHome.seatZ;
+          secretary.tRot = curPos.secretaryHome.rot;
+          secretary.state = "sit";
+          secretary.docMesh.visible = false;
+          return;
+        }
       }
 
       const deliv = secretaryDeliveryRef.current;
@@ -297,7 +672,7 @@ export function OfficeCanvas3D({
         const wp = deliv.waypoints[deliv.wpIndex];
         if (!wp) {
           deliv.phase = "handing_over";
-          deliv.holdTimer = 1.1;
+          deliv.holdTimer = deliv.kind === "approval_report" ? 2.4 : 1.1;
           return;
         }
         secretary.tx = wp.x;
@@ -307,13 +682,20 @@ export function OfficeCanvas3D({
           wp.x - secretary.root.position.x,
           wp.z - secretary.root.position.z,
         );
-        if (dist <= 0.14) {
+        if (dist <= 0.16) {
           deliv.wpIndex += 1;
           if (deliv.wpIndex >= deliv.waypoints.length) {
             deliv.phase = "handing_over";
-            deliv.holdTimer = 1.1;
+            deliv.holdTimer = deliv.kind === "approval_report" ? 2.4 : 1.1;
             secretary.state = "present";
             secretary.docMesh.visible = true;
+            if (deliv.kind === "approval_report" && deliv.guestActorId && deliv.guestReplyText) {
+              guestRepliesRef.current.set(deliv.guestActorId, {
+                text: deliv.guestReplyText,
+                until: now + 3.4,
+                isApprovalOk: true,
+              });
+            }
           }
         }
       } else if (deliv.phase === "handing_over") {
@@ -321,11 +703,20 @@ export function OfficeCanvas3D({
         if (deliv.holdTimer <= 0) {
           secretaryDeliveryRef.current = null;
           if (!startNextQueued()) {
-            const returnWaypoints: SecretaryWaypoint[] =
-              secretary.root.position.x >= -5.2
-                ? [DOOR_WORK_SIDE, DOOR_BOSS_SIDE, SECRETARY_HOME]
-                : [SECRETARY_HOME];
+            const returnWaypoints = buildSecretaryPath(
+              secretary.root.position.x,
+              secretary.root.position.z,
+              "boss",
+              {
+                x: curPos.secretaryHome.seatX,
+                z: curPos.secretaryHome.seatZ,
+                rot: curPos.secretaryHome.rot,
+              },
+              false,
+              curPos,
+            );
             secretaryDeliveryRef.current = {
+              kind: deliv.kind,
               waypoints: returnWaypoints,
               wpIndex: 0,
               phase: "returning",
@@ -338,8 +729,7 @@ export function OfficeCanvas3D({
           }
         }
       } else if (deliv.phase === "returning") {
-        // If a new task arrives while returning on the workroom side, pivot directly to it
-        if (secretaryQueueRef.current.length > 0 && secretary.root.position.x >= -5.2) {
+        if (secretaryQueueRef.current.length > 0) {
           secretaryDeliveryRef.current = null;
           startNextQueued();
           return;
@@ -347,8 +737,10 @@ export function OfficeCanvas3D({
         const wp = deliv.waypoints[deliv.wpIndex];
         if (!wp) {
           secretaryDeliveryRef.current = null;
-          secretary.state = "stand";
-          secretary.tRot = SECRETARY_HOME.rot ?? -0.3;
+          secretary.tx = curPos.secretaryHome.seatX;
+          secretary.tz = curPos.secretaryHome.seatZ;
+          secretary.tRot = curPos.secretaryHome.rot;
+          secretary.state = "sit";
           return;
         }
         secretary.tx = wp.x;
@@ -357,16 +749,381 @@ export function OfficeCanvas3D({
           wp.x - secretary.root.position.x,
           wp.z - secretary.root.position.z,
         );
-        if (dist <= 0.14) {
+        if (dist <= 0.16) {
           deliv.wpIndex += 1;
           if (deliv.wpIndex >= deliv.waypoints.length) {
             secretaryDeliveryRef.current = null;
-            secretary.tx = SECRETARY_HOME.x;
-            secretary.tz = SECRETARY_HOME.z;
-            secretary.tRot = SECRETARY_HOME.rot ?? -0.3;
-            secretary.state = "stand";
+            secretary.tx = curPos.secretaryHome.seatX;
+            secretary.tz = curPos.secretaryHome.seatZ;
+            secretary.tRot = curPos.secretaryHome.rot;
+            secretary.state = "sit";
             secretary.docMesh.visible = false;
           }
+        }
+      }
+    };
+
+    const advanceBarista = (now: number) => {
+      const barista = actorsRef.current.get("__barista__");
+      const curPos = positionsRef.current;
+      if (!barista || !curPos) return;
+
+      const guests = curPos.loungeGuests;
+      const tray = barista.accessories.tray;
+      const isReacting = hostReplies.has("__barista__");
+
+      if (guests.length === 0) {
+        baristaServiceRef.current = null;
+        if (tray) tray.visible = false;
+        barista.tx = curPos.baristaHome.x;
+        barista.tz = curPos.baristaHome.z;
+        if (isReacting) {
+          barista.state = "receive";
+        } else {
+          barista.tRot = curPos.baristaHome.rot;
+          barista.state = "sleep";
+          setActorBubble(barista, null);
+        }
+        return;
+      }
+
+      let service = baristaServiceRef.current;
+      if (!service) {
+        barista.tx = curPos.baristaHome.x;
+        barista.tz = curPos.baristaHome.z;
+        if (isReacting) {
+          barista.state = "receive";
+        } else {
+          barista.tRot = curPos.baristaHome.rot;
+          barista.state = "idle";
+          setActorBubble(barista, null);
+        }
+        if (tray) tray.visible = false;
+
+        if (!isReacting && now >= nextBaristaServeRef.current) {
+          const line = BARISTA_SERVE_LINES[Math.floor(Math.random() * BARISTA_SERVE_LINES.length)]!;
+          type ServeCandidate = {
+            id: string;
+            serveX: number;
+            serveZ: number;
+            serveRot: number;
+            isHost: boolean;
+            route: OfficeWaypoint[];
+          };
+          const candidates: ServeCandidate[] = guests
+            .filter((guestSpot) => !npcRestroomVisitsRef.current.has(`__guest__${guestSpot.projectId}`))
+            .map((guestSpot) => ({
+              id: `__guest__${guestSpot.projectId}`,
+              serveX: guestSpot.serveX,
+              serveZ: guestSpot.serveZ,
+              serveRot: guestSpot.serveRot,
+              isHost: false,
+              route: [
+                { x: curPos.baristaHome.x, z: curPos.baristaPickup.z },
+                { x: curPos.baristaPickup.x, z: curPos.baristaPickup.z },
+                { x: curPos.baristaPickup.x, z: guestSpot.serveZ + 0.85 },
+                { x: guestSpot.serveX, z: guestSpot.serveZ + 0.85 },
+                { x: guestSpot.serveX, z: guestSpot.serveZ },
+              ],
+            }));
+
+          const buildBossRoomRoute = (sx: number, sz: number): OfficeWaypoint[] => [
+            { x: curPos.baristaHome.x, z: curPos.baristaPickup.z },
+            { x: curPos.baristaPickup.x, z: curPos.baristaPickup.z },
+            { x: curPos.baristaPickup.x, z: curPos.doorLoungeToWork.z },
+            { x: curPos.loungeAisleX, z: curPos.doorLoungeToWork.z },
+            curPos.doorBossToLounge,
+            { x: curPos.doorBossToLounge.x, z: curPos.bossDivZ - 0.9 },
+            { x: sx, z: curPos.bossDivZ - 0.9 },
+            { x: sx, z: sz },
+          ];
+
+          if (!bossApprovalAnnounceRef.current && !npcRestroomVisitsRef.current.has("__director__")) {
+            const sx = curPos.bossFront.x + 0.7;
+            const sz = curPos.bossFront.z;
+            candidates.push({
+              id: "__director__",
+              serveX: sx,
+              serveZ: sz,
+              serveRot: Math.atan2(curPos.bossHome.x - sx, curPos.bossHome.z - sz),
+              isHost: true,
+              route: buildBossRoomRoute(sx, sz),
+            });
+          }
+          if (!secretaryDeliveryRef.current && !npcRestroomVisitsRef.current.has("__secretary__")) {
+            const sx = curPos.secretaryHome.deskX - 1.15;
+            const sz = curPos.secretaryHome.deskZ;
+            candidates.push({
+              id: "__secretary__",
+              serveX: sx,
+              serveZ: sz,
+              serveRot: Math.PI / 2,
+              isHost: true,
+              route: buildBossRoomRoute(sx, sz),
+            });
+          }
+          if (candidates.length === 0) return;
+
+          const picked = candidates[Math.floor(Math.random() * candidates.length)]!;
+          const returnRoute = [...picked.route]
+            .reverse()
+            .slice(1)
+            .concat({ x: curPos.baristaHome.x, z: curPos.baristaHome.z });
+
+          service = {
+            phase: "outbound",
+            wpIndex: 0,
+            until: 0,
+            guestId: picked.id,
+            serveX: picked.serveX,
+            serveZ: picked.serveZ,
+            serveRot: picked.serveRot,
+            line,
+            route: picked.route,
+            returnRoute,
+            isHost: picked.isHost,
+          };
+          baristaServiceRef.current = service;
+        } else {
+          return;
+        }
+      }
+
+      if (service.phase === "outbound") {
+        if (tray) tray.visible = true;
+        barista.state = "present";
+        setActorBubble(barista, service.line, "chat");
+        const wp = service.route[service.wpIndex];
+        if (!wp) {
+          service.phase = "serve";
+          service.until = now + 2.6;
+          return;
+        }
+        barista.tx = wp.x;
+        barista.tz = wp.z;
+        if (Math.hypot(wp.x - barista.root.position.x, wp.z - barista.root.position.z) <= 0.16) {
+          service.wpIndex += 1;
+          if (service.wpIndex >= service.route.length) {
+            service.phase = "serve";
+            service.until = now + 2.6;
+          }
+        }
+      } else if (service.phase === "serve") {
+        if (tray) tray.visible = true;
+        barista.tRot = service.serveRot;
+        barista.state = "present";
+        setActorBubble(barista, service.line, "chat");
+        if (!service.thanked) {
+          service.thanked = true;
+          const thanks = GUEST_THANKS_LINES[Math.floor(Math.random() * GUEST_THANKS_LINES.length)]!;
+          if (service.isHost) {
+            const busy =
+              (service.guestId === "__director__" && bossApprovalAnnounceRef.current) ||
+              (service.guestId === "__secretary__" && secretaryDeliveryRef.current);
+            if (!busy) {
+              hostReplies.set(service.guestId, { text: thanks, until: now + 2.8 });
+            }
+          } else {
+            const existingReply = guestRepliesRef.current.get(service.guestId);
+            if (!existingReply || (!existingReply.isApprovalOk && now >= existingReply.until)) {
+              guestRepliesRef.current.set(service.guestId, { text: thanks, until: now + 2.8 });
+            }
+          }
+        }
+        if (now >= service.until) {
+          service.phase = "return";
+          service.wpIndex = 0;
+          service.route = service.returnRoute;
+          if (tray) tray.visible = false;
+          setActorBubble(barista, null);
+        }
+      } else {
+        if (tray) tray.visible = false;
+        barista.state = "idle";
+        setActorBubble(barista, null);
+        const wp = service.route[service.wpIndex];
+        if (!wp) {
+          baristaServiceRef.current = null;
+          nextBaristaServeRef.current = now + 38 + Math.random() * 27;
+          barista.tx = curPos.baristaHome.x;
+          barista.tz = curPos.baristaHome.z;
+          barista.tRot = curPos.baristaHome.rot;
+          return;
+        }
+        barista.tx = wp.x;
+        barista.tz = wp.z;
+        if (Math.hypot(wp.x - barista.root.position.x, wp.z - barista.root.position.z) <= 0.16) {
+          service.wpIndex += 1;
+          if (service.wpIndex >= service.route.length) {
+            baristaServiceRef.current = null;
+            nextBaristaServeRef.current = now + 38 + Math.random() * 27;
+            barista.tx = curPos.baristaHome.x;
+            barista.tz = curPos.baristaHome.z;
+            barista.tRot = curPos.baristaHome.rot;
+          }
+        }
+      }
+    };
+
+    const advanceNpcRestroomVisits = (now: number) => {
+      const curPos = positionsRef.current;
+      if (!curPos) return;
+
+      // Advance active restroom visits
+      npcRestroomVisitsRef.current.forEach((visit, id) => {
+        const actor = actorsRef.current.get(id);
+        if (!actor) {
+          npcRestroomVisitsRef.current.delete(id);
+          return;
+        }
+        if (visit.phase === "outbound") {
+          actor.state = "idle";
+          setActorBubble(actor, visit.line, "chat");
+          const wp = visit.route[visit.wpIndex];
+          if (!wp) {
+            visit.phase = "rest";
+            visit.until = now + 5 + Math.random() * 2.5;
+            return;
+          }
+          actor.tx = wp.x;
+          actor.tz = wp.z;
+          if (Math.hypot(wp.x - actor.root.position.x, wp.z - actor.root.position.z) <= 0.18) {
+            visit.wpIndex += 1;
+            if (visit.wpIndex >= visit.route.length) {
+              visit.phase = "rest";
+              visit.until = now + 5 + Math.random() * 2.5;
+            }
+          }
+        } else if (visit.phase === "rest") {
+          actor.tRot = visit.targetRot;
+          actor.state = visit.kind === "restroom" ? "sit" : "idle";
+          setActorBubble(actor, visit.until - now > 2.2 ? visit.line : null, "chat");
+          if (now >= visit.until) {
+            visit.phase = "return";
+            visit.wpIndex = 0;
+            setActorBubble(actor, null);
+          }
+        } else {
+          actor.state = "idle";
+          setActorBubble(actor, null);
+          const wp = visit.returnRoute[visit.wpIndex];
+          if (!wp) {
+            npcRestroomVisitsRef.current.delete(id);
+            actor.tx = visit.homePos.x;
+            actor.tz = visit.homePos.z;
+            actor.tRot = visit.homeRot;
+            actor.state = "sit";
+            nextNpcRestroomRef.current.set(id, now + 42 + Math.random() * 44);
+            return;
+          }
+          actor.tx = wp.x;
+          actor.tz = wp.z;
+          if (Math.hypot(wp.x - actor.root.position.x, wp.z - actor.root.position.z) <= 0.18) {
+            visit.wpIndex += 1;
+            if (visit.wpIndex >= visit.returnRoute.length) {
+              npcRestroomVisitsRef.current.delete(id);
+              actor.tx = visit.homePos.x;
+              actor.tz = visit.homePos.z;
+              actor.tRot = visit.homeRot;
+              actor.state = "sit";
+              nextNpcRestroomRef.current.set(id, now + 42 + Math.random() * 44);
+            }
+          }
+        }
+      });
+
+      // Keep restroom occupancy low (1 NPC or Muse inside at a time)
+      const restroomBusy =
+        npcRestroomVisitsRef.current.size > 0 ||
+        [...leisurePlansRef.current.values()].some(
+          (p) => p.kind === "restroom" || p.kind === "washFace",
+        );
+      if (restroomBusy) return;
+
+      const tryStartVisit = (
+        id: string,
+        role: "director" | "secretary" | "guest",
+        homePos: OfficeWaypoint,
+        homeRot: number,
+        canLeave: boolean,
+        staggerOffset: number,
+      ) => {
+        if (!nextNpcRestroomRef.current.has(id)) {
+          nextNpcRestroomRef.current.set(id, now + staggerOffset + Math.random() * 20);
+        }
+        if (!canLeave || now < nextNpcRestroomRef.current.get(id)!) return false;
+        const kind: "restroom" | "washFace" = Math.random() < 0.65 ? "restroom" : "washFace";
+        const target = kind === "restroom" ? curPos.restroom.toilet : curPos.restroom.sink;
+        const lines = NPC_RESTROOM_LINES[kind];
+        const line = lines[Math.floor(Math.random() * lines.length)]!;
+        const { outbound, returnRoute } = buildNpcRestroomRoute(role, homePos, target, curPos);
+        npcRestroomVisitsRef.current.set(id, {
+          kind,
+          phase: "outbound",
+          route: outbound,
+          returnRoute,
+          wpIndex: 0,
+          until: 0,
+          targetRot: target.rot,
+          homePos,
+          homeRot,
+          line,
+        });
+        return true;
+      };
+
+      const directorBusy =
+        Boolean(bossApprovalAnnounceRef.current) ||
+        directorStateRef.current.liveStatus === "thinking" ||
+        directorStateRef.current.liveStatus === "assigning" ||
+        baristaServiceRef.current?.guestId === "__director__";
+      if (
+        tryStartVisit(
+          "__director__",
+          "director",
+          { x: curPos.bossHome.x, z: curPos.bossHome.z },
+          curPos.bossHome.rot,
+          !directorBusy,
+          16,
+        )
+      ) {
+        return;
+      }
+
+      const secretaryBusy =
+        Boolean(secretaryDeliveryRef.current) ||
+        secretaryQueueRef.current.length > 0 ||
+        baristaServiceRef.current?.guestId === "__secretary__";
+      if (
+        tryStartVisit(
+          "__secretary__",
+          "secretary",
+          { x: curPos.secretaryHome.seatX, z: curPos.secretaryHome.seatZ },
+          curPos.secretaryHome.rot,
+          !secretaryBusy,
+          24,
+        )
+      ) {
+        return;
+      }
+
+      for (const guestSpot of curPos.loungeGuests) {
+        const guestId = `__guest__${guestSpot.projectId}`;
+        const guestBusy =
+          guestRepliesRef.current.has(guestId) ||
+          baristaServiceRef.current?.guestId === guestId ||
+          secretaryDeliveryRef.current?.guestActorId === guestId;
+        if (
+          tryStartVisit(
+            guestId,
+            "guest",
+            { x: guestSpot.seatX, z: guestSpot.seatZ },
+            guestSpot.seatRot,
+            !guestBusy,
+            14,
+          )
+        ) {
+          break;
         }
       }
     };
@@ -378,57 +1135,236 @@ export function OfficeCanvas3D({
       lastTime = t;
       const cw = wrap.clientWidth || 800;
       const ch = wrap.clientHeight || 600;
-
-      advanceSecretaryDelivery(dt);
       const now = performance.now() / 1000;
+      const positions = positionsRef.current;
+      if (!positions) return;
+
+      // Director approval announcement state
+      const dirActor = actorsRef.current.get("__director__");
+      if (dirActor) {
+        const announce = bossApprovalAnnounceRef.current;
+        const dState = directorStateRef.current;
+        const dirUrgent =
+          Boolean(announce && now < announce.until) ||
+          dState.liveStatus === "thinking" ||
+          dState.liveStatus === "assigning";
+        if (dirUrgent && npcRestroomVisitsRef.current.has("__director__")) {
+          npcRestroomVisitsRef.current.delete("__director__");
+          dirActor.tx = positions.bossHome.x;
+          dirActor.tz = positions.bossHome.z;
+        }
+        if (announce && now < announce.until) {
+          dirActor.state = "assign";
+          dirActor.tRot = Math.PI / 3;
+          setActorBubble(dirActor, announce.text, "assign");
+        } else {
+          if (announce && now >= announce.until) bossApprovalAnnounceRef.current = null;
+          if (!npcRestroomVisitsRef.current.has("__director__")) {
+            dirActor.tx = positions.bossHome.x;
+            dirActor.tz = positions.bossHome.z;
+            if (dState.liveStatus === "assigning" || dState.liveStatus === "speaking") {
+              dirActor.state = "assign";
+              dirActor.tRot = Math.PI / 3;
+            } else if (dState.liveStatus === "thinking") {
+              dirActor.state = "thinking";
+              dirActor.tRot = positions.bossHome.rot;
+            } else {
+              dirActor.state = "sit";
+              dirActor.tRot = positions.bossHome.rot;
+            }
+            if (!hostReplies.has("__director__")) {
+              setActorBubble(dirActor, dState.bubbleText, dState.bubbleKind);
+            }
+          }
+        }
+      }
+
+      advanceSecretaryDelivery(dt, now);
+      advanceBarista(now);
+      advanceNpcRestroomVisits(now);
+
       const returnFromBreak = (plan: LeisurePlan) => {
         plan.phase = "return";
         plan.route = [...plan.route].reverse().slice(1).concat(plan.home);
         plan.waypoint = 0;
       };
+
       idleHomesRef.current.forEach((home, id) => {
         const actor = actorsRef.current.get(id);
         if (!actor) return;
         let plan = leisurePlansRef.current.get(id);
         if (!nextLeisureRef.current.has(id)) nextLeisureRef.current.set(id, now + 3 + Math.random() * 9);
         if (!plan && now >= nextLeisureRef.current.get(id)!) {
-          const peer = [...idleHomesRef.current.entries()].find(([peerId, peerHome]) =>
-            peerId !== id && !leisurePlansRef.current.has(peerId) &&
-            Math.abs(peerHome.z - home.z) < 1 && Math.abs(peerHome.x - home.x) < 5);
-          const activities = ["walk", "window", "drink", "guard", "sneak", "secretary", "boss", "leaves"] as const;
-          const kind = Math.random() < 0.3 && peer ? "chat" : activities[Math.floor(Math.random() * activities.length)]!;
-          const aisleX = home.x + 1.8;
-          const positions = positionsRef.current!;
-          const plant = positions.plants[Math.floor(Math.random() * positions.plants.length)]!;
-          const windowView = positions.windows[Math.floor(Math.random() * positions.windows.length)]!;
-          const destination = kind === "chat" && peer
-            ? { x: (home.x + peer[1].x) / 2, z: home.z + 1.8 }
-            : kind === "drink" ? { x: 13.8, z: -2.5 }
-            : kind === "guard" ? { x: 10.5, z: 8 }
-            : kind === "sneak" ? { x: 12.7, z: 8.7 }
-            : kind === "secretary" ? { x: -7.0, z: -6.0 }
-            : kind === "boss" ? { x: -9.5, z: -5.2 }
-            : kind === "leaves" ? { x: plant.x + (plant.x < 0 ? 0.8 : -0.8), z: plant.z + 0.5 }
-            : kind === "window" ? { x: windowView.x, z: windowView.z }
-            : { x: aisleX, z: [-3.7, 1.5, 7][Math.floor(Math.random() * 3)]! };
-          plan = {
-            kind, home, waypoint: 0, phase: "outbound", until: 0,
-            facing: kind === "window" ? Math.PI : kind === "drink" ? Math.PI / 2 : 0,
-            labelUntil: now + 3,
-            route: [{ x: home.x, z: home.z + 1.8 }, { x: destination.x, z: home.z + 1.8 }, destination],
-          };
-          if (kind === "secretary" || kind === "boss" || (kind === "leaves" && plant.x < -5.2)) {
-            plan.route = [
-              { x: home.x, z: home.z + 1.8 }, { x: aisleX, z: home.z + 1.8 },
-              { x: aisleX, z: 1.5 }, DOOR_WORK_SIDE, DOOR_BOSS_SIDE, destination,
+          const peer = [...idleHomesRef.current.entries()].find(
+            ([peerId, peerHome]) =>
+              peerId !== id &&
+              !leisurePlansRef.current.has(peerId) &&
+              Math.abs(peerHome.z - home.z) < 1 &&
+              Math.abs(peerHome.x - home.x) < 5,
+          );
+          const restroomOccupied =
+            npcRestroomVisitsRef.current.size > 0 ||
+            [...leisurePlansRef.current.values()].some(
+              (p) => p.kind === "restroom" || p.kind === "washFace",
+            );
+          const activities: LeisureKind[] = [
+            "walk",
+            "window",
+            "drink",
+            "coffee",
+            "snack",
+            "guard",
+            "sneak",
+            "secretary",
+            "boss",
+            "leaves",
+            "teaseBarista",
+            ...(!restroomOccupied ? (["restroom", "washFace"] as const) : []),
+          ];
+          const kind: LeisureKind =
+            Math.random() < 0.25 && peer
+              ? "chat"
+              : activities[Math.floor(Math.random() * activities.length)]!;
+          const aisleX = Math.min(positions.dormDivX - 3.6, home.x + 1.9);
+          const plant =
+            positions.plants.length > 0
+              ? positions.plants[Math.floor(Math.random() * positions.plants.length)]!
+              : { x: positions.workDivX + 1.2, z: positions.bounds.minZ + 1.2 };
+          const windowView =
+            positions.windows.length > 0
+              ? positions.windows[Math.floor(Math.random() * positions.windows.length)]!
+              : { x: (positions.workDivX + positions.dormDivX) / 2, z: positions.bounds.minZ + 1.6, view: null as unknown as THREE.Mesh };
+
+          const destination: OfficeWaypoint =
+            kind === "chat" && peer
+              ? { x: (home.x + peer[1].x) / 2, z: home.z + 1.6 }
+              : kind === "drink"
+                ? { x: positions.canteen.water.x, z: positions.canteen.water.z }
+                : kind === "coffee"
+                  ? { x: positions.canteen.coffee.x, z: positions.canteen.coffee.z }
+                  : kind === "snack"
+                    ? { x: positions.canteen.vending.x, z: positions.canteen.vending.z }
+                    : kind === "guard"
+                      ? { x: positions.guardHome.x - 1.1, z: positions.guardHome.z - 0.6 }
+                      : kind === "sneak"
+                        ? { x: positions.sneakPoint.x, z: positions.sneakPoint.z }
+                        : kind === "secretary"
+                          ? { x: positions.secretaryHome.deskX - 1.15, z: positions.secretaryHome.deskZ + 0.5 }
+                          : kind === "boss"
+                            ? { x: positions.bossFront.x, z: positions.bossFront.z }
+                            : kind === "leaves"
+                              ? { x: plant.x + (plant.x < positions.workDivX + 2 ? 0.8 : -0.8), z: plant.z + 0.5 }
+                              : kind === "teaseBarista"
+                                ? { x: positions.baristaTeasePoint.x, z: positions.baristaTeasePoint.z }
+                                : kind === "restroom"
+                                  ? { x: positions.restroom.toilet.x, z: positions.restroom.toilet.z }
+                                  : kind === "washFace"
+                                    ? { x: positions.restroom.sink.x, z: positions.restroom.sink.z }
+                                    : kind === "window"
+                                      ? { x: windowView.x, z: windowView.z }
+                                      : {
+                                          x: aisleX,
+                                          z: [
+                                            positions.bounds.minZ + 2.6,
+                                            positions.workAisleZ,
+                                            Math.min(positions.bounds.maxZ - 2.0, positions.workAisleZ + 4.4),
+                                          ][Math.floor(Math.random() * 3)]!,
+                                        };
+
+          const facing =
+            kind === "window"
+              ? Math.PI
+              : kind === "drink"
+                ? positions.canteen.water.rot
+                : kind === "coffee"
+                  ? positions.canteen.coffee.rot
+                  : kind === "snack"
+                    ? positions.canteen.vending.rot
+                    : kind === "teaseBarista"
+                      ? positions.baristaTeasePoint.rot
+                      : kind === "restroom"
+                        ? positions.restroom.toilet.rot
+                        : kind === "washFace"
+                          ? positions.restroom.sink.rot
+                          : 0;
+
+          let route: OfficeWaypoint[];
+          if (kind === "secretary" || kind === "boss") {
+            route = [
+              { x: home.x, z: home.z + 1.4 },
+              { x: aisleX, z: home.z + 1.4 },
+              { x: aisleX, z: positions.workAisleZ },
+              positions.doorWorkToBoss,
+              positions.doorBossToWork,
+              ...(kind === "boss" ? [{ x: positions.bossFront.x, z: positions.bossDivZ - 0.9 }] : []),
+              destination,
             ];
+          } else if (kind === "teaseBarista") {
+            route = [
+              { x: home.x, z: home.z + 1.4 },
+              { x: aisleX, z: home.z + 1.4 },
+              { x: aisleX, z: positions.workAisleZ },
+              { x: positions.doorWorkToLounge.x, z: positions.workAisleZ },
+              positions.doorWorkToLounge,
+              positions.doorLoungeToWork,
+              { x: positions.loungeAisleX, z: positions.doorLoungeToWork.z },
+              { x: destination.x, z: positions.doorLoungeToWork.z },
+              destination,
+            ];
+          } else if (kind === "restroom" || kind === "washFace") {
+            const frontWalkZ = Math.max(positions.workAisleZ, positions.doorWorkToRestroom.z);
+            route = [
+              { x: home.x, z: home.z + 1.4 },
+              { x: aisleX, z: home.z + 1.4 },
+              { x: aisleX, z: frontWalkZ },
+              { x: positions.doorWorkToRestroom.x, z: frontWalkZ },
+              positions.doorWorkToRestroom,
+              positions.doorRestroomToWork,
+              destination,
+            ];
+          } else if (kind === "guard" || kind === "sneak") {
+            const frontWalkZ = Math.max(positions.workAisleZ, positions.bounds.maxZ - 3.0);
+            route = [
+              { x: home.x, z: home.z + 1.4 },
+              { x: aisleX, z: home.z + 1.4 },
+              { x: aisleX, z: frontWalkZ },
+              { x: destination.x, z: frontWalkZ },
+              destination,
+            ];
+          } else if (kind === "drink" || kind === "coffee" || kind === "snack") {
+            route = [
+              { x: home.x, z: home.z + 1.4 },
+              { x: aisleX, z: home.z + 1.4 },
+              { x: aisleX, z: positions.workAisleZ },
+              { x: positions.dormDivX - 3.0, z: positions.workAisleZ },
+              { x: positions.dormDivX - 3.0, z: destination.z },
+              destination,
+            ];
+          } else {
+            route = [{ x: home.x, z: home.z + 1.4 }, { x: destination.x, z: home.z + 1.4 }, destination];
           }
+
+          plan = {
+            kind,
+            home,
+            waypoint: 0,
+            phase: "outbound",
+            until: 0,
+            facing,
+            labelUntil: now + 3,
+            route,
+          };
           leisurePlansRef.current.set(id, plan);
           if (kind === "chat" && peer) {
             leisurePlansRef.current.set(peer[0], {
-              kind, home: peer[1], waypoint: 0, phase: "outbound", until: 0, facing: Math.PI,
+              kind,
+              home: peer[1],
+              waypoint: 0,
+              phase: "outbound",
+              until: 0,
+              facing: Math.PI,
               labelUntil: now + 3,
-              route: [{ x: peer[1].x, z: peer[1].z + 1.8 }, { x: destination.x + 0.7, z: destination.z }],
+              route: [{ x: peer[1].x, z: peer[1].z + 1.6 }, { x: destination.x + 0.7, z: destination.z }],
             });
           }
         }
@@ -440,10 +1376,13 @@ export function OfficeCanvas3D({
         if (plan.phase === "rest") {
           if (!plan.replied && (plan.kind === "boss" || plan.kind === "secretary" || plan.kind === "guard")) {
             plan.until = Math.max(plan.until, now + 3.5);
-            const hostId = plan.kind === "boss" ? "__director__" : plan.kind === "secretary" ? "__secretary__" : "__guard__";
+            const hostId =
+              plan.kind === "boss" ? "__director__" : plan.kind === "secretary" ? "__secretary__" : "__guard__";
             const host = actorsRef.current.get(hostId);
-            const busy = plan.kind === "secretary" && secretaryDeliveryRef.current;
-            if (host && !busy && host.root.position.distanceTo(actor.root.position) < 4) {
+            const busy =
+              (plan.kind === "secretary" && (Boolean(secretaryDeliveryRef.current) || npcRestroomVisitsRef.current.has("__secretary__"))) ||
+              (plan.kind === "boss" && (Boolean(bossApprovalAnnounceRef.current) || npcRestroomVisitsRef.current.has("__director__")));
+            if (host && !busy && host.root.position.distanceTo(actor.root.position) < 4.5) {
               const lines = HOST_REPLIES[plan.kind];
               hostReplies.set(hostId, { text: lines[Math.floor(Math.random() * lines.length)]!, until: now + 3 });
               plan.replied = true;
@@ -451,25 +1390,56 @@ export function OfficeCanvas3D({
           }
           actor.tRot = plan.facing;
           if (["chat", "guard", "secretary", "boss"].includes(plan.kind)) actor.state = "receive";
+          if (plan.kind === "restroom") actor.state = "sit";
           if (plan.kind === "secretary" || plan.kind === "boss") {
             const host = actorsRef.current.get(plan.kind === "secretary" ? "__secretary__" : "__director__");
-            if (host) actor.tRot = Math.atan2(host.root.position.x - actor.root.position.x,
-              host.root.position.z - actor.root.position.z);
+            if (host) {
+              actor.tRot = Math.atan2(
+                host.root.position.x - actor.root.position.x,
+                host.root.position.z - actor.root.position.z,
+              );
+            }
           }
-          if (plan.kind === "guard" || plan.kind === "sneak" ||
-            (plan.kind === "leaves" && Number.isFinite(plan.until))) {
+          if (plan.kind === "teaseBarista") {
+            if (Number.isFinite(plan.until)) {
+              const guardActor = actorsRef.current.get("__guard__");
+              if (guardActor) {
+                actor.tRot = Math.atan2(
+                  guardActor.root.position.x - actor.root.position.x,
+                  guardActor.root.position.z - actor.root.position.z,
+                );
+              }
+              actor.state = "sad";
+            } else {
+              actor.state = "cheer";
+            }
+          }
+          if (
+            plan.kind === "guard" ||
+            plan.kind === "sneak" ||
+            (plan.kind === "leaves" && Number.isFinite(plan.until))
+          ) {
             const guard = actorsRef.current.get("__guard__");
-            if (guard) actor.tRot = Math.atan2(guard.root.position.x - actor.root.position.x,
-              guard.root.position.z - actor.root.position.z);
+            if (guard) {
+              actor.tRot = Math.atan2(
+                guard.root.position.x - actor.root.position.x,
+                guard.root.position.z - actor.root.position.z,
+              );
+            }
             if ((plan.kind === "sneak" || plan.kind === "leaves") && Number.isFinite(plan.until)) actor.state = "sad";
           }
-          if (plan.kind === "drink") actor.state = "thinking";
+          if (plan.kind === "drink" || plan.kind === "coffee" || plan.kind === "snack") {
+            actor.state = "thinking";
+          }
           if (plan.kind === "fight") {
             const peer = actorsRef.current.get(plan.peerId ?? "");
             if (!peer || leisurePlansRef.current.get(plan.peerId ?? "")?.kind !== "fight") {
               returnFromBreak(plan);
             } else {
-              actor.tRot = Math.atan2(peer.root.position.x - actor.root.position.x, peer.root.position.z - actor.root.position.z);
+              actor.tRot = Math.atan2(
+                peer.root.position.x - actor.root.position.x,
+                peer.root.position.z - actor.root.position.z,
+              );
               actor.state = "cheer";
             }
           }
@@ -481,15 +1451,37 @@ export function OfficeCanvas3D({
           if (target) {
             actor.tx = target.x;
             actor.tz = target.z;
-            if (Math.hypot(actor.root.position.x - target.x, actor.root.position.z - target.z) < 0.18) plan.waypoint++;
+            if (Math.hypot(actor.root.position.x - target.x, actor.root.position.z - target.z) < 0.18) {
+              plan.waypoint++;
+            }
           } else if (plan.phase === "outbound") {
             plan.phase = "rest";
-            plan.until = plan.kind === "sneak" || plan.kind === "leaves" ? Infinity : now + 5 + Math.random() * 10;
-            if (plan.kind === "window") {
-              const view = positionsRef.current!.windows.reduce((nearest, item) =>
-                Math.abs(item.x - actor.root.position.x) < Math.abs(nearest.x - actor.root.position.x) ? item : nearest);
-              const choices = view.view.userData.scenery as THREE.Texture[];
-              (view.view.material as THREE.MeshBasicMaterial).map = choices[Math.floor(Math.random() * choices.length)]!;
+            plan.until =
+              plan.kind === "sneak" || plan.kind === "leaves" || plan.kind === "teaseBarista"
+                ? Infinity
+                : now + 5 + Math.random() * 10;
+            if (plan.kind === "teaseBarista") {
+              plan.labelUntil = now + 3.5;
+              const barista = actorsRef.current.get("__barista__");
+              if (barista && !baristaServiceRef.current) {
+                const reaction =
+                  BARISTA_REACTIONS[Math.floor(Math.random() * BARISTA_REACTIONS.length)]!;
+                hostReplies.set("__barista__", { text: reaction, until: now + 3.5 });
+                barista.tRot = Math.atan2(
+                  actor.root.position.x - barista.root.position.x,
+                  actor.root.position.z - barista.root.position.z,
+                );
+              }
+            }
+            if (plan.kind === "window" && positions.windows.length > 0) {
+              const view = positions.windows.reduce((nearest, item) =>
+                Math.abs(item.x - actor.root.position.x) < Math.abs(nearest.x - actor.root.position.x) ? item : nearest,
+              );
+              const choices = view.view?.userData.scenery as THREE.Texture[] | undefined;
+              if (choices && choices.length > 0) {
+                (view.view.material as THREE.MeshBasicMaterial).map =
+                  choices[Math.floor(Math.random() * choices.length)]!;
+              }
             }
           } else {
             leisurePlansRef.current.delete(id);
@@ -506,7 +1498,8 @@ export function OfficeCanvas3D({
           setActorBubble(actor, now < plan.labelUntil ? plan.label ?? LEISURE_LABELS[plan.kind] : null, "chat");
         }
       });
-      // A pair must separate before another encounter can be rolled.
+
+      // Separation check before another encounter can be rolled
       touchingPairs.forEach(([id, peerId], key) => {
         const actor = actorsRef.current.get(id);
         const peer = actorsRef.current.get(peerId);
@@ -514,9 +1507,13 @@ export function OfficeCanvas3D({
       });
       const isLeisureTraveler = (id: string, plan: LeisurePlan) => {
         const actor = actorsRef.current.get(id);
-        return actor && plan.kind !== "fight" && plan.phase !== "rest" &&
+        return (
+          actor &&
+          plan.kind !== "fight" &&
+          plan.phase !== "rest" &&
           !resultDeliveriesRef.current.has(id) &&
-          Math.hypot(actor.tx - actor.root.position.x, actor.tz - actor.root.position.z) > 0.08;
+          Math.hypot(actor.tx - actor.root.position.x, actor.tz - actor.root.position.z) > 0.08
+        );
       };
       const walkers = [...leisurePlansRef.current.entries()].filter(([id, plan]) => isLeisureTraveler(id, plan));
       for (let a = 0; a < walkers.length; a++) {
@@ -527,12 +1524,19 @@ export function OfficeCanvas3D({
           const [peerId, peerPlan] = walkers[b]!;
           const peer = actorsRef.current.get(peerId);
           const pairKey = JSON.stringify([id, peerId].sort());
-          if (!peer || !isLeisureTraveler(peerId, peerPlan) || touchingPairs.has(pairKey) ||
-            actor.root.position.distanceTo(peer.root.position) > 1.15) continue;
+          if (
+            !peer ||
+            !isLeisureTraveler(peerId, peerPlan) ||
+            touchingPairs.has(pairKey) ||
+            actor.root.position.distanceTo(peer.root.position) > 1.15
+          ) {
+            continue;
+          }
           touchingPairs.set(pairKey, [id, peerId]);
           const kind = Math.random() < 0.7 ? "chat" : "fight";
           for (const [participant, activity, other] of [
-            [actor, plan, peer], [peer, peerPlan, actor],
+            [actor, plan, peer],
+            [peer, peerPlan, actor],
           ] as const) {
             activity.kind = kind;
             activity.phase = "rest";
@@ -541,8 +1545,10 @@ export function OfficeCanvas3D({
             activity.fightUntil = kind === "fight" ? now + 10 : undefined;
             activity.labelUntil = now + 3;
             activity.label = undefined;
-            activity.facing = Math.atan2(other.root.position.x - participant.root.position.x,
-              other.root.position.z - participant.root.position.z);
+            activity.facing = Math.atan2(
+              other.root.position.x - participant.root.position.x,
+              other.root.position.z - participant.root.position.z,
+            );
             participant.tx = participant.root.position.x;
             participant.tz = participant.root.position.z;
             participant.tag.dataset.leisure = kind;
@@ -551,29 +1557,44 @@ export function OfficeCanvas3D({
           break;
         }
       }
+
+      // Guard intervention
       const guard = actorsRef.current.get("__guard__");
       if (guard) {
         const incidents = [...leisurePlansRef.current.entries()];
-        const incident = incidents.find(([, plan]) => plan.kind === "fight" && plan.phase === "rest") ??
+        const incident =
+          incidents.find(([, plan]) => plan.kind === "fight" && plan.phase === "rest") ??
           incidents.find(([, plan]) => plan.kind === "leaves" && plan.phase === "rest") ??
+          incidents.find(([, plan]) => plan.kind === "teaseBarista" && plan.phase === "rest") ??
           incidents.find(([, plan]) => plan.kind === "sneak" && plan.phase === "rest") ??
           incidents.find(([, plan]) => plan.kind === "guard" && plan.phase === "rest");
         const visitor = incident && actorsRef.current.get(incident[0]);
-        guard.tx = visitor ? visitor.root.position.x + (incident![1].kind === "fight" ? 0 : -0.8) : GUARD_HOME.x;
-        guard.tz = visitor ? visitor.root.position.z + 0.9 : GUARD_HOME.z;
-        guard.state = visitor ? "receive" : "sleep";
+
         if (incident && visitor) {
           const [id, plan] = incident;
-          guard.tag.dataset.intervention = plan.kind !== "guard" && Number.isFinite(plan.until)
-            ? `resolved-${id}` : plan.kind;
-          guard.tRot = Math.atan2(visitor.root.position.x - guard.root.position.x,
-            visitor.root.position.z - guard.root.position.z);
-          const arrived = Math.hypot(guard.tx - guard.root.position.x, guard.tz - guard.root.position.z) < 0.3;
+          const destX =
+            visitor.root.position.x +
+            (plan.kind === "fight" ? 0 : plan.kind === "teaseBarista" ? 0.9 : -0.8);
+          const destZ = visitor.root.position.z + (plan.kind === "teaseBarista" ? 0.7 : 0.9);
+          stepGuardToward(guard, destX, destZ, positions);
+          guard.state = "receive";
+          guard.tag.dataset.intervention =
+            plan.kind !== "guard" && Number.isFinite(plan.until) ? `resolved-${id}` : plan.kind;
+          guard.tRot = Math.atan2(
+            visitor.root.position.x - guard.root.position.x,
+            visitor.root.position.z - guard.root.position.z,
+          );
+          const arrived = Math.hypot(destX - guard.root.position.x, destZ - guard.root.position.z) < 0.4;
           if (arrived && !Number.isFinite(plan.until) && now >= (plan.fightUntil ?? 0)) {
-            const label = plan.kind === "fight" ? "Bảo vệ can ngăn, về bàn thôi" :
-              plan.kind === "leaves" ? "Bị bảo vệ mắng, về bàn thôi" : "Bị bảo vệ chặn, về bàn thôi";
-            if (plan.kind === "leaves") guardScoldUntil = now + 3;
-            plan.until = now + (plan.kind === "leaves" ? 3 : 2);
+            const isScold = plan.kind === "leaves" || plan.kind === "teaseBarista";
+            const label =
+              plan.kind === "fight"
+                ? "Bảo vệ can ngăn, về bàn thôi"
+                : isScold
+                  ? "Bị bảo vệ mắng, về bàn thôi"
+                  : "Bị bảo vệ chặn, về bàn thôi";
+            if (isScold) guardScoldUntil = now + 3;
+            plan.until = now + (isScold ? 3 : 2);
             plan.labelUntil = now + 3;
             plan.label = label;
             setActorBubble(visitor, label, "chat");
@@ -586,24 +1607,62 @@ export function OfficeCanvas3D({
             guard.tag.dataset.intervention = `resolved-${id}`;
           }
         } else {
+          stepGuardToward(guard, positions.guardHome.x, positions.guardHome.z, positions);
+          guard.tRot = positions.guardHome.rot;
+          guard.state =
+            Math.hypot(positions.guardHome.x - guard.root.position.x, positions.guardHome.z - guard.root.position.z) < 0.25
+              ? "sleep"
+              : "idle";
           delete guard.tag.dataset.intervention;
         }
         setActorBubble(guard, now < guardScoldUntil ? "!&^@%!#*!&" : null, "chat");
       }
+
+      // Host replies (Boss, Secretary, Guard, Barista)
       hostReplies.forEach((reply, id) => {
         const host = actorsRef.current.get(id);
         if (!host) return;
-        const interrupted = (id === "__secretary__" && secretaryDeliveryRef.current) ||
-          (id === "__guard__" && guard?.tag.dataset.intervention !== "guard");
+        const interrupted =
+          (id === "__secretary__" && secretaryDeliveryRef.current) ||
+          (id === "__director__" && bossApprovalAnnounceRef.current) ||
+          (id === "__guard__" && guard?.tag.dataset.intervention !== "guard") ||
+          (id === "__barista__" && baristaServiceRef.current);
         if (now >= reply.until || interrupted) {
           hostReplies.delete(id);
-          if (!(id === "__guard__" && now < guardScoldUntil) && !(id === "__secretary__" && secretaryDeliveryRef.current)) {
-            setActorBubble(host, id === "__director__" ? director?.bubble_text : null);
+          if (
+            !(id === "__guard__" && now < guardScoldUntil) &&
+            !(id === "__secretary__" && secretaryDeliveryRef.current) &&
+            !(id === "__director__" && bossApprovalAnnounceRef.current) &&
+            !(id === "__barista__" && baristaServiceRef.current)
+          ) {
+            setActorBubble(host, id === "__director__" ? directorStateRef.current.bubbleText : null);
           }
         } else {
           setActorBubble(host, reply.text, "chat");
         }
       });
+
+      // Guest replies & seated state
+      positions.loungeGuests.forEach((guestSpot) => {
+        const guestId = `__guest__${guestSpot.projectId}`;
+        const guest = actorsRef.current.get(guestId);
+        if (!guest) return;
+        if (npcRestroomVisitsRef.current.has(guestId)) return;
+        const reply = guestRepliesRef.current.get(guestId);
+        if (reply && now < reply.until) {
+          guest.state = reply.isApprovalOk ? "cheer" : "receive";
+          setActorBubble(guest, reply.text, reply.isApprovalOk ? "present" : "chat");
+        } else {
+          if (reply && now >= reply.until) guestRepliesRef.current.delete(guestId);
+          guest.tx = guestSpot.seatX;
+          guest.tz = guestSpot.seatZ;
+          guest.tRot = guestSpot.seatRot;
+          guest.state = "sit";
+          setActorBubble(guest, null);
+        }
+      });
+
+      // Fight dust clouds
       const activeClouds = new Set<string>();
       leisurePlansRef.current.forEach((plan, id) => {
         if (plan.kind !== "fight" || plan.phase !== "rest" || Number.isFinite(plan.until) || !plan.peerId) return;
@@ -625,15 +1684,23 @@ export function OfficeCanvas3D({
         cloud.children.forEach((puff, i) => {
           const angle = i * 2.4 + t * (i % 2 ? 4 : -3);
           const radius = (i >= 14 ? 1.35 : 0.75) + Math.sin(t * 7 + i) * 0.22;
-          puff.position.set(Math.cos(angle) * radius, 0.45 + (i % 4) * 0.28 + Math.sin(t * 9 + i) * 0.12,
-            Math.sin(angle) * radius);
+          puff.position.set(
+            Math.cos(angle) * radius,
+            0.45 + (i % 4) * 0.28 + Math.sin(t * 9 + i) * 0.12,
+            Math.sin(angle) * radius,
+          );
           puff.scale.setScalar(0.7 + Math.sin(t * 8 + i) * 0.25);
           puff.rotation.set(t * 4 + i, t * 6 + i, t * 8);
         });
       });
       fightClouds.forEach((cloud, key) => {
-        if (!activeClouds.has(key)) { scene.remove(cloud); fightClouds.delete(key); }
+        if (!activeClouds.has(key)) {
+          scene.remove(cloud);
+          fightClouds.delete(key);
+        }
       });
+
+      // Muse result deliveries to Boss
       resultDeliveriesRef.current.forEach((delivery, id) => {
         const actor = actorsRef.current.get(id);
         if (!actor) return;
@@ -647,8 +1714,13 @@ export function OfficeCanvas3D({
             actor.docMesh.visible = false;
             delivery.phase = "return";
             delivery.route = [
-              DOOR_BOSS_SIDE, DOOR_WORK_SIDE,
-              { x: delivery.home.x, z: 1.5 }, delivery.home,
+              { x: positions.bossFront.x, z: positions.bossDivZ - 0.9 },
+              positions.doorBossToWork,
+              positions.doorWorkToBoss,
+              { x: delivery.home.x + 1.8, z: positions.workAisleZ },
+              { x: delivery.home.x + 1.8, z: delivery.home.z + 1.4 },
+              { x: delivery.home.x, z: delivery.home.z + 1.4 },
+              delivery.home,
             ];
             delivery.waypoint = 0;
             setActorBubble(actor, null);
@@ -678,33 +1750,83 @@ export function OfficeCanvas3D({
         }
       });
 
+      // Sleeping transitions to Right-Side Dormitory via doorWorkToDorm
       sleepTransitionsRef.current.forEach((transition, id) => {
         const actor = actorsRef.current.get(id);
         if (!actor) return;
         const announcing = now < transition.until;
-        actor.tag.dataset.sleepPhase = announcing ? "announcing" : "bed";
         if (announcing) {
+          actor.tag.dataset.sleepPhase = "announcing";
           actor.tx = actor.root.position.x;
           actor.tz = actor.root.position.z;
           actor.ty = actor.root.position.y;
           actor.state = "idle";
           setActorBubble(actor, "buồn ngủ quá đi ngủ thôi", "chat");
+        } else if (transition.wpIndex < transition.route.length) {
+          actor.tag.dataset.sleepPhase = "walking";
+          const wp = transition.route[transition.wpIndex]!;
+          actor.tx = wp.x;
+          actor.tz = wp.z;
+          actor.ty = 0;
+          actor.state = "idle";
+          setActorBubble(actor, null);
+          if (Math.hypot(actor.root.position.x - wp.x, actor.root.position.z - wp.z) < 0.2) {
+            transition.wpIndex += 1;
+          }
         } else {
+          actor.tag.dataset.sleepPhase = "bed";
           actor.tx = transition.bed.x;
           actor.ty = transition.bed.y;
           actor.tz = transition.bed.z;
-          actor.tRot = Math.PI / 2;
+          actor.tRot = transition.bed.rot;
           actor.state = "sleep";
           setActorBubble(actor, null);
         }
       });
+
+      // Waking transitions from Right-Side Dormitory back through doorDormToWork
+      wakeTransitionsRef.current.forEach((wake, id) => {
+        const actor = actorsRef.current.get(id);
+        if (!actor) {
+          wakeTransitionsRef.current.delete(id);
+          return;
+        }
+        const wp = wake.route[wake.wpIndex];
+        if (!wp) {
+          wakeTransitionsRef.current.delete(id);
+          return;
+        }
+        actor.tx = wp.x;
+        actor.tz = wp.z;
+        actor.ty = 0;
+        actor.state = "idle";
+        if (Math.hypot(actor.root.position.x - wp.x, actor.root.position.z - wp.z) < 0.2) {
+          wake.wpIndex += 1;
+          if (wake.wpIndex >= wake.route.length) {
+            wakeTransitionsRef.current.delete(id);
+          }
+        }
+      });
+
+      // Pose, movement & nameplate projection for all actors
       let idx = 0;
       actorsRef.current.forEach((actor) => {
         idx += 1;
         const leisure = leisurePlansRef.current.get(actor.id);
-        const drinking = leisure?.kind === "drink" && leisure.phase === "rest";
-        const cup = actor.armR.getObjectByName("leisure-cup");
-        if (cup) cup.visible = drinking;
+        const npcVisit = npcRestroomVisitsRef.current.get(actor.id);
+        const isDrinkingWater = leisure?.kind === "drink" && leisure.phase === "rest";
+        const isDrinkingCoffee = leisure?.kind === "coffee" && leisure.phase === "rest";
+        const isEatingSnack = leisure?.kind === "snack" && leisure.phase === "rest";
+        const isWashingFace =
+          (leisure?.kind === "washFace" && leisure.phase === "rest") ||
+          (npcVisit?.kind === "washFace" && npcVisit.phase === "rest");
+        const isSeatedGuest = actor.id.startsWith("__guest__") && !npcVisit;
+
+        if (actor.accessories.waterCup) actor.accessories.waterCup.visible = isDrinkingWater;
+        if (actor.accessories.coffee) actor.accessories.coffee.visible = isDrinkingCoffee;
+        if (actor.accessories.snack) actor.accessories.snack.visible = isEatingSnack;
+        if (actor.accessories.teacup) actor.accessories.teacup.visible = isSeatedGuest;
+
         const dx = actor.tx - actor.root.position.x;
         const dz = actor.tz - actor.root.position.z;
         const dist = Math.hypot(dx, dz);
@@ -713,11 +1835,11 @@ export function OfficeCanvas3D({
           const step = Math.min(dist, actor.id === "__secretary__" ? 0.17 : 0.12);
           actor.root.position.x += (dx / dist) * step;
           actor.root.position.z += (dz / dist) * step;
+          actor.root.position.y += (actor.ty - actor.root.position.y) * 0.2;
           actor.root.rotation.y = Math.atan2(dx, dz);
           actor.legL.rotation.x = Math.sin(t * 10 + idx) * 0.55;
           actor.legR.rotation.x = -Math.sin(t * 10 + idx) * 0.55;
-          if (actor.docMesh.visible) {
-            // Keep both arms holding the document folder while walking
+          if (actor.docMesh.visible || actor.accessories.tray?.visible) {
             actor.armL.rotation.x = -0.88;
             actor.armR.rotation.x = -0.88;
           } else {
@@ -730,14 +1852,20 @@ export function OfficeCanvas3D({
         } else {
           actor.root.position.y += (actor.ty - actor.root.position.y) * 0.15;
           actor.root.rotation.y = actor.tRot;
-          actor.legL.rotation.x = 0;
-          actor.legR.rotation.x = 0;
+          actor.legL.rotation.x = isSeatedGuest ? -Math.PI / 2.4 : 0;
+          actor.legR.rotation.x = isSeatedGuest ? -Math.PI / 2.4 : 0;
 
-          if (drinking) {
+          if (isDrinkingWater || isDrinkingCoffee || isEatingSnack) {
             actor.armL.rotation.x = -0.3;
-            actor.armR.rotation.x = -2.5 + Math.sin(t * 2) * 0.15;
+            actor.armR.rotation.x = -2.45 + Math.sin(t * 2.2) * 0.16;
             actor.bodyGroup.rotation.x = -0.04;
             actor.bodyGroup.position.y = 0;
+            actor.zzzEl.style.display = "none";
+          } else if (isWashingFace) {
+            actor.armL.rotation.x = -1.75 + Math.sin(t * 8 + idx) * 0.35;
+            actor.armR.rotation.x = -1.75 - Math.sin(t * 8 + idx) * 0.35;
+            actor.bodyGroup.rotation.x = 0.16;
+            actor.bodyGroup.position.y = Math.abs(Math.sin(t * 5)) * 0.03;
             actor.zzzEl.style.display = "none";
           } else if (leisure?.kind === "leaves" && leisure.phase === "rest" && !Number.isFinite(leisure.until)) {
             actor.armL.rotation.x = -0.3;
@@ -760,14 +1888,12 @@ export function OfficeCanvas3D({
             actor.bodyGroup.position.y = Math.abs(Math.sin(t * 9 + idx)) * 0.02;
             actor.zzzEl.style.display = "none";
           } else if (actor.state === "receive") {
-            // Excited wave + nod while receiving a newly assigned task
             actor.armL.rotation.x = -0.4;
             actor.armR.rotation.x = -2.1 + Math.sin(t * 10 + idx) * 0.35;
             actor.bodyGroup.rotation.x = 0;
-            actor.bodyGroup.position.y = Math.abs(Math.sin(t * 7 + idx)) * 0.12;
+            actor.bodyGroup.position.y = isSeatedGuest ? 0 : Math.abs(Math.sin(t * 7 + idx)) * 0.12;
             actor.zzzEl.style.display = "none";
           } else if (actor.state === "assign") {
-            // Director gesturing/pointing toward secretary & workroom while assigning task
             actor.legL.rotation.x = -Math.PI / 2.6;
             actor.legR.rotation.x = -Math.PI / 2.6;
             actor.armL.rotation.x = -0.35;
@@ -793,7 +1919,7 @@ export function OfficeCanvas3D({
             actor.armL.rotation.x = -2.4 + Math.sin(t * 8) * 0.3;
             actor.armR.rotation.x = -2.4 + Math.sin(t * 8) * 0.3;
             actor.bodyGroup.rotation.x = 0;
-            actor.bodyGroup.position.y = Math.abs(Math.sin(t * 6)) * 0.22;
+            actor.bodyGroup.position.y = isSeatedGuest ? 0.05 : Math.abs(Math.sin(t * 6)) * 0.22;
             actor.zzzEl.style.display = "none";
           } else if (actor.state === "present") {
             const handingOver = resultDeliveriesRef.current.get(actor.id)?.phase === "handover";
@@ -812,7 +1938,12 @@ export function OfficeCanvas3D({
             actor.legL.rotation.x = -Math.PI / 2.4;
             actor.legR.rotation.x = -Math.PI / 2.4;
             actor.armL.rotation.x = 0;
-            actor.armR.rotation.x = 0;
+            if (isSeatedGuest && Math.sin(t * 0.65 + idx * 1.7) > 0.72) {
+              // Guest occasionally lifts teacup to sip tea
+              actor.armR.rotation.x = -2.15 + Math.sin(t * 3.2) * 0.1;
+            } else {
+              actor.armR.rotation.x = isSeatedGuest ? -0.45 : 0;
+            }
             actor.bodyGroup.rotation.x = 0;
             actor.bodyGroup.position.y = 0;
             actor.zzzEl.style.display = "none";
@@ -825,12 +1956,38 @@ export function OfficeCanvas3D({
           }
         }
 
+        const jobTimer = jobBubbleTimersRef.current.get(actor.id);
+        if (
+          jobTimer &&
+          now >= jobTimer.expiresAt &&
+          actor.tag.classList.contains("has-bubble") &&
+          !leisurePlansRef.current.has(actor.id) &&
+          !resultDeliveriesRef.current.has(actor.id) &&
+          !sleepTransitionsRef.current.has(actor.id) &&
+          !npcRestroomVisitsRef.current.has(actor.id)
+        ) {
+          setActorBubble(actor, null);
+        }
+
         projVec.set(actor.root.position.x, actor.root.position.y + 2.15, actor.root.position.z);
         projVec.project(camera);
         const sx = (projVec.x * 0.5 + 0.5) * cw;
         const sy = (-projVec.y * 0.5 + 0.5) * ch;
         actor.tag.style.left = `${sx}px`;
         actor.tag.style.top = `${sy}px`;
+        const hasBubble = actor.tag.classList.contains("has-bubble");
+        actor.tag.style.zIndex = String((hasBubble ? 2000 : 0) + Math.round(sy));
+      });
+
+      // Animate monitor screens ONLY for desks whose Muse is actively working
+      positions.deskScreenMaterials.forEach((mat, di) => {
+        if (workingDeskIndicesRef.current.has(di)) {
+          if (mat.map) mat.map.offset.y = (t * 0.42 + di * 0.19) % 1;
+          mat.emissiveIntensity = 0.65 + Math.sin(t * 6 + di) * 0.2;
+        } else {
+          if (mat.map) mat.map.offset.y = 0;
+          mat.emissiveIntensity = 0.25;
+        }
       });
 
       controls.update();
@@ -850,13 +2007,23 @@ export function OfficeCanvas3D({
       cancelAnimationFrame(rafId);
       ro.disconnect();
       controls.dispose();
-      fightClouds.forEach(cloud => scene.remove(cloud));
+      fightClouds.forEach((cloud) => scene.remove(cloud));
       dustGeometry.dispose();
       dustMaterial.dispose();
       sparkGeometry.dispose();
       sparkMaterial.dispose();
+      if (envGroupRef.current) {
+        scene.remove(envGroupRef.current);
+        disposeObject3D(envGroupRef.current);
+        envGroupRef.current = null;
+      }
+      actorsRef.current.forEach((actor) => {
+        scene.remove(actor.root);
+        disposeObject3D(actor.root);
+      });
       secretaryQueueRef.current = [];
       secretaryDeliveryRef.current = null;
+      baristaServiceRef.current = null;
       renderer.dispose();
       renderer.domElement.remove();
       labelsEl.innerHTML = "";
@@ -866,43 +2033,203 @@ export function OfficeCanvas3D({
       nextLeisureRef.current.clear();
       resultDeliveriesRef.current.clear();
       sleepTransitionsRef.current.clear();
+      wakeTransitionsRef.current.clear();
       presentedEventsRef.current.clear();
+      jobBubbleTimersRef.current.clear();
+      guestRepliesRef.current.clear();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sync members, director & live chat/task activity to 3D actors
+  // Rebuild environment dynamically when museCount or projects changes
+  useEffect(() => {
+    const scene = sceneRef.current;
+    const controls = controlsRef.current;
+    const camera = cameraRef.current;
+    const dirLight = dirLightRef.current;
+    if (!scene) return;
+
+    const nextSig = `${museCount}::${projectsSig}`;
+    if (envSigRef.current === nextSig) return;
+    envSigRef.current = nextSig;
+
+    if (envGroupRef.current) {
+      scene.remove(envGroupRef.current);
+      disposeObject3D(envGroupRef.current);
+      envGroupRef.current = null;
+    }
+
+    const { group, positions } = buildOfficeEnvironment(scene, { museCount, projects });
+    envGroupRef.current = group;
+    positionsRef.current = positions;
+
+    if (controls) {
+      controls.target.set(positions.bounds.centerX, 0, positions.bounds.centerZ);
+      controls.maxDistance = positions.bounds.maxCameraDist;
+      controls.update();
+    }
+    if (camera) {
+      const minCamDist = Math.max(26, positions.bounds.width * 0.56);
+      if (camera.position.length() < minCamDist) {
+        camera.position.set(
+          positions.bounds.centerX,
+          Math.max(26, positions.bounds.depth * 1.1),
+          positions.bounds.centerZ + Math.max(28, positions.bounds.width * 0.62),
+        );
+      }
+    }
+    if (dirLight) {
+      dirLight.shadow.camera.left = positions.bounds.minX - 6;
+      dirLight.shadow.camera.right = positions.bounds.maxX + 6;
+      dirLight.shadow.camera.top = positions.bounds.maxZ + 6;
+      dirLight.shadow.camera.bottom = positions.bounds.minZ - 6;
+      dirLight.shadow.camera.updateProjectionMatrix();
+    }
+
+    // Clear transient movement routes that pointed to old room coordinates
+    leisurePlansRef.current.clear();
+    resultDeliveriesRef.current.clear();
+    sleepTransitionsRef.current.clear();
+    wakeTransitionsRef.current.clear();
+    npcRestroomVisitsRef.current.clear();
+    workingDeskIndicesRef.current.clear();
+    secretaryQueueRef.current = [];
+    secretaryDeliveryRef.current = null;
+    baristaServiceRef.current = null;
+
+    const dirActor = actorsRef.current.get("__director__");
+    if (dirActor) {
+      dirActor.root.position.set(positions.bossHome.x, 0, positions.bossHome.z);
+      dirActor.tx = positions.bossHome.x;
+      dirActor.tz = positions.bossHome.z;
+      dirActor.tRot = positions.bossHome.rot;
+    }
+    const secActor = actorsRef.current.get("__secretary__");
+    if (secActor) {
+      secActor.root.position.set(positions.secretaryHome.seatX, 0, positions.secretaryHome.seatZ);
+      secActor.tx = positions.secretaryHome.seatX;
+      secActor.tz = positions.secretaryHome.seatZ;
+      secActor.tRot = positions.secretaryHome.rot;
+      secActor.state = "sit";
+      secActor.docMesh.visible = false;
+    }
+    const guardActor = actorsRef.current.get("__guard__");
+    if (guardActor) {
+      guardActor.root.position.set(positions.guardHome.x, 0, positions.guardHome.z);
+      guardActor.tx = positions.guardHome.x;
+      guardActor.tz = positions.guardHome.z;
+      guardActor.tRot = positions.guardHome.rot;
+    }
+    const baristaActor = actorsRef.current.get("__barista__");
+    if (baristaActor) {
+      baristaActor.root.position.set(positions.baristaHome.x, 0, positions.baristaHome.z);
+      baristaActor.tx = positions.baristaHome.x;
+      baristaActor.tz = positions.baristaHome.z;
+      baristaActor.tRot = positions.baristaHome.rot;
+      if (baristaActor.accessories.tray) baristaActor.accessories.tray.visible = false;
+    }
+  }, [museCount, projects, projectsSig]);
+
+  // Sync members, director, guests & approvals to 3D actors
   useEffect(() => {
     const scene = sceneRef.current;
     const labelsEl = labelsRef.current;
     const pos = positionsRef.current;
     if (!scene || !labelsEl || !pos) return;
 
+    const nextDirName = director?.display_name || "Sếp LLM";
+    directorStateRef.current = {
+      displayName: nextDirName,
+      liveStatus: director?.live_status,
+      bubbleText: director?.bubble_text,
+      bubbleKind: director?.bubble_kind,
+    };
+
     const dirActor = actorsRef.current.get("__director__");
-    if (dirActor) {
-      const nextDirName = director?.display_name || "Sếp LLM";
-      if (dirActor.name !== nextDirName) {
-        dirActor.name = nextDirName;
-        const nameEl = dirActor.tag.querySelector(".office-3d-name");
-        if (nameEl) nameEl.textContent = nextDirName;
-      }
-      if (director?.live_status === "assigning" || director?.live_status === "speaking") {
-        dirActor.state = "assign";
-        dirActor.tRot = Math.PI / 3;
-      } else if (director?.live_status === "thinking") {
-        dirActor.state = "thinking";
-        dirActor.tRot = 0;
-      } else {
-        dirActor.state = "sit";
-        dirActor.tRot = 0;
-      }
-      setActorBubble(dirActor, director?.bubble_text, director?.bubble_kind);
+    if (dirActor && dirActor.name !== nextDirName) {
+      dirActor.name = nextDirName;
+      const nameEl = dirActor.tag.querySelector(".office-3d-name");
+      if (nameEl) nameEl.textContent = nextDirName;
     }
 
-    const activeIds = new Set(["__director__", "__secretary__", "__guard__"]);
-    const staffMembers = members.filter((m) => m.member_kind !== "openai");
+    const activeIds = new Set(["__director__", "__secretary__", "__guard__", "__barista__"]);
 
+    // Sync Project Lounge Guests
+    pos.loungeGuests.forEach((guestSpot, gi) => {
+      const guestId = `__guest__${guestSpot.projectId}`;
+      activeIds.add(guestId);
+      const guestLabel = `Khách: ${guestSpot.projectName}`;
+      let guestActor = actorsRef.current.get(guestId);
+      if (!guestActor) {
+        guestActor = createChibi3D(scene, labelsEl, {
+          id: guestId,
+          name: guestLabel,
+          x: guestSpot.seatX,
+          z: guestSpot.seatZ,
+          rot: guestSpot.seatRot,
+          color: COLORS[(gi + 4) % COLORS.length],
+          hair: HAIRS[(gi + 2) % HAIRS.length],
+          head: "short",
+          glasses: gi % 2 === 0,
+          accessories: ["teacup"],
+          state: "sit",
+        });
+        if (guestActor.accessories.teacup) guestActor.accessories.teacup.visible = true;
+        actorsRef.current.set(guestId, guestActor);
+      } else {
+        if (!npcRestroomVisitsRef.current.has(guestId)) {
+          guestActor.tx = guestSpot.seatX;
+          guestActor.tz = guestSpot.seatZ;
+          guestActor.tRot = guestSpot.seatRot;
+        }
+        if (guestActor.name !== guestLabel) {
+          guestActor.name = guestLabel;
+          const nameEl = guestActor.tag.querySelector(".office-3d-name");
+          if (nameEl) nameEl.textContent = guestLabel;
+        }
+      }
+    });
+
+    // Handle recent resource approval events (Boss announces + Secretary reports to Guest)
+    recentApprovals.forEach((ev) => {
+      if (!ev.event_id || seenApprovalIdsRef.current.has(ev.event_id)) return;
+      seenApprovalIdsRef.current.add(ev.event_id);
+
+      const ageMs = Date.now() - Date.parse(ev.created_at);
+      const isStaleOnMount =
+        !seededInitialApprovalsRef.current && (!Number.isFinite(ageMs) || ageMs > 15000);
+      if (isStaleOnMount) return;
+
+      const guestSpot = pos.loungeGuests.find((g) => g.projectId === ev.project_id);
+      bossApprovalAnnounceRef.current = {
+        text: `📋 Báo khách "${ev.project_name}": ${ev.label} đạt rồi!`,
+        until: performance.now() / 1000 + 4.5,
+      };
+      if (guestSpot) {
+        const reply =
+          GUEST_APPROVAL_OK_REPLIES[Math.floor(Math.random() * GUEST_APPROVAL_OK_REPLIES.length)]!;
+        secretaryQueueRef.current.push({
+          kind: "approval_report",
+          destZone: "lounge",
+          targetX: guestSpot.serveX,
+          targetZ: guestSpot.serveZ,
+          targetRot: guestSpot.serveRot,
+          bubbleText: `${ev.label} đạt rồi anh ạ!`,
+          guestActorId: `__guest__${ev.project_id}`,
+          guestReplyText: reply,
+        });
+      }
+    });
+    if (recentApprovals.length > 0 || staffMembers.length > 0 || projects.length > 0) {
+      seededInitialApprovalsRef.current = true;
+    }
+
+    const nextWorkingDesks = new Set<number>();
+
+    // Sync Staff / Muses
     staffMembers.forEach((m, i) => {
       activeIds.add(m.id);
+      if (pos.desks.length === 0 || pos.beds.length === 0) return;
 
       const deskIdx =
         typeof m.desk_slot === "number" && Number.isFinite(m.desk_slot) && m.desk_slot >= 0
@@ -912,8 +2239,42 @@ export function OfficeCanvas3D({
         typeof m.bunk_slot === "number" && Number.isFinite(m.bunk_slot) && m.bunk_slot >= 0
           ? Math.floor(m.bunk_slot)
           : i;
-      const desk = pos.desks[deskIdx % pos.desks.length];
-      const bed = pos.beds[bunkIdx % pos.beds.length];
+      const deskSlot = deskIdx % pos.desks.length;
+      const desk = pos.desks[deskSlot]!;
+      const bed = pos.beds[bunkIdx % pos.beds.length]!;
+
+      const memberTask =
+        tasks.find(
+          (t) =>
+            t.assignee_member_id === m.id &&
+            t.status !== "approved" &&
+            t.status !== "done",
+        ) ?? null;
+
+      const isReceiving =
+        m.activity_state === "receiving" || m.live_status === "receiving";
+      const isWorking =
+        m.activity_state === "working" ||
+        m.live_status === "working" ||
+        memberTask?.status === "working" ||
+        memberTask?.status === "in_progress";
+      if (isWorking) nextWorkingDesks.add(deskSlot);
+      const isPresenting =
+        memberTask?.status === "needs_approval" ||
+        memberTask?.status === "delivering" ||
+        memberTask?.status === "reviewing" ||
+        m.activity_state === "presenting" ||
+        m.live_status === "presenting";
+      const isRejected =
+        memberTask?.status === "rejected" || m.live_status === "error";
+      const isSleeping =
+        !isReceiving &&
+        !isWorking &&
+        !isPresenting &&
+        !isRejected &&
+        (m.activity_state === "offline" ||
+          m.live_status === "sleeping" ||
+          m.muse_online === false);
 
       const refKey = (m.member_ref || m.muse_id || "").toLowerCase();
       const usage = refKey ? usageReports?.get(refKey) : undefined;
@@ -926,29 +2287,24 @@ export function OfficeCanvas3D({
           : 85;
 
       let actor = actorsRef.current.get(m.id);
+      const isNewActor = !actor;
+      const wasOnBed = actor?.tag.dataset.sleepPhase === "bed";
       if (!actor) {
         actor = createChibi3D(scene, labelsEl, {
           id: m.id,
           name: m.display_name,
-          x: desk.x,
-          z: desk.z,
-          rot: Math.PI,
+          x: isSleeping ? bed.x : desk.x,
+          z: isSleeping ? bed.z : desk.z,
+          rot: isSleeping ? bed.rot : Math.PI,
           color: m.avatar_color || COLORS[i % COLORS.length],
           hair: HAIRS[i % HAIRS.length],
           head: i % 3 === 1 ? "ponytail" : "short",
           female: i % 3 === 1,
           quota,
-          state: "idle",
+          accessories: ["waterCup", "coffee", "snack"],
+          state: isSleeping ? "sleep" : "idle",
         });
         actor.tag.style.pointerEvents = "auto";
-        const cup = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.095, 0.07, 0.18, 12),
-          new THREE.MeshStandardMaterial({ color: "#e0f2fe" }),
-        );
-        cup.name = "leisure-cup";
-        cup.position.set(0, -0.34, 0.08);
-        cup.visible = false;
-        actor.armR.add(cup);
         actor.tag.style.cursor = "pointer";
         actor.tag.onclick = () => onSelectMemberRef.current(m.id);
         actorsRef.current.set(m.id, actor);
@@ -966,48 +2322,89 @@ export function OfficeCanvas3D({
         }
       }
       actor.tag.classList.toggle("is-selected", m.id === selectedMemberId);
-      if (!leisurePlansRef.current.has(m.id) && !resultDeliveriesRef.current.has(m.id) &&
-        !sleepTransitionsRef.current.has(m.id)) {
-        setActorBubble(actor, m.bubble_text, m.bubble_kind);
+
+      const stacks = pos.deskStacks[deskSlot];
+      if (stacks) {
+        const jobCount =
+          isSleeping || isPresenting || isRejected
+            ? 0
+            : Math.max(m.active_jobs_count ?? 0, isReceiving || isWorking ? 1 : 0);
+        const visibleCount = Math.min(stacks.length, Math.max(0, jobCount));
+        stacks.forEach((stack, si) => {
+          stack.visible = si < visibleCount;
+        });
       }
 
-      const memberTask =
-        tasks.find(
-          (t) =>
-            t.assignee_member_id === m.id &&
-            t.status !== "approved" &&
-            t.status !== "done",
-        ) ?? null;
+      const nowSec = performance.now() / 1000;
+      let jobBubbleExpired = false;
+      if (isReceiving || isWorking) {
+        const bubbleKey = `${m.event_id ?? ""}|${m.bubble_text ?? ""}|${isReceiving ? "r" : "w"}`;
+        const existing = jobBubbleTimersRef.current.get(m.id);
+        if (!existing || existing.key !== bubbleKey) {
+          jobBubbleTimersRef.current.set(m.id, { key: bubbleKey, expiresAt: nowSec + 4.5 });
+        } else if (nowSec >= existing.expiresAt) {
+          jobBubbleExpired = true;
+        }
+      } else {
+        jobBubbleTimersRef.current.delete(m.id);
+      }
 
-      const isReceiving =
-        m.activity_state === "receiving" || m.live_status === "receiving";
-      const isWorking =
-        m.activity_state === "working" ||
-        m.live_status === "working" ||
-        memberTask?.status === "working" ||
-        memberTask?.status === "in_progress";
-      const isPresenting =
-        memberTask?.status === "needs_approval" ||
-        memberTask?.status === "delivering" ||
-        memberTask?.status === "reviewing" ||
-        m.activity_state === "presenting" ||
-        m.live_status === "presenting";
-      const isRejected =
-        memberTask?.status === "rejected" || m.live_status === "error";
-      const isSleeping =
+      if (
+        !leisurePlansRef.current.has(m.id) &&
+        !resultDeliveriesRef.current.has(m.id) &&
+        !sleepTransitionsRef.current.has(m.id)
+      ) {
+        if ((isReceiving || isWorking) && jobBubbleExpired) {
+          setActorBubble(actor, null);
+        } else {
+          setActorBubble(actor, m.bubble_text, m.bubble_kind);
+        }
+      }
+
+      if (!isSleeping) {
+        if (sleepTransitionsRef.current.delete(m.id)) {
+          if ((isReceiving || isWorking) && jobBubbleExpired) {
+            setActorBubble(actor, null);
+          } else {
+            setActorBubble(actor, m.bubble_text, m.bubble_kind);
+          }
+        }
+        delete actor.tag.dataset.sleepPhase;
+        if (
+          actor.root.position.x >= pos.dormDivX &&
+          !wakeTransitionsRef.current.has(m.id) &&
+          !leisurePlansRef.current.has(m.id) &&
+          !resultDeliveriesRef.current.has(m.id)
+        ) {
+          wakeTransitionsRef.current.set(m.id, {
+            wpIndex: 0,
+            route: [
+              { x: actor.root.position.x, z: bed.z + 0.9 },
+              { x: pos.doorDormToWork.x + 0.6, z: bed.z + 0.9 },
+              pos.doorDormToWork,
+              pos.doorWorkToDorm,
+              { x: pos.dormDivX - 3.0, z: pos.workAisleZ },
+              { x: desk.x + 1.8, z: pos.workAisleZ },
+              { x: desk.x + 1.8, z: desk.z + 1.4 },
+              { x: desk.x, z: desk.z + 1.4 },
+              { x: desk.x, z: desk.z },
+            ],
+          });
+        }
+      } else {
+        wakeTransitionsRef.current.delete(m.id);
+      }
+
+      const canTakeBreak =
+        !resultDeliveriesRef.current.has(m.id) &&
+        !wakeTransitionsRef.current.has(m.id) &&
         !isReceiving &&
         !isWorking &&
         !isPresenting &&
         !isRejected &&
-        (m.activity_state === "offline" ||
-          m.live_status === "sleeping" ||
-          m.muse_online === false);
-      if (!isSleeping) {
-        if (sleepTransitionsRef.current.delete(m.id)) setActorBubble(actor, m.bubble_text, m.bubble_kind);
-        delete actor.tag.dataset.sleepPhase;
-      }
-      const canTakeBreak = !resultDeliveriesRef.current.has(m.id) && !isReceiving && !isWorking && !isPresenting &&
-        !isRejected && !isSleeping && !briefingActive && m.member_kind !== "human";
+        !isSleeping &&
+        m.member_kind !== "human";
+
       if (canTakeBreak) {
         idleHomesRef.current.set(m.id, { x: desk.x, z: desk.z });
       } else {
@@ -1018,11 +2415,13 @@ export function OfficeCanvas3D({
         delete actor.tag.dataset.leisurePhase;
       }
 
-      // Have the Secretary physically carry the assignment document to the staff member's desk
+      // Secretary carries newly assigned task folder to the Muse's desk
       if (m.event_id && !seenEventIdsRef.current.has(m.event_id)) {
         seenEventIdsRef.current.add(m.event_id);
         if ((seededInitialEventsRef.current && (isReceiving || isWorking)) || isReceiving) {
           secretaryQueueRef.current.push({
+            kind: "muse_task",
+            destZone: "work",
             targetX: desk.x - 1.45,
             targetZ: desk.z + 0.65,
             targetRot: Math.PI / 2,
@@ -1031,27 +2430,26 @@ export function OfficeCanvas3D({
         }
       }
 
-      if (briefingActive && !isSleeping) {
-        resultDeliveriesRef.current.delete(m.id);
-        delete actor.tag.dataset.delivery;
-        const seat = pos.meetingSeats[i % pos.meetingSeats.length];
-        actor.tx = seat.x;
-        actor.ty = 0;
-        actor.tz = seat.z;
-        actor.tRot = seat.rot;
-        actor.state = "sit";
-        actor.docMesh.visible = false;
-      } else if (isPresenting) {
+      const isWaking = wakeTransitionsRef.current.has(m.id);
+
+      if (isPresenting) {
+        wakeTransitionsRef.current.delete(m.id);
         const deliveryEvent = m.event_id || memberTask?.status || "presenting";
         if (presentedEventsRef.current.get(m.id) !== deliveryEvent && !resultDeliveriesRef.current.has(m.id)) {
           presentedEventsRef.current.set(m.id, deliveryEvent);
           resultDeliveriesRef.current.set(m.id, {
-            phase: "outbound", waypoint: 0, holdUntil: 0,
+            phase: "outbound",
+            waypoint: 0,
+            holdUntil: 0,
             home: { x: desk.x, z: desk.z },
             route: [
-              { x: desk.x, z: desk.z + 1.8 }, { x: desk.x + 1.8, z: desk.z + 1.8 },
-              { x: desk.x + 1.8, z: 1.5 }, DOOR_WORK_SIDE, DOOR_BOSS_SIDE,
-              { x: -8.6, z: -5.2 },
+              { x: desk.x, z: desk.z + 1.4 },
+              { x: desk.x + 1.8, z: desk.z + 1.4 },
+              { x: desk.x + 1.8, z: pos.workAisleZ },
+              pos.doorWorkToBoss,
+              pos.doorBossToWork,
+              { x: pos.bossFront.x, z: pos.bossDivZ - 0.9 },
+              pos.bossFront,
             ],
           });
           setActorBubble(actor, "Mang kết quả về bàn giao", "present");
@@ -1063,37 +2461,107 @@ export function OfficeCanvas3D({
           setActorBubble(actor, null);
         }
       } else if (isReceiving) {
-        actor.tx = desk.x;
-        actor.ty = 0;
-        actor.tz = desk.z;
-        actor.tRot = -Math.PI / 2;
-        actor.state = "receive";
+        if (!isWaking) {
+          actor.tx = desk.x;
+          actor.ty = 0;
+          actor.tz = desk.z;
+          actor.tRot = -Math.PI / 2;
+          actor.state = "receive";
+        }
         actor.docMesh.visible = false;
       } else if (isWorking) {
-        actor.tx = desk.x;
-        actor.ty = 0;
-        actor.tz = desk.z;
-        actor.tRot = Math.PI;
-        actor.state = "work";
+        if (!isWaking) {
+          actor.tx = desk.x;
+          actor.ty = 0;
+          actor.tz = desk.z;
+          actor.tRot = Math.PI;
+          actor.state = "work";
+        }
         actor.docMesh.visible = false;
       } else if (isRejected) {
-        actor.tx = desk.x;
-        actor.ty = 0;
-        actor.tz = desk.z;
-        actor.tRot = Math.PI;
-        actor.state = "sad";
+        if (!isWaking) {
+          actor.tx = desk.x;
+          actor.ty = 0;
+          actor.tz = desk.z;
+          actor.tRot = Math.PI;
+          actor.state = "sad";
+        }
         actor.docMesh.visible = true;
       } else if (isSleeping) {
         if (!sleepTransitionsRef.current.has(m.id)) {
-          sleepTransitionsRef.current.set(m.id, { until: performance.now() / 1000 + 3, bed });
-          actor.tx = actor.root.position.x;
-          actor.tz = actor.root.position.z;
-          actor.state = "idle";
-          setActorBubble(actor, "buồn ngủ quá đi ngủ thôi", "chat");
+          if (isNewActor || wasOnBed) {
+            actor.root.position.set(bed.x, bed.y, bed.z);
+            actor.root.rotation.y = bed.rot;
+            actor.bodyGroup.rotation.x = bed.y > 0 ? -Math.PI / 2 : 0.15;
+            actor.bodyGroup.position.y = bed.y > 0 ? 0.25 : 0;
+            actor.tx = bed.x;
+            actor.ty = bed.y;
+            actor.tz = bed.z;
+            actor.tRot = bed.rot;
+            actor.state = "sleep";
+            actor.tag.dataset.sleepPhase = "bed";
+            actor.zzzEl.style.display = "block";
+            setActorBubble(actor, null);
+            sleepTransitionsRef.current.set(m.id, {
+              until: 0,
+              bed,
+              route: [],
+              wpIndex: 0,
+            });
+          } else {
+            const sleepRoute: OfficeWaypoint[] = [];
+            const curX = actor.root.position.x;
+            const curZ = actor.root.position.z;
+            const curZone = getZoneForX(curX, curZ, pos);
+            if (curZone === "restroom") {
+              sleepRoute.push(
+                pos.doorRestroomToWork,
+                pos.doorWorkToRestroom,
+                { x: pos.workLeftAisleX, z: pos.doorWorkToRestroom.z },
+                { x: pos.workLeftAisleX, z: pos.workAisleZ },
+              );
+            } else if (curZone === "boss") {
+              sleepRoute.push(pos.doorBossToWork, pos.doorWorkToBoss);
+            } else if (curZone === "lounge") {
+              sleepRoute.push(
+                { x: pos.loungeAisleX, z: curZ + 0.85 },
+                { x: pos.loungeAisleX, z: pos.doorLoungeToWork.z },
+                pos.doorLoungeToWork,
+                pos.doorWorkToLounge,
+                { x: pos.workLeftAisleX, z: pos.doorWorkToLounge.z },
+                { x: pos.workLeftAisleX, z: pos.workAisleZ },
+              );
+            } else if (curZone === "work") {
+              const aisleX = Math.min(pos.dormDivX - 3.0, Math.max(pos.workDivX + 1.5, curX + 1.8));
+              sleepRoute.push({ x: aisleX, z: curZ }, { x: aisleX, z: pos.workAisleZ });
+            }
+            if (curZone !== "dorm") {
+              sleepRoute.push(
+                { x: pos.dormDivX - 3.0, z: pos.workAisleZ },
+                pos.doorWorkToDorm,
+                pos.doorDormToWork,
+              );
+            }
+            sleepRoute.push(
+              { x: pos.doorDormToWork.x + 0.6, z: bed.z + 0.9 },
+              { x: bed.x, z: bed.z + 0.9 },
+              { x: bed.x, z: bed.z },
+            );
+            sleepTransitionsRef.current.set(m.id, {
+              until: performance.now() / 1000 + 3,
+              bed,
+              route: sleepRoute,
+              wpIndex: 0,
+            });
+            actor.tx = actor.root.position.x;
+            actor.tz = actor.root.position.z;
+            actor.state = "idle";
+            setActorBubble(actor, "buồn ngủ quá đi ngủ thôi", "chat");
+          }
         }
         actor.docMesh.visible = false;
       } else {
-        if (!leisurePlansRef.current.has(m.id) && !resultDeliveriesRef.current.has(m.id)) {
+        if (!isWaking && !leisurePlansRef.current.has(m.id) && !resultDeliveriesRef.current.has(m.id)) {
           actor.tx = desk.x;
           actor.ty = 0;
           actor.tz = desk.z;
@@ -1102,21 +2570,27 @@ export function OfficeCanvas3D({
         }
         if (!resultDeliveriesRef.current.has(m.id)) actor.docMesh.visible = false;
       }
-      if ((!isPresenting && (isWorking || isReceiving || isSleeping || isRejected)) || briefingActive) {
+
+      if (!isPresenting && (isWorking || isReceiving || isSleeping || isRejected)) {
         resultDeliveriesRef.current.delete(m.id);
         delete actor.tag.dataset.delivery;
       }
-      if (!isPresenting && !resultDeliveriesRef.current.has(m.id)) presentedEventsRef.current.delete(m.id);
+      if (!isPresenting && !resultDeliveriesRef.current.has(m.id)) {
+        presentedEventsRef.current.delete(m.id);
+      }
     });
+
+    workingDeskIndicesRef.current = nextWorkingDesks;
 
     if (staffMembers.length > 0) {
       seededInitialEventsRef.current = true;
     }
 
-    // Remove departed members
+    // Remove departed members & removed project guests
     actorsRef.current.forEach((actor, id) => {
       if (!activeIds.has(id)) {
         scene.remove(actor.root);
+        disposeObject3D(actor.root);
         actor.tag.remove();
         actorsRef.current.delete(id);
         idleHomesRef.current.delete(id);
@@ -1124,16 +2598,25 @@ export function OfficeCanvas3D({
         nextLeisureRef.current.delete(id);
         resultDeliveriesRef.current.delete(id);
         sleepTransitionsRef.current.delete(id);
+        wakeTransitionsRef.current.delete(id);
+        npcRestroomVisitsRef.current.delete(id);
+        nextNpcRestroomRef.current.delete(id);
         presentedEventsRef.current.delete(id);
+        jobBubbleTimersRef.current.delete(id);
+        guestRepliesRef.current.delete(id);
       }
     });
-  }, [director, members, tasks, briefingActive, usageReports, selectedMemberId]);
+  }, [director, members, staffMembers, tasks, projects, projectsSig, recentApprovals, usageReports, selectedMemberId]);
 
   return (
-    <div className="office-canvas-wrap" ref={wrapRef} style={{ position: "relative", width: "100%", height: "100%", overflow: "hidden" }}>
+    <div
+      className="office-canvas-wrap"
+      ref={wrapRef}
+      style={{ position: "relative", width: "100%", height: "100%", overflow: "hidden" }}
+    >
       <div
         ref={labelsRef}
-        style={{ position: "absolute", inset: 0, pointerEvents: "none", overflow: "hidden" }}
+        style={{ position: "absolute", inset: 0, pointerEvents: "none", overflow: "hidden", zIndex: 1 }}
       />
     </div>
   );

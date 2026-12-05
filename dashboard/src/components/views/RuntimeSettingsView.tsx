@@ -1,3 +1,4 @@
+import { setHideMuseEmail, useHideMuseEmail } from "../../lib/useMuseEmailPreference";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   fetchRuntimeSettings,
@@ -6,7 +7,8 @@ import {
 } from "../../lib/api";
 import { useLang } from "../../lib/i18n";
 import type { RuntimeSettingMeta } from "../../types";
-import { SettingsIcon } from "../common/Icons";
+import { EyeOffIcon, SettingsIcon } from "../common/Icons";
+import "./RuntimeSettingsView.css";
 
 interface RuntimeSettingsViewProps {
   onError?: (msg: string) => void;
@@ -26,6 +28,7 @@ function toServerValue(item: RuntimeSettingMeta, displayVal: number): number {
 
 export function RuntimeSettingsView({ onError }: RuntimeSettingsViewProps) {
   const { lang } = useLang();
+  const hideMuseEmail = useHideMuseEmail();
   const [settings, setSettings] = useState<RuntimeSettingMeta[]>([]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
@@ -222,6 +225,28 @@ export function RuntimeSettingsView({ onError }: RuntimeSettingsViewProps) {
             </button>
           </div>
         </div>
+
+        <button
+          type="button"
+          className="runtime-privacy"
+          role="switch"
+          aria-checked={hideMuseEmail}
+          aria-labelledby="runtime-muse-email-label"
+          aria-describedby="runtime-muse-email-hint"
+          onClick={() => setHideMuseEmail(!hideMuseEmail)}
+        >
+          <span className="runtime-privacy-icon" aria-hidden="true"><EyeOffIcon size={18} /></span>
+          <span className="runtime-privacy-copy">
+            <span id="runtime-muse-email-label">
+              {lang === "vi" ? "Ẩn email của Muse" : "Hide Muse email addresses"}
+            </span>
+            <span id="runtime-muse-email-hint">
+              {lang === "vi" ? "Chỉ hiển thị tên miền, ví dụ " : "Show only the domain, e.g. "}
+              <code>****@domain.com</code>
+            </span>
+          </span>
+          <span className="runtime-privacy-track" aria-hidden="true" />
+        </button>
 
         {statusMsg && (
           <div

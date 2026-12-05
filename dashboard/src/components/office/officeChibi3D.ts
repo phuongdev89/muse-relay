@@ -14,6 +14,8 @@ export type ChibiState =
   | "thinking"
   | "receive";
 
+export type ChibiAccessoryKind = "tray" | "teacup" | "coffee" | "snack" | "waterCup";
+
 export interface ChibiConfig {
   id: string;
   name: string;
@@ -28,6 +30,7 @@ export interface ChibiConfig {
   doc?: boolean;
   quota?: number;
   state?: ChibiState;
+  accessories?: ChibiAccessoryKind[];
 }
 
 export interface ChibiActor {
@@ -40,6 +43,7 @@ export interface ChibiActor {
   legL: THREE.Group;
   legR: THREE.Group;
   docMesh: THREE.Mesh;
+  accessories: Partial<Record<ChibiAccessoryKind, THREE.Object3D>>;
   tag: HTMLDivElement;
   zzzEl: HTMLElement;
   bubbleEl: HTMLDivElement;
@@ -48,6 +52,95 @@ export interface ChibiActor {
   tz: number;
   tRot: number;
   state: ChibiState;
+}
+
+function buildServingTray(): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(0, 0.86, 0.48);
+  const trayMat = new THREE.MeshStandardMaterial({ color: "#78350f", roughness: 0.5 });
+  const trayBase = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.28, 0.04, 18), trayMat);
+  g.add(trayBase);
+  // Teacup on tray
+  const cup = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.065, 0.05, 0.1, 12),
+    new THREE.MeshStandardMaterial({ color: "#f8fafc", roughness: 0.25 }),
+  );
+  cup.position.set(-0.12, 0.07, 0.04);
+  const tea = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.055, 0.055, 0.02, 10),
+    new THREE.MeshStandardMaterial({ color: "#b45309", roughness: 0.2 }),
+  );
+  tea.position.set(-0.12, 0.115, 0.04);
+  // Pastry cake slice
+  const cake = box(0.12, 0.09, 0.12, new THREE.MeshStandardMaterial({ color: "#f59e0b", roughness: 0.7 }), 0.1, 0.065, -0.06, false);
+  const frosting = box(0.125, 0.025, 0.125, new THREE.MeshStandardMaterial({ color: "#fbcfe8", roughness: 0.5 }), 0.1, 0.11, -0.06, false);
+  // Cigarette pack prop
+  const pack = box(0.08, 0.11, 0.04, new THREE.MeshStandardMaterial({ color: "#e2e8f0", roughness: 0.4 }), 0.06, 0.075, 0.14, false);
+  const packBand = box(0.082, 0.035, 0.042, new THREE.MeshStandardMaterial({ color: "#dc2626", roughness: 0.4 }), 0.06, 0.105, 0.14, false);
+  g.add(cup, tea, cake, frosting, pack, packBand);
+  g.visible = false;
+  return g;
+}
+
+function buildTeacupProp(): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(0, -0.33, 0.09);
+  const porcelain = new THREE.MeshStandardMaterial({ color: "#f8fafc", roughness: 0.25 });
+  const saucer = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.08, 0.02, 14), porcelain);
+  saucer.position.y = -0.05;
+  const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.055, 0.11, 12), porcelain);
+  cup.position.y = 0.01;
+  const tea = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.065, 0.065, 0.02, 10),
+    new THREE.MeshStandardMaterial({ color: "#92400e", roughness: 0.2 }),
+  );
+  tea.position.y = 0.06;
+  g.add(saucer, cup, tea);
+  g.visible = false;
+  return g;
+}
+
+function buildCoffeeCupProp(): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(0, -0.34, 0.08);
+  const cup = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.08, 0.06, 0.18, 12),
+    new THREE.MeshStandardMaterial({ color: "#fef3c7", roughness: 0.55 }),
+  );
+  const sleeve = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.082, 0.072, 0.08, 12),
+    new THREE.MeshStandardMaterial({ color: "#78350f", roughness: 0.8 }),
+  );
+  const lid = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.086, 0.086, 0.03, 12),
+    new THREE.MeshStandardMaterial({ color: "#1e293b", roughness: 0.4 }),
+  );
+  lid.position.y = 0.1;
+  g.add(cup, sleeve, lid);
+  g.visible = false;
+  return g;
+}
+
+function buildSnackProp(): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(0, -0.33, 0.1);
+  const bag = box(0.16, 0.22, 0.06, new THREE.MeshStandardMaterial({ color: "#ef4444", roughness: 0.45 }), 0, 0, 0, false);
+  const stripe = box(0.164, 0.07, 0.064, new THREE.MeshStandardMaterial({ color: "#facc15", roughness: 0.4 }), 0, 0.02, 0, false);
+  g.add(bag, stripe);
+  g.visible = false;
+  return g;
+}
+
+function buildWaterCupProp(): THREE.Group {
+  const g = new THREE.Group();
+  g.position.set(0, -0.34, 0.08);
+  const cup = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.085, 0.065, 0.17, 12),
+    new THREE.MeshStandardMaterial({ color: "#e0f2fe", roughness: 0.3 }),
+  );
+  g.add(cup);
+  g.visible = false;
+  return g;
 }
 
 export function createChibi3D(
@@ -205,6 +298,34 @@ export function createChibi3D(
   docMesh.visible = !!cfg.doc;
   bodyGroup.add(docMesh);
 
+  const accessories: ChibiActor["accessories"] = {};
+  const accSet = new Set(cfg.accessories ?? []);
+  if (accSet.has("tray")) {
+    const tray = buildServingTray();
+    bodyGroup.add(tray);
+    accessories.tray = tray;
+  }
+  if (accSet.has("teacup")) {
+    const teacup = buildTeacupProp();
+    armR.add(teacup);
+    accessories.teacup = teacup;
+  }
+  if (accSet.has("coffee")) {
+    const coffee = buildCoffeeCupProp();
+    armR.add(coffee);
+    accessories.coffee = coffee;
+  }
+  if (accSet.has("snack")) {
+    const snack = buildSnackProp();
+    armR.add(snack);
+    accessories.snack = snack;
+  }
+  if (accSet.has("waterCup")) {
+    const waterCup = buildWaterCupProp();
+    armR.add(waterCup);
+    accessories.waterCup = waterCup;
+  }
+
   const tag = document.createElement("div");
   tag.className = "office-3d-tag";
 
@@ -251,6 +372,7 @@ export function createChibi3D(
     legL,
     legR,
     docMesh,
+    accessories,
     tag,
     zzzEl: zzzDiv,
     bubbleEl: bubbleDiv,
@@ -273,6 +395,7 @@ export function setActorBubble(
     else if (/safety/i.test(clean)) clean = "safety: bị chặn nội dung rồi";
     else if (/timeout|timed[_ -]?out/i.test(clean)) clean = "timeout: máy đơ rồi";
   }
+  actor.tag.classList.toggle("has-bubble", Boolean(clean));
   if (!clean) {
     actor.bubbleEl.style.display = "none";
     actor.bubbleEl.textContent = "";

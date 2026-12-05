@@ -321,7 +321,7 @@ export function mountOwnerApi(app: Express): void {
     const auth = getOwnerAuth(req);
     const rows = db
       .prepare(
-        `SELECT recipient, name, email_owner,
+        `SELECT id, recipient, name, email_owner,
                 cap_chat, cap_image, cap_video, setup_done,
                 first_connected_at, last_claim_at, last_result_at,
                 token_rotated_at, relay_version, patch_seq,
@@ -330,9 +330,11 @@ export function mountOwnerApi(app: Express): void {
          WHERE owner_id = ?
          ORDER BY created_at ASC, id ASC`,
       )
-      .all(auth.userId) as MuseDbRow[];
+      .all(auth.userId) as Array<MuseDbRow & { id: string }>;
+    const reportedStatus = db.prepare("SELECT status, at FROM relay_reported_status WHERE muse_id = ?");
     res.json({ data: rows.map(row => ({
       ...mapMuseRow(row),
+      reported_status: reportedStatus.get(row.id) ?? null,
       runner_progress: latestRunnerProgress(auth.userId, row.recipient),
     })) });
   });

@@ -1,3 +1,7 @@
+import { fmtTimeWithAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
+import { useHideMuseEmail } from "../../lib/useMuseEmailPreference";
+import { museEmailOf } from "../../lib/format";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchCommandStates,
@@ -10,6 +14,7 @@ import {
   type UsageReport,
 } from "../../lib/api";
 import {
+  fmtFullTime,
   fmtRelativeAge,
   fmtTime,
   initialsOf,
@@ -82,8 +87,19 @@ export function AgentsAdminView(props: {
 }) {
   const { muses, openaiAgents, projectAgents, fleetSummary } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
+  const hideMuseEmail = useHideMuseEmail();
   const [filter, setFilter] = useState<AgentFilter>("all");
   const [query, setQuery] = useState("");
+  const [viewMode, setViewMode] = useState<"cards" | "table">(() => {
+    try { return localStorage.getItem("agents-view-mode") === "table" ? "table" : "cards"; }
+    catch { return "cards"; }
+  });
+
+  function changeViewMode(mode: "cards" | "table") {
+    setViewMode(mode);
+    try { localStorage.setItem("agents-view-mode", mode); } catch { /* Storage may be unavailable. */ }
+  }
 
   // Muse dialogs
   const [museAction, setMuseAction] = useState<{
@@ -276,15 +292,13 @@ export function AgentsAdminView(props: {
   // Fleet KPI metrics
   const fleetMetrics = useMemo(() => {
     let live = 0;
-    let standby = 0;
     let notSetup = 0;
     let reconnecting = 0;
     let offline = 0;
 
     for (const m of muses) {
-      const c = museConnectionInfo(m, lang);
+      const c = museConnectionInfo(m, lang, now);
       if (c.state === "live") live++;
-      else if (c.state === "standby") standby++;
       else if (c.state === "not_setup") notSetup++;
       else if (c.state === "reconnecting") reconnecting++;
       else offline++;
@@ -297,13 +311,12 @@ export function AgentsAdminView(props: {
 
     return {
       live,
-      standby,
       pendingOrOffline: notSetup + reconnecting + offline,
       notSetup: notSetup + reconnecting,
       offline,
       testedOk,
     };
-  }, [muses, openaiAgents, testResults, lang]);
+  }, [muses, openaiAgents, testResults, lang, now]);
 
   const q = query.trim().toLowerCase();
 
@@ -314,9 +327,9 @@ export function AgentsAdminView(props: {
       (m) =>
         m.name.toLowerCase().includes(q) ||
         m.recipient.toLowerCase().includes(q) ||
-        (m.email_owner ?? "").toLowerCase().includes(q),
+        (museEmailOf(m, hideMuseEmail) ?? "").toLowerCase().includes(q),
     );
-  }, [muses, filter, q]);
+  }, [muses, filter, q, hideMuseEmail]);
 
   const filteredOpenAI = useMemo(() => {
     if (filter === "muse") return [];
@@ -364,9 +377,7 @@ export function AgentsAdminView(props: {
             <span className="admin-kpi-label">{t("agents.kpiLive")}</span>
             <strong className="admin-kpi-value">{fleetMetrics.live}</strong>
             <span className="admin-kpi-sub">
-              {fleetMetrics.standby > 0
-                ? t("agents.kpiLiveSubStandby", { count: fleetMetrics.standby })
-                : t("agents.kpiLiveSub")}
+              {t("agents.kpiLiveSub")}
             </span>
           </div>
           <div className="admin-kpi-card tone-wait">
@@ -425,6 +436,20 @@ export function AgentsAdminView(props: {
             </button>
           </div>
 
+          <div className="filter-bar" role="group" aria-label={t("agents.viewMode")}>
+            {(["cards", "table"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                className={`filter-bar-tab${viewMode === mode ? " on" : ""}`}
+                aria-pressed={viewMode === mode}
+                onClick={() => changeViewMode(mode)}
+              >
+                {t(mode === "cards" ? "agents.viewCards" : "agents.viewTable")}
+              </button>
+            ))}
+          </div>
+
           <div className="admin-search">
             <SearchIcon size={14} className="admin-search-icon" />
             <input
@@ -471,6 +496,107 @@ export function AgentsAdminView(props: {
               </div>
             )}
           </div>
+        ) : viewMode === "table" ? (
+          <>
+          {filteredMuses.length > 0 && <section className="ov-section" aria-label={t("agents.museSectionAria")}>
+            <div className="ov-section-head"><h3>{t("agents.filterMuse")} ({filteredMuses.length})</h3></div>
+          <div className="agent-table-scroll" tabIndex={0} role="region" aria-label={t("agents.viewTable")}>
+            <table className="agent-table">
+              <thead>
+                <tr>
+                  {(["agents.tableName", "agents.tableStatus", "agents.tableDetails", "agents.metaProjects", "agents.metaLastConnection", "usage.title", "agents.tableActions"] as const).map((key) => (
+                    <th key={key} scope="col">{t(key)}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {filteredMuses.map((m) => {
+                  const conn = museConnectionInfo(m, lang, now);
+                  const email = museEmailOf(m, hideMuseEmail);
+                  const versionBusy = getCommandBusyState(m.recipient, "version");
+                  const usageBusy = getCommandBusyState(m.recipient, "usage");
+                  const activeCount = fleetSummary.get(m.recipient)?.activeCount ?? 0;
+                  return (
+                    <tr key={`muse:${m.recipient}`}>
+                      <th scope="row">
+                        <strong>{m.name}</strong>
+                        {email && <span className="agent-table-secondary">{email}</span>}
+                        <span className="agent-meta-copy-wrap">
+                          <code title={m.recipient}>{truncateUuid(m.recipient)}</code>
+                          <button type="button" className="btn-quiet btn-icon-copy" aria-label={t("agents.copyUuidAria", { name: m.name })} onClick={() => copyText(m.recipient, t("agents.copyUuidToast"))}><CopyIcon size={12} /></button>
+                        </span>
+                      </th>
+                      <td>
+                        <Chip state={conn.chipClass} label={conn.shortLabel} />
+                        {activeCount > 0 && <span className="agent-table-secondary">{t("ov.runningJobs", { count: activeCount })}</span>}
+                      </td>
+                      <td>
+                        <span className="agent-meta-copy-wrap">
+                          <span title={m.relay_code_sha256 ?? undefined}>{m.relay_version ? `v${m.relay_version}${m.patch_seq != null ? ` (seq ${m.patch_seq})` : ""}` : t("version.unknown")}</span>
+                          <button type="button" className="btn-quiet btn-icon-copy" disabled={Boolean(versionBusy)} aria-busy={Boolean(versionBusy)} aria-label={`${t("version.check")} — ${m.name}`} title={t(versionBusy === "processing" ? "version.processing" : versionBusy ? "version.lockedHint" : "version.check")} onClick={() => void requestCommand(m.recipient, "version")}><RefreshIcon size={12} /></button>
+                        </span>
+                        <span className="agent-table-secondary">{[m.cap_chat && t("composer.tabChat"), m.cap_image && t("composer.tabImage"), m.cap_video && t("composer.tabVideo")].filter(Boolean).join(" · ") || "—"}</span>
+                      </td>
+                      <td>{projectCounts.get(`muse:${m.recipient}`) ?? 0}</td>
+                      <td>
+                        {m.last_claim_at ? <time dateTime={m.last_claim_at} title={fmtFullTime(m.last_claim_at, lang)}>{fmtRelativeAge(m.last_claim_at, lang, now)}</time> : t("agents.neverConnected")}
+                        {m.last_result_at && <span className="agent-table-secondary" title={fmtFullTime(m.last_result_at, lang)}>{t("agents.metaLastResult")} · {fmtRelativeAge(m.last_result_at, lang, now)}</span>}
+                      </td>
+                      <td className="agent-table-usage">
+                        <UsageBar report={usageReports.get(m.recipient.toLowerCase()) ?? null} />
+                        <button type="button" className="btn-quiet btn-icon-copy" disabled={Boolean(usageBusy)} aria-busy={Boolean(usageBusy)} aria-label={`${t("usage.send")} — ${m.name}`} title={t(usageBusy === "processing" ? "usage.processing" : usageBusy ? "usage.lockedHint" : "usage.send")} onClick={() => void requestCommand(m.recipient, "usage")}><RefreshIcon size={13} /></button>
+                      </td>
+                      <td>
+                        <div className="agent-table-actions">
+                          <button type="button" className="btn-ghost btn-sm" aria-label={t("agents.openDirectRoom")} title={t("agents.openDirectRoom")} onClick={() => props.onOpenMuseRoom(m.recipient)}><MessageIcon size={14} /></button>
+                          {!conn.setupDone && <button type="button" className="btn-ghost btn-sm" onClick={() => props.onOpenMuseGuide ? props.onOpenMuseGuide(m) : setMuseAction({ muse: m, kind: "rotate" })}>{t("agents.openGuide")}</button>}
+                          <button type="button" className="btn-ghost btn-sm" aria-label={t("agents.edit")} title={t("agents.edit")} onClick={() => setMuseAction({ muse: m, kind: "edit" })}><EditIcon size={14} /></button>
+                          <button type="button" className="btn-ghost btn-sm" aria-label={t("agents.rotate")} title={t("agents.rotate")} onClick={() => setMuseAction({ muse: m, kind: "rotate" })}><KeyIcon size={14} /></button>
+                          <button type="button" className="btn-ghost btn-sm danger-text" aria-label={t("agents.deleteMuseAria", { name: m.name })} onClick={() => setMuseAction({ muse: m, kind: "delete" })}><TrashIcon size={13} /></button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          </section>}
+          {filteredOpenAI.length > 0 && <section className="ov-section" aria-label={t("agents.openaiSectionAria")}>
+            <div className="ov-section-head"><h3>{t("agents.filterOpenAI")} ({filteredOpenAI.length})</h3></div>
+            <div className="agent-table-scroll" tabIndex={0} role="region" aria-label={t("agents.openaiSectionAria")}>
+            <table className="agent-table agent-table-openai">
+              <thead><tr>
+                {(["agents.tableName", "agents.tableStatus", "agents.metaEndpoint", "agents.metaProjects", "agents.tableActions"] as const).map(key => <th key={key} scope="col">{t(key)}</th>)}
+              </tr></thead>
+              <tbody>
+                {filteredOpenAI.map((a) => {
+                  const testState = testResults[a.id];
+                  return (
+                    <tr key={`openai:${a.id}`}>
+                      <th scope="row"><strong>{a.name}</strong><span className="agent-table-secondary">{a.model}</span></th>
+                      <td>
+                        <span className={`test-status-pill ${testState?.testing ? "testing" : testState?.ok === true ? "ok" : testState?.ok === false ? "err" : "untested"}`}>
+                          {testState?.testing ? t("agents.testTesting") : testState?.ok === true ? t("agents.testOkPill", { ms: testState.latencyMs ?? 0 }) : testState?.ok === false ? t("agents.testErrPill") : t("agents.testUntested")}
+                        </span>
+                        {testState?.error && <span className="agent-table-secondary" role="status">{testState.error}</span>}
+                        {testState?.reply && <span className="agent-table-secondary" role="status">{testState.reply.slice(0, 80)}</span>}
+                      </td>
+                      <td><code>{a.base_url}</code>{a.system_prompt && <span className="agent-table-prompt" title={a.system_prompt}>{a.system_prompt}</span>}</td>
+                      <td>{projectCounts.get(`openai:${a.id}`) ?? 0}</td>
+                      <td><div className="agent-table-actions">
+                        <button type="button" className="btn-ghost btn-sm" disabled={testState?.testing} onClick={() => void runConnectionTest(a)}>{t(testState?.testing ? "agents.testTesting" : "agents.testBtn")}</button>
+                        <button type="button" className="btn-ghost btn-sm" onClick={() => setOaiModal({ open: true, agent: a })}>{t("common.edit")}</button>
+                        <button type="button" className="btn-ghost btn-sm danger-text" aria-label={t("agents.deleteOpenAIAria", { name: a.name })} onClick={() => setOaiDelete(a)}><TrashIcon size={13} /></button>
+                      </div></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          </section>}
+          </>
         ) : (
           <>
             {filteredMuses.length > 0 && (
@@ -486,19 +612,18 @@ export function AgentsAdminView(props: {
 
                 <div className="agent-admin-grid">
                   {filteredMuses.map((m) => {
+                    const email = museEmailOf(m, hideMuseEmail);
                     const summary = fleetSummary.get(m.recipient);
                     const activeCount = summary?.activeCount ?? 0;
                     const pCount = projectCounts.get(`muse:${m.recipient}`) ?? 0;
-                    const conn = museConnectionInfo(m, lang);
+                    const conn = museConnectionInfo(m, lang, now);
 
                     const edgeTone =
                       conn.state === "live"
                         ? "ok"
-                        : conn.state === "standby"
-                          ? "busy"
-                          : conn.state === "offline"
-                            ? "bad"
-                            : "wait";
+                        : conn.state === "offline"
+                          ? "bad"
+                          : "wait";
 
                     const versionBusy = getCommandBusyState(m.recipient, "version");
                     const usageBusy = getCommandBusyState(m.recipient, "usage");
@@ -584,11 +709,11 @@ export function AgentsAdminView(props: {
 
                         <div className="agent-meta-block">
                           <div className="agent-meta-grid">
-                            {m.email_owner && (
+                            {email && (
                               <div className="agent-meta-pair">
                                 <span className="agent-meta-k">{t("agents.metaEmail")}</span>
-                                <span className="agent-meta-v" title={m.email_owner}>
-                                  {m.email_owner}
+                                <span className="agent-meta-v" title={email}>
+                                  {email}
                                 </span>
                               </div>
                             )}
@@ -616,7 +741,7 @@ export function AgentsAdminView(props: {
                               <span className="agent-meta-v">
                                 {t("agents.projectsValue", {
                                   count: pCount,
-                                  date: fmtTime(m.created_at, lang),
+                                  date: fmtTimeWithAge(m.created_at, lang, now),
                                 })}
                               </span>
                             </div>
@@ -653,6 +778,21 @@ export function AgentsAdminView(props: {
                             </div>
                           </div>
 
+                          <div className="agent-last-result">
+                            <span className="agent-meta-k">{t("agents.metaLastConnection")}</span>
+                            {m.last_claim_at ? (
+                              <time
+                                className="agent-last-result-v"
+                                dateTime={m.last_claim_at}
+                                title={fmtFullTime(m.last_claim_at, lang)}
+                              >
+                                {fmtRelativeAge(m.last_claim_at, lang, now)}
+                              </time>
+                            ) : (
+                              <span className="agent-last-result-v">{t("agents.neverConnected")}</span>
+                            )}
+                          </div>
+
                           {m.last_result_at && (
                             <div className="agent-last-result">
                               <span className="agent-meta-k">{t("agents.metaLastResult")}</span>
@@ -660,7 +800,7 @@ export function AgentsAdminView(props: {
                                 className="agent-last-result-v"
                                 title={fmtTime(m.last_result_at, lang)}
                               >
-                                {fmtRelativeAge(m.last_result_at, lang)}
+                                {fmtRelativeAge(m.last_result_at, lang, now)}
                               </span>
                             </div>
                           )}
@@ -801,7 +941,7 @@ export function AgentsAdminView(props: {
                               <span className="agent-meta-v">
                                 {t("agents.projectsValue", {
                                   count: pCount,
-                                  date: fmtTime(a.created_at, lang),
+                                  date: fmtTimeWithAge(a.created_at, lang, now),
                                 })}
                               </span>
                             </div>

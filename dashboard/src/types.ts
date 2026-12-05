@@ -23,8 +23,9 @@ export interface Muse {
   relay_features?: Record<string, unknown> | string[] | null;
   relay_code_sha256?: string | null;
   version_checked_at?: string | null;
+  reported_status?: { status: string; at: string } | null;
   runner_progress?: {
-    runner_id: string;
+    runner_id: string | null;
     stage: "booting" | "idle" | "processing" | "done" | "stuck" | "sleeping";
     message_id: string | null;
     message_ids: string[];
@@ -238,17 +239,18 @@ export const MC_TABS: ConsoleTab[] = ["agents", "keys"];
 
 export type ActiveRoom =
   | { kind: "overview" }
+  | { kind: "office" }
   | { kind: "settings" }
-  | { kind: "studio"; toolId: string; projectId?: string; viewMode?: "canvas" | "office" }
+  | { kind: "studio"; toolId: string; projectId?: string }
   | { kind: "agents"; tab: ConsoleTab }
   | { kind: "project"; projectId: string }
   | { kind: "conversation"; projectId: string; conversationId: string }
   | { kind: "muse"; recipient: string }
   | null;
 
-/** Valid Mission Control hash fragments: "#/agents" (agents),
- * "#/agents/migrations", "#/agents/keys", "#/agents/docs".
- * Legacy "#/agents/logs" resolves to "keys". */
+/** Valid Mission Control paths: "/agents" (agents),
+ * "/agents/migrations", "/agents/keys", "/agents/docs".
+ * Legacy "/agents/logs" resolves to "keys". */
 export function parseConsoleTab(raw: string | undefined): ConsoleTab {
   switch (raw) {
     case "migrations":
@@ -404,6 +406,8 @@ export interface ToolGenerationJob {
   updated_at: string;
 }
 
+export type ToolProjectStatus = "active" | "done";
+
 export interface ToolProject {
   manager?: { enabled: number; status: string; conversation_id: string; group_id: string; chat_project_id: string };
   id: string;
@@ -412,6 +416,7 @@ export interface ToolProject {
   description: string;
   openai_agent_id: string;
   muse_recipients: string[];
+  status?: ToolProjectStatus;
   state: CinemaFlowProjectState | Record<string, unknown> | null;
   topic?: string;
   scene_count?: number;
@@ -537,6 +542,7 @@ export interface OfficeMember {
   muse_online?: boolean;
   setup_done?: boolean;
   last_claim_at?: string | null;
+  active_jobs_count?: number;
 }
 
 export type OfficeTaskStatus =
@@ -580,6 +586,20 @@ export interface OfficeTask {
   updated_at: string;
 }
 
+export interface OfficeFleetProject {
+  id: string;
+  name: string;
+}
+
+export interface OfficeApprovalEvent {
+  event_id: string;
+  project_id: string;
+  project_name: string;
+  kind: "asset" | "startFrame" | "endFrame" | "video" | "task";
+  label: string;
+  created_at: string;
+}
+
 export interface OfficeRoomSnapshot {
   room: OfficeRoom;
   director: OfficeMember | null;
@@ -587,6 +607,8 @@ export interface OfficeRoomSnapshot {
   tasks: OfficeTask[];
   pendingApprovals: OfficeTask[];
   approvedDocsCount: number;
+  projects?: OfficeFleetProject[];
+  recentApprovals?: OfficeApprovalEvent[];
   conversation?: Conversation | null;
   chatProject?: Project | null;
 }

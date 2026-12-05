@@ -21,6 +21,11 @@ function ensureColumn(
  */
 export function initSchema(db: Database.Database): void {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS relay_reported_status (
+      muse_id TEXT PRIMARY KEY,
+      status TEXT NOT NULL,
+      at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS relay_runner_progress (
       owner_id TEXT NOT NULL,
       recipient TEXT NOT NULL,
@@ -114,6 +119,7 @@ export function initSchema(db: Database.Database): void {
       muse_recipients_json TEXT NOT NULL,
       state_json TEXT NOT NULL DEFAULT '{}',
       state_revision INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
       rr_cursors_json TEXT NOT NULL DEFAULT '{"image":0,"video":0,"chat":0}',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -493,6 +499,7 @@ export function initSchema(db: Database.Database): void {
   `);
 
   ensureColumn(db, "relay_tool_projects", "state_revision", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "relay_tool_projects", "status", "TEXT NOT NULL DEFAULT 'active'");
   ensureColumn(
     db,
     "relay_tool_generation_jobs",

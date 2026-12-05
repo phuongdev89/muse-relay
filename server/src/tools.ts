@@ -8,12 +8,14 @@ import {
   cinemaManagerInfo,
   configureCinemaManager,
   resetCinemaManagerProgress,
+  stopCinemaManager,
 } from "./cinemaManager.js";
 import {
   buildStudioLlmPrefix,
   deleteStudioWorkspace,
   ensureStudioWorkspace,
 } from "./studioWorkspace.js";
+import { recordOfficeApprovalsFromStateDiff } from "./office.js";
 import { validateResourcePath } from "./resources.js";
 import {
   getGatewayFileForOwner,
@@ -66,6 +68,8 @@ export interface RrCursors {
   chat: number;
 }
 
+export type ToolProjectStatus = "active" | "done";
+
 export interface ToolProjectSummary {
   manager?: ReturnType<typeof cinemaManagerInfo>;
   id: string;
@@ -77,6 +81,7 @@ export interface ToolProjectSummary {
   topic: string;
   scene_count: number;
   state_revision: number;
+  status: ToolProjectStatus;
   created_at: string;
   updated_at: string;
 }
@@ -91,6 +96,7 @@ export interface ToolProjectRecord {
   muse_recipients: string[];
   state: Record<string, unknown>;
   state_revision: number;
+  status: ToolProjectStatus;
   rr_cursors: RrCursors;
   created_at: string;
   updated_at: string;
@@ -202,9 +208,14 @@ interface ToolProjectDbRow {
   muse_recipients_json: string;
   state_json: string;
   state_revision: number;
+  status?: string;
   rr_cursors_json: string;
   created_at: string;
   updated_at: string;
+}
+
+function normalizeProjectStatus(raw: unknown): ToolProjectStatus {
+  return raw === "done" ? "done" : "active";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -367,6 +378,7 @@ function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
       typeof row.state_revision === "number" && Number.isFinite(row.state_revision)
         ? row.state_revision
         : 0,
+    status: normalizeProjectStatus(row.status),
     rr_cursors: parseRrCursors(row.rr_cursors_json),
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -390,6 +402,7 @@ function rowToProjectSummary(row: ToolProjectDbRow): ToolProjectSummary {
       typeof row.state_revision === "number" && Number.isFinite(row.state_revision)
         ? row.state_revision
         : 0,
+    status: normalizeProjectStatus(row.status),
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -399,7 +412,7 @@ function rowToProjectSummary(row: ToolProjectDbRow): ToolProjectSummary {
 
 const selectProjectsByOwnerStmt = db.prepare(`
   SELECT id, owner_id, tool_id, name, description, openai_agent_id,
-         muse_recipients_json, state_json, state_revision, rr_cursors_json,
+         muse_recipients_json, state_json, state_revision, status, rr_cursors_json,
          created_at, updated_at
   FROM relay_tool_projects
   WHERE owner_id = ?
@@ -408,7 +421,7 @@ const selectProjectsByOwnerStmt = db.prepare(`
 
 const selectProjectsByOwnerToolStmt = db.prepare(`
   SELECT id, owner_id, tool_id, name, description, openai_agent_id,
-         muse_recipients_json, state_json, state_revision, rr_cursors_json,
+         muse_recipients_json, state_json, state_revision, status, rr_cursors_json,
          created_at, updated_at
   FROM relay_tool_projects
   WHERE owner_id = ? AND tool_id = ?
@@ -417,7 +430,7 @@ const selectProjectsByOwnerToolStmt = db.prepare(`
 
 const selectProjectByIdOwnerStmt = db.prepare(`
   SELECT id, owner_id, tool_id, name, description, openai_agent_id,
-         muse_recipients_json, state_json, state_revision, rr_cursors_json,
+         muse_recipients_json, state_json, state_revision, status, rr_cursors_json,
          created_at, updated_at
   FROM relay_tool_projects
   WHERE id = ? AND owner_id = ?
@@ -434,15 +447,15 @@ const selectProjectRevisionStmt = db.prepare(`
 const insertProjectStmt = db.prepare(`
   INSERT INTO relay_tool_projects
     (id, owner_id, tool_id, name, description, openai_agent_id,
-     muse_recipients_json, state_json, state_revision, rr_cursors_json,
+     muse_recipients_json, state_json, state_revision, status, rr_cursors_json,
      created_at, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?)
 `);
 
 const updateProjectStmt = db.prepare(`
   UPDATE relay_tool_projects
   SET name = ?, description = ?, openai_agent_id = ?, muse_recipients_json = ?,
-      state_json = ?, state_revision = ?, updated_at = ?
+      state_json = ?, state_revision = ?, status = ?, updated_at = ?
   WHERE id = ? AND owner_id = ?
 `);
 
@@ -1807,6 +1820,7 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
       muse_recipients: museCheck.recipients,
       state: {},
       state_revision: 0,
+      status: "active",
       rr_cursors: initialRrCursors,
       created_at: now,
       updated_at: now,
@@ -2228,6 +2242,7 @@ const updateProjectTx = db.transaction(
     incomingState?: Record<string, unknown>;
     baseStateRevision?: number;
     baseUpdatedAt?: string;
+    status?: ToolProjectStatus;
     now: string;
   }): { prevStateJson: string; row: ToolProjectDbRow } | undefined => {
     const latest = selectProjectByIdOwnerStmt.get(opts.projectId, opts.ownerId) as
@@ -2250,6 +2265,8 @@ const updateProjectTx = db.transaction(
       nextStateRevision = latest.state_revision + 1;
     }
 
+    const nextStatus = opts.status ?? normalizeProjectStatus(latest.status);
+
     updateProjectStmt.run(
       opts.name ?? latest.name,
       opts.description ?? latest.description,
@@ -2257,6 +2274,7 @@ const updateProjectTx = db.transaction(
       opts.museRecipientsJson ?? latest.muse_recipients_json,
       nextStateJson,
       nextStateRevision,
+      nextStatus,
       opts.now,
       opts.projectId,
       opts.ownerId,
@@ -2282,7 +2300,29 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
   if (req.body.llm_managed !== undefined && typeof req.body.llm_managed !== "boolean") {
     res.status(400).json({ error: "invalid_llm_managed" }); return;
   }
-  if (cinemaManagerInfo(existing.id)?.status === "running") {
+
+  let nextStatus: ToolProjectStatus | undefined;
+  if (req.body.status !== undefined) {
+    if (req.body.status !== "active" && req.body.status !== "done") {
+      res.status(400).json({
+        error: "invalid_status",
+        message: "status must be 'active' or 'done'",
+      });
+      return;
+    }
+    nextStatus = req.body.status;
+  }
+
+  const isStatusOnlyPatch =
+    nextStatus !== undefined &&
+    req.body.name === undefined &&
+    req.body.description === undefined &&
+    req.body.openai_agent_id === undefined &&
+    req.body.muse_recipients === undefined &&
+    req.body.state === undefined &&
+    req.body.llm_managed === undefined;
+
+  if (cinemaManagerInfo(existing.id)?.status === "running" && !isStatusOnlyPatch) {
     res.status(409).json({ error: "Stop LLM production before editing this project" }); return;
   }
 
@@ -2407,11 +2447,25 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     incomingState,
     baseStateRevision,
     baseUpdatedAt,
+    status: nextStatus,
     now,
   });
   if (!updated) {
     res.status(404).json({ error: "project_not_found" });
     return;
+  }
+  if (incomingState) {
+    try {
+      recordOfficeApprovalsFromStateDiff(
+        auth.userId,
+        existing.id,
+        updated.row.name,
+        updated.prevStateJson,
+        updated.row.state_json,
+      );
+    } catch {
+      // Never fail project updates if office approval tracking fails
+    }
   }
   if (
     incomingState &&
@@ -2421,6 +2475,9 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     )
   ) {
     resetCinemaManagerProgress(existing.id);
+  }
+  if (nextStatus === "done" && cinemaManagerInfo(existing.id)?.status === "running") {
+    stopCinemaManager(existing.id, auth.userId);
   }
   if (typeof req.body.llm_managed === "boolean") configureCinemaManager(existing.id, auth.userId, req.body.llm_managed);
   await ensureStudioWorkspace(existing.id, auth.userId);

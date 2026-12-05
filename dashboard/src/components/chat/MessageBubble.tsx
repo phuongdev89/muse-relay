@@ -1,3 +1,5 @@
+import { fmtChatTime } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import {
   lazy,
   Suspense,
@@ -84,8 +86,8 @@ export function Ticks({ state }: { state: string }) {
       </span>
     );
   }
-  if (state === "processing") {
-    const label = t("ticks.processing");
+  if (state === "pending" || state === "sending") {
+    const label = t("ticks.pending");
     return <span className="ticks tick-spin" role="status" aria-label={label} title={label} />;
   }
   if (state === "expired") {
@@ -119,6 +121,7 @@ export interface BubbleProps {
   timeLabel?: string;
   /** full date + seconds + timezone shown on `.when` hover */
   timeTitle?: string;
+  timeIso?: string;
   /** owner 1:1 → OwnerState · group → BatchState; renders ticks */
   state?: string;
   /** extra status sentence under the footer */
@@ -141,6 +144,12 @@ export interface BubbleProps {
   footer?: ReactNode;
   /** optional action row (e.g. Retry button) rendered below the bubble */
   after?: ReactNode;
+}
+
+function BubbleTime({ title, iso }: { title?: string; iso: string }) {
+  const { lang } = useLang();
+  const now = useDashboardClock();
+  return <time className="when" title={title} dateTime={iso}>{fmtChatTime(iso, lang, now)}</time>;
 }
 
 export function MessageBubble(p: BubbleProps) {
@@ -238,7 +247,10 @@ export function MessageBubble(p: BubbleProps) {
     </button>
   ) : null;
 
-  const hasFoot = Boolean(p.state || p.timeLabel || copyBtn || replyBtn || ownerApproveBtn || retryBtn || verboseBtn);
+  const tickState = p.state === "processing" || (p.side === "muse" && (p.state === "pending" || p.state === "sending"))
+    ? undefined
+    : p.state;
+  const hasFoot = Boolean(tickState || p.timeLabel || copyBtn || replyBtn || ownerApproveBtn || retryBtn || verboseBtn);
 
   return (
     <div className={`bubble ${p.side}${p.failed ? " failed" : ""}`}>
@@ -276,12 +288,14 @@ export function MessageBubble(p: BubbleProps) {
           {p.side === "muse" ? (
             <>
               <div className="bubble-foot-status">
-                {p.state ? <Ticks state={p.state} /> : null}
-                {p.timeLabel && (
+                {tickState ? <Ticks state={tickState} /> : null}
+                {p.timeLabel && (p.timeIso ? (
+                  <BubbleTime title={p.timeTitle} iso={p.timeIso} />
+                ) : (
                   <span className="when" title={p.timeTitle || undefined}>
                     {p.timeLabel}
                   </span>
-                )}
+                ))}
               </div>
               <div className="bubble-foot-actions">
                 {verboseBtn}
@@ -299,12 +313,14 @@ export function MessageBubble(p: BubbleProps) {
                 {verboseBtn}
               </div>
               <div className="bubble-foot-status">
-                {p.timeLabel && (
+                {p.timeLabel && (p.timeIso ? (
+                  <BubbleTime title={p.timeTitle} iso={p.timeIso} />
+                ) : (
                   <span className="when" title={p.timeTitle || undefined}>
                     {p.timeLabel}
                   </span>
-                )}
-                {p.state ? <Ticks state={p.state} /> : null}
+                ))}
+                {tickState ? <Ticks state={tickState} /> : null}
               </div>
             </>
           )}

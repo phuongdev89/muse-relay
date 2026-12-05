@@ -1,92 +1,104 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  fetchUsageReports,
-  getOfficeRoom,
-  updateOfficeRoom,
-  type UsageReport,
-} from "../../lib/api";
-import type { Muse, OfficeRoomSnapshot, OpenAIAgent, ToolProject } from "../../types";
-import { ConversationRoom } from "../views/ConversationRoom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { fetchUsageReports, getOfficeFleet, type UsageReport } from "../../lib/api";
+import { tNow, useLang } from "../../lib/i18n";
+import type { Muse, OfficeRoomSnapshot } from "../../types";
 import { OfficeCanvas3D } from "./OfficeCanvas3D";
 import { playOfficeSound } from "./officeSound";
-import { ChevronLeftIcon, PanelRightIcon, XIcon } from "../common/Icons";
 import "./Office3DView.css";
 
-interface Office3DViewProps {
-  project: ToolProject;
-  muses: Muse[];
-  openaiAgents: OpenAIAgent[];
-  onBack: () => void;
+const OFFICE_SOUND_KEY = "mr_office_sound";
+
+function readOfficeSoundPref(): boolean {
+  try {
+    return localStorage.getItem(OFFICE_SOUND_KEY) !== "false";
+  } catch {
+    return true;
+  }
 }
 
-export function Office3DView({ project, muses, openaiAgents, onBack }: Office3DViewProps) {
+interface Office3DViewProps {
+  muses: Muse[];
+  usageReports?: Map<string, UsageReport>;
+  onOpenMuse?: (recipient: string) => void;
+}
+
+export function Office3DView({
+  muses,
+  usageReports: propUsageReports,
+  onOpenMuse,
+}: Office3DViewProps) {
+  const { t } = useLang();
   const [snapshot, setSnapshot] = useState<OfficeRoomSnapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [usageReports, setUsageReports] = useState<Map<string, UsageReport>>(new Map());
+  const [fetchedUsageReports, setFetchedUsageReports] = useState<Map<string, UsageReport>>(
+    new Map(),
+  );
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
-  const [chatOpen, setChatOpen] = useState(() => window.matchMedia("(min-width: 1100px)").matches);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readOfficeSoundPref());
+
+  const soundEnabledRef = useRef(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
   const prevPresentingCountRef = useRef(0);
   const loadingRef = useRef(false);
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setChatOpen(false);
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, []);
 
-  const loadRoom = useCallback(async () => {
+  const loadOffice = useCallback(async () => {
     if (loadingRef.current) return;
     loadingRef.current = true;
     try {
-      const res = await getOfficeRoom(project.id);
+      const res = await getOfficeFleet();
       if (res.snapshot) {
         setSnapshot(res.snapshot);
         setLoadError(null);
         const presentingCount = res.snapshot.members.filter(
           (m) => m.member_kind !== "openai" && m.live_status === "presenting",
         ).length;
-        if (
-          res.snapshot.room.sound_enabled &&
-          presentingCount > prevPresentingCountRef.current
-        ) {
+        if (soundEnabledRef.current && presentingCount > prevPresentingCountRef.current) {
           playOfficeSound("needs_approval");
         }
         prevPresentingCountRef.current = presentingCount;
       } else {
-        setLoadError(res.error || "Không thể tải phòng làm việc");
+        setLoadError(res.error || tNow("office3d.loadError"));
       }
     } finally {
       loadingRef.current = false;
     }
-  }, [project.id]);
-
-  useEffect(() => {
-    void loadRoom();
-    const timer = setInterval(() => void loadRoom(), 2000);
-    return () => clearInterval(timer);
-  }, [loadRoom]);
-
-  useEffect(() => {
-    fetchUsageReports().then((res) => {
-      if (res.reports) setUsageReports(res.reports);
-    });
   }, []);
 
+  useEffect(() => {
+    void loadOffice();
+    const timer = setInterval(() => void loadOffice(), 2000);
+    return () => clearInterval(timer);
+  }, [loadOffice]);
+
+  useEffect(() => {
+    if (propUsageReports) return;
+    let cancelled = false;
+    void fetchUsageReports().then((res) => {
+      if (!cancelled && res.reports) setFetchedUsageReports(res.reports);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [propUsageReports]);
+
+  const usageReports = propUsageReports ?? fetchedUsageReports;
   const room = snapshot?.room;
   const director = snapshot?.director ?? null;
   const members = snapshot?.members ?? [];
-  const staffMembers = members.filter(
-    (m) => m.member_kind !== "openai" && m.id !== director?.id,
+  const staffMembers = useMemo(
+    () => members.filter((m) => m.member_kind !== "openai" && m.id !== director?.id),
+    [members, director?.id],
   );
   const tasks = snapshot?.tasks ?? [];
-  const soundEnabled = room?.sound_enabled ?? true;
+  const projects = snapshot?.projects ?? [];
+  const recentApprovals = snapshot?.recentApprovals ?? [];
   const briefingActive = Boolean(room?.briefing_active);
 
-  const receivingCount = staffMembers.filter((m) => m.live_status === "receiving").length;
   const isMemberWorking = (m: (typeof staffMembers)[number]) =>
     m.live_status === "working" ||
-    tasks.some((t) => t.assignee_member_id === m.id && t.status === "working");
+    tasks.some((task) => task.assignee_member_id === m.id && task.status === "working");
+
+  const receivingCount = staffMembers.filter((m) => m.live_status === "receiving").length;
   const workingCount = staffMembers.filter(isMemberWorking).length;
   const presentingCount = staffMembers.filter((m) => m.live_status === "presenting").length;
   const sleepingCount = staffMembers.filter(
@@ -101,48 +113,85 @@ export function Office3DView({ project, muses, openaiAgents, onBack }: Office3DV
     staffMembers.length - receivingCount - workingCount - presentingCount - sleepingCount,
   );
 
-  const handleToggleSound = async () => {
-    await updateOfficeRoom(project.id, { sound_enabled: !soundEnabled });
-    await loadRoom();
+  const selectedMember = useMemo(
+    () => (selectedMemberId ? staffMembers.find((m) => m.id === selectedMemberId) ?? null : null),
+    [selectedMemberId, staffMembers],
+  );
+
+  const selectedRecipient = useMemo(() => {
+    if (!selectedMember) return null;
+    if (selectedMember.member_ref) {
+      const matched = muses.find(
+        (m) => m.recipient.toLowerCase() === selectedMember.member_ref.toLowerCase(),
+      );
+      return matched ? matched.recipient : selectedMember.member_ref;
+    }
+    return null;
+  }, [selectedMember, muses]);
+
+  const handleToggleSound = () => {
+    setSoundEnabled((cur) => {
+      const next = !cur;
+      try {
+        localStorage.setItem(OFFICE_SOUND_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
   };
 
-  const conversation = snapshot?.conversation ?? null;
-  const chatProject = snapshot?.chatProject ?? null;
+  const statParts: string[] = [];
+  if (receivingCount > 0) statParts.push(t("office3d.stat.receiving", { count: receivingCount }));
+  statParts.push(t("office3d.stat.working", { count: workingCount }));
+  if (presentingCount > 0) statParts.push(t("office3d.stat.presenting", { count: presentingCount }));
+  statParts.push(t("office3d.stat.idle", { count: idleCount }));
+  statParts.push(t("office3d.stat.sleeping", { count: sleepingCount }));
+  if (projects.length > 0) statParts.push(t("office3d.stat.guests", { count: projects.length }));
 
   return (
-    <div className={`office3d-root${chatOpen ? " is-chat-open" : ""}`}>
+    <div className="office3d-root">
       <header className="office3d-topbar">
         <div className="office3d-topbar-left">
-          <button type="button" className="office-btn-sm office3d-back" onClick={onBack} title="Về Studio" aria-label="Về Studio">
-            <ChevronLeftIcon size={16} /><span>Studio</span>
-          </button>
-          <h2 className="office3d-title">{room?.room_title || project.name || "Agent Office 3D"}</h2>
+          <h2 className="office3d-title">{t("office3d.title")}</h2>
           <span className="office3d-stats">
-            {receivingCount > 0 ? `${receivingCount} Nhận việc · ` : ""}
-            {workingCount} Đang làm · {presentingCount > 0 ? `${presentingCount} Trình kết quả · ` : ""}
-            {idleCount} Rảnh · {sleepingCount} Ngủ
+            {snapshot && staffMembers.length === 0 && projects.length === 0
+              ? t("office3d.emptyFleet")
+              : statParts.join(" · ")}
           </span>
         </div>
 
         <div className="office3d-topbar-right">
-          <button type="button" className="office-btn-sm" onClick={handleToggleSound}>
-            {soundEnabled ? "🔊 ÂM THANH: BẬT" : "🔇 ÂM THANH: TẮT"}
-          </button>
-          <button type="button" className="office-btn-sm office3d-chat-toggle"
-            aria-label={chatOpen ? "Đóng chat" : "Mở chat"}
-            title={chatOpen ? "Đóng chat" : "Mở chat"}
-            aria-expanded={chatOpen} aria-controls="office-project-chat"
-            onClick={() => setChatOpen((open) => !open)}>
-            <PanelRightIcon size={18} />
+          {selectedRecipient && onOpenMuse && (
+            <button
+              type="button"
+              className="office-btn-sm"
+              onClick={() => onOpenMuse(selectedRecipient)}
+              title={selectedMember?.display_name}
+            >
+              {t("office3d.openMuse", { name: selectedMember?.display_name ?? selectedRecipient })}
+            </button>
+          )}
+          <button
+            type="button"
+            className="office-btn-sm"
+            aria-pressed={soundEnabled}
+            onClick={handleToggleSound}
+          >
+            <span aria-hidden="true">{soundEnabled ? "🔊" : "🔇"}</span>{" "}
+            <span>{t(soundEnabled ? "office3d.sound.on" : "office3d.sound.off")}</span>
           </button>
         </div>
       </header>
 
       {loadError && (
         <div className="office3d-error-banner" role="alert">
-          <span>⚠️ Lỗi tải văn phòng: {loadError}</span>
-          <button type="button" className="office-btn-sm" onClick={() => void loadRoom()}>
-            Thử lại
+          <span>
+            <span aria-hidden="true">⚠️</span>{" "}
+            {t("office3d.loadErrorPrefix", { err: loadError })}
+          </span>
+          <button type="button" className="office-btn-sm" onClick={() => void loadOffice()}>
+            {t("common.retry")}
           </button>
         </div>
       )}
@@ -155,43 +204,13 @@ export function Office3DView({ project, muses, openaiAgents, onBack }: Office3DV
             tasks={tasks}
             briefingActive={briefingActive}
             approvedDocsCount={snapshot?.approvedDocsCount ?? 0}
+            projects={projects}
+            recentApprovals={recentApprovals}
             usageReports={usageReports}
             selectedMemberId={selectedMemberId}
             onSelectMember={setSelectedMemberId}
           />
         </div>
-
-        <aside id="office-project-chat" hidden={!chatOpen}
-          className="office3d-drawer office3d-chat-sidebar" aria-label="Khung chat dự án">
-          <div className="office3d-chat-head">
-            <span title={conversation?.title}>{conversation?.title || "Chat dự án"}</span>
-            <button type="button" className="office-btn-sm office3d-chat-close" title="Đóng chat"
-              aria-label="Đóng chat" onClick={() => setChatOpen(false)}>
-              <XIcon size={16} />
-            </button>
-          </div>
-          {conversation && chatProject ? (
-            <ConversationRoom
-              key={conversation.id}
-              embedded
-              project={chatProject}
-              conversation={conversation}
-              muses={muses}
-              openaiAgents={openaiAgents}
-              inspectorOpen={false}
-              onToggleInspector={() => {}}
-              onPathsChange={() => {}}
-              onConversationDeleted={() => {}}
-              onConversationUpdated={() => void loadRoom()}
-              onMessageSent={() => void loadRoom()}
-              onThreadActivity={() => void loadRoom()}
-            />
-          ) : (
-            <div className="office-empty">
-              {snapshot ? "Chưa có khung chat đi kèm cho dự án này." : "Đang tải khung chat dự án..."}
-            </div>
-          )}
-        </aside>
       </div>
     </div>
   );

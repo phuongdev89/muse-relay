@@ -1,3 +1,5 @@
+import { fmtTimeWithAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useEffect } from "react";
 import { fileName, resourceLabel } from "../../lib/resources";
 import {
@@ -292,6 +294,7 @@ function ProjectInspector(props: {
 }) {
   const { project, projectAgents, conversationsCount, muses, openaiAgents } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const museMap = new Map(muses.map((m) => [m.recipient, m]));
   const oaiMap = new Map(openaiAgents.map((a) => [a.id, a]));
 
@@ -335,7 +338,7 @@ function ProjectInspector(props: {
         </div>
         <div className="insp-kv">
           <span className="insp-k">{t("insp.createdDate")}</span>
-          <span className="insp-v">{fmtTime(project.created_at, lang)}</span>
+          <span className="insp-v">{fmtTimeWithAge(project.created_at, lang, now)}</span>
         </div>
       </div>
 
@@ -394,6 +397,7 @@ function ConversationInspector(props: {
 }) {
   const { project, conversation, muses, openaiAgents, paths } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const museMap = new Map(muses.map((m) => [m.recipient, m]));
   const oaiMap = new Map(openaiAgents.map((a) => [a.id, a]));
 
@@ -406,7 +410,7 @@ function ConversationInspector(props: {
         <div className="insp-identity-info">
           <strong className="insp-name">{conversation.title}</strong>
           <span className="insp-sub">
-            {project.name} · {fmtTime(conversation.created_at, lang)}
+            {project.name} · {fmtTimeWithAge(conversation.created_at, lang, now)}
           </span>
         </div>
       </div>
@@ -476,8 +480,9 @@ function MuseInspector(props: {
 }) {
   const { muse, summary, paths } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const status = summary?.status ?? "idle";
-  const conn = museConnectionInfo(muse, lang);
+  const conn = museConnectionInfo(muse, lang, now);
 
   return (
     <>
@@ -507,7 +512,7 @@ function MuseInspector(props: {
             <span className="insp-k">{t("insp.firstConnected")}</span>
             <span className="insp-v">
               {muse.first_connected_at
-                ? `${fmtTime(muse.first_connected_at, lang)} · ${fmtRelativeAge(muse.first_connected_at, lang)}`
+                ? `${fmtTime(muse.first_connected_at, lang)} · ${fmtRelativeAge(muse.first_connected_at, lang, now)}`
                 : t("insp.notConnected")}
             </span>
           </div>
@@ -515,7 +520,7 @@ function MuseInspector(props: {
             <span className="insp-k">{t("insp.lastPoll")}</span>
             <span className="insp-v">
               {muse.last_claim_at
-                ? `${fmtTime(muse.last_claim_at, lang)} · ${fmtRelativeAge(muse.last_claim_at, lang)}`
+                ? `${fmtTime(muse.last_claim_at, lang)} · ${fmtRelativeAge(muse.last_claim_at, lang, now)}`
                 : t("common.none")}
             </span>
           </div>
@@ -523,7 +528,7 @@ function MuseInspector(props: {
             <span className="insp-k">{t("insp.lastResult")}</span>
             <span className="insp-v">
               {muse.last_result_at
-                ? `${fmtTime(muse.last_result_at, lang)} · ${fmtRelativeAge(muse.last_result_at, lang)}`
+                ? `${fmtTime(muse.last_result_at, lang)} · ${fmtRelativeAge(muse.last_result_at, lang, now)}`
                 : t("common.none")}
             </span>
           </div>
@@ -531,7 +536,7 @@ function MuseInspector(props: {
             <span className="insp-k">{t("insp.lastRotated")}</span>
             <span className="insp-v">
               {muse.token_rotated_at
-                ? `${fmtTime(muse.token_rotated_at, lang)} · ${fmtRelativeAge(muse.token_rotated_at, lang)}`
+                ? `${fmtTime(muse.token_rotated_at, lang)} · ${fmtRelativeAge(muse.token_rotated_at, lang, now)}`
                 : t("insp.neverRotated")}
             </span>
           </div>
@@ -569,7 +574,7 @@ function MuseInspector(props: {
           <div className="insp-kv">
             <span className="insp-k">{t("insp.versionChecked")}</span>
             <span className="insp-v">
-              {fmtTime(muse.version_checked_at, lang)} · {fmtRelativeAge(muse.version_checked_at, lang)}
+              {fmtTimeWithAge(muse.version_checked_at, lang, now)} · {fmtRelativeAge(muse.version_checked_at, lang, now)}
             </span>
           </div>
         )}
@@ -585,7 +590,7 @@ function MuseInspector(props: {
 
         <div className="insp-kv">
           <span className="insp-k">{t("insp.createdDate")}</span>
-          <span className="insp-v">{fmtTime(muse.created_at, lang)}</span>
+          <span className="insp-v">{fmtTimeWithAge(muse.created_at, lang, now)}</span>
         </div>
       </div>
 

@@ -1,3 +1,5 @@
+import { fmtTimeWithAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   createApiKey,
@@ -7,7 +9,7 @@ import {
   type ApiKeyRow,
   type CreatedApiKey,
 } from "../../lib/api";
-import { fmtRelativeAge, fmtTime, type MuseFleetSummary } from "../../lib/format";
+import { fmtRelativeAge, type MuseFleetSummary } from "../../lib/format";
 import { useLang, type I18nKey } from "../../lib/i18n";
 import type { ConsoleTab, Muse, OpenAIAgent, ProjectAgent } from "../../types";
 import {
@@ -246,6 +248,7 @@ function ApiKeysTab(props: {
   refreshTick: number;
 }) {
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const [keys, setKeys] = useState<ApiKeyRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -353,11 +356,11 @@ function ApiKeysTab(props: {
                       )}
                     </span>
                     <span role="cell" className="keys-time">
-                      {fmtTime(row.created_at, lang)}
+                      {fmtTimeWithAge(row.created_at, lang, now)}
                     </span>
                     <span role="cell" className="keys-time">
                       {row.last_used_at
-                        ? fmtRelativeAge(row.last_used_at, lang)
+                        ? fmtRelativeAge(row.last_used_at, lang, now)
                         : t("keys.neverUsed")}
                     </span>
                     <span role="cell">
