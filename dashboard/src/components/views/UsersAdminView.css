@@ -1,0 +1,17 @@
+.users-admin { display: flex; flex-direction: column; gap: var(--space-md); }
+.users-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-sm); flex-wrap: wrap; }
+.users-toolbar > p { flex: 1 1 260px; margin: 0; max-width: 65ch; line-height: 1.6; }
+.users-actions { display: flex; align-items: center; gap: var(--space-2xs); flex-wrap: wrap; }
+.users-list { display: grid; gap: var(--space-xs); }
+.users-card { display: flex; align-items: center; gap: var(--space-md); padding: var(--space-sm); border: 1px solid var(--color-rule); border-radius: var(--radius-card); background: var(--color-paper-2); }
+.users-identity { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: var(--space-3xs); }
+.users-identity strong, .users-email { overflow-wrap: anywhere; }
+.users-status { display: flex; gap: var(--space-2xs); flex-wrap: wrap; }
+.users-role-help { margin: var(--space-2xs) 0; line-height: 1.6; }
+.users-check { display: flex; gap: var(--space-2xs); align-items: center; }
+.users-check input { width: auto; margin: 0; }
+@media (max-width: 650px) {
+  .users-card { align-items: flex-start; flex-wrap: wrap; gap: var(--space-xs); }
+  .users-identity { flex-basis: 100%; }
+  .users-card > .users-actions { margin-left: auto; }
+}

@@ -6,11 +6,14 @@ import express, {
 } from "express";
 import type { IncomingHttpHeaders } from "node:http";
 import multer from "multer";
+import { db } from "../db.js";
 import { env } from "../env.js";
 import { relayEvents } from "../events.js";
 import {
   MAX_GATEWAY_FILE_BYTES,
   getGatewayFileById,
+  linkGatewayFilesToConversation,
+  resolveConversationIdByThread,
   saveGatewayFile,
   streamGatewayFileToResponse,
   verifyGatewayFileQuery,
@@ -569,12 +572,46 @@ export function mountRelayRoutes(app: Express): void {
         return;
       }
 
+      let effectiveThreadId = threadId ?? null;
+      if (!effectiveThreadId) {
+        try {
+          const msgRow = db
+            .prepare(
+              "SELECT params FROM relay_messages WHERE id = ? AND owner_id = ? LIMIT 1",
+            )
+            .get(messageId, muse.ownerId) as { params: string } | undefined;
+          if (msgRow) {
+            const parsedParams = JSON.parse(msgRow.params) as Record<
+              string,
+              unknown
+            >;
+            if (
+              parsedParams &&
+              typeof parsedParams.thread_id === "string" &&
+              parsedParams.thread_id.trim()
+            ) {
+              effectiveThreadId = parsedParams.thread_id.trim();
+            }
+          }
+          if (!effectiveThreadId) {
+            const gpRow = db
+              .prepare(
+                "SELECT group_id FROM relay_group_posts WHERE message_id = ? AND owner_id = ? LIMIT 1",
+              )
+              .get(messageId, muse.ownerId) as { group_id: string } | undefined;
+            if (gpRow?.group_id) effectiveThreadId = gpRow.group_id;
+          }
+        } catch {
+          // best-effort thread lookup
+        }
+      }
+
       try {
         const saved = saveGatewayFile({
           ownerId: muse.ownerId,
           uploaderKind: "muse",
           recipient: muse.recipient,
-          threadId: threadId ?? null,
+          threadId: effectiveThreadId,
           messageId,
           claimId,
           expectedSha256,
@@ -582,6 +619,19 @@ export function mountRelayRoutes(app: Express): void {
           mimeType,
           buffer,
         });
+        if (effectiveThreadId) {
+          try {
+            const convId = resolveConversationIdByThread(
+              muse.ownerId,
+              effectiveThreadId,
+            );
+            if (convId) {
+              linkGatewayFilesToConversation(muse.ownerId, convId, saved.id);
+            }
+          } catch {
+            // best-effort conversation linking
+          }
+        }
         sendJson(res, saved.deduplicated ? 200 : 201, {
           ok: true,
           id: saved.id,

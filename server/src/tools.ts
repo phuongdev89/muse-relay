@@ -4,9 +4,11 @@ import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { relayEvents } from "./events.js";
 import {
+  abortCinemaManager,
   cancelProjectWaiters,
   cinemaManagerInfo,
   configureCinemaManager,
+  ensureCinemaManagerConversation,
   resetCinemaManagerProgress,
   stopCinemaManager,
   askRelayController,
@@ -19,10 +21,19 @@ import {
 import { recordOfficeApprovalsFromStateDiff } from "./office.js";
 import { validateResourcePath } from "./resources.js";
 import {
+  extractGatewayFileIds,
   getGatewayFileForOwner,
   parseGatewayFilePath,
   readGatewayImageAsDataUrl,
+  unlinkGatewayDiskFiles,
 } from "./files.js";
+import {
+  collectConversationCandidateFiles,
+  deleteConversationTx,
+  gcUnreferencedOwnerFiles,
+  removeImageJobStaging,
+  tableExists,
+} from "./fileGc.js";
 import {
   insertMuseJob,
   isMuseLive,
@@ -982,17 +993,141 @@ const cancelAllProjectJobsTx = db.transaction(
   },
 );
 
-const deleteProjectTx = db.transaction((projectId: string, ownerId: string): number => {
-  const running = selectRunningGenJobIdsByProjectStmt.all(projectId, ownerId) as Array<{
-    id: string;
-  }>;
-  const info = deleteProjectStmt.run(projectId, ownerId);
-  if (Number(info.changes) > 0) {
-    deleteGenJobsByProjectStmt.run(projectId, ownerId);
-    abortJobControllers(running.map((r) => r.id));
-  }
-  return Number(info.changes);
-});
+interface DeleteToolProjectOutcome {
+  deleted: boolean;
+  runningJobIds: string[];
+  imageJobIds: string[];
+  diskPaths: string[];
+}
+
+const deleteProjectTx = db.transaction(
+  (projectId: string, ownerId: string): DeleteToolProjectOutcome => {
+    const cleanOwner = ownerId.trim().toLowerCase();
+    const project = db
+      .prepare(
+        "SELECT id, state_json, description FROM relay_tool_projects WHERE id = ? AND owner_id = ? LIMIT 1",
+      )
+      .get(projectId, cleanOwner) as
+      | { id: string; state_json: string; description: string }
+      | undefined;
+    if (!project) {
+      return { deleted: false, runningJobIds: [], imageJobIds: [], diskPaths: [] };
+    }
+
+    const candidates = new Set<string>();
+    extractGatewayFileIds(project.state_json, candidates);
+    extractGatewayFileIds(project.description, candidates);
+
+    const genJobs = db
+      .prepare(
+        "SELECT id, status, results_json, jobs_meta_json FROM relay_tool_generation_jobs WHERE project_id = ? AND owner_id = ?",
+      )
+      .all(projectId, cleanOwner) as Array<{
+      id: string;
+      status: string;
+      results_json: string;
+      jobs_meta_json: string;
+    }>;
+    const runningJobIds: string[] = [];
+    for (const j of genJobs) {
+      if (j.status === "running") runningJobIds.push(j.id);
+      extractGatewayFileIds(j.results_json, candidates);
+      extractGatewayFileIds(j.jobs_meta_json, candidates);
+    }
+
+    const mgr = db
+      .prepare(
+        "SELECT conversation_id, group_id, progress_json FROM relay_cinema_managers WHERE project_id = ? AND owner_id = ? LIMIT 1",
+      )
+      .get(projectId, cleanOwner) as
+      | { conversation_id: string; group_id: string; progress_json: string }
+      | undefined;
+
+    let chatProjectId: string | null = null;
+    if (mgr) {
+      extractGatewayFileIds(mgr.progress_json, candidates);
+      const convRefs = collectConversationCandidateFiles(
+        cleanOwner,
+        mgr.conversation_id,
+        mgr.group_id,
+        projectId,
+      );
+      for (const fid of convRefs) candidates.add(fid);
+
+      const convRow = db
+        .prepare(
+          "SELECT project_id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
+        )
+        .get(mgr.conversation_id, cleanOwner) as { project_id: string } | undefined;
+      chatProjectId = convRow?.project_id ?? null;
+    }
+
+    // Also include any orphaned messages tied to `${projectId}-%` controller threads.
+    const orphanMsgs = db
+      .prepare(
+        `SELECT m.id, m.params, r.output AS result_output
+         FROM relay_messages m
+         LEFT JOIN relay_results r ON r.message_id = m.id AND r.owner_id = m.owner_id
+         WHERE m.owner_id = ? AND json_extract(m.params, '$.thread_id') LIKE ?`,
+      )
+      .all(cleanOwner, `${projectId}-%`) as Array<{
+      id: string;
+      params: string;
+      result_output: string | null;
+    }>;
+    for (const om of orphanMsgs) {
+      extractGatewayFileIds(om.params, candidates);
+      extractGatewayFileIds(om.result_output, candidates);
+    }
+
+    deleteGenJobsByProjectStmt.run(projectId, cleanOwner);
+    if (tableExists("relay_production_verbose")) {
+      db.prepare("DELETE FROM relay_production_verbose WHERE project_id = ?").run(
+        projectId,
+      );
+    }
+
+    const info = deleteProjectStmt.run(projectId, cleanOwner);
+    if (Number(info.changes) === 0) {
+      return { deleted: false, runningJobIds: [], imageJobIds: [], diskPaths: [] };
+    }
+
+    const imageJobIds: string[] = [];
+    if (mgr?.conversation_id) {
+      const convRes = deleteConversationTx(cleanOwner, mgr.conversation_id, {
+        runGc: false,
+        extraGroupId: mgr.group_id,
+        extraManagerProjectId: projectId,
+      });
+      imageJobIds.push(...convRes.imageJobIds);
+      for (const fid of convRes.candidateFileIds) candidates.add(fid);
+    }
+
+    db.prepare(
+      "DELETE FROM relay_messages WHERE owner_id = ? AND json_extract(params, '$.thread_id') LIKE ?",
+    ).run(cleanOwner, `${projectId}-%`);
+
+    if (chatProjectId) {
+      db.prepare(
+        `DELETE FROM relay_projects
+         WHERE id = ? AND owner_id = ?
+           AND name = 'CinemaFlow' AND description = ''
+           AND NOT EXISTS (
+             SELECT 1 FROM relay_conversations WHERE project_id = ?
+           )`,
+      ).run(chatProjectId, cleanOwner, chatProjectId);
+    }
+
+    const diskPaths = gcUnreferencedOwnerFiles(cleanOwner, candidates);
+    abortJobControllers(runningJobIds);
+    return {
+      deleted: true,
+      runningJobIds,
+      imageJobIds,
+      diskPaths,
+    };
+  },
+);
 
 /**
  * Atomically reads the project's round-robin cursor for `kind`, assigns `count`
@@ -1834,10 +1969,14 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
     now,
     now,
   );
-  configureCinemaManager(id, auth.userId, req.body.llm_managed === true || controller.recipient !== null);
-  if (controller.recipient) {
-    db.prepare("UPDATE relay_cinema_managers SET controller_recipient = ? WHERE project_id = ? AND owner_id = ?")
-      .run(controller.recipient, id, auth.userId);
+  const llmManaged = req.body.llm_managed ?? (controller.recipient !== null);
+  if (llmManaged || controller.recipient) {
+    ensureCinemaManagerConversation(id, auth.userId, llmManaged);
+    configureCinemaManager(id, auth.userId, llmManaged);
+    if (controller.recipient) {
+      db.prepare("UPDATE relay_cinema_managers SET controller_recipient = ? WHERE project_id = ? AND owner_id = ?")
+        .run(controller.recipient, id, auth.userId);
+    }
   }
   }).immediate();
 
@@ -2317,8 +2456,11 @@ const updateProjectTx = db.transaction(
     );
 
     if (opts.llmManaged !== undefined || opts.controllerRecipient !== undefined) {
-      const enabled = (opts.llmManaged ?? Boolean(cinemaManagerInfo(opts.projectId)?.enabled)) ||
-        Boolean(opts.controllerRecipient);
+      const existingManager = cinemaManagerInfo(opts.projectId);
+      const enabled = opts.llmManaged ?? Boolean(existingManager?.enabled);
+      if (opts.controllerRecipient && !existingManager) {
+        ensureCinemaManagerConversation(opts.projectId, opts.ownerId, enabled);
+      }
       configureCinemaManager(opts.projectId, opts.ownerId, enabled);
       if (opts.controllerRecipient !== undefined) {
         db.prepare("UPDATE relay_cinema_managers SET controller_recipient = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?")
@@ -2565,13 +2707,27 @@ async function handleDeleteProject(req: Request, res: Response): Promise<void> {
     res.status(400).json({ error: "invalid_project_id" });
     return;
   }
-  const changes = deleteProjectTx.immediate(projectId, auth.userId);
-  if (changes === 0) {
+
+  abortCinemaManager(projectId);
+  const preRunning = selectRunningGenJobIdsByProjectStmt.all(
+    projectId,
+    auth.userId,
+  ) as Array<{ id: string }>;
+  abortJobControllers(preRunning.map((r) => r.id));
+
+  const outcome = deleteProjectTx.immediate(projectId, auth.userId);
+  if (!outcome.deleted) {
     res.status(404).json({ error: "project_not_found" });
     return;
   }
-  cancelProjectWaiters(projectId);
+
+  abortCinemaManager(projectId);
+  abortJobControllers(outcome.runningJobIds);
   await deleteStudioWorkspace(projectId);
+  for (const jobId of outcome.imageJobIds) {
+    removeImageJobStaging(jobId);
+  }
+  unlinkGatewayDiskFiles(outcome.diskPaths);
   res.json({ ok: true });
 }
 

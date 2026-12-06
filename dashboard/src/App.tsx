@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { isChatAgent } from "./lib/imageAgents";
 import { useRailPreference } from "./lib/useRailPreference";
 import { PwaInstallPrompt } from "./components/layout/PwaInstallPrompt";
 import {
@@ -13,11 +14,12 @@ import {
   listProjects,
   logoutOwner,
   type UsageReport,
+  type OwnerUser,
 } from "./lib/api";
 import { getConfig } from "./lib/config";
 import { summarizeMuseFleet } from "./lib/format";
 import { MC_TAB_LABEL_KEY, tNow, useLang } from "./lib/i18n";
-import { locationToRoom, roomToPath } from "./lib/routes";
+import { accessibleRoom, locationToRoom, roomToPath } from "./lib/routes";
 import { findStudioTool } from "./lib/studioTools";
 import {
   computeUnreadConvIds,
@@ -75,6 +77,8 @@ export default function App() {
   const { t } = useLang();
   const [booted, setBooted] = useState(false);
   const [ownerEmail, setOwnerEmail] = useState("");
+  const [currentUser, setCurrentUser] = useState<OwnerUser | null>(null);
+  const isAdmin = currentUser?.role === "admin";
   const [muses, setMuses] = useState<Muse[]>([]);
   const [openaiAgents, setOpenaiAgents] = useState<OpenAIAgent[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -196,8 +200,9 @@ export default function App() {
   }, []);
 
   const enterApp = useCallback(
-    async (email: string) => {
-      setOwnerEmail(email);
+    async (user: OwnerUser) => {
+      setCurrentUser(user);
+      setOwnerEmail(user.email);
       setFleetLoading(true);
       await Promise.all([
         loadMuses(),
@@ -209,11 +214,12 @@ export default function App() {
         loadUsageReports(),
       ]);
       // Restore the room encoded in the URL pathname (or legacy #/... hash).
-      const restored = locationToRoom(window.location);
-      if (window.location.hash.startsWith("#/") || window.location.pathname === "/") {
+      const requested = locationToRoom(window.location);
+      const restored = accessibleRoom(requested, user.role);
+      if (window.location.hash.startsWith("#/") || window.location.pathname === "/" || restored !== requested) {
         history.replaceState(null, "", roomToPath(restored));
       }
-      setActive((cur) => cur ?? restored);
+      setActive(restored);
     },
     [
       loadMuses,
@@ -230,7 +236,9 @@ export default function App() {
   // popstate, so no echo loop).
   useEffect(() => {
     const apply = () => {
-      const next = locationToRoom(window.location);
+      const requested = locationToRoom(window.location);
+      const next = accessibleRoom(requested, currentUser?.role);
+      if (next !== requested) history.replaceState(null, "", roomToPath(next));
       if (next?.kind === "conversation") {
         void Promise.all([loadProjects(), loadProjectAgents(), loadConversations()]).then(() => setActive(next));
         return;
@@ -241,7 +249,7 @@ export default function App() {
     return () => {
       window.removeEventListener("popstate", apply);
     };
-  }, [loadProjects, loadProjectAgents, loadConversations]);
+  }, [loadProjects, loadProjectAgents, loadConversations, currentUser?.role]);
 
   useEffect(() => {
     const refresh = () => { void loadProjects(); void loadProjectAgents(); void loadConversations(); };
@@ -252,10 +260,24 @@ export default function App() {
   useEffect(() => {
     (async () => {
       const { user } = await fetchMe();
-      if (user?.email) await enterApp(user.email);
+      if (user?.email) await enterApp(user);
       setBooted(true);
     })();
   }, [enterApp]);
+
+  useEffect(() => {
+    const expire = () => {
+      setOwnerEmail("");
+      setCurrentUser(null);
+      setActive(null);
+      setMuseDialog(null);
+      setMuseWizard({ open: false, muse: null });
+      setMobileNavOpen(false);
+      setMobileInspectorOpen(false);
+    };
+    window.addEventListener("mr:session-expired", expire);
+    return () => window.removeEventListener("mr:session-expired", expire);
+  }, []);
 
   // Poll fleet activity, muse telemetry, and quota reports while signed in.
   // Paused when the tab is hidden; refreshes immediately when visible again.
@@ -337,6 +359,7 @@ export default function App() {
   async function logout() {
     await logoutOwner();
     setOwnerEmail("");
+    setCurrentUser(null);
     setMuses([]);
     setOpenaiAgents([]);
     setProjects([]);
@@ -353,6 +376,7 @@ export default function App() {
   }
 
   function switchRoom(room: ActiveRoom, opts?: { replace?: boolean }) {
+    room = accessibleRoom(room, currentUser?.role);
     setActive(room);
     setMuseDialog(null);
     setThreadPaths([]);
@@ -480,7 +504,7 @@ export default function App() {
   if (!ownerEmail) {
     return (
       <>
-        <LoginView onSignedIn={(email) => enterApp(email)} />
+        <LoginView onSignedIn={enterApp} />
         <ToastHost />
       </>
     );
@@ -532,6 +556,7 @@ export default function App() {
     <div id="app-view" className={`fade${railCollapsed ? " rail-collapsed" : ""}`}>
       <PwaInstallPrompt />
       <Sidebar
+        isAdmin={isAdmin}
         muses={muses}
         projects={projects}
         projectAgents={projectAgents}
@@ -577,7 +602,7 @@ export default function App() {
 
         <div className="workspace-body">
           <main className="main">
-            {active?.kind === "settings" ? (
+            {active?.kind === "settings" && isAdmin ? (
               <RuntimeSettingsView />
             ) : active?.kind === "office" ? (
               <Office3DView
@@ -590,7 +615,7 @@ export default function App() {
                 toolId={active.toolId}
                 projectId={active.projectId ?? null}
                 muses={muses}
-                openaiAgents={openaiAgents}
+                openaiAgents={openaiAgents.filter(isChatAgent)}
                 inspectorOpen={effectiveInspectorOpen}
                 onToggleInspector={toggleInspector}
                 onSelectProject={(projectId, opts) =>
@@ -603,11 +628,12 @@ export default function App() {
                     opts,
                   )
                 }
-                onOpenAgentsTab={() => switchRoom({ kind: "agents", tab: "agents" })}
+                onOpenAgentsTab={isAdmin ? () => switchRoom({ kind: "agents", tab: "agents" }) : undefined}
               />
-            ) : active?.kind === "agents" ? (
+            ) : active?.kind === "agents" && isAdmin ? (
               <ConsoleView
                 tab={active.tab}
+                currentUser={currentUser!}
                 muses={muses}
                 openaiAgents={openaiAgents}
                 projectAgents={projectAgents}
@@ -675,6 +701,7 @@ export default function App() {
                 onRefreshUsage={() => void loadUsageReports()}
                 inspectorOpen={effectiveInspectorOpen}
                 onToggleInspector={toggleInspector}
+                canManage={isAdmin}
                 onOpenAction={setMuseDialog}
                 onPathsChange={setThreadPaths}
                 onMessageSent={() => void loadFleet()}
@@ -704,7 +731,7 @@ export default function App() {
                   switchRoom({ kind: "conversation", projectId, conversationId })
                 }
                 conversations={conversations}
-                onAddMuse={() => setMuseWizard({ open: true, muse: null })}
+                onAddMuse={isAdmin ? () => setMuseWizard({ open: true, muse: null }) : undefined}
               />
             )}
           </main>
@@ -725,6 +752,7 @@ export default function App() {
             muses={muses}
             openaiAgents={openaiAgents}
             threadPaths={threadPaths}
+            canManageMuses={isAdmin}
             onMuseAction={(action) => {
               setMobileInspectorOpen(false);
               setMuseDialog(action);
@@ -741,28 +769,28 @@ export default function App() {
         </div>
       </div>
 
-      {activeMuse && museDialog === "edit" && (
+      {isAdmin && activeMuse && museDialog === "edit" && (
         <EditDialog
           muse={activeMuse}
           onClose={() => setMuseDialog(null)}
           onUpdated={onMuseUpdated}
         />
       )}
-      {activeMuse && museDialog === "rotate" && (
+      {isAdmin && activeMuse && museDialog === "rotate" && (
         <RotateDialog
           muse={activeMuse}
           onClose={() => setMuseDialog(null)}
           onRotated={() => void loadMuses()}
         />
       )}
-      {activeMuse && museDialog === "delete" && (
+      {isAdmin && activeMuse && museDialog === "delete" && (
         <DeleteDialog
           muse={activeMuse}
           onClose={() => setMuseDialog(null)}
           onDeleted={onMuseDeleted}
         />
       )}
-      {activeMuse && museDialog === "clear" && (
+      {isAdmin && activeMuse && museDialog === "clear" && (
         <ClearMuseHistoryDialog
           muse={activeMuse}
           onClose={() => setMuseDialog(null)}
@@ -774,7 +802,7 @@ export default function App() {
         />
       )}
 
-      {museWizard.open && (
+      {isAdmin && museWizard.open && (
         <AddMuseWizard
           ownerEmail={ownerEmail}
           initialMuse={museWizard.muse}

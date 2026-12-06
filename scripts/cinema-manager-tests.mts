@@ -27,9 +27,12 @@ const {
   cancelProjectWaiters,
   configureCinemaManager,
   cinemaManagerInfo,
+  isNonGmailEmail,
   mountCinemaManagers,
+  parseTokenMagnitude,
   resetCinemaManagerProgress,
   runCinemaManager,
+  selectNextFreeAgent,
   stopCinemaManagers,
   waitForIdleCinemaManagersForTest,
 } = await import("../server/src/cinemaManager.js");
@@ -38,7 +41,7 @@ const { handleOpenAIChat, handleOpenAITest } = await import("../server/src/opena
 const { mountOwnerApi } = await import("../server/src/ownerApi.js");
 const { TOPOLOGY_LEAK_RE } = await import("../server/src/studioWorkspace.js");
 const { mountTools } = await import("../server/src/tools.js");
-const { mountProductionVerbose, flushProductionVerboseJournal } = await import("../server/src/productionVerbose.js");
+const { appendProductionVerbose, mountProductionVerbose, flushProductionVerboseJournal } = await import("../server/src/productionVerbose.js");
 const { updateRuntimeSettings } = await import("../server/src/runtimeSettings.js");
 updateRuntimeSettings({ DEFAULT_QA_PASS_SCORE: 85 });
 
@@ -424,7 +427,7 @@ try {
      VALUES (?, ?, ?, 'agent', 'CinemaFlow', 'Availability check /version: Agent 0', '[]')`,
   ).run(randomUUID(), mgrInit.conversation_id, owner);
 
-  // 2. t=0 parallel multi-scene dispatch (default genCountPerNode=1), warm agent priority, silent chat keepalive, zero LLM wait & zero /version spam.
+  // 2. t=0 parallel multi-scene dispatch (default genCountPerNode=1), recent-speed priority, silent chat keepalive, zero LLM wait & zero /version spam.
   db.prepare("UPDATE relay_cinema_managers SET status = 'running'").run();
   await runCinemaManager(cinemaManagerInfo(project)!);
 
@@ -457,7 +460,7 @@ try {
   assert.equal(
     s01StartJobs[0].recipient,
     recipients[1],
-    "warm stay-on Agent 1 prioritized first for S01/startFrame",
+    "Agent 1 with measured recent speed prioritized first for S01/startFrame",
   );
 
   // Silent action:"chat" keepalive sent to idle unassigned agents (3rd image agent + video-only Agent 3) with zero log spam.
@@ -465,7 +468,7 @@ try {
   assert.equal(kaEntries.length, 2, "2 idle unassigned live agents receive silent stay-on keepalive at t=0");
   const kaRecipients = new Set(kaEntries.map((k) => k.recipient));
   assert.ok(kaRecipients.has(recipients[3]), "video-only Agent 3 woken at t=0 via silent keepalive");
-  assert.ok(!kaRecipients.has(recipients[1]), "busy/warm Agent 1 does not receive keepalive");
+  assert.ok(!kaRecipients.has(recipients[1]), "busy Agent 1 does not receive keepalive");
 
   const kaMsgRows = db
     .prepare("SELECT id, action, params FROM relay_messages WHERE action = 'chat'")
@@ -2976,6 +2979,43 @@ try {
   assert.equal(clearCreatedController.status, 200);
   assert.equal(cinemaManagerInfo(createdControllerId)!.controller_recipient, null);
   assert.equal(cinemaManagerInfo(createdControllerId)!.enabled, 0);
+  const manualWithController = await createControllerProject({
+    ...newControllerProjectInput,
+    name: "Manual with relay controller",
+    llm_managed: false,
+  });
+  assert.equal(manualWithController.status, 201);
+  assert.equal(manualWithController.body.project.manager.controller_recipient, recipients[0]);
+  assert.equal(manualWithController.body.project.manager.enabled, 0, "explicit llm_managed=false keeps automatic production disabled with controller");
+  const toggleManualController = await fetch(`${apiBaseUrl}/api/tools/projects/${createdControllerId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({ controller_recipient: recipients[0], muse_recipients: [recipients[0], recipients[1]], llm_managed: false }),
+  });
+  assert.equal(toggleManualController.status, 200);
+  assert.equal(cinemaManagerInfo(createdControllerId)!.controller_recipient, recipients[0]);
+  assert.equal(cinemaManagerInfo(createdControllerId)!.enabled, 0, "editing controller with llm_managed=false keeps automatic production disabled");
+  const openaiManualToMuseManual = await createControllerProject({
+    tool_id: "cinemaflow", name: "OpenAI manual to Muse manual",
+    openai_agent_id: openaiAgentId, muse_recipients: [recipients[0], recipients[1]],
+    llm_managed: false,
+  });
+  assert.equal(openaiManualToMuseManual.status, 201);
+  assert.equal(openaiManualToMuseManual.body.project.manager, undefined);
+  const switchedToMuseManual = await fetch(`${apiBaseUrl}/api/tools/projects/${openaiManualToMuseManual.body.project.id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({
+      openai_agent_id: "",
+      controller_recipient: recipients[0],
+      muse_recipients: [recipients[0], recipients[1]],
+      llm_managed: false,
+    }),
+  });
+  assert.equal(switchedToMuseManual.status, 200);
+  const switchedManualJson = (await switchedToMuseManual.json() as any).project;
+  assert.equal(switchedManualJson.manager.controller_recipient, recipients[0]);
+  assert.equal(switchedManualJson.manager.enabled, 0, "switching OpenAI manual project to Muse controller with llm_managed=false persists controller without enabling auto production");
   const countBeforeInvalidController = (db.prepare("SELECT count(*) AS n FROM relay_tool_projects").get() as any).n;
   assert.equal((await createControllerProject({ ...newControllerProjectInput, controller_recipient: randomUUID() })).status, 400);
   assert.equal((await createControllerProject({ ...newControllerProjectInput, muse_recipients: [recipients[0]] })).status, 400);
@@ -3168,6 +3208,8 @@ try {
     assert.equal(lastRespCall.url, "/v1/responses");
     assert.equal(lastRespCall.body.instructions, "Be concise.");
     assert.ok(Array.isArray(lastRespCall.body.input), "responses wire_api formats input array");
+    assert.ok(String(lastRespCall.headers["user-agent"]).startsWith("codex_cli_rs/"), "emulates Codex CLI User-Agent");
+    assert.equal(lastRespCall.headers["originator"], "codex_cli_rs", "emulates Codex CLI originator");
 
     // Switch agent to Anthropic Messages via PATCH (using root base URL without /v1 to test /v1/messages auto-append):
     const patchAnth = await fetch(`${apiBaseUrl}/api/openai-agents/${respAgentData.id}`, {
@@ -3206,6 +3248,8 @@ try {
     assert.equal(lastAnthCall.url, "/v1/messages");
     assert.equal(lastAnthCall.headers["x-api-key"], "sk-ant-key");
     assert.equal(lastAnthCall.headers["anthropic-version"], "2023-06-01");
+    assert.ok(String(lastAnthCall.headers["user-agent"]).startsWith("claude-cli/"), "emulates Claude Code CLI User-Agent");
+    assert.equal(lastAnthCall.headers["x-app"], "cli", "emulates Claude Code CLI x-app header");
     assert.equal(lastAnthCall.body.system, "Be concise.");
   } finally {
     await new Promise<void>((resolve) => protoUpstream.close(() => resolve()));
@@ -3215,14 +3259,644 @@ try {
   db.prepare("DELETE FROM relay_conversations").run();
   assert.equal(cinemaManagerInfo(project), undefined, "deleting conversation removes worker");
 
-  console.log(
-    "PASS CinemaFlow: storyboard characterImages multimodal, oversized character image compression, character prompt reconciliation & reference lock, round timeout cutoff & re-dispatch, low-score (<70) supplement, genCountPerNode=4 & videoGenCountPerNode=2 parallel rounds, QA 0-100 scoring, imageEdges, scarce-agent slot filling, silent chat keepalive, warm priority, legacy Pizza migration, epoch guard, QA error recovery, 3-attempt memory reset & agent rotation, studio workspace & dynamic rules, topology check, HTTP start/stop & cleanup",
+  // 12. Production project deletion cascades companion conversation, messages, verbose, workspace & exclusive files while preserving shared files.
+  const delProjRes = await fetch(`${apiBaseUrl}/api/tools/projects`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({
+      tool_id: "cinemaflow",
+      name: "Delete Cascade Production",
+      openai_agent_id: openaiAgentId,
+      muse_recipients: [recipients[0], recipients[1]],
+      controller_recipient: recipients[0],
+    }),
+  });
+  assert.equal(delProjRes.status, 201);
+  const delProjBody = (await delProjRes.json()) as { project: { id: string; manager: { conversation_id: string; group_id: string } } };
+  const delProjId = delProjBody.project.id;
+  const delConvId = delProjBody.project.manager.conversation_id;
+  const delGroupId = delProjBody.project.manager.group_id;
+
+  const survivingToolRes = await fetch(`${apiBaseUrl}/api/tools/projects`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({
+      tool_id: "cinemaflow",
+      name: "Surviving Production",
+      openai_agent_id: openaiAgentId,
+      muse_recipients: [recipients[1]],
+      llm_managed: true,
+    }),
+  });
+  assert.equal(survivingToolRes.status, 201);
+  const survivingToolId = ((await survivingToolRes.json()) as { project: { id: string } }).project.id;
+
+  // A manual pick beats automatic QA and stops only workers on that node.
+  const manualCandidate = {
+    id: randomUUID(), filePath: `gw://${randomUUID()}/approved.png`,
+    recipient: recipients[0], museName: "Fixture", createdAt: new Date().toISOString(),
+    approved: false, score: 42, reason: "Manual override fixture",
+  };
+  const { insertMuseJobSync } = await import("../server/src/gateway.js");
+  const active = recipients.slice(0, 3).map((recipient, index) => {
+    const request = insertMuseJobSync({ ownerId: owner, recipient, action: "image",
+      params: { prompt: "fixture", thread_id: delConvId } })!;
+    db.prepare("UPDATE relay_messages SET status = 'processing' WHERE id = ?").run(request.id);
+    return { id: request.id, scene: 0, node: index === 2 ? "endFrame" : "startFrame", recipient, museName: "Fixture" };
+  });
+  db.prepare("UPDATE relay_cinema_managers SET enabled = 1, progress_json = ? WHERE project_id = ?").run(JSON.stringify({
+    jobs: Object.fromEntries(active.map(job => [job.id, job])),
+    pendingQa: { [manualCandidate.id]: { ...active[0], id: manualCandidate.id } },
+    nodes: { "0:startFrame": { attempts: 0, candidates: [manualCandidate] },
+      "0:endFrame": { attempts: 0, candidates: [{...manualCandidate, filePath: "fixture-end.png"}] } },
+  }), delProjId);
+  db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(JSON.stringify({
+    scenes: [{ startFrame: { isGenerating: true }, endFrame: { isGenerating: true } }],
+  }), delProjId);
+  const quoteId = randomUUID();
+  db.prepare(`INSERT INTO relay_openai_messages
+    (id, conversation_id, owner_id, role, agent_name, content, file_paths)
+    VALUES (?, ?, ?, 'agent', 'Fixture', 'QA S01 (startFrame): rejected', ?)`
+  ).run(quoteId, delConvId, owner, JSON.stringify([manualCandidate.filePath]));
+  const approvalHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` };
+  const approvedByChat = await fetch(`${apiBaseUrl}/api/messages/submit`, {
+    method: "POST", headers: approvalHeaders,
+    body: JSON.stringify({ group_id: delGroupId, owner_approve: true,
+      params: { prompt: "Duyệt", reply_to: { message_id: quoteId } } }),
+  });
+  assert.equal(approvedByChat.status, 200, await approvedByChat.text());
+  const afterManual = JSON.parse(cinemaManagerInfo(delProjId)!.progress_json);
+  assert.deepEqual(Object.keys(afterManual.jobs), [active[2]!.id]);
+  assert.deepEqual(Object.keys(afterManual.pendingQa), []);
+  const stopRecipients = db.prepare(`SELECT recipient FROM relay_messages
+    WHERE action = 'command' AND json_extract(params, '$.command') = 'stop'
+      AND json_extract(params, '$.thread_id') = ? ORDER BY recipient`).all(delConvId);
+  assert.deepEqual(stopRecipients, recipients.slice(0, 2).sort().map(recipient => ({ recipient })));
+  const approvedByCanvas = await fetch(`${apiBaseUrl}/api/tools/projects/${delProjId}/manager/approve`, {
+    method: "POST", headers: approvalHeaders,
+    body: JSON.stringify({ target_key: "0:endFrame", file_path: "fixture-end.png" }),
+  });
+  assert.equal(approvedByCanvas.status, 200, await approvedByCanvas.text());
+  const manualState = JSON.parse((db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(delProjId) as {state_json: string}).state_json);
+  assert.equal(manualState.scenes[0].startFrame.selected.file_path, manualCandidate.filePath);
+  assert.equal(manualState.scenes[0].startFrame.isGenerating, false);
+  assert.equal(manualState.scenes[0].endFrame.selected.file_path, "fixture-end.png");
+  console.log("PASS manual approval from group chat and Canvas selects the resource and stops only target workers");
+
+  const uploadedFrame = saveGatewayFile({
+    ownerId: owner, uploaderKind: "owner", threadId: delProjId,
+    filename: "manual-frame.png", mimeType: "image/png",
+    buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64"),
+  });
+  const uploadWorker = insertMuseJobSync({
+    ownerId: owner, recipient: recipients[0], action: "image",
+    params: { prompt: "upload race fixture", thread_id: delConvId },
+  })!;
+  db.prepare("UPDATE relay_messages SET status = 'processing' WHERE id = ?").run(uploadWorker.id);
+  const beforeUploadProgress = JSON.parse(cinemaManagerInfo(delProjId)!.progress_json);
+  beforeUploadProgress.jobs[uploadWorker.id] = { ...active[0], id: uploadWorker.id };
+  db.prepare("UPDATE relay_cinema_managers SET progress_json = ? WHERE project_id = ?")
+    .run(JSON.stringify(beforeUploadProgress), delProjId);
+  const approvalUrl = `${apiBaseUrl}/api/tools/projects/${delProjId}/manager/approve`;
+  const approveUpload = (filePath: string) => fetch(approvalUrl, {
+    method: "POST", headers: approvalHeaders,
+    body: JSON.stringify({ target_key: "0:startFrame", file_path: filePath, manual_upload: true }),
+  });
+  assert.equal((await approveUpload(`gw://${randomUUID()}/missing.png`)).status, 400);
+  const uploadApproved = await approveUpload(uploadedFrame.gwPath);
+  assert.equal(uploadApproved.status, 200, await uploadApproved.text());
+  const afterUploadState = JSON.parse((db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?")
+    .get(delProjId) as {state_json: string}).state_json);
+  assert.equal(afterUploadState.scenes[0].startFrame.selected.file_path, uploadedFrame.gwPath);
+  assert.equal(afterUploadState.scenes[0].endFrame.selected.file_path, "fixture-end.png");
+  assert.deepEqual(JSON.parse(cinemaManagerInfo(delProjId)!.progress_json).jobs, {});
+  assert.equal((db.prepare(`SELECT count(*) AS n FROM relay_messages WHERE recipient = ?
+    AND json_extract(params, '$.thread_id') = ? AND json_extract(params, '$.command') = 'stop'`)
+    .get(recipients[0], delConvId) as {n: number}).n, 2);
+  console.log("PASS owner-uploaded frame overrides QA and queues stop for its worker");
+
+  const regularProjId = randomUUID();
+  db.prepare("INSERT INTO relay_projects (id, owner_id, name, description) VALUES (?, ?, 'Regular Chat Project', 'keep me')")
+    .run(regularProjId, owner);
+  const otherConvId = randomUUID();
+  db.prepare("INSERT INTO relay_conversations (id, project_id, owner_id, title, mode, participants) VALUES (?, ?, ?, 'Other Conv', 'openai', '[]')")
+    .run(otherConvId, regularProjId, owner);
+
+  const exclusiveFile = saveGatewayFile({
+    ownerId: owner,
+    uploaderKind: "owner",
+    threadId: delConvId,
+    filename: "prod-exclusive.png",
+    mimeType: "image/png",
+    buffer: Buffer.from("prod-exclusive-" + randomUUID()),
+  });
+  const sharedConvFile = saveGatewayFile({
+    ownerId: owner,
+    uploaderKind: "owner",
+    threadId: delConvId,
+    filename: "prod-shared-conv.png",
+    mimeType: "image/png",
+    buffer: Buffer.from("prod-shared-conv-" + randomUUID()),
+  });
+  const sharedDirectFile = saveGatewayFile({
+    ownerId: owner,
+    uploaderKind: "owner",
+    threadId: delConvId,
+    filename: "prod-shared-direct.png",
+    mimeType: "image/png",
+    buffer: Buffer.from("prod-shared-direct-" + randomUUID()),
+  });
+  const sharedToolFile = saveGatewayFile({
+    ownerId: owner,
+    uploaderKind: "owner",
+    threadId: delConvId,
+    filename: "prod-shared-tool.png",
+    mimeType: "image/png",
+    buffer: Buffer.from("prod-shared-tool-" + randomUUID()),
+  });
+
+  // Put all 4 files into delProj's state, generation job, and companion conversation messages
+  db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ? AND owner_id = ?")
+    .run(JSON.stringify({
+      characterImages: [{ file_path: exclusiveFile.gwPath }, { file_path: sharedToolFile.gwPath }],
+      scenes: [makeScene(1)],
+    }), delProjId, owner);
+  db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ? AND owner_id = ?")
+    .run(JSON.stringify({
+      characterImages: [{ file_path: sharedToolFile.gwPath }],
+      scenes: [makeScene(1)],
+    }), survivingToolId, owner);
+
+  const genJobId = randomUUID();
+  db.prepare(
+    `INSERT INTO relay_tool_generation_jobs
+       (id, project_id, owner_id, scene_index, node_type, kind, status, expected_count, results_json, jobs_meta_json, created_at, updated_at)
+     VALUES (?, ?, ?, 0, 'start', 'image', 'done', 1, ?, '[]', ?, ?)`,
+  ).run(genJobId, delProjId, owner, JSON.stringify([{ file_paths: [exclusiveFile.gwPath] }]), new Date().toISOString(), new Date().toISOString());
+
+  // Link sharedConvFile in both delConv and otherConv via openai-messages
+  const oaiDelRes = await fetch(`${apiBaseUrl}/api/conversations/${delConvId}/openai-messages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({
+      role: "owner",
+      agent_name: "Owner",
+      content: `Files ${exclusiveFile.gwPath} ${sharedDirectFile.gwPath}`,
+      file_paths: [sharedConvFile.gwPath],
+    }),
+  });
+  assert.equal(oaiDelRes.status, 201);
+  const oaiOtherRes = await fetch(`${apiBaseUrl}/api/conversations/${otherConvId}/openai-messages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({
+      role: "owner",
+      agent_name: "Owner",
+      content: "Keep shared file",
+      file_paths: [sharedConvFile.gwPath],
+    }),
+  });
+  assert.equal(oaiOtherRes.status, 201);
+
+  // Add a controller thread message (`${delProjId}-...`) and a direct Muse message referencing sharedDirectFile
+  const ctrlMsgId = randomUUID();
+  const directMsgId = randomUUID();
+  const futureUnix = Math.floor(Date.now() / 1000) + 3600;
+  db.prepare(
+    `INSERT INTO relay_messages (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature)
+     VALUES (?, ?, ?, 'chat', ?, 'done', ?, '2099-01-01T00:00:00Z', ?, 'sig')`,
+  ).run(ctrlMsgId, owner, recipients[0], JSON.stringify({ prompt: "review", thread_id: `${delProjId}-review123`, reference_file_paths: [exclusiveFile.gwPath] }), randomUUID(), futureUnix);
+  db.prepare(
+    `INSERT INTO relay_messages (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature)
+     VALUES (?, ?, ?, 'chat', ?, 'done', ?, '2099-01-01T00:00:00Z', ?, 'sig')`,
+  ).run(directMsgId, owner, recipients[1], JSON.stringify({ prompt: "direct", reference_file_paths: [sharedDirectFile.gwPath] }), randomUUID(), futureUnix);
+
+  // Add verbose logs and image job staging for delProj
+  const imgJobId = randomUUID();
+  db.prepare(
+    `INSERT INTO relay_image_jobs
+       (id, owner_id, actor_id, conversation_id, agent_id, client_request_id, request_hash, operation, prompt, input_json, options_json, snapshot_json, status, stage, output_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'generate', 'test', '[]', '{}', '{}', 'succeeded', 'succeeded', ?, ?, ?)`,
+  ).run(imgJobId, owner, owner, delConvId, openaiAgentId, randomUUID(), randomUUID(), JSON.stringify([{ index: 0, file_path: exclusiveFile.gwPath }]), new Date().toISOString(), new Date().toISOString());
+  const { mkdir } = await import("node:fs/promises");
+  const imgStageDir = path.join(dir, "image-job-staging", imgJobId);
+  await mkdir(imgStageDir, { recursive: true });
+  appendProductionVerbose(delProjId, {
+    ts: new Date().toISOString(),
+    type: "manager_request",
+    exchangeId: randomUUID(),
+    conversationId: delConvId,
+    note: exclusiveFile.gwPath,
+  });
+
+  const fileDisk = (fid: string) => {
+    const r = db.prepare("SELECT disk_path FROM relay_files WHERE id = ?").get(fid) as { disk_path: string } | undefined;
+    return r ? path.join(dir, "files", r.disk_path) : null;
+  };
+  const exclDisk = fileDisk(exclusiveFile.id)!;
+  const sharedConvDisk = fileDisk(sharedConvFile.id)!;
+  const sharedDirectDisk = fileDisk(sharedDirectFile.id)!;
+  const sharedToolDisk = fileDisk(sharedToolFile.id)!;
+  await access(exclDisk);
+  await access(path.join(dir, "studio-projects", delProjId, "verbose.jsonl"));
+
+  // Execute DELETE /api/tools/projects/:id on delProjId
+  const delToolRes = await fetch(`${apiBaseUrl}/api/tools/projects/${delProjId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(delToolRes.status, 200);
+
+  assert.equal(db.prepare("SELECT 1 FROM relay_tool_projects WHERE id = ?").get(delProjId), undefined, "tool project deleted");
+  assert.equal(db.prepare("SELECT 1 FROM relay_tool_generation_jobs WHERE project_id = ?").get(delProjId), undefined, "gen jobs deleted");
+  assert.equal(db.prepare("SELECT 1 FROM relay_cinema_managers WHERE project_id = ?").get(delProjId), undefined, "cinema manager deleted");
+  assert.equal(db.prepare("SELECT 1 FROM relay_conversations WHERE id = ?").get(delConvId), undefined, "companion conversation deleted");
+  assert.equal(db.prepare("SELECT 1 FROM relay_groups WHERE id = ?").get(delGroupId), undefined, "companion group deleted");
+  assert.equal(db.prepare("SELECT 1 FROM relay_messages WHERE id = ?").get(ctrlMsgId), undefined, "controller thread message deleted");
+  assert.equal(db.prepare("SELECT 1 FROM relay_openai_messages WHERE conversation_id = ?").get(delConvId), undefined, "companion openai messages deleted");
+  assert.equal(db.prepare("SELECT 1 FROM relay_verbose_details WHERE conversation_id = ?").get(delConvId), undefined, "verbose details deleted");
+  assert.equal(db.prepare("SELECT 1 FROM relay_production_verbose WHERE project_id = ?").get(delProjId), undefined, "production verbose journal deleted");
+
+  let studioExistsAfter = true;
+  try { await access(path.join(dir, "studio-projects", delProjId)); } catch { studioExistsAfter = false; }
+  assert.equal(studioExistsAfter, false, "studio-projects/<id> folder must be deleted");
+
+  let stageExistsAfter = true;
+  try { await access(imgStageDir); } catch { stageExistsAfter = false; }
+  assert.equal(stageExistsAfter, false, "image-job-staging/<jobId> must be deleted");
+
+  // Post-delete appendProductionVerbose must be a no-op and never recreate studio-projects/<id>
+  appendProductionVerbose(delProjId, { ts: new Date().toISOString(), type: "late_write", conversationId: delConvId, exchangeId: randomUUID() });
+  let recreatedAfter = true;
+  try { await access(path.join(dir, "studio-projects", delProjId)); } catch { recreatedAfter = false; }
+  assert.equal(recreatedAfter, false, "appendProductionVerbose must not recreate deleted studio-projects folder");
+
+  // Exclusive file deleted from DB & disk; all 3 shared files preserved!
+  assert.equal(db.prepare("SELECT 1 FROM relay_files WHERE id = ?").get(exclusiveFile.id), undefined, "exclusive file row deleted");
+  let exclExistsAfter = true;
+  try { await access(exclDisk); } catch { exclExistsAfter = false; }
+  assert.equal(exclExistsAfter, false, "exclusive file unlinked from disk");
+
+  assert.ok(db.prepare("SELECT 1 FROM relay_files WHERE id = ?").get(sharedConvFile.id), "sharedConvFile preserved in DB");
+  await access(sharedConvDisk);
+  assert.ok(db.prepare("SELECT 1 FROM relay_files WHERE id = ?").get(sharedDirectFile.id), "sharedDirectFile preserved in DB");
+  await access(sharedDirectDisk);
+  assert.ok(db.prepare("SELECT 1 FROM relay_files WHERE id = ?").get(sharedToolFile.id), "sharedToolFile preserved in DB");
+  await access(sharedToolDisk);
+
+  // Dedicated 'CinemaFlow' relay_projects row survives while survivingTool has a companion conversation, then is deleted when the last one goes
+  const cinemaChatProjBefore = db.prepare("SELECT id FROM relay_projects WHERE owner_id = ? AND name = 'CinemaFlow' AND description = ''").get(owner) as { id: string } | undefined;
+  assert.ok(cinemaChatProjBefore, "CinemaFlow relay_projects row remains while another CinemaFlow conversation exists");
+  const delSurvivingRes = await fetch(`${apiBaseUrl}/api/tools/projects/${survivingToolId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(delSurvivingRes.status, 200);
+  assert.equal(
+    db.prepare("SELECT 1 FROM relay_projects WHERE owner_id = ? AND name = 'CinemaFlow' AND description = ''").get(owner),
+    undefined,
+    "dedicated CinemaFlow relay_projects row removed once its last companion conversation is deleted",
   );
+  // sharedToolFile was only in delProj (deleted) and survivingTool (deleted), so now it should be GC'd too!
+  assert.equal(db.prepare("SELECT 1 FROM relay_files WHERE id = ?").get(sharedToolFile.id), undefined, "sharedToolFile GC'd once second tool project deleted");
+
+  // 16. 6-tier agent dispatch priority:
+  //     1. Higher free quota -> 2. Non-gmail.com email -> 3. Higher additional quota ->
+  //     4. Faster most-recent speed -> 5. Higher most-recent QA score -> 6. Random tie-breaker
+  assert.equal(parseTokenMagnitude("31B"), 31e9);
+  assert.equal(parseTokenMagnitude("500M tokens left"), 500e6);
+  assert.equal(parseTokenMagnitude("1.5K"), 1500);
+  assert.equal(parseTokenMagnitude("1,250"), 1250);
+  assert.equal(parseTokenMagnitude("none"), 0);
+  assert.equal(parseTokenMagnitude(""), null);
+
+  assert.equal(isNonGmailEmail("alice@acme.io"), true);
+  assert.equal(isNonGmailEmail("alice@mygmail.com"), true);
+  assert.equal(isNonGmailEmail("alice@gmail.com"), false);
+  assert.equal(isNonGmailEmail("ALICE@SUB.GMAIL.COM "), false);
+  assert.equal(isNonGmailEmail(null), false);
+
+  const priNowMs = Date.now();
+  const makeCapableMuse = (
+    recipient: string,
+    name: string,
+    emailOwner: string | null,
+    lastQaScore: number | null = null,
+  ) => ({
+    id: randomUUID(),
+    recipient,
+    name,
+    cap_chat: true,
+    cap_image: true,
+    cap_video: true,
+    created_at: nowIso,
+    setup_done: true,
+    last_claim_at: new Date(priNowMs - 10_000).toISOString(),
+    token_rotated_at: null,
+    email_owner: emailOwner,
+    last_qa_score: lastQaScore,
+  });
+
+  // Precedence check 1 > 2 > 3 > 4 > 5
+  const u1 = randomUUID();
+  const u2 = randomUUID();
+  const u3 = randomUUID();
+  const u4 = randomUUID();
+  const u5 = randomUUID();
+  const u6 = randomUUID();
+
+  // P1 beats P2/P3/P4/P5: u1 has 75% free even with gmail + 0 additional + slow + score 10
+  {
+    const picked = selectNextFreeAgent({
+      capable: [
+        makeCapableMuse(u2, "U2", "u2@company.com", 99),
+        makeCapableMuse(u1, "U1", "u1@gmail.com", 10),
+      ],
+      kind: "image",
+      cursors: { image: 0 },
+      busyRecipients: new Set(),
+      usageMetricsMap: new Map([
+        [u1, { freePercent: 75, additionalTokens: 0 }],
+        [u2, { freePercent: 40, additionalTokens: 90e9 }],
+      ]),
+      latestSpeedMap: new Map([
+        [u1, 60_000],
+        [u2, 1_000],
+      ]),
+      nowMs: priNowMs,
+    });
+    assert.equal(picked?.recipient, u1, "P1 (more free quota) beats P2..P5");
+  }
+
+  // P2 beats P3/P4/P5 when P1 ties: non-gmail beats gmail & missing email
+  {
+    const picked = selectNextFreeAgent({
+      capable: [
+        makeCapableMuse(u1, "U1", "u1@gmail.com", 99),
+        makeCapableMuse(u3, "U3", null, 99),
+        makeCapableMuse(u2, "U2", "ops@studio.io", 20),
+      ],
+      kind: "image",
+      cursors: { image: 0 },
+      busyRecipients: new Set(),
+      usageMetricsMap: new Map([
+        [u1, { freePercent: 50, additionalTokens: 50e9 }],
+        [u2, { freePercent: 50, additionalTokens: 0 }],
+        [u3, { freePercent: 50, additionalTokens: 50e9 }],
+      ]),
+      latestSpeedMap: new Map([
+        [u1, 1_000],
+        [u2, 45_000],
+        [u3, 1_000],
+      ]),
+      nowMs: priNowMs,
+    });
+    assert.equal(picked?.recipient, u2, "P2 (non-gmail email) beats P3..P5 and missing email");
+  }
+
+  // P3 beats P4/P5 when P1 & P2 tie: more additional tokens wins
+  {
+    const picked = selectNextFreeAgent({
+      capable: [
+        makeCapableMuse(u1, "U1", "u1@gmail.com", 99),
+        makeCapableMuse(u2, "U2", "u2@gmail.com", 40),
+      ],
+      kind: "image",
+      cursors: { image: 0 },
+      busyRecipients: new Set(),
+      usageMetricsMap: new Map([
+        [u1, { freePercent: 50, additionalTokens: 500e6 }],
+        [u2, { freePercent: 50, additionalTokens: 31e9 }],
+      ]),
+      latestSpeedMap: new Map([
+        [u1, 2_000],
+        [u2, 30_000],
+      ]),
+      nowMs: priNowMs,
+    });
+    assert.equal(picked?.recipient, u2, "P3 (more additional quota) beats P4..P5");
+  }
+
+  // P4 beats P5 when P1..P3 tie: faster recent completion beats slower & unmeasured
+  {
+    const picked = selectNextFreeAgent({
+      capable: [
+        makeCapableMuse(u1, "U1", "u1@gmail.com", 99),
+        makeCapableMuse(u3, "U3", "u3@gmail.com", 99),
+        makeCapableMuse(u2, "U2", "u2@gmail.com", 65),
+      ],
+      kind: "image",
+      cursors: { image: 0 },
+      busyRecipients: new Set(),
+      usageMetricsMap: new Map([
+        [u1, { freePercent: 50, additionalTokens: 1e9 }],
+        [u2, { freePercent: 50, additionalTokens: 1e9 }],
+        [u3, { freePercent: 50, additionalTokens: 1e9 }],
+      ]),
+      latestSpeedMap: new Map([
+        [u1, 25_000],
+        [u2, 4_000],
+      ]),
+      nowMs: priNowMs,
+    });
+    assert.equal(picked?.recipient, u2, "P4 (faster recent speed) beats P5 and unmeasured");
+  }
+
+  // P5 beats lower QA & missing QA when P1..P4 tie
+  {
+    const picked = selectNextFreeAgent({
+      capable: [
+        makeCapableMuse(u1, "U1", "u1@gmail.com", 72),
+        makeCapableMuse(u3, "U3", "u3@gmail.com", null),
+        makeCapableMuse(u2, "U2", "u2@gmail.com", 94),
+      ],
+      kind: "image",
+      cursors: { image: 0 },
+      busyRecipients: new Set(),
+      usageMetricsMap: new Map([
+        [u1, { freePercent: 50, additionalTokens: 1e9 }],
+        [u2, { freePercent: 50, additionalTokens: 1e9 }],
+        [u3, { freePercent: 50, additionalTokens: 1e9 }],
+      ]),
+      latestSpeedMap: new Map([
+        [u1, 8_000],
+        [u2, 8_000],
+        [u3, 8_000],
+      ]),
+      nowMs: priNowMs,
+    });
+    assert.equal(picked?.recipient, u2, "P5 (higher recent QA score) beats lower score and unscored");
+  }
+
+  // P6 random tie-breaker distributes picks across tied agents instead of locking onto index 0
+  {
+    const tied = [
+      makeCapableMuse(u4, "U4", "u4@gmail.com", 88),
+      makeCapableMuse(u5, "U5", "u5@gmail.com", 88),
+      makeCapableMuse(u6, "U6", "u6@gmail.com", 88),
+    ];
+    const seenPicks = new Set<string>();
+    for (let k = 0; k < 60; k++) {
+      const picked = selectNextFreeAgent({
+        capable: tied,
+        kind: "image",
+        cursors: { image: 0 },
+        busyRecipients: new Set(),
+        nowMs: priNowMs,
+      });
+      if (picked) seenPicks.add(picked.recipient);
+    }
+    assert.ok(seenPicks.size > 1, `P6 random tie-breaker selects multiple distinct tied agents (saw ${seenPicks.size})`);
+  }
+
+  // End-to-end DB + runCinemaManager test verifying SQL queries + QA score persistence across rounds/projects:
+  {
+    const priOwner = randomUUID();
+    const priAgentA = randomUUID(); // high free quota -> picked first
+    const priAgentB = randomUUID(); // ties free=40 with C/D, non-gmail -> picked second
+    const priAgentC = randomUUID(); // gmail, free=40, 20B additional, fast 5s, QA high
+    const priAgentD = randomUUID(); // gmail, free=40, 20B additional, slow 40s (despite QA 98)
+    const priOpenAiId = randomUUID();
+    const priIso = new Date().toISOString();
+    const priExpUnix = Math.floor(Date.now() / 1000) + 3600;
+
+    db.prepare(
+      "INSERT INTO relay_agents_openai (id, owner_id, name, base_url, model, api_key) VALUES (?, ?, 'PriDirector', ?, 'test-model', 'test-key')",
+    ).run(priOpenAiId, priOwner, mockOpenAiBaseUrl);
+
+    const insertPriMuse = db.prepare(
+      "INSERT INTO relay_muses (id, owner_id, recipient, name, email_owner, cap_image, cap_video, setup_done, last_claim_at) VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?)",
+    );
+    insertPriMuse.run(randomUUID(), priOwner, priAgentA, "PriA", "a@gmail.com", priIso);
+    insertPriMuse.run(randomUUID(), priOwner, priAgentB, "PriB", "b@studio.dev", priIso);
+    insertPriMuse.run(randomUUID(), priOwner, priAgentC, "PriC", "c@gmail.com", priIso);
+    insertPriMuse.run(randomUUID(), priOwner, priAgentD, "PriD", "d@gmail.com", priIso);
+
+    const insertUsage = (recipient: string, outputObj: Record<string, unknown>) => {
+      const msgId = randomUUID();
+      db.prepare(
+        `INSERT INTO relay_messages (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature, completed_at, created_at)
+         VALUES (?, ?, ?, 'command', ?, 'done', ?, ?, ?, 'sig', ?, ?)`,
+      ).run(msgId, priOwner, recipient, JSON.stringify({ command: "usage", prompt: "/usage" }), randomUUID(), priIso, priExpUnix, priIso, priIso);
+      db.prepare(
+        "INSERT INTO relay_results (id, message_id, owner_id, status, output, created_at) VALUES (?, ?, ?, 'done', ?, ?)",
+      ).run(randomUUID(), msgId, priOwner, JSON.stringify(outputObj), priIso);
+    };
+    insertUsage(priAgentA, {
+      text: JSON.stringify({ weekly_used_percent: 15, weekly_remaining_percent: 85, additional_tokens_remaining: "0" }),
+      notes: null,
+    });
+    insertUsage(priAgentB, {
+      notes: JSON.stringify({ weekly_used_percent: 60, additional_tokens_remaining: "500M" }),
+      text: "",
+    });
+    insertUsage(priAgentC, {
+      text: JSON.stringify({ weekly_remaining_percent: 40, additional_tokens_remaining: "20B" }),
+      notes: null,
+    });
+    insertUsage(priAgentD, {
+      text: JSON.stringify({ weekly_remaining_percent: 40, additional_tokens_remaining: "20B" }),
+      notes: null,
+    });
+
+    // Completed image speeds: C = 5s, D = 40s, B = 60s. Also insert a 1s chat keepalive & 100ms failed image on D to ensure they do NOT skew image speed!
+    const insertTimedMsg = (
+      recipient: string,
+      action: "image" | "chat",
+      status: "done" | "failed",
+      durationMs: number,
+      offsetSec: number,
+    ) => {
+      const endMs = Date.now() - offsetSec * 1000;
+      const startIso = new Date(endMs - durationMs).toISOString();
+      const endIso = new Date(endMs).toISOString();
+      db.prepare(
+        `INSERT INTO relay_messages (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature, claimed_at, completed_at, created_at)
+         VALUES (?, ?, ?, ?, '{}', ?, ?, ?, ?, 'sig', ?, ?, ?)`,
+      ).run(randomUUID(), priOwner, recipient, action, status, randomUUID(), priIso, priExpUnix, startIso, endIso, startIso);
+    };
+    insertTimedMsg(priAgentB, "image", "done", 60_000, 30);
+    insertTimedMsg(priAgentC, "image", "done", 5_000, 20);
+    insertTimedMsg(priAgentD, "image", "done", 40_000, 15);
+    insertTimedMsg(priAgentD, "chat", "done", 500, 5);
+    insertTimedMsg(priAgentD, "image", "failed", 100, 2);
+
+    // Seed an earlier QA score check: set D = 98 and C = 80 directly, confirm C (5s) still beats D (40s) via P4!
+    db.prepare("UPDATE relay_muses SET last_qa_score = 98 WHERE recipient = ?").run(priAgentD);
+    db.prepare("UPDATE relay_muses SET last_qa_score = 80 WHERE recipient = ?").run(priAgentC);
+
+    const priProjId = randomUUID();
+    db.prepare(
+      `INSERT INTO relay_tool_projects
+       (id, owner_id, tool_id, name, openai_agent_id, muse_recipients_json, state_json, created_at, updated_at)
+       VALUES (?, ?, 'cinemaflow', 'Priority Dispatch Test', ?, ?, ?, ?, ?)`,
+    ).run(
+      priProjId,
+      priOwner,
+      priOpenAiId,
+      JSON.stringify([priAgentD, priAgentC, priAgentB, priAgentA]),
+      JSON.stringify({
+        storyboard: { topic: "Priority Check" },
+        scenes: [makeScene(1), makeScene(2), makeScene(3)],
+        aspectRatio: "9:16",
+      }),
+      priIso,
+      priIso,
+    );
+    configureCinemaManager(priProjId, priOwner, true);
+    db.prepare("UPDATE relay_cinema_managers SET status = 'running' WHERE project_id = ?").run(priProjId);
+    await runCinemaManager(cinemaManagerInfo(priProjId)!);
+
+    const priProg = JSON.parse(cinemaManagerInfo(priProjId)!.progress_json);
+    const s0Job = Object.values(priProg.jobs).find((j: any) => j.scene === 0 && j.node === "startFrame") as any;
+    const s1Job = Object.values(priProg.jobs).find((j: any) => j.scene === 1 && j.node === "startFrame") as any;
+    const s2Job = Object.values(priProg.jobs).find((j: any) => j.scene === 2 && j.node === "startFrame") as any;
+    assert.equal(s0Job?.recipient, priAgentA, "E2E S01 assigned to PriA (85% free quota > others)");
+    assert.equal(s1Job?.recipient, priAgentB, "E2E S02 assigned to PriB (non-gmail email among 40% free agents)");
+    assert.equal(s2Job?.recipient, priAgentC, "E2E S03 assigned to PriC (5s speed beats PriD 40s when free+email+additional tie)");
+
+    // Also verify QA review persists last_qa_score into relay_muses even after the node wins and clears progress.nodes[key]!
+    const outGw = saveGatewayFile({
+      ownerId: priOwner,
+      uploaderKind: "owner",
+      filename: "pri_qa.png",
+      mimeType: "image/png",
+      buffer: Buffer.from("pri-qa-image"),
+    });
+    const prevQaResponder = customQaResponder;
+    customQaResponder = () => ({ approved: true, score: 93, reason: "Excellent detail" });
+    try {
+      db.prepare(
+        "INSERT INTO relay_results (id, message_id, owner_id, status, output) VALUES (?, ?, ?, 'done', ?)",
+      ).run(randomUUID(), s0Job.id, priOwner, JSON.stringify({ file_paths: [outGw.gwPath] }));
+      db.prepare("UPDATE relay_messages SET status = 'done', completed_at = ? WHERE id = ?").run(
+        new Date().toISOString(),
+        s0Job.id,
+      );
+      await runCinemaManager(cinemaManagerInfo(priProjId)!);
+      await waitForIdleCinemaManagersForTest();
+      db.prepare("UPDATE relay_cinema_managers SET status = 'paused' WHERE project_id = ?").run(priProjId);
+      const updatedMuseA = db
+        .prepare("SELECT last_qa_score FROM relay_muses WHERE recipient = ?")
+        .get(priAgentA) as { last_qa_score: number | null };
+      assert.equal(updatedMuseA.last_qa_score, 93, "QA review persists last_qa_score on relay_muses across won nodes");
+    } finally {
+      customQaResponder = prevQaResponder;
+    }
+  }
+
+  console.log(
+    "PASS CinemaFlow: storyboard characterImages multimodal, oversized character image compression, character prompt reconciliation & reference lock, round timeout cutoff & re-dispatch, low-score (<70) supplement, genCountPerNode=4 & videoGenCountPerNode=2 parallel rounds, QA 0-100 scoring, imageEdges, scarce-agent slot filling, silent chat keepalive, 6-tier orchestration priority (free quota > non-gmail > additional quota > speed > QA score > random), legacy Pizza migration, epoch guard, QA error recovery, 3-attempt memory reset & agent rotation, studio workspace & dynamic rules, topology check, HTTP start/stop & cleanup, cascading production project delete & shared resource GC",
+  );
+} catch (err) {
+  console.error("TEST FAILURE:", err);
+  throw err;
 } finally {
   stopCinemaManagers();
   await waitForIdleCinemaManagersForTest();
+  flushProductionVerboseJournal();
   await new Promise<void>((resolve) => apiServer.close(() => resolve()));
   await new Promise<void>((resolve) => server.close(() => resolve()));
   db.close();
-  await rm(dir, { recursive: true, force: true });
+  await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }).catch(() => {});
 }

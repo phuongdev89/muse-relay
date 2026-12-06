@@ -1,6 +1,6 @@
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
+import { getOwnerAuth, requireAdminAuth, requireOwnerAuth } from "./auth.js";
 import { db, touchKeyLastUsed } from "./db.js";
 
 const UUID_RE =
@@ -575,11 +575,11 @@ async function handleUsageLogs(req: Request, res: Response): Promise<void> {
 /** Mounts the API-key management + usage endpoints (owner JWT auth). */
 export function mountApiKeys(app: Express): void {
   const jsonParser = express.json({ limit: "2mb" });
-  app.post("/api/keys", requireOwnerAuth, jsonParser, handleCreateKey);
-  app.get("/api/keys", requireOwnerAuth, handleListKeys);
-  app.post("/api/keys/:id/revoke", requireOwnerAuth, handleRevokeKey);
-  app.delete("/api/keys/:id", requireOwnerAuth, handleDeleteKey);
+  app.post("/api/keys", requireAdminAuth, jsonParser, handleCreateKey);
+  app.get("/api/keys", requireAdminAuth, handleListKeys);
+  app.post("/api/keys/:id/revoke", requireAdminAuth, handleRevokeKey);
+  app.delete("/api/keys/:id", requireAdminAuth, handleDeleteKey);
   app.get("/api/usage/summary", requireOwnerAuth, handleUsageSummary);
   app.get("/api/usage/relay-summary", requireOwnerAuth, handleRelayUsageSummary);
-  app.get("/api/usage/logs", requireOwnerAuth, handleUsageLogs);
+  app.get("/api/usage/logs", requireAdminAuth, handleUsageLogs);
 }

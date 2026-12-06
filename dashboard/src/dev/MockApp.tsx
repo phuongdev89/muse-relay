@@ -489,6 +489,8 @@ export function installMockHarness(): void {
           id: "mock-owner-user",
           email: MOCK_OWNER_EMAIL,
           displayName: "QA Owner",
+          role: "admin",
+          workspaceOwnerId: "qa-owner",
         },
       });
     }
@@ -500,6 +502,8 @@ export function installMockHarness(): void {
           id: "mock-owner-user",
           email: MOCK_OWNER_EMAIL,
           displayName: "QA Owner",
+          role: "admin",
+          workspaceOwnerId: "qa-owner",
         },
       });
     }
@@ -1108,6 +1112,7 @@ function MockRoom({ spec }: { spec: string }) {
     return (
       <main className="main">
         <MuseRoom
+          canManage
           muse={muse}
           usageReports={usageReports}
           inspectorOpen={inspectorOpen}
@@ -1273,6 +1278,7 @@ export function MockApp() {
     <div id="app-view" className={`fade${railCollapsed ? " rail-collapsed" : ""}`}>
       <PwaInstallPrompt />
       <Sidebar
+        isAdmin
         muses={mockMuses}
         projects={mockProjects}
         projectAgents={mockProjectAgents}
@@ -1338,6 +1344,7 @@ export function MockApp() {
           ) : room.kind === "agents" ? (
             <ConsoleView
               tab={room.tab}
+              currentUser={{ id: "mock-owner-user", email: MOCK_OWNER_EMAIL, displayName: "QA Owner", role: "admin", workspaceOwnerId: "mock-owner-user" }}
               muses={mockMuses}
               openaiAgents={mockOpenAIAgents}
               projectAgents={mockProjectAgents}

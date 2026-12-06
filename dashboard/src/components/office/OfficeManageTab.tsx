@@ -1,3 +1,4 @@
+import { isChatAgent } from "../../lib/imageAgents";
 import { useState } from "react";
 import type { Muse, OfficeMember, OpenAIAgent } from "../../types";
 
@@ -23,11 +24,12 @@ interface OfficeManageTabProps {
 export function OfficeManageTab({
   members,
   muses,
-  openaiAgents,
+  openaiAgents: allOpenaiAgents,
   onAddMember,
   onUpdateMember,
   onDeleteMember,
 }: OfficeManageTabProps) {
+  const openaiAgents = allOpenaiAgents.filter(isChatAgent);
   const [kind, setKind] = useState<"muse" | "openai">("muse");
   const [refId, setRefId] = useState(muses[0]?.recipient ?? "");
   const [color, setColor] = useState("#38bdf8");

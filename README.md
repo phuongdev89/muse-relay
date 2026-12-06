@@ -41,6 +41,15 @@ Run the local end-to-end acceptance test suite (spawns isolated Express + SQLite
 npm test
 ```
 
+Dashboard accounts are managed under **Mission Control → Users** (`/agents/users`). Existing accounts remain **Admin**. Admins can create accounts, reset passwords, change roles, and disable or delete accounts. New accounts default to **User** and share the administrator's dashboard workspace. Users can use dashboard projects, conversations, and tools, but cannot access Mission Control, runtime settings, agent administration, API keys, patches, or request logs. These restrictions are enforced by the server as well as navigation. Account access changes revoke existing sessions; the original workspace owner cannot be disabled, demoted, or deleted.
+
+Run the isolated account/authorization regression suite after building the server:
+
+```bash
+npm --prefix server run build
+npm run test:rbac
+```
+
 ---
 
 ## Environment Configuration (`.env.example`)

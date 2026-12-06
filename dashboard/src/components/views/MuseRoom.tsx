@@ -77,6 +77,7 @@ export function MuseRoom(props: {
   onRefreshUsage?: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
+  canManage?: boolean;
   onOpenAction: (action: "edit" | "rotate" | "delete" | "clear") => void;
   onPathsChange: (paths: string[]) => void;
   onMessageSent?: () => void;
@@ -590,7 +591,7 @@ export function MuseRoom(props: {
         </div>
         <span className="grow" />
         <div className="pane-actions">
-          <button
+          {props.canManage && <><button
             type="button"
             className="btn-ghost btn-icon-only"
             onClick={() => props.onOpenAction("clear")}
@@ -603,7 +604,7 @@ export function MuseRoom(props: {
             onEdit={() => props.onOpenAction("edit")}
             onRotate={() => props.onOpenAction("rotate")}
             onDelete={() => props.onOpenAction("delete")}
-          />
+          /></>}
           <button
             type="button"
             className="btn-ghost btn-icon-only"
@@ -806,14 +807,14 @@ export function MuseRoom(props: {
               <span className="composer-lock-text">
                 {t("composer.lockText", { name: muse.name })}
               </span>
-              <button
+              {props.canManage && <button
                 type="button"
                 className="btn-ghost btn-sm composer-lock-btn"
                 onClick={() => props.onOpenAction("rotate")}
               >
                 <KeyIcon size={13} />
                 <span>{t("composer.getTokenRotate")}</span>
-              </button>
+              </button>}
             </div>
           ) : undefined
         }

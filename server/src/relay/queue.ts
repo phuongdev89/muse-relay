@@ -7,7 +7,9 @@ import {
   getGatewayFileById,
   isGatewayFileOwnedBy,
   isGatewayFilePath,
+  linkGatewayFilesToConversation,
   parseGatewayFilePath,
+  resolveConversationIdByThread,
   verifyMuseOutputGatewayFile,
 } from "../files.js";
 import {
@@ -755,6 +757,33 @@ export async function submitResult(
       console.error("[relay] muse telemetry update failed:", museErr);
     }
 
+    try {
+      const msgParams = safeJsonParseObject(message.params);
+      let threadId =
+        typeof msgParams?.thread_id === "string" && msgParams.thread_id.trim()
+          ? msgParams.thread_id.trim()
+          : null;
+      if (!threadId) {
+        const gp = db
+          .prepare(
+            "SELECT group_id FROM relay_group_posts WHERE message_id = ? AND owner_id = ? LIMIT 1",
+          )
+          .get(result.message_id, message.owner_id) as
+          | { group_id: string }
+          | undefined;
+        if (gp?.group_id) threadId = gp.group_id;
+      }
+      const convId = resolveConversationIdByThread(message.owner_id, threadId);
+      if (convId) {
+        linkGatewayFilesToConversation(message.owner_id, convId, [
+          result.output,
+          msgParams,
+        ]);
+      }
+    } catch {
+      // Best-effort conversation file linking; never break submit_result.
+    }
+
     return {
       status: 200,
       body: {
@@ -1344,6 +1373,14 @@ export async function submitRelayMessage(
              (message_id, group_id, owner_id, from_kind, from_name, turn, batch_id)
            VALUES (?, ?, ?, 'owner', ?, 1, ?)`,
         ).run(id, groupId, ownerId, ownerName, randomUUID());
+        try {
+          const convId = resolveConversationIdByThread(ownerId, groupId);
+          if (convId) {
+            linkGatewayFilesToConversation(ownerId, convId, params);
+          }
+        } catch {
+          // best-effort
+        }
       });
       recordTx.immediate();
 
@@ -1428,6 +1465,19 @@ export async function submitRelayMessage(
       expiresAtUnix,
       signature,
     );
+
+    try {
+      const threadId =
+        typeof validated.params["thread_id"] === "string"
+          ? validated.params["thread_id"]
+          : null;
+      const convId = resolveConversationIdByThread(ownerId, threadId);
+      if (convId) {
+        linkGatewayFilesToConversation(ownerId, convId, validated.params);
+      }
+    } catch {
+      // best-effort
+    }
 
     relayEvents.emitMessageQueued(recipient, id);
 

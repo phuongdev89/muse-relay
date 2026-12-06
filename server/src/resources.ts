@@ -9,8 +9,10 @@ import {
   getGatewayFileById,
   getGatewayFileForOwner,
   isGatewayFilePath,
+  linkGatewayFilesToConversation,
   parseGatewayFilePath,
   readGatewayFileBuffer,
+  resolveConversationIdByThread,
   saveGatewayFile,
   streamGatewayFileToResponse,
 } from "./files.js";
@@ -306,6 +308,16 @@ export async function handleResourceUpload(
       mimeType: mimeHeader,
       buffer: req.body,
     });
+    if (rawThreadId) {
+      try {
+        const convId = resolveConversationIdByThread(auth.userId, rawThreadId);
+        if (convId) {
+          linkGatewayFilesToConversation(auth.userId, convId, saved.id);
+        }
+      } catch {
+        // best-effort
+      }
+    }
     res.json({
       file_path: saved.gwPath,
       path: saved.gwPath,
@@ -410,6 +422,16 @@ export async function handleResourceDistribute(
   const pathsByRecipient: Record<string, string[]> = {};
   for (const recipient of targetRecipients) {
     pathsByRecipient[recipient] = [...sourcePaths];
+  }
+  if (typeof body.thread_id === "string" && body.thread_id.trim()) {
+    try {
+      const convId = resolveConversationIdByThread(auth.userId, body.thread_id);
+      if (convId) {
+        linkGatewayFilesToConversation(auth.userId, convId, sourcePaths);
+      }
+    } catch {
+      // best-effort
+    }
   }
   res.json({ paths_by_recipient: pathsByRecipient });
 }

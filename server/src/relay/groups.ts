@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../db.js";
 import { relayEvents } from "../events.js";
+import {
+  linkGatewayFilesToConversation,
+  resolveConversationIdByThread,
+} from "../files.js";
 import { signMessage } from "./crypto.js";
 import { isValidFilePath, type ReplyToMeta } from "./validation.js";
 
@@ -169,6 +173,7 @@ export function fanoutGroupMessage(opts: FanoutGroupMessageOpts): {
     for (const target of opts.targets) {
       if (target.kind === "openai") {
         if (!opts.conversationId) continue;
+        if (!db.prepare("SELECT 1 FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ? AND modality = 'chat' AND archived_at IS NULL").get(target.recipient.toLowerCase(), opts.ownerId)) continue;
         const agentName = target.name.trim().slice(0, 64);
         if (agentName.length < 1) continue;
         insertOpenAIMessageStmt.run(
@@ -234,6 +239,21 @@ export function fanoutGroupMessage(opts: FanoutGroupMessageOpts): {
       );
 
       inserted.push({ recipient, messageId: id });
+    }
+
+    try {
+      const convId =
+        opts.conversationId ??
+        resolveConversationIdByThread(opts.ownerId, opts.groupId);
+      if (convId) {
+        linkGatewayFilesToConversation(opts.ownerId, convId, [
+          opts.utterance,
+          opts.referenceFilePaths,
+          opts.referenceFilePathsByRecipient,
+        ]);
+      }
+    } catch {
+      // Best-effort conversation file linking.
     }
 
     return inserted;
@@ -409,7 +429,7 @@ export function buildGroupContext(opts: {
         .prepare(
           `SELECT agent_name, content, created_at
            FROM relay_openai_messages
-           WHERE conversation_id = ? AND role = 'agent' AND status = 'done'
+           WHERE conversation_id = ? AND role = 'agent' AND status = 'done' AND execution_kind = 'chat'
            ORDER BY created_at ASC
            LIMIT 400`,
         )

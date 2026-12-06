@@ -1,11 +1,24 @@
 import { randomUUID } from "node:crypto";
 import express, { type Express, type Request, type Response } from "express";
-import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
+import { getOwnerAuth, requireAdminAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
+import { getImageEndpoints, parseImageConfig } from "./imageProviders.js";
 import { latestRunnerProgress } from "./relay/progress.js";
 import { appendProductionVerbose, linkProductionExchange } from "./productionVerbose.js";
 import { isSubmitFrozen } from "./env.js";
-import { cancelProjectWaiters, handleCinemaOwnerChat } from "./cinemaManager.js";
+import { approveCinemaResource, handleCinemaOwnerChat } from "./cinemaManager.js";
+import {
+  extractGatewayFileIds,
+  linkGatewayFilesToConversation,
+  resolveConversationIdByThread,
+  unlinkGatewayDiskFiles,
+} from "./files.js";
+import {
+  deleteConversationAndGc,
+  deleteRelayProjectAndGc,
+  gcUnreferencedOwnerFiles,
+  syncConversationFilesFromDb,
+} from "./fileGc.js";
 import { submitRelayMessage } from "./relay/index.js";
 import {
   analyzeAndMergeOwnerMessageToRules,
@@ -254,6 +267,8 @@ interface OpenAIMessageDbRow {
   error: string | null;
   turn: number | null;
   claimed_at: string | null;
+  execution_kind: string;
+  image_job_id: string | null;
   created_at: string;
 }
 
@@ -273,6 +288,8 @@ function mapOpenAIMessageRow(row: OpenAIMessageDbRow) {
     error: row.error,
     turn: row.turn,
     claimed_at: row.claimed_at,
+    execution_kind: row.execution_kind ?? "chat",
+    image_job_id: row.image_job_id ?? null,
     created_at: row.created_at,
   };
 }
@@ -287,6 +304,7 @@ interface ConversationDbRow {
   system_prompt: string | null;
   created_at: string;
   is_production?: number;
+  image_membership_revision: number;
 }
 
 function mapConversationRow(row: ConversationDbRow) {
@@ -303,6 +321,7 @@ function mapConversationRow(row: ConversationDbRow) {
         : null,
     created_at: row.created_at,
     is_production: Boolean(row.is_production),
+    image_membership_revision: row.image_membership_revision ?? 0,
   };
 }
 
@@ -341,7 +360,7 @@ export function mountOwnerApi(app: Express): void {
 
   app.post(
     "/api/muses",
-    requireOwnerAuth,
+    requireAdminAuth,
     jsonParser,
     (req: Request, res: Response) => {
       const auth = getOwnerAuth(req);
@@ -438,7 +457,7 @@ export function mountOwnerApi(app: Express): void {
 
   app.patch(
     "/api/muses/:recipient",
-    requireOwnerAuth,
+    requireAdminAuth,
     jsonParser,
     (req: Request, res: Response) => {
       const auth = getOwnerAuth(req);
@@ -535,7 +554,7 @@ export function mountOwnerApi(app: Express): void {
 
   app.post(
     "/api/muses/:recipient/rotate-token",
-    requireOwnerAuth,
+    requireAdminAuth,
     jsonParser,
     (req: Request, res: Response) => {
       const auth = getOwnerAuth(req);
@@ -590,29 +609,130 @@ export function mountOwnerApi(app: Express): void {
       }
 
       const threadId = queryStr(req.query.thread_id)?.trim();
-      if (threadId) {
-        if (!THREAD_ID_RE.test(threadId)) {
-          res.status(400).json({ error: "invalid_thread_id" });
-          return;
-        }
-        db.prepare(
-          `DELETE FROM relay_messages
-           WHERE owner_id = ? AND LOWER(recipient) = ? AND json_extract(params, '$.thread_id') = ?`,
-        ).run(auth.userId, recipient, threadId);
-      } else {
-        db.prepare(
-          `DELETE FROM relay_messages
-           WHERE owner_id = ?
-             AND LOWER(recipient) = ?
-             AND (
-               json_extract(params, '$.thread_id') IS NULL
-               OR (
-                 json_extract(params, '$.thread_id') NOT IN (SELECT id FROM relay_conversations WHERE owner_id = ?)
-                 AND json_extract(params, '$.thread_id') NOT IN (SELECT id FROM relay_groups WHERE owner_id = ?)
-               )
-             )`,
-        ).run(auth.userId, recipient, auth.userId, auth.userId);
+      if (threadId && !THREAD_ID_RE.test(threadId)) {
+        res.status(400).json({ error: "invalid_thread_id" });
+        return;
       }
+
+      const diskPaths = db
+        .transaction(() => {
+          const msgRows = (
+            threadId
+              ? db
+                  .prepare(
+                    `SELECT m.id, m.params, r.output AS result_output
+                     FROM relay_messages m
+                     LEFT JOIN relay_results r ON r.message_id = m.id AND r.owner_id = m.owner_id
+                     WHERE m.owner_id = ? AND LOWER(m.recipient) = ? AND json_extract(m.params, '$.thread_id') = ?`,
+                  )
+                  .all(auth.userId, recipient, threadId)
+              : db
+                  .prepare(
+                    `SELECT m.id, m.params, r.output AS result_output
+                     FROM relay_messages m
+                     LEFT JOIN relay_results r ON r.message_id = m.id AND r.owner_id = m.owner_id
+                     WHERE m.owner_id = ?
+                       AND LOWER(m.recipient) = ?
+                       AND (
+                         json_extract(m.params, '$.thread_id') IS NULL
+                         OR (
+                           json_extract(m.params, '$.thread_id') NOT IN (SELECT id FROM relay_conversations WHERE owner_id = ?)
+                           AND json_extract(m.params, '$.thread_id') NOT IN (SELECT id FROM relay_groups WHERE owner_id = ?)
+                         )
+                       )`,
+                  )
+                  .all(auth.userId, recipient, auth.userId, auth.userId)
+          ) as Array<{ id: string; params: string; result_output: string | null }>;
+
+          const detachedFileIds = new Set<string>();
+          const msgIds: string[] = [];
+          for (const row of msgRows) {
+            msgIds.push(row.id);
+            extractGatewayFileIds(row.params, detachedFileIds);
+            extractGatewayFileIds(row.result_output, detachedFileIds);
+          }
+
+          for (let i = 0; i < msgIds.length; i += 400) {
+            const chunk = msgIds.slice(i, i + 400);
+            const placeholders = chunk.map(() => "?").join(",");
+            const claimRows = db
+              .prepare(
+                `SELECT file_id FROM relay_file_claims WHERE owner_id = ? AND message_id IN (${placeholders})`,
+              )
+              .all(auth.userId, ...chunk) as Array<{ file_id: string }>;
+            for (const cr of claimRows) {
+              detachedFileIds.add(cr.file_id.toLowerCase());
+            }
+            const directFiles = db
+              .prepare(
+                `SELECT id FROM relay_files WHERE owner_id = ? AND message_id IN (${placeholders})`,
+              )
+              .all(auth.userId, ...chunk) as Array<{ id: string }>;
+            for (const df of directFiles) {
+              detachedFileIds.add(df.id.toLowerCase());
+            }
+          }
+
+          const candidates = new Set<string>(detachedFileIds);
+          const threadFiles = (
+            threadId
+              ? db
+                  .prepare(
+                    `SELECT id FROM relay_files
+                     WHERE owner_id = ? AND thread_id = ? AND (recipient IS NULL OR LOWER(recipient) = ?)`,
+                  )
+                  .all(auth.userId, threadId, recipient)
+              : db
+                  .prepare(
+                    `SELECT id FROM relay_files
+                     WHERE owner_id = ? AND LOWER(recipient) = ?
+                       AND (
+                         thread_id IS NULL
+                         OR (
+                           thread_id NOT IN (SELECT id FROM relay_conversations WHERE owner_id = ?)
+                           AND thread_id NOT IN (SELECT id FROM relay_groups WHERE owner_id = ?)
+                         )
+                       )`,
+                  )
+                  .all(auth.userId, recipient, auth.userId, auth.userId)
+          ) as Array<{ id: string }>;
+          for (const tf of threadFiles) {
+            candidates.add(tf.id.toLowerCase());
+          }
+
+          if (threadId) {
+            db.prepare(
+              `DELETE FROM relay_messages
+               WHERE owner_id = ? AND LOWER(recipient) = ? AND json_extract(params, '$.thread_id') = ?`,
+            ).run(auth.userId, recipient, threadId);
+
+            const convId = resolveConversationIdByThread(auth.userId, threadId);
+            if (convId) {
+              syncConversationFilesFromDb(auth.userId, convId);
+            }
+          } else {
+            db.prepare(
+              `DELETE FROM relay_messages
+               WHERE owner_id = ?
+                 AND LOWER(recipient) = ?
+                 AND (
+                   json_extract(params, '$.thread_id') IS NULL
+                   OR (
+                     json_extract(params, '$.thread_id') NOT IN (SELECT id FROM relay_conversations WHERE owner_id = ?)
+                     AND json_extract(params, '$.thread_id') NOT IN (SELECT id FROM relay_groups WHERE owner_id = ?)
+                   )
+                 )`,
+            ).run(auth.userId, recipient, auth.userId, auth.userId);
+          }
+
+          return gcUnreferencedOwnerFiles(auth.userId, candidates, {
+            protectRecentOwnerDrafts: true,
+            detachedFileIds,
+          });
+        })
+        .immediate();
+
+      unlinkGatewayDiskFiles(diskPaths);
       res.json({ ok: true });
     },
   );
@@ -689,6 +809,16 @@ export function mountOwnerApi(app: Express): void {
       const auth = getOwnerAuth(req);
       const verboseGroup = typeof req.body?.group_id === "string"
         ? findCinemaProjectByGroup(req.body.group_id, auth.userId) : null;
+      if (req.body?.owner_approve === true) {
+        const messageId = req.body.params?.reply_to?.message_id;
+        if (!verboseGroup || req.body.speaker || typeof messageId !== "string") {
+          res.status(400).json({ error: "invalid_resource_approval" });
+          return;
+        }
+        const ok = approveCinemaResource({ projectId: verboseGroup.project_id, ownerId: auth.userId, messageId });
+        res.status(ok ? 200 : 409).json(ok ? { ok } : { error: "resource_no_longer_approvable" });
+        return;
+      }
       if (verboseGroup) {
         appendProductionVerbose(verboseGroup.project_id, {
           ts: new Date().toISOString(), type: "group_submit_request",
@@ -1179,19 +1309,19 @@ export function mountOwnerApi(app: Express): void {
       const auth = getOwnerAuth(req);
       const rows = db
         .prepare(
-          `SELECT id, name, base_url, model, api_key, wire_api, system_prompt, created_at
+          `SELECT id, name, CASE WHEN modality = 'image' AND ? != 'admin' THEN '' ELSE base_url END AS base_url, model, CASE WHEN ? = 'admin' THEN api_key ELSE '' END AS api_key, wire_api, CASE WHEN modality = 'image' AND ? != 'admin' THEN '' ELSE system_prompt END AS system_prompt, modality, image_config_json, archived_at, created_at
            FROM relay_agents_openai
            WHERE owner_id = ?
            ORDER BY created_at ASC`,
         )
-        .all(auth.userId);
-      res.json({ data: rows });
+        .all(auth.role, auth.role, auth.role, auth.userId);
+      res.json({ data: (rows as Array<Record<string, unknown>>).map(row => { const { image_config_json, ...rest } = row; return { ...rest, image_config: image_config_json ? parseJsonValue(String(image_config_json), null) : null }; }) });
     },
   );
 
   app.post(
     "/api/openai-agents",
-    requireOwnerAuth,
+    requireAdminAuth,
     jsonParser,
     (req: Request, res: Response) => {
       const auth = getOwnerAuth(req);
@@ -1231,12 +1361,19 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
 
+      const modality = body.modality ?? "chat";
+      if (modality !== "chat" && modality !== "image") { res.status(400).json({ error: "invalid_modality" }); return; }
+      let imageConfig = null;
+      try {
+        if (modality === "image") { getImageEndpoints(baseUrl); imageConfig = parseImageConfig(body.image_config ?? {}); }
+        else if (body.image_config != null) { res.status(400).json({ error: "image_config_requires_image_agent" }); return; }
+      } catch { res.status(400).json({ error: "invalid_image_agent_config" }); return; }
       const id = randomUUID();
       const createdAt = new Date().toISOString();
       db.prepare(
         `INSERT INTO relay_agents_openai
-           (id, owner_id, name, base_url, model, api_key, wire_api, system_prompt, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, owner_id, name, base_url, model, api_key, wire_api, system_prompt, modality, image_config_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
         auth.userId,
@@ -1246,6 +1383,8 @@ export function mountOwnerApi(app: Express): void {
         apiKey,
         wireApiRaw,
         systemPrompt,
+        modality,
+        imageConfig ? JSON.stringify(imageConfig) : null,
         createdAt,
       );
 
@@ -1258,6 +1397,9 @@ export function mountOwnerApi(app: Express): void {
           api_key: apiKey,
           wire_api: wireApiRaw,
           system_prompt: systemPrompt,
+          modality,
+          image_config: imageConfig,
+          archived_at: null,
           created_at: createdAt,
         },
       });
@@ -1266,7 +1408,7 @@ export function mountOwnerApi(app: Express): void {
 
   app.patch(
     "/api/openai-agents/:id",
-    requireOwnerAuth,
+    requireAdminAuth,
     jsonParser,
     (req: Request, res: Response) => {
       const auth = getOwnerAuth(req);
@@ -1277,6 +1419,10 @@ export function mountOwnerApi(app: Express): void {
       }
 
       const body = (req.body ?? {}) as Record<string, unknown>;
+      const existing = db.prepare("SELECT modality, base_url, image_config_json FROM relay_agents_openai WHERE id = ? AND owner_id = ?").get(id, auth.userId) as { modality: string; base_url: string; image_config_json: string | null } | undefined;
+      if (!existing) { res.status(404).json({ error: "agent_not_found" }); return; }
+      // Modality is immutable so existing chat topology and history retain their meaning.
+      if (body.modality !== undefined && body.modality !== existing.modality) { res.status(400).json({ error: "agent_modality_immutable" }); return; }
       const sets: string[] = [];
       const values: unknown[] = [];
       let updatedName: string | null = null;
@@ -1341,6 +1487,12 @@ export function mountOwnerApi(app: Express): void {
         values.push(body.system_prompt);
       }
 
+      try {
+        if (existing.modality === "image") {
+          getImageEndpoints(typeof body.base_url === "string" ? body.base_url.trim() : existing.base_url);
+          if (body.image_config !== undefined) { sets.push("image_config_json = ?"); values.push(JSON.stringify(parseImageConfig(body.image_config))); }
+        } else if (body.image_config != null) { res.status(400).json({ error: "image_config_requires_image_agent" }); return; }
+      } catch { res.status(400).json({ error: "invalid_image_agent_config" }); return; }
       if (sets.length === 0) {
         res.json({ ok: true });
         return;
@@ -1401,7 +1553,7 @@ export function mountOwnerApi(app: Express): void {
       const rawRows = db
         .prepare(
           `SELECT id, conversation_id, role, agent_ref, agent_name, content,
-                  file_paths, reply_to, status, error, turn, claimed_at, created_at
+                  file_paths, reply_to, status, error, turn, claimed_at, execution_kind, image_job_id, created_at
            FROM relay_openai_messages
            WHERE conversation_id = ? AND owner_id = ?${beforeFilter.sql}
            ORDER BY created_at DESC, id DESC
@@ -1448,6 +1600,8 @@ export function mountOwnerApi(app: Express): void {
       }
 
       const body = (req.body ?? {}) as Record<string, unknown>;
+      if (body.image_job_id !== undefined || (body.execution_kind !== undefined && body.execution_kind !== "chat")) { res.status(403).json({ error: "image_message_server_owned" }); return; }
+      if (typeof body.agent_ref === "string" && db.prepare("SELECT id FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ? AND (modality = 'image' OR archived_at IS NOT NULL)").get(body.agent_ref.toLowerCase(), auth.userId)) { res.status(403).json({ error: "image_agent_requires_image_job" }); return; }
       const role = body.role;
       if (role !== "owner" && role !== "agent") {
         res.status(400).json({ error: "invalid_role" });
@@ -1530,12 +1684,22 @@ export function mountOwnerApi(app: Express): void {
       const created = db
         .prepare(
           `SELECT id, conversation_id, role, agent_ref, agent_name, content,
-                  file_paths, reply_to, status, error, turn, claimed_at, created_at
+                  file_paths, reply_to, status, error, turn, claimed_at, execution_kind, image_job_id, created_at
            FROM relay_openai_messages
            WHERE id = ?
            LIMIT 1`,
         )
         .get(id) as OpenAIMessageDbRow;
+
+      try {
+        linkGatewayFilesToConversation(auth.userId, convId, [
+          filePaths,
+          body.content,
+          replyToJson,
+        ]);
+      } catch {
+        // best-effort
+      }
 
       linkProductionExchange(convId, auth.userId, id, body.verbose_exchange_id);
       res.status(201).json({ data: mapOpenAIMessageRow(created) });
@@ -1554,6 +1718,8 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
 
+      const protectedMessage = db.prepare("SELECT id FROM relay_openai_messages WHERE id = ? AND owner_id = ? AND (execution_kind = 'image' OR image_job_id IS NOT NULL)").get(id, auth.userId);
+      if (protectedMessage) { res.status(403).json({ error: "image_message_server_owned" }); return; }
       const body = (req.body ?? {}) as Record<string, unknown>;
       const sets: string[] = [];
       const values: unknown[] = [];
@@ -1603,7 +1769,20 @@ export function mountOwnerApi(app: Express): void {
       }
       const message = db.prepare("SELECT conversation_id FROM relay_openai_messages WHERE id = ? AND owner_id = ?")
         .get(id, auth.userId) as { conversation_id: string } | undefined;
-      if (message) linkProductionExchange(message.conversation_id, auth.userId, id, body.verbose_exchange_id);
+      if (message) {
+        if (typeof body.content === "string") {
+          try {
+            linkGatewayFilesToConversation(
+              auth.userId,
+              message.conversation_id,
+              body.content,
+            );
+          } catch {
+            // best-effort
+          }
+        }
+        linkProductionExchange(message.conversation_id, auth.userId, id, body.verbose_exchange_id);
+      }
       res.json({ ok: true });
     },
   );
@@ -1625,7 +1804,7 @@ export function mountOwnerApi(app: Express): void {
         .prepare(
           `UPDATE relay_openai_messages
            SET claimed_at = ?
-           WHERE id = ? AND owner_id = ? AND status = 'pending'
+           WHERE id = ? AND owner_id = ? AND status = 'pending' AND execution_kind = 'chat' AND image_job_id IS NULL
              AND (claimed_at IS NULL OR claimed_at < ?)`,
         )
         .run(nowIso, id, auth.userId, staleBefore);
@@ -1740,30 +1919,9 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
 
-      const deleted = db.transaction(() => {
-        const convs = db
-          .prepare(
-            "SELECT group_id FROM relay_conversations WHERE project_id = ? AND owner_id = ? AND group_id IS NOT NULL",
-          )
-          .all(id, auth.userId) as Array<{ group_id: string | null }>;
+      const outcome = deleteRelayProjectAndGc(auth.userId, id);
 
-        const del = db
-          .prepare("DELETE FROM relay_projects WHERE id = ? AND owner_id = ?")
-          .run(id, auth.userId);
-        if (del.changes === 0) return false;
-
-        const delGroupStmt = db.prepare(
-          "DELETE FROM relay_groups WHERE id = ? AND owner_id = ?",
-        );
-        for (const c of convs) {
-          if (c.group_id) {
-            delGroupStmt.run(c.group_id, auth.userId);
-          }
-        }
-        return true;
-      })();
-
-      if (!deleted) {
+      if (!outcome.deleted) {
         res.status(404).json({ error: "project_not_found" });
         return;
       }
@@ -1833,10 +1991,14 @@ export function mountOwnerApi(app: Express): void {
           res.status(400).json({ error: "invalid_agents" });
           return;
         }
+        const registered = kind === "openai"
+          ? db.prepare("SELECT name FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ? AND archived_at IS NULL").get(ref, auth.userId)
+          : db.prepare("SELECT name FROM relay_muses WHERE LOWER(recipient) = ? AND owner_id = ?").get(ref, auth.userId);
+        if (!registered) { res.status(400).json({ error: "agent_not_found" }); return; }
         desired.push({
           agent_kind: kind as "muse" | "openai",
           agent_ref: ref,
-          agent_name: name,
+          agent_name: (registered as { name: string }).name,
         });
       }
 
@@ -1959,7 +2121,7 @@ export function mountOwnerApi(app: Express): void {
       const auth = getOwnerAuth(req);
       const rows = db
         .prepare(
-          `SELECT id, project_id, title, mode, group_id, participants, system_prompt, created_at,
+          `SELECT id, project_id, title, mode, group_id, participants, system_prompt, image_membership_revision, created_at,
                   EXISTS(
                     SELECT 1 FROM relay_cinema_managers m
                     WHERE m.group_id = relay_conversations.group_id
@@ -2056,6 +2218,15 @@ export function mountOwnerApi(app: Express): void {
         }
       }
 
+      for (const participant of participants) {
+        if (participant.kind !== "openai") continue;
+        const image = db.prepare("SELECT name, archived_at, modality FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ?").get(participant.ref.toLowerCase(), auth.userId) as { name: string; archived_at: string | null; modality: string } | undefined;
+        if (!image || image.archived_at) { res.status(400).json({ error: "agent_not_found" }); return; }
+        if (image.modality === "image") {
+          if (!db.prepare("SELECT 1 FROM relay_project_agents WHERE project_id = ? AND owner_id = ? AND agent_kind = 'openai' AND LOWER(agent_ref) = ?").get(projectId, auth.userId, participant.ref.toLowerCase())) { res.status(403).json({ error: "image_agent_not_in_project" }); return; }
+          participant.name = image.name;
+        }
+      }
       const id = randomUUID();
       const createdAt = new Date().toISOString();
       db.prepare(
@@ -2082,6 +2253,7 @@ export function mountOwnerApi(app: Express): void {
           group_id: groupId,
           participants,
           system_prompt: null,
+          image_membership_revision: 0,
           created_at: createdAt,
         },
       });
@@ -2137,57 +2309,21 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
 
-      const outcome = db.transaction(() => {
-        const conv = db
-          .prepare(
-            "SELECT id, group_id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
-          )
-          .get(id, auth.userId) as
-          | { id: string; group_id: string | null }
-          | undefined;
-        if (!conv) return { deleted: false as const, managerProjectId: null as string | null };
-
-        const mgr = db
-          .prepare(
-            "SELECT project_id FROM relay_cinema_managers WHERE conversation_id = ? AND owner_id = ? LIMIT 1",
-          )
-          .get(id, auth.userId) as { project_id: string } | undefined;
-
-        db.prepare(
-          "DELETE FROM relay_conversations WHERE id = ? AND owner_id = ?",
-        ).run(id, auth.userId);
-
-        if (conv.group_id) {
-          db.prepare(
-            "DELETE FROM relay_groups WHERE id = ? AND owner_id = ?",
-          ).run(conv.group_id, auth.userId);
-          db.prepare(
-            "DELETE FROM relay_messages WHERE owner_id = ? AND json_extract(params, '$.thread_id') = ?",
-          ).run(auth.userId, conv.group_id);
-        }
-        db.prepare(
-          "DELETE FROM relay_messages WHERE owner_id = ? AND json_extract(params, '$.thread_id') = ?",
-        ).run(auth.userId, id);
-
-        return { deleted: true as const, managerProjectId: mgr?.project_id ?? null };
-      })();
+      const outcome = deleteConversationAndGc(auth.userId, id);
 
       if (!outcome.deleted) {
         res.status(404).json({ error: "conversation_not_found" });
         return;
       }
-      if (outcome.managerProjectId) {
-        cancelProjectWaiters(outcome.managerProjectId);
-      }
       res.json({ ok: true });
     },
   );
 
-  app.get("/api/settings/runtime", requireOwnerAuth, (_req: Request, res: Response) => {
+  app.get("/api/settings/runtime", requireAdminAuth, (_req: Request, res: Response) => {
     res.json({ data: getAllRuntimeSettingsWithMeta() });
   });
 
-  app.patch("/api/settings/runtime", requireOwnerAuth, jsonParser, (req: Request, res: Response) => {
+  app.patch("/api/settings/runtime", requireAdminAuth, jsonParser, (req: Request, res: Response) => {
     const body = req.body;
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       res.status(400).json({ error: "invalid_request_body" });
@@ -2202,7 +2338,7 @@ export function mountOwnerApi(app: Express): void {
     }
   });
 
-  app.post("/api/settings/runtime/reset", requireOwnerAuth, (_req: Request, res: Response) => {
+  app.post("/api/settings/runtime/reset", requireAdminAuth, (_req: Request, res: Response) => {
     res.json({ data: resetRuntimeSettings() });
   });
 }

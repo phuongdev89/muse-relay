@@ -10,6 +10,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from "react";
 import {
+  approveCinemaResource,
   cancelAllToolProjectJobs,
   controlCinemaManager,
   fetchToolProjectJobs,
@@ -51,6 +52,7 @@ import {
   ChevronLeftIcon,
   DownloadIcon,
   EditIcon,
+  EyeIcon,
   FileTextIcon,
   ImageIcon,
   LayersIcon,
@@ -63,8 +65,9 @@ import {
   WandIcon,
   XIcon,
 } from "../common/Icons";
-import { Modal, toast } from "../common/ui";
+import { Modal, copyText, toast } from "../common/ui";
 import { ProjectDoneButton } from "../studio/ProjectDoneButton";
+import { CanvasImageUploadButton } from "../studio/CanvasImageUploadButton";
 import "./CinemaFlowCanvas.css";
 
 const CARD_WIDTH = 320;
@@ -104,6 +107,71 @@ const WONDER_MINIS_KNOWLEDGE = {
       "Strict causal dependency: Hook S01 starts the story arc. Each subsequent scene S(n) naturally develops and builds upon the preceding scene S(n-1) to ensure flawless visual continuity across the entire production.",
   },
 };
+
+const SAMPLE_STORYBOARD_DATA = {
+  topic: "Golden artisan pancakes, culinary perfection",
+  category: "creative",
+  sceneCount: 3,
+  assets: [
+    {
+      id: "asset_0",
+      nameVi: "Đĩa bánh pancake vàng ruộm",
+      kind: "product",
+      usesCharacterRef: false,
+      prompt:
+        "9:16 vertical studio culinary hero shot of a tall stack of golden fluffy artisan pancakes on a modern matte ceramic plate with melting butter pat, warm soft daylight, clean tabletop. No people in frame, no hands, no silhouette or reflection.\nNegative: subtitles, captions, on-screen text, typography, watermark, logo, split screen",
+    },
+  ],
+  scenes: [
+    {
+      id: "S01",
+      nameVi: "Gourmet pancake mở màn",
+      role: "hook",
+      durationSeconds: 5,
+      startPrompt:
+        "A masterfully prepared stack of golden fluffy pancakes on a modern ceramic plate, glistening butter melting on top, gourmet kitchen lighting",
+      endPrompt:
+        "Warm amber maple syrup drizzled lavishly over the stack, gentle steam rising gracefully into the air",
+      videoPrompt:
+        "Rich golden maple syrup cascades down over the warm fluffy pancake stack in slow motion, studio culinary lighting, smooth locked-off camera shot",
+    },
+    {
+      id: "S02",
+      nameVi: "Rót bột bánh vào chảo nóng",
+      role: "setup",
+      durationSeconds: 6,
+      startPrompt:
+        "Shimmering melted butter in a heavy-bottomed gourmet skillet, a stainless steel ladle pouring smooth creamy batter",
+      endPrompt:
+        "Three perfectly round golden pancakes cooking in the skillet, aerated bubbles forming across the surface",
+      videoPrompt:
+        "Smooth creamy batter streams down from ladle forming golden circular discs in sizzling pan, delicate steam rising, locked professional shot",
+    },
+    {
+      id: "S03",
+      nameVi: "Lật bánh vàng ruộm và thưởng thức",
+      role: "reward",
+      durationSeconds: 6,
+      startPrompt:
+        "A chef spatula sliding smoothly under the first pancake, golden-brown caramelized base revealed",
+      endPrompt:
+        "The plated stack garnished with fresh organic berries, a fork cutting an appetizing tender bite, ultimate culinary reward",
+      videoPrompt:
+        "Chef spatula flips pancake with effortless fluid flick showing golden toasted crust, slow motion plating with berries and syrup, cinematic quality",
+    },
+  ],
+  imageEdges: [
+    { from: "asset_0", to: "start_0" },
+    { from: "start_0", to: "end_0" },
+    { from: "start_1", to: "end_1" },
+    { from: "asset_0", to: "end_2" },
+    { from: "start_2", to: "end_2" },
+  ],
+  dependencyExplanation:
+    "Asset hero đĩa pancake dùng chung cho cảnh mở màn S01 và kết quả S03; S02 dựng độc lập giúp chạy song song.",
+};
+
+const SAMPLE_STORYBOARD_JSON = JSON.stringify(SAMPLE_STORYBOARD_DATA, null, 2);
 
 function clampDuration(raw: unknown, fallback = 8): number {
   const num = typeof raw === "number" && Number.isFinite(raw) ? Math.round(raw) : fallback;
@@ -1272,6 +1340,222 @@ function triggerJsonDownload(data: unknown, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
+function normalizeImportedEdgeEndpoint(
+  raw: unknown,
+  assetIdMap?: Map<string, string>,
+): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (assetIdMap) {
+    const mapped = assetIdMap.get(trimmed) ?? assetIdMap.get(trimmed.toLowerCase());
+    if (mapped) return mapped;
+  }
+  const match = /^(asset|start|end)_(\d+)$/i.exec(trimmed);
+  if (match) {
+    return `${match[1]!.toLowerCase()}_${match[2]!}`;
+  }
+  return trimmed;
+}
+
+function parseImportedStoryboardJson(
+  rawText: string,
+  fallbackTopic: string,
+  defaultVideoDuration: number,
+): { topic: string; storyboard: CinemaFlowStoryboard } {
+  let cleaned = rawText.trim();
+  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(cleaned);
+  if (fenceMatch?.[1] !== undefined) {
+    cleaned = fenceMatch[1].trim();
+  }
+  const parsed = JSON.parse(cleaned) as unknown;
+  const obj =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  const sbObj =
+    obj?.storyboard && typeof obj.storyboard === "object" && !Array.isArray(obj.storyboard)
+      ? (obj.storyboard as Record<string, unknown>)
+      : null;
+
+  let rawScenes: unknown[] = [];
+  if (Array.isArray(parsed)) {
+    rawScenes = parsed;
+  } else if (obj && Array.isArray(obj.scenes)) {
+    rawScenes = obj.scenes;
+  } else if (sbObj && Array.isArray(sbObj.scenes)) {
+    rawScenes = sbObj.scenes;
+  }
+  if (rawScenes.length === 0) {
+    throw new Error("No valid scenes array found in JSON.");
+  }
+
+  const nextTopic =
+    obj && typeof obj.topic === "string" && obj.topic.trim()
+      ? obj.topic.trim()
+      : sbObj && typeof sbObj.topic === "string" && sbObj.topic.trim()
+        ? sbObj.topic.trim()
+        : fallbackTopic;
+
+  const rawAssets =
+    obj && Array.isArray(obj.assets)
+      ? obj.assets
+      : sbObj && Array.isArray(sbObj.assets)
+        ? sbObj.assets
+        : undefined;
+  const assetIdMap = new Map<string, string>();
+  const assets: CinemaFlowAssetPlan[] | undefined = rawAssets
+    ? rawAssets
+        .filter(
+          (entry): entry is Record<string, unknown> =>
+            Boolean(entry && typeof entry === "object" && !Array.isArray(entry)),
+        )
+        .map((entry, idx) => {
+          const normalizedId = `asset_${idx}`;
+          if (typeof entry.id === "string" && entry.id.trim()) {
+            const rawId = entry.id.trim();
+            assetIdMap.set(rawId, normalizedId);
+            assetIdMap.set(rawId.toLowerCase(), normalizedId);
+          }
+          return {
+            id: normalizedId,
+            nameVi:
+              typeof entry.nameVi === "string" && entry.nameVi.trim()
+                ? entry.nameVi.trim()
+                : typeof entry.name === "string" && entry.name.trim()
+                  ? entry.name.trim()
+                  : `Tài sản ${idx + 1}`,
+            kind: normalizeAssetKind(entry.kind),
+            prompt: typeof entry.prompt === "string" ? entry.prompt : "",
+            ...(typeof entry.usesCharacterRef === "boolean"
+              ? { usesCharacterRef: entry.usesCharacterRef }
+              : {}),
+          };
+        })
+    : undefined;
+
+  const plans: CinemaFlowScenePlan[] = rawScenes.map((rawItem, idx) => {
+    const outer =
+      rawItem && typeof rawItem === "object" && !Array.isArray(rawItem)
+        ? (rawItem as Record<string, unknown>)
+        : {};
+    const item =
+      outer.plan && typeof outer.plan === "object" && !Array.isArray(outer.plan)
+        ? (outer.plan as Record<string, unknown>)
+        : outer;
+    const outerStart =
+      outer.startFrame && typeof outer.startFrame === "object" && !Array.isArray(outer.startFrame)
+        ? (outer.startFrame as Record<string, unknown>)
+        : null;
+    const outerEnd =
+      outer.endFrame && typeof outer.endFrame === "object" && !Array.isArray(outer.endFrame)
+        ? (outer.endFrame as Record<string, unknown>)
+        : null;
+    const outerVid =
+      outer.video && typeof outer.video === "object" && !Array.isArray(outer.video)
+        ? (outer.video as Record<string, unknown>)
+        : null;
+
+    const startP = String(
+      item.startPrompt ??
+        item.start_prompt ??
+        item.imagePromptStart ??
+        outerStart?.prompt ??
+        item.prompt ??
+        "",
+    );
+    const endP = String(
+      item.endPrompt ??
+        item.end_prompt ??
+        item.imagePromptEnd ??
+        outerEnd?.prompt ??
+        startP,
+    );
+    const vidP = String(
+      item.videoPrompt ??
+        item.video_prompt ??
+        item.video ??
+        outerVid?.customVideoPrompt ??
+        item.prompt ??
+        "",
+    );
+    return {
+      id:
+        typeof item.id === "string" && item.id.trim()
+          ? item.id.trim()
+          : `S${String(idx + 1).padStart(2, "0")}`,
+      nameVi:
+        typeof item.nameVi === "string" && item.nameVi.trim()
+          ? item.nameVi.trim()
+          : typeof item.title === "string" && item.title.trim()
+            ? item.title.trim()
+            : `Cảnh ${idx + 1}`,
+      role: sanitizeRole(item.role, idx, rawScenes.length),
+      durationSeconds: clampDuration(
+        item.durationSeconds ?? item.duration,
+        defaultVideoDuration,
+      ),
+      editorialTrimNotes:
+        typeof item.editorialTrimNotes === "string" ? item.editorialTrimNotes : "",
+      startPrompt: startP,
+      endPrompt: endP,
+      videoPrompt: vidP,
+      scaleAnchorDesc:
+        typeof item.scaleAnchorDesc === "string" ? item.scaleAnchorDesc : "",
+      stateChange: typeof item.stateChange === "string" ? item.stateChange : "",
+    };
+  });
+
+  const rawImageEdges =
+    obj && Array.isArray(obj.imageEdges)
+      ? obj.imageEdges
+      : sbObj && Array.isArray(sbObj.imageEdges)
+        ? sbObj.imageEdges
+        : undefined;
+  const imageEdges: CinemaFlowEdge[] | undefined = rawImageEdges
+    ? rawImageEdges
+        .filter(
+          (entry): entry is Record<string, unknown> =>
+            Boolean(entry && typeof entry === "object" && !Array.isArray(entry)),
+        )
+        .map((entry, idx) => {
+          const from = normalizeImportedEdgeEndpoint(entry.from, assetIdMap);
+          const to = normalizeImportedEdgeEndpoint(entry.to);
+          const id =
+            typeof entry.id === "string" && entry.id.trim()
+              ? entry.id.trim()
+              : `e_${idx}_${from}_${to}`;
+          return { id, from, to };
+        })
+    : undefined;
+
+  const category =
+    typeof obj?.category === "string" && obj.category.trim()
+      ? obj.category.trim()
+      : typeof sbObj?.category === "string" && sbObj.category.trim()
+        ? sbObj.category.trim()
+        : "creative";
+  const dependencyExplanation =
+    typeof obj?.dependencyExplanation === "string" && obj.dependencyExplanation.trim()
+      ? obj.dependencyExplanation.trim()
+      : typeof sbObj?.dependencyExplanation === "string" && sbObj.dependencyExplanation.trim()
+        ? sbObj.dependencyExplanation.trim()
+        : "Imported from JSON";
+
+  return {
+    topic: nextTopic,
+    storyboard: {
+      topic: nextTopic,
+      category,
+      totalDurationSeconds: plans.reduce((acc, p) => acc + p.durationSeconds, 0),
+      ...(assets !== undefined ? { assets } : {}),
+      scenes: plans,
+      ...(imageEdges !== undefined ? { imageEdges } : {}),
+      dependencyExplanation,
+    },
+  };
+}
+
 async function downloadGatewayFile(path: string, filename: string): Promise<void> {
   const res = await getResourceTempLink(path);
   if (!res.link) {
@@ -1565,12 +1849,17 @@ export function CinemaFlowLlmCanvas(props: {
   } | null>(null);
 
   const [showKnowledgeModal, setShowKnowledgeModal] = useState(false);
+  const [showSampleModal, setShowSampleModal] = useState(false);
+  const [copiedSample, setCopiedSample] = useState(false);
   const [previewMedia, setPreviewMedia] = useState<{
     file_path: string;
     type: "image" | "video";
     title: string;
     museName?: string;
   } | null>(null);
+  const uploadNodeInput = useRef<HTMLInputElement>(null);
+  const uploadNodeTarget = useRef<string | null>(null);
+  const [approvingNode, setApprovingNode] = useState<string | null>(null);
   const [candidateModal, setCandidateModal] = useState<
     | {
         kind: "frame";
@@ -1595,6 +1884,7 @@ export function CinemaFlowLlmCanvas(props: {
   >(null);
 
   const charFileInputRef = useRef<HTMLInputElement | null>(null);
+  const jsonImportInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (hydratedProjectIdRef.current === project.id) return;
@@ -1606,6 +1896,10 @@ export function CinemaFlowLlmCanvas(props: {
     processedTerminalJobIdsRef.current.clear();
     setFrameTotalMap({});
     setVideoTotalMap({});
+    setPlanningError(null);
+    setJsonStatus(null);
+    setShowSampleModal(false);
+    setCopiedSample(false);
     const next = hydrateState(project.state);
     const nextTimeout = next.managerTimeoutSeconds ?? DEFAULT_MANAGER_TIMEOUT_SECONDS;
     setTopicInput(next.topicInput);
@@ -2469,6 +2763,51 @@ export function CinemaFlowLlmCanvas(props: {
     );
   };
 
+  const handleImportJsonFile = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || managerRunning || isPlanning) return;
+    const targetProjectId = project.id;
+    const reader = new FileReader();
+    reader.onload = () => {
+      void (async () => {
+        try {
+          const { topic: nextTopic, storyboard: importedStoryboard } = parseImportedStoryboardJson(
+            String(reader.result ?? ""),
+            topicInput || project.name,
+            defaultVideoDuration,
+          );
+          if (
+            !isMountedRef.current ||
+            activeProjectIdRef.current !== targetProjectId ||
+            managerRunningRef.current
+          ) {
+            return;
+          }
+          setTopicInput(nextTopic);
+          setSceneCount(
+            clampSceneCount(importedStoryboard.scenes.length, importedStoryboard.scenes.length),
+          );
+          setPlanningError(null);
+          await applyStoryboardPlans(importedStoryboard);
+          if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+          const assetCount = importedStoryboard.assets?.length ?? 0;
+          setJsonStatus({
+            type: "ok",
+            text: `Imported ${importedStoryboard.scenes.length} scenes${assetCount > 0 ? `, ${assetCount} assets` : ""}.`,
+          });
+        } catch (err) {
+          if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+          setJsonStatus({
+            type: "err",
+            text: err instanceof Error ? err.message : "Invalid JSON",
+          });
+        }
+      })();
+    };
+    reader.readAsText(file);
+  };
+
   const handleExportJson = () => {
     if (scenes.length === 0) {
       setJsonStatus({ type: "err", text: "No scenes to export yet." });
@@ -3023,6 +3362,59 @@ export function CinemaFlowLlmCanvas(props: {
     [getPortWorldPos, scenes, videoEdges],
   );
 
+  async function approveNodeResource(targetKey: string, file: File | string) {
+    const targetProject = project.id;
+    setApprovingNode(targetKey);
+    try {
+      let path: string;
+      if (typeof file === "string") {
+        path = file;
+      } else {
+        const upload = await uploadGatewayFile({ recipient: "owner", threadId: targetProject, file });
+        if (!isMountedRef.current || activeProjectIdRef.current !== targetProject) return;
+        if (upload.error || !upload.file_path) {
+          toast(t("common.errorPrefix", { err: upload.error || t("api.failed") }));
+          return;
+        }
+        path = upload.file_path;
+      }
+      const result = await approveCinemaResource(targetProject, targetKey, path, typeof file !== "string");
+      if (!isMountedRef.current || activeProjectIdRef.current !== targetProject) return;
+      if (result.error) {
+        toast(t("common.errorPrefix", { err: result.error }));
+        return;
+      }
+      setCandidateModal(null);
+      const { project: fresh } = await getToolProject(targetProject);
+      if (!fresh || !isMountedRef.current || activeProjectIdRef.current !== targetProject) return;
+      if ((fresh.state_revision ?? 0) < (stateRevisionRef.current ?? 0)) return;
+      applyServerProjectSnapshot(fresh);
+      setManager(fresh.manager);
+      window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
+    } finally {
+      setApprovingNode(null);
+    }
+  }
+
+  function renderNodeUpload(targetKey: string) {
+    return (
+      <CanvasImageUploadButton
+        busy={approvingNode === targetKey}
+        disabled={approvingNode !== null}
+        onClick={() => {
+          uploadNodeTarget.current = targetKey;
+          uploadNodeInput.current?.click();
+        }}
+      />
+    );
+  }
+
+  const candidateTarget = candidateModal
+    ? candidateModal.kind === "asset"
+      ? `asset_${candidateModal.assetIndex}`
+      : `${candidateModal.sceneIndex}:${candidateModal.kind === "video" ? "video" : candidateModal.frameType === "start" ? "startFrame" : "endFrame"}`
+    : null;
+
   const totalDurationSeconds = useMemo(
     () => scenes.reduce((acc, s) => acc + s.plan.durationSeconds, 0),
     [scenes],
@@ -3030,6 +3422,16 @@ export function CinemaFlowLlmCanvas(props: {
 
   return (
     <div className="cf-shell">
+      <input ref={uploadNodeInput} type="file" accept="image/png,image/jpeg,image/webp"
+        className="cf-hidden-input"
+        onChange={event => {
+          const file = event.currentTarget.files?.[0];
+          const targetKey = uploadNodeTarget.current;
+          event.currentTarget.value = "";
+          uploadNodeTarget.current = null;
+          if (file && targetKey) void approveNodeResource(targetKey, file);
+        }}
+      />
       <input
         ref={charFileInputRef}
         type="file"
@@ -3037,6 +3439,13 @@ export function CinemaFlowLlmCanvas(props: {
         multiple
         className="cf-hidden-input"
         onChange={handleCharacterFiles}
+      />
+      <input
+        ref={jsonImportInputRef}
+        type="file"
+        accept="application/json,.json"
+        className="cf-hidden-input"
+        onChange={handleImportJsonFile}
       />
 
       {/* Top Canvas Header */}
@@ -3704,11 +4113,28 @@ export function CinemaFlowLlmCanvas(props: {
                 <div className="cf-row-actions">
                   <button
                     type="button"
-                    className="btn-ghost btn-sm cf-full-btn"
+                    className="btn-ghost btn-sm cf-flex-1"
+                    disabled={managerRunning || isPlanning}
+                    onClick={() => jsonImportInputRef.current?.click()}
+                  >
+                    <UploadIcon size={12} />
+                    <span>{t("cf.importJson")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm cf-flex-1"
                     onClick={handleExportJson}
                   >
                     <DownloadIcon size={12} />
                     <span>{t("cf.exportJson")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-sm"
+                    onClick={() => setShowSampleModal(true)}
+                  >
+                    <EyeIcon size={12} />
+                    <span>{t("cf.sampleJson")}</span>
                   </button>
                 </div>
 
@@ -3821,6 +4247,7 @@ export function CinemaFlowLlmCanvas(props: {
                 </div>
 
                 <div className="cf-node-body nodrag">
+                  {renderNodeUpload(`asset_${idx}`)}
                   {asset.usesCharacterRef && (
                     <div className="cf-dep-bar cf-dep-bar-char">
                       <span>{t("cf.assetUsesCharRef")}</span>
@@ -4030,6 +4457,7 @@ export function CinemaFlowLlmCanvas(props: {
                   </div>
 
                   <div className="cf-node-body nodrag">
+                    {renderNodeUpload(`${idx}:${frameType === "start" ? "startFrame" : "endFrame"}`)}
                     <div className="cf-dep-bar" title={status.predecessorLabel}>
                       <span>{t("cf.dependsOn")}</span>
                       <strong>{status.predecessorLabel}</strong>
@@ -4470,8 +4898,14 @@ export function CinemaFlowLlmCanvas(props: {
               />
             )}
           </div>
-          <p className="lead">{t("cf.llmCandidateModalNote")}</p>
           <div className="actions">
+            {candidateTarget && (
+              <button type="button" className="btn" disabled={approvingNode !== null}
+                onClick={() => void approveNodeResource(candidateTarget, candidateModal.candidate.file_path)}>
+                <CheckIcon size={14} />
+                <span>{lang === "vi" ? "Duyệt tài nguyên" : "Approve resource"}</span>
+              </button>
+            )}
             <button
               type="button"
               className="btn"
@@ -4555,6 +4989,44 @@ export function CinemaFlowLlmCanvas(props: {
           </div>
           <div className="actions">
             <button type="button" className="btn" onClick={() => setShowKnowledgeModal(false)}>
+              {t("common.close")}
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {/* JSON Sample Modal */}
+      {showSampleModal && (
+        <Modal open wide onClose={() => setShowSampleModal(false)} labelledBy="cf-sample-title">
+          <h2 id="cf-sample-title">{t("cf.sampleModalTitle")}</h2>
+          <p className="lead">{t("cf.sampleModalDesc")}</p>
+          <pre className="cf-sample-pre">{SAMPLE_STORYBOARD_JSON}</pre>
+          <div className="actions">
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => {
+                void copyText(SAMPLE_STORYBOARD_JSON).then((ok) => {
+                  if (ok) {
+                    setCopiedSample(true);
+                    window.setTimeout(() => setCopiedSample(false), 1800);
+                  }
+                });
+              }}
+            >
+              <span>{copiedSample ? t("common.copied") : t("cf.copySampleBtn")}</span>
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() =>
+                triggerJsonDownload(SAMPLE_STORYBOARD_DATA, "storyboard_sample_prompts.json")
+              }
+            >
+              <DownloadIcon size={14} />
+              <span>{t("cf.downloadSampleBtn")}</span>
+            </button>
+            <button type="button" className="btn-ghost" onClick={() => setShowSampleModal(false)}>
               {t("common.close")}
             </button>
           </div>

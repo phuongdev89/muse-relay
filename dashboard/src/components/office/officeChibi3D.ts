@@ -1901,7 +1901,7 @@ function buildWaterCupProp(): THREE.Group {
   return g;
 }
 
-function buildPortfolioDocMesh(accentHex: string): THREE.Mesh {
+export function buildPortfolioDocMesh(accentHex: string): THREE.Mesh {
   const geos = getGeos();
   const mats = getStaticMats();
   const folderHex = tailorColor(accentHex, "#1e293b", 0.55);

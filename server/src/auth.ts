@@ -9,18 +9,25 @@ import express, {
   type Express,
   type NextFunction,
   type Request,
+  type RequestHandler,
   type Response,
 } from "express";
 import { db } from "./db.js";
 import { env } from "./env.js";
 
 export interface OwnerAuthContext {
+  /** Workspace owner used by existing dashboard data handlers. */
   userId: string;
+  /** The account that authenticated; used for credentials and authorization. */
+  actorId: string;
+  role: DashboardRole;
   email: string;
   displayName: string;
   /** Session token alias kept temporarily until Phase 3 removes legacy callers. */
   jwt: string;
 }
+
+export type DashboardRole = "admin" | "user";
 
 declare global {
   namespace Express {
@@ -47,6 +54,11 @@ interface OwnerUserRow {
   email: string;
   password_hash: string;
   display_name: string;
+  role: DashboardRole;
+  disabled: number;
+  workspace_owner_id: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 interface SessionLookupRow {
@@ -55,6 +67,9 @@ interface SessionLookupRow {
   user_id: string;
   email: string;
   display_name: string;
+  role: DashboardRole;
+  disabled: number;
+  workspace_owner_id: string | null;
 }
 
 const loginFailuresByIp = new Map<string, LoginFailureRecord>();
@@ -325,7 +340,7 @@ export function isAuthConfigured(): boolean {
 /**
  * Verifies the local owner session (from `Authorization: Bearer` or `mr_session`
  * cookie), enforces CSRF protection on cookie-authenticated mutations and the
- * optional `RELAY_OWNER_ID` allowlist, and attaches `req.auth`.
+ * optional `RELAY_OWNER_ID` workspace allowlist, and attaches `req.auth`.
  */
 export function requireOwnerAuth(
   req: Request,
@@ -346,14 +361,15 @@ export function requireOwnerAuth(
   const tokenHash = sha256Hex(extracted.token);
   const row = db
     .prepare(
-      `SELECT s.id AS session_id, s.expires_at, u.id AS user_id, u.email, u.display_name
+      `SELECT s.id AS session_id, s.expires_at, u.id AS user_id, u.email, u.display_name,
+              u.role, u.disabled, u.workspace_owner_id
        FROM owner_sessions s
        JOIN owner_users u ON u.id = s.user_id
        WHERE s.token_hash = ?`,
     )
     .get(tokenHash) as SessionLookupRow | undefined;
 
-  if (!row) {
+  if (!row || row.disabled || (row.role !== "admin" && row.role !== "user")) {
     res.status(401).json({ error: "unauthorized" });
     return;
   }
@@ -365,9 +381,10 @@ export function requireOwnerAuth(
     return;
   }
 
+  const workspaceOwnerId = row.workspace_owner_id ?? row.user_id;
   if (
     env.relayOwnerId &&
-    row.user_id.toLowerCase() !== env.relayOwnerId.toLowerCase()
+    workspaceOwnerId.toLowerCase() !== env.relayOwnerId.toLowerCase()
   ) {
     res.status(403).json({ error: "forbidden" });
     return;
@@ -375,12 +392,25 @@ export function requireOwnerAuth(
 
   touchSessionLastSeen(row.session_id);
   req.auth = {
-    userId: row.user_id,
+    userId: workspaceOwnerId,
+    actorId: row.user_id,
+    role: row.role,
     email: row.email,
     displayName: row.display_name,
     jwt: extracted.token,
   };
   next();
+}
+
+/** Authorizes Mission Control and account administration on the server. */
+export function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
+  requireOwnerAuth(req, res, () => {
+    if (req.auth?.role !== "admin") {
+      res.status(403).json({ error: "admin_required" });
+      return;
+    }
+    next();
+  });
 }
 
 /** Returns the verified owner context attached by `requireOwnerAuth`. */
@@ -425,7 +455,7 @@ export function mountAuth(app: Express): void {
 
       const user = db
         .prepare(
-          "SELECT id, email, password_hash, display_name FROM owner_users WHERE email = ?",
+          "SELECT * FROM owner_users WHERE email = ?",
         )
         .get(email) as OwnerUserRow | undefined;
 
@@ -433,7 +463,13 @@ export function mountAuth(app: Express): void {
         ? await verifyPassword(password, user.password_hash)
         : false;
 
-      if (!user || !passwordOk) {
+      // Re-read after password hashing: account access may have been revoked
+      // while scrypt yielded to another request.
+      const currentUser = user ? db.prepare("SELECT * FROM owner_users WHERE id = ?")
+        .get(user.id) as OwnerUserRow | undefined : undefined;
+      if (!user || !passwordOk || !currentUser || currentUser.disabled ||
+          currentUser.password_hash !== user.password_hash ||
+          (currentUser.role !== "admin" && currentUser.role !== "user")) {
         recordLoginFailure(clientIp);
         res.status(401).json({ error: "invalid_credentials" });
         return;
@@ -441,7 +477,7 @@ export function mountAuth(app: Express): void {
 
       if (
         env.relayOwnerId &&
-        user.id.toLowerCase() !== env.relayOwnerId.toLowerCase()
+        (currentUser.workspace_owner_id ?? currentUser.id).toLowerCase() !== env.relayOwnerId.toLowerCase()
       ) {
         res.status(403).json({ error: "forbidden" });
         return;
@@ -468,8 +504,10 @@ export function mountAuth(app: Express): void {
         token: rawToken,
         user: {
           id: user.id,
-          email: user.email,
-          displayName: user.display_name,
+          email: currentUser.email,
+          displayName: currentUser.display_name,
+          role: currentUser.role,
+          workspaceOwnerId: currentUser.workspace_owner_id ?? currentUser.id,
         },
       });
     },
@@ -498,9 +536,11 @@ export function mountAuth(app: Express): void {
     res.setHeader("Cache-Control", "no-store");
     res.json({
       user: {
-        id: auth.userId,
+        id: auth.actorId,
         email: auth.email,
         displayName: auth.displayName,
+        role: auth.role,
+        workspaceOwnerId: auth.userId,
       },
     });
   });
@@ -531,7 +571,7 @@ export function mountAuth(app: Express): void {
 
       const user = db
         .prepare("SELECT password_hash FROM owner_users WHERE id = ?")
-        .get(auth.userId) as { password_hash: string } | undefined;
+        .get(auth.actorId) as { password_hash: string } | undefined;
 
       if (!user || !(await verifyPassword(currentPassword, user.password_hash))) {
         res.status(401).json({ error: "invalid_current_password" });
@@ -542,16 +582,222 @@ export function mountAuth(app: Express): void {
       const nowIso = new Date().toISOString();
       const currentTokenHash = sha256Hex(auth.jwt);
 
-      db.transaction(() => {
+      const changed = db.transaction(() => {
+        // A concurrent administrator reset, logout, or account revocation must
+        // win over a password change that was already hashing in the background.
+        const current = db.prepare(
+          `SELECT u.password_hash FROM owner_users u
+           JOIN owner_sessions s ON s.user_id = u.id
+           WHERE u.id = ? AND u.disabled = 0 AND s.token_hash = ? AND s.expires_at > ?`,
+        ).get(auth.actorId, currentTokenHash, new Date().toISOString()) as
+          { password_hash: string } | undefined;
+        if (!current || current.password_hash !== user.password_hash) return false;
         db.prepare(
           "UPDATE owner_users SET password_hash = ?, updated_at = ? WHERE id = ?",
-        ).run(newHash, nowIso, auth.userId);
+        ).run(newHash, nowIso, auth.actorId);
         db.prepare(
           "DELETE FROM owner_sessions WHERE user_id = ? AND token_hash != ?",
-        ).run(auth.userId, currentTokenHash);
+        ).run(auth.actorId, currentTokenHash);
+        return true;
       })();
+
+      if (!changed) {
+        res.status(401).json({ error: "unauthorized" });
+        return;
+      }
 
       res.json({ ok: true });
     },
   );
+
+  mountUserAdministration(app, authJsonParser);
+}
+
+function dashboardUser(user: OwnerUserRow): Record<string, unknown> {
+  return {
+    id: user.id,
+    email: user.email,
+    displayName: user.display_name,
+    role: user.role,
+    disabled: Boolean(user.disabled),
+    createdAt: user.created_at,
+    updatedAt: user.updated_at,
+  };
+}
+
+class UserAdministrationError extends Error {
+  constructor(readonly status: number, code: string) {
+    super(code);
+  }
+}
+
+function rejectUserAdministration(status: number, code: string): never {
+  throw new UserAdministrationError(status, code);
+}
+
+function userAdministrationHandler(
+  handler: (req: Request, res: Response) => void | Promise<void>,
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve().then(() => handler(req, res)).catch((err: unknown) => {
+      if (err instanceof UserAdministrationError) {
+        res.status(err.status).json({ error: err.message });
+      } else {
+        next(err);
+      }
+    });
+  };
+}
+
+function userBody(req: Request): Record<string, unknown> {
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    rejectUserAdministration(400, "invalid_body");
+  }
+  return req.body as Record<string, unknown>;
+}
+
+function validateUserPassword(value: unknown): string {
+  if (typeof value !== "string" || value.length < 8 || value.length > 256) {
+    rejectUserAdministration(400, "invalid_password");
+  }
+  return value;
+}
+
+function validateDisplayName(value: unknown): string {
+  if (typeof value !== "string" || !value.trim() || value.trim().length > 100) {
+    rejectUserAdministration(400, "invalid_display_name");
+  }
+  return value.trim();
+}
+
+function validateRole(value: unknown): DashboardRole {
+  if (value !== "admin" && value !== "user") {
+    rejectUserAdministration(400, "invalid_role");
+  }
+  return value;
+}
+
+/** Revalidate access after asynchronous password hashing and before writing. */
+function assertCurrentAdmin(auth: OwnerAuthContext): void {
+  const row = db.prepare(
+    `SELECT u.id FROM owner_users u JOIN owner_sessions s ON s.user_id = u.id
+     WHERE u.id = ? AND u.role = 'admin' AND u.disabled = 0
+       AND COALESCE(u.workspace_owner_id, u.id) = ?
+       AND s.token_hash = ? AND s.expires_at > ?`,
+  ).get(auth.actorId, auth.userId, sha256Hex(auth.jwt), new Date().toISOString());
+  if (!row) rejectUserAdministration(403, "admin_required");
+}
+
+function findWorkspaceUser(auth: OwnerAuthContext, id: string): OwnerUserRow {
+  const user = db.prepare(
+    "SELECT * FROM owner_users WHERE id = ? AND COALESCE(workspace_owner_id, id) = ?",
+  ).get(id, auth.userId) as OwnerUserRow | undefined;
+  if (!user) rejectUserAdministration(404, "user_not_found");
+  return user;
+}
+
+function guardAccessRemoval(auth: OwnerAuthContext, user: OwnerUserRow): void {
+  if (user.id === auth.actorId) {
+    rejectUserAdministration(409, "cannot_modify_self_access");
+  }
+  // The original owner is the stable workspace identity used by relay data.
+  if (user.id === auth.userId) {
+    rejectUserAdministration(409, "workspace_owner_protected");
+  }
+  if (user.role === "admin" && !user.disabled) {
+    const { count } = db.prepare(
+      `SELECT COUNT(*) AS count FROM owner_users
+       WHERE COALESCE(workspace_owner_id, id) = ? AND role = 'admin' AND disabled = 0`,
+    ).get(auth.userId) as { count: number };
+    if (count <= 1) rejectUserAdministration(409, "last_admin_required");
+  }
+}
+
+/** Dashboard accounts are explicitly provisioned by an administrator. */
+function mountUserAdministration(app: Express, jsonParser: RequestHandler): void {
+  app.get("/api/admin/users", requireAdminAuth, (req, res) => {
+    const auth = getOwnerAuth(req);
+    const users = db.prepare(
+      `SELECT id, email, display_name, role, disabled, created_at, updated_at
+       FROM owner_users WHERE COALESCE(workspace_owner_id, id) = ?
+       ORDER BY created_at, id`,
+    ).all(auth.userId) as OwnerUserRow[];
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ users: users.map(dashboardUser) });
+  });
+
+  app.post("/api/admin/users", requireAdminAuth, jsonParser, userAdministrationHandler(async (req, res) => {
+    const auth = getOwnerAuth(req);
+    const body = userBody(req);
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      rejectUserAdministration(400, "invalid_email");
+    }
+    const password = validateUserPassword(body.password);
+    const displayName = validateDisplayName(body.displayName);
+    const role = body.role === undefined ? "user" : validateRole(body.role);
+    const passwordHash = await hashPassword(password);
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    db.transaction(() => {
+      assertCurrentAdmin(auth);
+      if (db.prepare("SELECT id FROM owner_users WHERE LOWER(email) = ?").get(email)) {
+        rejectUserAdministration(409, "email_exists");
+      }
+      db.prepare(
+        `INSERT INTO owner_users
+         (id, email, password_hash, display_name, role, disabled, workspace_owner_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+      ).run(id, email, passwordHash, displayName, role, auth.userId, now, now);
+    })();
+    res.status(201).json({ user: dashboardUser(findWorkspaceUser(auth, id)) });
+  }));
+
+  app.patch("/api/admin/users/:id", requireAdminAuth, jsonParser, userAdministrationHandler(async (req, res) => {
+    const auth = getOwnerAuth(req);
+    const id = String(req.params.id);
+    const body = userBody(req);
+    const allowedFields = new Set(["displayName", "role", "disabled", "password"]);
+    if (!Object.keys(body).length || Object.keys(body).some((key) => !allowedFields.has(key))) {
+      rejectUserAdministration(400, "invalid_body");
+    }
+    findWorkspaceUser(auth, id);
+    const displayName = body.displayName === undefined ? undefined : validateDisplayName(body.displayName);
+    const role = body.role === undefined ? undefined : validateRole(body.role);
+    if (body.disabled !== undefined && typeof body.disabled !== "boolean") {
+      rejectUserAdministration(400, "invalid_disabled");
+    }
+    const disabled = body.disabled as boolean | undefined;
+    const passwordHash = body.password === undefined ? undefined : await hashPassword(validateUserPassword(body.password));
+    db.transaction(() => {
+      assertCurrentAdmin(auth);
+      const user = findWorkspaceUser(auth, id);
+      if ((role === "user" && user.role === "admin") || disabled === true) {
+        guardAccessRemoval(auth, user);
+      }
+      db.prepare(
+        `UPDATE owner_users SET display_name = ?, role = ?, disabled = ?, password_hash = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(displayName ?? user.display_name, role ?? user.role,
+        disabled === undefined ? user.disabled : Number(disabled),
+        passwordHash ?? user.password_hash, new Date().toISOString(), id);
+      if (passwordHash !== undefined || (role !== undefined && role !== user.role) ||
+          (disabled !== undefined && Number(disabled) !== user.disabled)) {
+        db.prepare("DELETE FROM owner_sessions WHERE user_id = ?").run(id);
+      }
+    })();
+    res.json({ user: dashboardUser(findWorkspaceUser(auth, id)) });
+  }));
+
+  app.delete("/api/admin/users/:id", requireAdminAuth, userAdministrationHandler((req, res) => {
+    const auth = getOwnerAuth(req);
+    db.transaction(() => {
+      assertCurrentAdmin(auth);
+      const user = findWorkspaceUser(auth, String(req.params.id));
+      guardAccessRemoval(auth, user);
+      // Session rows are removed by the foreign-key cascade.
+      db.prepare("DELETE FROM owner_users WHERE id = ?").run(user.id);
+    })();
+    res.json({ ok: true });
+  }));
 }

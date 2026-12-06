@@ -164,6 +164,9 @@ export function initSchema(db: Database.Database): void {
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       display_name TEXT NOT NULL DEFAULT 'Owner',
+      role TEXT NOT NULL DEFAULT 'admin' CHECK (role IN ('admin', 'user')),
+      disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1)),
+      workspace_owner_id TEXT REFERENCES owner_users(id) ON DELETE RESTRICT,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
@@ -208,7 +211,9 @@ export function initSchema(db: Database.Database): void {
       version_checked_at TEXT,
       patch_token_hash TEXT CHECK (
         patch_token_hash IS NULL OR (length(patch_token_hash) = 64 AND patch_token_hash NOT GLOB '*[^0-9a-f]*')
-      )
+      ),
+      last_qa_score REAL,
+      last_qa_at TEXT
     );
     CREATE UNIQUE INDEX IF NOT EXISTS relay_muses_token_hash_key
       ON relay_muses(token_hash)
@@ -499,6 +504,36 @@ export function initSchema(db: Database.Database): void {
       ON relay_file_claims(file_id);
   `);
 
+  // Existing owner accounts retain administration and their existing workspace.
+  ensureColumn(db, "owner_users", "role", "TEXT NOT NULL DEFAULT 'admin' CHECK (role IN ('admin', 'user'))");
+  ensureColumn(db, "owner_users", "disabled", "INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1))");
+  ensureColumn(db, "owner_users", "workspace_owner_id", "TEXT REFERENCES owner_users(id) ON DELETE RESTRICT");
+  ensureColumn(db, "relay_agents_openai", "modality", "TEXT NOT NULL DEFAULT 'chat' CHECK (modality IN ('chat','image'))");
+  ensureColumn(db, "relay_agents_openai", "image_config_json", "TEXT");
+  ensureColumn(db, "relay_agents_openai", "archived_at", "TEXT");
+  ensureColumn(db, "relay_conversations", "image_membership_revision", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "relay_openai_messages", "execution_kind", "TEXT NOT NULL DEFAULT 'chat' CHECK (execution_kind IN ('chat','image'))");
+  ensureColumn(db, "relay_openai_messages", "image_job_id", "TEXT");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS relay_image_jobs (
+      id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, actor_id TEXT NOT NULL,
+      conversation_id TEXT REFERENCES relay_conversations(id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL, client_request_id TEXT NOT NULL, request_hash TEXT NOT NULL,
+      owner_message_id TEXT, result_message_id TEXT UNIQUE,
+      operation TEXT NOT NULL CHECK(operation IN ('generate','edit')), prompt TEXT NOT NULL,
+      input_json TEXT NOT NULL DEFAULT '[]', options_json TEXT NOT NULL DEFAULT '{}',
+      snapshot_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL CHECK(status IN ('queued','running','persisting','succeeded','failed','cancelled','unknown')),
+      stage TEXT NOT NULL, upstream_started_at TEXT, provider_request_id TEXT,
+      output_json TEXT NOT NULL DEFAULT '[]', error_code TEXT, error_message TEXT,
+      created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT, updated_at TEXT NOT NULL,
+      UNIQUE(owner_id,client_request_id)
+    );
+    CREATE INDEX IF NOT EXISTS image_jobs_conversation ON relay_image_jobs(owner_id,conversation_id,created_at,id);
+    CREATE INDEX IF NOT EXISTS image_jobs_queue ON relay_image_jobs(status,created_at);
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_owner_users_workspace ON owner_users(workspace_owner_id)");
+
   ensureColumn(db, "relay_tool_projects", "state_revision", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "relay_cinema_managers", "controller_recipient", "TEXT");
   ensureColumn(
@@ -523,6 +558,34 @@ export function initSchema(db: Database.Database): void {
   ensureColumn(db, "relay_files", "message_id", "TEXT");
   ensureColumn(db, "relay_files", "claim_id", "TEXT");
   db.exec(`
+    CREATE TABLE IF NOT EXISTS relay_conversation_files (
+      conversation_id TEXT NOT NULL REFERENCES relay_conversations(id) ON DELETE CASCADE,
+      file_id TEXT NOT NULL REFERENCES relay_files(id) ON DELETE CASCADE,
+      owner_id TEXT NOT NULL,
+      first_seen_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      last_seen_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      PRIMARY KEY (conversation_id, file_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_conversation_files_file
+      ON relay_conversation_files(file_id);
+    CREATE INDEX IF NOT EXISTS idx_relay_conversation_files_owner_file
+      ON relay_conversation_files(owner_id, file_id);
+
+    CREATE INDEX IF NOT EXISTS idx_relay_cinema_managers_conv
+      ON relay_cinema_managers(conversation_id);
+    CREATE INDEX IF NOT EXISTS idx_relay_cinema_managers_group
+      ON relay_cinema_managers(group_id);
+    CREATE INDEX IF NOT EXISTS idx_relay_openai_messages_owner
+      ON relay_openai_messages(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_relay_tool_gen_jobs_owner
+      ON relay_tool_generation_jobs(owner_id);
+    CREATE INDEX IF NOT EXISTS idx_relay_files_message
+      ON relay_files(message_id)
+      WHERE message_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_relay_files_thread
+      ON relay_files(thread_id)
+      WHERE thread_id IS NOT NULL;
+
     DROP INDEX IF EXISTS idx_relay_files_binding;
     DROP INDEX IF EXISTS idx_relay_files_binding_uniq;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_files_binding_file_uniq
@@ -531,6 +594,7 @@ export function initSchema(db: Database.Database): void {
   `);
 
   migrateLegacyColumnsAndJson(db);
+  backfillConversationFiles(db);
 }
 
 function renameJsonKeysDeep(
@@ -607,6 +671,8 @@ function migrateLegacyColumnsAndJson(db: Database.Database): void {
       "relay_code_sha256",
       "version_checked_at",
       "patch_token_hash",
+      "last_qa_score",
+      "last_qa_at",
     ];
     const selectExprs = targetCols.map((col) =>
       existingSet.has(col) ? col : "NULL",
@@ -639,7 +705,9 @@ function migrateLegacyColumnsAndJson(db: Database.Database): void {
           version_checked_at TEXT,
           patch_token_hash TEXT CHECK (
             patch_token_hash IS NULL OR (length(patch_token_hash) = 64 AND patch_token_hash NOT GLOB '*[^0-9a-f]*')
-          )
+          ),
+          last_qa_score REAL,
+          last_qa_at TEXT
         );
         INSERT INTO relay_muses_new (${targetCols.join(", ")})
         SELECT ${selectExprs.join(", ")} FROM relay_muses;
@@ -675,6 +743,14 @@ function migrateLegacyColumnsAndJson(db: Database.Database): void {
         END;
       `);
     })();
+  } else {
+    const existingSet = new Set(musesCols.map((c) => c.name));
+    if (!existingSet.has("last_qa_score")) {
+      db.exec("ALTER TABLE relay_muses ADD COLUMN last_qa_score REAL");
+    }
+    if (!existingSet.has("last_qa_at")) {
+      db.exec("ALTER TABLE relay_muses ADD COLUMN last_qa_at TEXT");
+    }
   }
 
   // 2. Rename relay_openai_messages.dropbox_paths -> file_paths.
@@ -883,3 +959,239 @@ function migrateLegacyColumnsAndJson(db: Database.Database): void {
       ON office_tasks(linked_message_id);
   `);
 }
+
+const GW_FILE_REF_RE =
+  /gw:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\//gi;
+
+function extractGwIdsFromText(raw: string | null | undefined, out: Set<string>): void {
+  if (!raw || typeof raw !== "string" || !raw.includes("gw:")) return;
+  const text = raw.includes("\\/") ? raw.replace(/\\\//g, "/") : raw;
+  GW_FILE_REF_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = GW_FILE_REF_RE.exec(text)) !== null) {
+    if (match[1]) out.add(match[1].toLowerCase());
+  }
+}
+
+function safeExtractThreadId(rawParams: string): string | null {
+  if (!rawParams || typeof rawParams !== "string") return null;
+  try {
+    const parsed = JSON.parse(rawParams) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const tid = (parsed as Record<string, unknown>).thread_id;
+      if (typeof tid === "string" && tid.trim().length > 0) {
+        return tid.trim();
+      }
+    }
+  } catch {
+    // leave malformed JSON untouched
+  }
+  return null;
+}
+
+/**
+ * Idempotently backfills `relay_conversation_files` from existing conversations,
+ * OpenAI messages, image jobs, relay messages/results, group posts, and `relay_files.thread_id`.
+ * Gated by `PRAGMA user_version` (`< 1` -> backfill + set `user_version = 1`).
+ */
+export function backfillConversationFiles(db: Database.Database): void {
+  const currentVersion = Number(db.pragma("user_version", { simple: true }) ?? 0);
+  if (currentVersion >= 1) return;
+
+  const runBackfill = () => {
+    const recheck = Number(db.pragma("user_version", { simple: true }) ?? 0);
+    if (recheck >= 1) return;
+
+    const convs = db
+      .prepare("SELECT id, owner_id, group_id, created_at FROM relay_conversations")
+      .all() as Array<{
+      id: string;
+      owner_id: string;
+      group_id: string | null;
+      created_at: string;
+    }>;
+
+    const convByOwnerAndId = new Map<string, string>();
+    const convsByOwnerAndGroup = new Map<string, string[]>();
+    for (const c of convs) {
+      convByOwnerAndId.set(`${c.owner_id}:${c.id}`, c.id);
+      if (c.group_id) {
+        const key = `${c.owner_id}:${c.group_id}`;
+        const list = convsByOwnerAndGroup.get(key) ?? [];
+        list.push(c.id);
+        convsByOwnerAndGroup.set(key, list);
+      }
+    }
+
+    const mgrs = db
+      .prepare("SELECT project_id, owner_id, conversation_id FROM relay_cinema_managers")
+      .all() as Array<{ project_id: string; owner_id: string; conversation_id: string }>;
+    const convByOwnerAndProject = new Map<string, string>();
+    for (const m of mgrs) {
+      convByOwnerAndProject.set(`${m.owner_id}:${m.project_id}`, m.conversation_id);
+    }
+
+    const resolveConvs = (ownerId: string, threadId: string | null): string[] => {
+      if (!threadId) return [];
+      const out = new Set<string>();
+      const direct = convByOwnerAndId.get(`${ownerId}:${threadId}`);
+      if (direct) out.add(direct);
+      const byGroup = convsByOwnerAndGroup.get(`${ownerId}:${threadId}`);
+      if (byGroup) {
+        for (const cid of byGroup) out.add(cid);
+      }
+      if (threadId.length > 37 && threadId[36] === "-") {
+        const byProject = convByOwnerAndProject.get(`${ownerId}:${threadId.slice(0, 36)}`);
+        if (byProject) out.add(byProject);
+      }
+      return Array.from(out);
+    };
+
+    const insertLinkStmt = db.prepare(`
+      INSERT INTO relay_conversation_files
+        (conversation_id, file_id, owner_id, first_seen_at, last_seen_at)
+      SELECT c.id, f.id, c.owner_id, ?, ?
+      FROM relay_conversations c
+      JOIN relay_files f ON f.id = ? AND f.owner_id = c.owner_id
+      WHERE c.id = ? AND c.owner_id = ?
+      ON CONFLICT(conversation_id, file_id) DO UPDATE SET
+        last_seen_at = CASE
+          WHEN excluded.last_seen_at > relay_conversation_files.last_seen_at
+          THEN excluded.last_seen_at
+          ELSE relay_conversation_files.last_seen_at
+        END
+    `);
+
+    const nowIso = new Date().toISOString();
+    const linkSet = (
+      ownerId: string,
+      convId: string,
+      fileIds: Set<string>,
+      ts: string | null | undefined,
+    ) => {
+      if (fileIds.size === 0) return;
+      const seenAt = ts && ts.trim() ? ts : nowIso;
+      for (const fileId of fileIds) {
+        insertLinkStmt.run(seenAt, seenAt, fileId, convId, ownerId);
+      }
+    };
+
+    // 1. relay_openai_messages
+    const oaiRows = db
+      .prepare(
+        `SELECT conversation_id, owner_id, content, file_paths, reply_to, created_at
+         FROM relay_openai_messages
+         WHERE file_paths LIKE '%gw:%' OR content LIKE '%gw:%' OR (reply_to IS NOT NULL AND reply_to LIKE '%gw:%')`,
+      )
+      .all() as Array<{
+      conversation_id: string;
+      owner_id: string;
+      content: string;
+      file_paths: string;
+      reply_to: string | null;
+      created_at: string;
+    }>;
+    for (const row of oaiRows) {
+      const ids = new Set<string>();
+      extractGwIdsFromText(row.content, ids);
+      extractGwIdsFromText(row.file_paths, ids);
+      extractGwIdsFromText(row.reply_to, ids);
+      linkSet(row.owner_id, row.conversation_id, ids, row.created_at);
+    }
+
+    // 2. relay_image_jobs
+    const imgRows = db
+      .prepare(
+        `SELECT conversation_id, owner_id, input_json, output_json, created_at
+         FROM relay_image_jobs
+         WHERE conversation_id IS NOT NULL AND (input_json LIKE '%gw:%' OR output_json LIKE '%gw:%')`,
+      )
+      .all() as Array<{
+      conversation_id: string;
+      owner_id: string;
+      input_json: string;
+      output_json: string;
+      created_at: string;
+    }>;
+    for (const row of imgRows) {
+      const ids = new Set<string>();
+      extractGwIdsFromText(row.input_json, ids);
+      extractGwIdsFromText(row.output_json, ids);
+      linkSet(row.owner_id, row.conversation_id, ids, row.created_at);
+    }
+
+    // 3. relay_messages / relay_results (via thread_id or relay_group_posts)
+    const groupPosts = db
+      .prepare("SELECT message_id, group_id, owner_id FROM relay_group_posts")
+      .all() as Array<{ message_id: string; group_id: string; owner_id: string }>;
+    const postGroupByMsgId = new Map<string, string>();
+    for (const gp of groupPosts) {
+      postGroupByMsgId.set(`${gp.owner_id}:${gp.message_id}`, gp.group_id);
+    }
+
+    const msgRows = db
+      .prepare(
+        `SELECT m.id, m.owner_id, m.params, m.created_at, r.output AS result_output
+         FROM relay_messages m
+         LEFT JOIN relay_results r ON r.message_id = m.id AND r.owner_id = m.owner_id
+         WHERE m.params LIKE '%gw:%' OR (r.output IS NOT NULL AND r.output LIKE '%gw:%')`,
+      )
+      .all() as Array<{
+      id: string;
+      owner_id: string;
+      params: string;
+      created_at: string;
+      result_output: string | null;
+    }>;
+    for (const row of msgRows) {
+      const ids = new Set<string>();
+      extractGwIdsFromText(row.params, ids);
+      extractGwIdsFromText(row.result_output, ids);
+      if (ids.size === 0) continue;
+
+      const convTargets = new Set<string>();
+      const threadId = safeExtractThreadId(row.params);
+      for (const cid of resolveConvs(row.owner_id, threadId)) {
+        convTargets.add(cid);
+      }
+      const postGroupId = postGroupByMsgId.get(`${row.owner_id}:${row.id}`) ?? null;
+      for (const cid of resolveConvs(row.owner_id, postGroupId)) {
+        convTargets.add(cid);
+      }
+      for (const convId of convTargets) {
+        linkSet(row.owner_id, convId, ids, row.created_at);
+      }
+    }
+
+    // 4. relay_files.thread_id
+    const fileRows = db
+      .prepare(
+        `SELECT id, owner_id, thread_id, created_at
+         FROM relay_files
+         WHERE thread_id IS NOT NULL`,
+      )
+      .all() as Array<{
+      id: string;
+      owner_id: string;
+      thread_id: string;
+      created_at: string;
+    }>;
+    for (const row of fileRows) {
+      const convTargets = resolveConvs(row.owner_id, row.thread_id);
+      if (convTargets.length === 0) continue;
+      const single = new Set([row.id.toLowerCase()]);
+      for (const convId of convTargets) {
+        linkSet(row.owner_id, convId, single, row.created_at);
+      }
+    }
+
+    db.pragma("user_version = 1");
+  };
+
+  if (db.inTransaction) {
+    runBackfill();
+  } else {
+    db.transaction(runBackfill).immediate();
+  }
+}
+

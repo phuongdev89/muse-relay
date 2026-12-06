@@ -147,6 +147,9 @@ export interface OpenAIAgent {
   model: string;
   api_key: string;
   wire_api?: OpenAIWireApi;
+  modality?: "chat" | "image";
+  image_config?: ImageAgentConfig | null;
+  archived_at?: string | null;
   system_prompt: string;
   created_at: string;
 }
@@ -186,8 +189,37 @@ export interface Conversation {
   group_id: string | null;
   participants: ConversationParticipant[];
   system_prompt?: string | null;
+  image_membership_revision?: number;
   is_production?: boolean;
   created_at: string;
+}
+
+export interface ImageAgentConfig {
+  supports_generations: boolean;
+  supports_edits: boolean;
+  multipart_image_field: "image" | "image[]";
+  response_format: "auto" | "b64_json" | "url";
+  supported_options: Record<string, (string | number)[]>;
+  defaults: Record<string, string | number>;
+  max_input_images: number;
+  max_input_bytes: number;
+  max_output_images: number;
+  max_output_bytes: number;
+  max_pixels: number;
+  timeout_ms: number;
+  max_concurrency: number;
+  output_url_allowlist: {hostname: string; allow_private: boolean}[];
+}
+
+export interface ImageJob {
+  id: string; conversation_id: string | null; agent_id: string; agent_name: string; model: string;
+  operation: "generate" | "edit"; prompt: string; options: Record<string, string | number>;
+  reference_file_paths: string[]; output_file_paths: string[];
+  outputs: {file_path: string; index: number; width?: number; height?: number; mime_type?: string}[];
+  status: "queued" | "running" | "persisting" | "succeeded" | "failed" | "cancelled" | "unknown";
+  stage: string; owner_message_id: string; result_message_id: string;
+  error_code?: string | null; error_message?: string | null;
+  created_at: string; started_at?: string | null; completed_at?: string | null; updated_at: string;
 }
 
 export interface OpenAIMessage {
@@ -196,6 +228,8 @@ export interface OpenAIMessage {
   owner_id?: string;
   role: "owner" | "agent";
   agent_ref: string | null;
+  execution_kind?: "chat" | "image";
+  image_job_id?: string | null;
   agent_name: string;
   content: string;
   file_paths?: string[];
@@ -234,11 +268,11 @@ export interface SpeakerContext {
 /** Mission Control sub-tabs — one room per section, driven by the sidebar
  * submenu (no in-page tab bar). Dashboard lives in Overview; Request History
  * lives inside API Keys. */
-export type ConsoleTab = "agents" | "migrations" | "keys" | "docs";
+export type ConsoleTab = "agents" | "migrations" | "keys" | "docs" | "users";
 
-/** Sidebar submenu order (Agents | API Keys).
+/** Sidebar submenu order (Agents | API Keys | Users).
  * Migrations lives under Agents header; API Docs & Request History live inside API Keys. */
-export const MC_TABS: ConsoleTab[] = ["agents", "keys"];
+export const MC_TABS: ConsoleTab[] = ["agents", "keys", "users"];
 
 export type ActiveRoom =
   | { kind: "overview" }
@@ -252,13 +286,14 @@ export type ActiveRoom =
   | null;
 
 /** Valid Mission Control paths: "/agents" (agents),
- * "/agents/migrations", "/agents/keys", "/agents/docs".
+ * "/agents/migrations", "/agents/keys", "/agents/docs", "/agents/users".
  * Legacy "/agents/logs" resolves to "keys". */
 export function parseConsoleTab(raw: string | undefined): ConsoleTab {
   switch (raw) {
     case "migrations":
     case "keys":
     case "docs":
+    case "users":
       return raw;
     case "logs":
       return "keys";

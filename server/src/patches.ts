@@ -8,7 +8,7 @@ import {
   type KeyObject,
 } from "node:crypto";
 import express, { type Express, type Request, type Response } from "express";
-import { requireOwnerAuth } from "./auth.js";
+import { requireAdminAuth } from "./auth.js";
 import { db } from "./db.js";
 import { env } from "./env.js";
 import { relayEvents } from "./events.js";
@@ -980,7 +980,7 @@ export function mountPatches(app: Express): void {
 
   app.get(
     "/api/patches/migrations",
-    requireOwnerAuth,
+    requireAdminAuth,
     (req: Request, res: Response) => {
       const ownerId = req.auth?.userId;
       if (!ownerId) {
@@ -996,7 +996,7 @@ export function mountPatches(app: Express): void {
 
   app.post(
     "/api/patches/migrations",
-    requireOwnerAuth,
+    requireAdminAuth,
     jsonParser,
     async (req: Request, res: Response) => {
       const ownerId = req.auth?.userId;
@@ -1119,7 +1119,7 @@ export function mountPatches(app: Express): void {
 
   app.post(
     "/api/patches/sync",
-    requireOwnerAuth,
+    requireAdminAuth,
     async (req: Request, res: Response) => {
       const ownerId = req.auth?.userId;
       if (!ownerId) {
@@ -1134,7 +1134,7 @@ export function mountPatches(app: Express): void {
 
   app.post(
     "/api/patches/retry",
-    requireOwnerAuth,
+    requireAdminAuth,
     jsonParser,
     (req: Request, res: Response) => {
       const ownerId = req.auth?.userId;
@@ -1252,7 +1252,7 @@ export function mountPatches(app: Express): void {
 
   app.delete(
     "/api/patches/migrations/:id",
-    requireOwnerAuth,
+    requireAdminAuth,
     (req: Request, res: Response) => {
       const ownerId = req.auth?.userId;
       if (!ownerId) {
@@ -1301,7 +1301,7 @@ export function mountPatches(app: Express): void {
 
   app.delete(
     "/api/patches/migrations",
-    requireOwnerAuth,
+    requireAdminAuth,
     (req: Request, res: Response) => {
       const ownerId = req.auth?.userId;
       if (!ownerId) {

@@ -42,6 +42,8 @@ import {
   XIcon,
 } from "../common/Icons";
 import { DeleteDialog, EditDialog, RotateDialog } from "../modals/MuseManage";
+import { ImageAgentTestDialog } from "../image/ImageAgentTestDialog";
+import { isImageAgent,useImageText } from "../../lib/imageAgents";
 import { DeleteOpenAIDialog, OpenAIAgentModal } from "../modals/OpenAIAgentModal";
 import { Chip, copyText, toast } from "../common/ui";
 import { UsageBar } from "../chat/UsageBar";
@@ -87,6 +89,8 @@ export function AgentsAdminView(props: {
 }) {
   const { muses, openaiAgents, projectAgents, fleetSummary } = props;
   const { lang, t } = useLang();
+  const x=useImageText();
+  const [imageTest,setImageTest]=useState<OpenAIAgent|null>(null);
   const now = useDashboardClock();
   const hideMuseEmail = useHideMuseEmail();
   const [filter, setFilter] = useState<AgentFilter>("all");
@@ -344,6 +348,7 @@ export function AgentsAdminView(props: {
   }, [openaiAgents, filter, q]);
 
   async function runConnectionTest(agent: OpenAIAgent) {
+    if(isImageAgent(agent)){setImageTest(agent);return;}
     setTestResults((cur) => ({ ...cur, [agent.id]: { testing: true } }));
     const res = await testOpenAIAgentConnection(agent);
     setTestResults((cur) => ({
@@ -585,7 +590,7 @@ export function AgentsAdminView(props: {
                       <td><code>{a.base_url}</code>{a.system_prompt && <span className="agent-table-prompt" title={a.system_prompt}>{a.system_prompt}</span>}</td>
                       <td>{projectCounts.get(`openai:${a.id}`) ?? 0}</td>
                       <td><div className="agent-table-actions">
-                        <button type="button" className="btn-ghost btn-sm" disabled={testState?.testing} onClick={() => void runConnectionTest(a)}>{t(testState?.testing ? "agents.testTesting" : "agents.testBtn")}</button>
+                        <button type="button" className="btn-ghost btn-sm" disabled={testState?.testing || Boolean(a.archived_at)} onClick={() => void runConnectionTest(a)}>{t(testState?.testing ? "agents.testTesting" : "agents.testBtn")}</button>
                         <button type="button" className="btn-ghost btn-sm" onClick={() => setOaiModal({ open: true, agent: a })}>{t("common.edit")}</button>
                         <button type="button" className="btn-ghost btn-sm danger-text" aria-label={t("agents.deleteOpenAIAria", { name: a.name })} onClick={() => setOaiDelete(a)}><TrashIcon size={13} /></button>
                       </div></td>
@@ -917,7 +922,7 @@ export function AgentsAdminView(props: {
                                 {a.name}
                               </strong>
                               <span className="agent-kind-tag openai">
-                                {a.wire_api === "responses"
+                                {a.archived_at ? x("archiveTag") : isImageAgent(a) ? x("image") : a.wire_api === "responses"
                                   ? "OpenAI Responses"
                                   : a.wire_api === "anthropic"
                                     ? "Anthropic Messages"
@@ -987,12 +992,12 @@ export function AgentsAdminView(props: {
                             <button
                               type="button"
                               className={`btn-ghost btn-sm agent-btn-primary${testState?.testing ? " is-loading" : ""}`}
-                              disabled={testState?.testing}
+                              disabled={testState?.testing || Boolean(a.archived_at)}
                               onClick={() => void runConnectionTest(a)}
                             >
                               <PlugIcon size={13} />
                               <span>
-                                {testState?.testing ? t("agents.testTesting") : t("agents.testBtn")}
+                                {isImageAgent(a) ? x("test") : testState?.testing ? t("agents.testTesting") : t("agents.testBtn")}
                               </span>
                             </button>
                             <button
@@ -1052,6 +1057,7 @@ export function AgentsAdminView(props: {
         />
       )}
 
+      {imageTest && <ImageAgentTestDialog agent={imageTest} onClose={()=>setImageTest(null)}/>}
       {oaiModal.open && (
         <OpenAIAgentModal
           agent={oaiModal.agent}

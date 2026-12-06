@@ -12,6 +12,7 @@ import {
 import {
   cancelAllToolProjectJobs,
   cancelToolProjectJob,
+  approveCinemaResource,
   controlCinemaManager,
   getToolProject,
   fetchToolProjectJobs,
@@ -67,6 +68,7 @@ import {
 } from "../common/Icons";
 import { Modal, copyText, toast } from "../common/ui";
 import { ProjectDoneButton } from "../studio/ProjectDoneButton";
+import { CanvasImageUploadButton } from "../studio/CanvasImageUploadButton";
 import "./CinemaFlowCanvas.css";
 
 const CARD_WIDTH = 320;
@@ -1715,6 +1717,49 @@ export function CinemaFlowCanvas(props: {
     | null
   >(null);
 
+  const [candidateApprovalBusy, setCandidateApprovalBusy] = useState(false);
+
+  const refreshManagedApproval = async (projectId: string) => {
+    const { project: fresh } = await getToolProject(projectId);
+    if (!fresh || hydratedProjectIdRef.current !== projectId) return;
+    if ((fresh.state_revision ?? 0) < (stateRevisionRef.current ?? 0)) return;
+    const next = hydrateState(fresh.state);
+    const snapshot = buildPersistableSnapshot({ ...persistableSnapshotRef.current, scenes: next.scenes });
+    lastSavedSnapshotRef.current = JSON.stringify(snapshot);
+    lastSavedSnapshotObjRef.current = snapshot;
+    syncProjectCursor(fresh.updated_at, fresh.state_revision);
+    setScenes(next.scenes);
+    setSaveStatus("saved");
+    setManager(fresh.manager);
+    window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
+  };
+
+  const [managedFrameUpload, setManagedFrameUpload] = useState<{ projectId: string; frameKey: string } | null>(null);
+
+  const approveManagedCandidate = async (candidate: NonNullable<typeof candidateModal>) => {
+    const node = candidate.kind === "video"
+      ? "video"
+      : candidate.frameType === "start" ? "startFrame" : "endFrame";
+    setCandidateApprovalBusy(true);
+    try {
+      const result = await approveCinemaResource(
+        project.id,
+        `${candidate.sceneIndex}:${node}`,
+        candidate.candidate.file_path,
+      );
+      if (hydratedProjectIdRef.current !== project.id) return;
+      if (result.error) {
+        toast(t("common.errorPrefix", { err: result.error }));
+        return;
+      }
+
+      setCandidateModal(null);
+      await refreshManagedApproval(project.id);
+    } finally {
+      setCandidateApprovalBusy(false);
+    }
+  };
+
   const charFileInputRef = useRef<HTMLInputElement | null>(null);
   const frameUploadInputRef = useRef<HTMLInputElement | null>(null);
   const frameUploadTargetRef = useRef<{ sceneIndex: number; frameType: "start" | "end" } | null>(
@@ -1768,6 +1813,17 @@ export function CinemaFlowCanvas(props: {
   const assignedOpenai = useMemo(
     () => openaiAgents.find((a) => a.id === project.openai_agent_id) ?? null,
     [openaiAgents, project.openai_agent_id],
+  );
+  const selectedController = useMemo(
+    () =>
+      project.manager?.controller_recipient
+        ? muses.find(
+            (m) =>
+              m.recipient.toLowerCase() ===
+              project.manager?.controller_recipient?.toLowerCase(),
+          ) ?? null
+        : null,
+    [muses, project.manager?.controller_recipient],
   );
   const assignedMuses = useMemo(() => {
     const recipientSet = new Set(
@@ -2085,6 +2141,7 @@ export function CinemaFlowCanvas(props: {
       const result = await getToolProject(project.id);
       if (cancelled || !result.project) return;
       const fresh = result.project;
+      if ((fresh.state_revision ?? 0) < (stateRevisionRef.current ?? 0)) return;
       if (managerRunning || fresh.manager?.status === "running") {
         const next = hydrateState(fresh.state);
         const snapshot = buildPersistableSnapshot({ ...persistableSnapshotRef.current, scenes: next.scenes });
@@ -3219,6 +3276,29 @@ export function CinemaFlowCanvas(props: {
 
     const targetProjectId = project.id;
     const frameKey = `${sceneIndex}_${frameType}`;
+    if (manager?.enabled) {
+      const upload = { projectId: targetProjectId, frameKey };
+      setManagedFrameUpload(upload);
+      try {
+        const res = await uploadGatewayFile({ recipient: "owner", threadId: targetProjectId, file });
+        if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+        if (res.error || !res.file_path) {
+          toast(t("common.errorPrefix", { err: res.error || tNow("api.failed") }));
+          return;
+        }
+        const node = frameType === "start" ? "startFrame" : "endFrame";
+        const result = await approveCinemaResource(targetProjectId, `${sceneIndex}:${node}`, res.file_path, true);
+        if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+        if (result.error) {
+          toast(t("common.errorPrefix", { err: result.error }));
+          return;
+        }
+        await refreshManagedApproval(targetProjectId);
+      } finally {
+        setManagedFrameUpload(current => current === upload ? null : current);
+      }
+      return;
+    }
     genTokenRef.current[frameKey] = (genTokenRef.current[frameKey] ?? 0) + 1;
     genAbortRef.current[frameKey]?.abort();
     delete genAbortRef.current[frameKey];
@@ -4480,9 +4560,11 @@ export function CinemaFlowCanvas(props: {
             <span className="cf-agent-pill openai">
               <BotIcon size={12} />
               <span>
-                {assignedOpenai
-                  ? `${assignedOpenai.name} (${assignedOpenai.model})`
-                  : t("studio.missingAgent")}
+                {selectedController
+                  ? selectedController.name
+                  : assignedOpenai
+                    ? `${assignedOpenai.name} (${assignedOpenai.model})`
+                    : t("studio.missingAgent")}
               </span>
             </span>
             <span className="cf-agent-pill muse">
@@ -5290,6 +5372,9 @@ export function CinemaFlowCanvas(props: {
             ) => {
               const frame = frameType === "start" ? scene.startFrame : scene.endFrame;
               const nodeKey = `${frameType}_${idx}`;
+              const isManagedUploading = managedFrameUpload?.projectId === project.id;
+              const isUploading = frame.isUploading
+                || (isManagedUploading && managedFrameUpload.frameKey === `${idx}_${frameType}`);
               const label = `${scene.plan.id}_${frameType.toUpperCase()}`;
               const totalExpected = frameTotalMap[nodeKey] ?? genCountPerNode;
               return (
@@ -5329,6 +5414,11 @@ export function CinemaFlowCanvas(props: {
                   </div>
 
                   <div className="cf-node-body nodrag">
+                    <CanvasImageUploadButton
+                      busy={Boolean(isUploading)}
+                      disabled={isManagedUploading}
+                      onClick={() => handleTriggerFrameUpload(idx, frameType)}
+                    />
                     <div className="cf-dep-bar" title={status.predecessorLabel}>
                       <span>{t("cf.dependsOn")}</span>
                       <strong>{status.predecessorLabel}</strong>
@@ -5431,7 +5521,7 @@ export function CinemaFlowCanvas(props: {
                             {t("cf.generatingProgress", { ready: 0, total: totalExpected })}
                           </span>
                         </div>
-                      ) : frame.isUploading ? (
+                      ) : isUploading ? (
                         <div className="cf-media-placeholder">
                           <span className="cf-spinner" aria-hidden="true" />
                           <span>{t("cf.uploadingFrame")}</span>
@@ -5485,15 +5575,6 @@ export function CinemaFlowCanvas(props: {
                         </button>
                       )}
 
-                      <button
-                        type="button"
-                        className="btn-ghost btn-sm"
-                        disabled={Boolean(frame.isUploading)}
-                        onClick={() => handleTriggerFrameUpload(idx, frameType)}
-                        title={t("cf.uploadFrameBtn")}
-                      >
-                        <UploadIcon size={12} />
-                      </button>
                     </div>
                   </div>
                 </div>
@@ -5856,7 +5937,9 @@ export function CinemaFlowCanvas(props: {
             )}
           </div>
           <p className="lead">
-            {candidateModal.kind === "video"
+            {manager?.enabled
+              ? (lang === "vi" ? "Duyệt tài nguyên này để chốt node." : "Approve this resource to finish the node.")
+              : candidateModal.kind === "video"
               ? t("cf.vidCandidateModalNote")
               : t("cf.candidateModalNote")}
           </p>
@@ -5864,8 +5947,15 @@ export function CinemaFlowCanvas(props: {
             <button
               type="button"
               className="btn"
-              onClick={() =>
+              disabled={candidateApprovalBusy || (Boolean(manager?.enabled) && Boolean(
                 candidateModal.kind === "video"
+                  ? scenes[candidateModal.sceneIndex]?.video.file_path
+                  : scenes[candidateModal.sceneIndex]?.[candidateModal.frameType === "start" ? "startFrame" : "endFrame"].selected
+              ))}
+              onClick={() =>
+                manager?.enabled
+                  ? void approveManagedCandidate(candidateModal)
+                  : candidateModal.kind === "video"
                   ? handleSelectVideoCandidate(
                       candidateModal.sceneIndex,
                       candidateModal.candidate,
@@ -5878,11 +5968,12 @@ export function CinemaFlowCanvas(props: {
               }
             >
               <CheckIcon size={14} />
-              <span>{t("cf.candidateCommitBtn")}</span>
+              <span>{manager?.enabled ? (lang === "vi" ? "Duyệt tài nguyên" : "Approve resource") : t("cf.candidateCommitBtn")}</span>
             </button>
             <button
               type="button"
               className="btn btn-danger"
+              disabled={Boolean(manager?.enabled) || candidateApprovalBusy}
               onClick={() =>
                 candidateModal.kind === "video"
                   ? handleDeleteVideoCandidate(

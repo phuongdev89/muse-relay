@@ -82,6 +82,7 @@ export function InspectorPanel(props: {
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
   threadPaths: string[];
+  canManageMuses?: boolean;
   onMuseAction: (action: "edit" | "rotate" | "delete" | "clear") => void;
   onEditProject?: () => void;
   onNewConversation?: () => void;
@@ -183,6 +184,7 @@ export function InspectorPanel(props: {
               muse={muse}
               summary={museSummary}
               paths={threadPaths}
+              canManage={props.canManageMuses}
               onAction={props.onMuseAction}
             />
           ) : (
@@ -473,6 +475,7 @@ function ConversationInspector(props: {
 }
 
 function MuseInspector(props: {
+  canManage?: boolean;
   muse: Muse;
   summary: MuseFleetSummary | null;
   paths: string[];
@@ -599,7 +602,7 @@ function MuseInspector(props: {
         <InspectorFileList paths={paths} emptyText={t("insp.noFilesThread")} />
       </div>
 
-      <div className="insp-section">
+      {props.canManage && <div className="insp-section">
         <span className="insp-label">{t("insp.quickActions")}</span>
         <div className="insp-actions">
           <button type="button" className="btn-ghost insp-action-btn" onClick={() => props.onAction("edit")}>
@@ -627,7 +630,7 @@ function MuseInspector(props: {
             <span>{t("insp.deleteMuse")}</span>
           </button>
         </div>
-      </div>
+      </div>}
     </>
   );
 }

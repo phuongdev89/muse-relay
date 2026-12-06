@@ -1,3 +1,6 @@
+import { defaultImageConfig, useImageText } from "../../lib/imageAgents";
+import { ImageAgentConfigFields, validateImageConfig } from "../image/ImageAgentConfigFields";
+import "../image/ImageAgents.css";
 import { useState } from "react";
 import { buildOpenAITargetUrl, createOpenAIAgent, deleteOpenAIAgent, updateOpenAIAgent } from "../../lib/api";
 import { useLang } from "../../lib/i18n";
@@ -24,10 +27,15 @@ function isValidHttpUrl(raw: string): boolean {
 
 export function OpenAIAgentModal(props: {
   agent: OpenAIAgent | null;
+  modality?: "chat" | "image";
   onClose: () => void;
   onSaved: (saved?: OpenAIAgent) => void;
 }) {
   const { t } = useLang();
+  const x = useImageText();
+  const image = (props.agent?.modality ?? props.modality) === "image";
+  const [imageConfig,setImageConfig] = useState(props.agent?.image_config ?? defaultImageConfig());
+  const [configNotice,setConfigNotice] = useState("");
   const isEdit = Boolean(props.agent);
   const initialProtocol: OpenAIWireApi = props.agent?.wire_api ?? "chat_completions";
   const [name, setName] = useState(props.agent?.name ?? "");
@@ -76,6 +84,8 @@ export function OpenAIAgentModal(props: {
       return;
     }
 
+    if (image && /\/images\/(generations|edits)\/?$/i.test(trimmedUrl)) { setError(x("prefixError")); return; }
+    if (image && !validateImageConfig(imageConfig)) { setError(x("invalidConfig")); return; }
     setSaving(true);
     if (props.agent) {
       const err = await updateOpenAIAgent(props.agent.id, {
@@ -85,6 +95,7 @@ export function OpenAIAgentModal(props: {
         api_key: trimmedKey,
         wire_api: wireApi,
         system_prompt: trimmedPrompt,
+        ...(image ? { image_config: imageConfig } : {}),
       });
       setSaving(false);
       if (err) {
@@ -104,6 +115,8 @@ export function OpenAIAgentModal(props: {
       api_key: trimmedKey,
       wire_api: wireApi,
       system_prompt: trimmedPrompt,
+      modality: image ? "image" : "chat",
+      ...(image ? { image_config: imageConfig } : {}),
     });
     setSaving(false);
     if (err || !data) {
@@ -125,9 +138,9 @@ export function OpenAIAgentModal(props: {
   return (
     <Modal open onClose={props.onClose} labelledBy="oai-modal-title">
       <h2 id="oai-modal-title">
-        {isEdit ? t("oai.editTitle", { name: props.agent?.name ?? "" }) : t("oai.createTitle")}
+        {isEdit ? t("oai.editTitle", { name: props.agent?.name ?? "" }) : image ? x("add") : t("oai.createTitle")}
       </h2>
-      <p className="lead">{t("oai.lead")}</p>
+      <p className="lead">{image ? x("imageHelp") : t("oai.lead")}</p>
 
       <label htmlFor="oai-name">{t("oai.nameLabel")}</label>
       <input
@@ -138,6 +151,7 @@ export function OpenAIAgentModal(props: {
         onChange={(e) => setName(e.target.value)}
       />
 
+      {!image && <>
       <label htmlFor="oai-protocol">{t("oai.protocolLabel")}</label>
       <select
         id="oai-protocol"
@@ -149,6 +163,7 @@ export function OpenAIAgentModal(props: {
         <option value="anthropic">{t("oai.protocolAnthropic")}</option>
       </select>
 
+      </>}
       <label htmlFor="oai-url">{t("oai.urlLabel")}</label>
       <input
         id="oai-url"
@@ -160,11 +175,12 @@ export function OpenAIAgentModal(props: {
       <p className="hint" style={{ marginTop: "var(--space-3xs)" }}>
         {t("oai.urlHint")}{" "}
         <code>
-          {baseUrl.trim() ? buildOpenAITargetUrl(baseUrl, wireApi) : endpointFallbackHint}
+          {image ? `${baseUrl.trim().replace(/\/+$/, "")}/images/generations` : baseUrl.trim() ? buildOpenAITargetUrl(baseUrl, wireApi) : endpointFallbackHint}
         </code>
         .
       </p>
 
+      {image && <p className="hint image-endpoint"><code>{baseUrl.trim().replace(/\/+$/, "")}/images/edits</code></p>}
       <label htmlFor="oai-model">{t("oai.modelLabel")}</label>
       <input
         id="oai-model"
@@ -196,7 +212,7 @@ export function OpenAIAgentModal(props: {
         </button>
       </div>
 
-      <label htmlFor="oai-sys">{t("oai.sysLabel")}</label>
+      <label htmlFor="oai-sys">{image ? x("style") : t("oai.sysLabel")}</label>
       <textarea
         id="oai-sys"
         rows={3}
@@ -205,6 +221,7 @@ export function OpenAIAgentModal(props: {
         onChange={(e) => setSystemPrompt(e.target.value)}
       />
 
+      {image && <><ImageAgentConfigFields config={imageConfig} onChange={setImageConfig}/><button type="button" className="btn-ghost btn-sm" onClick={()=>{if(validateImageConfig(imageConfig)&&isValidHttpUrl(baseUrl)&&!/\/images\/(generations|edits)\/?$/i.test(baseUrl)) {setConfigNotice(x("configOk"));setError("");}else setError(x("invalidConfig"));}}>{x("validate")}</button>{configNotice&&<p className="hint" role="status">{configNotice}</p>}</>}
       <ErrorMsg text={error} />
       <div className="actions">
         <button
@@ -229,6 +246,8 @@ export function DeleteOpenAIDialog(props: {
   onDeleted: (id: string) => void;
 }) {
   const { t } = useLang();
+  const x = useImageText();
+  const image = props.agent.modality === "image";
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState("");
 
@@ -249,8 +268,8 @@ export function DeleteOpenAIDialog(props: {
 
   return (
     <Modal open onClose={props.onClose} labelledBy="del-oai-title">
-      <h2 id="del-oai-title">{t("oai.delTitle", { name: props.agent.name })}</h2>
-      <p className="lead">{t("oai.delLead")}</p>
+      <h2 id="del-oai-title">{image ? `${x("archive")} · ${props.agent.name}` : t("oai.delTitle", { name: props.agent.name })}</h2>
+      <p className="lead">{image ? x("archiveLead") : t("oai.delLead")}</p>
       <ErrorMsg text={error} />
       <div className="actions">
         <button
@@ -259,7 +278,7 @@ export function DeleteOpenAIDialog(props: {
           disabled={deleting}
           onClick={remove}
         >
-          {deleting ? t("common.deleting") : t("oai.delBtn")}
+          {deleting ? t("common.deleting") : image ? x("archive") : t("oai.delBtn")}
         </button>
         <button type="button" className="btn-ghost" onClick={props.onClose}>
           {t("common.keep")}

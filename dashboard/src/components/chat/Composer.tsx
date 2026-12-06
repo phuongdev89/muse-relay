@@ -28,6 +28,7 @@ type SlashCommand = (typeof SLASH_COMMANDS)[number];
 export function Composer(props: {
   placeholder: string;
   compact?: boolean;
+  hidden?: boolean;
   onSend: (action: RelayMessageAction, params: MessageParams, files: File[]) => void | Promise<unknown>;
   /** enables /usage, /version, /new, /stop slash-command autocomplete + action=command */
   slashCommands?: boolean;
@@ -444,7 +445,7 @@ export function Composer(props: {
     mirrorSegments !== null && mirrorSegments.some((s) => s.type === "mention");
 
   return (
-    <div className="composer-block">
+    <div className="composer-block" hidden={props.hidden}>
       {disabled && disabledBanner}
 
       <div className={`composer-shell${disabled ? " is-disabled" : ""}`}>

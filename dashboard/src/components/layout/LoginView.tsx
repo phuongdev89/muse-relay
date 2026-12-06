@@ -1,11 +1,11 @@
 import { useState } from "react";
-import { loginOwner } from "../../lib/api";
+import { loginOwner, type OwnerUser } from "../../lib/api";
 import { useLang } from "../../lib/i18n";
 import { useTheme } from "../../lib/theme";
 import { MoonIcon, StarIcon, SunIcon } from "../common/Icons";
 import { ErrorMsg, LangToggle, setButtonBusy } from "../common/ui";
 
-export function LoginView({ onSignedIn }: { onSignedIn: (email: string) => void }) {
+export function LoginView({ onSignedIn }: { onSignedIn: (user: OwnerUser) => void }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -22,7 +22,7 @@ export function LoginView({ onSignedIn }: { onSignedIn: (email: string) => void 
       setError(t("common.errorPrefix", { err: error ?? t("api.failed") }));
       return;
     }
-    onSignedIn(user.email ?? "");
+    onSignedIn(user);
   }
 
   return (

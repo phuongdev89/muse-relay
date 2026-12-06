@@ -12,6 +12,7 @@ import {
   type OfficeWaypoint,
 } from "./officeScene3D";
 import {
+  buildPortfolioDocMesh,
   createChibi3D,
   setActorBubble as rawSetActorBubble,
   type ChibiActor,
@@ -170,7 +171,11 @@ interface SecretaryQueuedTask {
   targetX: number;
   targetZ: number;
   targetRot: number;
+  rowAisleZ?: number;
   bubbleText: string;
+  memberId?: string;
+  deskSlot?: number;
+  targetStackIndex?: number;
   guestActorId?: string;
   guestReplyText?: string;
 }
@@ -179,11 +184,33 @@ interface SecretaryDeliveryState {
   kind: "muse_task" | "approval_report";
   waypoints: SecretaryWaypoint[];
   wpIndex: number;
-  phase: "to_desk" | "handing_over" | "returning";
+  phase: "to_pickup" | "to_desk" | "handing_over" | "returning";
   holdTimer: number;
+  holdDuration: number;
   bubbleText: string;
+  currentStop?: SecretaryQueuedTask;
+  lastRowAisleZ?: number;
+  dropSpawned?: boolean;
   guestActorId?: string;
   guestReplyText?: string;
+}
+
+interface DeskDropEffect {
+  group: THREE.Group;
+  folder: THREE.Mesh;
+  ring: THREE.Mesh;
+  ringMat: THREE.MeshBasicMaterial;
+  sparks: THREE.Mesh[];
+  sparkMat: THREE.MeshBasicMaterial;
+  startPos: THREE.Vector3;
+  endPos: THREE.Vector3;
+  startRotY: number;
+  endRotY: number;
+  elapsed: number;
+  duration: number;
+  landed: boolean;
+  deskSlot: number;
+  targetStackIndex: number;
 }
 
 interface BaristaServiceState {
@@ -279,6 +306,8 @@ function buildSecretaryPath(
   target: SecretaryWaypoint,
   pickupFirst: boolean,
   pos: OfficePositions,
+  fromRowAisleZ?: number,
+  toRowAisleZ?: number,
 ): SecretaryWaypoint[] {
   const waypoints: SecretaryWaypoint[] = [];
   let curZone = getZoneForX(fromX, fromZ, pos);
@@ -308,6 +337,19 @@ function buildSecretaryPath(
     curZ = pos.workAisleZ;
   }
 
+  const exitWorkToCorridor = (startX: number, startZ: number, rowAisle?: number) => {
+    const curAisle = rowAisle ?? (startZ > pos.workAisleZ + 0.65 ? startZ : pos.workAisleZ);
+    if (Math.abs(startZ - curAisle) > 0.15) {
+      waypoints.push({ x: startX, z: curAisle });
+    }
+    if (curAisle > pos.workAisleZ + 0.65) {
+      if (startX > pos.workLeftAisleX + 0.35) {
+        waypoints.push({ x: pos.workLeftAisleX, z: curAisle });
+      }
+      waypoints.push({ x: pos.workLeftAisleX, z: pos.workAisleZ });
+    }
+  };
+
   const pushToBoss = (zFrom: "boss" | "lounge" | "work", startX: number, startZ: number) => {
     if (zFrom === "lounge") {
       waypoints.push(
@@ -318,8 +360,8 @@ function buildSecretaryPath(
         { x: pos.doorBossToLounge.x, z: pos.bossDivZ - 0.9 },
       );
     } else if (zFrom === "work") {
+      exitWorkToCorridor(startX, startZ, fromRowAisleZ);
       waypoints.push(
-        { x: startX, z: pos.workAisleZ },
         pos.doorWorkToBoss,
         pos.doorBossToWork,
       );
@@ -349,6 +391,7 @@ function buildSecretaryPath(
   }
 
   if (toZone === "work") {
+    const destAisle = toRowAisleZ ?? pos.workAisleZ;
     if (curZone === "lounge") {
       waypoints.push(
         { x: curX, z: curZ + 0.85 },
@@ -358,15 +401,39 @@ function buildSecretaryPath(
         pos.doorWorkToLounge,
         { x: pos.doorWorkToLounge.x, z: pos.workAisleZ },
       );
+      if (destAisle > pos.workAisleZ + 0.65) {
+        waypoints.push(
+          { x: pos.workLeftAisleX, z: pos.workAisleZ },
+          { x: pos.workLeftAisleX, z: destAisle },
+        );
+      }
     } else if (curZone === "boss") {
       if (curX < pos.secretaryHome.deskX - 1.2 && curZ < pos.bossDivZ - 0.9) {
         waypoints.push(bossFrontAisle);
       }
       waypoints.push(pos.doorBossToWork, pos.doorWorkToBoss);
+      if (destAisle > pos.workAisleZ + 0.65) {
+        waypoints.push(
+          { x: pos.workLeftAisleX, z: pos.workAisleZ },
+          { x: pos.workLeftAisleX, z: destAisle },
+        );
+      }
     } else {
-      waypoints.push({ x: curX, z: pos.workAisleZ });
+      const curAisle = fromRowAisleZ ?? (curZ > pos.workAisleZ + 0.65 ? curZ : pos.workAisleZ);
+      if (Math.abs(curZ - curAisle) > 0.15) {
+        waypoints.push({ x: curX, z: curAisle });
+      }
+      if (Math.abs(curAisle - destAisle) > 0.65) {
+        if (curX > pos.workLeftAisleX + 0.35) {
+          waypoints.push({ x: pos.workLeftAisleX, z: curAisle });
+        }
+        waypoints.push({ x: pos.workLeftAisleX, z: destAisle });
+      }
     }
-    waypoints.push({ x: target.x, z: pos.workAisleZ }, target);
+    waypoints.push({ x: target.x, z: destAisle });
+    if (Math.abs(destAisle - target.z) > 0.15 || target.rot !== undefined) {
+      waypoints.push(target);
+    }
     return waypoints;
   }
 
@@ -541,6 +608,11 @@ export function OfficeCanvas3D({
 
   const secretaryQueueRef = useRef<SecretaryQueuedTask[]>([]);
   const secretaryDeliveryRef = useRef<SecretaryDeliveryState | null>(null);
+  const deskDropEffectsRef = useRef<DeskDropEffect[]>([]);
+  const pendingDeskDropsRef = useRef(
+    new Map<number, { minVisibleCap: number; expiresAt: number }>(),
+  );
+  const deskStackBounceRef = useRef(new Map<string, number>());
   const baristaServiceRef = useRef<BaristaServiceState | null>(null);
   const nextBaristaServeRef = useRef<number>(0);
   const bossApprovalAnnounceRef = useRef<{ text: string; until: number } | null>(null);
@@ -806,44 +878,174 @@ export function OfficeCanvas3D({
     const dustMaterial = new THREE.MeshStandardMaterial({ color: "#d6d3cf", roughness: 1 });
     const sparkGeometry = new THREE.OctahedronGeometry(0.22);
     const sparkMaterial = new THREE.MeshBasicMaterial({ color: "#ffcf33" });
+    const dropRingGeometry = new THREE.RingGeometry(0.14, 0.25, 24);
+    const dropSparkGeometry = new THREE.OctahedronGeometry(0.055);
     const touchingPairs = new Map<string, [string, string]>();
+
+    const spawnDeskDropEffect = (
+      stop: SecretaryQueuedTask,
+      secActor: ChibiActor,
+      curPos: OfficePositions,
+    ) => {
+      if (stop.deskSlot === undefined) return;
+      const stacks = curPos.deskStacks[stop.deskSlot];
+      const chairPos = curPos.desks[stop.deskSlot];
+      if (!stacks || stacks.length === 0 || !chairPos) return;
+      const stackIdx = Math.max(0, Math.min(stacks.length - 1, stop.targetStackIndex ?? 0));
+      const targetStack = stacks[stackIdx]!;
+      const endPos = new THREE.Vector3();
+      targetStack.updateWorldMatrix(true, false);
+      targetStack.getWorldPosition(endPos);
+      if (endPos.lengthSq() < 0.01) {
+        endPos.set(chairPos.x - 0.95, 0.805, chairPos.z - 0.92 + 0.22);
+      }
+
+      const secRot = secActor.root.rotation.y;
+      const startPos = new THREE.Vector3(
+        secActor.root.position.x + Math.sin(secRot) * 0.42,
+        0.94,
+        secActor.root.position.z + Math.cos(secRot) * 0.42,
+      );
+
+      const group = new THREE.Group();
+      const folder = buildPortfolioDocMesh("#f59e0b");
+      folder.position.copy(startPos);
+      folder.rotation.set(0.35, secRot, 0);
+      group.add(folder);
+
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: "#fbbf24",
+        transparent: true,
+        opacity: 0.85,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const ring = new THREE.Mesh(dropRingGeometry, ringMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.set(endPos.x, endPos.y + 0.015, endPos.z);
+      ring.visible = false;
+      group.add(ring);
+
+      const sparkMat = new THREE.MeshBasicMaterial({
+        color: "#fde68a",
+        transparent: true,
+        opacity: 0.95,
+      });
+      const sparks: THREE.Mesh[] = [];
+      for (let si = 0; si < 3; si++) {
+        const sp = new THREE.Mesh(dropSparkGeometry, sparkMat);
+        sp.position.set(endPos.x, endPos.y + 0.06, endPos.z);
+        sp.visible = false;
+        sparks.push(sp);
+        group.add(sp);
+      }
+
+      scene.add(group);
+      deskDropEffectsRef.current.push({
+        group,
+        folder,
+        ring,
+        ringMat,
+        sparks,
+        sparkMat,
+        startPos,
+        endPos,
+        startRotY: secRot,
+        endRotY: targetStack.rotation.y,
+        elapsed: 0,
+        duration: 0.88,
+        landed: false,
+        deskSlot: stop.deskSlot,
+        targetStackIndex: stackIdx,
+      });
+    };
 
     const advanceSecretaryDelivery = (dt: number, now: number) => {
       const secretary = actorsRef.current.get("__secretary__");
       const curPos = positionsRef.current;
       if (!secretary || !curPos) return;
 
-      const startNextQueued = () => {
-        const next = secretaryQueueRef.current.shift();
-        if (!next) return false;
+      const popNextMuseTaskStop = (): SecretaryQueuedTask | undefined => {
+        let bestIdx = -1;
+        for (let i = 0; i < secretaryQueueRef.current.length; i++) {
+          const item = secretaryQueueRef.current[i]!;
+          if (item.kind !== "muse_task") continue;
+          if (bestIdx === -1) {
+            bestIdx = i;
+            continue;
+          }
+          const curBest = secretaryQueueRef.current[bestIdx]!;
+          const rowA = Math.round((item.rowAisleZ ?? item.targetZ) * 10);
+          const rowB = Math.round((curBest.rowAisleZ ?? curBest.targetZ) * 10);
+          if (rowA < rowB || (rowA === rowB && item.targetX < curBest.targetX)) {
+            bestIdx = i;
+          }
+        }
+        if (bestIdx === -1) return undefined;
+        return secretaryQueueRef.current.splice(bestIdx, 1)[0];
+      };
+
+      const startNextWave = (fromRowAisleZ?: number) => {
+        if (secretaryQueueRef.current.length === 0) return false;
+        const hasMuseTask = secretaryQueueRef.current.some((q) => q.kind === "muse_task");
         npcRestroomVisitsRef.current.delete("__secretary__");
-        const waypoints = buildSecretaryPath(
+
+        if (hasMuseTask) {
+          const pickupWaypoints = buildSecretaryPath(
+            secretary.root.position.x,
+            secretary.root.position.z,
+            "boss",
+            curPos.secretaryBossPickup,
+            false,
+            curPos,
+            fromRowAisleZ,
+          );
+          secretaryDeliveryRef.current = {
+            kind: "muse_task",
+            waypoints: pickupWaypoints,
+            wpIndex: 0,
+            phase: "to_pickup",
+            holdTimer: 0,
+            holdDuration: 0.78,
+            bubbleText: "📋 Đi giao việc",
+          };
+          secretary.docMesh.visible = false;
+          secretary.state = "idle";
+          setActorBubble(secretary, "📋 Đi giao việc", "assign");
+          return true;
+        }
+
+        const nextReport = secretaryQueueRef.current.shift();
+        if (!nextReport) return false;
+        const pickupWaypoints = buildSecretaryPath(
           secretary.root.position.x,
           secretary.root.position.z,
-          next.destZone,
-          { x: next.targetX, z: next.targetZ, rot: next.targetRot },
-          true,
+          "boss",
+          curPos.secretaryBossPickup,
+          false,
           curPos,
+          fromRowAisleZ,
         );
-
         secretaryDeliveryRef.current = {
-          kind: next.kind,
-          waypoints,
+          kind: "approval_report",
+          waypoints: pickupWaypoints,
           wpIndex: 0,
-          phase: "to_desk",
+          phase: "to_pickup",
           holdTimer: 0,
-          bubbleText: next.bubbleText,
-          guestActorId: next.guestActorId,
-          guestReplyText: next.guestReplyText,
+          holdDuration: 2.4,
+          bubbleText: nextReport.bubbleText,
+          currentStop: nextReport,
+          guestActorId: nextReport.guestActorId,
+          guestReplyText: nextReport.guestReplyText,
         };
-        secretary.docMesh.visible = true;
-        secretary.state = "present";
-        setActorBubble(secretary, next.bubbleText, "assign");
+        secretary.docMesh.visible = false;
+        secretary.state = "idle";
+        setActorBubble(secretary, nextReport.bubbleText, "assign");
         return true;
       };
 
       if (!secretaryDeliveryRef.current) {
-        if (!startNextQueued()) {
+        if (!startNextWave()) {
           if (npcRestroomVisitsRef.current.has("__secretary__")) {
             return;
           }
@@ -860,11 +1062,80 @@ export function OfficeCanvas3D({
       const deliv = secretaryDeliveryRef.current;
       if (!deliv) return;
 
-      if (deliv.phase === "to_desk") {
+      const beginHandover = () => {
+        deliv.phase = "handing_over";
+        deliv.holdDuration = deliv.kind === "approval_report" ? 2.4 : 0.78;
+        deliv.holdTimer = deliv.holdDuration;
+        secretary.state = "present";
+        if (deliv.kind === "muse_task" && deliv.currentStop) {
+          if (!deliv.dropSpawned) {
+            deliv.dropSpawned = true;
+            spawnDeskDropEffect(deliv.currentStop, secretary, curPos);
+          }
+          const hasMore = secretaryQueueRef.current.some((q) => q.kind === "muse_task");
+          secretary.docMesh.visible = hasMore;
+        } else {
+          secretary.docMesh.visible = true;
+          if (deliv.kind === "approval_report" && deliv.guestActorId && deliv.guestReplyText) {
+            guestRepliesRef.current.set(deliv.guestActorId, {
+              text: deliv.guestReplyText,
+              until: now + 3.4,
+              isApprovalOk: true,
+            });
+          }
+        }
+      };
+
+      if (deliv.phase === "to_pickup") {
+        const beginOutboundAfterPickup = () => {
+          if (deliv.kind === "muse_task") {
+            const firstStop = popNextMuseTaskStop();
+            if (!firstStop) {
+              secretaryDeliveryRef.current = null;
+              return;
+            }
+            deliv.currentStop = firstStop;
+            deliv.phase = "to_desk";
+            deliv.waypoints = buildSecretaryPath(
+              curPos.secretaryBossPickup.x,
+              curPos.secretaryBossPickup.z,
+              "work",
+              { x: firstStop.targetX, z: firstStop.targetZ, rot: firstStop.targetRot },
+              false,
+              curPos,
+              undefined,
+              firstStop.rowAisleZ,
+            );
+            deliv.wpIndex = 0;
+            deliv.dropSpawned = false;
+            secretary.docMesh.visible = true;
+            secretary.state = "present";
+            setActorBubble(secretary, "📋 Đi giao việc", "assign");
+          } else if (deliv.currentStop) {
+            const stop = deliv.currentStop;
+            deliv.phase = "to_desk";
+            deliv.waypoints = buildSecretaryPath(
+              curPos.secretaryBossPickup.x,
+              curPos.secretaryBossPickup.z,
+              stop.destZone,
+              { x: stop.targetX, z: stop.targetZ, rot: stop.targetRot },
+              false,
+              curPos,
+              undefined,
+              stop.rowAisleZ,
+            );
+            deliv.wpIndex = 0;
+            secretary.docMesh.visible = true;
+            secretary.state = "present";
+            setActorBubble(secretary, deliv.bubbleText, "assign");
+          } else {
+            secretaryDeliveryRef.current = null;
+          }
+        };
+
         const wp = deliv.waypoints[deliv.wpIndex];
         if (!wp) {
-          deliv.phase = "handing_over";
-          deliv.holdTimer = deliv.kind === "approval_report" ? 2.4 : 1.1;
+          beginOutboundAfterPickup();
           return;
         }
         secretary.tx = wp.x;
@@ -877,24 +1148,59 @@ export function OfficeCanvas3D({
         if (dist <= 0.16) {
           deliv.wpIndex += 1;
           if (deliv.wpIndex >= deliv.waypoints.length) {
-            deliv.phase = "handing_over";
-            deliv.holdTimer = deliv.kind === "approval_report" ? 2.4 : 1.1;
-            secretary.state = "present";
-            secretary.docMesh.visible = true;
-            if (deliv.kind === "approval_report" && deliv.guestActorId && deliv.guestReplyText) {
-              guestRepliesRef.current.set(deliv.guestActorId, {
-                text: deliv.guestReplyText,
-                until: now + 3.4,
-                isApprovalOk: true,
-              });
-            }
+            beginOutboundAfterPickup();
+          }
+        }
+      } else if (deliv.phase === "to_desk") {
+        const wp = deliv.waypoints[deliv.wpIndex];
+        if (!wp) {
+          beginHandover();
+          return;
+        }
+        secretary.tx = wp.x;
+        secretary.tz = wp.z;
+        if (wp.rot !== undefined) secretary.tRot = wp.rot;
+        const dist = Math.hypot(
+          wp.x - secretary.root.position.x,
+          wp.z - secretary.root.position.z,
+        );
+        if (dist <= 0.16) {
+          deliv.wpIndex += 1;
+          if (deliv.wpIndex >= deliv.waypoints.length) {
+            beginHandover();
           }
         }
       } else if (deliv.phase === "handing_over") {
         deliv.holdTimer -= dt;
         if (deliv.holdTimer <= 0) {
+          const finishedRowAisleZ = deliv.currentStop?.rowAisleZ;
+          if (deliv.kind === "muse_task") {
+            const nextStop = popNextMuseTaskStop();
+            if (nextStop) {
+              deliv.lastRowAisleZ = finishedRowAisleZ;
+              deliv.currentStop = nextStop;
+              deliv.phase = "to_desk";
+              deliv.waypoints = buildSecretaryPath(
+                secretary.root.position.x,
+                secretary.root.position.z,
+                "work",
+                { x: nextStop.targetX, z: nextStop.targetZ, rot: nextStop.targetRot },
+                false,
+                curPos,
+                finishedRowAisleZ,
+                nextStop.rowAisleZ,
+              );
+              deliv.wpIndex = 0;
+              deliv.dropSpawned = false;
+              secretary.docMesh.visible = true;
+              secretary.state = "present";
+              setActorBubble(secretary, "📋 Đi giao việc", "assign");
+              return;
+            }
+          }
+
           secretaryDeliveryRef.current = null;
-          if (!startNextQueued()) {
+          if (!startNextWave(finishedRowAisleZ)) {
             const returnWaypoints = buildSecretaryPath(
               secretary.root.position.x,
               secretary.root.position.z,
@@ -906,6 +1212,7 @@ export function OfficeCanvas3D({
               },
               false,
               curPos,
+              finishedRowAisleZ,
             );
             secretaryDeliveryRef.current = {
               kind: deliv.kind,
@@ -913,6 +1220,7 @@ export function OfficeCanvas3D({
               wpIndex: 0,
               phase: "returning",
               holdTimer: 0,
+              holdDuration: 0,
               bubbleText: "",
             };
             secretary.docMesh.visible = false;
@@ -923,7 +1231,7 @@ export function OfficeCanvas3D({
       } else if (deliv.phase === "returning") {
         if (secretaryQueueRef.current.length > 0) {
           secretaryDeliveryRef.current = null;
-          startNextQueued();
+          startNextWave();
           return;
         }
         const wp = deliv.waypoints[deliv.wpIndex];
@@ -2254,17 +2562,30 @@ export function OfficeCanvas3D({
               actor.torsoGroup.rotation.x = stopped ? 0.08 : Math.sin(t * 8) * 0.12;
               actor.bodyGroup.position.y = stopped ? 0 : Math.abs(Math.sin(t * 8)) * 0.08;
             } else if (actor.state === "present") {
+              const secDeliv =
+                actor.id === "__secretary__" ? secretaryDeliveryRef.current : null;
               const handingOver =
                 resultDeliveriesRef.current.get(actor.id)?.phase === "handover" ||
-                (actor.id === "__secretary__" &&
-                  secretaryDeliveryRef.current?.phase === "handing_over") ||
+                secDeliv?.phase === "handing_over" ||
                 (actor.id === "__barista__" && baristaServiceRef.current?.phase === "serve");
-              actor.armL.rotation.x = handingOver ? -0.82 : -0.58;
-              actor.armR.rotation.x = handingOver ? -0.82 : -0.58;
-              actor.forearmL.rotation.x = -0.68;
-              actor.forearmR.rotation.x = -0.68;
-              actor.torsoGroup.rotation.x = handingOver ? 0.06 : 0.02;
-              actor.bodyGroup.position.y = Math.abs(Math.sin(t * 4 + idx)) * 0.025;
+              if (secDeliv?.phase === "handing_over" && secDeliv.kind === "muse_task") {
+                const progress =
+                  1 - Math.max(0, Math.min(1, secDeliv.holdTimer / Math.max(0.01, secDeliv.holdDuration)));
+                const reach = progress < 0.65 ? Math.sin((progress / 0.65) * Math.PI) : 0;
+                actor.armL.rotation.x = -0.82 - reach * 0.42;
+                actor.armR.rotation.x = -0.82 - reach * 0.42;
+                actor.forearmL.rotation.x = -0.68 + reach * 0.24;
+                actor.forearmR.rotation.x = -0.68 + reach * 0.24;
+                actor.torsoGroup.rotation.x = 0.06 + reach * 0.22;
+                actor.bodyGroup.position.y = Math.abs(Math.sin(t * 4 + idx)) * 0.02;
+              } else {
+                actor.armL.rotation.x = handingOver ? -0.82 : -0.58;
+                actor.armR.rotation.x = handingOver ? -0.82 : -0.58;
+                actor.forearmL.rotation.x = -0.68;
+                actor.forearmR.rotation.x = -0.68;
+                actor.torsoGroup.rotation.x = handingOver ? 0.06 : 0.02;
+                actor.bodyGroup.position.y = Math.abs(Math.sin(t * 4 + idx)) * 0.025;
+              }
             } else if (actor.state === "receive") {
               actor.armL.rotation.x = -0.28;
               actor.forearmL.rotation.x = -0.35;
@@ -2353,6 +2674,91 @@ export function OfficeCanvas3D({
         }
       });
 
+      // Animate desk document placement drops (arc -> land on desk -> pulse ring + sparks)
+      if (deskDropEffectsRef.current.length > 0) {
+        const remainingDrops: DeskDropEffect[] = [];
+        for (const eff of deskDropEffectsRef.current) {
+          eff.elapsed += dt;
+          const flightDuration = 0.4;
+          if (eff.elapsed < flightDuration) {
+            const u = Math.max(0, eff.elapsed / flightDuration);
+            const ease = 1 - Math.pow(1 - u, 3);
+            eff.folder.position.lerpVectors(eff.startPos, eff.endPos, ease);
+            eff.folder.position.y += Math.sin(u * Math.PI) * 0.26 + 0.04 * (1 - ease);
+            eff.folder.rotation.x = 0.35 * (1 - ease);
+            eff.folder.rotation.y = lerpAngle(eff.startRotY, eff.endRotY, ease);
+            remainingDrops.push(eff);
+            continue;
+          }
+
+          if (!eff.landed) {
+            eff.landed = true;
+            eff.folder.position.copy(eff.endPos);
+            eff.folder.position.y += 0.02;
+            eff.folder.rotation.set(0, eff.endRotY, 0);
+            eff.ring.visible = true;
+            eff.sparks.forEach((sp) => {
+              sp.visible = true;
+            });
+            pendingDeskDropsRef.current.delete(eff.deskSlot);
+            const targetStack = positions.deskStacks[eff.deskSlot]?.[eff.targetStackIndex];
+            if (targetStack) {
+              targetStack.visible = true;
+            }
+            deskStackBounceRef.current.set(`${eff.deskSlot}:${eff.targetStackIndex}`, 0.32);
+          }
+
+          const settleDuration = eff.duration - flightDuration;
+          const v = Math.min(1, (eff.elapsed - flightDuration) / Math.max(0.01, settleDuration));
+          eff.folder.visible = v < 0.25;
+          eff.ring.scale.setScalar(1 + v * 2.2);
+          eff.ringMat.opacity = (1 - v) * 0.85;
+          eff.sparkMat.opacity = Math.max(0, 1 - v * 1.15);
+          eff.sparks.forEach((sp, si) => {
+            const ang = (si / eff.sparks.length) * Math.PI * 2 + 0.4;
+            const rad = 0.14 + v * 0.28;
+            sp.position.set(
+              eff.endPos.x + Math.cos(ang) * rad,
+              eff.endPos.y + 0.06 + v * 0.32,
+              eff.endPos.z + Math.sin(ang) * rad,
+            );
+            sp.scale.setScalar(Math.max(0.01, 1 - v));
+            sp.rotation.y += dt * 6;
+          });
+
+          if (eff.elapsed < eff.duration) {
+            remainingDrops.push(eff);
+          } else {
+            scene.remove(eff.group);
+            eff.ringMat.dispose();
+            eff.sparkMat.dispose();
+          }
+        }
+        deskDropEffectsRef.current = remainingDrops;
+      }
+
+      // Animate desk stack pop-in bounce when a document lands
+      if (deskStackBounceRef.current.size > 0) {
+        deskStackBounceRef.current.forEach((rem, key) => {
+          const [slotStr, idxStr] = key.split(":");
+          const stack = positions.deskStacks[Number(slotStr)]?.[Number(idxStr)];
+          const nextRem = rem - dt;
+          if (!stack || nextRem <= 0) {
+            if (stack) {
+              stack.scale.set(1, 1, 1);
+              stack.position.y = 0.805;
+            }
+            deskStackBounceRef.current.delete(key);
+          } else {
+            const u = 1 - nextRem / 0.32;
+            const bump = Math.sin(u * Math.PI);
+            stack.scale.set(1 + bump * 0.28, 1 + bump * 0.45, 1 + bump * 0.28);
+            stack.position.y = 0.805 + bump * 0.05;
+            deskStackBounceRef.current.set(key, nextRem);
+          }
+        });
+      }
+
       // Animate monitor screens ONLY for desks whose Muse is actively working
       positions.deskScreenMaterials.forEach((mat, di) => {
         if (workingDeskIndicesRef.current.has(di)) {
@@ -2387,10 +2793,20 @@ export function OfficeCanvas3D({
       renderer.domElement.removeEventListener("pointerup", handlePointerUp);
       controls.dispose();
       fightClouds.forEach((cloud) => scene.remove(cloud));
+      deskDropEffectsRef.current.forEach((eff) => {
+        scene.remove(eff.group);
+        eff.ringMat.dispose();
+        eff.sparkMat.dispose();
+      });
+      deskDropEffectsRef.current = [];
+      pendingDeskDropsRef.current.clear();
+      deskStackBounceRef.current.clear();
       dustGeometry.dispose();
       dustMaterial.dispose();
       sparkGeometry.dispose();
       sparkMaterial.dispose();
+      dropRingGeometry.dispose();
+      dropSparkGeometry.dispose();
       if (envGroupRef.current) {
         scene.remove(envGroupRef.current);
         disposeObject3D(envGroupRef.current);
@@ -2480,6 +2896,14 @@ export function OfficeCanvas3D({
     cameraGlideRef.current = null;
     secretaryQueueRef.current = [];
     secretaryDeliveryRef.current = null;
+    deskDropEffectsRef.current.forEach((eff) => {
+      scene.remove(eff.group);
+      eff.ringMat.dispose();
+      eff.sparkMat.dispose();
+    });
+    deskDropEffectsRef.current = [];
+    pendingDeskDropsRef.current.clear();
+    deskStackBounceRef.current.clear();
     baristaServiceRef.current = null;
 
     const dirActor = actorsRef.current.get("__director__");
@@ -2708,19 +3132,50 @@ export function OfficeCanvas3D({
       }
       actor.tag.classList.toggle("is-selected", m.id === selectedMemberId);
 
+      const nowSec = performance.now() / 1000;
+      const shouldQueueTask = Boolean(
+        m.event_id &&
+          !seenEventIdsRef.current.has(m.event_id) &&
+          ((seededInitialEventsRef.current && (isReceiving || isWorking)) || isReceiving),
+      );
+      if (m.event_id) {
+        seenEventIdsRef.current.add(m.event_id);
+      }
+
       const stacks = pos.deskStacks[deskSlot];
+      let targetStackIndex = 0;
       if (stacks) {
         const jobCount =
           isSleeping || isPresenting || isRejected
             ? 0
             : Math.max(m.active_jobs_count ?? 0, isReceiving || isWorking ? 1 : 0);
-        const visibleCount = Math.min(stacks.length, Math.max(0, jobCount));
+        const desiredVisible = Math.min(stacks.length, Math.max(0, jobCount));
+        targetStackIndex = Math.max(0, Math.min(stacks.length - 1, desiredVisible - 1));
+
+        if (desiredVisible === 0) {
+          pendingDeskDropsRef.current.delete(deskSlot);
+        } else if (shouldQueueTask) {
+          const prevVisible = stacks.reduce((acc, st) => acc + (st.visible ? 1 : 0), 0);
+          pendingDeskDropsRef.current.set(deskSlot, {
+            minVisibleCap: Math.min(prevVisible, desiredVisible - 1),
+            expiresAt: nowSec + 60,
+          });
+        }
+
+        const pendingDrop = pendingDeskDropsRef.current.get(deskSlot);
+        let effectiveVisible = desiredVisible;
+        if (pendingDrop) {
+          if (nowSec < pendingDrop.expiresAt) {
+            effectiveVisible = Math.min(desiredVisible, pendingDrop.minVisibleCap);
+          } else {
+            pendingDeskDropsRef.current.delete(deskSlot);
+          }
+        }
         stacks.forEach((stack, si) => {
-          stack.visible = si < visibleCount;
+          stack.visible = si < effectiveVisible;
         });
       }
 
-      const nowSec = performance.now() / 1000;
       let jobBubbleExpired = false;
       if (isReceiving || isWorking) {
         const bubbleKey = `${m.event_id ?? ""}|${m.bubble_text ?? ""}|${isReceiving ? "r" : "w"}`;
@@ -2800,18 +3255,34 @@ export function OfficeCanvas3D({
         delete actor.tag.dataset.leisurePhase;
       }
 
-      // Secretary carries newly assigned task folder to the Muse's desk
-      if (m.event_id && !seenEventIdsRef.current.has(m.event_id)) {
-        seenEventIdsRef.current.add(m.event_id);
-        if ((seededInitialEventsRef.current && (isReceiving || isWorking)) || isReceiving) {
-          secretaryQueueRef.current.push({
+      // Secretary carries newly assigned task folders to all assigned Muses' desks in one trip
+      if (shouldQueueTask) {
+        const activeDeliv = secretaryDeliveryRef.current;
+        const alreadyHeadingHere =
+          activeDeliv?.kind === "muse_task" &&
+          activeDeliv.phase === "to_desk" &&
+          activeDeliv.currentStop?.memberId === m.id;
+        if (!alreadyHeadingHere) {
+          const stopData: SecretaryQueuedTask = {
             kind: "muse_task",
             destZone: "work",
             targetX: desk.x - 1.45,
-            targetZ: desk.z + 0.65,
-            targetRot: Math.PI / 2,
-            bubbleText: `📄 Đưa việc → ${m.display_name}`,
-          });
+            targetZ: desk.z - 0.15,
+            targetRot: Math.atan2(0.5, -0.55),
+            rowAisleZ: desk.z + 0.65,
+            bubbleText: "📋 Đi giao việc",
+            memberId: m.id,
+            deskSlot,
+            targetStackIndex,
+          };
+          const existingIdx = secretaryQueueRef.current.findIndex(
+            (q) => q.kind === "muse_task" && q.memberId === m.id,
+          );
+          if (existingIdx >= 0) {
+            secretaryQueueRef.current[existingIdx] = stopData;
+          } else {
+            secretaryQueueRef.current.push(stopData);
+          }
         }
       }
 

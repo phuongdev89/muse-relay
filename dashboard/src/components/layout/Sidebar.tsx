@@ -116,6 +116,7 @@ function QuotaRing(props: { report: UsageReport; museName: string }) {
 }
 
 export function Sidebar(props: {
+  isAdmin?: boolean;
   muses: Muse[];
   projects: Project[];
   projectAgents: ProjectAgent[];
@@ -397,7 +398,7 @@ export function Sidebar(props: {
           {/* Mission Control — expandable node (same chevron pattern as the
            * project tree) with one sub-item per section; the in-page tab bar
            * is gone, the sidebar drives the room entirely. */}
-          <div
+          {props.isAdmin && <div
             className="proj-node mc-node"
             ref={mcNode}
             onPointerLeave={() => {
@@ -492,7 +493,7 @@ export function Sidebar(props: {
                 </NavigationLink>
               </div>
             )}
-          </div>
+          </div>}
 
           <div className="proj-node">
             <div className={`proj-head${activeStudioToolId || active?.kind === "office" ? " active" : ""}`}>

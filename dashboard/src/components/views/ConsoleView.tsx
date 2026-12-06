@@ -1,3 +1,4 @@
+import { useImageText } from "../../lib/imageAgents";
 import { fmtTimeWithAge } from "../../lib/format";
 import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -8,6 +9,7 @@ import {
   revokeApiKey,
   type ApiKeyRow,
   type CreatedApiKey,
+  type OwnerUser,
 } from "../../lib/api";
 import { fmtRelativeAge, type MuseFleetSummary } from "../../lib/format";
 import { useLang, type I18nKey } from "../../lib/i18n";
@@ -30,6 +32,7 @@ import { AgentsAdminView } from "./AgentsAdminView";
 import { ApiDocsTab } from "./ApiDocsView";
 import { ApiLogsTab } from "./ApiLogsView";
 import { MigrationsView } from "./MigrationsView";
+import { UsersAdminView } from "./UsersAdminView";
 
 /** One pane-head per tab: the header carries the function's own title (the
  * same label the sidebar submenu uses), not a fixed "Mission Control" banner.
@@ -39,13 +42,15 @@ const TAB_HEAD: Record<ConsoleTab, { titleKey: I18nKey; subKey: I18nKey }> = {
   migrations: { titleKey: "mc.tabMigrations", subKey: "mc.tabMigrationsSub" },
   keys: { titleKey: "mc.tabKeys", subKey: "keys.sub" },
   docs: { titleKey: "mc.tabDocs", subKey: "docs.sub" },
+  users: { titleKey: "mc.tabUsers", subKey: "users.sub" },
 };
 
 /** Mission Control — the admin home. One section per room, selected by the
  * sidebar submenu (prop `tab`); the old in-page tab bar is gone. Sections:
- * Agents · Patches (Migrations) · API Keys (+ Request History) · API Docs. */
+ * Agents · Patches (Migrations) · API Keys (+ Request History) · API Docs · Users. */
 export function ConsoleView(props: {
   tab: ConsoleTab;
+  currentUser?: OwnerUser;
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
   projectAgents: ProjectAgent[];
@@ -73,6 +78,8 @@ export function ConsoleView(props: {
 }) {
   const { t } = useLang();
   const { tab, onSwitchTab, inspectorOpen, onToggleInspector, ...restProps } = props;
+  const x=useImageText();
+  const [imageCreateOpen,setImageCreateOpen]=useState(false);
   const [oaiCreateOpen, setOaiCreateOpen] = useState(false);
   const [keysCreateOpen, setKeysCreateOpen] = useState(false);
   const [keysRefreshTick, setKeysRefreshTick] = useState(0);
@@ -113,6 +120,7 @@ export function ConsoleView(props: {
                 <PlusIcon size={14} />
                 <span>{t("agents.addOpenAI")}</span>
               </button>
+              <button type="button" className="btn-ghost" onClick={()=>setImageCreateOpen(true)}><PlusIcon size={14}/><span>{x("add")}</span></button>
               <button
                 type="button"
                 className="btn-ghost"
@@ -162,7 +170,7 @@ export function ConsoleView(props: {
                 <span className="hide-xs">{t("common.refresh")}</span>
               </button>
             </>
-          ) : (
+          ) : tab === "docs" ? (
             <button
               type="button"
               className="btn-ghost"
@@ -171,7 +179,7 @@ export function ConsoleView(props: {
               <ChevronLeftIcon size={14} />
               <span>{t("keys.backToKeys")}</span>
             </button>
-          )}
+          ) : null}
           {(tab === "agents" || tab === "migrations") && (
             <button
               type="button"
@@ -208,12 +216,18 @@ export function ConsoleView(props: {
           />
         </div>
       )}
+      {tab === "users" && props.currentUser && (
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabUsers")}>
+          <UsersAdminView currentUser={props.currentUser} />
+        </div>
+      )}
       {tab === "docs" && (
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabDocs")}>
           <ApiDocsTab />
         </div>
       )}
 
+      {tab === "agents" && imageCreateOpen && <OpenAIAgentModal agent={null} modality="image" onClose={()=>setImageCreateOpen(false)} onSaved={()=>props.onOpenAIChanged()}/>}
       {tab === "agents" && oaiCreateOpen && (
         <OpenAIAgentModal
           agent={null}

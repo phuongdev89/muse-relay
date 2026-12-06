@@ -40,7 +40,15 @@ import {
 } from "./resources.js";
 import { env, isSubmitFrozen } from "./env.js";
 import { relayEvents } from "./events.js";
-import { saveGatewayFile } from "./files.js";
+import {
+  linkGatewayFilesToConversation,
+  resolveConversationIdByThread,
+  saveGatewayFile,
+} from "./files.js";
+import {
+  deleteConversationAndGc,
+  deleteRelayProjectAndGc,
+} from "./fileGc.js";
 import {
   buildGroupRules,
   fanoutGroupMessage,
@@ -103,6 +111,8 @@ export interface MuseRow {
   setup_done?: boolean | null;
   last_claim_at?: string | null;
   token_rotated_at?: string | null;
+  email_owner?: string | null;
+  last_qa_score?: number | null;
 }
 
 const MUSE_LIVE_WINDOW_MS = 3 * 60_000;
@@ -422,6 +432,18 @@ export function insertMuseJobSync(opts: {
       signature,
       createdAt,
     );
+    try {
+      const threadId =
+        typeof opts.params?.thread_id === "string"
+          ? opts.params.thread_id
+          : null;
+      const convId = resolveConversationIdByThread(opts.ownerId, threadId);
+      if (convId) {
+        linkGatewayFilesToConversation(opts.ownerId, convId, opts.params);
+      }
+    } catch {
+      // best-effort conversation file linking
+    }
     relayEvents.emitMessageQueued(recipient, id);
     return { id, created_at: createdAt };
   } catch (err) {
@@ -629,6 +651,8 @@ interface MuseSqliteRow {
   setup_done: number | null;
   last_claim_at: string | null;
   token_rotated_at: string | null;
+  email_owner: string | null;
+  last_qa_score: number | null;
 }
 
 function mapMuseSqliteRow(row: MuseSqliteRow): MuseRow {
@@ -646,6 +670,11 @@ function mapMuseSqliteRow(row: MuseSqliteRow): MuseRow {
         : Boolean(row.setup_done),
     last_claim_at: row.last_claim_at,
     token_rotated_at: row.token_rotated_at,
+    email_owner: row.email_owner ?? null,
+    last_qa_score:
+      typeof row.last_qa_score === "number" && Number.isFinite(row.last_qa_score)
+        ? row.last_qa_score
+        : null,
   };
 }
 
@@ -653,7 +682,8 @@ async function listOwnerMuses(ownerId: string): Promise<MuseRow[] | null> {
   const rows = db
     .prepare(
       `SELECT id, recipient, name, cap_chat, cap_image, cap_video,
-              created_at, setup_done, last_claim_at, token_rotated_at
+              created_at, setup_done, last_claim_at, token_rotated_at,
+              email_owner, last_qa_score
        FROM relay_muses
        WHERE owner_id = ?
        ORDER BY created_at ASC, id ASC`,
@@ -669,7 +699,8 @@ export async function resolveMuseModel(
   const row = db
     .prepare(
       `SELECT id, recipient, name, cap_chat, cap_image, cap_video,
-              created_at, setup_done, last_claim_at, token_rotated_at
+              created_at, setup_done, last_claim_at, token_rotated_at,
+              email_owner, last_qa_score
        FROM relay_muses
        WHERE owner_id = ? AND LOWER(recipient) = ?
        LIMIT 1`,
@@ -1945,29 +1976,8 @@ async function handleDeleteProject(req: Request, res: Response): Promise<void> {
     sendOpenAIError(res, entry, 404, "project_not_found", "The project does not exist.");
     return;
   }
-  const deleted = db.transaction(() => {
-    const convs = db
-      .prepare(
-        "SELECT group_id FROM relay_conversations WHERE project_id = ? AND owner_id = ? AND group_id IS NOT NULL",
-      )
-      .all(id, key.owner_id) as Array<{ group_id: string | null }>;
-
-    const del = db
-      .prepare("DELETE FROM relay_projects WHERE id = ? AND owner_id = ?")
-      .run(id, key.owner_id);
-    if (del.changes === 0) return false;
-
-    const delGroupStmt = db.prepare(
-      "DELETE FROM relay_groups WHERE id = ? AND owner_id = ?",
-    );
-    for (const c of convs) {
-      if (typeof c.group_id === "string" && UUID_RE.test(c.group_id)) {
-        delGroupStmt.run(c.group_id, key.owner_id);
-      }
-    }
-    return true;
-  })();
-  if (!deleted) {
+  const outcome = deleteRelayProjectAndGc(key.owner_id, id);
+  if (!outcome.deleted) {
     sendOpenAIError(res, entry, 404, "project_not_found", "The project does not exist.");
     return;
   }
@@ -2210,34 +2220,9 @@ async function handleDeleteConversation(req: Request, res: Response): Promise<vo
     sendOpenAIError(res, entry, 404, "conversation_not_found", "The conversation does not exist.");
     return;
   }
-  const deleted = db.transaction(() => {
-    const conv = db
-      .prepare(
-        "SELECT id, group_id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
-      )
-      .get(id, key.owner_id) as { id: string; group_id: string | null } | undefined;
-    if (!conv) return false;
+  const outcome = deleteConversationAndGc(key.owner_id, id);
 
-    db.prepare(
-      "DELETE FROM relay_conversations WHERE id = ? AND owner_id = ?",
-    ).run(id, key.owner_id);
-
-    if (conv.group_id) {
-      db.prepare("DELETE FROM relay_groups WHERE id = ? AND owner_id = ?").run(
-        conv.group_id,
-        key.owner_id,
-      );
-      db.prepare(
-        "DELETE FROM relay_messages WHERE owner_id = ? AND json_extract(params, '$.thread_id') = ?",
-      ).run(key.owner_id, conv.group_id);
-    }
-    db.prepare(
-      "DELETE FROM relay_messages WHERE owner_id = ? AND json_extract(params, '$.thread_id') = ?",
-    ).run(key.owner_id, id);
-    return true;
-  })();
-
-  if (!deleted) {
+  if (!outcome.deleted) {
     sendOpenAIError(res, entry, 404, "conversation_not_found", "The conversation does not exist.");
     return;
   }

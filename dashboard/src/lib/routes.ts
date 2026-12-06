@@ -81,3 +81,12 @@ export function pathToRoom(pathname: string, hash?: string): ActiveRoom {
 export function locationToRoom(loc: Location): ActiveRoom {
   return pathToRoom(loc.pathname, loc.hash);
 }
+
+/** Dashboard permissions are applied to URL restore, history and in-app navigation. */
+export function canAccessRoom(room: ActiveRoom, role: "admin" | "user" | undefined): boolean {
+  return role === "admin" || (room?.kind !== "agents" && room?.kind !== "settings");
+}
+
+export function accessibleRoom(room: ActiveRoom, role: "admin" | "user" | undefined): ActiveRoom {
+  return canAccessRoom(room, role) ? room : { kind: "overview" };
+}

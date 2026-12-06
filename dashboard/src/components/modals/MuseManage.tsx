@@ -97,7 +97,7 @@ export function MuseManageMenu(props: {
 
 // ---- dialogs ----------------------------------------------------------------
 
-// Updates display name and routing capabilities for a Muse via updateMuse().
+// Updates display name, owner email, and routing capabilities for a Muse via updateMuse().
 export function EditDialog(props: {
   muse: Muse;
   onClose: () => void;
@@ -113,18 +113,30 @@ export function EditDialog(props: {
   ) => void;
 }) {
   const [name, setName] = useState(props.muse.name);
+  const [email, setEmail] = useState(props.muse.email_owner ?? "");
+  const emailInputRef = useRef<HTMLInputElement>(null);
   const [caps, setCaps] = useState<MuseCaps>({
     cap_chat: props.muse.cap_chat,
     cap_image: props.muse.cap_image,
     cap_video: props.muse.cap_video,
   });
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const { t } = useLang();
 
   async function save() {
+    if (saving) return;
     const trimmedName = name.trim();
     if (trimmedName.length < 1 || trimmedName.length > 64) {
       setError(t("mm.nameErr"));
+      return;
+    }
+    const trimmedEmail = email.trim();
+    if (
+      (emailInputRef.current && !emailInputRef.current.checkValidity()) ||
+      trimmedEmail.length > 256
+    ) {
+      setError(t("mm.emailErr"));
       return;
     }
     if (!caps.cap_chat && !caps.cap_image && !caps.cap_video) {
@@ -133,11 +145,15 @@ export function EditDialog(props: {
     }
     const patch: {
       name?: string;
+      email_owner?: string | null;
       cap_chat?: boolean;
       cap_image?: boolean;
       cap_video?: boolean;
     } = {};
     if (trimmedName !== props.muse.name) patch.name = trimmedName;
+    const nextEmail = trimmedEmail || null;
+    const prevEmail = props.muse.email_owner?.trim() || null;
+    if (nextEmail !== prevEmail) patch.email_owner = nextEmail;
     for (const key of ["cap_chat", "cap_image", "cap_video"] as const) {
       if (caps[key] !== props.muse[key]) patch[key] = caps[key];
     }
@@ -145,7 +161,10 @@ export function EditDialog(props: {
       props.onClose();
       return;
     }
+    setError("");
+    setSaving(true);
     const err = await updateMuse(props.muse.recipient, patch);
+    setSaving(false);
     if (err) {
       setError(t("mm.saveErr", { err }));
       return;
@@ -165,7 +184,23 @@ export function EditDialog(props: {
         maxLength={64}
         onChange={(e) => setName(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter") save();
+          if (e.key === "Enter") void save();
+        }}
+      />
+      <label htmlFor="ed-email" style={{ marginTop: "var(--space-sm)" }}>
+        {t("mm.emailLabel")}
+      </label>
+      <input
+        ref={emailInputRef}
+        id="ed-email"
+        type="email"
+        autoComplete="email"
+        value={email}
+        maxLength={256}
+        placeholder={t("mm.emailPlaceholder")}
+        onChange={(e) => setEmail(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") void save();
         }}
       />
       <label style={{ marginTop: "var(--space-sm)" }}>{t("mm.capsLabel")}</label>
@@ -175,8 +210,12 @@ export function EditDialog(props: {
       </p>
       <ErrorMsg text={error} />
       <div className="actions">
-        <button className="btn" onClick={save}>{t("common.save")}</button>
-        <button className="btn-ghost" onClick={props.onClose}>{t("common.cancel")}</button>
+        <button type="button" className="btn" disabled={saving} onClick={() => void save()}>
+          {t("common.save")}
+        </button>
+        <button type="button" className="btn-ghost" disabled={saving} onClick={props.onClose}>
+          {t("common.cancel")}
+        </button>
       </div>
     </Modal>
   );

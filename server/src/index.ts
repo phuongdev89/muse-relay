@@ -2,12 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { mountAgents } from "./agents.js";
+import { mountImageJobs, startImageJobs, stopImageJobs } from "./imageJobs.js";
 import { mountApiKeys } from "./apikeys.js";
 import {
   bootstrapOwnerUser,
   isAuthConfigured,
   mountAuth,
   requireOwnerAuth,
+  requireAdminAuth,
 } from "./auth.js";
 import { closeDb, startMaintenance } from "./db.js";
 import {
@@ -107,7 +109,7 @@ app.post(
   handleResourceDistribute,
 );
 
-app.post("/api/openai/test", requireOwnerAuth, jsonParser, handleOpenAITest);
+app.post("/api/openai/test", requireAdminAuth, jsonParser, handleOpenAITest);
 app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
 mountTools(app);
 registerOfficeRoutes(app);
@@ -115,6 +117,7 @@ mountCinemaManagers(app);
 mountAgents(app);
 mountPatches(app);
 mountOwnerApi(app);
+mountImageJobs(app);
 mountProductionVerbose(app);
 mountFiles(app);
 
@@ -169,6 +172,7 @@ startPatchSyncLoop();
 startLeaseSweeper();
 startUsageScheduler();
 startCinemaManagers();
+startImageJobs();
 const stopProductionVerbose = startProductionVerbose();
 
 const server = app.listen(env.port, () => {
@@ -199,6 +203,7 @@ function handleShutdown(signal: string): void {
   stopPatchSyncLoop();
   stopUsageScheduler();
   stopCinemaManagers();
+  stopImageJobs();
   stopProductionVerbose();
 
   // Phase 2: keep HTTP/WS server open during grace window so in-flight

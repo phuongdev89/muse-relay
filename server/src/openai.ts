@@ -324,6 +324,10 @@ function buildAnthropicPayload(opts: {
   return body;
 }
 
+const CODEX_CLI_USER_AGENT =
+  "codex_cli_rs/0.118.0 (Linux 6.6.0; x86_64) xterm-256color";
+const CLAUDE_CODE_USER_AGENT = "claude-cli/2.1.63 (external, cli)";
+
 function buildWireHeaders(
   apiKey: string,
   wireApi: OpenAIWireApi,
@@ -337,8 +341,16 @@ function buildWireHeaders(
     headers["x-api-key"] = apiKey;
     headers["Authorization"] = `Bearer ${apiKey}`;
     headers["anthropic-version"] = "2023-06-01";
+    headers["User-Agent"] = CLAUDE_CODE_USER_AGENT;
+    headers["x-app"] = "cli";
+    headers["X-Stainless-Lang"] = "js";
+    headers["X-Stainless-Runtime"] = "node";
+    headers["X-Stainless-Arch"] = "x64";
+    headers["X-Stainless-OS"] = "Linux";
   } else {
     headers["Authorization"] = `Bearer ${apiKey}`;
+    headers["User-Agent"] = CODEX_CLI_USER_AGENT;
+    headers["originator"] = "codex_cli_rs";
   }
   return headers;
 }
@@ -504,7 +516,7 @@ export async function fetchOpenAIAgentById(
 ): Promise<{ row: OpenAIAgentRow | null; status: number; error?: string }> {
   const row = db
     .prepare(
-      "SELECT name, base_url, model, api_key, wire_api, system_prompt FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ? LIMIT 1",
+      "SELECT name, base_url, model, api_key, wire_api, system_prompt FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ? AND modality = 'chat' AND archived_at IS NULL LIMIT 1",
     )
     .get(agentId.toLowerCase(), ownerId) as OpenAIAgentRow | undefined;
   if (!row) {
@@ -1482,7 +1494,7 @@ export async function handleOpenAIChat(
   const auth = getOwnerAuth(req);
   if (body.message_id !== undefined && (
     typeof body.message_id !== "string" || !UUID_RE.test(body.message_id) || !conversationId ||
-    !db.prepare("SELECT id FROM relay_openai_messages WHERE id = ? AND conversation_id = ? AND owner_id = ?")
+    !db.prepare("SELECT id FROM relay_openai_messages WHERE id = ? AND conversation_id = ? AND owner_id = ? AND execution_kind = 'chat' AND image_job_id IS NULL")
       .get(body.message_id, conversationId, auth.userId)
   )) {
     res.status(400).json({ error: "invalid_message_id" });

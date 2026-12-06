@@ -7,6 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { backfillConversationFiles } from "../server/src/db/schema.js";
 
 const ROOT_DIR = path.resolve(import.meta.dirname, "..");
 const SERVER_ENTRY = path.join(ROOT_DIR, "server", "dist", "index.js");
@@ -535,8 +536,13 @@ async function main(): Promise<void> {
       const prose = templateMatch[1]!;
       const agentProse = prose
         .replace(/"owner"\|"muse"/g, "")
-        .replaceAll("https://github.com/phuongdev89/muse-relay-helper", "");
+        .replaceAll("https://github.com/phuongdev89/muse-relay-helper", "")
+        .replaceAll("https://github.com/phuongdev89/muse-webapp-relay-watcher", "");
       assert.equal(/\bmuse\b/i.test(agentProse), false, "Found 'muse' in instructions prose");
+      assert.ok(
+        prose.includes("https://github.com/phuongdev89/muse-webapp-relay-watcher"),
+        "Expected muse-webapp-relay-watcher repo URL in instructions.ts",
+      );
       assert.equal(/\bbot\b/i.test(prose), false, "Found 'bot' in instructions prose");
       assert.equal(/handbook|chapter|old relay|clean up your old/i.test(prose), false, "Found forbidden handbook/old-relay wording");
       // Ensure groups.ts buildGroupRules uses 'agent', not 'Muse' or 'bot' or legacy storage wording
@@ -6095,6 +6101,355 @@ async function main(): Promise<void> {
       assert.equal(collected.length, totalOai);
       assert.equal(collected[0], "oai-msg-000");
       assert.equal(collected[totalOai - 1], "oai-msg-309");
+    });
+
+    await test("14d. relay_conversation_files M2M tracking, backfill, shared SHA-256 GC, clearMuseThread & agent deletion", async () => {
+      const ownerTok8 = await loginOwner(srv8.baseUrl, ownerEmail, initialPassword);
+      const ownerHeaders8 = {
+        Authorization: `Bearer ${ownerTok8}`,
+        "Content-Type": "application/json",
+      };
+      const meRes = await httpJson(`${srv8.baseUrl}/api/auth/me`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${ownerTok8}` },
+      });
+      assert.equal(meRes.status, 200);
+      const ownerId = (meRes.body as { user: { id: string } }).user.id;
+
+      const museGc = await seedMuseOn(srv8.baseUrl, ownerTok8, "GcMuse");
+      const oaCreate = await httpJson(`${srv8.baseUrl}/api/openai-agents`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          name: "GcGPT",
+          base_url: "https://api.openai.com/v1",
+          model: "gpt-4o-mini",
+          api_key: "sk-test-gc",
+          system_prompt: "GC test",
+        }),
+      });
+      assert.equal(oaCreate.status, 201);
+      const oaId = (oaCreate.body as { data: { id: string } }).data.id;
+
+      const projRes = await httpJson(`${srv8.baseUrl}/api/projects`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({ name: "GC Test Project" }),
+      });
+      assert.equal(projRes.status, 201);
+      const projId = (projRes.body as { data: { id: string } }).data.id;
+
+      await httpJson(`${srv8.baseUrl}/api/projects/${projId}/agents`, {
+        method: "PUT",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          desired: [
+            { agent_kind: "openai", agent_ref: oaId, agent_name: "GcGPT" },
+            { agent_kind: "muse", agent_ref: museGc.recipient, agent_name: museGc.name },
+          ],
+        }),
+      });
+
+      const grpRes = await httpJson(`${srv8.baseUrl}/api/groups`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          name: "GC Group B",
+          members: [{ muse_recipient: museGc.recipient, name: museGc.name }],
+        }),
+      });
+      assert.equal(grpRes.status, 201);
+      const grpId = (grpRes.body as { id: string }).id;
+
+      const convARes = await httpJson(`${srv8.baseUrl}/api/conversations`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          project_id: projId,
+          title: "GC Conv A",
+          mode: "openai",
+          participants: [{ kind: "openai", ref: oaId, name: "GcGPT" }],
+        }),
+      });
+      assert.equal(convARes.status, 201);
+      const convA = (convARes.body as { data: { id: string } }).data.id;
+
+      const convBRes = await httpJson(`${srv8.baseUrl}/api/conversations`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          project_id: projId,
+          title: "GC Conv B",
+          mode: "mixed",
+          group_id: grpId,
+          participants: [
+            { kind: "openai", ref: oaId, name: "GcGPT" },
+            { kind: "muse", ref: museGc.recipient, name: museGc.name },
+          ],
+        }),
+      });
+      assert.equal(convBRes.status, 201);
+      const convB = (convBRes.body as { data: { id: string } }).data.id;
+
+      const uploadFile = async (
+        name: string,
+        bytes: Buffer,
+        opts?: { threadId?: string; recipient?: string; viaResources?: boolean },
+      ) => {
+        const url = opts?.viaResources
+          ? `${srv8.baseUrl}/api/resources/upload`
+          : `${srv8.baseUrl}/api/files/upload`;
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${ownerTok8}`,
+          "Content-Type": "application/octet-stream",
+          "x-file-name": encodeURIComponent(name),
+          "x-mime-type": "text/plain",
+        };
+        if (opts?.viaResources) {
+          headers["x-recipient"] = opts.recipient ?? "owner";
+        }
+        if (opts?.threadId) headers["x-thread-id"] = opts.threadId;
+        const r = await fetch(url, { method: "POST", headers, body: new Uint8Array(bytes) });
+        assert.ok(r.status === 200 || r.status === 201, `upload ${name} failed: ${r.status}`);
+        const j = (await r.json()) as { file_id?: string; path: string; deduplicated?: boolean };
+        const idMatch = /^gw:\/\/([0-9a-f-]+)\//i.exec(j.path);
+        return { id: j.file_id ?? idMatch![1]!.toLowerCase(), gwPath: j.path, deduplicated: Boolean(j.deduplicated) };
+      };
+
+      const fileA = await uploadFile("exclusive-a.txt", Buffer.from("exclusive-a-content-" + crypto.randomUUID()), {
+        threadId: convA,
+      });
+      const fileB = await uploadFile("exclusive-b.txt", Buffer.from("exclusive-b-content-" + crypto.randomUUID()), {
+        threadId: convB,
+        viaResources: true,
+      });
+      const sharedBytes = Buffer.from("shared-sha256-content-" + crypto.randomUUID());
+      const shared1 = await uploadFile("shared.txt", sharedBytes, { threadId: convA });
+      const shared2 = await uploadFile("shared-again.txt", sharedBytes, { threadId: convB, viaResources: true });
+      assert.equal(shared2.deduplicated, true);
+      assert.equal(shared2.id, shared1.id, "Shared SHA-256 must reuse same file_id");
+
+      // Also record OpenAI messages in convA referencing fileA & shared1
+      const oaiMsgRes = await httpJson(`${srv8.baseUrl}/api/conversations/${convA}/openai-messages`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          role: "owner",
+          agent_name: "Owner",
+          content: `Check ${shared1.gwPath}`,
+          file_paths: [fileA.gwPath],
+        }),
+      });
+      assert.equal(oaiMsgRes.status, 201);
+
+      // Send group message in convB and have Muse upload output WITHOUT x-thread-id (tests message_id thread lookup fallback!)
+      const grpSub = await httpJson(`${srv8.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          group_id: grpId,
+          action: "chat",
+          params: { prompt: `@${museGc.name} inspect`, reference_file_paths: [shared1.gwPath] },
+        }),
+      });
+      assert.equal(grpSub.status, 201);
+      const claimRes = await httpJson(`${srv8.baseUrl}/functions/v1/claim_message`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-relay-token": museGc.token },
+        body: JSON.stringify({}),
+      });
+      assert.equal(claimRes.status, 200);
+      const claimedMsg = (claimRes.body as { message: { id: string; claim_id: string } }).message;
+      assert.ok(claimedMsg);
+
+      const museBytes = Buffer.from("muse-output-content-" + crypto.randomUUID());
+      const museUpRes = await fetch(`${srv8.baseUrl}/functions/v1/upload`, {
+        method: "POST",
+        headers: {
+          "x-relay-token": museGc.token,
+          "x-message-id": claimedMsg.id,
+          "x-claim-id": claimedMsg.claim_id,
+          "x-file-name": "muse-out.txt",
+          "Content-Type": "application/octet-stream",
+        },
+        body: new Uint8Array(museBytes),
+      });
+      assert.equal(museUpRes.status, 201);
+      const museUpBody = (await museUpRes.json()) as { id: string; path: string };
+
+      const subRes = await httpJson(`${srv8.baseUrl}/functions/v1/submit_result`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-relay-token": museGc.token },
+        body: JSON.stringify({
+          message_id: claimedMsg.id,
+          claim_id: claimedMsg.claim_id,
+          status: "done",
+          output: { text: "Done", file_paths: [museUpBody.path] },
+        }),
+      });
+      assert.equal(subRes.status, 200);
+
+      // Also upload a file shared between convB and a direct Muse thread
+      const sharedDirectBytes = Buffer.from("shared-direct-content-" + crypto.randomUUID());
+      const sharedDirect = await uploadFile("shared-direct.txt", sharedDirectBytes, { threadId: convB });
+      const directOnly = await uploadFile("direct-only.txt", Buffer.from("direct-only-" + crypto.randomUUID()), {
+        recipient: museGc.recipient,
+        viaResources: true,
+      });
+      await httpJson(`${srv8.baseUrl}/api/conversations/${convB}/openai-messages`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          role: "owner",
+          agent_name: "Owner",
+          content: "Shared with direct",
+          file_paths: [sharedDirect.gwPath],
+        }),
+      });
+      const dmSub = await httpJson(`${srv8.baseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          recipient: museGc.recipient,
+          action: "chat",
+          params: { prompt: "Direct thread", reference_file_paths: [sharedDirect.gwPath, directOnly.gwPath] },
+        }),
+      });
+      assert.equal(dmSub.status, 201);
+
+      // Verify M2M links in relay_conversation_files
+      const checkM2m = (dbConn: InstanceType<typeof Database>) => {
+        const linksA = (
+          dbConn
+            .prepare("SELECT file_id FROM relay_conversation_files WHERE conversation_id = ?")
+            .all(convA) as Array<{ file_id: string }>
+        ).map((r) => r.file_id);
+        assert.ok(linksA.includes(fileA.id), "convA linked to fileA");
+        assert.ok(linksA.includes(shared1.id), "convA linked to shared1");
+
+        const linksB = (
+          dbConn
+            .prepare("SELECT file_id FROM relay_conversation_files WHERE conversation_id = ?")
+            .all(convB) as Array<{ file_id: string }>
+        ).map((r) => r.file_id);
+        assert.ok(linksB.includes(fileB.id), "convB linked to fileB");
+        assert.ok(linksB.includes(shared1.id), "convB linked to shared1");
+        assert.ok(linksB.includes(museUpBody.id), "convB linked to muse output without x-thread-id");
+        assert.ok(linksB.includes(sharedDirect.id), "convB linked to sharedDirect");
+      };
+
+      const rwGcDb = new Database(srv8.dbPath);
+      checkM2m(rwGcDb);
+
+      // Test backfillConversationFiles idempotency & resilience to malformed JSON
+      const badMsgId = crypto.randomUUID();
+      rwGcDb.exec("PRAGMA user_version = 0");
+      rwGcDb.prepare("DELETE FROM relay_conversation_files").run();
+      rwGcDb
+        .prepare(
+          `INSERT INTO relay_messages (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature)
+           VALUES (?, ?, ?, 'chat', '{malformed json', 'done', ?, '2099-01-01T00:00:00Z', 4070908800, 'sig')`,
+        )
+        .run(badMsgId, ownerId, museGc.recipient, crypto.randomUUID());
+      backfillConversationFiles(rwGcDb as unknown as Parameters<typeof backfillConversationFiles>[0]);
+      checkM2m(rwGcDb);
+      rwGcDb.prepare("DELETE FROM relay_messages WHERE id = ?").run(badMsgId);
+      const filesRoot = path.join(path.dirname(srv8.dbPath), "files");
+      const getDiskPath = (fid: string) => {
+        const row = rwGcDb
+          .prepare("SELECT disk_path FROM relay_files WHERE id = ?")
+          .get(fid) as { disk_path: string } | undefined;
+        return row ? path.join(filesRoot, row.disk_path) : null;
+      };
+      const fileADisk = getDiskPath(fileA.id)!;
+      const fileBDisk = getDiskPath(fileB.id)!;
+      const sharedDisk = getDiskPath(shared1.id)!;
+      const museOutDisk = getDiskPath(museUpBody.id)!;
+      const sharedDirectDisk = getDiskPath(sharedDirect.id)!;
+      const directOnlyDisk = getDiskPath(directOnly.id)!;
+      assert.ok(fs.existsSync(fileADisk) && fs.existsSync(sharedDisk));
+      rwGcDb.close();
+
+      // 1) Delete convA -> fileA must be removed from DB & disk, shared1 MUST survive!
+      const delA = await httpJson(`${srv8.baseUrl}/api/conversations/${convA}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${ownerTok8}` },
+      });
+      assert.equal(delA.status, 200);
+      assert.equal(fs.existsSync(fileADisk), false, "fileA must be deleted from disk");
+      assert.equal(fs.existsSync(sharedDisk), true, "shared1 must stay on disk while convB references it");
+      const getSharedAfterA = await fetch(`${srv8.baseUrl}/api/files/${shared1.id}`, {
+        headers: { Authorization: `Bearer ${ownerTok8}` },
+      });
+      assert.equal(getSharedAfterA.status, 200);
+      const getFileAAfterA = await fetch(`${srv8.baseUrl}/api/files/${fileA.id}`, {
+        headers: { Authorization: `Bearer ${ownerTok8}` },
+      });
+      assert.equal(getFileAAfterA.status, 404);
+
+      // 2) Delete convB -> fileB, shared1, museOut must be deleted; sharedDirect MUST survive because direct Muse thread still uses it!
+      const delB = await httpJson(`${srv8.baseUrl}/api/conversations/${convB}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${ownerTok8}` },
+      });
+      assert.equal(delB.status, 200);
+      assert.equal(fs.existsSync(fileBDisk), false, "fileB must be deleted from disk");
+      assert.equal(fs.existsSync(sharedDisk), false, "shared1 must be deleted once last referencing conversation is gone");
+      assert.equal(fs.existsSync(museOutDisk), false, "museOut must be deleted from disk");
+      assert.equal(fs.existsSync(sharedDirectDisk), true, "sharedDirect must survive due to direct Muse thread");
+
+      // 3) Upload an unattached recent owner draft, then clear direct Muse thread:
+      //    sharedDirect & directOnly must be GC'd, while recent unattached draft survives!
+      const recentDraft = await uploadFile("recent-draft.txt", Buffer.from("recent-draft-" + crypto.randomUUID()), {
+        recipient: museGc.recipient,
+        viaResources: true,
+      });
+      const roDraftDb = new Database(srv8.dbPath, { readonly: true });
+      const draftRow = roDraftDb
+        .prepare("SELECT disk_path FROM relay_files WHERE id = ?")
+        .get(recentDraft.id) as { disk_path: string };
+      roDraftDb.close();
+      const draftDisk = path.join(filesRoot, draftRow.disk_path);
+
+      const clearDm = await httpJson(
+        `${srv8.baseUrl}/api/muses/${encodeURIComponent(museGc.recipient)}/thread`,
+        { method: "DELETE", headers: { Authorization: `Bearer ${ownerTok8}` } },
+      );
+      assert.equal(clearDm.status, 200);
+      assert.equal(fs.existsSync(sharedDirectDisk), false, "sharedDirect must be GC'd after clearMuseThread");
+      assert.equal(fs.existsSync(directOnlyDisk), false, "directOnly must be GC'd after clearMuseThread");
+      assert.equal(fs.existsSync(draftDisk), true, "recent unattached owner draft must survive clearMuseThread");
+
+      // 4) Agent deletion GC: create convC with OpenAI agent + Muse, upload exclusive fileC, delete OpenAI agent -> convC deleted + fileC GC'd
+      const convCRes = await httpJson(`${srv8.baseUrl}/api/conversations`, {
+        method: "POST",
+        headers: ownerHeaders8,
+        body: JSON.stringify({
+          project_id: projId,
+          title: "GC Conv C",
+          mode: "openai",
+          participants: [{ kind: "openai", ref: oaId, name: "GcGPT" }],
+        }),
+      });
+      assert.equal(convCRes.status, 201);
+      const convC = (convCRes.body as { data: { id: string } }).data.id;
+      const fileC = await uploadFile("exclusive-c.txt", Buffer.from("exclusive-c-" + crypto.randomUUID()), {
+        threadId: convC,
+      });
+      const roDbC = new Database(srv8.dbPath, { readonly: true });
+      const fileCRow = roDbC
+        .prepare("SELECT disk_path FROM relay_files WHERE id = ?")
+        .get(fileC.id) as { disk_path: string };
+      roDbC.close();
+      const fileCDisk = path.join(filesRoot, fileCRow.disk_path);
+      assert.equal(fs.existsSync(fileCDisk), true);
+
+      const delOa = await httpJson(`${srv8.baseUrl}/api/agents/openai/${oaId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${ownerTok8}` },
+      });
+      assert.equal(delOa.status, 200);
+      assert.equal(fs.existsSync(fileCDisk), false, "deleting last OpenAI agent in convC must delete convC and GC fileC");
     });
 
     await srv8.stop();

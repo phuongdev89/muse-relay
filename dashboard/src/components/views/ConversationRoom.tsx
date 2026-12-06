@@ -4,6 +4,8 @@ import { useHideMuseEmail } from "../../lib/useMuseEmailPreference";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   callOpenAIChatCompletion,
+  listImageJobs,
+  fetchImageJob,
   deleteConversation,
   distributeGatewayFiles,
   fetchGroupThread,
@@ -60,6 +62,7 @@ import { parseMentionSpans, splitAgentBadgeSegments } from "../../lib/mentions";
 import type {
   Conversation,
   ConversationMode,
+  ImageJob,
   GroupBubble,
   MessageParams,
   Muse,
@@ -75,6 +78,7 @@ import {
   ArrowDownIcon,
   ChevronDownIcon,
   EditIcon,
+  ImageIcon,
   PanelRightIcon,
   PaperclipIcon,
   RefreshIcon,
@@ -86,6 +90,12 @@ import { MessageBubble, ResourceCards, UrlPreviews } from "../chat/MessageBubble
 import { ThreadHistoryBanner } from "../chat/ThreadHistoryBanner";
 import { UsageBar } from "../chat/UsageBar";
 import { ErrorMsg, Modal, toast } from "../common/ui";
+
+import { isImageAgent, useImageText } from "../../lib/imageAgents";
+import { ImageComposer, type ImageDraftSeed } from "../image/ImageComposer";
+import { ImageMembersDialog } from "../image/ImageMembersDialog";
+import { ImageJobContent } from "../image/ImageJobContent";
+import "../image/ImageAgents.css";
 
 const POLL_MS = 10000;
 
@@ -119,6 +129,8 @@ interface InflightOpenAI {
 }
 
 interface UnifiedItem {
+  imageJob?: ImageJob;
+  isImageRequest?: boolean;
   id: string;
   sortMs: number;
   side: "owner" | "muse";
@@ -164,7 +176,19 @@ export function ConversationRoom(props: {
   onThreadActivity?: () => void;
   embedded?: boolean;
 }) {
-  const { project, conversation, muses, openaiAgents, onPathsChange, embedded = false } = props;
+  const { project, conversation: initialConversation, muses, openaiAgents, onPathsChange, embedded = false } = props;
+  const [imageMembership, setImageMembership] = useState<{id: string; participants: Conversation["participants"]; revision: number} | null>(null);
+  const conversation = useMemo(() => imageMembership?.id === initialConversation.id && imageMembership.revision >= (initialConversation.image_membership_revision ?? 0)
+    ? {...initialConversation, participants: imageMembership.participants, image_membership_revision: imageMembership.revision}
+    : initialConversation, [initialConversation, imageMembership]);
+  const x = useImageText();
+  const [imageMembersOpen, setImageMembersOpen] = useState(false);
+  const [imageMode, setImageMode] = useState(false);
+  const [imageSeed, setImageSeed] = useState<ImageDraftSeed | null>(null);
+  const [imageJobs, setImageJobs] = useState<ImageJob[]>([]);
+  const [imageCursor, setImageCursor] = useState<string | null>(null);
+  const [imageError, setImageError] = useState("");
+  const [loadingImageOlder, setLoadingImageOlder] = useState(false);
   const { lang, t } = useLang();
   const now = useDashboardClock();
   const hideMuseEmail = useHideMuseEmail();
@@ -230,12 +254,57 @@ export function ConversationRoom(props: {
     [conversation.participants],
   );
   const openaiParticipants = useMemo(
-    () => conversation.participants.filter((p) => p.kind === "openai"),
-    [conversation.participants],
+    () => conversation.participants.filter((p) => p.kind === "openai" && !isImageAgent(openaiAgents.find(a => a.id === p.ref))),
+    [conversation.participants, openaiAgents],
   );
 
   const museByRef = useMemo(() => new Map(muses.map((m) => [m.recipient, m])), [muses]);
   const oaiByRef = useMemo(() => new Map(openaiAgents.map((a) => [a.id, a])), [openaiAgents]);
+
+  const imageAgents = useMemo(() => openaiAgents.filter(a => isImageAgent(a) && !a.archived_at && conversation.participants.some(p => p.kind === "openai" && p.ref === a.id)), [conversation.participants, openaiAgents]);
+  const hasChatParticipants = museParticipants.length + openaiParticipants.length > 0;
+  useEffect(() => { setImageMode(!hasChatParticipants); setImageSeed(null); setImageMembersOpen(false); }, [conversation.id]);
+  const showImageComposer = imageAgents.length > 0 && (imageMode || !hasChatParticipants);
+  useEffect(() => { if (imageAgents.length === 0) setImageMode(false); }, [imageAgents.length]);
+  const mergeImageJobs = useCallback((jobs: ImageJob[]) => setImageJobs(previous => {
+    const map = new Map(previous.map(job => [job.id, job]));
+    jobs.forEach(job => map.set(job.id, job));
+    return [...map.values()];
+  }), []);
+  const refreshImageJobs = useCallback(async () => {
+    const id = conversation.id;
+    const result = await listImageJobs(id);
+    if (convIdRef.current !== id) return;
+    setImageError(result.error ?? "");
+    if (!result.error) { mergeImageJobs(result.jobs); setImageCursor(current => current ?? result.nextCursor); }
+  }, [conversation.id, mergeImageJobs]);
+  useEffect(() => {
+    let alive = true;
+    setImageJobs([]); setImageCursor(null); setImageError(""); setLoadingImageOlder(false);
+    void listImageJobs(conversation.id).then(result => { if (!alive) return; setImageError(result.error ?? ""); if (!result.error) { mergeImageJobs(result.jobs); setImageCursor(result.nextCursor); } });
+    const timer = setInterval(() => { if (alive) void refreshImageJobs(); }, 2500);
+    return () => { alive = false; clearInterval(timer); };
+  }, [conversation.id, refreshImageJobs, mergeImageJobs]);
+  const activeImageIds = imageJobs.filter(job => ["queued", "running", "persisting"].includes(job.status)).map(job => job.id).sort().join(",");
+  useEffect(() => {
+    if (!activeImageIds) return;
+    let alive = true;
+    const timer = setInterval(() => { for (const id of activeImageIds.split(",")) void fetchImageJob(id).then(result => {if (alive && result.job) mergeImageJobs([result.job]);}); }, 5000);
+    return () => {alive = false; clearInterval(timer);};
+  }, [activeImageIds, conversation.id, mergeImageJobs]);
+  async function loadOlderImages() {
+    if (!imageCursor || loadingImageOlder) return;
+    const id = conversation.id;
+    setLoadingImageOlder(true);
+    const result = await listImageJobs(id, imageCursor);
+    if (convIdRef.current !== id) return;
+    setLoadingImageOlder(false); setImageError(result.error ?? "");
+    if (!result.error) { mergeImageJobs(result.jobs); setImageCursor(result.nextCursor); }
+  }
+  function referenceImage(path: string, agentId: string, replace: boolean) {
+    setImageMode(true);
+    setImageSeed({version: Date.now(), agentId: imageAgents.some(a => a.id === agentId) ? agentId : imageAgents[0]?.id ?? "", paths: [path], replace});
+  }
 
   const showMentions =
     museParticipants.length > 0 &&
@@ -543,7 +612,7 @@ export function ConversationRoom(props: {
   ]);
 
   // Build unified chronological items
-  const unifiedItems = useMemo<UnifiedItem[]>(() => {
+  const transportItems = useMemo<UnifiedItem[]>(() => {
     const appendOptimistic = (list: UnifiedItem[]) => {
       for (const o of optimisticSends) {
         const summary = paramsSummary(o.action, o.params, lang);
@@ -781,6 +850,7 @@ export function ConversationRoom(props: {
     );
 
     for (const m of openaiMsgs) {
+      if (m.execution_kind === "image" || m.image_job_id) continue;
       const mMs = new Date(m.created_at).getTime();
       if (m.role === "owner") {
         let state: string | undefined;
@@ -1149,6 +1219,17 @@ export function ConversationRoom(props: {
     usesSingleMuse,
   ]);
 
+  const unifiedItems = useMemo<UnifiedItem[]>(() => {
+    const merged = [...transportItems];
+    for (const job of imageJobs) {
+      const timestamp = new Date(job.created_at).getTime();
+      const common = {sortMs: timestamp, timeLabel: fmtTime(job.created_at, lang), timeTitle: fmtFullTime(job.created_at, lang), timeIso: job.created_at, isMarkdown: false, notes: null, errorText: null};
+      merged.push({...common, id: `image-owner-${job.id}`, side: "owner", who: ownerDisplayName, text: job.prompt, copyValue: job.prompt, paths: job.reference_file_paths ?? [], messageId: job.owner_message_id, isImageRequest: true});
+      merged.push({...common, id: `image-result-${job.id}`, sortMs: timestamp + 1, side: "muse", who: job.agent_name, text: "", paths: job.output_file_paths ?? [], imageJob: job, messageId: job.result_message_id});
+    }
+    return merged.sort((a,b) => a.sortMs - b.sortMs || a.id.localeCompare(b.id));
+  }, [transportItems, imageJobs, lang, ownerDisplayName]);
+
   const { captureBeforePrepend, hasPendingRestore } = useReverseScrollRestore(
     threadRef,
     unifiedItems.length,
@@ -1333,7 +1414,7 @@ export function ConversationRoom(props: {
   useEffect(() => {
     if (!conversation.group_id || conversation.mode !== "mixed") return;
     for (const row of openaiMsgs) {
-      if (row.role !== "agent" || row.status !== "pending") continue;
+      if (row.role !== "agent" || row.status !== "pending" || row.execution_kind === "image" || row.image_job_id || isImageAgent(oaiByRef.get(row.agent_ref ?? ""))) continue;
       if (pendingDispatchedRef.current.has(row.id)) continue;
       pendingDispatchedRef.current.add(row.id);
       void claimAndDispatchPending(row);
@@ -1433,7 +1514,7 @@ export function ConversationRoom(props: {
 
     const multiAgent = conversation.participants.length > 1;
     const historyTurns: OpenAIChatHistoryTurn[] = priorHistory
-      .filter((u) => !u.failed && !u.isTyping && u.text.trim().length > 0)
+      .filter((u) => !u.imageJob && !u.isImageRequest && !u.failed && !u.isTyping && u.text.trim().length > 0)
       .slice(-16)
       .map((u) => ({
         role: u.side === "owner" ? "user" : "assistant",
@@ -1577,6 +1658,7 @@ export function ConversationRoom(props: {
   // status='pending' and not freshly claimed — exactly one racing tab wins),
   // so two windows on the same conversation can never dispatch one row twice.
   async function claimAndDispatchPending(row: OpenAIMessage) {
+    if (row.execution_kind === "image" || row.image_job_id || isImageAgent(oaiByRef.get(row.agent_ref ?? ""))) return;
     const claimed = await claimPendingOpenAIMessage(row.id);
     if (convIdRef.current !== conversation.id) return;
     if (!claimed) return; // another tab/reload owns this dispatch
@@ -1585,6 +1667,7 @@ export function ConversationRoom(props: {
 
   async function dispatchPendingOpenAI(row: OpenAIMessage) {
     const liveAgent = row.agent_ref ? oaiByRef.get(row.agent_ref) : undefined;
+    if (row.execution_kind === "image" || row.image_job_id || isImageAgent(liveAgent)) return;
     if (!liveAgent) {
       await updateOpenAIMessage(row.id, {
         status: "failed",
@@ -1607,7 +1690,7 @@ export function ConversationRoom(props: {
     const cutoffMs = new Date(row.created_at).getTime() - 1500;
     const multiAgent = conversation.participants.length > 1;
     const historyTurns: OpenAIChatHistoryTurn[] = unifiedRef.current
-      .filter((u) => u.sortMs < cutoffMs && !u.failed && !u.isTyping && u.text.trim().length > 0)
+      .filter((u) => u.sortMs < cutoffMs && !u.imageJob && !u.isImageRequest && !u.failed && !u.isTyping && u.text.trim().length > 0)
       .slice(-16)
       .map((u) => ({
         role: u.side === "owner" ? "user" : "assistant",
@@ -2030,6 +2113,26 @@ export function ConversationRoom(props: {
   }
 
   function handleSend(action: RelayMessageAction, params: MessageParams, files: File[]) {
+    if (ownerApprove && conversation.group_id && conversation.is_production) {
+      const groupId = conversation.group_id;
+      return sendGroupMessage({
+        groupId,
+        prompt: params.prompt ?? "",
+        ownerName: ownerDisplayName,
+        replyTo: params.reply_to,
+        ownerApprove: true,
+      }).then(({ error }) => {
+        if (error) {
+          toast(t("common.errorPrefix", { err: error }));
+          return;
+        }
+        if (convIdRef.current !== conversation.id) return;
+        setOwnerApprove(false);
+        setReplyTo(null);
+        void load();
+        props.onMessageSent?.();
+      });
+    }
     const trimmedPrompt = (params.prompt ?? "").trim();
     if (
       conversation.mode === "muse_single" &&
@@ -2296,7 +2399,7 @@ export function ConversationRoom(props: {
                   <span className="member-chip-top">
                     <span className="member-chip-name">{liveName}</span>
                     <span className={`agent-kind-tag ${p.kind}`}>
-                      {p.kind === "muse" ? "Muse" : "OpenAI"}
+                      {p.kind === "muse" ? "Muse" : isImageAgent(liveOai) ? x("image") : "OpenAI"}
                     </span>
                     {deleted && <span className="deleted-note">{t("convRoom.deletedTag")}</span>}
                   </span>
@@ -2314,6 +2417,7 @@ export function ConversationRoom(props: {
           />
         )}
         <div className="pane-actions">
+          <button type="button" className="btn-ghost btn-icon-only" title={x("manage")} aria-label={x("manage")} onClick={() => setImageMembersOpen(true)}><ImageIcon size={14} /></button>
           {!embedded && (
             <button
               type="button"
@@ -2467,6 +2571,8 @@ export function ConversationRoom(props: {
             onLoadOlder={() => void loadOlder()}
           />
 
+          {imageCursor && <button type="button" className="btn-ghost btn-sm" disabled={loadingImageOlder} onClick={() => void loadOlderImages()}>{loadingImageOlder ? x("loading") : x("more")}</button>}
+          <ErrorMsg text={imageError}/>
           {unifiedItems.map((it) => (
             <MessageBubble
               key={it.id}
@@ -2485,7 +2591,7 @@ export function ConversationRoom(props: {
                 : undefined}
               replyTo={it.replyTo}
               onReply={
-                !it.isTyping && !it.id.startsWith("opt-") && !it.retryTempId
+                !it.imageJob && !it.isTyping && !it.id.startsWith("opt-") && !it.retryTempId
                   ? () =>
                       startReply(
                         it.who ?? ownerDisplayName,
@@ -2498,6 +2604,7 @@ export function ConversationRoom(props: {
               onOwnerApprove={
                 Boolean(conversation.group_id && conversation.is_production) &&
                 it.isLlmAgent &&
+                it.text.startsWith("QA ") && it.paths.length > 0 &&
                 !it.isTyping &&
                 !it.failed &&
                 !it.id.startsWith("opt-") &&
@@ -2516,7 +2623,8 @@ export function ConversationRoom(props: {
               footer={it.footer}
               statusText={it.statusText}
             >
-              {it.paths.length > 0 && <ResourceCards paths={it.paths} />}
+              {it.imageJob && <ImageJobContent job={it.imageJob} onReference={referenceImage} onRefresh={() => void refreshImageJobs()} onRegenerate={job => {setImageMode(true); setImageSeed({version: Date.now(), agentId: imageAgents.some(a => a.id === job.agent_id) ? job.agent_id : "", paths: job.reference_file_paths ?? [], prompt: job.prompt, options: job.options, replace: true});}}/>}
+              {!it.imageJob && it.paths.length > 0 && <ResourceCards paths={it.paths} />}
               {it.refPaths && it.refPaths.length > 0 && (
                 <>
                   <div className="statusline">{t("convRoom.handoffAssets")}</div>
@@ -2599,7 +2707,13 @@ export function ConversationRoom(props: {
         )}
       </div>
 
+      {hasChatParticipants && imageAgents.length > 0 && <div className="image-compose-modes" role="group" aria-label={x("operation")}>
+        {hasChatParticipants && <button type="button" className={`btn-ghost btn-sm${!showImageComposer ? " is-active" : ""}`} aria-pressed={!showImageComposer} onClick={() => setImageMode(false)}>{x("chat")}</button>}
+        <button type="button" className={`btn-ghost btn-sm${showImageComposer ? " is-active" : ""}`} aria-pressed={showImageComposer} onClick={() => setImageMode(true)}>{x("generate")}</button>
+      </div>}
+      {imageAgents.length > 0 && <div className="image-composer-slot" hidden={!showImageComposer}><ImageComposer key={conversation.id} conversation={conversation} agents={imageAgents} seed={imageSeed} onSubmitted={job => {mergeImageJobs([job]); props.onMessageSent?.(); props.onThreadActivity?.(); forceScrollRef.current = true;}}/></div>}
       <Composer
+        hidden={showImageComposer || !hasChatParticipants}
         compact={embedded}
         slashCommands={conversation.mode === "muse_single"}
         placeholder={lang === "vi" ? "Nhắn tin…" : "Message…"}
@@ -2623,6 +2737,7 @@ export function ConversationRoom(props: {
         }}
         focusSignal={replyFocusTick}
       />
+      {imageMembersOpen && <ImageMembersDialog conversation={conversation} agents={openaiAgents} onClose={() => setImageMembersOpen(false)} onSaved={(participants, revision) => {setImageMembership({id: conversation.id, participants, revision}); props.onConversationUpdated?.(); void refreshImageJobs();}}/>}
 
       {confirmDelete && (
         <Modal

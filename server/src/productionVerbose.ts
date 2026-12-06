@@ -70,6 +70,10 @@ export function flushProductionVerboseJournal(): void {
 }
 
 export function appendProductionVerbose(projectId: string, record: unknown): void {
+  const project = db
+    .prepare("SELECT owner_id FROM relay_tool_projects WHERE id = ?")
+    .get(projectId) as { owner_id: string } | undefined;
+  if (!project) return;
   const dir = path.join(path.dirname(dbPath), "studio-projects", projectId);
   mkdirSync(dir, { recursive: true });
   appendFileSync(path.join(dir, "verbose.jsonl"), `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
@@ -78,11 +82,9 @@ export function appendProductionVerbose(projectId: string, record: unknown): voi
     if (typeof event.conversationId === "string" &&
       (typeof event.messageId === "string" || typeof event.exchangeId === "string")) {
       ensureVerboseDetails();
-      const owner = db.prepare("SELECT owner_id FROM relay_tool_projects WHERE id = ?")
-        .get(projectId) as { owner_id: string } | undefined;
-      if (owner) db.prepare(`INSERT INTO relay_verbose_details
+      db.prepare(`INSERT INTO relay_verbose_details
         (id, owner_id, conversation_id, message_id, exchange_id, kind, payload) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-        .run(randomUUID(), owner.owner_id, event.conversationId,
+        .run(randomUUID(), project.owner_id, event.conversationId,
           typeof event.messageId === "string" ? event.messageId : null,
           typeof event.exchangeId === "string" ? event.exchangeId : null,
           String(event.type || "exchange"), JSON.stringify(record));

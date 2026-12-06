@@ -1,3 +1,4 @@
+import { isChatAgent } from "../../lib/imageAgents";
 import { useMemo, useState } from "react";
 import { createToolProject, updateToolProject } from "../../lib/api";
 import { museConnectionInfo } from "../../lib/format";
@@ -17,17 +18,21 @@ export function ToolProjectModal(props: {
   onSaved: (project: ToolProject, isNew: boolean) => void;
   onOpenAgentsTab?: () => void;
 }) {
-  const { toolId, toolName, project, muses, openaiAgents, onClose, onSaved, onOpenAgentsTab } =
+  const { toolId, toolName, project, muses, openaiAgents: allOpenaiAgents, onClose, onSaved, onOpenAgentsTab } =
     props;
+  const openaiAgents=allOpenaiAgents.filter(isChatAgent);
   const { lang, t } = useLang();
   const isEdit = Boolean(project);
 
   const [name, setName] = useState(project?.name ?? "");
   const [description, setDescription] = useState(project?.description ?? "");
-  const [llmManaged, setLlmManaged] = useState(Boolean(project?.manager?.enabled));
-  const [controllerRecipient, setControllerRecipient] = useState(
-    project?.manager?.controller_recipient ?? (openaiAgents.length === 0 ? muses.find((muse) => muse.cap_chat)?.recipient ?? "" : ""),
+  const initialController =
+    project?.manager?.controller_recipient ??
+    (openaiAgents.length === 0 ? muses.find((muse) => muse.cap_chat)?.recipient ?? "" : "");
+  const [llmManaged, setLlmManaged] = useState(
+    project ? Boolean(project.manager?.enabled) : Boolean(initialController),
   );
+  const [controllerRecipient, setControllerRecipient] = useState(initialController);
   const [openaiAgentId, setOpenaiAgentId] = useState<string>(() => {
     if (project?.openai_agent_id && openaiAgents.some((a) => a.id === project.openai_agent_id)) {
       return project.openai_agent_id;
@@ -104,7 +109,7 @@ export function ToolProjectModal(props: {
           description: trimmedDesc,
           openai_agent_id: controllerRecipient ? "" : openaiAgentId,
           muse_recipients: recipients,
-          llm_managed: llmManaged || Boolean(controllerRecipient),
+          llm_managed: llmManaged,
           controller_recipient: controllerRecipient || null,
         })
       : await createToolProject({
@@ -113,7 +118,7 @@ export function ToolProjectModal(props: {
           description: trimmedDesc,
           openai_agent_id: controllerRecipient ? "" : openaiAgentId,
           muse_recipients: recipients,
-          llm_managed: llmManaged || Boolean(controllerRecipient),
+          llm_managed: llmManaged,
           controller_recipient: controllerRecipient || null,
         });
     setSaving(false);
@@ -181,9 +186,9 @@ export function ToolProjectModal(props: {
                   value={controllerRecipient ? `muse:${controllerRecipient}` : `openai:${openaiAgentId}`}
                   onChange={(event) => {
                     const [kind, id = ""] = event.target.value.split(":");
+                    if (kind === "muse" && !controllerRecipient) setLlmManaged(true);
                     setControllerRecipient(kind === "muse" ? id : "");
                     if (kind === "openai") setOpenaiAgentId(id);
-                    if (kind === "muse") setLlmManaged(true);
                   }}>
                   <optgroup label="OpenAI">
                     {openaiAgents.map((agent) => (
@@ -201,7 +206,7 @@ export function ToolProjectModal(props: {
           </div>
           <label className="cinema-manager-toggle">
             <span>{t("studio.autoProduction")}</span>
-            <input type="checkbox" role="switch" checked={llmManaged || Boolean(controllerRecipient)} disabled={Boolean(controllerRecipient)} onChange={(e) => {
+            <input type="checkbox" role="switch" checked={llmManaged} onChange={(e) => {
               setLlmManaged(e.target.checked);
             }} />
             <span className="cinema-switch-track" aria-hidden="true" />

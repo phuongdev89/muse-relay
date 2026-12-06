@@ -151,7 +151,7 @@ export function inferMimeType(filename: string, provided?: string): string {
   return MIME_BY_EXT[ext] ?? "application/octet-stream";
 }
 
-function resolveSafeDiskPath(relativeOrAbs: string): string | null {
+export function resolveSafeDiskPath(relativeOrAbs: string): string | null {
   const root = getFilesRootDir();
   const resolved = path.isAbsolute(relativeOrAbs)
     ? path.resolve(relativeOrAbs)
@@ -160,6 +160,173 @@ function resolveSafeDiskPath(relativeOrAbs: string): string | null {
     return null;
   }
   return resolved;
+}
+
+const GW_URL_UUID_RE =
+  /gw:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\//gi;
+
+/**
+ * Recursively extracts all Gateway file UUIDs (`gw://<uuid>/...`) from any
+ * string, array, Set, or plain object. Never throws on malformed JSON or cycles.
+ */
+export function extractGatewayFileIds(
+  value: unknown,
+  out: Set<string> = new Set<string>(),
+  seen?: WeakSet<object>,
+): Set<string> {
+  if (value === null || value === undefined) return out;
+  if (typeof value === "string") {
+    if (!value.includes("gw:")) return out;
+    const text = value.includes("\\/") ? value.replace(/\\\//g, "/") : value;
+    GW_URL_UUID_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = GW_URL_UUID_RE.exec(text)) !== null) {
+      if (match[1]) out.add(match[1].toLowerCase());
+    }
+    return out;
+  }
+  if (typeof value !== "object") return out;
+
+  const tracker = seen ?? new WeakSet<object>();
+  if (tracker.has(value)) return out;
+  tracker.add(value);
+
+  if (Array.isArray(value) || value instanceof Set) {
+    for (const item of value) {
+      extractGatewayFileIds(item, out, tracker);
+    }
+    return out;
+  }
+
+  for (const v of Object.values(value as Record<string, unknown>)) {
+    extractGatewayFileIds(v, out, tracker);
+  }
+  return out;
+}
+
+const selectConvByIdStmt = db.prepare(
+  "SELECT id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
+);
+const selectConvByGroupStmt = db.prepare(
+  "SELECT id FROM relay_conversations WHERE group_id = ? AND owner_id = ? LIMIT 1",
+);
+const selectConvByCinemaProjectStmt = db.prepare(
+  "SELECT conversation_id FROM relay_cinema_managers WHERE project_id = ? AND owner_id = ? LIMIT 1",
+);
+
+/**
+ * Resolves a `thread_id` (conversation ID, group ID, or CinemaFlow controller
+ * review thread `${projectId}-<suffix>`) to its `relay_conversations.id`.
+ */
+export function resolveConversationIdByThread(
+  ownerId: string,
+  threadId: string | null | undefined,
+): string | null {
+  if (!ownerId || typeof threadId !== "string") return null;
+  const cleanOwner = ownerId.trim().toLowerCase();
+  const cleanThread = threadId.trim();
+  if (!cleanOwner || !cleanThread) return null;
+
+  const byId = selectConvByIdStmt.get(cleanThread, cleanOwner) as
+    | { id: string }
+    | undefined;
+  if (byId) return byId.id;
+
+  const byGroup = selectConvByGroupStmt.get(cleanThread, cleanOwner) as
+    | { id: string }
+    | undefined;
+  if (byGroup) return byGroup.id;
+
+  if (cleanThread.length > 37 && cleanThread[36] === "-") {
+    const prefix = cleanThread.slice(0, 36);
+    if (UUID_RE.test(prefix)) {
+      const byProj = selectConvByCinemaProjectStmt.get(prefix, cleanOwner) as
+        | { conversation_id: string }
+        | undefined;
+      if (byProj) return byProj.conversation_id;
+    }
+  }
+  return null;
+}
+
+const linkConversationFileStmt = db.prepare(`
+  INSERT INTO relay_conversation_files
+    (conversation_id, file_id, owner_id, first_seen_at, last_seen_at)
+  SELECT c.id, f.id, c.owner_id, ?, ?
+  FROM relay_conversations c
+  JOIN relay_files f ON f.id = ? AND f.owner_id = c.owner_id
+  WHERE c.id = ? AND c.owner_id = ?
+  ON CONFLICT(conversation_id, file_id) DO UPDATE SET
+    last_seen_at = excluded.last_seen_at
+`);
+
+function collectLinkableFileIds(gwOrIds: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (typeof gwOrIds === "string") {
+    const trimmed = gwOrIds.trim().toLowerCase();
+    if (UUID_RE.test(trimmed)) {
+      ids.add(trimmed);
+      return ids;
+    }
+    return extractGatewayFileIds(gwOrIds, ids);
+  }
+  if (Array.isArray(gwOrIds) || gwOrIds instanceof Set) {
+    for (const item of gwOrIds) {
+      if (typeof item === "string") {
+        const trimmed = item.trim().toLowerCase();
+        if (UUID_RE.test(trimmed)) {
+          ids.add(trimmed);
+          continue;
+        }
+      }
+      extractGatewayFileIds(item, ids);
+    }
+    return ids;
+  }
+  return extractGatewayFileIds(gwOrIds, ids);
+}
+
+/**
+ * Best-effort M2M link between a conversation and one or more Gateway files.
+ * Uses `INSERT ... SELECT ... JOIN` so concurrent deletes never throw FK errors.
+ */
+export function linkGatewayFilesToConversation(
+  ownerId: string,
+  conversationId: string,
+  gwOrIds: unknown,
+): void {
+  const cleanOwner = ownerId?.trim?.().toLowerCase() ?? "";
+  const cleanConv = conversationId?.trim?.() ?? "";
+  if (!UUID_RE.test(cleanOwner) || !UUID_RE.test(cleanConv)) return;
+
+  const fileIds = collectLinkableFileIds(gwOrIds);
+  if (fileIds.size === 0) return;
+
+  const nowIso = new Date().toISOString();
+  try {
+    for (const fileId of fileIds) {
+      linkConversationFileStmt.run(nowIso, nowIso, fileId, cleanConv, cleanOwner);
+    }
+  } catch {
+    // Best-effort linking; concurrent deletes must never fail callers.
+  }
+}
+
+/**
+ * Best-effort post-commit unlinking of Gateway files under `data/files/`.
+ * Never deletes paths outside `getFilesRootDir()`.
+ */
+export function unlinkGatewayDiskFiles(diskPaths: Iterable<string>): void {
+  for (const relOrAbs of diskPaths) {
+    if (!relOrAbs) continue;
+    const abs = resolveSafeDiskPath(relOrAbs);
+    if (!abs) continue;
+    try {
+      fs.rmSync(abs, { force: true });
+    } catch {
+      // Best-effort disk unlink.
+    }
+  }
 }
 
 /**
@@ -748,6 +915,17 @@ export function mountFiles(app: Express): void {
         mimeType: mimeHeader,
         buffer: req.body,
       });
+
+      if (threadId) {
+        try {
+          const convId = resolveConversationIdByThread(auth.userId, threadId);
+          if (convId) {
+            linkGatewayFilesToConversation(auth.userId, convId, saved.id);
+          }
+        } catch {
+          // best-effort
+        }
+      }
 
       res.status(saved.deduplicated ? 200 : 201).json({
         file_id: saved.id,

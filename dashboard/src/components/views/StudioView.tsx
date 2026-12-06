@@ -67,7 +67,7 @@ export function StudioView(props: {
     projectId: string | null,
     opts?: { replace?: boolean },
   ) => void;
-  onOpenAgentsTab: () => void;
+  onOpenAgentsTab?: () => void;
 }) {
   const {
     toolId,
@@ -227,6 +227,7 @@ export function StudioView(props: {
       onSelectProjectRef.current?.(null);
     }
     setDeleteTarget(null);
+    window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
     toast(t("studio.deletedToast", { name: removed.name }));
   }
 
@@ -343,9 +344,9 @@ export function StudioView(props: {
       {((openaiAgents.length === 0 && !muses.some((muse) => muse.cap_chat)) || muses.length === 0) && (
         <div className="studio-callout-warn">
           <span>{t("studio.needAgentsNotice")}</span>
-          <button type="button" className="btn-ghost btn-sm" onClick={onOpenAgentsTab}>
+          {onOpenAgentsTab && <button type="button" className="btn-ghost btn-sm" onClick={onOpenAgentsTab}>
             {t("studio.openAgentsTab")}
-          </button>
+          </button>}
         </div>
       )}
 

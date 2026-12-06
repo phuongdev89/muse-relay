@@ -434,17 +434,17 @@ export async function appendStudioHistory(
   try {
     if (!UUID_RE.test(projectId?.trim?.() ?? "")) return;
     await withStudioWorkspaceLock(projectId, async () => {
+      const projectRow = db
+        .prepare(
+          "SELECT owner_id FROM relay_tool_projects WHERE LOWER(id) = ? LIMIT 1",
+        )
+        .get(projectId.trim().toLowerCase()) as
+        | { owner_id: string }
+        | undefined;
+      if (!projectRow) return;
       const dir = resolveStudioProjectDir(projectId);
       const exists = await readTextIfExists(path.join(dir, "system_prompt.md"));
       if (exists === null) {
-        const projectRow = db
-          .prepare(
-            "SELECT owner_id FROM relay_tool_projects WHERE LOWER(id) = ? LIMIT 1",
-          )
-          .get(projectId.trim().toLowerCase()) as
-          | { owner_id: string }
-          | undefined;
-        if (!projectRow) return;
         const createdDir = await ensureStudioWorkspaceUnlocked(
           projectId,
           projectRow.owner_id,

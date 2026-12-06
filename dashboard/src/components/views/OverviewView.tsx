@@ -348,7 +348,7 @@ export function OverviewView(props: {
   onRefresh: () => void;
   onOpenMuse: (recipient: string) => void;
   onOpenConversation: (projectId: string, conversationId: string) => void;
-  onAddMuse: () => void;
+  onAddMuse?: () => void;
 }) {
   const {
     muses,
@@ -561,19 +561,19 @@ export function OverviewView(props: {
         <section className="ov-section" aria-label={t("ov.fleetAria")}>
           <div className="ov-section-head">
             <h3>{t("ov.fleetTitle", { count: muses.length })}</h3>
-            <button type="button" className="btn-ghost btn-sm" onClick={props.onAddMuse}>
+            {props.onAddMuse && <button type="button" className="btn-ghost btn-sm" onClick={props.onAddMuse}>
               <PlusIcon size={14} />
               <span>{t("ov.addMuse")}</span>
-            </button>
+            </button>}
           </div>
 
           {muses.length === 0 ? (
             <div className="ov-empty-card">
               <p>{t("ov.emptyFleet")}</p>
-              <button type="button" className="btn" onClick={props.onAddMuse}>
+              {props.onAddMuse && <button type="button" className="btn" onClick={props.onAddMuse}>
                 <PlusIcon size={15} />
                 <span>{t("ov.addFirstMuse")}</span>
-              </button>
+              </button>}
             </div>
           ) : (
             <div className="fleet-grid">

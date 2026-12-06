@@ -1,3 +1,4 @@
+import { isImageAgent,useImageText } from "../../lib/imageAgents";
 import { useMemo, useState } from "react";
 import { createConversation, createGroup, deleteGroup } from "../../lib/api";
 import { buildDefaultGroupRulesTemplate } from "../../lib/groupRules";
@@ -21,9 +22,12 @@ const MODE_HINT_KEY: Record<ConversationMode, I18nKey> = {
 };
 
 function resolveConversationMode(
-  participants: ConversationParticipant[],
+  allParticipants: ConversationParticipant[],
+  agents: OpenAIAgent[],
 ): ConversationMode | null {
-  if (participants.length === 0) return null;
+  if (allParticipants.length === 0) return null;
+  const participants=allParticipants.filter(p=>p.kind!=="openai"||!isImageAgent(agents.find(a=>a.id===p.ref)));
+  if(participants.length===0)return "openai";
   const museCount = participants.filter((p) => p.kind === "muse").length;
   const openaiCount = participants.filter((p) => p.kind === "openai").length;
   if (museCount === 1 && openaiCount === 0) return "muse_single";
@@ -42,6 +46,7 @@ export function NewConversationModal(props: {
   onCreated: (conversation: Conversation) => void;
 }) {
   const { t } = useLang();
+  const x=useImageText();
   const [title, setTitle] = useState("");
   const [rulesCustomized, setRulesCustomized] = useState(false);
   const [customRules, setCustomRules] = useState("");
@@ -51,7 +56,7 @@ export function NewConversationModal(props: {
   const availableAgents = useMemo(() => {
     const museMap = new Map(props.muses.map((m) => [m.recipient, m]));
     const oaiMap = new Map(props.openaiAgents.map((a) => [a.id, a]));
-    return props.projectAgents.map((pa) => {
+    return props.projectAgents.filter(pa => pa.agent_kind !== "openai" || !oaiMap.get(pa.agent_ref)?.archived_at).map((pa) => {
       if (pa.agent_kind === "muse") {
         const m = museMap.get(pa.agent_ref);
         return {
@@ -66,7 +71,7 @@ export function NewConversationModal(props: {
         kind: "openai" as const,
         ref: pa.agent_ref,
         name: a?.name ?? pa.agent_name,
-        sub: a?.model ?? "OpenAI Compatible",
+        sub: `${isImageAgent(a) ? x("image")+" · " : ""}${a?.model ?? "OpenAI Compatible"}`,
       };
     });
   }, [props.projectAgents, props.muses, props.openaiAgents]);
@@ -95,13 +100,13 @@ export function NewConversationModal(props: {
   }
 
   const participants = useMemo(() => [...picked.values()], [picked]);
-  const resolvedMode = resolveConversationMode(participants);
+  const resolvedMode = resolveConversationMode(participants,props.openaiAgents);
   const museParticipants = useMemo(
     () => participants.filter((p) => p.kind === "muse"),
     [participants],
   );
   const openaiParticipants = useMemo(
-    () => participants.filter((p) => p.kind === "openai"),
+    () => participants.filter((p) => p.kind === "openai" && !isImageAgent(props.openaiAgents.find(a=>a.id===p.ref))),
     [participants],
   );
   const defaultRules = useMemo(

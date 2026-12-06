@@ -1,6 +1,8 @@
 import { sha256HexPure } from "./sha256";
 import type {
   AgentKind,
+  ImageAgentConfig,
+  ImageJob,
   CinemaFlowAssetKind,
   CinemaFlowAssetPlan,
   CinemaFlowEdge,
@@ -75,6 +77,8 @@ export interface OwnerUser {
   id: string;
   email: string;
   displayName: string;
+  role: "admin" | "user";
+  workspaceOwnerId: string;
 }
 
 export function setAuthToken(token: string | null): void {
@@ -129,7 +133,9 @@ function parseOwnerUser(raw: unknown): OwnerUser | null {
   return {
     id: u.id,
     email: u.email,
-    displayName: typeof u.displayName === "string" && u.displayName ? u.displayName : "Owner",
+    displayName: typeof u.displayName === "string" && u.displayName ? u.displayName : u.email,
+    role: u.role === "admin" ? "admin" : "user",
+    workspaceOwnerId: typeof u.workspaceOwnerId === "string" ? u.workspaceOwnerId : u.id,
   };
 }
 
@@ -216,6 +222,46 @@ export async function changeOwnerPassword(
     body: JSON.stringify({ currentPassword, newPassword }),
   });
   return { ok: !error, error };
+}
+
+export interface DashboardUser extends Omit<OwnerUser, "workspaceOwnerId"> {
+  disabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DashboardUserInput {
+  email: string;
+  displayName: string;
+  password: string;
+  role: "admin" | "user";
+}
+
+export async function listDashboardUsers(): Promise<{ users: DashboardUser[]; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/admin/users");
+  return { users: Array.isArray(payload?.users) ? payload.users as DashboardUser[] : [], error };
+}
+
+export async function createDashboardUser(input: DashboardUserInput): Promise<string | null> {
+  const { error } = await gatewayRequest("/api/admin/users", {
+    method: "POST", body: JSON.stringify(input),
+  });
+  return error;
+}
+
+export async function updateDashboardUser(
+  id: string,
+  input: Partial<Omit<DashboardUserInput, "email">> & { disabled?: boolean },
+): Promise<string | null> {
+  const { error } = await gatewayRequest(`/api/admin/users/${encodeURIComponent(id)}`, {
+    method: "PATCH", body: JSON.stringify(input),
+  });
+  return error;
+}
+
+export async function deleteDashboardUser(id: string): Promise<string | null> {
+  const { error } = await gatewayRequest(`/api/admin/users/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return error;
 }
 
 // ---- muse registry ---------------------------------------------------------
@@ -1191,6 +1237,8 @@ export async function createOpenAIAgent(input: {
   api_key: string;
   wire_api?: OpenAIWireApi;
   system_prompt: string;
+  modality?: "chat" | "image";
+  image_config?: ImageAgentConfig;
 }): Promise<{ data?: OpenAIAgent; error: string | null }> {
   const { payload, error } = await gatewayRequest("/api/openai-agents", {
     method: "POST",
@@ -1209,6 +1257,9 @@ export async function updateOpenAIAgent(
     api_key: string;
     wire_api?: OpenAIWireApi;
     system_prompt: string;
+    modality?: "chat" | "image";
+    image_config?: ImageAgentConfig;
+    archived_at?: string | null;
   },
 ): Promise<string | null> {
   const { error } = await gatewayRequest(`/api/openai-agents/${encodeURIComponent(id)}`, {
@@ -1796,6 +1847,8 @@ async function gatewayRequest(
     const payload = await readJsonPayload(res);
     if (!res.ok) {
       if (res.status === 401) {
+        setAuthToken(null);
+        window.dispatchEvent(new Event("mr:session-expired"));
         return { payload, error: tNow("api.sessionExpired") };
       }
       const errMsg =
@@ -3460,3 +3513,48 @@ export async function resetRuntimeSettings(): Promise<{
   return { settings: extractRuntimeSettingsList(payload), error: null };
 }
 
+
+// Server-owned image jobs; credentials and provider requests never enter the browser.
+export interface CreateImageJobInput {
+  agent_id: string; client_request_id: string; prompt: string; operation?: "auto" | "generate" | "edit";
+  reference_file_paths?: string[]; options?: Record<string, string | number>; reply_to_message_id?: string;
+}
+export async function listImageJobs(conversationId: string, cursor?: string): Promise<{jobs: ImageJob[]; nextCursor: string | null; error: string | null}> {
+  const {payload,error} = await gatewayRequest(`/api/conversations/${encodeURIComponent(conversationId)}/image-jobs${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+  return {jobs: Array.isArray(payload?.jobs) ? payload.jobs as ImageJob[] : [], nextCursor: typeof payload?.next_cursor === "string" ? payload.next_cursor : null, error};
+}
+export async function createImageJob(conversationId: string, input: CreateImageJobInput): Promise<{job: ImageJob | null; error: string | null}> {
+  const {payload,error} = await gatewayRequest(`/api/conversations/${encodeURIComponent(conversationId)}/image-jobs`, {method:"POST",body:JSON.stringify(input)});
+  return {job: payload?.job as ImageJob ?? null,error};
+}
+export async function cancelImageJob(id: string): Promise<string | null> {
+  const {error}=await gatewayRequest(`/api/image-jobs/${encodeURIComponent(id)}/cancel`,{method:"POST"});return error;
+}
+export async function testImageAgent(input: CreateImageJobInput): Promise<{job: ImageJob | null;error:string|null}> {
+  const {payload,error}=await gatewayRequest("/api/admin/image-agent-tests",{method:"POST",body:JSON.stringify(input)});return {job:payload?.job as ImageJob ?? null,error};
+}
+export async function fetchImageJob(id: string): Promise<{job: ImageJob | null;error:string|null}> {
+  const {payload,error}=await gatewayRequest(`/api/image-jobs/${encodeURIComponent(id)}`);return {job:payload?.job as ImageJob ?? null,error};
+}
+export async function updateImageMembers(conversationId: string, add: string[], remove: string[], expected_revision: number) {
+  const {payload,error}=await gatewayRequest(`/api/conversations/${encodeURIComponent(conversationId)}/image-agents`,{method:"PATCH",body:JSON.stringify({add,remove,expected_revision})});
+  return {participants:payload?.participants as import("../types").ConversationParticipant[]|undefined,revision:payload?.image_membership_revision as number|undefined,error};
+}
+
+export async function retrySaveImageJob(id: string): Promise<string | null> {
+  const {error} = await gatewayRequest(`/api/image-jobs/${encodeURIComponent(id)}/retry-save`, {method: "POST"});
+  return error;
+}
+
+export async function approveCinemaResource(
+  projectId: string,
+  targetKey: string,
+  filePath: string,
+  manualUpload = false,
+): Promise<{ error: string | null }> {
+  const { error } = await gatewayRequest(`/api/tools/projects/${encodeURIComponent(projectId)}/manager/approve`, {
+    method: "POST",
+    body: JSON.stringify({ target_key: targetKey, file_path: filePath, manual_upload: manualUpload }),
+  });
+  return { error };
+}

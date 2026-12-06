@@ -85,6 +85,12 @@ Trình duyệt (React 18 + Vite 6 + TypeScript SPA — dashboard/)
 
 ---
 
+## Tài khoản dashboard và phân quyền
+
+Vào **Mission Control → Người dùng** (`/agents/users`) để thêm tài khoản. Tài khoản hiện có giữ quyền **Admin**. Admin có thể tạo user, đổi quyền, đặt lại mật khẩu, khóa hoặc xóa tài khoản. Tài khoản mới mặc định có quyền **User**, dùng chung workspace của Admin để làm việc với dự án, hội thoại và công cụ; không được truy cập Mission Control, cài đặt hệ thống, quản lý agent, API key, bản vá và nhật ký request. Backend kiểm tra quyền trên từng API quản trị. Thay đổi quyền, mật khẩu hoặc trạng thái sẽ thu hồi phiên đăng nhập; tài khoản chủ workspace được bảo vệ khỏi khóa, hạ quyền và xóa.
+
+Kiểm thử phân quyền bằng `npm --prefix server run build` rồi `npm run test:rbac`; bộ kiểm thử dùng cơ sở dữ liệu tạm riêng.
+
 ## Tài liệu chi tiết
 
 - [`docs/README.md`](docs/README.md) — Mục lục tài liệu (EN & VI).
