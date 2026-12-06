@@ -3099,7 +3099,9 @@ async function handleProjectGenerate(
     }
   }
 
-  const configuredRecipients = parseMuseRecipients(project.muse_recipients_json);
+  const controller = cinemaManagerInfo(project.id)?.controller_recipient;
+  const configuredRecipients = parseMuseRecipients(project.muse_recipients_json)
+    .filter((recipient) => recipient.toLowerCase() !== controller?.toLowerCase());
   const resolvedMuses = await Promise.all(
     configuredRecipients.map((rec) => resolveMuseModel(auth.userId, rec)),
   );

@@ -430,11 +430,15 @@ export function StudioView(props: {
                     <span className="studio-agent-pill openai">
                       <BotIcon size={12} />
                       <span>
-                        {oai ? `${oai.name} · ${oai.model}` : t("studio.missingAgent")}
+                        {proj.manager?.controller_recipient
+                          ? museMap.get(proj.manager.controller_recipient)?.name ?? t("studio.missingAgent")
+                          : oai ? `${oai.name} · ${oai.model}` : t("studio.missingAgent")}
                       </span>
                     </span>
 
-                    {proj.muse_recipients.map((rec) => {
+                    {proj.muse_recipients.filter((rec) =>
+                      rec.toLowerCase() !== proj.manager?.controller_recipient?.toLowerCase(),
+                    ).map((rec) => {
                       const m = museMap.get(rec);
                       return (
                         <span key={rec} className="studio-agent-pill muse">

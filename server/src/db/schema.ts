@@ -499,6 +499,7 @@ export function initSchema(db: Database.Database): void {
   `);
 
   ensureColumn(db, "relay_tool_projects", "state_revision", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "relay_cinema_managers", "controller_recipient", "TEXT");
   ensureColumn(db, "relay_tool_projects", "status", "TEXT NOT NULL DEFAULT 'active'");
   ensureColumn(
     db,

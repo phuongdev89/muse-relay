@@ -409,7 +409,7 @@ export interface ToolGenerationJob {
 export type ToolProjectStatus = "active" | "done";
 
 export interface ToolProject {
-  manager?: { enabled: number; status: string; conversation_id: string; group_id: string; chat_project_id: string };
+  manager?: { enabled: number; status: string; conversation_id: string; group_id: string; chat_project_id: string; controller_recipient?: string | null };
   id: string;
   tool_id: string;
   name: string;

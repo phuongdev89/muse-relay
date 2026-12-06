@@ -1,12 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchUsageReports, getOfficeFleet, type UsageReport } from "../../lib/api";
-import { tNow, useLang } from "../../lib/i18n";
+import { tNow, useLang, type I18nKey } from "../../lib/i18n";
 import type { Muse, OfficeRoomSnapshot } from "../../types";
-import { OfficeCanvas3D } from "./OfficeCanvas3D";
+import { OfficeCanvas3D, type OfficeCameraPreset } from "./OfficeCanvas3D";
 import { playOfficeSound } from "./officeSound";
 import "./Office3DView.css";
 
 const OFFICE_SOUND_KEY = "mr_office_sound";
+
+const CAMERA_PRESETS: ReadonlyArray<{ id: OfficeCameraPreset; labelKey: I18nKey }> = [
+  { id: "overview", labelKey: "office3d.cam.overview" },
+  { id: "workroom", labelKey: "office3d.cam.workroom" },
+  { id: "executive", labelKey: "office3d.cam.executive" },
+  { id: "canteen", labelKey: "office3d.cam.canteen" },
+];
 
 function readOfficeSoundPref(): boolean {
   try {
@@ -35,11 +42,22 @@ export function Office3DView({
   );
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => readOfficeSoundPref());
+  const [cameraPreset, setCameraPreset] = useState<OfficeCameraPreset | null>("overview");
+  const [cameraPresetSeq, setCameraPresetSeq] = useState(0);
 
   const soundEnabledRef = useRef(soundEnabled);
   soundEnabledRef.current = soundEnabled;
   const prevPresentingCountRef = useRef(0);
   const loadingRef = useRef(false);
+
+  const handleSelectCameraPreset = useCallback((preset: OfficeCameraPreset) => {
+    setCameraPreset(preset);
+    setCameraPresetSeq((s) => s + 1);
+  }, []);
+
+  const handleManualCameraControl = useCallback(() => {
+    setCameraPreset((cur) => (cur === null ? cur : null));
+  }, []);
 
   const loadOffice = useCallback(async () => {
     if (loadingRef.current) return;
@@ -209,7 +227,31 @@ export function Office3DView({
             usageReports={usageReports}
             selectedMemberId={selectedMemberId}
             onSelectMember={setSelectedMemberId}
+            cameraPreset={cameraPreset}
+            cameraPresetSeq={cameraPresetSeq}
+            onManualCameraControl={handleManualCameraControl}
           />
+
+          <div className="office3d-hint-pill" aria-hidden="true">
+            {t("office3d.cam.hint")}
+          </div>
+
+          <div className="office3d-cam-hud" role="toolbar" aria-label={t("office3d.cam.aria")}>
+            {CAMERA_PRESETS.map((preset) => {
+              const active = cameraPreset === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={`office3d-cam-btn${active ? " is-active" : ""}`}
+                  aria-pressed={active}
+                  onClick={() => handleSelectCameraPreset(preset.id)}
+                >
+                  {t(preset.labelKey)}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
     </div>

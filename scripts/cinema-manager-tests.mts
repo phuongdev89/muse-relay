@@ -33,7 +33,7 @@ const {
   stopCinemaManagers,
   waitForIdleCinemaManagersForTest,
 } = await import("../server/src/cinemaManager.js");
-const { imageBufferToVisionDataUrl, saveGatewayFile } = await import("../server/src/files.js");
+const { imageBufferToVisionDataUrl, saveGatewayFile, readGatewayFileBuffer } = await import("../server/src/files.js");
 const { handleOpenAIChat } = await import("../server/src/openai.js");
 const { mountOwnerApi } = await import("../server/src/ownerApi.js");
 const { TOPOLOGY_LEAK_RE } = await import("../server/src/studioWorkspace.js");
@@ -2833,6 +2833,101 @@ try {
     headers: { Authorization: `Bearer ${ownerToken}` },
   });
 
+  // A selected relay controller reviews production and never receives render jobs.
+  const relayControllerProject = randomUUID();
+  db.prepare(`INSERT INTO relay_tool_projects
+    (id, owner_id, tool_id, name, openai_agent_id, muse_recipients_json, state_json, created_at, updated_at)
+    VALUES (?, ?, 'cinemaflow', 'Relay Controller', ?, ?, ?, ?, ?)`)
+    .run(relayControllerProject, owner, openaiAgentId, JSON.stringify([recipients[0], recipients[1]]),
+      JSON.stringify({ storyboard: { topic: "Controller review" }, scenes: [makeScene(1)], genCountPerNode: 1 }),
+      nowIso, nowIso);
+  configureCinemaManager(relayControllerProject, owner, true);
+  db.prepare("UPDATE relay_muses SET last_claim_at = ?, cap_chat = 1 WHERE recipient IN (?, ?)")
+    .run(new Date().toISOString(), recipients[0], recipients[1]);
+  const controlRelay = async (body: Record<string, unknown>) => {
+    const response = await fetch(`${apiBaseUrl}/api/tools/projects/${relayControllerProject}/manager`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() as any };
+  };
+  const unavailableController = await controlRelay({ action: "start", controller_recipient: randomUUID() });
+  assert.equal(unavailableController.status, 400, "unowned controller cannot be selected");
+  assert.equal(cinemaManagerInfo(relayControllerProject)!.controller_recipient, null);
+  db.prepare("UPDATE relay_muses SET cap_chat = 0 WHERE recipient = ?").run(recipients[0]);
+  assert.equal((await controlRelay({ action: "start", controller_recipient: recipients[0] })).status, 400);
+  db.prepare("UPDATE relay_muses SET cap_chat = 1 WHERE recipient = ?").run(recipients[0]);
+  const startedRelay = await controlRelay({ action: "start", controller_recipient: recipients[0], timeout_seconds: 60 });
+  assert.equal(startedRelay.status, 200);
+  assert.equal(startedRelay.body.manager.controller_recipient, recipients[0]);
+  await waitForCondition(() => Object.keys(JSON.parse(cinemaManagerInfo(relayControllerProject)!.progress_json).jobs).length > 0);
+  const relayRenderJobs = Object.values(JSON.parse(cinemaManagerInfo(relayControllerProject)!.progress_json).jobs) as any[];
+  assert.ok(relayRenderJobs.every((job) => job.recipient === recipients[1]), "controller excluded from rendering pool");
+  const qaBeforeRelay = openaiCalls.length;
+  completeJob(relayRenderJobs[0].id);
+  let controllerJob: { id: string; params: string } | undefined;
+  await waitForCondition(() => {
+    controllerJob = db.prepare(`SELECT id, params FROM relay_messages WHERE recipient = ? AND action = 'chat'
+      AND json_extract(params, '$.thread_id') LIKE ? AND status = 'pending'`).get(recipients[0], `${relayControllerProject}-%`) as any;
+    return Boolean(controllerJob);
+  }, 5000);
+  const controllerParams = JSON.parse(controllerJob!.params);
+  assert.ok(controllerParams.thread_id.length <= 64);
+  assert.ok(controllerParams.reference_file_paths.length >= 2, "review includes context and image evidence");
+  const reviewContext = JSON.parse(readGatewayFileBuffer(controllerParams.reference_file_paths[0]).buffer.toString("utf8"));
+  assert.equal(reviewContext.input.prompt, relayRenderJobs[0].prompt);
+  assert.ok(reviewContext.media.length > 0);
+  assert.ok(!JSON.stringify(reviewContext).includes("[PROJECT ROLES]"), "internal workspace roles never sent to relay controller");
+  assert.equal(openaiCalls.length, qaBeforeRelay, "relay controller handles QA");
+  db.prepare("INSERT INTO relay_results (id, message_id, owner_id, status, output) VALUES (?, ?, ?, 'done', ?)")
+    .run(randomUUID(), controllerJob!.id, owner, JSON.stringify({
+      text: JSON.stringify({ approved: true, score: 99, reason: "Đạt yêu cầu", revised_prompt: "" }), file_paths: [],
+    }));
+  db.prepare("UPDATE relay_messages SET status = 'done', completed_at = ? WHERE id = ?")
+    .run(new Date().toISOString(), controllerJob!.id);
+  relayEvents.emitMessageResult(controllerJob!.id);
+  await waitForCondition(() => {
+    const state = JSON.parse((db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(relayControllerProject) as any).state_json);
+    return Boolean(state.scenes[0].startFrame.selected);
+  });
+  assert.equal((await controlRelay({ action: "stop" })).status, 200);
+  await waitForIdleCinemaManagersForTest();
+  const resumedRelay = await controlRelay({ action: "start" });
+  assert.equal(resumedRelay.body.manager.controller_recipient, recipients[0], "resume preserves controller");
+  await waitForCondition(() => Object.keys(JSON.parse(cinemaManagerInfo(relayControllerProject)!.progress_json).jobs).length > 0);
+  const nextRelayJob = Object.values(JSON.parse(cinemaManagerInfo(relayControllerProject)!.progress_json).jobs)[0] as any;
+  completeJob(nextRelayJob.id);
+  let cancelledControllerId = "";
+  await waitForCondition(() => {
+    const pending = db.prepare(`SELECT id, params FROM relay_messages WHERE recipient = ? AND action = 'chat'
+      AND json_extract(params, '$.thread_id') LIKE ? AND status = 'pending'`).get(recipients[0], `${relayControllerProject}-%`) as any;
+    cancelledControllerId = pending?.id ?? "";
+    if (pending) assert.notEqual(JSON.parse(pending.params).thread_id, controllerParams.thread_id,
+      "each JSON review uses its own thread to prevent chat burst merging");
+    return Boolean(cancelledControllerId);
+  }, 5000);
+  await controlRelay({ action: "stop" });
+  await waitForIdleCinemaManagersForTest();
+  assert.equal((db.prepare("SELECT status FROM relay_messages WHERE id = ?").get(cancelledControllerId) as any).status,
+    "failed", "stopping cancels a pending controller review");
+  db.prepare("UPDATE relay_muses SET cap_image = 0 WHERE recipient = ?").run(recipients[1]);
+  const manualWithoutStaff = await fetch(`${apiBaseUrl}/api/tools/projects/${relayControllerProject}/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({ kind: "image", prompt: "Manual production" }),
+  });
+  assert.equal(manualWithoutStaff.status, 400);
+  assert.equal((await manualWithoutStaff.json() as any).error, "no_capable_muse",
+    "manual generation also excludes the controller even when it supports images");
+  db.prepare("UPDATE relay_muses SET cap_image = 1 WHERE recipient = ?").run(recipients[1]);
+  const restoredLlm = await controlRelay({ action: "start", controller_recipient: null });
+  assert.equal(restoredLlm.body.manager.controller_recipient, null, "explicit default selection clears relay controller");
+  await controlRelay({ action: "stop" });
+  cancelProjectWaiters(relayControllerProject);
+  await waitForIdleCinemaManagersForTest();
+  console.log("PASS relay controller selection, QA media/JSON, worker exclusion, resume/default switch, stop cancellation and manual generation exclusion");
+
   // 11. Conversation deletion cleanup.
   db.prepare("DELETE FROM relay_conversations").run();
   assert.equal(cinemaManagerInfo(project), undefined, "deleting conversation removes worker");
@@ -2842,6 +2937,7 @@ try {
   );
 } finally {
   stopCinemaManagers();
+  await waitForIdleCinemaManagersForTest();
   await new Promise<void>((resolve) => apiServer.close(() => resolve()));
   await new Promise<void>((resolve) => server.close(() => resolve()));
   db.close();

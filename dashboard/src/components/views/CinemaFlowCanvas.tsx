@@ -1773,8 +1773,9 @@ export function CinemaFlowCanvas(props: {
     const recipientSet = new Set(
       project.muse_recipients.map((r) => r.trim().toLowerCase()),
     );
-    return muses.filter((m) => recipientSet.has(m.recipient.trim().toLowerCase()));
-  }, [muses, project.muse_recipients]);
+    return muses.filter((m) => recipientSet.has(m.recipient.trim().toLowerCase()) &&
+      m.recipient.toLowerCase() !== project.manager?.controller_recipient?.toLowerCase());
+  }, [muses, project.muse_recipients, project.manager?.controller_recipient]);
   const imageMuses = useMemo(() => assignedMuses.filter((m) => m.cap_image), [assignedMuses]);
   const videoMuses = useMemo(() => assignedMuses.filter((m) => m.cap_video), [assignedMuses]);
   const liveImageMuses = useMemo(

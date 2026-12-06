@@ -47,6 +47,10 @@ export function ToolProjectModal(props: {
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const productionMuses = muses.filter((muse) =>
+    muse.recipient.toLowerCase() !== project?.manager?.controller_recipient?.toLowerCase(),
+  );
+  const productionCount = productionMuses.filter((muse) => selectedMuses.has(muse.recipient)).length;
 
   function toggleMuse(recipient: string) {
     setSelectedMuses((cur) => {
@@ -62,11 +66,12 @@ export function ToolProjectModal(props: {
     let videoCount = 0;
     for (const m of muses) {
       if (!selectedMuses.has(m.recipient)) continue;
+      if (m.recipient.toLowerCase() === project?.manager?.controller_recipient?.toLowerCase()) continue;
       if (m.cap_image) imageCount++;
       if (m.cap_video) videoCount++;
     }
     return { imageCount, videoCount };
-  }, [muses, selectedMuses]);
+  }, [muses, selectedMuses, project?.manager?.controller_recipient]);
 
   async function submit() {
     if (saving) return;
@@ -82,7 +87,7 @@ export function ToolProjectModal(props: {
       setError(t("studio.modalErrOpenai"));
       return;
     }
-    if (selectedMuses.size === 0) {
+    if (productionCount === 0) {
       setError(t("studio.modalErrMuses"));
       return;
     }
@@ -182,9 +187,9 @@ export function ToolProjectModal(props: {
         </div>
 
         <fieldset className="cinema-project-muses">
-          <legend>{t("studio.modalMusesLabel", { count: selectedMuses.size })}</legend>
+          <legend>{t("studio.modalMusesLabel", { count: productionCount })}</legend>
           <div className="cinema-muse-grid">
-            {muses.map((muse) => {
+            {productionMuses.map((muse) => {
               const conn = museConnectionInfo(muse, lang);
               return (
                 <label key={muse.recipient} className="cinema-muse-card">

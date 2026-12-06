@@ -40,7 +40,8 @@ export function mergeGroupBubbles(prev: GroupBubble[], incoming: GroupBubble[]):
   return mergeOrderedByKey(
     prev,
     incoming,
-    (b) => `${b.kind}:${b.batchId}`,
+    // Typing shares the triggering post's timestamp. Keep the owner first.
+    (b) => `${b.kind === "owner" ? "0" : "1"}:${b.batchId}`,
     (b) => b.time,
   );
 }

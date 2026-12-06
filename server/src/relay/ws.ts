@@ -22,6 +22,7 @@ import {
   recordAuthFailureAndCheckLimit,
 } from "./routes.js";
 import { normalizeResultMetaValue } from "./validation.js";
+import { recordReportedStatus } from "./progress.js";
 
 const WS_PATH = "/functions/v1/ws";
 const WS_MAX_PAYLOAD_BYTES = 1024 * 1024;
@@ -103,6 +104,27 @@ function refreshMuseOrClose(state: SocketState): ResolvedMuse | null {
     return null;
   }
   return fresh;
+}
+
+function recordPingTelemetry(
+  state: SocketState,
+  frame: Record<string, unknown>,
+): boolean {
+  const muse = refreshMuseOrClose(state);
+  if (!muse) return false;
+  updateOptionalClaimHeaders(state, frame);
+  recordClaimHeartbeat(
+    muse,
+    state.claimHeaders.relayVersion,
+    state.claimHeaders.patchSeq,
+    false,
+  );
+  try {
+    recordReportedStatus(muse.id, frame);
+  } catch (err) {
+    console.error("[relay-ws] status telemetry failed:", err);
+  }
+  return true;
 }
 
 function emitBellFrame(
@@ -201,15 +223,7 @@ async function handleClientFrame(
     id !== undefined ? { ...obj, id } : obj;
 
   if (type === "ping") {
-    updateOptionalClaimHeaders(state, frame);
-    const freshMuse = refreshMuseOrClose(state);
-    if (!freshMuse) return;
-    recordClaimHeartbeat(
-      freshMuse,
-      state.claimHeaders.relayVersion,
-      state.claimHeaders.patchSeq,
-      false,
-    );
+    if (!recordPingTelemetry(state, frame)) return;
     safeSendJson(
       state.ws,
       withId({
@@ -423,6 +437,19 @@ export function attachRelayWebSocket(server: HttpServer): void {
       };
 
       activeSockets.add(state);
+
+      // ws automatically answers control pings with a native pong.
+      // Some clients carry telemetry in that ping's payload instead of a message.
+      ws.on("ping", (data: Buffer) => {
+        let frame: unknown;
+        try {
+          frame = JSON.parse(data.toString("utf8"));
+        } catch {
+          return;
+        }
+        if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
+        recordPingTelemetry(state, frame as Record<string, unknown>);
+      });
 
       ws.on("pong", () => {
         state.isAlive = true;

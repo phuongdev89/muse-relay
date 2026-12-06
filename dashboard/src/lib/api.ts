@@ -2418,11 +2418,14 @@ export async function deleteToolProject(
 export async function controlCinemaManager(
   projectId: string,
   action: "start" | "stop",
-  opts?: { timeout_seconds?: number },
+  opts?: { timeout_seconds?: number; controller_recipient?: string | null },
 ): Promise<{ manager?: ToolProject["manager"]; error: string | null }> {
   const body: Record<string, unknown> = { action };
   if (opts?.timeout_seconds !== undefined) {
     body.timeout_seconds = opts.timeout_seconds;
+  }
+  if (opts?.controller_recipient !== undefined) {
+    body.controller_recipient = opts.controller_recipient;
   }
   const { payload, error } = await gatewayRequest(
     `/api/tools/projects/${encodeURIComponent(projectId)}/manager`,

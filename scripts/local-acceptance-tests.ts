@@ -31,6 +31,8 @@ const { WebSocket } = serverRequire("ws") as {
   ) => {
     readyState: number;
     send(data: string): void;
+    ping(data: string): void;
+    once(event: "pong", cb: () => void): void;
     close(code?: number, reason?: string): void;
     on(event: "open", cb: () => void): void;
     on(event: "message", cb: (data: Buffer) => void): void;
@@ -531,7 +533,10 @@ async function main(): Promise<void> {
       const templateMatch = instrText.match(/return `([\s\S]*)`;\s*\}\s*$/);
       assert.ok(templateMatch, "Expected template literal in instructions.ts");
       const prose = templateMatch[1]!;
-      assert.equal(/\bmuse\b/i.test(prose.replace(/"owner"\|"muse"/g, "")), false, "Found 'muse' in instructions prose");
+      const agentProse = prose
+        .replace(/"owner"\|"muse"/g, "")
+        .replaceAll("https://github.com/phuongdev89/muse-relay-helper", "");
+      assert.equal(/\bmuse\b/i.test(agentProse), false, "Found 'muse' in instructions prose");
       assert.equal(/\bbot\b/i.test(prose), false, "Found 'bot' in instructions prose");
       assert.equal(/handbook|chapter|old relay|clean up your old/i.test(prose), false, "Found forbidden handbook/old-relay wording");
       // Ensure groups.ts buildGroupRules uses 'agent', not 'Muse' or 'bot' or legacy storage wording
@@ -2779,8 +2784,8 @@ async function main(): Promise<void> {
         assert.equal(ack.status, 201);
       }
 
-      // 11c. Ping -> Pong + verify version telemetry persisted
-      ws.send(JSON.stringify({ type: "ping", id: "p-1" }));
+      // 11c. Ping -> Pong + verify version and reported status persisted
+      ws.send(JSON.stringify({ type: "ping", id: "p-1", status: "idle" }));
       const pong = await nextFrame((f) => f.type === "pong" && f.id === "p-1");
       assert.ok(typeof pong.server_time === "string");
 
@@ -2788,10 +2793,58 @@ async function main(): Promise<void> {
       const wsMuseRow = museDb
         .prepare("SELECT setup_done, relay_version, patch_seq FROM relay_muses WHERE LOWER(recipient) = ?")
         .get(wsMuse.recipient) as { setup_done: number; relay_version: string; patch_seq: number };
+      const reportedStatus = museDb.prepare(`
+        SELECT s.status, s.at FROM relay_reported_status s
+        JOIN relay_muses m ON m.id = s.muse_id WHERE LOWER(m.recipient) = ?
+      `).get(wsMuse.recipient) as { status: string; at: string };
       museDb.close();
       assert.equal(wsMuseRow.setup_done, 1);
       assert.equal(wsMuseRow.relay_version, "2.0.0");
       assert.equal(wsMuseRow.patch_seq, 5);
+      assert.equal(reportedStatus.status, "idle");
+      assert.ok(Number.isFinite(Date.parse(reportedStatus.at)));
+
+      for (const [id, extra] of [
+        ["p-no-status", {}],
+        ["p-invalid-status", { status: { stage: "processing" } }],
+      ] as const) {
+        ws.send(JSON.stringify({ type: "ping", id, ...extra }));
+        await nextFrame((f) => f.type === "pong" && f.id === id);
+      }
+      const statusDb = new Database(srv1.dbPath, { readonly: true });
+      const unchangedStatus = statusDb.prepare(`
+        SELECT s.status, s.at FROM relay_reported_status s
+        JOIN relay_muses m ON m.id = s.muse_id WHERE LOWER(m.recipient) = ?
+      `).get(wsMuse.recipient);
+      statusDb.close();
+      assert.deepEqual(unchangedStatus, reportedStatus);
+
+      const nativePing = (payload: string) => new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error("Native pong timed out")), 3000);
+        ws.once("pong", () => {
+          clearTimeout(timeout);
+          resolve();
+        });
+        ws.ping(payload);
+      });
+      await nativePing(JSON.stringify({
+        relay_version: "2.0.0",
+        patch_seq: 5,
+        status: "Sleep",
+      }));
+      const nativeStatusDb = new Database(srv1.dbPath, { readonly: true });
+      const readNativeStatus = () => nativeStatusDb.prepare(`
+        SELECT s.status, s.at FROM relay_reported_status s
+        JOIN relay_muses m ON m.id = s.muse_id WHERE LOWER(m.recipient) = ?
+      `).get(wsMuse.recipient) as { status: string; at: string };
+      const nativeStatus = readNativeStatus();
+      assert.equal(nativeStatus.status, "Sleep");
+      assert.ok(Number.isFinite(Date.parse(nativeStatus.at)));
+      for (const payload of ["", "not-json", "null", "[]", '{"status":42}']) {
+        await nativePing(payload);
+        assert.deepEqual(readNativeStatus(), nativeStatus);
+      }
+      nativeStatusDb.close();
 
       // 11d. Pure message_available bell (DB stays pending until HTTP claim_message) + submit_result over WS
       const pushStart = performance.now();

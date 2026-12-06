@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import type { UsageReport } from "../../lib/api";
 import type { OfficeApprovalEvent, OfficeFleetProject } from "../../types";
 import {
@@ -10,7 +11,11 @@ import {
   type OfficePositions,
   type OfficeWaypoint,
 } from "./officeScene3D";
-import { createChibi3D, setActorBubble, type ChibiActor } from "./officeChibi3D";
+import {
+  createChibi3D,
+  setActorBubble as rawSetActorBubble,
+  type ChibiActor,
+} from "./officeChibi3D";
 import {
   BARISTA_REACTIONS,
   BARISTA_SERVE_LINES,
@@ -21,6 +26,94 @@ import {
   NPC_RESTROOM_LINES,
   type LeisureKind,
 } from "./officeLeisure";
+
+export type OfficeCameraPreset = "overview" | "workroom" | "executive" | "canteen";
+
+function lerpAngle(current: number, target: number, alpha: number): number {
+  let diff = (target - current) % (Math.PI * 2);
+  if (diff > Math.PI) diff -= Math.PI * 2;
+  if (diff < -Math.PI) diff += Math.PI * 2;
+  return current + diff * alpha;
+}
+
+function setActorBubble(
+  actor: ChibiActor,
+  text: string | null | undefined,
+  kind?: "assign" | "receive" | "work" | "present" | "error" | "chat" | null,
+): void {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!trimmed) {
+    if (!actor.tag.classList.contains("has-bubble") && actor.bubbleEl.style.display === "none") {
+      return;
+    }
+    delete actor.bubbleEl.dataset.syncKey;
+    rawSetActorBubble(actor, null);
+    return;
+  }
+  const syncKey = `${kind ?? ""}::${trimmed}`;
+  if (actor.bubbleEl.dataset.syncKey === syncKey && actor.tag.classList.contains("has-bubble")) {
+    return;
+  }
+  actor.bubbleEl.dataset.syncKey = syncKey;
+  rawSetActorBubble(actor, trimmed, kind);
+}
+
+function computePresetCamera(
+  preset: OfficeCameraPreset,
+  pos: OfficePositions,
+): { position: THREE.Vector3; target: THREE.Vector3 } {
+  const { bounds } = pos;
+  if (preset === "workroom") {
+    const wx = (pos.workDivX + pos.dormDivX) * 0.5;
+    const wz =
+      pos.desks.length > 0
+        ? pos.desks.reduce((sum, d) => sum + d.z, 0) / pos.desks.length - 0.35
+        : bounds.centerZ;
+    const spanW = Math.max(12, pos.dormDivX - pos.workDivX);
+    return {
+      target: new THREE.Vector3(wx, 0.45, wz),
+      position: new THREE.Vector3(
+        wx,
+        Math.max(13.5, spanW * 0.84),
+        wz + Math.max(15.5, spanW * 0.96),
+      ),
+    };
+  }
+  if (preset === "executive") {
+    const ex = (bounds.minX + pos.workDivX) * 0.5;
+    const ez = bounds.centerZ;
+    const spanE = Math.max(12, bounds.depth * 0.72);
+    return {
+      target: new THREE.Vector3(ex, 0.45, ez),
+      position: new THREE.Vector3(
+        ex + 1.6,
+        Math.max(14, spanE * 0.88),
+        ez + Math.max(16.5, spanE * 1.02),
+      ),
+    };
+  }
+  if (preset === "canteen") {
+    const cx = (pos.canteen.vending.x + bounds.maxX) * 0.5;
+    const cz = (bounds.minZ + bounds.maxZ) * 0.5 - 0.4;
+    const spanC = Math.max(11.5, bounds.maxX - pos.canteen.vending.x + 3);
+    return {
+      target: new THREE.Vector3(cx, 0.45, cz),
+      position: new THREE.Vector3(
+        cx - 1.5,
+        Math.max(13.5, spanC * 0.9),
+        cz + Math.max(15.5, spanC * 1.06),
+      ),
+    };
+  }
+  return {
+    target: new THREE.Vector3(bounds.centerX, 0, bounds.centerZ),
+    position: new THREE.Vector3(
+      bounds.centerX,
+      Math.max(26, bounds.depth * 1.1),
+      bounds.centerZ + Math.max(28, bounds.width * 0.62),
+    ),
+  };
+}
 
 export interface OfficeCanvas3DMember {
   id: string;
@@ -60,6 +153,9 @@ export interface OfficeCanvas3DProps {
   usageReports?: Map<string, UsageReport>;
   selectedMemberId: string | null;
   onSelectMember: (id: string | null) => void;
+  cameraPreset?: OfficeCameraPreset | null;
+  cameraPresetSeq?: number;
+  onManualCameraControl?: () => void;
 }
 
 interface SecretaryWaypoint {
@@ -428,6 +524,9 @@ export function OfficeCanvas3D({
   usageReports,
   selectedMemberId,
   onSelectMember,
+  cameraPreset,
+  cameraPresetSeq = 0,
+  onManualCameraControl,
 }: OfficeCanvas3DProps) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const labelsRef = useRef<HTMLDivElement>(null);
@@ -458,6 +557,20 @@ export function OfficeCanvas3D({
   const seededInitialApprovalsRef = useRef(false);
 
   const onSelectMemberRef = useRef(onSelectMember);
+  const onManualCameraControlRef = useRef(onManualCameraControl);
+  const selectedMemberIdRef = useRef(selectedMemberId);
+  const cameraGlideRef = useRef<{
+    fromPos: THREE.Vector3;
+    toPos: THREE.Vector3;
+    fromTarget: THREE.Vector3;
+    toTarget: THREE.Vector3;
+    startTime: number;
+    duration: number;
+  } | null>(null);
+  const tagTransformCacheRef = useRef(
+    new Map<string, { sx: number; sy: number; z: number; hidden: boolean }>(),
+  );
+
   const idleHomesRef = useRef(new Map<string, OfficeWaypoint>());
   const leisurePlansRef = useRef(new Map<string, LeisurePlan>());
   const nextLeisureRef = useRef(new Map<string, number>());
@@ -473,6 +586,8 @@ export function OfficeCanvas3D({
     new Map<string, { text: string; until: number; isApprovalOk?: boolean }>(),
   );
   onSelectMemberRef.current = onSelectMember;
+  onManualCameraControlRef.current = onManualCameraControl;
+  selectedMemberIdRef.current = selectedMemberId;
 
   const staffMembers = useMemo(
     () => members.filter((m) => m.member_kind !== "openai"),
@@ -491,9 +606,9 @@ export function OfficeCanvas3D({
     scene.background = new THREE.Color("#111827");
     sceneRef.current = scene;
 
-    const w = wrap.clientWidth || 800;
-    const h = wrap.clientHeight || 600;
-    const camera = new THREE.PerspectiveCamera(38, w / h, 0.1, 260);
+    let viewW = wrap.clientWidth || 800;
+    let viewH = wrap.clientHeight || 600;
+    const camera = new THREE.PerspectiveCamera(38, viewW / viewH, 0.1, 260);
     cameraRef.current = camera;
     const fitCamera = (width: number, height: number) => {
       camera.aspect = width / height;
@@ -502,22 +617,98 @@ export function OfficeCanvas3D({
       );
       camera.updateProjectionMatrix();
     };
-    fitCamera(w, h);
+    fitCamera(viewW, viewH);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
-    renderer.setSize(w, h);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: "high-performance",
+    });
+    renderer.setSize(viewW, viewH);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.06;
     renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     wrap.prepend(renderer.domElement);
+
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    const envRT = pmrem.fromScene(roomEnv, 0.04);
+    scene.environment = envRT.texture;
+    scene.environmentIntensity = 0.42;
+    roomEnv.dispose();
+    pmrem.dispose();
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.06;
     controls.maxPolarAngle = Math.PI / 2.25;
     controls.minPolarAngle = 0.35;
-    controls.minDistance = 14;
+    controls.minDistance = 9;
     controlsRef.current = controls;
+
+    const handleControlStart = () => {
+      if (cameraGlideRef.current) {
+        cameraGlideRef.current = null;
+      }
+      onManualCameraControlRef.current?.();
+    };
+    controls.addEventListener("start", handleControlStart);
+
+    // Click-only 3D raycasting for staff chibi selection (ZERO per-frame raycasting)
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    let pointerDownX = 0;
+    let pointerDownY = 0;
+    let pointerDownActive = false;
+
+    const handlePointerDown = (ev: PointerEvent) => {
+      if (ev.button !== 0) return;
+      pointerDownX = ev.clientX;
+      pointerDownY = ev.clientY;
+      pointerDownActive = true;
+    };
+
+    const handlePointerUp = (ev: PointerEvent) => {
+      if (!pointerDownActive || ev.button !== 0) return;
+      pointerDownActive = false;
+      if (Math.hypot(ev.clientX - pointerDownX, ev.clientY - pointerDownY) >= 5) return;
+
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      pointerNdc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+
+      const staffRoots: THREE.Object3D[] = [];
+      const rootToId = new Map<THREE.Object3D, string>();
+      actorsRef.current.forEach((actor, id) => {
+        if (!id.startsWith("__")) {
+          staffRoots.push(actor.root);
+          rootToId.set(actor.root, id);
+        }
+      });
+      if (staffRoots.length === 0) return;
+
+      raycaster.setFromCamera(pointerNdc, camera);
+      const hits = raycaster.intersectObjects(staffRoots, true);
+      if (hits.length > 0) {
+        let cur: THREE.Object3D | null = hits[0]!.object;
+        while (cur) {
+          const hitId = rootToId.get(cur);
+          if (hitId) {
+            onSelectMemberRef.current(hitId);
+            return;
+          }
+          cur = cur.parent;
+        }
+      } else if (selectedMemberIdRef.current !== null) {
+        onSelectMemberRef.current(null);
+      }
+    };
+
+    renderer.domElement.addEventListener("pointerdown", handlePointerDown);
+    renderer.domElement.addEventListener("pointerup", handlePointerUp);
 
     const hemi = new THREE.HemisphereLight("#fff7ed", "#334155", 1.15);
     scene.add(hemi);
@@ -525,8 +716,9 @@ export function OfficeCanvas3D({
     const dirLight = new THREE.DirectionalLight("#fffbeb", 1.55);
     dirLight.position.set(16, 30, 18);
     dirLight.castShadow = true;
-    dirLight.shadow.mapSize.set(2048, 2048);
-    dirLight.shadow.bias = -0.0005;
+    dirLight.shadow.mapSize.set(1024, 1024);
+    dirLight.shadow.bias = -0.0004;
+    dirLight.shadow.normalBias = 0.02;
     scene.add(dirLight);
     dirLightRef.current = dirLight;
 
@@ -1133,11 +1325,23 @@ export function OfficeCanvas3D({
       const t = clock.getElapsedTime();
       const dt = Math.min(0.1, Math.max(0.001, t - lastTime));
       lastTime = t;
-      const cw = wrap.clientWidth || 800;
-      const ch = wrap.clientHeight || 600;
+      const cw = viewW;
+      const ch = viewH;
       const now = performance.now() / 1000;
       const positions = positionsRef.current;
       if (!positions) return;
+
+      const glide = cameraGlideRef.current;
+      if (glide) {
+        const rawP = Math.min(1, (now - glide.startTime) / glide.duration);
+        const ease = 1 - Math.pow(1 - rawP, 4);
+        camera.position.lerpVectors(glide.fromPos, glide.toPos, ease);
+        controls.target.lerpVectors(glide.fromTarget, glide.toTarget, ease);
+        if (rawP >= 1) {
+          cameraGlideRef.current = null;
+        }
+      }
+      controls.update();
 
       // Director approval announcement state
       const dirActor = actorsRef.current.get("__director__");
@@ -1808,7 +2012,7 @@ export function OfficeCanvas3D({
         }
       });
 
-      // Pose, movement & nameplate projection for all actors
+      // Pose, movement & GPU-composited nameplate projection for all actors
       let idx = 0;
       actorsRef.current.forEach((actor) => {
         idx += 1;
@@ -1827,133 +2031,282 @@ export function OfficeCanvas3D({
         if (actor.accessories.snack) actor.accessories.snack.visible = isEatingSnack;
         if (actor.accessories.teacup) actor.accessories.teacup.visible = isSeatedGuest;
 
+        // Clean per-frame sub-joint reset so poses never leak across states
+        actor.bodyGroup.rotation.x = 0;
+        actor.bodyGroup.rotation.z = 0;
+        actor.torsoGroup.rotation.set(0, 0, 0);
+        actor.headGroup.rotation.set(0, 0, 0);
+        actor.armL.rotation.z = 0;
+        actor.armR.rotation.z = 0;
+        actor.forearmL.rotation.x = 0;
+        actor.forearmR.rotation.x = 0;
+        actor.legL.rotation.z = 0;
+        actor.legR.rotation.z = 0;
+        actor.shinL.rotation.x = 0;
+        actor.shinR.rotation.x = 0;
+
         const dx = actor.tx - actor.root.position.x;
         const dz = actor.tz - actor.root.position.z;
         const dist = Math.hypot(dx, dz);
+        let seatKind: "chair" | "sofa" | null = null;
+        let showZzz = false;
 
         if (dist > 0.08) {
           const step = Math.min(dist, actor.id === "__secretary__" ? 0.17 : 0.12);
           actor.root.position.x += (dx / dist) * step;
           actor.root.position.z += (dz / dist) * step;
           actor.root.position.y += (actor.ty - actor.root.position.y) * 0.2;
-          actor.root.rotation.y = Math.atan2(dx, dz);
-          actor.legL.rotation.x = Math.sin(t * 10 + idx) * 0.55;
-          actor.legR.rotation.x = -Math.sin(t * 10 + idx) * 0.55;
+          actor.root.rotation.y = lerpAngle(
+            actor.root.rotation.y,
+            Math.atan2(dx, dz),
+            Math.min(1, dt * 14),
+          );
+
+          const walkPhase = t * 10 + idx;
+          actor.legL.rotation.x = Math.sin(walkPhase) * 0.52;
+          actor.legR.rotation.x = -Math.sin(walkPhase) * 0.52;
+          actor.shinL.rotation.x = Math.max(0, -Math.cos(walkPhase)) * 0.35;
+          actor.shinR.rotation.x = Math.max(0, Math.cos(walkPhase)) * 0.35;
+
           if (actor.docMesh.visible || actor.accessories.tray?.visible) {
-            actor.armL.rotation.x = -0.88;
-            actor.armR.rotation.x = -0.88;
+            actor.armL.rotation.x = -0.58;
+            actor.armR.rotation.x = -0.58;
+            actor.forearmL.rotation.x = -0.68;
+            actor.forearmR.rotation.x = -0.68;
           } else {
-            actor.armL.rotation.x = -Math.sin(t * 10 + idx) * 0.45;
-            actor.armR.rotation.x = Math.sin(t * 10 + idx) * 0.45;
+            actor.armL.rotation.x = -Math.sin(walkPhase) * 0.42;
+            actor.armR.rotation.x = Math.sin(walkPhase) * 0.42;
+            actor.forearmL.rotation.x = -0.22 - Math.max(0, Math.sin(walkPhase)) * 0.18;
+            actor.forearmR.rotation.x = -0.22 - Math.max(0, -Math.sin(walkPhase)) * 0.18;
           }
-          actor.bodyGroup.rotation.x = 0;
-          actor.bodyGroup.position.y = Math.abs(Math.sin(t * 10 + idx)) * 0.06;
-          actor.zzzEl.style.display = "none";
+          actor.torsoGroup.rotation.x = 0.04;
+          actor.headGroup.rotation.z = Math.sin(walkPhase) * 0.035;
+          actor.bodyGroup.position.y = Math.abs(Math.sin(walkPhase)) * 0.055;
         } else {
           actor.root.position.y += (actor.ty - actor.root.position.y) * 0.15;
-          actor.root.rotation.y = actor.tRot;
-          actor.legL.rotation.x = isSeatedGuest ? -Math.PI / 2.4 : 0;
-          actor.legR.rotation.x = isSeatedGuest ? -Math.PI / 2.4 : 0;
+          actor.root.rotation.y = lerpAngle(
+            actor.root.rotation.y,
+            actor.tRot,
+            Math.min(1, dt * 12),
+          );
 
-          if (isDrinkingWater || isDrinkingCoffee || isEatingSnack) {
-            actor.armL.rotation.x = -0.3;
-            actor.armR.rotation.x = -2.45 + Math.sin(t * 2.2) * 0.16;
-            actor.bodyGroup.rotation.x = -0.04;
-            actor.bodyGroup.position.y = 0;
-            actor.zzzEl.style.display = "none";
-          } else if (isWashingFace) {
-            actor.armL.rotation.x = -1.75 + Math.sin(t * 8 + idx) * 0.35;
-            actor.armR.rotation.x = -1.75 - Math.sin(t * 8 + idx) * 0.35;
-            actor.bodyGroup.rotation.x = 0.16;
-            actor.bodyGroup.position.y = Math.abs(Math.sin(t * 5)) * 0.03;
-            actor.zzzEl.style.display = "none";
-          } else if (leisure?.kind === "leaves" && leisure.phase === "rest" && !Number.isFinite(leisure.until)) {
-            actor.armL.rotation.x = -0.3;
-            actor.armR.rotation.x = -1.3 + Math.sin(t * 9) * 0.35;
-            actor.bodyGroup.rotation.x = 0.15;
-            actor.bodyGroup.position.y = 0;
-            actor.tRot = Math.PI / 2;
-            actor.zzzEl.style.display = "none";
-          } else if (leisure?.kind === "fight" && leisure.phase === "rest") {
-            const stopped = Number.isFinite(leisure.until);
-            actor.armL.rotation.x = stopped ? -0.3 : -1.6 + Math.sin(t * 12) * 0.55;
-            actor.armR.rotation.x = stopped ? -0.3 : -1.6 - Math.sin(t * 12) * 0.55;
-            actor.bodyGroup.rotation.x = stopped ? 0 : Math.sin(t * 8) * 0.12;
-            actor.bodyGroup.position.y = stopped ? 0 : Math.abs(Math.sin(t * 8)) * 0.09;
-            actor.zzzEl.style.display = "none";
-          } else if (actor.state === "work") {
-            actor.armL.rotation.x = -0.85 + Math.sin(t * 18 + idx) * 0.28;
-            actor.armR.rotation.x = -0.85 - Math.sin(t * 18 + idx) * 0.28;
-            actor.bodyGroup.rotation.x = 0.04;
-            actor.bodyGroup.position.y = Math.abs(Math.sin(t * 9 + idx)) * 0.02;
-            actor.zzzEl.style.display = "none";
-          } else if (actor.state === "receive") {
-            actor.armL.rotation.x = -0.4;
-            actor.armR.rotation.x = -2.1 + Math.sin(t * 10 + idx) * 0.35;
-            actor.bodyGroup.rotation.x = 0;
-            actor.bodyGroup.position.y = isSeatedGuest ? 0 : Math.abs(Math.sin(t * 7 + idx)) * 0.12;
-            actor.zzzEl.style.display = "none";
-          } else if (actor.state === "assign") {
-            actor.legL.rotation.x = -Math.PI / 2.6;
-            actor.legR.rotation.x = -Math.PI / 2.6;
-            actor.armL.rotation.x = -0.35;
-            actor.armR.rotation.x = -1.35 + Math.sin(t * 7) * 0.35;
-            actor.bodyGroup.rotation.x = 0.06;
-            actor.bodyGroup.position.y = Math.abs(Math.sin(t * 5)) * 0.03;
-            actor.zzzEl.style.display = "none";
-          } else if (actor.state === "thinking") {
-            actor.legL.rotation.x = -Math.PI / 2.6;
-            actor.legR.rotation.x = -Math.PI / 2.6;
-            actor.armL.rotation.x = 0;
-            actor.armR.rotation.x = -1.55 + Math.sin(t * 3) * 0.08;
-            actor.bodyGroup.rotation.x = Math.sin(t * 2.5) * 0.04;
-            actor.bodyGroup.position.y = 0;
-            actor.zzzEl.style.display = "none";
-          } else if (actor.state === "sleep") {
-            actor.bodyGroup.rotation.x = actor.ty > 0 ? -Math.PI / 2 : 0.15;
-            actor.bodyGroup.position.y = actor.ty > 0 ? 0.25 : 0;
-            actor.armL.rotation.x = 0;
-            actor.armR.rotation.x = 0;
-            actor.zzzEl.style.display = "block";
-          } else if (actor.state === "cheer") {
-            actor.armL.rotation.x = -2.4 + Math.sin(t * 8) * 0.3;
-            actor.armR.rotation.x = -2.4 + Math.sin(t * 8) * 0.3;
-            actor.bodyGroup.rotation.x = 0;
-            actor.bodyGroup.position.y = isSeatedGuest ? 0.05 : Math.abs(Math.sin(t * 6)) * 0.22;
-            actor.zzzEl.style.display = "none";
-          } else if (actor.state === "present") {
-            const handingOver = resultDeliveriesRef.current.get(actor.id)?.phase === "handover";
-            actor.armL.rotation.x = handingOver ? -1.4 : -0.95;
-            actor.armR.rotation.x = handingOver ? -1.4 : -0.95;
-            actor.bodyGroup.rotation.x = 0;
-            actor.bodyGroup.position.y = Math.abs(Math.sin(t * 4 + idx)) * 0.03;
-            actor.zzzEl.style.display = "none";
-          } else if (actor.state === "sad") {
-            actor.armL.rotation.x = 0.1;
-            actor.armR.rotation.x = 0.1;
-            actor.bodyGroup.rotation.x = 0.16;
-            actor.bodyGroup.position.y = 0;
-            actor.zzzEl.style.display = "none";
-          } else if (actor.state === "sit") {
-            actor.legL.rotation.x = -Math.PI / 2.4;
-            actor.legR.rotation.x = -Math.PI / 2.4;
-            actor.armL.rotation.x = 0;
-            if (isSeatedGuest && Math.sin(t * 0.65 + idx * 1.7) > 0.72) {
-              // Guest occasionally lifts teacup to sip tea
-              actor.armR.rotation.x = -2.15 + Math.sin(t * 3.2) * 0.1;
+          const rx = actor.root.position.x;
+          const rz = actor.root.position.z;
+          if (actor.ty <= 0.05) {
+            if (isSeatedGuest) {
+              seatKind = "sofa";
             } else {
-              actor.armR.rotation.x = isSeatedGuest ? -0.45 : 0;
+              const sleepTrans = sleepTransitionsRef.current.get(actor.id);
+              const isWalkingToSleep = Boolean(sleepTrans && now >= sleepTrans.until);
+              const atBossChair =
+                actor.id === "__director__" &&
+                !npcVisit &&
+                Math.hypot(rx - positions.bossHome.x, rz - positions.bossHome.z) < 0.32;
+              const atSecChair =
+                actor.id === "__secretary__" &&
+                !secretaryDeliveryRef.current &&
+                !npcVisit &&
+                Math.hypot(
+                  rx - positions.secretaryHome.seatX,
+                  rz - positions.secretaryHome.seatZ,
+                ) < 0.32;
+              const atGuardChair =
+                actor.id === "__guard__" &&
+                Math.hypot(rx - positions.guardHome.x, rz - positions.guardHome.z) < 0.32;
+              const atToilet =
+                actor.state === "sit" &&
+                Math.hypot(rx - positions.restroom.toilet.x, rz - positions.restroom.toilet.z) <
+                  0.32;
+              const atStaffDesk =
+                !actor.id.startsWith("__") &&
+                !leisure &&
+                !resultDeliveriesRef.current.has(actor.id) &&
+                !isWalkingToSleep &&
+                !wakeTransitionsRef.current.has(actor.id) &&
+                positions.desks.some((d) => Math.hypot(rx - d.x, rz - d.z) < 0.32);
+
+              if (atBossChair || atSecChair || atGuardChair || atToilet || atStaffDesk) {
+                seatKind = "chair";
+              }
             }
-            actor.bodyGroup.rotation.x = 0;
-            actor.bodyGroup.position.y = 0;
-            actor.zzzEl.style.display = "none";
-          } else {
-            actor.armL.rotation.x = 0;
-            actor.armR.rotation.x = 0;
-            actor.bodyGroup.rotation.x = 0;
-            actor.bodyGroup.position.y = Math.sin(t * 2 + idx) * 0.015;
-            actor.zzzEl.style.display = "none";
           }
+
+          if (actor.state === "sleep" && actor.ty > 0.05) {
+            // Sleeping horizontally on Dormitory Bed mattress
+            actor.bodyGroup.rotation.x = -Math.PI / 2;
+            actor.bodyGroup.position.y = 0.18;
+            actor.legL.rotation.x = 0;
+            actor.legR.rotation.x = 0;
+            actor.shinL.rotation.x = 0;
+            actor.shinR.rotation.x = 0;
+            actor.armL.rotation.x = -0.12;
+            actor.armR.rotation.x = -0.12;
+            actor.forearmL.rotation.x = -0.25;
+            actor.forearmR.rotation.x = -0.25;
+            showZzz = true;
+          } else if (seatKind !== null) {
+            // Seated ON TOP of chair (0.52) or lounge sofa (0.46) with chibi legs bent forward
+            const seatLift = seatKind === "sofa" ? 0.16 : 0.22;
+            actor.bodyGroup.position.y = seatLift;
+            actor.legL.rotation.x = -1.35;
+            actor.legR.rotation.x = -1.35;
+            actor.legL.rotation.z = 0.06;
+            actor.legR.rotation.z = -0.06;
+            actor.shinL.rotation.x = 0.38;
+            actor.shinR.rotation.x = 0.38;
+
+            if (actor.state === "work") {
+              actor.torsoGroup.rotation.x = 0.08;
+              actor.armL.rotation.x = -0.75 + Math.sin(t * 16 + idx) * 0.18;
+              actor.armR.rotation.x = -0.75 - Math.sin(t * 16 + idx) * 0.18;
+              actor.forearmL.rotation.x = -0.55;
+              actor.forearmR.rotation.x = -0.55;
+              actor.headGroup.rotation.y = Math.sin(t * 1.6 + idx) * 0.1;
+            } else if (actor.state === "assign") {
+              actor.torsoGroup.rotation.x = 0.05;
+              actor.armL.rotation.x = -0.35;
+              actor.forearmL.rotation.x = -0.5;
+              actor.armR.rotation.x = -1.15 + Math.sin(t * 7) * 0.28;
+              actor.forearmR.rotation.x = -0.45;
+              actor.headGroup.rotation.y = Math.sin(t * 2.2) * 0.12;
+            } else if (actor.state === "thinking") {
+              actor.armL.rotation.x = -0.35;
+              actor.forearmL.rotation.x = -0.55;
+              actor.armR.rotation.x = -1.15;
+              actor.forearmR.rotation.x = -0.95 + Math.sin(t * 3) * 0.06;
+              actor.headGroup.rotation.x = 0.08;
+              actor.headGroup.rotation.y = Math.sin(t * 1.5) * 0.1;
+            } else if (actor.state === "sleep") {
+              // Guard snoozing in chair — stays seated, never rotates -Math.PI/2!
+              actor.torsoGroup.rotation.x = 0.12;
+              actor.headGroup.rotation.x = 0.26 + Math.sin(t * 1.8) * 0.05;
+              actor.armL.rotation.x = -0.35;
+              actor.armR.rotation.x = -0.35;
+              actor.forearmL.rotation.x = -0.65;
+              actor.forearmR.rotation.x = -0.65;
+              showZzz = true;
+            } else if (actor.state === "sad") {
+              actor.torsoGroup.rotation.x = 0.16;
+              actor.headGroup.rotation.x = 0.22;
+              actor.armL.rotation.x = -0.25;
+              actor.armR.rotation.x = -0.25;
+              actor.forearmL.rotation.x = -0.45;
+              actor.forearmR.rotation.x = -0.45;
+            } else if (actor.state === "cheer") {
+              actor.bodyGroup.position.y = seatLift + Math.abs(Math.sin(t * 6)) * 0.06;
+              actor.armL.rotation.x = -2.2 + Math.sin(t * 8) * 0.25;
+              actor.armR.rotation.x = -2.2 + Math.sin(t * 8) * 0.25;
+            } else if (actor.state === "receive") {
+              actor.armL.rotation.x = -0.35;
+              actor.forearmL.rotation.x = -0.5;
+              actor.armR.rotation.x = -1.85 + Math.sin(t * 9 + idx) * 0.3;
+              actor.forearmR.rotation.x = -0.35;
+            } else {
+              // Default seated ("sit" / "idle" at desk / Guest on sofa)
+              actor.armL.rotation.x = -0.32;
+              actor.forearmL.rotation.x = -0.55;
+              actor.headGroup.rotation.y = Math.sin(t * 1.0 + idx * 1.7) * 0.14;
+              if (seatKind === "sofa" && Math.sin(t * 0.65 + idx * 1.7) > 0.72) {
+                actor.armR.rotation.x = -1.25;
+                actor.forearmR.rotation.x = -0.95 + Math.sin(t * 3.2) * 0.08;
+              } else {
+                actor.armR.rotation.x = -0.38;
+                actor.forearmR.rotation.x = -0.55;
+              }
+            }
+          } else {
+            // Standing on floor (canteen, restroom sink, handover, guard scold, barista counter)
+            actor.legL.rotation.x = 0;
+            actor.legR.rotation.x = 0;
+
+            if (isDrinkingWater || isDrinkingCoffee || isEatingSnack) {
+              actor.armL.rotation.x = -0.25;
+              actor.forearmL.rotation.x = -0.35;
+              actor.armR.rotation.x = -1.35;
+              actor.forearmR.rotation.x = -1.05 + Math.sin(t * 2.2) * 0.14;
+              actor.headGroup.rotation.x = -0.06;
+              actor.bodyGroup.position.y = 0;
+            } else if (isWashingFace) {
+              actor.torsoGroup.rotation.x = 0.18;
+              actor.armL.rotation.x = -1.25 + Math.sin(t * 8 + idx) * 0.25;
+              actor.armR.rotation.x = -1.25 - Math.sin(t * 8 + idx) * 0.25;
+              actor.forearmL.rotation.x = -0.75;
+              actor.forearmR.rotation.x = -0.75;
+              actor.bodyGroup.position.y = Math.abs(Math.sin(t * 5)) * 0.025;
+            } else if (
+              leisure?.kind === "leaves" &&
+              leisure.phase === "rest" &&
+              !Number.isFinite(leisure.until)
+            ) {
+              actor.torsoGroup.rotation.x = 0.14;
+              actor.armL.rotation.x = -0.25;
+              actor.forearmL.rotation.x = -0.3;
+              actor.armR.rotation.x = -1.15 + Math.sin(t * 9) * 0.32;
+              actor.forearmR.rotation.x = -0.45;
+              actor.bodyGroup.position.y = 0;
+              actor.tRot = Math.PI / 2;
+            } else if (leisure?.kind === "fight" && leisure.phase === "rest") {
+              const stopped = Number.isFinite(leisure.until);
+              actor.armL.rotation.x = stopped ? -0.25 : -1.35 + Math.sin(t * 12) * 0.5;
+              actor.armR.rotation.x = stopped ? -0.25 : -1.35 - Math.sin(t * 12) * 0.5;
+              actor.forearmL.rotation.x = stopped ? -0.3 : -0.55;
+              actor.forearmR.rotation.x = stopped ? -0.3 : -0.55;
+              actor.torsoGroup.rotation.x = stopped ? 0.08 : Math.sin(t * 8) * 0.12;
+              actor.bodyGroup.position.y = stopped ? 0 : Math.abs(Math.sin(t * 8)) * 0.08;
+            } else if (actor.state === "present") {
+              const handingOver =
+                resultDeliveriesRef.current.get(actor.id)?.phase === "handover" ||
+                (actor.id === "__secretary__" &&
+                  secretaryDeliveryRef.current?.phase === "handing_over") ||
+                (actor.id === "__barista__" && baristaServiceRef.current?.phase === "serve");
+              actor.armL.rotation.x = handingOver ? -0.82 : -0.58;
+              actor.armR.rotation.x = handingOver ? -0.82 : -0.58;
+              actor.forearmL.rotation.x = -0.68;
+              actor.forearmR.rotation.x = -0.68;
+              actor.torsoGroup.rotation.x = handingOver ? 0.06 : 0.02;
+              actor.bodyGroup.position.y = Math.abs(Math.sin(t * 4 + idx)) * 0.025;
+            } else if (actor.state === "receive") {
+              actor.armL.rotation.x = -0.28;
+              actor.forearmL.rotation.x = -0.35;
+              actor.armR.rotation.x = -1.65 + Math.sin(t * 9 + idx) * 0.32;
+              actor.forearmR.rotation.x = -0.45;
+              actor.bodyGroup.position.y = Math.abs(Math.sin(t * 6 + idx)) * 0.06;
+            } else if (actor.state === "cheer") {
+              actor.armL.rotation.x = -2.3 + Math.sin(t * 8) * 0.28;
+              actor.armR.rotation.x = -2.3 + Math.sin(t * 8) * 0.28;
+              actor.bodyGroup.position.y = Math.abs(Math.sin(t * 6)) * 0.16;
+            } else if (actor.state === "sad") {
+              actor.torsoGroup.rotation.x = 0.14;
+              actor.headGroup.rotation.x = 0.2;
+              actor.armL.rotation.x = 0.08;
+              actor.armR.rotation.x = 0.08;
+              actor.forearmL.rotation.x = -0.2;
+              actor.forearmR.rotation.x = -0.2;
+              actor.bodyGroup.position.y = 0;
+            } else if (actor.state === "sleep") {
+              // Standing snooze (e.g., Barista behind counter when lounge has no guests)
+              actor.torsoGroup.rotation.x = 0.1;
+              actor.headGroup.rotation.x = 0.24 + Math.sin(t * 1.8) * 0.05;
+              actor.armL.rotation.x = -0.18;
+              actor.armR.rotation.x = -0.18;
+              actor.forearmL.rotation.x = -0.35;
+              actor.forearmR.rotation.x = -0.35;
+              actor.bodyGroup.position.y = 0;
+              showZzz = true;
+            } else {
+              actor.armL.rotation.x = -0.1;
+              actor.armR.rotation.x = -0.1;
+              actor.forearmL.rotation.x = -0.18;
+              actor.forearmR.rotation.x = -0.18;
+              actor.headGroup.rotation.y = Math.sin(t * 1.1 + idx * 1.3) * 0.1;
+              actor.bodyGroup.position.y = Math.sin(t * 2 + idx) * 0.014;
+            }
+          }
+        }
+
+        const nextZzzDisplay = showZzz ? "block" : "none";
+        if (actor.zzzEl.style.display !== nextZzzDisplay) {
+          actor.zzzEl.style.display = nextZzzDisplay;
         }
 
         const jobTimer = jobBubbleTimersRef.current.get(actor.id);
@@ -1969,14 +2322,35 @@ export function OfficeCanvas3D({
           setActorBubble(actor, null);
         }
 
-        projVec.set(actor.root.position.x, actor.root.position.y + 2.15, actor.root.position.z);
+        const tagY = actor.ty > 0.05 ? 0.95 : seatKind ? 2.08 : 1.92;
+        projVec.set(actor.root.position.x, actor.root.position.y + tagY, actor.root.position.z);
         projVec.project(camera);
+        const hidden = projVec.z > 1;
         const sx = (projVec.x * 0.5 + 0.5) * cw;
         const sy = (-projVec.y * 0.5 + 0.5) * ch;
-        actor.tag.style.left = `${sx}px`;
-        actor.tag.style.top = `${sy}px`;
         const hasBubble = actor.tag.classList.contains("has-bubble");
-        actor.tag.style.zIndex = String((hasBubble ? 2000 : 0) + Math.round(sy));
+        const isSelected = actor.tag.classList.contains("is-selected");
+        const nextZ = (hasBubble ? 2000 : isSelected ? 1500 : 0) + Math.round(sy);
+        const prevTag = tagTransformCacheRef.current.get(actor.id);
+
+        if (
+          !prevTag ||
+          prevTag.hidden !== hidden ||
+          (!hidden &&
+            (Math.abs(sx - prevTag.sx) > 0.25 ||
+              Math.abs(sy - prevTag.sy) > 0.25 ||
+              nextZ !== prevTag.z))
+        ) {
+          if (hidden) {
+            actor.tag.style.transform = "translate3d(-9999px, -9999px, 0)";
+          } else {
+            actor.tag.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -100%)`;
+            if (!prevTag || nextZ !== prevTag.z) {
+              actor.tag.style.zIndex = String(nextZ);
+            }
+          }
+          tagTransformCacheRef.current.set(actor.id, { sx, sy, z: nextZ, hidden });
+        }
       });
 
       // Animate monitor screens ONLY for desks whose Muse is actively working
@@ -1990,7 +2364,6 @@ export function OfficeCanvas3D({
         }
       });
 
-      controls.update();
       renderer.render(scene, camera);
     };
     animate();
@@ -1998,14 +2371,20 @@ export function OfficeCanvas3D({
     const ro = new ResizeObserver(() => {
       const nw = wrap.clientWidth || 800;
       const nh = wrap.clientHeight || 600;
+      viewW = nw;
+      viewH = nh;
       fitCamera(nw, nh);
       renderer.setSize(nw, nh);
+      tagTransformCacheRef.current.clear();
     });
     ro.observe(wrap);
 
     return () => {
       cancelAnimationFrame(rafId);
       ro.disconnect();
+      controls.removeEventListener("start", handleControlStart);
+      renderer.domElement.removeEventListener("pointerdown", handlePointerDown);
+      renderer.domElement.removeEventListener("pointerup", handlePointerUp);
       controls.dispose();
       fightClouds.forEach((cloud) => scene.remove(cloud));
       dustGeometry.dispose();
@@ -2024,10 +2403,14 @@ export function OfficeCanvas3D({
       secretaryQueueRef.current = [];
       secretaryDeliveryRef.current = null;
       baristaServiceRef.current = null;
+      cameraGlideRef.current = null;
+      scene.environment = null;
+      envRT.dispose();
       renderer.dispose();
       renderer.domElement.remove();
       labelsEl.innerHTML = "";
       actorsRef.current.clear();
+      tagTransformCacheRef.current.clear();
       idleHomesRef.current.clear();
       leisurePlansRef.current.clear();
       nextLeisureRef.current.clear();
@@ -2093,6 +2476,8 @@ export function OfficeCanvas3D({
     wakeTransitionsRef.current.clear();
     npcRestroomVisitsRef.current.clear();
     workingDeskIndicesRef.current.clear();
+    tagTransformCacheRef.current.clear();
+    cameraGlideRef.current = null;
     secretaryQueueRef.current = [];
     secretaryDeliveryRef.current = null;
     baristaServiceRef.current = null;
@@ -2492,8 +2877,12 @@ export function OfficeCanvas3D({
           if (isNewActor || wasOnBed) {
             actor.root.position.set(bed.x, bed.y, bed.z);
             actor.root.rotation.y = bed.rot;
-            actor.bodyGroup.rotation.x = bed.y > 0 ? -Math.PI / 2 : 0.15;
-            actor.bodyGroup.position.y = bed.y > 0 ? 0.25 : 0;
+            actor.bodyGroup.rotation.x = bed.y > 0.05 ? -Math.PI / 2 : 0.12;
+            actor.bodyGroup.position.y = bed.y > 0.05 ? 0.18 : 0;
+            actor.legL.rotation.x = 0;
+            actor.legR.rotation.x = 0;
+            actor.shinL.rotation.x = 0;
+            actor.shinR.rotation.x = 0;
             actor.tx = bed.x;
             actor.ty = bed.y;
             actor.tz = bed.z;
@@ -2593,6 +2982,7 @@ export function OfficeCanvas3D({
         disposeObject3D(actor.root);
         actor.tag.remove();
         actorsRef.current.delete(id);
+        tagTransformCacheRef.current.delete(id);
         idleHomesRef.current.delete(id);
         leisurePlansRef.current.delete(id);
         nextLeisureRef.current.delete(id);
@@ -2607,6 +2997,25 @@ export function OfficeCanvas3D({
       }
     });
   }, [director, members, staffMembers, tasks, projects, projectsSig, recentApprovals, usageReports, selectedMemberId]);
+
+  // Smooth camera glide when user picks a zone preset button in the HUD
+  useEffect(() => {
+    if (!cameraPreset || cameraPresetSeq <= 0) return;
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    const pos = positionsRef.current;
+    if (!camera || !controls || !pos) return;
+
+    const dest = computePresetCamera(cameraPreset, pos);
+    cameraGlideRef.current = {
+      fromPos: camera.position.clone(),
+      toPos: dest.position,
+      fromTarget: controls.target.clone(),
+      toTarget: dest.target,
+      startTime: performance.now() / 1000,
+      duration: 0.78,
+    };
+  }, [cameraPreset, cameraPresetSeq]);
 
   return (
     <div

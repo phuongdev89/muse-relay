@@ -1402,6 +1402,10 @@ export function CinemaFlowLlmCanvas(props: {
   const { t, lang } = useLang();
 
   const [manager, setManager] = useState(project.manager);
+  const [controllerRecipient, setControllerRecipient] = useState(project.manager?.controller_recipient ?? "");
+  useEffect(() => {
+    setControllerRecipient(manager?.controller_recipient ?? "");
+  }, [project.id, manager?.controller_recipient]);
   const [managerBusy, setManagerBusy] = useState(false);
   const managerRunning = manager?.status === "running";
   const managerRunningRef = useRef(managerRunning);
@@ -1636,8 +1640,10 @@ export function CinemaFlowLlmCanvas(props: {
   );
   const assignedMuses = useMemo(() => {
     const recipientSet = new Set(project.muse_recipients.map((r) => r.trim().toLowerCase()));
-    return muses.filter((m) => recipientSet.has(m.recipient.trim().toLowerCase()));
-  }, [muses, project.muse_recipients]);
+    return muses.filter((m) => recipientSet.has(m.recipient.trim().toLowerCase()) &&
+      m.recipient.toLowerCase() !== controllerRecipient.toLowerCase());
+  }, [muses, project.muse_recipients, controllerRecipient]);
+  const selectedController = muses.find((m) => m.recipient.toLowerCase() === controllerRecipient.toLowerCase());
   const imageMuses = useMemo(() => assignedMuses.filter((m) => m.cap_image), [assignedMuses]);
   const videoMuses = useMemo(() => assignedMuses.filter((m) => m.cap_video), [assignedMuses]);
   const liveImageMuses = useMemo(
@@ -2604,6 +2610,7 @@ export function CinemaFlowLlmCanvas(props: {
 
       const result = await controlCinemaManager(targetProjectId, "start", {
         timeout_seconds: clampedTimeout,
+        controller_recipient: controllerRecipient || null,
       });
       if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
       if (result.error) {
@@ -3056,7 +3063,7 @@ export function CinemaFlowLlmCanvas(props: {
             <span className="cf-agent-pill openai">
               <BotIcon size={12} />
               <span>
-                {assignedOpenai
+                {selectedController ? selectedController.name : assignedOpenai
                   ? `${assignedOpenai.name} (${assignedOpenai.model})`
                   : t("studio.missingAgent")}
               </span>
@@ -3658,6 +3665,18 @@ export function CinemaFlowLlmCanvas(props: {
               </div>
 
               <div className="cf-field">
+                <label htmlFor="cf-controller">{t("cf.controllerLabel")}</label>
+                <select
+                  id="cf-controller"
+                  value={controllerRecipient}
+                  disabled={managerRunning || managerBusy}
+                  onChange={(event) => setControllerRecipient(event.target.value)}
+                >
+                  <option value="">{assignedOpenai?.name ?? "OpenAI"}</option>
+                  {muses.filter((muse) => muse.cap_chat).map((muse) => (
+                    <option key={muse.recipient} value={muse.recipient}>{muse.name}</option>
+                  ))}
+                </select>
                 <button
                   type="button"
                   className={`btn cf-full-btn${managerRunning ? " btn-danger" : ""}`}

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { createMuse, randomHex, rotateMuseToken, sha256Hex } from "../../lib/api";
 import { getConfig } from "../../lib/config";
 import { useLang } from "../../lib/i18n";
@@ -57,6 +57,8 @@ export function AddMuseWizard(props: {
   const cfg = getConfig();
   const [step, setStep] = useState<WizardStep>(() => (existingMuse ? 2 : 1));
   const [name, setName] = useState(existingMuse?.name ?? "");
+  const [email, setEmail] = useState(existingMuse?.email_owner ?? "");
+  const emailInputRef = useRef<HTMLInputElement>(null);
   const [caps, setCaps] = useState<MuseCaps>({
     cap_chat: existingMuse?.cap_chat ?? true,
     cap_image: existingMuse?.cap_image ?? true,
@@ -95,6 +97,10 @@ export function AddMuseWizard(props: {
     const trimmedName = name.trim();
     if (trimmedName.length < 1 || trimmedName.length > 64) {
       setError(t("wiz.nameErr"));
+      return null;
+    }
+    if (emailInputRef.current && !emailInputRef.current.checkValidity()) {
+      setError(t("wiz.emailErr"));
       return null;
     }
     if (!caps.cap_chat && !caps.cap_image && !caps.cap_video) {
@@ -157,11 +163,13 @@ export function AddMuseWizard(props: {
       const recipient = newUuid();
       const token = randomHex(32);
       const tokenHash = await sha256Hex(token);
+      const emailOwner = email.trim();
 
       const err = await createMuse({
         recipient,
         name: trimmedName,
         token_hash: tokenHash,
+        email_owner: emailOwner || undefined,
         ...caps,
       });
       if (err) {
@@ -193,6 +201,7 @@ export function AddMuseWizard(props: {
         recipient,
         name: trimmedName,
         ...caps,
+        email_owner: emailOwner || null,
         setup_done: false,
         first_connected_at: null,
         last_claim_at: null,
@@ -243,6 +252,22 @@ export function AddMuseWizard(props: {
               if (e.key === "Enter") {
                 void handleCreateMuse();
               }
+            }}
+          />
+          <label htmlFor="w-email" style={{ marginTop: "var(--space-sm)" }}>
+            {t("wiz.emailLabel")}
+          </label>
+          <input
+            ref={emailInputRef}
+            id="w-email"
+            type="email"
+            autoComplete="email"
+            value={email}
+            maxLength={256}
+            placeholder={t("wiz.emailPlaceholder")}
+            onChange={(e) => setEmail(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void handleCreateMuse();
             }}
           />
           <label style={{ marginTop: "var(--space-sm)" }}>{t("wiz.capsLabel")}</label>
