@@ -9,6 +9,7 @@ import {
   configureCinemaManager,
   resetCinemaManagerProgress,
   stopCinemaManager,
+  askRelayController,
 } from "./cinemaManager.js";
 import {
   buildStudioLlmPrefix,
@@ -36,6 +37,7 @@ import {
   fetchOpenAIChatStreamed,
   formatOpenAIHttpError,
   normalizeChatCompletionsUrl,
+  normalizeOpenAIWireApi,
   parseCompletionPayload,
   type OpenAIAgentRow,
 } from "./openai.js";
@@ -1065,6 +1067,29 @@ async function validateOpenAIAgentForOwner(
   return { ok: true, agentId, row: lookup.row };
 }
 
+async function validateControllerForOwner(
+  raw: unknown,
+  ownerId: string,
+  recipients: string[],
+): Promise<
+  | { ok: true; recipient: string | null }
+  | { ok: false; error: string }
+> {
+  if (raw === undefined || raw === null) return { ok: true, recipient: null };
+  if (typeof raw !== "string" || !UUID_RE.test(raw.trim())) {
+    return { ok: false, error: "invalid_controller_recipient" };
+  }
+  const recipient = raw.trim().toLowerCase();
+  const controller = await resolveMuseModel(ownerId, recipient);
+  if (!controller?.cap_chat || controller.recipient !== recipient) {
+    return { ok: false, error: "controller_unavailable" };
+  }
+  if (!recipients.some((worker) => worker.toLowerCase() !== recipient)) {
+    return { ok: false, error: "no_production_staff" };
+  }
+  return { ok: true, recipient };
+}
+
 async function validateMuseRecipientsForOwner(
   rawRecipients: unknown,
   ownerId: string,
@@ -1762,10 +1787,9 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
     }
   }
 
-  const agentCheck = await validateOpenAIAgentForOwner(
-    req.body.openai_agent_id,
-    auth.userId,
-  );
+  const agentCheck = req.body.controller_recipient && !nonEmptyString(req.body.openai_agent_id)
+    ? { ok: true as const, agentId: "" }
+    : await validateOpenAIAgentForOwner(req.body.openai_agent_id, auth.userId);
   if (!agentCheck.ok) {
     res
       .status(agentCheck.status)
@@ -1791,6 +1815,12 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
   if (req.body.llm_managed !== undefined && typeof req.body.llm_managed !== "boolean") {
     res.status(400).json({ error: "invalid_llm_managed" }); return;
   }
+  const controller = await validateControllerForOwner(req.body.controller_recipient, auth.userId, museCheck.recipients);
+  if (!controller.ok) {
+    res.status(400).json({ error: controller.error });
+    return;
+  }
+  const productionRecipients = museCheck.recipients.filter((recipient) => recipient !== controller.recipient);
   db.transaction(() => { insertProjectStmt.run(
     id,
     auth.userId,
@@ -1798,13 +1828,17 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
     name,
     description,
     agentCheck.agentId,
-    JSON.stringify(museCheck.recipients),
+    JSON.stringify(productionRecipients),
     "{}",
     JSON.stringify(initialRrCursors),
     now,
     now,
   );
-  configureCinemaManager(id, auth.userId, req.body.llm_managed === true);
+  configureCinemaManager(id, auth.userId, req.body.llm_managed === true || controller.recipient !== null);
+  if (controller.recipient) {
+    db.prepare("UPDATE relay_cinema_managers SET controller_recipient = ? WHERE project_id = ? AND owner_id = ?")
+      .run(controller.recipient, id, auth.userId);
+  }
   }).immediate();
 
   await ensureStudioWorkspace(id, auth.userId);
@@ -1817,7 +1851,7 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
       name,
       description,
       openai_agent_id: agentCheck.agentId,
-      muse_recipients: museCheck.recipients,
+      muse_recipients: productionRecipients,
       state: {},
       state_revision: 0,
       status: "active",
@@ -2243,6 +2277,8 @@ const updateProjectTx = db.transaction(
     baseStateRevision?: number;
     baseUpdatedAt?: string;
     status?: ToolProjectStatus;
+    controllerRecipient?: string | null;
+    llmManaged?: boolean;
     now: string;
   }): { prevStateJson: string; row: ToolProjectDbRow } | undefined => {
     const latest = selectProjectByIdOwnerStmt.get(opts.projectId, opts.ownerId) as
@@ -2280,6 +2316,15 @@ const updateProjectTx = db.transaction(
       opts.ownerId,
     );
 
+    if (opts.llmManaged !== undefined || opts.controllerRecipient !== undefined) {
+      const enabled = (opts.llmManaged ?? Boolean(cinemaManagerInfo(opts.projectId)?.enabled)) ||
+        Boolean(opts.controllerRecipient);
+      configureCinemaManager(opts.projectId, opts.ownerId, enabled);
+      if (opts.controllerRecipient !== undefined) {
+        db.prepare("UPDATE relay_cinema_managers SET controller_recipient = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?")
+          .run(opts.controllerRecipient, opts.now, opts.projectId, opts.ownerId);
+      }
+    }
     const row = selectProjectByIdOwnerStmt.get(opts.projectId, opts.ownerId) as
       | ToolProjectDbRow
       | undefined;
@@ -2320,6 +2365,7 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     req.body.openai_agent_id === undefined &&
     req.body.muse_recipients === undefined &&
     req.body.state === undefined &&
+    req.body.controller_recipient === undefined &&
     req.body.llm_managed === undefined;
 
   if (cinemaManagerInfo(existing.id)?.status === "running" && !isStatusOnlyPatch) {
@@ -2396,10 +2442,12 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
 
   let nextAgentId: string | undefined;
   if (req.body.openai_agent_id !== undefined) {
-    const agentCheck = await validateOpenAIAgentForOwner(
-      req.body.openai_agent_id,
-      auth.userId,
-    );
+    const selectedController = req.body.controller_recipient === undefined
+      ? cinemaManagerInfo(existing.id)?.controller_recipient
+      : req.body.controller_recipient;
+    const agentCheck = selectedController && !nonEmptyString(req.body.openai_agent_id)
+      ? { ok: true as const, agentId: "" }
+      : await validateOpenAIAgentForOwner(req.body.openai_agent_id, auth.userId);
     if (!agentCheck.ok) {
       res
         .status(agentCheck.status)
@@ -2435,6 +2483,27 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     }
     incomingState = req.body.state;
   }
+  let controllerRecipient: string | null | undefined;
+  if (req.body.controller_recipient !== undefined || nextRecipientsJson !== undefined) {
+    const controller = await validateControllerForOwner(
+      req.body.controller_recipient !== undefined
+        ? req.body.controller_recipient
+        : cinemaManagerInfo(existing.id)?.controller_recipient,
+      auth.userId,
+      parseMuseRecipients(nextRecipientsJson ?? existing.muse_recipients_json),
+    );
+    if (!controller.ok) {
+      res.status(400).json({ error: controller.error });
+      return;
+    }
+    if (req.body.controller_recipient !== undefined) controllerRecipient = controller.recipient;
+    if (controller.recipient) {
+      nextRecipientsJson = JSON.stringify(
+        parseMuseRecipients(nextRecipientsJson ?? existing.muse_recipients_json)
+          .filter((recipient) => recipient !== controller.recipient),
+      );
+    }
+  }
 
   const now = new Date().toISOString();
   const updated = updateProjectTx.immediate({
@@ -2448,6 +2517,8 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     baseStateRevision,
     baseUpdatedAt,
     status: nextStatus,
+    controllerRecipient,
+    llmManaged: req.body.llm_managed,
     now,
   });
   if (!updated) {
@@ -2479,7 +2550,6 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
   if (nextStatus === "done" && cinemaManagerInfo(existing.id)?.status === "running") {
     stopCinemaManager(existing.id, auth.userId);
   }
-  if (typeof req.body.llm_managed === "boolean") configureCinemaManager(existing.id, auth.userId, req.body.llm_managed);
   await ensureStudioWorkspace(existing.id, auth.userId);
   relayEvents.emitToolProjectUpdated(existing.id, {
     state_revision: updated.row.state_revision,
@@ -2549,6 +2619,51 @@ async function handleProjectStoryboard(
   const aspectRatio = parseAspectRatio(req.body.aspect_ratio, res);
   if (!aspectRatio) return;
 
+  const manager = cinemaManagerInfo(project.id);
+  if (manager?.controller_recipient) {
+    const characterRefs = await resolveStoryboardCharacterImageUrls(
+      req.body.character_images, project.state_json, auth.userId,
+    );
+    if (!characterRefs.ok) {
+      res.status(characterRefs.status).json({ error: characterRefs.error, message: characterRefs.message });
+      return;
+    }
+    const controller = await resolveMuseModel(auth.userId, manager.controller_recipient);
+    if (!controller?.cap_chat) {
+      res.status(400).json({ error: "controller_unavailable" });
+      return;
+    }
+    const abort = new AbortController();
+    const sse = req.body.stream === true
+      ? openSseStream(res, { onClientDisconnect: () => abort.abort() })
+      : null;
+    try {
+      sse?.writeEvent("started", { agent_name: controller.name, model: controller.name, scene_count: sceneCount });
+      sse?.writeEvent("progress", { chars: 0, phase: "thinking" });
+      const response = await askRelayController(
+        project, manager,
+        "Agent, create the CinemaFlow storyboard specified in input.prompt. Follow the requested JSON schema and inspect the attached character references. Return the complete storyboard JSON.",
+        { prompt: buildCinemaFlowDirectorPrompt(topic, sceneCount, aspectRatio, characterRefs.urls.length > 0) },
+        characterRefs.urls,
+        abort.signal,
+      );
+      const storyboard = normalizeCinemaFlowStoryboard(JSON.stringify(response), topic);
+      if (!storyboard) throw new Error("invalid_storyboard_json");
+      resetCinemaManagerProgress(project.id);
+      const payload = { storyboard, agent_name: controller.name };
+      if (sse) sse.writeEvent("done", payload);
+      else res.json(payload);
+    } catch (error) {
+      if (abort.signal.aborted) return;
+      const payload = { error: "storyboard_failed", message: error instanceof Error ? error.message : "Storyboard generation failed" };
+      if (sse) sse.writeEvent("error", payload);
+      else res.status(502).json(payload);
+    } finally {
+      sse?.close();
+    }
+    return;
+  }
+
   const lookup = await fetchOpenAIAgentById(project.openai_agent_id, auth.userId);
   if (lookup.error) {
     res.status(502).json({ error: "db_lookup_failed" });
@@ -2562,6 +2677,7 @@ async function handleProjectStoryboard(
   const baseUrl = nonEmptyString(lookup.row.base_url);
   const model = nonEmptyString(lookup.row.model);
   const apiKey = nonEmptyString(lookup.row.api_key);
+  const wireApi = normalizeOpenAIWireApi(lookup.row.wire_api);
   const agentName = nonEmptyString(lookup.row.name) ?? model ?? "OpenAI Agent";
   const agentSystemPrompt = nonEmptyString(lookup.row.system_prompt);
 
@@ -2570,7 +2686,7 @@ async function handleProjectStoryboard(
     return;
   }
 
-  const targetUrl = normalizeChatCompletionsUrl(baseUrl);
+  const targetUrl = normalizeChatCompletionsUrl(baseUrl, wireApi);
   if (!targetUrl) {
     res.status(400).json({ error: "invalid_base_url" });
     return;
@@ -2644,6 +2760,7 @@ async function handleProjectStoryboard(
         targetUrl,
         apiKey,
         model,
+        wireApi,
         messages,
         idleTimeoutMs: OPENAI_STORYBOARD_TIMEOUT_MS,
         signal: abortController.signal,
@@ -2708,6 +2825,7 @@ async function handleProjectStoryboard(
     targetUrl,
     apiKey,
     model,
+    wireApi,
     messages,
     idleTimeoutMs: OPENAI_STORYBOARD_TIMEOUT_MS,
   });

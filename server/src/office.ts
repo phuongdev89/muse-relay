@@ -12,6 +12,7 @@ import {
   fetchOpenAIAgentById,
   fetchOpenAIChatStreamed,
   normalizeChatCompletionsUrl,
+  normalizeOpenAIWireApi,
 } from "./openai.js";
 import { submitRelayMessage } from "./relay/index.js";
 import { getRuntimeSetting } from "./runtimeSettings.js";
@@ -47,12 +48,34 @@ function isStandbyMessage(action: string, rawParams: string | null): boolean {
   }
 }
 
+function resolveProjectJobWaitTimeoutMs(stateJson: string | null | undefined): number {
+  if (typeof stateJson === "string" && stateJson.trim()) {
+    try {
+      const parsed = JSON.parse(stateJson) as Record<string, unknown> | null;
+      const raw = parsed?.managerTimeoutSeconds;
+      const num =
+        typeof raw === "number"
+          ? raw
+          : typeof raw === "string" && raw.trim()
+            ? Number(raw)
+            : NaN;
+      if (Number.isFinite(num) && num >= 60 && num <= 3600) {
+        return Math.round(num) * 1000;
+      }
+    } catch {
+      // ignore malformed state_json
+    }
+  }
+  return getRuntimeSetting("JOB_WAIT_TIMEOUT_MS");
+}
+
 function hasActiveLease(
   message: { status: string; created_at: string; expires_at_unix: number; claim_expires_at: string | null; result_status?: string | null },
   nowMs: number,
+  jobWaitTimeoutMs = getRuntimeSetting("JOB_WAIT_TIMEOUT_MS"),
 ): boolean {
   if (message.result_status || !["pending", "processing"].includes(message.status)) return false;
-  if (nowMs - Date.parse(message.created_at) >= getRuntimeSetting("JOB_WAIT_TIMEOUT_MS")) return false;
+  if (nowMs - Date.parse(message.created_at) >= jobWaitTimeoutMs) return false;
   return message.status === "processing"
     ? Boolean(message.claim_expires_at && Date.parse(message.claim_expires_at) > nowMs)
     : message.expires_at_unix * 1000 > nowMs;
@@ -697,6 +720,7 @@ interface RecentRelayMessageRow {
 
 interface CinemaManagerProgressRow {
   progress_json: string | null;
+  state_json?: string | null;
 }
 
 interface OpenAIMessageSummaryRow {
@@ -800,8 +824,11 @@ function computeMuseActivity(args: {
      WHERE m.id = ? AND m.owner_id = ?`,
   );
 
+  const jobTimeoutByMessageId = new Map<string, number>();
+
   for (const manager of runningManagers) {
     if (!manager.progress_json) continue;
+    const managerJobTimeoutMs = resolveProjectJobWaitTimeoutMs(manager.state_json);
     try {
       const progress = JSON.parse(manager.progress_json) as {
         jobs?: Record<string, { id?: string; recipient?: string; prompt?: string; startedAt?: number }>;
@@ -811,11 +838,14 @@ function computeMuseActivity(args: {
         for (const job of Object.values(progress.jobs)) {
           const rec = typeof job.recipient === "string" ? job.recipient.trim().toLowerCase() : "";
           if (!rec) continue;
+          const jobId = typeof job.id === "string" && job.id.trim() ? job.id.trim() : undefined;
+          if (jobId) {
+            jobTimeoutByMessageId.set(jobId, managerJobTimeoutMs);
+          }
           const message = findJobMessage.get(job.id ?? "", ownerId) as
             | (Parameters<typeof hasActiveLease>[0] & { action: string; params: string | null })
             | undefined;
-          if (!message || isStandbyMessage(message.action, message.params) || !hasActiveLease(message, nowMs)) continue;
-          const jobId = typeof job.id === "string" && job.id.trim() ? job.id.trim() : undefined;
+          if (!message || isStandbyMessage(message.action, message.params) || !hasActiveLease(message, nowMs, managerJobTimeoutMs)) continue;
           recordActiveJob(rec, jobId);
           const ageMs = typeof job.startedAt === "number" ? nowMs - job.startedAt : 999_999;
           const isBrandNew = ageMs >= 0 && ageMs < 6_000;
@@ -852,7 +882,11 @@ function computeMuseActivity(args: {
   const receivingTargets: string[] = [];
   for (const msg of recentMsgs) {
     const rec = msg.recipient.trim().toLowerCase();
-    if (!isStandbyMessage(msg.action, msg.params) && msg.status === "processing" && hasActiveLease(msg, nowMs)) {
+    if (
+      !isStandbyMessage(msg.action, msg.params) &&
+      msg.status === "processing" &&
+      hasActiveLease(msg, nowMs, jobTimeoutByMessageId.get(msg.id))
+    ) {
       recordActiveJob(rec, msg.id);
       const snippet = extractPromptSnippet(msg.params) || `Đang xử lý (${msg.action})`;
       setMuseActivity(rec, {
@@ -865,7 +899,11 @@ function computeMuseActivity(args: {
   }
   for (const msg of recentMsgs) {
     const rec = msg.recipient.trim().toLowerCase();
-    if (!isStandbyMessage(msg.action, msg.params) && msg.status === "pending" && hasActiveLease(msg, nowMs)) {
+    if (
+      !isStandbyMessage(msg.action, msg.params) &&
+      msg.status === "pending" &&
+      hasActiveLease(msg, nowMs, jobTimeoutByMessageId.get(msg.id))
+    ) {
       recordActiveJob(rec, msg.id);
       const snippet = extractPromptSnippet(msg.params) || "Việc mới";
       const mName = museNameByRecipient.get(rec);
@@ -1193,9 +1231,13 @@ function loadCompanionChatAndActivity(
     }
   }
 
+  const toolStateRow = db
+    .prepare("SELECT state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ? LIMIT 1")
+    .get(projectId, ownerId) as { state_json: string | null } | undefined;
+
   const runningManagers: CinemaManagerProgressRow[] =
     manager?.status === "running" && manager.progress_json
-      ? [{ progress_json: manager.progress_json }]
+      ? [{ progress_json: manager.progress_json, state_json: toolStateRow?.state_json ?? null }]
       : [];
 
   let recentMsgs: RecentRelayMessageRow[] = [];
@@ -1271,9 +1313,10 @@ export function registerOfficeRoutes(app: Express): void {
 
     const runningManagers = db
       .prepare(
-        `SELECT progress_json
-         FROM relay_cinema_managers
-         WHERE owner_id = ? AND status = 'running'`,
+        `SELECT cm.progress_json, tp.state_json
+         FROM relay_cinema_managers cm
+         LEFT JOIN relay_tool_projects tp ON tp.id = cm.project_id AND tp.owner_id = cm.owner_id
+         WHERE cm.owner_id = ? AND cm.status = 'running'`,
       )
       .all(auth.userId) as CinemaManagerProgressRow[];
 
@@ -2025,11 +2068,13 @@ export function registerOfficeRoutes(app: Express): void {
       }
 
       const baseUrl = String(lookup.row.base_url ?? "");
-      const targetUrl = normalizeChatCompletionsUrl(baseUrl) ?? baseUrl;
+      const wireApi = normalizeOpenAIWireApi(lookup.row.wire_api);
+      const targetUrl = normalizeChatCompletionsUrl(baseUrl, wireApi) ?? baseUrl;
       const llmRes = await fetchOpenAIChatStreamed({
         targetUrl,
         apiKey: String(lookup.row.api_key ?? ""),
         model: String(lookup.row.model ?? ""),
+        wireApi,
         messages: [
           {
             role: "system",

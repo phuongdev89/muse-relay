@@ -34,7 +34,7 @@ const {
   waitForIdleCinemaManagersForTest,
 } = await import("../server/src/cinemaManager.js");
 const { imageBufferToVisionDataUrl, saveGatewayFile, readGatewayFileBuffer } = await import("../server/src/files.js");
-const { handleOpenAIChat } = await import("../server/src/openai.js");
+const { handleOpenAIChat, handleOpenAITest } = await import("../server/src/openai.js");
 const { mountOwnerApi } = await import("../server/src/ownerApi.js");
 const { TOPOLOGY_LEAK_RE } = await import("../server/src/studioWorkspace.js");
 const { mountTools } = await import("../server/src/tools.js");
@@ -311,6 +311,7 @@ const mockOpenAiBaseUrl = `http://127.0.0.1:${addr.port}/v1`;
 
 const app = express();
 app.post("/api/openai/chat", requireOwnerAuth, express.json({ limit: "2mb" }), handleOpenAIChat);
+app.post("/api/openai/test", requireOwnerAuth, express.json({ limit: "2mb" }), handleOpenAITest);
 mountTools(app);
 mountCinemaManagers(app);
 mountProductionVerbose(app);
@@ -1456,24 +1457,51 @@ try {
   assert.ok(revisedJob, "safety rejection is followed by revised dispatch");
   assert.notEqual(revisedJob.prompt, safetyJob.prompt, "safety never retries the unchanged prompt");
 
-  // Exhaust both agents by timing out each round. There must be no fallback to the first one.
-  const timedOutAgents = new Set<string>();
-  for (let round = 0; round < 2; round++) {
+  // Exhaust both agents across rounds 1 & 2 while MAX_QA_ATTEMPTS=4 (initial safety failure used attempt 1, timeouts use attempts 2 & 3 < 4),
+  // verifying round 4 wraps back from the start until MAX_QA_ATTEMPTS (4) is reached.
+  const { updateRuntimeSettings } = await import("../server/src/runtimeSettings.js");
+  updateRuntimeSettings({ MAX_QA_ATTEMPTS: 4 });
+  try {
+    const timedOutAgents = new Set<string>();
+    for (let round = 0; round < 2; round++) {
+      safetyProgress = JSON.parse(cinemaManagerInfo(safetyProject)!.progress_json);
+      const job = Object.values(safetyProgress.jobs).find((entry: any) => entry.node === "startFrame") as any;
+      assert.ok(job);
+      assert.ok(!timedOutAgents.has(job.recipient), "rotates through all distinct agents before wrapping");
+      timedOutAgents.add(job.recipient);
+      safetyProgress.nodes["0:startFrame"].roundStartedAt = Date.now() - 65_000;
+      db.prepare("UPDATE relay_cinema_managers SET progress_json = ? WHERE project_id = ?")
+        .run(JSON.stringify(safetyProgress), safetyProject);
+      await runCinemaManager(cinemaManagerInfo(safetyProject)!);
+      await waitForIdleCinemaManagersForTest(safetyProject);
+    }
+    assert.equal(
+      cinemaManagerInfo(safetyProject)!.status,
+      "running",
+      "wraps rotation from the start when all agents timed out before MAX_QA_ATTEMPTS",
+    );
     safetyProgress = JSON.parse(cinemaManagerInfo(safetyProject)!.progress_json);
-    const job = Object.values(safetyProgress.jobs).find((entry: any) => entry.node === "startFrame") as any;
-    assert.ok(job);
-    assert.ok(!timedOutAgents.has(job.recipient), "never redispatch to an agent that timed out");
-    timedOutAgents.add(job.recipient);
+    const wrappedJob = Object.values(safetyProgress.jobs).find((entry: any) => entry.node === "startFrame") as any;
+    assert.ok(wrappedJob, "round 4 dispatches after wrapping agent pool");
+    assert.ok(timedOutAgents.has(wrappedJob.recipient), "wrapped job reuses an agent from the pool");
+    assert.equal(safetyProgress.nodes["0:startFrame"].attempts, 3, "attempts preserved across pool wrap");
     safetyProgress.nodes["0:startFrame"].roundStartedAt = Date.now() - 65_000;
     db.prepare("UPDATE relay_cinema_managers SET progress_json = ? WHERE project_id = ?")
       .run(JSON.stringify(safetyProgress), safetyProject);
     await runCinemaManager(cinemaManagerInfo(safetyProject)!);
     await waitForIdleCinemaManagersForTest(safetyProject);
+    assert.equal(
+      cinemaManagerInfo(safetyProject)!.status,
+      "paused",
+      "pauses once MAX_QA_ATTEMPTS is exhausted",
+    );
+    safetyProgress = JSON.parse(cinemaManagerInfo(safetyProject)!.progress_json);
+    assert.equal(Object.keys(safetyProgress.jobs).length, 0);
+    assert.equal(safetyProgress.nodes["0:startFrame"].attempts, 4);
+    assert.equal(safetyProgress.nodes["0:startFrame"].failed, true);
+  } finally {
+    updateRuntimeSettings({ MAX_QA_ATTEMPTS: 3 });
   }
-  assert.equal(cinemaManagerInfo(safetyProject)!.status, "paused", "pauses when every alternative timed out");
-  safetyProgress = JSON.parse(cinemaManagerInfo(safetyProject)!.progress_json);
-  assert.equal(Object.keys(safetyProgress.jobs).length, 0);
-  assert.equal(safetyProgress.nodes["0:startFrame"].excludedRecipients.length, 2);
   flushProductionVerboseJournal();
   const verboseRes = await fetch(`${apiBaseUrl}/api/conversations/${cinemaManagerInfo(safetyProject)!.conversation_id}/verbose`, {
     headers: { Authorization: `Bearer ${ownerToken}` },
@@ -1586,6 +1614,43 @@ try {
   const hangingRecipient = toJob1.recipient;
   const otherImageRecipient = hangingRecipient === recipients[0] ? recipients[1] : recipients[0];
   db.prepare("UPDATE relay_messages SET status = 'processing' WHERE id = ?").run(toJob1.id);
+
+  // Verify project-level managerTimeoutSeconds overrides a shorter global JOB_WAIT_TIMEOUT_MS:
+  updateRuntimeSettings({ JOB_WAIT_TIMEOUT_MS: 60_000 });
+  try {
+    const overrideState = JSON.parse(
+      (db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(timeoutProject) as any).state_json,
+    );
+    overrideState.managerTimeoutSeconds = 900;
+    db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(
+      JSON.stringify(overrideState),
+      timeoutProject,
+    );
+    const created120sAgo = new Date(Date.now() - 120_000).toISOString();
+    db.prepare("UPDATE relay_messages SET status = 'processing', created_at = ?, claim_expires_at = ? WHERE id = ?").run(
+      created120sAgo,
+      new Date(Date.now() + 600_000).toISOString(),
+      toJob1.id,
+    );
+    await runCinemaManager(cinemaManagerInfo(timeoutProject)!);
+    await waitForIdleCinemaManagersForTest(timeoutProject);
+    toProg = JSON.parse(cinemaManagerInfo(timeoutProject)!.progress_json);
+    assert.ok(
+      toProg.jobs[toJob1.id],
+      "project managerTimeoutSeconds (900s) overrides shorter global JOB_WAIT_TIMEOUT_MS (60s) without premature /stop",
+    );
+    overrideState.managerTimeoutSeconds = 60;
+    db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(
+      JSON.stringify(overrideState),
+      timeoutProject,
+    );
+    db.prepare("UPDATE relay_messages SET created_at = ? WHERE id = ?").run(
+      new Date().toISOString(),
+      toJob1.id,
+    );
+  } finally {
+    updateRuntimeSettings({ JOB_WAIT_TIMEOUT_MS: 35 * 60_000 });
+  }
 
   // Simulate round timeout elapsed (65s > 60s) with 0 returns:
   toProg.nodes["0:startFrame"].roundStartedAt = Date.now() - 65_000;
@@ -2844,6 +2909,79 @@ try {
   configureCinemaManager(relayControllerProject, owner, true);
   db.prepare("UPDATE relay_muses SET last_claim_at = ?, cap_chat = 1 WHERE recipient IN (?, ?)")
     .run(new Date().toISOString(), recipients[0], recipients[1]);
+  const newControllerProjectInput = {
+    tool_id: "cinemaflow", name: "Created with relay controller",
+    openai_agent_id: "", muse_recipients: [recipients[0], recipients[1]],
+    controller_recipient: recipients[0],
+  };
+  const createControllerProject = async (body: Record<string, unknown>) => {
+    const response = await fetch(`${apiBaseUrl}/api/tools/projects`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() as any };
+  };
+  const createdWithController = await createControllerProject(newControllerProjectInput);
+  assert.equal(createdWithController.status, 201);
+  assert.equal(createdWithController.body.project.manager.controller_recipient, recipients[0]);
+  assert.equal(createdWithController.body.project.manager.enabled, 1, "selecting controller enables automatic production");
+  assert.equal(createdWithController.body.project.manager.status, "idle", "creating project does not start production");
+  assert.deepEqual(createdWithController.body.project.muse_recipients, [recipients[1]], "controller removed from new project's worker list");
+  const createdControllerId = createdWithController.body.project.id;
+  assert.equal(cinemaManagerInfo(createdControllerId)!.controller_recipient, recipients[0]);
+  assert.equal(createdWithController.body.project.openai_agent_id, "", "Muse-only project needs no hidden OpenAI assignment");
+  const nativeStoryboardRequest = fetch(`${apiBaseUrl}/api/tools/projects/${createdControllerId}/storyboard`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({ topic: "Relay storyboard", scene_count: 4, aspect_ratio: "9:16", stream: true }),
+  });
+  let nativeStoryboardJob: { id: string } | undefined;
+  await waitForCondition(() => {
+    nativeStoryboardJob = db.prepare(`SELECT id FROM relay_messages WHERE recipient = ? AND action = 'chat'
+      AND json_extract(params, '$.thread_id') LIKE ? AND status = 'pending'`)
+      .get(recipients[0], `${createdControllerId}-%`) as any;
+    return Boolean(nativeStoryboardJob);
+  }, 5000);
+  const nativeStoryboard = {
+    scenes: Array.from({ length: 4 }, (_, index) => ({
+      id: `S0${index + 1}`, nameVi: `Cảnh ${index + 1}`, role: index === 0 ? "hook" : "body",
+      durationSeconds: 5, startPrompt: "A miniature scene", endPrompt: "The scene changes", videoPrompt: "Slow action",
+    })),
+  };
+  db.prepare("INSERT INTO relay_results (id, message_id, owner_id, status, output) VALUES (?, ?, ?, 'done', ?)")
+    .run(randomUUID(), nativeStoryboardJob!.id, owner, JSON.stringify({ text: JSON.stringify(nativeStoryboard), file_paths: [] }));
+  db.prepare("UPDATE relay_messages SET status = 'done', completed_at = ? WHERE id = ?")
+    .run(new Date().toISOString(), nativeStoryboardJob!.id);
+  relayEvents.emitMessageResult(nativeStoryboardJob!.id);
+  const nativeStoryboardResponse = await nativeStoryboardRequest;
+  assert.equal(nativeStoryboardResponse.status, 200);
+  const nativeStoryboardEvents = await nativeStoryboardResponse.text();
+  assert.ok(nativeStoryboardEvents.includes("event: done"), "selected Muse creates storyboard through streaming entry point");
+  assert.ok(nativeStoryboardEvents.includes('"agent_name":"Agent 0"'));
+  const switchCreatedController = await fetch(`${apiBaseUrl}/api/tools/projects/${createdControllerId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({ controller_recipient: recipients[1], muse_recipients: [recipients[0], recipients[1]] }),
+  });
+  assert.equal(switchCreatedController.status, 200);
+  const switchedControllerProject = (await switchCreatedController.json() as any).project;
+  assert.equal(switchedControllerProject.manager.controller_recipient, recipients[1]);
+  assert.deepEqual(switchedControllerProject.muse_recipients, [recipients[0]]);
+  const clearCreatedController = await fetch(`${apiBaseUrl}/api/tools/projects/${createdControllerId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({ controller_recipient: null, llm_managed: false }),
+  });
+  assert.equal(clearCreatedController.status, 200);
+  assert.equal(cinemaManagerInfo(createdControllerId)!.controller_recipient, null);
+  assert.equal(cinemaManagerInfo(createdControllerId)!.enabled, 0);
+  const countBeforeInvalidController = (db.prepare("SELECT count(*) AS n FROM relay_tool_projects").get() as any).n;
+  assert.equal((await createControllerProject({ ...newControllerProjectInput, controller_recipient: randomUUID() })).status, 400);
+  assert.equal((await createControllerProject({ ...newControllerProjectInput, muse_recipients: [recipients[0]] })).status, 400);
+  assert.equal((db.prepare("SELECT count(*) AS n FROM relay_tool_projects").get() as any).n, countBeforeInvalidController,
+    "invalid controller/staff selections leave no partial project");
+  console.log("PASS create/edit CinemaFlow controller, automatic manager setup, worker exclusion and atomic validation");
   const controlRelay = async (body: Record<string, unknown>) => {
     const response = await fetch(`${apiBaseUrl}/api/tools/projects/${relayControllerProject}/manager`, {
       method: "POST",
@@ -2927,6 +3065,151 @@ try {
   cancelProjectWaiters(relayControllerProject);
   await waitForIdleCinemaManagersForTest();
   console.log("PASS relay controller selection, QA media/JSON, worker exclusion, resume/default switch, stop cancellation and manual generation exclusion");
+
+  // 10.9. Multi-protocol OpenAI agent wire_api (responses, chat_completions, anthropic) CRUD, test, and SSE chat.
+  const protoRequests: Array<{ url: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> }> = [];
+  const protoUpstream = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+    protoRequests.push({ url: req.url ?? "", headers: req.headers, body });
+
+    if (req.url === "/v1/responses") {
+      if (body.stream === true) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({ type: "response.reasoning_summary_text.delta", delta: "thinking..." })}\n\n`);
+        res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "Responses " })}\n\n`);
+        res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "OK!" })}\n\n`);
+        res.write(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { output_text: "Responses OK!" } })}\n\n`);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ output: [{ type: "message", content: [{ type: "output_text", text: "RESP_TEST_OK" }] }] }));
+      return;
+    }
+
+    if (req.url === "/v1/messages") {
+      if (body.stream === true) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "pondering..." } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "Anthropic " } })}\n\n`);
+        res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "OK!" } })}\n\n`);
+        res.write(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ type: "message", content: [{ type: "text", text: "ANTH_TEST_OK" }] }));
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `Unexpected path ${req.url}` } }));
+  });
+  await new Promise<void>((resolve) => protoUpstream.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const protoPort = (protoUpstream.address() as { port: number }).port;
+    const protoBaseV1 = `http://127.0.0.1:${protoPort}/v1`;
+    const protoBaseRoot = `http://127.0.0.1:${protoPort}`;
+
+    // Reject invalid wire_api:
+    const badProtoRes = await fetch(`${apiBaseUrl}/api/openai-agents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        name: "BadProto",
+        base_url: protoBaseV1,
+        model: "gpt-5",
+        api_key: "sk-test",
+        wire_api: "invalid_proto",
+      }),
+    });
+    assert.equal(badProtoRes.status, 400);
+
+    // Create Responses API agent:
+    const createRespAgent = await fetch(`${apiBaseUrl}/api/openai-agents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        name: "NativeResponsesAgent",
+        base_url: protoBaseV1,
+        model: "gpt-5.4",
+        api_key: "sk-resp-key",
+        wire_api: "responses",
+        system_prompt: "Be concise.",
+      }),
+    });
+    assert.equal(createRespAgent.status, 201);
+    const respAgentData = ((await createRespAgent.json()) as { data: any }).data;
+    assert.equal(respAgentData.wire_api, "responses");
+
+    const testRespConn = await fetch(`${apiBaseUrl}/api/openai/test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({ agent_id: respAgentData.id }),
+    });
+    const testRespJson = (await testRespConn.json()) as { ok: boolean; reply?: string };
+    assert.equal(testRespJson.ok, true);
+    assert.equal(testRespJson.reply, "RESP_TEST_OK");
+
+    const chatRespConn = await fetch(`${apiBaseUrl}/api/openai/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        agent_id: respAgentData.id,
+        messages: [{ role: "user", content: "Ping responses" }],
+      }),
+    });
+    assert.equal(chatRespConn.status, 200);
+    const chatRespJson = (await chatRespConn.json()) as { content: string };
+    assert.equal(chatRespJson.content, "Responses OK!");
+    const lastRespCall = protoRequests[protoRequests.length - 1]!;
+    assert.equal(lastRespCall.url, "/v1/responses");
+    assert.equal(lastRespCall.body.instructions, "Be concise.");
+    assert.ok(Array.isArray(lastRespCall.body.input), "responses wire_api formats input array");
+
+    // Switch agent to Anthropic Messages via PATCH (using root base URL without /v1 to test /v1/messages auto-append):
+    const patchAnth = await fetch(`${apiBaseUrl}/api/openai-agents/${respAgentData.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        base_url: protoBaseRoot,
+        model: "claude-sonnet-4-5",
+        api_key: "sk-ant-key",
+        wire_api: "anthropic",
+      }),
+    });
+    assert.equal(patchAnth.status, 200);
+
+    const testAnthConn = await fetch(`${apiBaseUrl}/api/openai/test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({ agent_id: respAgentData.id }),
+    });
+    const testAnthJson = (await testAnthConn.json()) as { ok: boolean; reply?: string };
+    assert.equal(testAnthJson.ok, true);
+    assert.equal(testAnthJson.reply, "ANTH_TEST_OK");
+
+    const chatAnthConn = await fetch(`${apiBaseUrl}/api/openai/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        agent_id: respAgentData.id,
+        messages: [{ role: "user", content: "Ping anthropic" }],
+      }),
+    });
+    assert.equal(chatAnthConn.status, 200);
+    const chatAnthJson = (await chatAnthConn.json()) as { content: string };
+    assert.equal(chatAnthJson.content, "Anthropic OK!");
+    const lastAnthCall = protoRequests[protoRequests.length - 1]!;
+    assert.equal(lastAnthCall.url, "/v1/messages");
+    assert.equal(lastAnthCall.headers["x-api-key"], "sk-ant-key");
+    assert.equal(lastAnthCall.headers["anthropic-version"], "2023-06-01");
+    assert.equal(lastAnthCall.body.system, "Be concise.");
+  } finally {
+    await new Promise<void>((resolve) => protoUpstream.close(() => resolve()));
+  }
 
   // 11. Conversation deletion cleanup.
   db.prepare("DELETE FROM relay_conversations").run();

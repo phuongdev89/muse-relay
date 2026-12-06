@@ -33,6 +33,7 @@ import {
   fetchOpenAIAgentById,
   fetchOpenAIChatStreamed,
   normalizeChatCompletionsUrl,
+  normalizeOpenAIWireApi,
   parseCompletionPayload,
 } from "./openai.js";
 import { buildGroupRules, type GroupMemberLike } from "./relay/groups.js";
@@ -146,6 +147,20 @@ const LIMIT_REACHED_RE =
 
 function getQaPassScore(state: Obj | null | undefined): number {
   return clampInt(state?.qaPassScore, 1, 100, getRuntimeSetting("DEFAULT_QA_PASS_SCORE"));
+}
+
+function getProjectJobWaitTimeoutMs(state: Obj | null | undefined): number {
+  const raw = state?.managerTimeoutSeconds;
+  const num =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && raw.trim()
+        ? Number(raw)
+        : NaN;
+  if (Number.isFinite(num) && num >= 60 && num <= 3600) {
+    return Math.round(num) * 1000;
+  }
+  return getRuntimeSetting("JOB_WAIT_TIMEOUT_MS");
 }
 const CHAR_REF_LOCK_PREFIX =
   "Reference Lock: Match the exact person's face, hair color/style, skin tone, and wardrobe from the provided character reference image(s) with 100% fidelity; let the reference image override any conflicting appearance detail.\n";
@@ -469,12 +484,12 @@ export function resetCinemaManagerProgress(projectId: string): void {
   }).immediate();
 }
 
-function armJobWaiter(projectId: string, jobId: string): void {
+function armJobWaiter(projectId: string, jobId: string, timeoutMs?: number): void {
   if (jobWaiters.has(jobId)) return;
   const ac = new AbortController();
   jobWaiters.set(jobId, { projectId, ac });
   void relayEvents
-    .waitForMessageResult(jobId, getRuntimeSetting("JOB_WAIT_TIMEOUT_MS"), ac.signal)
+    .waitForMessageResult(jobId, timeoutMs ?? getRuntimeSetting("JOB_WAIT_TIMEOUT_MS"), ac.signal)
     .then((gotResult) => {
       jobWaiters.delete(jobId);
       scheduleCinemaManager(projectId);
@@ -894,7 +909,8 @@ async function ask(
   }
   const { row } = await fetchOpenAIAgentById(tool.openai_agent_id, m.owner_id);
   if (!row) throw new Error("openai_agent_not_found");
-  const targetUrl = normalizeChatCompletionsUrl(String(row.base_url));
+  const wireApi = normalizeOpenAIWireApi(row.wire_api);
+  const targetUrl = normalizeChatCompletionsUrl(String(row.base_url), wireApi);
   if (!targetUrl) throw new Error("invalid_base_url");
   const studioPrefix = await buildStudioLlmPrefix(String(tool.id), m.owner_id);
   const needsFullSkills = /\b(?:prompt_edits|revised_prompt|rewrite)\b/i.test(directive);
@@ -922,6 +938,7 @@ async function ask(
     targetUrl,
     apiKey: String(row.api_key),
     model: String(row.model),
+    wireApi,
     messages: [
       {
         role: "system",
@@ -956,12 +973,13 @@ async function ask(
   return parsed.value as Obj;
 }
 
-async function askRelayController(
+export async function askRelayController(
   tool: Obj,
   m: Manager,
   directive: string,
   input: Obj,
   images: string[],
+  signal?: AbortSignal,
 ): Promise<Obj> {
   const controller = await resolveMuseModel(m.owner_id, m.controller_recipient!);
   if (!controller?.cap_chat) throw new Error("controller_unavailable");
@@ -1005,6 +1023,9 @@ async function askRelayController(
   });
   if (!job) throw new Error("controller_dispatch_failed");
   const abort = new AbortController();
+  const onAbort = () => abort.abort();
+  if (signal?.aborted) abort.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
   jobWaiters.set(job.id, { projectId: m.project_id, ac: abort });
   const exchangeId = randomUUID();
   appendProductionVerbose(m.project_id, {
@@ -1042,6 +1063,7 @@ async function askRelayController(
     Object.defineProperty(parsed.value, "__verboseExchangeId", { value: exchangeId });
     return parsed.value as Obj;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     jobWaiters.delete(job.id);
     db.prepare(
       "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status = 'pending'",
@@ -3028,6 +3050,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
     const historyToAppend: StudioHistoryEntry[] = [];
     let reconcileLaunch: { charRefs: string[]; charRefsKey: string } | null = null;
     let nextRoundTimeoutDelayMs: number | null = null;
+    let jobWaitTimeoutMs = getRuntimeSetting("JOB_WAIT_TIMEOUT_MS");
     let progressEpoch = 0;
     let postTxError: Error | null = null;
     let shouldEmitProjectUpdate = false;
@@ -3052,6 +3075,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
       const imageTarget = clampInt(state.genCountPerNode, 1, 4, 1);
       const videoTarget = clampInt(state.videoGenCountPerNode, 1, 4, 1);
       const roundTimeoutMs = clampInt(state.managerTimeoutSeconds, 60, 3600, 600) * 1000;
+      jobWaitTimeoutMs = getProjectJobWaitTimeoutMs(state);
       const progress = parseProgress(freshMgr.progress_json);
       progressEpoch = progress.epoch;
 
@@ -3197,7 +3221,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
 
         const timedOut =
           typeof message?.created_at === "string" &&
-          nowMs - Date.parse(message.created_at) >= getRuntimeSetting("JOB_WAIT_TIMEOUT_MS");
+          nowMs - Date.parse(message.created_at) >= jobWaitTimeoutMs;
 
         if (expired || timedOut) {
           delete progress.jobs[job.id];
@@ -3372,23 +3396,58 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             rn.targetType === "asset"
               ? assetNodeKey(rn.assetIndex)
               : nodeKey(rn.scene, rn.node);
-          const nodeState = progress.nodes[key] ?? { attempts: 0 };
+          let nodeState = progress.nodes[key] ?? { attempts: 0 };
           if (nodeState.safetyRevisionPending) continue;
           const rawTargetCount = rn.kind === "video" ? videoTarget : imageTarget;
-          const { targetCount, excludedSet } = resolveEffectiveTargetCount(
+          let { targetCount, excludedSet } = resolveEffectiveTargetCount(
             rawTargetCount,
             capableByKind[rn.kind],
             nodeState.excludedRecipients,
           );
-          const available = capableByKind[rn.kind].filter(
+          let available = capableByKind[rn.kind].filter(
             (agent) => !excludedSet.has(agent.recipient.toLowerCase()),
           );
           if (!available.length && excludedSet.size) {
-            progress.nodes[key] = {
-              ...nodeState, failed: true, error: `no_alternative_agent_${key}`,
-            };
-            postTxError = new Error(`Không còn agent thay thế cho ${key}`);
-            continue;
+            const maxQaAttempts = getRuntimeSetting("MAX_QA_ATTEMPTS");
+            const currentAttempts = nodeState.attempts || 0;
+            if (capableByKind[rn.kind].length > 0 && currentAttempts < maxQaAttempts) {
+              nodeState = { ...nodeState };
+              delete nodeState.excludedRecipients;
+              delete nodeState.timedOutRecipients;
+              progress.nodes[key] = nodeState;
+              ({ targetCount, excludedSet } = resolveEffectiveTargetCount(
+                rawTargetCount,
+                capableByKind[rn.kind],
+                undefined,
+              ));
+              available = capableByKind[rn.kind];
+              const targetLabel =
+                rn.targetType === "asset"
+                  ? formatAssetLabel(state, rn.assetIndex)
+                  : formatSceneNodeLabel(rn.scene, rn.node);
+              log(
+                freshMgr,
+                `Đã xoay hết lượt toàn bộ agent cho ${targetLabel} ở vòng ${currentAttempts}/${maxQaAttempts} — xoay tua lại từ đầu cho đến khi hết đủ ${maxQaAttempts} lượt QA tối đa`,
+              );
+              historyToAppend.push({
+                type: "agent_pool_wrap",
+                summary: `Wrapped agent rotation from start for ${targetLabel} at attempt ${currentAttempts}/${maxQaAttempts}`,
+                details: {
+                  target: key,
+                  attempt: currentAttempts,
+                  maxQaAttempts,
+                  capableCount: capableByKind[rn.kind].length,
+                },
+              });
+            } else {
+              progress.nodes[key] = {
+                ...nodeState,
+                failed: true,
+                error: `no_alternative_agent_${key}`,
+              };
+              postTxError = new Error(`Không còn agent thay thế cho ${key}`);
+              continue;
+            }
           }
           let dispatchedInRound = nodeState.dispatchedInRound ?? 0;
 
@@ -3511,7 +3570,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
       clearRoundTimeoutTimer(m.project_id);
     }
     for (const jobId of jobsToArm) {
-      armJobWaiter(m.project_id, jobId);
+      armJobWaiter(m.project_id, jobId, jobWaitTimeoutMs);
     }
     for (const qa of qaToLaunch) {
       launchQaJob(m.project_id, m.owner_id, qa.job, qa.result, progressEpoch);
@@ -3712,13 +3771,19 @@ export async function startCinemaManager(
     const nodeState = progress.nodes[key];
     if (!nodeState || isSelected) return;
     if (nodeState.failed) {
+      const wasPoolExhaustedUnderMax =
+        typeof nodeState.error === "string" &&
+        nodeState.error.startsWith("no_alternative_agent_") &&
+        (nodeState.attempts || 0) < getRuntimeSetting("MAX_QA_ATTEMPTS");
       delete nodeState.failed;
       delete nodeState.error;
       delete nodeState.roundStartedAt;
       delete nodeState.timedOutRecipients;
-      delete nodeState.rejectedCounts;
       delete nodeState.excludedRecipients;
-      nodeState.attempts = 0;
+      if (!wasPoolExhaustedUnderMax) {
+        delete nodeState.rejectedCounts;
+        nodeState.attempts = 0;
+      }
       nodeState.dispatchedInRound = 0;
       nodeState.roundRecipients = [];
       nodeState.candidates = [];
@@ -3761,8 +3826,9 @@ export async function startCinemaManager(
     "UPDATE relay_cinema_managers SET status = 'running', controller_recipient = ?, progress_json = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?",
   ).run(controllerRecipient, JSON.stringify(progress), new Date().toISOString(), projectId, ownerId);
   relayEvents.emitToolProjectUpdated(projectId);
+  const resumeJobWaitTimeoutMs = getProjectJobWaitTimeoutMs(state);
   for (const job of Object.values(progress.jobs)) {
-    armJobWaiter(projectId, job.id);
+    armJobWaiter(projectId, job.id, resumeJobWaitTimeoutMs);
   }
   void runCinemaManager({ ...latestMgr, controller_recipient: controllerRecipient, status: "running", progress_json: JSON.stringify(progress) });
   return { ok: true, manager: cinemaManagerInfo(projectId) };

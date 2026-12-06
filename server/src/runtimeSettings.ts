@@ -113,9 +113,9 @@ const RUNTIME_SETTINGS_SCHEMA: readonly RuntimeSettingMeta[] = [
     max: 7200000,
     defaultValue: 35 * 60_000,
     descriptionVi:
-      "Thời gian tối đa Cinema Manager chờ kết quả của một message job trước khi timeout.",
+      "Thời gian chờ kết quả job mặc định của Cinema Manager khi project chưa cấu hình timeout riêng (managerTimeoutSeconds).",
     descriptionEn:
-      "Maximum time in milliseconds Cinema Manager waits for a dispatched job result before timing out.",
+      "Default time in milliseconds Cinema Manager waits for a dispatched job result when a project does not specify its own managerTimeoutSeconds.",
   },
   {
     key: "WARM_STAY_ON_WINDOW_MS",

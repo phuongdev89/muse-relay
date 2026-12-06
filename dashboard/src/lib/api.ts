@@ -24,6 +24,7 @@ import type {
   OfficeZone,
   OpenAIAgent,
   OpenAIMessage,
+  OpenAIWireApi,
   PatchDirection,
   Project,
   ProjectAgent,
@@ -1188,6 +1189,7 @@ export async function createOpenAIAgent(input: {
   base_url: string;
   model: string;
   api_key: string;
+  wire_api?: OpenAIWireApi;
   system_prompt: string;
 }): Promise<{ data?: OpenAIAgent; error: string | null }> {
   const { payload, error } = await gatewayRequest("/api/openai-agents", {
@@ -1205,6 +1207,7 @@ export async function updateOpenAIAgent(
     base_url: string;
     model: string;
     api_key: string;
+    wire_api?: OpenAIWireApi;
     system_prompt: string;
   },
 ): Promise<string | null> {
@@ -1223,10 +1226,28 @@ export async function deleteOpenAIAgent(id: string): Promise<string | null> {
   return error;
 }
 
-export function buildChatCompletionsUrl(baseUrl: string): string {
+export function buildOpenAITargetUrl(
+  baseUrl: string,
+  wireApi: OpenAIWireApi = "chat_completions",
+): string {
   const clean = baseUrl.trim().replace(/\/+$/, "");
-  if (clean.toLowerCase().endsWith("/chat/completions")) return clean;
+  const lower = clean.toLowerCase();
+  if (wireApi === "responses") {
+    return lower.endsWith("/responses") ? clean : `${clean}/responses`;
+  }
+  if (wireApi === "anthropic") {
+    if (lower.endsWith("/messages")) return clean;
+    return lower.endsWith("/v1") ? `${clean}/messages` : `${clean}/v1/messages`;
+  }
+  if (lower.endsWith("/chat/completions")) return clean;
   return `${clean}/chat/completions`;
+}
+
+export function buildChatCompletionsUrl(
+  baseUrl: string,
+  wireApi: OpenAIWireApi = "chat_completions",
+): string {
+  return buildOpenAITargetUrl(baseUrl, wireApi);
 }
 
 function isAbortError(err: unknown): boolean {
@@ -1255,7 +1276,10 @@ function mapOpenAIProxyError(codeOrMsg: string): string {
 }
 
 export async function testOpenAIAgentConnection(
-  agent: Pick<OpenAIAgent, "base_url" | "model" | "api_key"> & { id?: string },
+  agent: Pick<OpenAIAgent, "base_url" | "model" | "api_key"> & {
+    id?: string;
+    wire_api?: OpenAIWireApi;
+  },
 ): Promise<{ ok: boolean; latencyMs: number; reply?: string; error?: string }> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 50000);
@@ -1273,6 +1297,7 @@ export async function testOpenAIAgentConnection(
         base_url: agent.base_url,
         model: agent.model,
         api_key: agent.api_key,
+        ...(agent.wire_api ? { wire_api: agent.wire_api } : {}),
       }),
       signal: controller.signal,
     });
@@ -2349,6 +2374,7 @@ export async function listToolProjects(
 
 export async function createToolProject(input: {
   llm_managed?: boolean;
+  controller_recipient?: string | null;
   tool_id: string;
   name: string;
   description: string;
@@ -2385,6 +2411,7 @@ export async function updateToolProject(
     openai_agent_id?: string;
     muse_recipients?: string[];
     llm_managed?: boolean;
+    controller_recipient?: string | null;
     status?: ToolProjectStatus;
     state?: CinemaFlowProjectState | Record<string, unknown>;
     base_updated_at?: string;

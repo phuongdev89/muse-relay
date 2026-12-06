@@ -137,6 +137,8 @@ export interface GroupBubble {
 
 export type AgentKind = "muse" | "openai";
 
+export type OpenAIWireApi = "chat_completions" | "responses" | "anthropic";
+
 export interface OpenAIAgent {
   id: string;
   owner_id?: string;
@@ -144,6 +146,7 @@ export interface OpenAIAgent {
   base_url: string;
   model: string;
   api_key: string;
+  wire_api?: OpenAIWireApi;
   system_prompt: string;
   created_at: string;
 }

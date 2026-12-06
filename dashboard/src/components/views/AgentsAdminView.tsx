@@ -916,7 +916,13 @@ export function AgentsAdminView(props: {
                               <strong className="fleet-name" title={a.name}>
                                 {a.name}
                               </strong>
-                              <span className="agent-kind-tag openai">OpenAI Compatible</span>
+                              <span className="agent-kind-tag openai">
+                                {a.wire_api === "responses"
+                                  ? "OpenAI Responses"
+                                  : a.wire_api === "anthropic"
+                                    ? "Anthropic Messages"
+                                    : "Chat Completions"}
+                              </span>
                             </div>
                           </div>
                           <div className="openai-header-pills">

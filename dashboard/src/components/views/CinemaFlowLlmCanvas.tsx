@@ -3672,7 +3672,7 @@ export function CinemaFlowLlmCanvas(props: {
                   disabled={managerRunning || managerBusy}
                   onChange={(event) => setControllerRecipient(event.target.value)}
                 >
-                  <option value="">{assignedOpenai?.name ?? "OpenAI"}</option>
+                  <option value="" disabled={!assignedOpenai}>{assignedOpenai?.name ?? "OpenAI"}</option>
                   {muses.filter((muse) => muse.cap_chat).map((muse) => (
                     <option key={muse.recipient} value={muse.recipient}>{muse.name}</option>
                   ))}

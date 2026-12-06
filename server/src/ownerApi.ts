@@ -1179,7 +1179,7 @@ export function mountOwnerApi(app: Express): void {
       const auth = getOwnerAuth(req);
       const rows = db
         .prepare(
-          `SELECT id, name, base_url, model, api_key, system_prompt, created_at
+          `SELECT id, name, base_url, model, api_key, wire_api, system_prompt, created_at
            FROM relay_agents_openai
            WHERE owner_id = ?
            ORDER BY created_at ASC`,
@@ -1201,6 +1201,8 @@ export function mountOwnerApi(app: Express): void {
       const baseUrl = typeof body.base_url === "string" ? body.base_url.trim() : "";
       const model = typeof body.model === "string" ? body.model.trim() : "";
       const apiKey = typeof body.api_key === "string" ? body.api_key.trim() : "";
+      const wireApiRaw =
+        body.wire_api === undefined ? "chat_completions" : body.wire_api;
       const systemPrompt =
         typeof body.system_prompt === "string" ? body.system_prompt : "";
 
@@ -1220,13 +1222,21 @@ export function mountOwnerApi(app: Express): void {
         res.status(400).json({ error: "invalid_api_key" });
         return;
       }
+      if (
+        wireApiRaw !== "chat_completions" &&
+        wireApiRaw !== "responses" &&
+        wireApiRaw !== "anthropic"
+      ) {
+        res.status(400).json({ error: "invalid_wire_api" });
+        return;
+      }
 
       const id = randomUUID();
       const createdAt = new Date().toISOString();
       db.prepare(
         `INSERT INTO relay_agents_openai
-           (id, owner_id, name, base_url, model, api_key, system_prompt, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, owner_id, name, base_url, model, api_key, wire_api, system_prompt, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
         auth.userId,
@@ -1234,6 +1244,7 @@ export function mountOwnerApi(app: Express): void {
         baseUrl,
         model,
         apiKey,
+        wireApiRaw,
         systemPrompt,
         createdAt,
       );
@@ -1245,6 +1256,7 @@ export function mountOwnerApi(app: Express): void {
           base_url: baseUrl,
           model,
           api_key: apiKey,
+          wire_api: wireApiRaw,
           system_prompt: systemPrompt,
           created_at: createdAt,
         },
@@ -1307,6 +1319,18 @@ export function mountOwnerApi(app: Express): void {
         }
         sets.push("api_key = ?");
         values.push(apiKey);
+      }
+      if (body.wire_api !== undefined) {
+        if (
+          body.wire_api !== "chat_completions" &&
+          body.wire_api !== "responses" &&
+          body.wire_api !== "anthropic"
+        ) {
+          res.status(400).json({ error: "invalid_wire_api" });
+          return;
+        }
+        sets.push("wire_api = ?");
+        values.push(body.wire_api);
       }
       if (body.system_prompt !== undefined) {
         if (typeof body.system_prompt !== "string") {

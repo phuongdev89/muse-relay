@@ -25,6 +25,9 @@ export function ToolProjectModal(props: {
   const [name, setName] = useState(project?.name ?? "");
   const [description, setDescription] = useState(project?.description ?? "");
   const [llmManaged, setLlmManaged] = useState(Boolean(project?.manager?.enabled));
+  const [controllerRecipient, setControllerRecipient] = useState(
+    project?.manager?.controller_recipient ?? (openaiAgents.length === 0 ? muses.find((muse) => muse.cap_chat)?.recipient ?? "" : ""),
+  );
   const [openaiAgentId, setOpenaiAgentId] = useState<string>(() => {
     if (project?.openai_agent_id && openaiAgents.some((a) => a.id === project.openai_agent_id)) {
       return project.openai_agent_id;
@@ -48,7 +51,7 @@ export function ToolProjectModal(props: {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const productionMuses = muses.filter((muse) =>
-    muse.recipient.toLowerCase() !== project?.manager?.controller_recipient?.toLowerCase(),
+    muse.recipient.toLowerCase() !== controllerRecipient.toLowerCase(),
   );
   const productionCount = productionMuses.filter((muse) => selectedMuses.has(muse.recipient)).length;
 
@@ -66,12 +69,12 @@ export function ToolProjectModal(props: {
     let videoCount = 0;
     for (const m of muses) {
       if (!selectedMuses.has(m.recipient)) continue;
-      if (m.recipient.toLowerCase() === project?.manager?.controller_recipient?.toLowerCase()) continue;
+      if (m.recipient.toLowerCase() === controllerRecipient.toLowerCase()) continue;
       if (m.cap_image) imageCount++;
       if (m.cap_video) videoCount++;
     }
     return { imageCount, videoCount };
-  }, [muses, selectedMuses, project?.manager?.controller_recipient]);
+  }, [muses, selectedMuses, controllerRecipient]);
 
   async function submit() {
     if (saving) return;
@@ -83,7 +86,7 @@ export function ToolProjectModal(props: {
       setError(t("studio.modalErrName"));
       return;
     }
-    if (!openaiAgentId || !openaiAgents.some((a) => a.id === openaiAgentId)) {
+    if (!controllerRecipient && (!openaiAgentId || !openaiAgents.some((a) => a.id === openaiAgentId))) {
       setError(t("studio.modalErrOpenai"));
       return;
     }
@@ -92,23 +95,26 @@ export function ToolProjectModal(props: {
       return;
     }
 
-    const recipients = [...selectedMuses];
+    const recipients = productionMuses.filter((muse) => selectedMuses.has(muse.recipient))
+      .map((muse) => muse.recipient);
     setSaving(true);
     const res = project
       ? await updateToolProject(project.id, {
           name: trimmedName,
           description: trimmedDesc,
-          openai_agent_id: openaiAgentId,
+          openai_agent_id: controllerRecipient ? "" : openaiAgentId,
           muse_recipients: recipients,
-          llm_managed: llmManaged,
+          llm_managed: llmManaged || Boolean(controllerRecipient),
+          controller_recipient: controllerRecipient || null,
         })
       : await createToolProject({
           tool_id: toolId,
           name: trimmedName,
           description: trimmedDesc,
-          openai_agent_id: openaiAgentId,
+          openai_agent_id: controllerRecipient ? "" : openaiAgentId,
           muse_recipients: recipients,
-          llm_managed: llmManaged,
+          llm_managed: llmManaged || Boolean(controllerRecipient),
+          controller_recipient: controllerRecipient || null,
         });
     setSaving(false);
 
@@ -157,7 +163,7 @@ export function ToolProjectModal(props: {
 
         <div className="cinema-project-model">
           <div className="cinema-project-model-field">
-            {openaiAgents.length === 0 ? (
+            {openaiAgents.length === 0 && !muses.some((muse) => muse.cap_chat) ? (
               <div className="studio-callout-warn">
                 <span>{t("studio.modalOpenaiEmpty")}</span>
                 {onOpenAgentsTab && (
@@ -170,18 +176,34 @@ export function ToolProjectModal(props: {
                 )}
               </div>
             ) : (
-              <label htmlFor="tp-openai">{t("studio.modalOpenaiLabel")}
-                <select id="tp-openai" value={openaiAgentId} onChange={(e) => setOpenaiAgentId(e.target.value)}>
-                  {openaiAgents.map((agent) => (
-                    <option key={agent.id} value={agent.id}>{agent.name} ({agent.model})</option>
-                  ))}
+              <label htmlFor="tp-agent">{t("studio.modalOpenaiLabel")}
+                <select id="tp-agent"
+                  value={controllerRecipient ? `muse:${controllerRecipient}` : `openai:${openaiAgentId}`}
+                  onChange={(event) => {
+                    const [kind, id = ""] = event.target.value.split(":");
+                    setControllerRecipient(kind === "muse" ? id : "");
+                    if (kind === "openai") setOpenaiAgentId(id);
+                    if (kind === "muse") setLlmManaged(true);
+                  }}>
+                  <optgroup label="OpenAI">
+                    {openaiAgents.map((agent) => (
+                      <option key={agent.id} value={`openai:${agent.id}`}>{agent.name} ({agent.model})</option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Muse">
+                    {muses.filter((muse) => muse.cap_chat).map((muse) => (
+                      <option key={muse.recipient} value={`muse:${muse.recipient}`}>{muse.name}</option>
+                    ))}
+                  </optgroup>
                 </select>
               </label>
             )}
           </div>
           <label className="cinema-manager-toggle">
-            <span>{lang === "vi" ? "LLM quản trị" : "LLM production manager"}</span>
-            <input type="checkbox" role="switch" checked={llmManaged} onChange={(e) => setLlmManaged(e.target.checked)} />
+            <span>{t("studio.autoProduction")}</span>
+            <input type="checkbox" role="switch" checked={llmManaged || Boolean(controllerRecipient)} disabled={Boolean(controllerRecipient)} onChange={(e) => {
+              setLlmManaged(e.target.checked);
+            }} />
             <span className="cinema-switch-track" aria-hidden="true" />
           </label>
         </div>
@@ -223,7 +245,7 @@ export function ToolProjectModal(props: {
         <footer className="actions">
           <button type="button" className="btn-ghost" onClick={onClose}>{t("common.cancel")}</button>
           <button type="submit" className={`btn${saving ? " is-loading" : ""}`}
-            disabled={saving || openaiAgents.length === 0 || muses.length === 0}>
+            disabled={saving || (!controllerRecipient && !openaiAgentId) || muses.length === 0}>
             {saving ? t("common.saving") : isEdit ? t("common.saveChanges") : t("studio.newProject")}
           </button>
         </footer>

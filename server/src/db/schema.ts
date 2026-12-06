@@ -248,6 +248,7 @@ export function initSchema(db: Database.Database): void {
       base_url TEXT NOT NULL CHECK (length(base_url) BETWEEN 1 AND 512),
       model TEXT NOT NULL CHECK (length(model) BETWEEN 1 AND 128),
       api_key TEXT NOT NULL CHECK (length(api_key) BETWEEN 1 AND 512),
+      wire_api TEXT NOT NULL DEFAULT 'chat_completions' CHECK (wire_api IN ('chat_completions', 'responses', 'anthropic')),
       system_prompt TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
@@ -500,6 +501,12 @@ export function initSchema(db: Database.Database): void {
 
   ensureColumn(db, "relay_tool_projects", "state_revision", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "relay_cinema_managers", "controller_recipient", "TEXT");
+  ensureColumn(
+    db,
+    "relay_agents_openai",
+    "wire_api",
+    "TEXT NOT NULL DEFAULT 'chat_completions'",
+  );
   ensureColumn(db, "relay_tool_projects", "status", "TEXT NOT NULL DEFAULT 'active'");
   ensureColumn(
     db,

@@ -8,6 +8,7 @@ import {
   fetchOpenAIAgentById,
   fetchOpenAIChatStreamed,
   normalizeChatCompletionsUrl,
+  normalizeOpenAIWireApi,
   parseCompletionPayload,
 } from "./openai.js";
 
@@ -774,8 +775,9 @@ export async function analyzeAndMergeOwnerMessageToRules(opts: {
           snapshot.project.openai_agent_id,
           opts.ownerId,
         );
+        const wireApi = normalizeOpenAIWireApi(agentLookup.row?.wire_api);
         const targetUrl = agentLookup.row?.base_url
-          ? normalizeChatCompletionsUrl(String(agentLookup.row.base_url))
+          ? normalizeChatCompletionsUrl(String(agentLookup.row.base_url), wireApi)
           : null;
         const apiKey =
           typeof agentLookup.row?.api_key === "string"
@@ -835,6 +837,7 @@ export async function analyzeAndMergeOwnerMessageToRules(opts: {
           targetUrl,
           apiKey,
           model,
+          wireApi,
           messages: [
             { role: "system", content: directive },
             { role: "user", content: userPayload },
@@ -843,7 +846,7 @@ export async function analyzeAndMergeOwnerMessageToRules(opts: {
         });
         appendProductionVerbose(opts.projectId, {
           ts: new Date().toISOString(), type: "rules_exchange",
-          request: { targetUrl, model, messages: [
+          request: { targetUrl, wireApi, model, messages: [
             { role: "system", content: directive },
             { role: "user", content: userPayload },
           ] },

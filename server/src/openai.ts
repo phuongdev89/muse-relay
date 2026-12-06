@@ -54,11 +54,27 @@ const TEXT_EXTS = new Set([
   ".log",
 ]);
 
+export type OpenAIWireApi = "chat_completions" | "responses" | "anthropic";
+
+export const ALLOWED_WIRE_APIS = new Set<OpenAIWireApi>([
+  "chat_completions",
+  "responses",
+  "anthropic",
+]);
+
+export function normalizeOpenAIWireApi(raw: unknown): OpenAIWireApi {
+  if (raw === "responses" || raw === "anthropic" || raw === "chat_completions") {
+    return raw;
+  }
+  return "chat_completions";
+}
+
 export interface OpenAIAgentRow {
   name?: unknown;
   base_url?: unknown;
   model?: unknown;
   api_key?: unknown;
+  wire_api?: unknown;
   system_prompt?: unknown;
 }
 
@@ -85,12 +101,7 @@ interface ChatMessage {
   content: string | ChatContentPart[];
 }
 
-export function normalizeChatCompletionsUrl(baseUrl: string): string | null {
-  const clean = baseUrl.trim().replace(/\/+$/, "");
-  if (!clean) return null;
-  const target = clean.toLowerCase().endsWith("/chat/completions")
-    ? clean
-    : `${clean}/chat/completions`;
+function validateHttpUrl(target: string): string | null {
   try {
     const parsed = new URL(target);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -102,9 +113,287 @@ export function normalizeChatCompletionsUrl(baseUrl: string): string | null {
   }
 }
 
-export function extractCompletionContent(payload: unknown): string {
+export function normalizeOpenAITargetUrl(
+  baseUrl: string,
+  wireApi: OpenAIWireApi = "chat_completions",
+): string | null {
+  const clean = baseUrl.trim().replace(/\/+$/, "");
+  if (!clean) return null;
+  const lower = clean.toLowerCase();
+
+  if (wireApi === "responses") {
+    const target = lower.endsWith("/responses") ? clean : `${clean}/responses`;
+    return validateHttpUrl(target);
+  }
+
+  if (wireApi === "anthropic") {
+    if (lower.endsWith("/messages")) {
+      return validateHttpUrl(clean);
+    }
+    const target = lower.endsWith("/v1")
+      ? `${clean}/messages`
+      : `${clean}/v1/messages`;
+    return validateHttpUrl(target);
+  }
+
+  const target = lower.endsWith("/chat/completions")
+    ? clean
+    : `${clean}/chat/completions`;
+  return validateHttpUrl(target);
+}
+
+export function normalizeChatCompletionsUrl(
+  baseUrl: string,
+  wireApi: OpenAIWireApi = "chat_completions",
+): string | null {
+  return normalizeOpenAITargetUrl(baseUrl, wireApi);
+}
+
+function flattenChatContentText(content: string | ChatContentPart[]): string {
+  if (typeof content === "string") return content;
+  return content
+    .filter((p): p is { type: "text"; text: string } => p.type === "text")
+    .map((p) => p.text)
+    .join("\n");
+}
+
+function parseDataUrlParts(rawUrl: string): { mediaType: string; data: string } | null {
+  const m = /^data:([^;,]+);base64,(.+)$/is.exec(rawUrl.trim());
+  if (!m) return null;
+  return { mediaType: m[1]!.trim().toLowerCase(), data: m[2]!.trim() };
+}
+
+function buildResponsesPayload(opts: {
+  model: string;
+  messages: ChatMessage[];
+  stream: boolean;
+  maxTokens?: number;
+  temperature?: number;
+}): Record<string, unknown> {
+  const systemParts: string[] = [];
+  const input: Array<Record<string, unknown>> = [];
+
+  for (const msg of opts.messages) {
+    if (msg.role === "system") {
+      const txt = flattenChatContentText(msg.content).trim();
+      if (txt) systemParts.push(txt);
+      continue;
+    }
+    const role = msg.role === "assistant" ? "assistant" : "user";
+    if (typeof msg.content === "string") {
+      input.push({
+        role,
+        content: [
+          {
+            type: role === "assistant" ? "output_text" : "input_text",
+            text: msg.content,
+          },
+        ],
+      });
+      continue;
+    }
+    const contentItems: Array<Record<string, unknown>> = [];
+    for (const part of msg.content) {
+      if (part.type === "text") {
+        contentItems.push({
+          type: role === "assistant" ? "output_text" : "input_text",
+          text: part.text,
+        });
+      } else if (part.type === "image_url" && role === "user") {
+        contentItems.push({
+          type: "input_image",
+          image_url: part.image_url.url,
+        });
+      }
+    }
+    if (contentItems.length > 0) {
+      input.push({ role, content: contentItems });
+    }
+  }
+
+  if (input.length === 0) {
+    input.push({
+      role: "user",
+      content: [{ type: "input_text", text: "" }],
+    });
+  }
+
+  const body: Record<string, unknown> = {
+    model: opts.model,
+    input,
+    stream: opts.stream,
+  };
+  if (systemParts.length > 0) {
+    body.instructions = systemParts.join("\n\n");
+  }
+  if (opts.maxTokens !== undefined) {
+    body.max_output_tokens = opts.maxTokens;
+  }
+  if (opts.temperature !== undefined) {
+    body.temperature = opts.temperature;
+  }
+  return body;
+}
+
+function buildAnthropicPayload(opts: {
+  model: string;
+  messages: ChatMessage[];
+  stream: boolean;
+  maxTokens?: number;
+  temperature?: number;
+}): Record<string, unknown> {
+  const systemParts: string[] = [];
+  const outMessages: Array<{
+    role: "user" | "assistant";
+    content: Array<Record<string, unknown>>;
+  }> = [];
+
+  for (const msg of opts.messages) {
+    if (msg.role === "system") {
+      const txt = flattenChatContentText(msg.content).trim();
+      if (txt) systemParts.push(txt);
+      continue;
+    }
+    const role: "user" | "assistant" = msg.role === "assistant" ? "assistant" : "user";
+    const blocks: Array<Record<string, unknown>> = [];
+    if (typeof msg.content === "string") {
+      if (msg.content.length > 0) {
+        blocks.push({ type: "text", text: msg.content });
+      }
+    } else {
+      for (const part of msg.content) {
+        if (part.type === "text") {
+          if (part.text.length > 0) {
+            blocks.push({ type: "text", text: part.text });
+          }
+        } else if (part.type === "image_url") {
+          const parsedData = parseDataUrlParts(part.image_url.url);
+          if (parsedData) {
+            blocks.push({
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: parsedData.mediaType,
+                data: parsedData.data,
+              },
+            });
+          } else {
+            blocks.push({
+              type: "image",
+              source: {
+                type: "url",
+                url: part.image_url.url,
+              },
+            });
+          }
+        }
+      }
+    }
+    if (blocks.length === 0) {
+      blocks.push({ type: "text", text: " " });
+    }
+    const prev = outMessages[outMessages.length - 1];
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks);
+    } else {
+      outMessages.push({ role, content: blocks });
+    }
+  }
+
+  if (outMessages.length === 0) {
+    outMessages.push({ role: "user", content: [{ type: "text", text: "Hello" }] });
+  } else if (outMessages[0]!.role !== "user") {
+    outMessages.unshift({
+      role: "user",
+      content: [{ type: "text", text: "Continue." }],
+    });
+  }
+
+  const body: Record<string, unknown> = {
+    model: opts.model,
+    max_tokens: opts.maxTokens ?? 16_384,
+    messages: outMessages,
+    stream: opts.stream,
+  };
+  if (systemParts.length > 0) {
+    body.system = systemParts.join("\n\n");
+  }
+  if (opts.temperature !== undefined) {
+    body.temperature = opts.temperature;
+  }
+  return body;
+}
+
+function buildWireHeaders(
+  apiKey: string,
+  wireApi: OpenAIWireApi,
+  stream: boolean,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(stream ? { Accept: "text/event-stream" } : {}),
+  };
+  if (wireApi === "anthropic") {
+    headers["x-api-key"] = apiKey;
+    headers["Authorization"] = `Bearer ${apiKey}`;
+    headers["anthropic-version"] = "2023-06-01";
+  } else {
+    headers["Authorization"] = `Bearer ${apiKey}`;
+  }
+  return headers;
+}
+
+export function extractCompletionContent(
+  payload: unknown,
+  wireApi: OpenAIWireApi = "chat_completions",
+): string {
   if (!payload || typeof payload !== "object") return "";
-  const choices = (payload as { choices?: unknown }).choices;
+  const obj = payload as Record<string, unknown>;
+
+  if (wireApi === "responses" || ("output" in obj && Array.isArray(obj.output)) || typeof obj.output_text === "string") {
+    if (typeof obj.output_text === "string" && obj.output_text.length > 0) {
+      return obj.output_text;
+    }
+    if (Array.isArray(obj.output)) {
+      const texts: string[] = [];
+      for (const item of obj.output) {
+        if (!item || typeof item !== "object") continue;
+        const it = item as Record<string, unknown>;
+        if (typeof it.text === "string") texts.push(it.text);
+        if (Array.isArray(it.content)) {
+          for (const part of it.content) {
+            if (!part || typeof part !== "object") continue;
+            const p = part as Record<string, unknown>;
+            if (
+              (p.type === "output_text" || p.type === "text" || p.type === undefined) &&
+              typeof p.text === "string"
+            ) {
+              texts.push(p.text);
+            }
+          }
+        }
+      }
+      if (texts.length > 0) return texts.join("");
+    }
+    if (wireApi === "responses") return "";
+  }
+
+  if (wireApi === "anthropic" || (obj.type === "message" && Array.isArray(obj.content))) {
+    if (Array.isArray(obj.content)) {
+      const texts: string[] = [];
+      for (const block of obj.content) {
+        if (!block || typeof block !== "object") continue;
+        const b = block as Record<string, unknown>;
+        if ((b.type === "text" || b.type === undefined) && typeof b.text === "string") {
+          texts.push(b.text);
+        }
+      }
+      if (texts.length > 0) return texts.join("");
+    }
+    if (wireApi === "anthropic") return "";
+  }
+
+  const choices = obj.choices;
   if (!Array.isArray(choices) || choices.length === 0) return "";
   const msg = (choices[0] as { message?: { content?: unknown } } | undefined)
     ?.message;
@@ -123,9 +412,19 @@ export function extractCompletionContent(payload: unknown): string {
   return "";
 }
 
-function hasValidChoices(payload: unknown): boolean {
+function hasValidWireReplyPayload(
+  payload: unknown,
+  wireApi: OpenAIWireApi,
+): boolean {
   if (!payload || typeof payload !== "object") return false;
-  const choices = (payload as { choices?: unknown }).choices;
+  const obj = payload as Record<string, unknown>;
+  if (wireApi === "responses") {
+    return Array.isArray(obj.output) || typeof obj.output_text === "string";
+  }
+  if (wireApi === "anthropic") {
+    return Array.isArray(obj.content);
+  }
+  const choices = obj.choices;
   return Array.isArray(choices) && choices.length > 0;
 }
 
@@ -205,7 +504,7 @@ export async function fetchOpenAIAgentById(
 ): Promise<{ row: OpenAIAgentRow | null; status: number; error?: string }> {
   const row = db
     .prepare(
-      "SELECT name, base_url, model, api_key, system_prompt FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ? LIMIT 1",
+      "SELECT name, base_url, model, api_key, wire_api, system_prompt FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ? LIMIT 1",
     )
     .get(agentId.toLowerCase(), ownerId) as OpenAIAgentRow | undefined;
   if (!row) {
@@ -330,11 +629,35 @@ async function readHttpBodyText(
   return Buffer.concat(chunks).toString("utf8");
 }
 
+function buildWireRequestBody(opts: {
+  wireApi: OpenAIWireApi;
+  model: string;
+  messages: ChatMessage[];
+  stream: boolean;
+  maxTokens?: number;
+  temperature?: number;
+}): Record<string, unknown> {
+  if (opts.wireApi === "responses") {
+    return buildResponsesPayload(opts);
+  }
+  if (opts.wireApi === "anthropic") {
+    return buildAnthropicPayload(opts);
+  }
+  const body: Record<string, unknown> = {
+    model: opts.model,
+    messages: opts.messages,
+    stream: opts.stream,
+  };
+  if (opts.maxTokens !== undefined) body.max_tokens = opts.maxTokens;
+  if (opts.temperature !== undefined) body.temperature = opts.temperature;
+  return body;
+}
+
 /**
- * Calls an OpenAI-compatible `/chat/completions` endpoint with `stream: true`,
- * safely buffering UTF-8 chunks and SSE lines so partial JSON frames or
- * multi-byte characters never break, and resetting the idle timeout on each
- * received chunk. Falls back to non-streaming JSON parsing if the upstream
+ * Calls an upstream LLM endpoint (`chat_completions`, `responses`, or `anthropic`)
+ * with `stream: true`, safely buffering UTF-8 chunks and SSE lines so partial JSON
+ * frames or multi-byte characters never break, and resetting the idle timeout on
+ * each received chunk. Falls back to non-streaming JSON parsing if the upstream
  * responds with `application/json` instead of `text/event-stream`.
  */
 export async function fetchOpenAIChatStreamed(opts: {
@@ -342,6 +665,7 @@ export async function fetchOpenAIChatStreamed(opts: {
   apiKey: string;
   model: string;
   messages: ChatMessage[];
+  wireApi?: OpenAIWireApi;
   idleTimeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (info: OpenAIChatStreamProgress) => void;
@@ -349,6 +673,7 @@ export async function fetchOpenAIChatStreamed(opts: {
   | { ok: true; content: string }
   | { ok: false; error: string; message: string; isTimeout?: boolean }
 > {
+  const wireApi = normalizeOpenAIWireApi(opts.wireApi);
   const externalSignal = opts.signal;
   if (externalSignal?.aborted) {
     return {
@@ -382,16 +707,15 @@ export async function fetchOpenAIChatStreamed(opts: {
   try {
     const upstream = await postJsonStream({
       url: opts.targetUrl,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${opts.apiKey}`,
-        Accept: "text/event-stream",
-      },
-      body: JSON.stringify({
-        model: opts.model,
-        messages: opts.messages,
-        stream: true,
-      }),
+      headers: buildWireHeaders(opts.apiKey, wireApi, true),
+      body: JSON.stringify(
+        buildWireRequestBody({
+          wireApi,
+          model: opts.model,
+          messages: opts.messages,
+          stream: true,
+        }),
+      ),
       signal: controller.signal,
     });
     activeStream = upstream.res;
@@ -426,7 +750,7 @@ export async function fetchOpenAIChatStreamed(opts: {
             : "invalid_json_response",
         };
       }
-      const content = extractCompletionContent(parsedResult.value);
+      const content = extractCompletionContent(parsedResult.value, wireApi);
       if (!content.trim()) {
         return {
           ok: false,
@@ -446,12 +770,31 @@ export async function fetchOpenAIChatStreamed(opts: {
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
     const parts: string[] = [];
+    let fallbackCompletedText = "";
     let contentChars = 0;
     let reasoningChars = 0;
+    let currentSseEvent = "";
+
+    const emitProgress = () => {
+      opts.onProgress?.({
+        chars: contentChars + reasoningChars,
+        contentChars,
+        reasoningChars,
+        phase: contentChars > 0 ? "writing" : "thinking",
+      });
+    };
 
     const processLine = (line: string): { done: boolean; err?: string } => {
       const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith(":")) return { done: false };
+      if (!trimmed) {
+        currentSseEvent = "";
+        return { done: false };
+      }
+      if (trimmed.startsWith(":")) return { done: false };
+      if (trimmed.startsWith("event:")) {
+        currentSseEvent = trimmed.slice(6).trim();
+        return { done: false };
+      }
       if (!trimmed.startsWith("data:")) return { done: false };
       const dataStr = trimmed.slice(5).trim();
       if (!dataStr) return { done: false };
@@ -464,58 +807,142 @@ export async function fetchOpenAIChatStreamed(opts: {
         return { done: false };
       }
 
-      if (parsed && typeof parsed === "object") {
-        const obj = parsed as Record<string, unknown>;
-        if (obj.error) {
+      if (!parsed || typeof parsed !== "object") return { done: false };
+      const obj = parsed as Record<string, unknown>;
+      const eventType = typeof obj.type === "string" ? obj.type : currentSseEvent;
+
+      if (obj.error) {
+        const errMsg =
+          typeof obj.error === "string"
+            ? obj.error
+            : typeof (obj.error as Record<string, unknown>).message === "string"
+              ? String((obj.error as Record<string, unknown>).message)
+              : JSON.stringify(obj.error);
+        return { done: true, err: errMsg };
+      }
+
+      if (wireApi === "responses") {
+        if (eventType === "response.failed" || eventType === "error") {
+          const respObj = obj.response as Record<string, unknown> | undefined;
+          const respErr = respObj?.error as Record<string, unknown> | undefined;
           const errMsg =
-            typeof obj.error === "string"
-              ? obj.error
-              : typeof (obj.error as Record<string, unknown>).message === "string"
-                ? String((obj.error as Record<string, unknown>).message)
-                : JSON.stringify(obj.error);
+            typeof respErr?.message === "string"
+              ? respErr.message
+              : typeof obj.message === "string"
+                ? obj.message
+                : "responses_upstream_failed";
           return { done: true, err: errMsg };
         }
-        const choices = Array.isArray(obj.choices) ? obj.choices : [];
-        const first = choices[0] as Record<string, unknown> | undefined;
-        if (first) {
-          const delta = first.delta as Record<string, unknown> | undefined;
-          const msg = first.message as Record<string, unknown> | undefined;
-          let progressed = false;
+        if (eventType === "response.output_text.delta" && typeof obj.delta === "string") {
+          if (obj.delta.length > 0) {
+            parts.push(obj.delta);
+            contentChars += obj.delta.length;
+            emitProgress();
+          }
+          return { done: false };
+        }
+        if (
+          (eventType === "response.reasoning_summary_text.delta" ||
+            eventType === "response.reasoning_text.delta" ||
+            eventType === "response.reasoning.delta") &&
+          typeof obj.delta === "string"
+        ) {
+          if (obj.delta.length > 0) {
+            reasoningChars += obj.delta.length;
+            emitProgress();
+          }
+          return { done: false };
+        }
+        if (eventType === "response.output_text.done" && typeof obj.text === "string" && parts.length === 0) {
+          fallbackCompletedText = obj.text;
+        }
+        if (eventType === "response.completed") {
+          if (parts.length === 0 && obj.response && typeof obj.response === "object") {
+            const extracted = extractCompletionContent(obj.response, "responses");
+            if (extracted) fallbackCompletedText = extracted;
+          }
+          return { done: true };
+        }
+        return { done: false };
+      }
 
-          const deltaContent = delta?.content;
-          if (typeof deltaContent === "string") {
-            parts.push(deltaContent);
-            if (deltaContent.length > 0) {
-              contentChars += deltaContent.length;
-              progressed = true;
+      if (wireApi === "anthropic") {
+        if (eventType === "error") {
+          const errObj = obj.error as Record<string, unknown> | undefined;
+          const errMsg =
+            typeof errObj?.message === "string"
+              ? errObj.message
+              : typeof obj.message === "string"
+                ? obj.message
+                : "anthropic_upstream_failed";
+          return { done: true, err: errMsg };
+        }
+        if (eventType === "content_block_start") {
+          const block = obj.content_block as Record<string, unknown> | undefined;
+          if (block?.type === "text" && typeof block.text === "string" && block.text.length > 0) {
+            parts.push(block.text);
+            contentChars += block.text.length;
+            emitProgress();
+          }
+          return { done: false };
+        }
+        if (eventType === "content_block_delta") {
+          const delta = obj.delta as Record<string, unknown> | undefined;
+          if (delta?.type === "text_delta" && typeof delta.text === "string") {
+            if (delta.text.length > 0) {
+              parts.push(delta.text);
+              contentChars += delta.text.length;
+              emitProgress();
             }
-          } else if (typeof msg?.content === "string") {
-            parts.push(msg.content);
-            if (msg.content.length > 0) {
-              contentChars += msg.content.length;
-              progressed = true;
+          } else if (delta?.type === "thinking_delta" && typeof delta.thinking === "string") {
+            if (delta.thinking.length > 0) {
+              reasoningChars += delta.thinking.length;
+              emitProgress();
             }
           }
+          return { done: false };
+        }
+        if (eventType === "message_stop") {
+          return { done: true };
+        }
+        return { done: false };
+      }
 
-          const deltaReasoning =
-            typeof delta?.reasoning_content === "string"
-              ? delta.reasoning_content
-              : typeof delta?.reasoning === "string"
-                ? delta.reasoning
-                : undefined;
-          if (deltaReasoning && deltaReasoning.length > 0) {
-            reasoningChars += deltaReasoning.length;
+      const choices = Array.isArray(obj.choices) ? obj.choices : [];
+      const first = choices[0] as Record<string, unknown> | undefined;
+      if (first) {
+        const delta = first.delta as Record<string, unknown> | undefined;
+        const msg = first.message as Record<string, unknown> | undefined;
+        let progressed = false;
+
+        const deltaContent = delta?.content;
+        if (typeof deltaContent === "string") {
+          parts.push(deltaContent);
+          if (deltaContent.length > 0) {
+            contentChars += deltaContent.length;
             progressed = true;
           }
-
-          if (progressed) {
-            opts.onProgress?.({
-              chars: contentChars + reasoningChars,
-              contentChars,
-              reasoningChars,
-              phase: contentChars > 0 ? "writing" : "thinking",
-            });
+        } else if (typeof msg?.content === "string") {
+          parts.push(msg.content);
+          if (msg.content.length > 0) {
+            contentChars += msg.content.length;
+            progressed = true;
           }
+        }
+
+        const deltaReasoning =
+          typeof delta?.reasoning_content === "string"
+            ? delta.reasoning_content
+            : typeof delta?.reasoning === "string"
+              ? delta.reasoning
+              : undefined;
+        if (deltaReasoning && deltaReasoning.length > 0) {
+          reasoningChars += deltaReasoning.length;
+          progressed = true;
+        }
+
+        if (progressed) {
+          emitProgress();
         }
       }
       return { done: false };
@@ -567,7 +994,7 @@ export async function fetchOpenAIChatStreamed(opts: {
       }
     }
 
-    const content = parts.join("");
+    const content = parts.length > 0 ? parts.join("") : fallbackCompletedText;
     if (!content.trim()) {
       return {
         ok: false,
@@ -615,8 +1042,8 @@ export async function fetchOpenAIChatStreamed(opts: {
 
 /**
  * `POST /api/openai/test`
- * Tests connectivity to an OpenAI-compatible `/chat/completions` endpoint from
- * the backend server (avoiding browser CORS limits and never exposing API keys).
+ * Tests connectivity to a configured LLM endpoint (`chat_completions`,
+ * `responses`, or `anthropic`) from the backend server.
  */
 export async function handleOpenAITest(
   req: Request,
@@ -627,14 +1054,21 @@ export async function handleOpenAITest(
     base_url?: unknown;
     model?: unknown;
     api_key?: unknown;
+    wire_api?: unknown;
   };
 
   const agentId = nonEmptyString(body.agent_id);
   let baseUrl = nonEmptyString(body.base_url);
   let model = nonEmptyString(body.model);
   let apiKey = nonEmptyString(body.api_key);
+  let wireApiRaw = nonEmptyString(body.wire_api);
 
-  if (agentId && (!baseUrl || !apiKey || !model)) {
+  if (wireApiRaw !== undefined && !ALLOWED_WIRE_APIS.has(wireApiRaw as OpenAIWireApi)) {
+    res.status(400).json({ ok: false, latencyMs: 0, error: "invalid_wire_api" });
+    return;
+  }
+
+  if (agentId && (!baseUrl || !apiKey || !model || !wireApiRaw)) {
     if (!UUID_RE.test(agentId)) {
       res.status(400).json({ ok: false, latencyMs: 0, error: "invalid_agent_id" });
       return;
@@ -654,6 +1088,7 @@ export async function handleOpenAITest(
     baseUrl ??= nonEmptyString(lookup.row.base_url);
     model ??= nonEmptyString(lookup.row.model);
     apiKey ??= nonEmptyString(lookup.row.api_key);
+    wireApiRaw ??= nonEmptyString(lookup.row.wire_api);
   }
 
   if (!baseUrl || !model || !apiKey) {
@@ -663,7 +1098,8 @@ export async function handleOpenAITest(
     return;
   }
 
-  const targetUrl = normalizeChatCompletionsUrl(baseUrl);
+  const wireApi = normalizeOpenAIWireApi(wireApiRaw);
+  const targetUrl = normalizeOpenAITargetUrl(baseUrl, wireApi);
   if (!targetUrl) {
     res.status(400).json({ ok: false, latencyMs: 0, error: "invalid_base_url" });
     return;
@@ -673,16 +1109,17 @@ export async function handleOpenAITest(
   try {
     const upstream = await fetch(targetUrl, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: "user", content: "Reply with OK." }],
-        max_tokens: 16,
-        temperature: 0,
-      }),
+      headers: buildWireHeaders(apiKey, wireApi, false),
+      body: JSON.stringify(
+        buildWireRequestBody({
+          wireApi,
+          model,
+          messages: [{ role: "user", content: "Reply with OK." }],
+          stream: false,
+          maxTokens: 32,
+          temperature: 0,
+        }),
+      ),
       signal: AbortSignal.timeout(45_000),
     });
 
@@ -699,6 +1136,27 @@ export async function handleOpenAITest(
 
     const parsedResult = parseCompletionPayload(rawText);
     if (!parsedResult.ok) {
+      // Some gateways always stream SSE even when stream:false; fall back to streaming helper.
+      if (rawText.includes("data:")) {
+        const fallbackStream = await fetchOpenAIChatStreamed({
+          targetUrl,
+          apiKey,
+          model,
+          wireApi,
+          messages: [{ role: "user", content: "Reply with OK." }],
+          idleTimeoutMs: 45_000,
+        });
+        const totalLatency = Math.round(performance.now() - started);
+        if (fallbackStream.ok) {
+          res.json({
+            ok: true,
+            latencyMs: totalLatency,
+            reply: fallbackStream.content.trim() || "OK",
+            error: null,
+          });
+          return;
+        }
+      }
       const snippet = rawText.trim().slice(0, 120);
       res.json({
         ok: false,
@@ -711,12 +1169,12 @@ export async function handleOpenAITest(
     }
     const parsed = parsedResult.value;
 
-    if (!hasValidChoices(parsed)) {
+    if (!hasValidWireReplyPayload(parsed, wireApi)) {
       res.json({ ok: false, latencyMs, error: "empty_choices" });
       return;
     }
 
-    const reply = extractCompletionContent(parsed).trim() || "OK";
+    const reply = extractCompletionContent(parsed, wireApi).trim() || "OK";
     res.json({ ok: true, latencyMs, reply, error: null });
   } catch (err) {
     const latencyMs = Math.round(performance.now() - started);
@@ -1043,6 +1501,7 @@ export async function handleOpenAIChat(
   const baseUrl = nonEmptyString(lookup.row.base_url);
   const model = nonEmptyString(lookup.row.model);
   const apiKey = nonEmptyString(lookup.row.api_key);
+  const wireApi = normalizeOpenAIWireApi(lookup.row.wire_api);
   const agentSystemPrompt = nonEmptyString(lookup.row.system_prompt);
 
   if (!baseUrl || !model || !apiKey) {
@@ -1050,7 +1509,7 @@ export async function handleOpenAIChat(
     return;
   }
 
-  const targetUrl = normalizeChatCompletionsUrl(baseUrl);
+  const targetUrl = normalizeOpenAITargetUrl(baseUrl, wireApi);
   if (!targetUrl) {
     res.status(400).json({ error: "invalid_base_url" });
     return;
@@ -1163,13 +1622,14 @@ export async function handleOpenAIChat(
   if (verboseProject) {
     appendProductionVerbose(verboseProject.project_id, {
       ts: new Date().toISOString(), type: "chat_request", conversationId, exchangeId: verboseExchangeId,
-      request: { targetUrl, model, messages: finalMessages },
+      request: { targetUrl, wireApi, model, messages: finalMessages },
     });
   }
   const result = await fetchOpenAIChatStreamed({
     targetUrl,
     apiKey,
     model,
+    wireApi,
     messages: finalMessages,
     idleTimeoutMs: 180_000,
   });
@@ -1178,7 +1638,7 @@ export async function handleOpenAIChat(
     if (project) {
       appendProductionVerbose(project.project_id, {
         ts: new Date().toISOString(), type: "chat_exchange", conversationId, exchangeId: verboseExchangeId,
-        request: { targetUrl, model, messages: finalMessages }, response: result,
+        request: { targetUrl, wireApi, model, messages: finalMessages }, response: result,
       });
     }
   }

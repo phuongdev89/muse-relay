@@ -1,9 +1,17 @@
 import { useState } from "react";
-import { buildChatCompletionsUrl, createOpenAIAgent, deleteOpenAIAgent, updateOpenAIAgent } from "../../lib/api";
+import { buildOpenAITargetUrl, createOpenAIAgent, deleteOpenAIAgent, updateOpenAIAgent } from "../../lib/api";
 import { useLang } from "../../lib/i18n";
-import type { OpenAIAgent } from "../../types";
+import type { OpenAIAgent, OpenAIWireApi } from "../../types";
 import { EyeIcon, EyeOffIcon } from "../common/Icons";
 import { ErrorMsg, Modal, toast } from "../common/ui";
+
+const DEFAULT_BASE_URL_BY_PROTOCOL: Record<OpenAIWireApi, string> = {
+  chat_completions: "https://api.openai.com/v1",
+  responses: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com/v1",
+};
+
+const BUILTIN_DEFAULT_URLS = new Set(Object.values(DEFAULT_BASE_URL_BY_PROTOCOL));
 
 function isValidHttpUrl(raw: string): boolean {
   try {
@@ -21,14 +29,26 @@ export function OpenAIAgentModal(props: {
 }) {
   const { t } = useLang();
   const isEdit = Boolean(props.agent);
+  const initialProtocol: OpenAIWireApi = props.agent?.wire_api ?? "chat_completions";
   const [name, setName] = useState(props.agent?.name ?? "");
-  const [baseUrl, setBaseUrl] = useState(props.agent?.base_url ?? "https://api.openai.com/v1");
+  const [wireApi, setWireApi] = useState<OpenAIWireApi>(initialProtocol);
+  const [baseUrl, setBaseUrl] = useState(
+    props.agent?.base_url ?? DEFAULT_BASE_URL_BY_PROTOCOL[initialProtocol],
+  );
   const [model, setModel] = useState(props.agent?.model ?? "");
   const [apiKey, setApiKey] = useState(props.agent?.api_key ?? "");
   const [systemPrompt, setSystemPrompt] = useState(props.agent?.system_prompt ?? "");
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+
+  function handleProtocolChange(next: OpenAIWireApi) {
+    setWireApi(next);
+    const trimmed = baseUrl.trim().replace(/\/+$/, "");
+    if (!trimmed || BUILTIN_DEFAULT_URLS.has(trimmed)) {
+      setBaseUrl(DEFAULT_BASE_URL_BY_PROTOCOL[next]);
+    }
+  }
 
   async function submit() {
     if (saving) return;
@@ -63,6 +83,7 @@ export function OpenAIAgentModal(props: {
         base_url: trimmedUrl,
         model: trimmedModel,
         api_key: trimmedKey,
+        wire_api: wireApi,
         system_prompt: trimmedPrompt,
       });
       setSaving(false);
@@ -81,6 +102,7 @@ export function OpenAIAgentModal(props: {
       base_url: trimmedUrl,
       model: trimmedModel,
       api_key: trimmedKey,
+      wire_api: wireApi,
       system_prompt: trimmedPrompt,
     });
     setSaving(false);
@@ -92,6 +114,13 @@ export function OpenAIAgentModal(props: {
     props.onSaved(data);
     props.onClose();
   }
+
+  const endpointFallbackHint =
+    wireApi === "responses"
+      ? "…/responses"
+      : wireApi === "anthropic"
+        ? "…/v1/messages"
+        : "…/chat/completions";
 
   return (
     <Modal open onClose={props.onClose} labelledBy="oai-modal-title">
@@ -109,17 +138,31 @@ export function OpenAIAgentModal(props: {
         onChange={(e) => setName(e.target.value)}
       />
 
+      <label htmlFor="oai-protocol">{t("oai.protocolLabel")}</label>
+      <select
+        id="oai-protocol"
+        value={wireApi}
+        onChange={(e) => handleProtocolChange(e.target.value as OpenAIWireApi)}
+      >
+        <option value="responses">{t("oai.protocolResponses")}</option>
+        <option value="chat_completions">{t("oai.protocolChatCompletions")}</option>
+        <option value="anthropic">{t("oai.protocolAnthropic")}</option>
+      </select>
+
       <label htmlFor="oai-url">{t("oai.urlLabel")}</label>
       <input
         id="oai-url"
         value={baseUrl}
         maxLength={512}
-        placeholder="https://api.openai.com/v1"
+        placeholder={DEFAULT_BASE_URL_BY_PROTOCOL[wireApi]}
         onChange={(e) => setBaseUrl(e.target.value)}
       />
       <p className="hint" style={{ marginTop: "var(--space-3xs)" }}>
         {t("oai.urlHint")}{" "}
-        <code>{baseUrl.trim() ? buildChatCompletionsUrl(baseUrl) : "…/chat/completions"}</code>.
+        <code>
+          {baseUrl.trim() ? buildOpenAITargetUrl(baseUrl, wireApi) : endpointFallbackHint}
+        </code>
+        .
       </p>
 
       <label htmlFor="oai-model">{t("oai.modelLabel")}</label>
@@ -138,7 +181,7 @@ export function OpenAIAgentModal(props: {
           type={showKey ? "text" : "password"}
           value={apiKey}
           maxLength={512}
-          placeholder="sk-..."
+          placeholder={wireApi === "anthropic" ? "sk-ant-..." : "sk-..."}
           autoComplete="off"
           onChange={(e) => setApiKey(e.target.value)}
         />

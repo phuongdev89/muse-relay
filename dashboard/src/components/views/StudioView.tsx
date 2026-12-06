@@ -340,7 +340,7 @@ export function StudioView(props: {
         </div>
       </header>
 
-      {(openaiAgents.length === 0 || muses.length === 0) && (
+      {((openaiAgents.length === 0 && !muses.some((muse) => muse.cap_chat)) || muses.length === 0) && (
         <div className="studio-callout-warn">
           <span>{t("studio.needAgentsNotice")}</span>
           <button type="button" className="btn-ghost btn-sm" onClick={onOpenAgentsTab}>
