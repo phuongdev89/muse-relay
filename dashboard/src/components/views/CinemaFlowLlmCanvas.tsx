@@ -1,5 +1,6 @@
+import { MediaObjective } from "../studio/MediaObjective";
 import { CanvasCandidateGrid } from "../studio/CanvasCandidateGrid";
-import { type CanvasPreviewMedia, candidateIndexAfterDeletion, previewImageGallery, canvasPreviewImages, canvasFrameCandidatePreviews, canvasAssetCandidatePreviews, candidateImageTitle } from "../studio/canvasPreview";
+import { type CanvasPreviewMedia, candidateIndexAfterDeletion, previewImageGallery, canvasPreviewImages, canvasFrameCandidatePreviews, canvasAssetCandidatePreviews, candidateImageTitle, canvasPreviewObjective } from "../studio/canvasPreview";
 import { ImagePreviewNavigation, ImagePreviewNodeStrip } from "../studio/ImagePreviewNavigation";
 import {
   Fragment,
@@ -1880,8 +1881,9 @@ export function CinemaFlowLlmCanvas(props: {
     ? candidatePreviewImages.find(item => item.title === candidateImageTitle(imageCandidate) && item.candidate.id === imageCandidate.candidate.id)
     : undefined;
   const activePreview = candidateModal?.kind === "video"
-    ? {file_path: candidateModal.candidate.file_path, type: "video" as const, title: t("cf.vidCandidateModalTitle", {index: candidateModal.candidateIndex + 1}), museName: candidateModal.candidate.muse_name}
+    ? {file_path: candidateModal.candidate.file_path, type: "video" as const, nodeKey: `video_${candidateModal.sceneIndex}`, title: t("cf.vidCandidateModalTitle", {index: candidateModal.candidateIndex + 1}), museName: candidateModal.candidate.muse_name}
     : currentCandidateImage ?? previewMedia;
+  const previewObjective = activePreview ? canvasPreviewObjective(activePreview, scenes, assets) : null;
   const imageGallery = activePreview?.type === "image" ? previewImageGallery(previewImages, activePreview) : null;
   const closePreview = () => {
     setCandidateModal(null);
@@ -1902,6 +1904,8 @@ export function CinemaFlowLlmCanvas(props: {
   useEffect(() => {
     if (hydratedProjectIdRef.current === project.id) return;
     hydratedProjectIdRef.current = project.id;
+    setCandidateModal(null);
+    setPreviewMedia(null);
     projectUpdatedAtRef.current = project.updated_at || undefined;
     stateRevisionRef.current = project.state_revision;
     saveQueueRef.current = Promise.resolve();
@@ -1941,16 +1945,75 @@ export function CinemaFlowLlmCanvas(props: {
     setSaveStatus("saved");
   }, [cleanupLocalListeners, project.id, project.state, project.state_revision, project.updated_at]);
 
+  useEffect(() => {
+    if (hydratedProjectIdRef.current !== project.id) return;
+    const isExternalBump =
+      typeof project.state_revision === "number" &&
+      (stateRevisionRef.current === undefined || project.state_revision > stateRevisionRef.current);
+    syncProjectCursor(project.updated_at, project.state_revision);
+    if (!isExternalBump) return;
+    const st = project.state as Partial<CinemaFlowProjectState> | null;
+    if (st && typeof st === "object") {
+      if (typeof st.managerTimeoutSeconds === "number" && Number.isFinite(st.managerTimeoutSeconds)) {
+        const clamped = clampManagerTimeout(
+          st.managerTimeoutSeconds,
+          DEFAULT_MANAGER_TIMEOUT_SECONDS,
+        );
+        setManagerTimeoutSeconds(clamped);
+        setTimeoutDraft(String(clamped));
+      }
+      if (typeof st.qaPassScore === "number" && Number.isFinite(st.qaPassScore)) {
+        const clampedQa = clampQaPassScore(st.qaPassScore, DEFAULT_QA_PASS_SCORE);
+        setQaPassScore(clampedQa);
+        setQaPassScoreDraft(String(clampedQa));
+      }
+    }
+  }, [project.id, project.updated_at, project.state_revision, project.state, syncProjectCursor]);
+
   const assignedOpenai = useMemo(
     () => openaiAgents.find((a) => a.id === project.openai_agent_id) ?? null,
     [openaiAgents, project.openai_agent_id],
   );
   const assignedMuses = useMemo(() => {
     const recipientSet = new Set(project.muse_recipients.map((r) => r.trim().toLowerCase()));
-    return muses.filter((m) => recipientSet.has(m.recipient.trim().toLowerCase()) &&
-      m.recipient.toLowerCase() !== controllerRecipient.toLowerCase());
-  }, [muses, project.muse_recipients, controllerRecipient]);
-  const selectedController = muses.find((m) => m.recipient.toLowerCase() === controllerRecipient.toLowerCase());
+    const secLower = manager?.secondary_controller_recipient?.trim().toLowerCase() ?? "";
+    return muses.filter((m) => {
+      const lower = m.recipient.trim().toLowerCase();
+      return (
+        recipientSet.has(lower) &&
+        lower !== controllerRecipient.toLowerCase() &&
+        (!secLower || lower !== secLower)
+      );
+    });
+  }, [
+    muses,
+    project.muse_recipients,
+    controllerRecipient,
+    manager?.secondary_controller_recipient,
+  ]);
+  const selectedController = muses.find(
+    (m) => m.recipient.toLowerCase() === controllerRecipient.toLowerCase(),
+  );
+  const secondaryControllerLabel = useMemo(() => {
+    if (manager?.secondary_controller_recipient) {
+      const recLower = manager.secondary_controller_recipient.trim().toLowerCase();
+      return (
+        muses.find((m) => m.recipient.trim().toLowerCase() === recLower)?.name ??
+        manager.secondary_controller_recipient.slice(0, 8)
+      );
+    }
+    if (manager?.secondary_openai_agent_id) {
+      const agent = openaiAgents.find((a) => a.id === manager.secondary_openai_agent_id);
+      return agent ? `${agent.name} (${agent.model})` : t("studio.missingAgent");
+    }
+    return null;
+  }, [
+    manager?.secondary_controller_recipient,
+    manager?.secondary_openai_agent_id,
+    muses,
+    openaiAgents,
+    t,
+  ]);
   const imageMuses = useMemo(() => assignedMuses.filter((m) => m.cap_image), [assignedMuses]);
   const videoMuses = useMemo(() => assignedMuses.filter((m) => m.cap_video), [assignedMuses]);
   const imageCount = Math.min(genCountPerNode, imageMuses.length);
@@ -3545,6 +3608,25 @@ export function CinemaFlowLlmCanvas(props: {
                   : t("studio.missingAgent")}
               </span>
             </span>
+            {(secondaryControllerLabel || manager?.active_controller_slot === 2) && (
+              <span
+                className={`cf-agent-pill ${
+                  manager?.active_controller_slot === 2 ? "failover-active" : "backup"
+                }`}
+              >
+                {secondaryControllerLabel && (
+                  <span>{t("cf.secondaryControllerPill", { name: secondaryControllerLabel })}</span>
+                )}
+                {manager?.active_controller_slot === 2 && (
+                  <strong>
+                    {typeof manager.secondary_turns_remaining === "number" &&
+                    manager.secondary_turns_remaining > 0
+                      ? t("cf.failoverSlotActive", { turns: manager.secondary_turns_remaining })
+                      : t("cf.failoverSlotActiveNoTurns")}
+                  </strong>
+                )}
+              </span>
+            )}
             <span className="cf-agent-pill muse">
               <ImageIcon size={12} />
               <span>{t("cf.rotatingImgMuses", { count: imageMuses.length })}</span>
@@ -4097,9 +4179,16 @@ export function CinemaFlowLlmCanvas(props: {
                   onChange={(event) => setControllerRecipient(event.target.value)}
                 >
                   <option value="" disabled={!assignedOpenai}>{assignedOpenai?.name ?? "OpenAI"}</option>
-                  {muses.filter((muse) => muse.cap_chat).map((muse) => (
-                    <option key={muse.recipient} value={muse.recipient}>{muse.name}</option>
-                  ))}
+                  {muses
+                    .filter(
+                      (muse) =>
+                        muse.cap_chat &&
+                        muse.recipient.toLowerCase() !==
+                          manager?.secondary_controller_recipient?.toLowerCase(),
+                    )
+                    .map((muse) => (
+                      <option key={muse.recipient} value={muse.recipient}>{muse.name}</option>
+                    ))}
                 </select>
                 <button
                   type="button"
@@ -4121,6 +4210,21 @@ export function CinemaFlowLlmCanvas(props: {
                   >
                     {t("cf.managerHistoryLink")} · {manager.status}
                   </NavigationLink>
+                )}
+                {(secondaryControllerLabel || manager?.active_controller_slot === 2) && (
+                  <div className="cf-controller-failover-note">
+                    {secondaryControllerLabel && (
+                      <span>{t("cf.secondaryControllerPill", { name: secondaryControllerLabel })}</span>
+                    )}
+                    {manager?.active_controller_slot === 2 && (
+                      <span className="cf-failover-active-tag">
+                        {typeof manager.secondary_turns_remaining === "number" &&
+                        manager.secondary_turns_remaining > 0
+                          ? t("cf.failoverSlotActive", { turns: manager.secondary_turns_remaining })
+                          : t("cf.failoverSlotActiveNoTurns")}
+                      </span>
+                    )}
+                  </div>
                 )}
               </div>
 
@@ -4690,6 +4794,20 @@ export function CinemaFlowLlmCanvas(props: {
                               <div className="cf-media-overlay top-only">
                                 <button
                                   type="button"
+                                  title={t("cf.previewVideo")}
+                                  aria-label={t("cf.previewVideo")}
+                                  onClick={() => setPreviewMedia({
+                                    file_path: scene.video.file_path!,
+                                    type: "video",
+                                    nodeKey: `video_${idx}`,
+                                    title: `${scene.plan.id} Video`,
+                                    museName: scene.video.muse_name,
+                                  })}
+                                >
+                                  <EyeIcon size={13} />
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() =>
                                     void downloadGatewayFile(
                                       scene.video.file_path!,
@@ -4883,6 +5001,10 @@ export function CinemaFlowLlmCanvas(props: {
             </ImagePreviewNavigation>
           ) : (
             <div className="cf-modal-media-box"><ResourceVideoPlayer path={activePreview.file_path} autoPlay /></div>
+          )}
+          {previewObjective && (
+            <MediaObjective key={JSON.stringify([project.id, previewObjective.mediaKey])}
+              projectId={project.id} kind={activePreview.type} {...previewObjective} />
           )}
           {candidateModal ? (
             <div className="actions">

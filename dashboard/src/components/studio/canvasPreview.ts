@@ -95,3 +95,27 @@ export function canvasAssetCandidatePreviews(assets: CinemaFlowAssetState[]) {
     return {...target, file_path: candidate.file_path, type: "image" as const, title: candidateImageTitle(target), museName: candidate.muse_name, nodeKey: `asset_${assetIndex}`, nodeLabel: asset.nameVi};
   }).filter(item => item.file_path?.trim()));
 }
+
+export function canvasPreviewObjective(
+  media: CanvasPreviewMedia,
+  scenes: CinemaFlowSceneState[],
+  assets: CinemaFlowAssetState[] = [],
+) {
+  const [nodeType, index] = media.nodeKey?.split("_") ?? [];
+  const scene = scenes[Number(index)];
+  const asset = nodeType === "asset" ? assets[Number(index)] : undefined;
+
+  let prompt = asset?.prompt ?? "";
+  if (scene) {
+    if (nodeType === "start") prompt = scene.startFrame.prompt;
+    if (nodeType === "end") prompt = scene.endFrame.prompt;
+    if (nodeType === "video") prompt = scene.video.customVideoPrompt ?? scene.plan.videoPrompt;
+  }
+  const nodeId = asset?.id ?? scene?.plan.id;
+  return {
+    prompt: prompt.trim(),
+    mediaKey: JSON.stringify(nodeId
+      ? [media.type, nodeType, nodeId]
+      : [media.type, nodeType, null, media.file_path]),
+  };
+}

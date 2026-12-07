@@ -2199,6 +2199,40 @@ function parseToolGenerationJobs(raw: unknown): ToolGenerationJob[] {
     .filter((j): j is ToolGenerationJob => j !== null);
 }
 
+function parseToolProjectManager(raw: unknown): ToolProject["manager"] | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const m = raw as Record<string, unknown>;
+  return {
+    enabled: Number(m.enabled ?? 0),
+    status: typeof m.status === "string" ? m.status : "idle",
+    conversation_id: typeof m.conversation_id === "string" ? m.conversation_id : "",
+    group_id: typeof m.group_id === "string" ? m.group_id : "",
+    chat_project_id: typeof m.chat_project_id === "string" ? m.chat_project_id : "",
+    ...(typeof m.controller_recipient === "string"
+      ? { controller_recipient: m.controller_recipient }
+      : m.controller_recipient === null
+        ? { controller_recipient: null }
+        : {}),
+    ...(typeof m.secondary_openai_agent_id === "string"
+      ? { secondary_openai_agent_id: m.secondary_openai_agent_id }
+      : m.secondary_openai_agent_id === null
+        ? { secondary_openai_agent_id: null }
+        : {}),
+    ...(typeof m.secondary_controller_recipient === "string"
+      ? { secondary_controller_recipient: m.secondary_controller_recipient }
+      : m.secondary_controller_recipient === null
+        ? { secondary_controller_recipient: null }
+        : {}),
+    ...(m.active_controller_slot === 1 || m.active_controller_slot === 2
+      ? { active_controller_slot: m.active_controller_slot }
+      : {}),
+    ...(typeof m.secondary_turns_remaining === "number" &&
+    Number.isFinite(m.secondary_turns_remaining)
+      ? { secondary_turns_remaining: m.secondary_turns_remaining }
+      : {}),
+  };
+}
+
 function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -2212,13 +2246,14 @@ function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | 
     : Array.isArray(r.active_jobs)
       ? r.active_jobs
       : undefined;
+  const manager = parseToolProjectManager(r.manager);
   return {
     id: r.id,
     tool_id: typeof r.tool_id === "string" ? r.tool_id : "cinemaflow",
     name: r.name,
     description: typeof r.description === "string" ? r.description : "",
     openai_agent_id: typeof r.openai_agent_id === "string" ? r.openai_agent_id : "",
-    manager: r.manager as ToolProject["manager"],
+    ...(manager ? { manager } : {}),
     muse_recipients: museRecipients,
     status: r.status === "done" ? "done" : "active",
     state: parseToolProjectState(r.state ?? r.state_json),
@@ -2429,6 +2464,8 @@ export async function createToolProject(input: {
   production_settings?: Record<string, unknown>;
   llm_managed?: boolean;
   controller_recipient?: string | null;
+  secondary_openai_agent_id?: string | null;
+  secondary_controller_recipient?: string | null;
   tool_id: string;
   name: string;
   description: string;
@@ -2457,6 +2494,31 @@ export async function getToolProject(
   return { project, error: null };
 }
 
+export async function getToolMediaObjective(projectId: string, mediaKey: string, signal: AbortSignal) {
+  const query = new URLSearchParams({ media_key: mediaKey });
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/media-objective?${query}`,
+    { signal },
+  );
+  return { description: typeof payload?.description === "string" ? payload.description : null, error };
+}
+
+export async function describeToolMediaObjective(
+  projectId: string,
+  input: { media_key: string; prompt: string; kind: "image" | "video"; language: "vi" | "en" },
+  signal: AbortSignal,
+) {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/media-objective`,
+    { method: "POST", body: JSON.stringify(input), signal },
+  );
+  const description = typeof payload?.description === "string" ? payload.description : null;
+  const objectiveError = payload?.error === "media_objective_failed"
+    ? tNow("cf.objectiveFailed")
+    : error;
+  return { description, error: objectiveError ?? (description ? null : tNow("api.invalidJson")) };
+}
+
 export async function updateToolProject(
   id: string,
   patch: {
@@ -2467,6 +2529,8 @@ export async function updateToolProject(
     muse_recipients?: string[];
     llm_managed?: boolean;
     controller_recipient?: string | null;
+    secondary_openai_agent_id?: string | null;
+    secondary_controller_recipient?: string | null;
     status?: ToolProjectStatus;
     state?: CinemaFlowProjectState | Record<string, unknown>;
     base_updated_at?: string;
@@ -2500,7 +2564,12 @@ export async function deleteToolProject(
 export async function controlCinemaManager(
   projectId: string,
   action: "start" | "stop",
-  opts?: { timeout_seconds?: number; controller_recipient?: string | null },
+  opts?: {
+    timeout_seconds?: number;
+    controller_recipient?: string | null;
+    secondary_openai_agent_id?: string | null;
+    secondary_controller_recipient?: string | null;
+  },
 ): Promise<{ manager?: ToolProject["manager"]; error: string | null }> {
   const body: Record<string, unknown> = { action };
   if (opts?.timeout_seconds !== undefined) {
@@ -2509,6 +2578,12 @@ export async function controlCinemaManager(
   if (opts?.controller_recipient !== undefined) {
     body.controller_recipient = opts.controller_recipient;
   }
+  if (opts?.secondary_openai_agent_id !== undefined) {
+    body.secondary_openai_agent_id = opts.secondary_openai_agent_id;
+  }
+  if (opts?.secondary_controller_recipient !== undefined) {
+    body.secondary_controller_recipient = opts.secondary_controller_recipient;
+  }
   const { payload, error } = await gatewayRequest(
     `/api/tools/projects/${encodeURIComponent(projectId)}/manager`,
     {
@@ -2516,7 +2591,7 @@ export async function controlCinemaManager(
       body: JSON.stringify(body),
     },
   );
-  return { manager: payload?.manager as ToolProject["manager"], error };
+  return { manager: parseToolProjectManager(payload?.manager), error };
 }
 
 export interface ToolStoryboardProgress {
@@ -2828,6 +2903,7 @@ export interface ToolStreamDoneMeta {
 }
 
 export interface GenerateToolMediaStreamCallbacks {
+  waitForQuota?: boolean;
   onStarted?: (jobs: ToolStreamStartedJob[], jobId?: string) => void;
   onResult?: (item: ToolStreamResultItem) => void;
   onDone?: (meta: ToolStreamDoneMeta) => void;
@@ -2978,33 +3054,44 @@ export async function generateToolMediaStream(
 ): Promise<ToolGenerateMediaResult> {
   let jobId: string | undefined;
   try {
-    const res = await fetch(
-      `/api/tools/projects/${encodeURIComponent(projectId)}/generate`,
-      {
-        method: "POST",
-        credentials: "same-origin",
-        headers: buildAuthHeaders({
-          "Content-Type": "application/json",
-        }),
-        body: JSON.stringify({ ...input, stream: true }),
-        signal: callbacks?.signal,
-      },
-    );
+    const quotaDeadline = Date.now() + 5 * 60_000;
+    let res: Response;
+    while (true) {
+      callbacks?.signal?.throwIfAborted();
+      res = await fetch(
+        `/api/tools/projects/${encodeURIComponent(projectId)}/generate`,
+        {
+          method: "POST",
+          credentials: "same-origin",
+          headers: buildAuthHeaders({
+            "Content-Type": "application/json",
+          }),
+          body: JSON.stringify({ ...input, stream: true }),
+          signal: callbacks?.signal,
+        },
+      );
 
-    const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
-    if (!res.ok || !contentType.includes("text/event-stream")) {
+      const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+      if (res.ok && contentType.includes("text/event-stream")) break;
       if (res.status === 401) {
         return { items: [], file_paths: [], error: tNow("api.sessionExpired") };
       }
       const payload = await readJsonPayload(res);
-      if (!res.ok) {
-        return {
-          items: [],
-          file_paths: [],
-          error: extractGatewayError(payload, res.status),
-        };
+      if (res.ok) return parseToolGeneratePayload(payload);
+      if (callbacks?.waitForQuota && res.status === 409 && payload?.error === "quota_check_pending") {
+        const remaining = quotaDeadline - Date.now();
+        if (remaining <= 0) {
+          return { items: [], file_paths: [], error: tNow("cf.quotaCheckTimeout") };
+        }
+        // This response is sent before a generation job is created.
+        await new Promise<void>(resolve => setTimeout(resolve, Math.min(3_000, remaining)));
+        continue;
       }
-      return parseToolGeneratePayload(payload);
+      return {
+        items: [],
+        file_paths: [],
+        error: extractGatewayError(payload, res.status),
+      };
     }
 
     if (!res.body) {

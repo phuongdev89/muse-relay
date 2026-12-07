@@ -112,11 +112,17 @@ export interface KeepaliveEntry {
   sentAt: number;
 }
 
+export interface ControllerFailoverState {
+  activeSlot: 1 | 2;
+  secondaryTurnsRemaining: number;
+}
+
 export interface ManagerProgress {
   quotaWaitKey?: string;
   title?: string;
   epoch: number;
   reconciledCharKey?: string;
+  controllerFailover?: ControllerFailoverState;
   jobs: Record<string, ActiveJob>;
   pendingQa: Record<string, ActiveJob>;
   nodes: Record<string, NodeProgressState>;
@@ -125,6 +131,10 @@ export interface ManagerProgress {
 
 export interface Manager {
   controller_recipient?: string | null;
+  secondary_openai_agent_id?: string | null;
+  secondary_controller_recipient?: string | null;
+  active_controller_slot?: 1 | 2;
+  secondary_turns_remaining?: number;
   project_id: string;
   owner_id: string;
   conversation_id: string;
@@ -402,6 +412,25 @@ function parseProgress(raw: string | undefined): ManagerProgress {
   const epoch =
     typeof parsed.epoch === "number" && Number.isFinite(parsed.epoch) ? parsed.epoch : 0;
 
+  let controllerFailover: ControllerFailoverState | undefined;
+  if (
+    parsed.controllerFailover &&
+    typeof parsed.controllerFailover === "object" &&
+    !Array.isArray(parsed.controllerFailover)
+  ) {
+    const cf = parsed.controllerFailover as Record<string, unknown>;
+    const slot = cf.activeSlot === 2 ? 2 : cf.activeSlot === 1 ? 1 : undefined;
+    const rem =
+      typeof cf.secondaryTurnsRemaining === "number" &&
+      Number.isInteger(cf.secondaryTurnsRemaining) &&
+      cf.secondaryTurnsRemaining >= 0
+        ? cf.secondaryTurnsRemaining
+        : 0;
+    if (slot) {
+      controllerFailover = { activeSlot: slot, secondaryTurnsRemaining: rem };
+    }
+  }
+
   return {
     ...(typeof parsed.title === "string" && parsed.title ? { title: parsed.title } : {}),
     ...(typeof parsed.quotaWaitKey === "string" ? {quotaWaitKey: parsed.quotaWaitKey} : {}),
@@ -409,6 +438,7 @@ function parseProgress(raw: string | undefined): ManagerProgress {
     ...(typeof parsed.reconciledCharKey === "string" && parsed.reconciledCharKey
       ? { reconciledCharKey: parsed.reconciledCharKey }
       : {}),
+    ...(controllerFailover ? { controllerFailover } : {}),
     jobs,
     pendingQa,
     nodes,
@@ -693,26 +723,96 @@ function resolveMuseMembersForTool(museRecipientsJson: string, ownerId: string):
   return members;
 }
 
+type ControllerSlot = 1 | 2;
+type ControllerTarget =
+  | { slot: ControllerSlot; kind: "muse"; recipient: string }
+  | { slot: ControllerSlot; kind: "openai"; agentId: string };
+
+function hasSecondaryController(
+  m: Pick<Manager, "secondary_openai_agent_id" | "secondary_controller_recipient">,
+): boolean {
+  return Boolean(m.secondary_openai_agent_id?.trim() || m.secondary_controller_recipient?.trim());
+}
+
+function getSlotTarget(tool: Obj, m: Manager, slot: ControllerSlot): ControllerTarget | null {
+  if (slot === 2) {
+    const secMuse = m.secondary_controller_recipient?.trim();
+    if (secMuse) return { slot: 2, kind: "muse", recipient: secMuse };
+    const secOpenai = m.secondary_openai_agent_id?.trim();
+    if (secOpenai) return { slot: 2, kind: "openai", agentId: secOpenai };
+    return null;
+  }
+  const priMuse = m.controller_recipient?.trim();
+  if (priMuse) return { slot: 1, kind: "muse", recipient: priMuse };
+  const priOpenai = typeof tool.openai_agent_id === "string" ? tool.openai_agent_id.trim() : "";
+  if (priOpenai) return { slot: 1, kind: "openai", agentId: priOpenai };
+  return null;
+}
+
 export function cinemaManagerInfo(projectId: string): Manager | undefined {
-  return db
+  const row = db
     .prepare(
       `SELECT m.*, c.project_id AS chat_project_id FROM relay_cinema_managers m
        JOIN relay_conversations c ON c.id = m.conversation_id AND c.owner_id = m.owner_id
        WHERE m.project_id = ?`,
     )
     .get(projectId) as Manager | undefined;
+  if (!row) return undefined;
+  const cf = parseProgress(row.progress_json).controllerFailover;
+  const activeSlot: ControllerSlot = hasSecondaryController(row) && cf?.activeSlot === 2 ? 2 : 1;
+  const secondaryTurnsRemaining = activeSlot === 2 ? (cf?.secondaryTurnsRemaining ?? 0) : 0;
+  return {
+    ...row,
+    active_controller_slot: activeSlot,
+    secondary_turns_remaining: secondaryTurnsRemaining,
+  };
+}
+
+function lookupMuseControllerLabel(
+  recipient: string,
+  ownerId: string,
+  fallbackName: string,
+): { agentRef: string; agentName: string } {
+  const muse = db
+    .prepare("SELECT name FROM relay_muses WHERE LOWER(recipient) = LOWER(?) AND owner_id = ?")
+    .get(recipient, ownerId) as { name: string } | undefined;
+  return { agentRef: recipient, agentName: muse?.name ?? fallbackName };
+}
+
+function lookupOpenAIControllerLabel(
+  agentId: string,
+  ownerId: string,
+  fallbackName: string,
+): { agentRef: string; agentName: string } {
+  const agent = db
+    .prepare("SELECT name, model FROM relay_agents_openai WHERE LOWER(id) = LOWER(?) AND owner_id = ? LIMIT 1")
+    .get(agentId, ownerId) as { name?: string | null; model?: string | null } | undefined;
+  const name =
+    (typeof agent?.name === "string" && agent.name.trim()) ||
+    (typeof agent?.model === "string" && agent.model.trim()) ||
+    fallbackName;
+  return { agentRef: agentId, agentName: name };
 }
 
 function resolveControllingAgent(
   projectId: string,
   ownerId: string,
+  slotOverride?: ControllerSlot,
 ): { agentRef: string | null; agentName: string } {
-  const controller = cinemaManagerInfo(projectId)?.controller_recipient;
+  const mgr = cinemaManagerInfo(projectId);
+  const slot: ControllerSlot = slotOverride ?? mgr?.active_controller_slot ?? 1;
+  if (slot === 2) {
+    if (mgr?.secondary_controller_recipient) {
+      return lookupMuseControllerLabel(mgr.secondary_controller_recipient, ownerId, "Agent 2");
+    }
+    const secOpenai = mgr?.secondary_openai_agent_id?.trim();
+    if (secOpenai) {
+      return lookupOpenAIControllerLabel(secOpenai, ownerId, "LLM 2");
+    }
+  }
+  const controller = mgr?.controller_recipient;
   if (controller) {
-    const muse = db
-      .prepare("SELECT name FROM relay_muses WHERE recipient = ? AND owner_id = ?")
-      .get(controller, ownerId) as { name: string } | undefined;
-    return { agentRef: controller, agentName: muse?.name ?? "Agent" };
+    return lookupMuseControllerLabel(controller, ownerId, "Agent");
   }
   const tool = db
     .prepare(
@@ -722,14 +822,7 @@ function resolveControllingAgent(
   const agentId =
     typeof tool?.openai_agent_id === "string" ? tool.openai_agent_id.trim() : "";
   if (!agentId) return { agentRef: null, agentName: "LLM" };
-  const agent = db
-    .prepare("SELECT name, model FROM relay_agents_openai WHERE id = ? AND owner_id = ? LIMIT 1")
-    .get(agentId, ownerId) as { name?: string | null; model?: string | null } | undefined;
-  const name =
-    (typeof agent?.name === "string" && agent.name.trim()) ||
-    (typeof agent?.model === "string" && agent.model.trim()) ||
-    "LLM";
-  return { agentRef: agentId, agentName: name };
+  return lookupOpenAIControllerLabel(agentId, ownerId, "LLM");
 }
 
 function log(
@@ -741,6 +834,7 @@ function log(
   agentRef?: string | null,
   exchangeId?: string,
   jobId?: string,
+  controllerSlot?: ControllerSlot,
 ): void {
   if (!projectExists(m.project_id)) return;
   let resolvedName: string;
@@ -752,7 +846,7 @@ function log(
     resolvedName = name.trim() || "Agent";
     resolvedRef = agentRef ?? null;
   } else {
-    const resolved = resolveControllingAgent(m.project_id, m.owner_id);
+    const resolved = resolveControllingAgent(m.project_id, m.owner_id, controllerSlot);
     resolvedName = resolved.agentName;
     resolvedRef = resolved.agentRef;
   }
@@ -785,6 +879,36 @@ function log(
       messageId, related_message_id: jobId, request, response: response ?? null,
     });
   }
+}
+
+/**
+ * Logs a production message into a CinemaFlow project's companion conversation
+ * (`relay_openai_messages` + `relay_verbose_details`), ensuring the companion
+ * conversation exists for manual-mode projects as well.
+ */
+export function logCinemaProjectMessage(opts: {
+  projectId: string;
+  ownerId: string;
+  content: string;
+  paths?: string[];
+  role?: "owner" | "agent";
+  name?: string;
+  agentRef?: string | null;
+  exchangeId?: string;
+  jobId?: string;
+}): void {
+  if (!projectExists(opts.projectId)) return;
+  const manager = ensureCinemaManagerConversation(opts.projectId, opts.ownerId, false);
+  log(
+    manager,
+    opts.content,
+    opts.paths ?? [],
+    opts.role ?? "owner",
+    opts.name,
+    opts.agentRef,
+    opts.exchangeId,
+    opts.jobId,
+  );
 }
 
 export function configureCinemaManager(projectId: string, ownerId: string, enabled: boolean): void {
@@ -1001,6 +1125,47 @@ class ControllerUpstreamError extends Error {
 
 const CONTROLLER_RETRY_DELAYS_MS = [1000, 2000, 4000];
 
+function claimControllerTurnSlot(
+  projectId: string,
+  epoch: number,
+): { slot: ControllerSlot; isRecoveryAttempt: boolean } {
+  let slot: ControllerSlot = 1;
+  let isRecoveryAttempt = false;
+  let shouldEmit = false;
+  let logMsg: string | null = null;
+
+  db.transaction(() => {
+    const current = cinemaManagerInfo(projectId);
+    if (current?.status !== "running" || parseProgress(current.progress_json).epoch !== epoch) {
+      throw new Error("production_stopped");
+    }
+    const progress = parseProgress(current.progress_json);
+    if (hasSecondaryController(current) && progress.controllerFailover?.activeSlot === 2) {
+      if (progress.controllerFailover.secondaryTurnsRemaining > 0) {
+        progress.controllerFailover.secondaryTurnsRemaining -= 1;
+        save(current, progress);
+        slot = 2;
+      } else {
+        progress.controllerFailover = { activeSlot: 1, secondaryTurnsRemaining: 0 };
+        save(current, progress);
+        slot = 1;
+        isRecoveryAttempt = true;
+        shouldEmit = true;
+        logMsg = "Đã hoàn tất 10 lượt điều phối trên Agent 2. Thử khôi phục lại Agent điều phối 1.";
+      }
+    } else {
+      slot = 1;
+    }
+  }).immediate();
+
+  if (logMsg) {
+    const fresh = cinemaManagerInfo(projectId);
+    if (fresh) log(fresh, logMsg, [], "agent", undefined, undefined, undefined, undefined, 1);
+  }
+  if (shouldEmit) relayEvents.emitToolProjectUpdated(projectId);
+  return { slot, isRecoveryAttempt };
+}
+
 async function ask(
   tool: Obj,
   m: Manager,
@@ -1010,7 +1175,9 @@ async function ask(
   signal?: AbortSignal,
 ): Promise<Obj> {
   const epoch = parseProgress(m.progress_json).epoch;
-  for (let attempt = 0; ; attempt++) {
+  let { slot, isRecoveryAttempt } = claimControllerTurnSlot(m.project_id, epoch);
+
+  for (let attempt = 0; ; ) {
     signal?.throwIfAborted();
     const current = cinemaManagerInfo(m.project_id);
     if (current?.status !== "running" || parseProgress(current.progress_json).epoch !== epoch) {
@@ -1018,7 +1185,37 @@ async function ask(
     }
 
     try {
-      return await askOnce(tool, current, directive, input, images, signal);
+      const result = await askOnce(tool, current, directive, input, images, signal, slot);
+      if (slot === 1 && isRecoveryAttempt) {
+        let shouldEmit = false;
+        let recoveredMgr: Manager | undefined;
+        db.transaction(() => {
+          const fresh = cinemaManagerInfo(m.project_id);
+          if (fresh?.status !== "running" || parseProgress(fresh.progress_json).epoch !== epoch) return;
+          const progress = parseProgress(fresh.progress_json);
+          if (progress.controllerFailover) {
+            delete progress.controllerFailover;
+            save(fresh, progress);
+            shouldEmit = true;
+          }
+          recoveredMgr = fresh;
+        }).immediate();
+        if (recoveredMgr) {
+          log(
+            recoveredMgr,
+            "Agent điều phối 1 đã hoạt động trở lại bình thường.",
+            [],
+            "agent",
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            1,
+          );
+        }
+        if (shouldEmit) relayEvents.emitToolProjectUpdated(m.project_id);
+      }
+      return result;
     } catch (error) {
       signal?.throwIfAborted();
       if (!(error instanceof ControllerUpstreamError)) throw error;
@@ -1026,15 +1223,91 @@ async function ask(
       if (fresh?.status !== "running" || parseProgress(fresh.progress_json).epoch !== epoch) throw error;
 
       const retryDelay = CONTROLLER_RETRY_DELAYS_MS[attempt];
-      if (retryDelay === undefined) {
-        db.transaction(() => {
-          failProduction(fresh, parseProgress(fresh.progress_json),
-            `LLM điều phối vẫn lỗi upstream sau ${CONTROLLER_RETRY_DELAYS_MS.length} lần thử lại (${error.code}).`);
-        }).immediate();
-        throw error;
+      if (retryDelay !== undefined) {
+        log(
+          fresh,
+          `${slot === 2 ? "Agent điều phối 2" : "LLM điều phối"} gặp lỗi upstream (${error.code}). Thử lại ${attempt + 1}/${CONTROLLER_RETRY_DELAYS_MS.length}.`,
+          [],
+          "agent",
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          slot,
+        );
+        attempt += 1;
+        await delay(retryDelay, undefined, { signal });
+        continue;
       }
-      log(fresh, `LLM điều phối gặp lỗi upstream (${error.code}). Thử lại ${attempt + 1}/${CONTROLLER_RETRY_DELAYS_MS.length}.`);
-      await delay(retryDelay, undefined, {signal});
+
+      if (slot === 1 && hasSecondaryController(fresh)) {
+        let shouldEmit = false;
+        let switchedToSlot2 = false;
+        db.transaction(() => {
+          const latest = cinemaManagerInfo(m.project_id);
+          if (latest?.status !== "running" || parseProgress(latest.progress_json).epoch !== epoch) {
+            throw new Error("production_stopped");
+          }
+          if (!hasSecondaryController(latest)) {
+            failProduction(
+              latest,
+              parseProgress(latest.progress_json),
+              `LLM điều phối vẫn lỗi upstream sau ${CONTROLLER_RETRY_DELAYS_MS.length} lần thử lại (${error.code}).`,
+            );
+            throw error;
+          }
+          const progress = parseProgress(latest.progress_json);
+          if (progress.controllerFailover?.activeSlot === 2) {
+            if (progress.controllerFailover.secondaryTurnsRemaining > 0) {
+              progress.controllerFailover.secondaryTurnsRemaining -= 1;
+            } else {
+              progress.controllerFailover = { activeSlot: 2, secondaryTurnsRemaining: 9 };
+            }
+            save(latest, progress);
+          } else {
+            progress.controllerFailover = { activeSlot: 2, secondaryTurnsRemaining: 9 };
+            save(latest, progress);
+            shouldEmit = true;
+            switchedToSlot2 = true;
+          }
+        }).immediate();
+
+        if (switchedToSlot2) {
+          const afterSwitch = cinemaManagerInfo(m.project_id);
+          if (afterSwitch) {
+            log(
+              afterSwitch,
+              isRecoveryAttempt
+                ? `Agent điều phối 1 vẫn lỗi upstream sau ${CONTROLLER_RETRY_DELAYS_MS.length} lần thử lại (${error.code}). Quay lại Agent điều phối 2 cho 10 lượt tiếp theo.`
+                : `Agent điều phối 1 lỗi upstream sau ${CONTROLLER_RETRY_DELAYS_MS.length} lần thử lại (${error.code}). Chuyển sang Agent điều phối 2 cho 10 lượt tiếp theo.`,
+              [],
+              "agent",
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              1,
+            );
+          }
+        }
+        if (shouldEmit) relayEvents.emitToolProjectUpdated(m.project_id);
+
+        slot = 2;
+        isRecoveryAttempt = false;
+        attempt = 0;
+        continue;
+      }
+
+      db.transaction(() => {
+        const latest = cinemaManagerInfo(m.project_id);
+        if (!latest || latest.status !== "running" || parseProgress(latest.progress_json).epoch !== epoch) return;
+        const reason =
+          slot === 2
+            ? `Agent điều phối 2 vẫn lỗi upstream sau ${CONTROLLER_RETRY_DELAYS_MS.length} lần thử lại (${error.code}).`
+            : `LLM điều phối vẫn lỗi upstream sau ${CONTROLLER_RETRY_DELAYS_MS.length} lần thử lại (${error.code}).`;
+        failProduction(latest, parseProgress(latest.progress_json), reason);
+      }).immediate();
+      throw error;
     }
   }
 }
@@ -1046,11 +1319,16 @@ async function askOnce(
   input: Obj,
   images: string[] = [],
   signal?: AbortSignal,
+  slot: ControllerSlot = 1,
 ): Promise<Obj> {
-  if (m.controller_recipient) {
-    return askRelayController(tool, m, directive, input, images, signal);
+  const target = getSlotTarget(tool, m, slot);
+  if (!target) {
+    throw new Error(slot === 2 ? "secondary_controller_not_configured" : "openai_agent_not_found");
   }
-  const { row } = await fetchOpenAIAgentById(tool.openai_agent_id, m.owner_id);
+  if (target.kind === "muse") {
+    return askRelayController(tool, m, directive, input, images, signal, target.recipient);
+  }
+  const { row } = await fetchOpenAIAgentById(target.agentId, m.owner_id);
   if (signal?.aborted || !projectExists(m.project_id)) throw new Error("project_deleted");
   if (!row) throw new Error("openai_agent_not_found");
   const wireApi = normalizeOpenAIWireApi(row.wire_api);
@@ -1103,13 +1381,13 @@ async function askOnce(
   const exchangeId = randomUUID();
   appendProductionVerbose(m.project_id, {
     ts: new Date().toISOString(), type: "manager_request", exchangeId,
-    conversationId: m.conversation_id, request: verboseRequest,
+    conversationId: m.conversation_id, controllerSlot: slot, request: verboseRequest,
   });
   const result = await fetchOpenAIChatStreamed(request);
   if (signal?.aborted || !projectExists(m.project_id)) throw new Error("project_deleted");
   appendProductionVerbose(m.project_id, {
     ts: new Date().toISOString(), type: "manager_exchange",
-    exchangeId, conversationId: m.conversation_id, request: verboseRequest, response: result,
+    exchangeId, conversationId: m.conversation_id, controllerSlot: slot, request: verboseRequest, response: result,
   });
   if (!result.ok) {
     if (result.error === "aborted") throw new Error(result.message);
@@ -1130,13 +1408,15 @@ export async function askRelayController(
   input: Obj,
   images: string[],
   signal?: AbortSignal,
+  recipientOverride?: string,
 ): Promise<Obj> {
   const { ac: abort, release: releaseProjectAc } = trackProjectController(
     m.project_id,
     signal,
   );
   try {
-    const controller = await resolveMuseModel(m.owner_id, m.controller_recipient!);
+    const targetRecipient = recipientOverride ?? m.controller_recipient!;
+    const controller = await resolveMuseModel(m.owner_id, targetRecipient);
     if (abort.signal.aborted || !projectExists(m.project_id)) throw new Error("project_deleted");
     if (!controller?.cap_chat) throw new Error("controller_unavailable");
     await requireProductionQuota(m.owner_id, controller, abort.signal);
@@ -3330,7 +3610,10 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
 
     const recipients = [...new Set((JSON.parse(initialTool.muse_recipients_json) as string[])
       .map(recipient => recipient.toLowerCase()))]
-      .filter(recipient => recipient !== m.controller_recipient?.toLowerCase());
+      .filter(recipient =>
+        recipient !== m.controller_recipient?.toLowerCase() &&
+        recipient !== m.secondary_controller_recipient?.toLowerCase()
+      );
     const muses = (
       await Promise.all(recipients.map((r) => resolveMuseModel(m.owner_id, r)))
     ).filter((x): x is MuseRow => x !== null);
@@ -4036,10 +4319,27 @@ export function stopCinemaManager(
   return { ok: true, manager: cinemaManagerInfo(projectId) };
 }
 
+function parseOptionalManagerUuid(
+  raw: unknown,
+  errorCode: string,
+): { ok: true; value: string | null } | { ok: false; status: number; error: string } {
+  if (raw === null) return { ok: true, value: null };
+  if (typeof raw !== "string") return { ok: false, status: 400, error: errorCode };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!/^[0-9a-f-]{36}$/i.test(trimmed)) return { ok: false, status: 400, error: errorCode };
+  return { ok: true, value: trimmed.toLowerCase() };
+}
+
 export async function startCinemaManager(
   projectId: string,
   ownerId: string,
-  options?: { timeoutSeconds?: unknown; controllerRecipient?: unknown },
+  options?: {
+    timeoutSeconds?: unknown;
+    controllerRecipient?: unknown;
+    secondaryOpenaiAgentId?: unknown;
+    secondaryControllerRecipient?: unknown;
+  },
 ): Promise<
   | { ok: true; manager: Manager | undefined }
   | { ok: false; status: number; error: string; message?: string }
@@ -4074,17 +4374,110 @@ export async function startCinemaManager(
     }
     controllerRecipient = typeof raw === "string" ? raw.toLowerCase() : null;
   }
+
+  let secondaryOpenaiAgentId = m.secondary_openai_agent_id ?? null;
+  let secondaryControllerRecipient = m.secondary_controller_recipient ?? null;
+  if (options?.secondaryOpenaiAgentId !== undefined) {
+    const parsed = parseOptionalManagerUuid(
+      options.secondaryOpenaiAgentId,
+      "invalid_secondary_openai_agent_id",
+    );
+    if (!parsed.ok) return parsed;
+    secondaryOpenaiAgentId = parsed.value;
+    if (secondaryOpenaiAgentId && options.secondaryControllerRecipient === undefined) {
+      secondaryControllerRecipient = null;
+    }
+  }
+  if (options?.secondaryControllerRecipient !== undefined) {
+    const parsed = parseOptionalManagerUuid(
+      options.secondaryControllerRecipient,
+      "invalid_secondary_controller_recipient",
+    );
+    if (!parsed.ok) return parsed;
+    secondaryControllerRecipient = parsed.value;
+    if (secondaryControllerRecipient && options.secondaryOpenaiAgentId === undefined) {
+      secondaryOpenaiAgentId = null;
+    }
+  }
+  if (secondaryOpenaiAgentId && secondaryControllerRecipient) {
+    return {
+      ok: false,
+      status: 400,
+      error: "multiple_secondary_controllers",
+      message: "At most one secondary controller may be configured",
+    };
+  }
+  if (
+    secondaryControllerRecipient &&
+    controllerRecipient &&
+    secondaryControllerRecipient === controllerRecipient
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      error: "duplicate_controller",
+      message: "Secondary controller cannot be the same as primary controller",
+    };
+  }
+  const primaryOpenaiAgentId =
+    typeof tool.openai_agent_id === "string" ? tool.openai_agent_id.trim().toLowerCase() : "";
+  if (
+    secondaryOpenaiAgentId &&
+    !controllerRecipient &&
+    primaryOpenaiAgentId &&
+    secondaryOpenaiAgentId === primaryOpenaiAgentId
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      error: "duplicate_controller",
+      message: "Secondary controller cannot be the same as primary controller",
+    };
+  }
+
+  if (secondaryOpenaiAgentId) {
+    const lookup = await fetchOpenAIAgentById(secondaryOpenaiAgentId, ownerId);
+    if (!projectExists(projectId)) return { ok: false, status: 404, error: "project_not_found" };
+    if (lookup.error) {
+      return { ok: false, status: 502, error: "db_lookup_failed", message: lookup.error };
+    }
+    if (!lookup.row) {
+      return { ok: false, status: 404, error: "openai_agent_not_found" };
+    }
+  }
+
+  const activeJobs = Object.values(parseProgress(m.progress_json).jobs);
+  const staff = JSON.parse(tool.muse_recipients_json) as string[];
   if (controllerRecipient) {
     const controller = await resolveMuseModel(ownerId, controllerRecipient);
     if (!projectExists(projectId)) return { ok: false, status: 404, error: "project_not_found" };
     if (!controller || controller.recipient !== controllerRecipient || !controller.cap_chat) {
       return { ok: false, status: 400, error: "controller_unavailable" };
     }
-    if (Object.values(parseProgress(m.progress_json).jobs).some((job) => job.recipient === controllerRecipient)) {
+    if (activeJobs.some((job) => job.recipient.toLowerCase() === controllerRecipient)) {
       return { ok: false, status: 409, error: "controller_has_active_production" };
     }
-    const staff = JSON.parse(tool.muse_recipients_json) as string[];
-    if (!staff.some((recipient) => recipient.toLowerCase() !== controllerRecipient)) {
+  }
+  if (secondaryControllerRecipient) {
+    const secController = await resolveMuseModel(ownerId, secondaryControllerRecipient);
+    if (!projectExists(projectId)) return { ok: false, status: 404, error: "project_not_found" };
+    if (
+      !secController ||
+      secController.recipient !== secondaryControllerRecipient ||
+      !secController.cap_chat
+    ) {
+      return { ok: false, status: 400, error: "secondary_controller_unavailable" };
+    }
+    if (activeJobs.some((job) => job.recipient.toLowerCase() === secondaryControllerRecipient)) {
+      return { ok: false, status: 409, error: "secondary_controller_has_active_production" };
+    }
+  }
+  if (controllerRecipient || secondaryControllerRecipient) {
+    const hasProductionStaff = staff.some((recipient) => {
+      const low = recipient.toLowerCase();
+      return low !== controllerRecipient && low !== secondaryControllerRecipient;
+    });
+    if (!hasProductionStaff) {
       return { ok: false, status: 400, error: "no_production_staff" };
     }
   }
@@ -4124,6 +4517,13 @@ export async function startCinemaManager(
     ).run(JSON.stringify(state), new Date().toISOString(), projectId, ownerId);
   }
   const progress = parseProgress(latestMgr.progress_json);
+  const controllerSettingsChanged =
+    (latestMgr.controller_recipient ?? null) !== controllerRecipient ||
+    (latestMgr.secondary_openai_agent_id ?? null) !== secondaryOpenaiAgentId ||
+    (latestMgr.secondary_controller_recipient ?? null) !== secondaryControllerRecipient;
+  if (latestMgr.status === "error" || controllerSettingsChanged) {
+    delete progress.controllerFailover;
+  }
   const resumeNowMs = Date.now();
   const resetTargetProgress = (
     key: string,
@@ -4185,14 +4585,29 @@ export async function startCinemaManager(
     null,
   );
   db.prepare(
-    "UPDATE relay_cinema_managers SET status = 'running', controller_recipient = ?, progress_json = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?",
-  ).run(controllerRecipient, JSON.stringify(progress), new Date().toISOString(), projectId, ownerId);
+    "UPDATE relay_cinema_managers SET status = 'running', controller_recipient = ?, secondary_openai_agent_id = ?, secondary_controller_recipient = ?, progress_json = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?",
+  ).run(
+    controllerRecipient,
+    secondaryOpenaiAgentId,
+    secondaryControllerRecipient,
+    JSON.stringify(progress),
+    new Date().toISOString(),
+    projectId,
+    ownerId,
+  );
   relayEvents.emitToolProjectUpdated(projectId);
   const resumeJobWaitTimeoutMs = getProjectJobWaitTimeoutMs(state);
   for (const job of Object.values(progress.jobs)) {
     armJobWaiter(projectId, job.id, resumeJobWaitTimeoutMs);
   }
-  void runCinemaManager({ ...latestMgr, controller_recipient: controllerRecipient, status: "running", progress_json: JSON.stringify(progress) });
+  void runCinemaManager({
+    ...latestMgr,
+    controller_recipient: controllerRecipient,
+    secondary_openai_agent_id: secondaryOpenaiAgentId,
+    secondary_controller_recipient: secondaryControllerRecipient,
+    status: "running",
+    progress_json: JSON.stringify(progress),
+  });
   return { ok: true, manager: cinemaManagerInfo(projectId) };
 }
 
@@ -4463,6 +4878,8 @@ export function mountCinemaManagers(app: Express): void {
         const result = await startCinemaManager(id, ownerId, {
           timeoutSeconds: req.body?.timeout_seconds,
           controllerRecipient: req.body?.controller_recipient,
+          secondaryOpenaiAgentId: req.body?.secondary_openai_agent_id,
+          secondaryControllerRecipient: req.body?.secondary_controller_recipient,
         });
         if (!result.ok) {
           res.status(result.status).json({ error: result.error, message: result.message });

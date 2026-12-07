@@ -379,7 +379,9 @@ export function ConversationRoom(props: {
   const usesSingleMuse =
     !conversation.group_id && museParticipants.length === 1;
   const usesOpenAI =
-    conversation.mode === "openai" || conversation.mode === "mixed";
+    conversation.mode === "openai" ||
+    conversation.mode === "mixed" ||
+    conversation.mode === "muse_group";
 
   const singleMuseRef = usesSingleMuse ? museParticipants[0]?.ref ?? "" : "";
   const singleMuseName =
@@ -779,8 +781,8 @@ export function ConversationRoom(props: {
       return appendOptimistic(list);
     }
 
-    // Pure Muse group mode
-    if (conversation.mode === "muse_group") {
+    // Pure Muse group mode (when no relay_openai_messages production logs exist)
+    if (conversation.mode === "muse_group" && openaiMsgs.length === 0) {
       const list: UnifiedItem[] = [];
       const hasMuseProcessingBubble = groupBubbles.some(
         (b) => b.kind === "muse" && b.state === "processing",
@@ -968,7 +970,10 @@ export function ConversationRoom(props: {
           id: `oai-owner-${m.id}`,
           sortMs: mMs,
           side: "owner",
-          who: conversation.mode === "mixed" ? m.agent_name : undefined,
+          who:
+            conversation.mode === "mixed" || conversation.mode === "muse_group"
+              ? m.agent_name
+              : undefined,
           dotColor: "var(--color-accent)",
           timeLabel: fmtTime(m.created_at, lang),
           timeTitle: fmtFullTime(m.created_at, lang),
@@ -1042,7 +1047,7 @@ export function ConversationRoom(props: {
       }
     }
 
-    if (conversation.mode === "mixed") {
+    if (conversation.mode === "mixed" || conversation.mode === "muse_group") {
       if (usesSingleMuse) {
         for (const it of museItems) {
           const createdMs = new Date(it.message.created_at).getTime();

@@ -264,6 +264,23 @@ export function PlayIcon({ size = 14, className, style }: IconProps) {
   );
 }
 
+export function StopIcon({ size = 14, className, style }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      stroke="none"
+      className={className}
+      style={style}
+      aria-hidden
+    >
+      <rect x="6" y="6" width="12" height="12" rx="2.5" />
+    </svg>
+  );
+}
+
 export function PrinterIcon({ size = 14, className, style }: IconProps) {
   return (
     <svg {...baseProps(size, className, style)}>

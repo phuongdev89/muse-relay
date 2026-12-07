@@ -216,19 +216,31 @@ export function cleanupMuseLocalData(ownerId: string, recipient: string): void {
         upd.run(JSON.stringify(filtered), nowIso, p.id, ownerId);
       }
     }
+    db.prepare(
+      "UPDATE relay_cinema_managers SET controller_recipient = NULL, updated_at = ? WHERE owner_id = ? AND LOWER(controller_recipient) = ?",
+    ).run(nowIso, ownerId, normRec);
+
+    db.prepare(
+      "UPDATE relay_cinema_managers SET secondary_controller_recipient = NULL, updated_at = ? WHERE owner_id = ? AND LOWER(secondary_controller_recipient) = ?",
+    ).run(nowIso, ownerId, normRec);
   });
   tx();
 }
 
 /**
- * Detaches local SQLite tool projects referencing a deleted OpenAI agent id.
+ * Detaches local SQLite tool projects and secondary controllers referencing a deleted OpenAI agent id.
  */
 export function cleanupOpenAIAgentLocalData(ownerId: string, agentId: string): void {
   const normId = agentId.trim().toLowerCase();
   const nowIso = new Date().toISOString();
-  db.prepare(
-    "UPDATE relay_tool_projects SET openai_agent_id = '', updated_at = ? WHERE owner_id = ? AND LOWER(openai_agent_id) = ?",
-  ).run(nowIso, ownerId, normId);
+  db.transaction(() => {
+    db.prepare(
+      "UPDATE relay_tool_projects SET openai_agent_id = '', updated_at = ? WHERE owner_id = ? AND LOWER(openai_agent_id) = ?",
+    ).run(nowIso, ownerId, normId);
+    db.prepare(
+      "UPDATE relay_cinema_managers SET secondary_openai_agent_id = NULL, updated_at = ? WHERE owner_id = ? AND LOWER(secondary_openai_agent_id) = ?",
+    ).run(nowIso, ownerId, normId);
+  })();
 }
 
 /**

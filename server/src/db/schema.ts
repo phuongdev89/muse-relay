@@ -127,6 +127,13 @@ export function initSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_relay_tool_projects_owner_tool
       ON relay_tool_projects(owner_id, tool_id, updated_at DESC);
 
+    CREATE TABLE IF NOT EXISTS relay_tool_media_objectives (
+      project_id TEXT NOT NULL REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
+      media_key TEXT NOT NULL,
+      description TEXT NOT NULL,
+      PRIMARY KEY (project_id, media_key)
+    );
+
     CREATE TABLE IF NOT EXISTS relay_cinema_managers (
       project_id TEXT PRIMARY KEY REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
       owner_id TEXT NOT NULL,
@@ -536,6 +543,8 @@ export function initSchema(db: Database.Database): void {
 
   ensureColumn(db, "relay_tool_projects", "state_revision", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "relay_cinema_managers", "controller_recipient", "TEXT");
+  ensureColumn(db, "relay_cinema_managers", "secondary_openai_agent_id", "TEXT");
+  ensureColumn(db, "relay_cinema_managers", "secondary_controller_recipient", "TEXT");
   ensureColumn(
     db,
     "relay_agents_openai",

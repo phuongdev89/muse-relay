@@ -302,6 +302,18 @@ function buildMockCinemaFlowProject(): ToolProject {
     name: "CinemaFlow QA Demo",
     description: "Mock 3-scene workflow for visual node-height and edge QA",
     openai_agent_id: mockOpenAIAgents[0].id,
+    manager: {
+      enabled: 1,
+      status: "idle",
+      conversation_id: "conv-cf-mock-1",
+      group_id: "grp-cf-mock-1",
+      chat_project_id: "prj-cf-mock-1",
+      controller_recipient: null,
+      secondary_openai_agent_id: null,
+      secondary_controller_recipient: null,
+      active_controller_slot: 1,
+      secondary_turns_remaining: 0,
+    },
     muse_recipients: mockMuses.map((m) => m.recipient),
     status: "active",
     state,
@@ -793,6 +805,12 @@ export function installMockHarness(): void {
         } catch {
           // ignore
         }
+        const prodSettings =
+          body.production_settings &&
+          typeof body.production_settings === "object" &&
+          !Array.isArray(body.production_settings)
+            ? (body.production_settings as Record<string, unknown>)
+            : null;
         const created: ToolProject = {
           id: `cf-${mockHex(4)}`,
           tool_id: typeof body.tool_id === "string" ? body.tool_id : "cinemaflow",
@@ -802,11 +820,30 @@ export function installMockHarness(): void {
             typeof body.openai_agent_id === "string"
               ? body.openai_agent_id
               : mockOpenAIAgents[0].id,
+          manager: {
+            enabled: body.llm_managed ? 1 : 0,
+            status: "idle",
+            conversation_id: `conv-${mockHex(4)}`,
+            group_id: `grp-${mockHex(4)}`,
+            chat_project_id: `prj-${mockHex(4)}`,
+            controller_recipient:
+              typeof body.controller_recipient === "string" ? body.controller_recipient : null,
+            secondary_openai_agent_id:
+              typeof body.secondary_openai_agent_id === "string"
+                ? body.secondary_openai_agent_id
+                : null,
+            secondary_controller_recipient:
+              typeof body.secondary_controller_recipient === "string"
+                ? body.secondary_controller_recipient
+                : null,
+            active_controller_slot: 1,
+            secondary_turns_remaining: 0,
+          },
           muse_recipients: Array.isArray(body.muse_recipients)
             ? (body.muse_recipients as string[])
             : mockMuses.map((m) => m.recipient),
           status: body.status === "done" ? "done" : "active",
-          state: null,
+          state: prodSettings,
           state_revision: 0,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
@@ -832,29 +869,80 @@ export function installMockHarness(): void {
         } catch {
           // ignore
         }
-        mockToolProjects = mockToolProjects.map((p) =>
-          p.id === projId
-            ? {
-                ...p,
-                ...(typeof body.name === "string" ? { name: body.name } : {}),
-                ...(typeof body.description === "string" ? { description: body.description } : {}),
-                ...(typeof body.openai_agent_id === "string"
-                  ? { openai_agent_id: body.openai_agent_id }
-                  : {}),
-                ...(Array.isArray(body.muse_recipients)
-                  ? { muse_recipients: body.muse_recipients as string[] }
-                  : {}),
-                ...(body.status === "active" || body.status === "done"
-                  ? { status: body.status }
-                  : {}),
-                ...(body.state !== undefined
-                  ? { state: body.state as ToolProject["state"] }
-                  : {}),
-                state_revision: (p.state_revision ?? 0) + 1,
-                updated_at: new Date().toISOString(),
-              }
-            : p,
-        );
+        mockToolProjects = mockToolProjects.map((p) => {
+          if (p.id !== projId) return p;
+          const prodSettings =
+            body.production_settings &&
+            typeof body.production_settings === "object" &&
+            !Array.isArray(body.production_settings)
+              ? (body.production_settings as Record<string, unknown>)
+              : null;
+          const baseState =
+            body.state !== undefined
+              ? (body.state as Record<string, unknown> | null)
+              : (p.state as Record<string, unknown> | null);
+          const nextState = prodSettings
+            ? { ...(baseState ?? {}), ...prodSettings }
+            : baseState;
+          const hasManagerPatch =
+            body.llm_managed !== undefined ||
+            body.controller_recipient !== undefined ||
+            body.secondary_openai_agent_id !== undefined ||
+            body.secondary_controller_recipient !== undefined;
+          return {
+            ...p,
+            ...(typeof body.name === "string" ? { name: body.name } : {}),
+            ...(typeof body.description === "string" ? { description: body.description } : {}),
+            ...(typeof body.openai_agent_id === "string"
+              ? { openai_agent_id: body.openai_agent_id }
+              : {}),
+            ...(Array.isArray(body.muse_recipients)
+              ? { muse_recipients: body.muse_recipients as string[] }
+              : {}),
+            ...(body.status === "active" || body.status === "done"
+              ? { status: body.status }
+              : {}),
+            ...(body.state !== undefined || prodSettings ? { state: nextState } : {}),
+            ...(hasManagerPatch
+              ? {
+                  manager: {
+                    enabled:
+                      body.llm_managed !== undefined
+                        ? body.llm_managed
+                          ? 1
+                          : 0
+                        : (p.manager?.enabled ?? 0),
+                    status: p.manager?.status ?? "idle",
+                    conversation_id: p.manager?.conversation_id ?? `conv-${mockHex(4)}`,
+                    group_id: p.manager?.group_id ?? `grp-${mockHex(4)}`,
+                    chat_project_id: p.manager?.chat_project_id ?? `prj-${mockHex(4)}`,
+                    controller_recipient:
+                      body.controller_recipient !== undefined
+                        ? typeof body.controller_recipient === "string"
+                          ? body.controller_recipient
+                          : null
+                        : (p.manager?.controller_recipient ?? null),
+                    secondary_openai_agent_id:
+                      body.secondary_openai_agent_id !== undefined
+                        ? typeof body.secondary_openai_agent_id === "string"
+                          ? body.secondary_openai_agent_id
+                          : null
+                        : (p.manager?.secondary_openai_agent_id ?? null),
+                    secondary_controller_recipient:
+                      body.secondary_controller_recipient !== undefined
+                        ? typeof body.secondary_controller_recipient === "string"
+                          ? body.secondary_controller_recipient
+                          : null
+                        : (p.manager?.secondary_controller_recipient ?? null),
+                    active_controller_slot: p.manager?.active_controller_slot ?? 1,
+                    secondary_turns_remaining: p.manager?.secondary_turns_remaining ?? 0,
+                  },
+                }
+              : {}),
+            state_revision: (p.state_revision ?? 0) + 1,
+            updated_at: new Date().toISOString(),
+          };
+        });
         const updated = mockToolProjects.find((p) => p.id === projId);
         return updated ? respond({ project: updated }) : respond({ error: "not_found" }, 404);
       }
@@ -862,6 +950,51 @@ export function installMockHarness(): void {
         mockToolProjects = mockToolProjects.filter((p) => p.id !== projId);
         return respond({ ok: true });
       }
+    }
+
+    const toolManagerMatch = path.match(/^\/api\/tools\/projects\/([^/]+)\/manager$/);
+    if (toolManagerMatch && method === "POST") {
+      const projId = decodeURIComponent(toolManagerMatch[1]);
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      } catch {
+        // ignore
+      }
+      const found = mockToolProjects.find((p) => p.id === projId);
+      if (!found) return respond({ error: "not_found" }, 404);
+      const action = body.action === "stop" ? "stop" : "start";
+      const nextManager = {
+        enabled: found.manager?.enabled ?? 1,
+        status: action === "start" ? "running" : "paused",
+        conversation_id: found.manager?.conversation_id ?? `conv-${mockHex(4)}`,
+        group_id: found.manager?.group_id ?? `grp-${mockHex(4)}`,
+        chat_project_id: found.manager?.chat_project_id ?? `prj-${mockHex(4)}`,
+        controller_recipient:
+          body.controller_recipient !== undefined
+            ? typeof body.controller_recipient === "string"
+              ? body.controller_recipient
+              : null
+            : (found.manager?.controller_recipient ?? null),
+        secondary_openai_agent_id:
+          body.secondary_openai_agent_id !== undefined
+            ? typeof body.secondary_openai_agent_id === "string"
+              ? body.secondary_openai_agent_id
+              : null
+            : (found.manager?.secondary_openai_agent_id ?? null),
+        secondary_controller_recipient:
+          body.secondary_controller_recipient !== undefined
+            ? typeof body.secondary_controller_recipient === "string"
+              ? body.secondary_controller_recipient
+              : null
+            : (found.manager?.secondary_controller_recipient ?? null),
+        active_controller_slot: (found.manager?.active_controller_slot ?? 1) as 1 | 2,
+        secondary_turns_remaining: found.manager?.secondary_turns_remaining ?? 0,
+      };
+      mockToolProjects = mockToolProjects.map((p) =>
+        p.id === projId ? { ...p, manager: nextManager, updated_at: new Date().toISOString() } : p,
+      );
+      return respond({ manager: nextManager });
     }
 
     const toolJobsMatch = path.match(/^\/api\/tools\/projects\/([^/]+)\/jobs$/);

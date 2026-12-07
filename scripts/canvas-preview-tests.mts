@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {canvasPreviewImages,candidateIndexAfterDeletion,previewImageGallery,canvasFrameCandidatePreviews,canvasAssetCandidatePreviews} from '../dashboard/src/components/studio/canvasPreview.js';
+import {canvasPreviewImages,candidateIndexAfterDeletion,previewImageGallery,canvasFrameCandidatePreviews,canvasAssetCandidatePreviews,canvasPreviewObjective} from '../dashboard/src/components/studio/canvasPreview.js';
 const image=(file_path:string)=>({id:file_path,file_path});
 const remaining=[image('before'),image('after'),image('last')] as any[];
 assert.equal(candidateIndexAfterDeletion(remaining,1),1,'deleting the middle opens the following image');
@@ -42,6 +42,25 @@ assert.equal(assets[0]!.candidateIndex,1);
 const current={file_path:'standalone',type:'image' as const,title:'Standalone'};
 assert.equal(previewImageGallery([],current).items.length,1);
 assert.equal(previewImageGallery(items,current).items.length,items.length+1);
+const objectiveScenes = [{
+  ...scenes[0],
+  plan: {id: "S01", videoPrompt: "Original video"},
+  startFrame: {...scenes[0].startFrame, prompt: "  Show the empty room  "},
+  endFrame: {...scenes[0].endFrame, prompt: "Show the furnished room"},
+  video: {customVideoPrompt: "Follow the character across the room"},
+}, {
+  ...scenes[1],
+  startFrame: {...scenes[1].startFrame, prompt: "Show the outside"},
+}];
+const candidate = candidates[0]!;
+const startObjective = canvasPreviewObjective(candidate, objectiveScenes);
+assert.equal(startObjective.prompt, "Show the empty room");
+assert.equal(canvasPreviewObjective({...candidate, nodeKey: "start_1"}, objectiveScenes.toReversed()).mediaKey, startObjective.mediaKey);
+assert.equal(canvasPreviewObjective({...candidate, file_path: "another-candidate"}, objectiveScenes).mediaKey, startObjective.mediaKey);
+assert.notEqual(canvasPreviewObjective({...candidate, nodeKey: "end_0"}, objectiveScenes).mediaKey, startObjective.mediaKey);
+assert.equal(canvasPreviewObjective({file_path: "clip", type: "video", title: "Video", nodeKey: "video_0"}, objectiveScenes).prompt, "Follow the character across the room");
+assert.equal(canvasPreviewObjective(assets[0]!, objectiveScenes, [{id: "asset", prompt: "Show the prop"} as any]).prompt, "Show the prop");
+assert.equal(canvasPreviewObjective(items[0]!, objectiveScenes).prompt, "");
 const dir=await mkdtemp(path.join(tmpdir(),'canvas-duration-'));
 process.env.RELAY_DB_PATH=path.join(dir,'test.db');
 try{

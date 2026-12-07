@@ -1,9 +1,14 @@
-import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { deleteToolProject, getToolProject, listToolProjects } from "../../lib/api";
+import {
+  controlCinemaManager,
+  deleteToolProject,
+  getToolProject,
+  listToolProjects,
+} from "../../lib/api";
 import { fmtRelativeAge, fmtTime } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
 import { findStudioTool, studioToolDescription } from "../../lib/studioTools";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import type {
   CinemaFlowProjectState,
   Muse,
@@ -19,16 +24,21 @@ import {
   PlayIcon,
   PlusIcon,
   RefreshIcon,
+  SearchIcon,
+  StopIcon,
   TrashIcon,
   WandIcon,
+  XIcon,
 } from "../common/Icons";
+import { NavigationLink } from "../common/NavigationLink";
 import { ErrorMsg, Modal, toast } from "../common/ui";
 import { ToolProjectModal } from "../modals/ToolProjectModal";
 import { ProjectDoneButton } from "../studio/ProjectDoneButton";
 import { CinemaFlowCanvas } from "./CinemaFlowCanvas";
 import { CinemaFlowLlmCanvas } from "./CinemaFlowLlmCanvas";
-import { NavigationLink } from "../common/NavigationLink";
 import "./StudioView.css";
+
+type DashboardFilter = "all" | "running" | "active" | "done";
 
 function extractProjectSummary(project: ToolProject): {
   topic: string;
@@ -54,6 +64,31 @@ function extractProjectSummary(project: ToolProject): {
     (typeof st.topicInput === "string" && st.topicInput.trim()) ||
     fallbackTopic;
   return { topic, sceneCount: scenesLen };
+}
+
+type ManagerTone = "running" | "paused" | "error" | "ready" | "done" | "manual";
+
+function resolveManagerStatus(
+  proj: ToolProject,
+  t: ReturnType<typeof useLang>["t"],
+): { label: string; tone: ManagerTone } {
+  if (!proj.manager?.enabled) {
+    return { label: t("studio.statusManual"), tone: "manual" };
+  }
+  const st = (proj.manager.status || "").toLowerCase();
+  if (st === "running") {
+    return { label: t("studio.statusRunning"), tone: "running" };
+  }
+  if (st === "error" || st === "failed" || st === "stopped_error") {
+    return { label: t("studio.statusError"), tone: "error" };
+  }
+  if (st === "paused" || st === "stopped") {
+    return { label: t("studio.statusPaused"), tone: "paused" };
+  }
+  if (st === "completed" || st === "done") {
+    return { label: t("studio.doneBadge"), tone: "done" };
+  }
+  return { label: t("studio.statusReady"), tone: "ready" };
 }
 
 export function StudioView(props: {
@@ -90,6 +125,10 @@ export function StudioView(props: {
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [deepLinkLoading, setDeepLinkLoading] = useState<boolean>(() => Boolean(projectId));
   const [failedDeepLinkId, setFailedDeepLinkId] = useState<string | null>(null);
+  const [busyProjectIds, setBusyProjectIds] = useState<Set<string>>(() => new Set());
+
+  const [filter, setFilter] = useState<DashboardFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
 
   const activeProjectRef = useRef<ToolProject | null>(activeProject);
   activeProjectRef.current = activeProject;
@@ -98,6 +137,7 @@ export function StudioView(props: {
   const openRequestIdRef = useRef<string | null>(null);
   const onSelectProjectRef = useRef(onSelectProject);
   onSelectProjectRef.current = onSelectProject;
+  const suppressNextConversationRefreshRef = useRef(false);
 
   const [modalState, setModalState] = useState<{
     open: boolean;
@@ -108,7 +148,7 @@ export function StudioView(props: {
   const [deleteError, setDeleteError] = useState("");
 
   const museMap = useMemo(
-    () => new Map(muses.map((m) => [m.recipient, m])),
+    () => new Map(muses.map((m) => [m.recipient.toLowerCase(), m])),
     [muses],
   );
   const openaiMap = useMemo(
@@ -116,22 +156,25 @@ export function StudioView(props: {
     [openaiAgents],
   );
 
-  const loadProjects = useCallback(async () => {
-    setLoading(true);
-    const res = await listToolProjects(tool.id);
-    setLoading(false);
-    if (res.error) {
-      setError(res.error);
-      return;
-    }
-    setError("");
-    const sorted = [...res.projects].sort(
-      (a, b) =>
-        Date.parse(b.updated_at || b.created_at) -
-        Date.parse(a.updated_at || a.created_at),
-    );
-    setProjects(sorted);
-  }, [tool.id]);
+  const loadProjects = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      const res = await listToolProjects(tool.id);
+      if (!silent) setLoading(false);
+      if (res.error) {
+        if (!silent) setError(res.error);
+        return;
+      }
+      setError("");
+      const sorted = [...res.projects].sort(
+        (a, b) =>
+          Date.parse(b.updated_at || b.created_at) -
+          Date.parse(a.updated_at || a.created_at),
+      );
+      setProjects(sorted);
+    },
+    [tool.id],
+  );
 
   useEffect(() => {
     void loadProjects();
@@ -170,6 +213,38 @@ export function StudioView(props: {
     };
   }, [projectId]);
 
+  const canRenderActiveCanvas = Boolean(
+    activeProject && (!projectId || activeProject.id === projectId),
+  );
+
+  const hasRunningProject = useMemo(
+    () => projects.some((p) => p.manager?.status === "running"),
+    [projects],
+  );
+
+  // Auto-refresh dashboard while any project is running
+  useEffect(() => {
+    if (canRenderActiveCanvas || !hasRunningProject) return;
+    const timer = window.setInterval(() => {
+      void loadProjects(true);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [canRenderActiveCanvas, hasRunningProject, loadProjects]);
+
+  // Refresh dashboard when conversation/manager state updates elsewhere
+  useEffect(() => {
+    if (canRenderActiveCanvas) return;
+    const onUpdated = () => {
+      if (suppressNextConversationRefreshRef.current) {
+        suppressNextConversationRefreshRef.current = false;
+        return;
+      }
+      void loadProjects(true);
+    };
+    window.addEventListener("cinemaflow:conversation-updated", onUpdated);
+    return () => window.removeEventListener("cinemaflow:conversation-updated", onUpdated);
+  }, [canRenderActiveCanvas, loadProjects]);
+
   async function handleOpenProject(proj: ToolProject) {
     openRequestIdRef.current = proj.id;
     setOpeningId(proj.id);
@@ -186,6 +261,54 @@ export function StudioView(props: {
     onSelectProjectRef.current?.(res.project.id);
   }
 
+  async function handleToggleManager(proj: ToolProject) {
+    if (busyProjectIds.has(proj.id)) return;
+    const isRunning = proj.manager?.status === "running";
+    const action = isRunning ? "stop" : "start";
+
+    setBusyProjectIds((cur) => {
+      const next = new Set(cur);
+      next.add(proj.id);
+      return next;
+    });
+
+    try {
+      const res = await controlCinemaManager(proj.id, action);
+      if (res.error) {
+        toast(res.error);
+        return;
+      }
+      setProjects((cur) =>
+        cur.map((p) => {
+          if (p.id !== proj.id) return p;
+          const fallbackManager = p.manager
+            ? {
+                ...p.manager,
+                status: action === "start" ? "running" : "paused",
+              }
+            : undefined;
+          return {
+            ...p,
+            manager: res.manager ?? fallbackManager,
+          };
+        }),
+      );
+      toast(
+        action === "start"
+          ? t("studio.managerStartedToast", { name: proj.name })
+          : t("studio.managerStoppedToast", { name: proj.name }),
+      );
+      suppressNextConversationRefreshRef.current = true;
+      window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
+    } finally {
+      setBusyProjectIds((cur) => {
+        const next = new Set(cur);
+        next.delete(proj.id);
+        return next;
+      });
+    }
+  }
+
   function applyUpdatedProject(updated: ToolProject) {
     setProjects((cur) => cur.map((p) => (p.id === updated.id ? updated : p)));
     if (activeProjectRef.current?.id === updated.id) {
@@ -199,7 +322,7 @@ export function StudioView(props: {
       const rest = cur.filter((p) => p.id !== saved.id);
       return [saved, ...rest];
     });
-    if (activeProject?.id === saved.id || isNew) {
+    if (activeProjectRef.current?.id === saved.id || isNew) {
       activeProjectRef.current = saved;
       setActiveProject(saved);
     }
@@ -231,6 +354,34 @@ export function StudioView(props: {
     toast(t("studio.deletedToast", { name: removed.name }));
   }
 
+  const stats = useMemo(() => {
+    let running = 0;
+    let active = 0;
+    let done = 0;
+    for (const p of projects) {
+      if (p.manager?.status === "running") running++;
+      if (p.status === "done") done++;
+      else active++;
+    }
+    return { total: projects.length, running, active, done };
+  }, [projects]);
+
+  const filteredProjects = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return projects.filter((p) => {
+      if (filter === "running" && p.manager?.status !== "running") return false;
+      if (filter === "active" && p.status === "done") return false;
+      if (filter === "done" && p.status !== "done") return false;
+      if (!q) return true;
+      const summary = extractProjectSummary(p);
+      return (
+        p.name.toLowerCase().includes(q) ||
+        (p.description || "").toLowerCase().includes(q) ||
+        summary.topic.toLowerCase().includes(q)
+      );
+    });
+  }, [projects, filter, searchQuery]);
+
   const modalNode = modalState.open ? (
     <ToolProjectModal
       toolId={tool.id}
@@ -243,10 +394,6 @@ export function StudioView(props: {
       onOpenAgentsTab={onOpenAgentsTab}
     />
   ) : null;
-
-  const canRenderActiveCanvas = Boolean(
-    activeProject && (!projectId || activeProject.id === projectId),
-  );
 
   if (
     !canRenderActiveCanvas &&
@@ -341,12 +488,101 @@ export function StudioView(props: {
         </div>
       </header>
 
-      {((openaiAgents.length === 0 && !muses.some((muse) => muse.cap_chat)) || muses.length === 0) && (
+      {projects.length > 0 && (
+        <div className="studio-command-bar">
+          <div className="studio-stats-strip" role="group" aria-label={tool.name}>
+            <button
+              type="button"
+              className={`studio-stat-pill${filter === "all" ? " is-selected" : ""}`}
+              onClick={() => setFilter("all")}
+            >
+              <span className="studio-stat-label">{t("studio.statTotal")}</span>
+              <strong className="studio-stat-value">{stats.total}</strong>
+            </button>
+            <button
+              type="button"
+              className={`studio-stat-pill tone-running${stats.running > 0 ? " has-live" : ""}${filter === "running" ? " is-selected" : ""}`}
+              onClick={() => setFilter("running")}
+            >
+              <span className="studio-live-dot" aria-hidden="true" />
+              <span className="studio-stat-label">{t("studio.statRunning")}</span>
+              <strong className="studio-stat-value">{stats.running}</strong>
+            </button>
+            <button
+              type="button"
+              className={`studio-stat-pill tone-active${filter === "active" ? " is-selected" : ""}`}
+              onClick={() => setFilter("active")}
+            >
+              <span className="studio-stat-label">{t("studio.statActive")}</span>
+              <strong className="studio-stat-value">{stats.active}</strong>
+            </button>
+            <button
+              type="button"
+              className={`studio-stat-pill tone-done${filter === "done" ? " is-selected" : ""}`}
+              onClick={() => setFilter("done")}
+            >
+              <span className="studio-stat-label">{t("studio.statDone")}</span>
+              <strong className="studio-stat-value">{stats.done}</strong>
+            </button>
+          </div>
+
+          <div className="studio-toolbar-controls">
+            <div className="filter-pills" role="tablist" aria-label={t("studio.filterAll")}>
+              {(
+                [
+                  ["all", t("studio.filterAll")],
+                  ["running", t("studio.filterRunning")],
+                  ["active", t("studio.filterActive")],
+                  ["done", t("studio.filterDone")],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === key}
+                  className={`filter-pill${filter === key ? " on" : ""}`}
+                  onClick={() => setFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="studio-search-wrap">
+              <SearchIcon size={14} className="studio-search-icon" />
+              <input
+                type="search"
+                className="studio-search-input"
+                value={searchQuery}
+                placeholder={t("studio.searchPlaceholder")}
+                aria-label={t("studio.searchPlaceholder")}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="studio-search-clear"
+                  aria-label={t("studio.clearFilters")}
+                  onClick={() => setSearchQuery("")}
+                >
+                  <XIcon size={12} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {((openaiAgents.length === 0 && !muses.some((muse) => muse.cap_chat)) ||
+        muses.length === 0) && (
         <div className="studio-callout-warn">
           <span>{t("studio.needAgentsNotice")}</span>
-          {onOpenAgentsTab && <button type="button" className="btn-ghost btn-sm" onClick={onOpenAgentsTab}>
-            {t("studio.openAgentsTab")}
-          </button>}
+          {onOpenAgentsTab && (
+            <button type="button" className="btn-ghost btn-sm" onClick={onOpenAgentsTab}>
+              {t("studio.openAgentsTab")}
+            </button>
+          )}
         </div>
       )}
 
@@ -384,18 +620,95 @@ export function StudioView(props: {
               <span>{t("studio.newProject")}</span>
             </button>
           </div>
+        ) : filteredProjects.length === 0 ? (
+          <div className="ov-empty-card studio-empty-card">
+            <div className="studio-empty-icon">
+              <SearchIcon size={22} />
+            </div>
+            <h3>{t("studio.emptyFilteredTitle")}</h3>
+            <p>{t("studio.emptyFilteredBody")}</p>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => {
+                setFilter("all");
+                setSearchQuery("");
+              }}
+            >
+              {t("studio.clearFilters")}
+            </button>
+          </div>
         ) : (
           <div className="studio-project-grid">
-            {projects.map((proj) => {
+            {filteredProjects.map((proj) => {
               const summary = extractProjectSummary(proj);
               const oai = openaiMap.get(proj.openai_agent_id);
               const stamp = proj.updated_at || proj.created_at;
               const isDone = proj.status === "done";
+              const managerEnabled = Boolean(proj.manager?.enabled);
+              const managerStatus = resolveManagerStatus(proj, t);
+              const isRunning = proj.manager?.status === "running";
+              const isBusy = busyProjectIds.has(proj.id);
+              const startDisabled = !isRunning && summary.sceneCount === 0;
+
+              const primaryControllerMuse = proj.manager?.controller_recipient
+                ? museMap.get(proj.manager.controller_recipient.toLowerCase())
+                : undefined;
+              const primaryLabel = proj.manager?.controller_recipient
+                ? primaryControllerMuse?.name ?? t("studio.missingAgent")
+                : oai
+                  ? `${oai.name} · ${oai.model}`
+                  : t("studio.missingAgent");
+
+              const secMuseRec = proj.manager?.secondary_controller_recipient;
+              const secOpenaiId = proj.manager?.secondary_openai_agent_id;
+              const secMuse = secMuseRec
+                ? museMap.get(secMuseRec.toLowerCase())
+                : undefined;
+              const secOpenai = secOpenaiId ? openaiMap.get(secOpenaiId) : undefined;
+              const hasSecondary = Boolean(secMuseRec || secOpenaiId);
+              const secondaryLabel = secMuseRec
+                ? secMuse?.name ?? secMuseRec.slice(0, 8)
+                : secOpenai
+                  ? `${secOpenai.name} · ${secOpenai.model}`
+                  : secOpenaiId
+                    ? t("studio.missingAgent")
+                    : null;
+
+              const failoverSlot2Active = proj.manager?.active_controller_slot === 2;
+              const turnsRemaining = proj.manager?.secondary_turns_remaining ?? 0;
+
+              const workerRecipients = proj.muse_recipients.filter((rec) => {
+                const lower = rec.toLowerCase();
+                if (
+                  proj.manager?.controller_recipient &&
+                  lower === proj.manager.controller_recipient.toLowerCase()
+                ) {
+                  return false;
+                }
+                if (secMuseRec && lower === secMuseRec.toLowerCase()) {
+                  return false;
+                }
+                return true;
+              });
+
+              const cardStateClass = isDone
+                ? "is-done"
+                : managerStatus.tone === "running"
+                  ? "is-running"
+                  : managerStatus.tone === "error"
+                    ? "is-error"
+                    : managerStatus.tone === "paused"
+                      ? "is-paused"
+                      : "";
+
               return (
                 <article
                   key={proj.id}
-                  className={`studio-project-card${isDone ? " is-done" : ""}`}
+                  className={`studio-project-card${cardStateClass ? ` ${cardStateClass}` : ""}`}
                 >
+                  <div className="studio-card-accent" aria-hidden="true" />
+
                   <div className="studio-project-card-head">
                     <div className="studio-project-titles">
                       <h3>{proj.name}</h3>
@@ -404,14 +717,20 @@ export function StudioView(props: {
                       )}
                     </div>
                     <div className="studio-project-badges">
+                      <span className={`studio-status-badge tone-${managerStatus.tone}`}>
+                        {managerStatus.tone === "running" && (
+                          <span className="studio-live-dot" aria-hidden="true" />
+                        )}
+                        <span>{managerStatus.label}</span>
+                      </span>
                       {isDone && (
                         <span className="studio-done-badge">
-                          <CheckIcon size={12} />
+                          <CheckIcon size={11} />
                           <span>{t("studio.doneBadge")}</span>
                         </span>
                       )}
                       <span className="studio-scene-badge">
-                        <LayersIcon size={12} />
+                        <LayersIcon size={11} />
                         <span>
                           {summary.sceneCount > 0
                             ? t("studio.scenesBadge", { count: summary.sceneCount })
@@ -423,42 +742,71 @@ export function StudioView(props: {
 
                   {summary.topic && (
                     <div className="studio-project-topic" title={summary.topic}>
-                      {summary.topic}
+                      <span className="studio-topic-mark" aria-hidden="true" />
+                      <span className="studio-topic-text">{summary.topic}</span>
                     </div>
                   )}
 
-                  <div className="studio-project-agents">
-                    <span className="studio-agent-pill openai">
-                      <BotIcon size={12} />
-                      <span>
-                        {proj.manager?.controller_recipient
-                          ? museMap.get(proj.manager.controller_recipient)?.name ?? t("studio.missingAgent")
-                          : oai ? `${oai.name} · ${oai.model}` : t("studio.missingAgent")}
+                  <div className="studio-project-fleet">
+                    <div className="studio-project-controllers">
+                      <span
+                        className={`studio-agent-pill openai${
+                          proj.manager?.active_controller_slot === 1 && isRunning
+                            ? " is-active-slot"
+                            : ""
+                        }`}
+                      >
+                        <BotIcon size={12} />
+                        <span>{primaryLabel}</span>
                       </span>
-                    </span>
 
-                    {proj.muse_recipients.filter((rec) =>
-                      rec.toLowerCase() !== proj.manager?.controller_recipient?.toLowerCase(),
-                    ).map((rec) => {
-                      const m = museMap.get(rec);
-                      return (
-                        <span key={rec} className="studio-agent-pill muse">
-                          <span className="studio-muse-nm">
-                            {m ? m.name : rec.slice(0, 8)}
+                      {hasSecondary && secondaryLabel && (
+                        <span
+                          className={`studio-agent-pill secondary${
+                            failoverSlot2Active ? " is-failover-active" : ""
+                          }`}
+                        >
+                          <span className="studio-backup-tag">
+                            {failoverSlot2Active
+                              ? t("studio.failoverActiveBadge")
+                              : t("studio.secondaryBadge")}
                           </span>
-                          {m?.cap_image && (
-                            <span className="studio-cap-tag cap-image">
-                              {t("studio.capImage")}
-                            </span>
-                          )}
-                          {m?.cap_video && (
-                            <span className="studio-cap-tag cap-video">
-                              {t("studio.capVideo")}
+                          <span>{secondaryLabel}</span>
+                          {failoverSlot2Active && turnsRemaining > 0 && (
+                            <span className="studio-turns-tag">
+                              {t("studio.failoverTurnsLeft", { count: turnsRemaining })}
                             </span>
                           )}
                         </span>
-                      );
-                    })}
+                      )}
+                    </div>
+
+                    <div className="studio-project-agents" aria-label={t("studio.fleetLabel")}>
+                      {workerRecipients.length === 0 ? (
+                        <span className="studio-no-muses">{t("studio.noMusesAssigned")}</span>
+                      ) : (
+                        workerRecipients.map((rec) => {
+                          const m = museMap.get(rec.toLowerCase());
+                          return (
+                            <span key={rec} className="studio-agent-pill muse">
+                              <span className="studio-muse-nm">
+                                {m ? m.name : rec.slice(0, 8)}
+                              </span>
+                              {m?.cap_image && (
+                                <span className="studio-cap-tag cap-image">
+                                  {t("studio.capImage")}
+                                </span>
+                              )}
+                              {m?.cap_video && (
+                                <span className="studio-cap-tag cap-video">
+                                  {t("studio.capVideo")}
+                                </span>
+                              )}
+                            </span>
+                          );
+                        })
+                      )}
+                    </div>
                   </div>
 
                   <div className="studio-project-foot">
@@ -472,35 +820,63 @@ export function StudioView(props: {
                     </span>
 
                     <div className="studio-project-actions">
-                      <NavigationLink
-                        room={{ kind: "studio", toolId, projectId: proj.id }}
-                        className="btn btn-sm"
-                        disabled={openingId === proj.id}
-                        onClick={() => void handleOpenProject(proj)}
-                      >
-                        <PlayIcon size={12} />
-                        <span>{t("studio.openCanvas")}</span>
-                      </NavigationLink>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-sm"
-                        onClick={() => setModalState({ open: true, project: proj })}
-                      >
-                        <EditIcon size={12} />
-                        <span>{t("studio.editProject")}</span>
-                      </button>
-                      <ProjectDoneButton project={proj} onUpdated={applyUpdatedProject} />
-                      <button
-                        type="button"
-                        className="btn-ghost btn-sm danger"
-                        onClick={() => {
-                          setDeleteError("");
-                          setDeleteTarget(proj);
-                        }}
-                      >
-                        <TrashIcon size={12} />
-                        <span>{t("studio.deleteProject")}</span>
-                      </button>
+                      <div className="studio-actions-primary">
+                        <NavigationLink
+                          room={{ kind: "studio", toolId, projectId: proj.id }}
+                          className="btn btn-sm"
+                          disabled={openingId === proj.id}
+                          onClick={() => void handleOpenProject(proj)}
+                        >
+                          <PlayIcon size={12} />
+                          <span>{t("studio.openCanvas")}</span>
+                        </NavigationLink>
+
+                        {managerEnabled && (
+                          <button
+                            type="button"
+                            className={`btn-sm studio-manager-btn ${
+                              isRunning ? "is-stop" : "is-start"
+                            }${isBusy ? " is-loading" : ""}`}
+                            disabled={isBusy || startDisabled}
+                            title={startDisabled ? t("studio.needStoryboardTooltip") : undefined}
+                            onClick={() => void handleToggleManager(proj)}
+                          >
+                            {isRunning ? <StopIcon size={12} /> : <PlayIcon size={12} />}
+                            <span>
+                              {isBusy
+                                ? isRunning
+                                  ? t("studio.stoppingManager")
+                                  : t("studio.startingManager")
+                                : isRunning
+                                  ? t("studio.stopManager")
+                                  : t("studio.startManager")}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="studio-actions-secondary">
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm"
+                          onClick={() => setModalState({ open: true, project: proj })}
+                        >
+                          <EditIcon size={12} />
+                          <span>{t("studio.editProject")}</span>
+                        </button>
+                        <ProjectDoneButton project={proj} onUpdated={applyUpdatedProject} />
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm danger"
+                          onClick={() => {
+                            setDeleteError("");
+                            setDeleteTarget(proj);
+                          }}
+                        >
+                          <TrashIcon size={12} />
+                          <span>{t("studio.deleteProject")}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </article>

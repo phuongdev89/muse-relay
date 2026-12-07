@@ -108,6 +108,37 @@
   border-color: var(--color-accent-border);
 }
 
+.cf-agent-pill.backup {
+  background: var(--color-paper-3);
+  color: var(--color-ink-2);
+  border-color: var(--color-rule-strong);
+}
+
+.cf-agent-pill.failover-active {
+  background: var(--color-wait-bg);
+  color: var(--color-wait);
+  border-color: var(--color-accent-border);
+}
+
+.cf-controller-failover-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  font-size: 0.72rem;
+  color: var(--color-ink-2);
+}
+
+.cf-failover-active-tag {
+  padding: 0.1rem 0.42rem;
+  border-radius: var(--radius-pill);
+  font: 600 0.65rem var(--font-mono);
+  background: var(--color-wait-bg);
+  color: var(--color-wait);
+  border: 1px solid var(--color-accent-border);
+}
+
 .cf-stats-pill {
   display: inline-flex;
   align-items: center;
@@ -1190,6 +1221,30 @@
   max-height: 60vh;
   object-fit: contain;
   display: block;
+}
+
+.cf-media-objective {
+  margin: 0.75rem 0;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--color-rule);
+  border-radius: 10px;
+  font-size: var(--text-sm);
+}
+
+.cf-media-objective-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  min-height: 1.75rem;
+}
+
+.cf-media-objective p {
+  margin: 0.35rem 0 0;
+  color: var(--color-ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .cf-knowledge-body {

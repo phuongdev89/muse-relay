@@ -1,5 +1,6 @@
+import { MediaObjective } from "../studio/MediaObjective";
 import { CanvasCandidateGrid } from "../studio/CanvasCandidateGrid";
-import { type CanvasPreviewMedia, candidateIndexAfterDeletion, previewImageGallery, canvasPreviewImages, canvasFrameCandidatePreviews, candidateImageTitle } from "../studio/canvasPreview";
+import { type CanvasPreviewMedia, candidateIndexAfterDeletion, previewImageGallery, canvasPreviewImages, canvasFrameCandidatePreviews, candidateImageTitle, canvasPreviewObjective } from "../studio/canvasPreview";
 import { ImagePreviewNavigation, ImagePreviewNodeStrip } from "../studio/ImagePreviewNavigation";
 import {
   Fragment,
@@ -1720,8 +1721,9 @@ export function CinemaFlowCanvas(props: {
     ? candidatePreviewImages.find(item => item.title === candidateImageTitle(imageCandidate) && item.candidate.id === imageCandidate.candidate.id)
     : undefined;
   const activePreview = candidateModal?.kind === "video"
-    ? {file_path: candidateModal.candidate.file_path, type: "video" as const, title: t("cf.vidCandidateModalTitle", {index: candidateModal.candidateIndex + 1}), museName: candidateModal.candidate.muse_name}
+    ? {file_path: candidateModal.candidate.file_path, type: "video" as const, nodeKey: `video_${candidateModal.sceneIndex}`, title: t("cf.vidCandidateModalTitle", {index: candidateModal.candidateIndex + 1}), museName: candidateModal.candidate.muse_name}
     : currentCandidateImage ?? previewMedia;
+  const previewObjective = activePreview ? canvasPreviewObjective(activePreview, scenes) : null;
   const imageGallery = activePreview?.type === "image" ? previewImageGallery(previewImages, activePreview) : null;
   const closePreview = () => {
     setCandidateModal(null);
@@ -1790,6 +1792,8 @@ export function CinemaFlowCanvas(props: {
   useEffect(() => {
     if (hydratedProjectIdRef.current === project.id) return;
     hydratedProjectIdRef.current = project.id;
+    setCandidateModal(null);
+    setPreviewMedia(null);
     projectUpdatedAtRef.current = project.updated_at || undefined;
     stateRevisionRef.current = project.state_revision;
     saveQueueRef.current = Promise.resolve();
@@ -2614,6 +2618,7 @@ export function CinemaFlowCanvas(props: {
       sceneIdx: number,
       frameType: "start" | "end",
       explicitCount?: number,
+      waitForQuota = false,
     ): Promise<CinemaFlowMediaRef[]> => {
       const status = getFrameDependencyStatus(
         sceneIdx,
@@ -2748,6 +2753,7 @@ export function CinemaFlowCanvas(props: {
         },
         {
           signal: ctrl.signal,
+          waitForQuota,
           onStarted: (jobs, jobId) => {
             if (
               !isMountedRef.current ||
@@ -3087,6 +3093,7 @@ export function CinemaFlowCanvas(props: {
             currentIdx,
             currentType,
             genCountRef.current,
+            true,
           );
           if (
             cancelAutoRef.current ||
@@ -5207,29 +5214,34 @@ export function CinemaFlowCanvas(props: {
 
               {planningError && <div className="cf-error-banner">{planningError}</div>}
 
-              {manager?.enabled ? (
+              {(manager?.enabled || (manager?.chat_project_id && manager?.conversation_id)) ? (
                 <div className="cf-field">
-                  <button type="button" className="btn cf-full-btn" disabled={managerBusy || (!managerRunning && (!storyboard || saveStatus !== "saved"))}
-                    onClick={() => {
-                      setManagerBusy(true);
-                      void controlCinemaManager(project.id, managerRunning ? "stop" : "start").then(result => {
-                        if (result.error) toast(result.error);
-                        else setManager(result.manager);
-                      }).finally(() => setManagerBusy(false));
-                    }}>
-                    <BotIcon size={14} />
-                    <span>{managerRunning ? (lang === "vi" ? "Dừng LLM" : "Stop LLM") : (lang === "vi" ? "Giao việc cho LLM" : "Assign to LLM")}</span>
-                  </button>
-                  <NavigationLink
-                    room={{
-                      kind: "conversation",
-                      projectId: manager.chat_project_id,
-                      conversationId: manager.conversation_id,
-                    }}
-                    className="btn-ghost btn-sm"
-                  >
-                    {lang === "vi" ? "Lịch sử điều phối" : "Production conversation"} · {manager.status}
-                  </NavigationLink>
+                  {manager?.enabled ? (
+                    <button type="button" className="btn cf-full-btn" disabled={managerBusy || (!managerRunning && (!storyboard || saveStatus !== "saved"))}
+                      onClick={() => {
+                        setManagerBusy(true);
+                        void controlCinemaManager(project.id, managerRunning ? "stop" : "start").then(result => {
+                          if (result.error) toast(result.error);
+                          else setManager(result.manager);
+                        }).finally(() => setManagerBusy(false));
+                      }}>
+                      <BotIcon size={14} />
+                      <span>{managerRunning ? (lang === "vi" ? "Dừng LLM" : "Stop LLM") : (lang === "vi" ? "Giao việc cho LLM" : "Assign to LLM")}</span>
+                    </button>
+                  ) : null}
+                  {manager?.chat_project_id && manager?.conversation_id ? (
+                    <NavigationLink
+                      room={{
+                        kind: "conversation",
+                        projectId: manager.chat_project_id,
+                        conversationId: manager.conversation_id,
+                      }}
+                      className="btn-ghost btn-sm"
+                    >
+                      {lang === "vi" ? "Lịch sử điều phối" : "Production conversation"}
+                      {manager.enabled ? ` · ${manager.status}` : ""}
+                    </NavigationLink>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -5725,6 +5737,7 @@ export function CinemaFlowCanvas(props: {
                                     setPreviewMedia({
                                       file_path: scene.video.file_path!,
                                       type: "video",
+                                      nodeKey: `video_${idx}`,
                                       title: `${scene.plan.id} Video`,
                                       museName: scene.video.muse_name,
                                     })
@@ -5963,6 +5976,10 @@ export function CinemaFlowCanvas(props: {
             </ImagePreviewNavigation>
           ) : (
             <div className="cf-modal-media-box"><ResourceVideoPlayer path={activePreview.file_path} autoPlay /></div>
+          )}
+          {previewObjective && (
+            <MediaObjective key={JSON.stringify([project.id, previewObjective.mediaKey])}
+              projectId={project.id} kind={activePreview.type} {...previewObjective} />
           )}
           {candidateModal ? (
             <>

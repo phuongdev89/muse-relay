@@ -447,7 +447,18 @@ export interface ToolGenerationJob {
 export type ToolProjectStatus = "active" | "done";
 
 export interface ToolProject {
-  manager?: { enabled: number; status: string; conversation_id: string; group_id: string; chat_project_id: string; controller_recipient?: string | null };
+  manager?: {
+    enabled: number;
+    status: string;
+    conversation_id: string;
+    group_id: string;
+    chat_project_id: string;
+    controller_recipient?: string | null;
+    secondary_openai_agent_id?: string | null;
+    secondary_controller_recipient?: string | null;
+    active_controller_slot?: 1 | 2;
+    secondary_turns_remaining?: number;
+  };
   id: string;
   tool_id: string;
   name: string;
