@@ -30,11 +30,9 @@ const AVATAR_PALETTE = [
   "#818cf8",
 ];
 
-const LIVE_THRESHOLD_MS = 3 * 60 * 1000;
-const STANDBY_THRESHOLD_MS = 15 * 60 * 1000;
+const LIVE_THRESHOLD_MS = 5 * 60 * 1000;
 const RECENT_RESULT_WINDOW_MS = 25_000;
 const RECENT_CHAT_WINDOW_MS = 18_000;
-const IDLE_SLEEP_AFTER_MS = 10 * 60_000;
 
 function isStandbyMessage(action: string, rawParams: string | null): boolean {
   if (action === "command") return true;
@@ -350,6 +348,9 @@ interface MuseInfoRow {
   last_claim_at: string | null;
   setup_done: number;
   created_at: string;
+  token_rotated_at: string | null;
+  reported_status: string | null;
+  reported_at: string | null;
 }
 
 interface LinkedResultFile {
@@ -396,13 +397,17 @@ function extractPromptSnippet(rawParams: string | null): string {
 }
 
 function computeConnectionState(muse: MuseInfoRow | undefined, nowMs: number): ConnectionState {
-  if (!muse || !muse.setup_done || !muse.last_claim_at) return "offline";
-  const lastMs = Date.parse(muse.last_claim_at);
-  if (!Number.isFinite(lastMs)) return "offline";
-  const age = nowMs - lastMs;
-  if (age <= LIVE_THRESHOLD_MS) return "live";
-  if (age <= STANDBY_THRESHOLD_MS) return "standby";
-  return "offline";
+  if (!muse) return "offline";
+  if (muse.reported_status && muse.reported_at) {
+    if (!(nowMs - Date.parse(muse.reported_at) <= LIVE_THRESHOLD_MS)) return "offline";
+    const status = muse.reported_status.toLowerCase();
+    if (status === "live") return "live";
+    return status === "offline" || status === "error" ? "offline" : "standby";
+  }
+  const claim = Date.parse(muse.last_claim_at ?? "");
+  const rotated = Date.parse(muse.token_rotated_at ?? "");
+  if (Number.isFinite(rotated) && (!Number.isFinite(claim) || rotated > claim)) return "standby";
+  return nowMs - claim <= LIVE_THRESHOLD_MS ? "live" : "offline";
 }
 
 function parseRecipients(raw: string | null): string[] {
@@ -736,10 +741,12 @@ interface OpenAIMessageSummaryRow {
 function loadOwnerMuses(ownerId: string) {
   const muses = db
     .prepare(
-      `SELECT id, recipient, name, last_claim_at, setup_done, created_at
-       FROM relay_muses
-       WHERE owner_id = ?
-       ORDER BY created_at ASC, name ASC`,
+      `SELECT m.id, m.recipient, m.name, m.last_claim_at, m.setup_done, m.created_at,
+              m.token_rotated_at, status.status AS reported_status, status.at AS reported_at
+       FROM relay_muses m
+       LEFT JOIN relay_reported_status status ON status.muse_id = m.id
+       WHERE m.owner_id = ?
+       ORDER BY m.created_at ASC, m.name ASC`,
     )
     .all(ownerId) as MuseInfoRow[];
   const museMap = new Map<string, MuseInfoRow>();
@@ -750,34 +757,6 @@ function loadOwnerMuses(ownerId: string) {
     museNameByRecipient.set(m.recipient.toLowerCase(), m.name);
   }
   return { muses, museMap, museNameByRecipient };
-}
-
-/** Return lowercase Muse recipients with non-standby relay activity within IDLE_SLEEP_AFTER_MS. */
-function computeAwakeRecipients(ownerId: string, nowMs: number): Set<string> {
-  // Polling proves connectivity, not work. Only task/message activity resets sleep.
-  const cutoffIso = new Date(nowMs - IDLE_SLEEP_AFTER_MS).toISOString();
-  const recentWork = db
-    .prepare(
-      `SELECT m.recipient, m.action, m.params,
-              m.created_at, m.completed_at, r.created_at AS result_created_at
-       FROM relay_messages m
-       LEFT JOIN relay_results r ON r.message_id = m.id
-       WHERE m.owner_id = ?
-         AND (m.created_at >= ? OR m.completed_at >= ? OR r.created_at >= ?)`,
-    )
-    .all(ownerId, cutoffIso, cutoffIso, cutoffIso) as Array<{
-    recipient: string;
-    action: string;
-    params: string | null;
-    created_at: string;
-    completed_at: string | null;
-    result_created_at: string | null;
-  }>;
-  return new Set(
-    recentWork
-      .filter((message) => !isStandbyMessage(message.action, message.params))
-      .map((message) => message.recipient.toLowerCase()),
-  );
 }
 
 /** Compute live per-Muse activity and receiving target names from running managers and relay messages. */
@@ -1036,7 +1015,6 @@ function enrichMusePresence(args: {
   recipientRef: string;
   museActivity: Map<string, MemberChatActivity>;
   activeJobsCount?: number;
-  awakeRecipients: Set<string>;
   nowMs: number;
   memberTasks?: OfficeTaskRow[];
   briefingActive?: boolean;
@@ -1046,7 +1024,6 @@ function enrichMusePresence(args: {
     recipientRef,
     museActivity,
     activeJobsCount = 0,
-    awakeRecipients,
     nowMs,
     memberTasks = [],
     briefingActive = false,
@@ -1083,7 +1060,7 @@ function enrichMusePresence(args: {
     event_id = event_id ?? `task-work-${workingTask.id}`;
   } else if (briefingActive) {
     live_status = "briefing";
-  } else if (connection_state === "offline" || !awakeRecipients.has(recipientKey)) {
+  } else if (connection_state !== "live") {
     live_status = "sleeping";
   } else {
     live_status = "idle_awake";
@@ -1309,7 +1286,6 @@ export function registerOfficeRoutes(app: Express): void {
 
     const nowMs = Date.now();
     const { muses, museNameByRecipient } = loadOwnerMuses(auth.userId);
-    const awakeRecipients = computeAwakeRecipients(auth.userId, nowMs);
 
     const runningManagers = db
       .prepare(
@@ -1365,7 +1341,6 @@ export function registerOfficeRoutes(app: Express): void {
         recipientRef: muse.recipient,
         museActivity,
         activeJobsCount: activeJobsCount.get(muse.recipient.toLowerCase()) ?? 0,
-        awakeRecipients,
         nowMs,
       }),
     }));
@@ -1463,7 +1438,6 @@ export function registerOfficeRoutes(app: Express): void {
       museNameByRecipient,
       nowMs,
     );
-    const awakeRecipients = computeAwakeRecipients(auth.userId, nowMs);
 
     const enrichedMembers = members.map((m) => {
       const moodActive =
@@ -1482,7 +1456,6 @@ export function registerOfficeRoutes(app: Express): void {
             recipientRef: m.member_ref,
             museActivity: companion.museActivity,
             activeJobsCount: companion.activeJobsCount.get(recipientKey) ?? 0,
-            awakeRecipients,
             nowMs,
             memberTasks,
             briefingActive: Boolean(room.briefing_active),

@@ -1,5 +1,10 @@
+import { checkProductionQuotas, hasProductionQuota, requireProductionQuota, isNonGmailEmail, type AgentUsageMetrics } from "./productionQuota.js";
+export { parseTokenMagnitude, isNonGmailEmail } from "./productionQuota.js";
+import { productionPolicy, qaFailureDecision } from "./productionSettings.js";
+import { enqueueProductionImage } from "./imageJobs.js";
 import { validateRasterImage } from "./imageProviders.js";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -15,6 +20,7 @@ import { relayEvents } from "./events.js";
 import { getRuntimeSetting } from "./runtimeSettings.js";
 import { appendProductionVerbose, captureProductionConversation, linkProductionExchange } from "./productionVerbose.js";
 import {
+  conformGatewayVideoDuration,
   getGatewayFileForOwner,
   imageBufferToVisionDataUrl,
   linkGatewayFilesToConversation,
@@ -56,6 +62,8 @@ type NodeType = SceneNodeType | "asset";
 type JobKind = "image" | "video";
 
 export interface ActiveJob {
+  conformVideoToFourSeconds?: boolean;
+  imageModel?: boolean;
   id: string;
   scene: number;
   assetIndex?: number;
@@ -82,6 +90,8 @@ export interface NodeCandidate {
 }
 
 export interface NodeProgressState {
+  museQaFails?: number;
+  imageQaFails?: number;
   attempts: number;
   revision?: string;
   failed?: boolean;
@@ -103,6 +113,7 @@ export interface KeepaliveEntry {
 }
 
 export interface ManagerProgress {
+  quotaWaitKey?: string;
   title?: string;
   epoch: number;
   reconciledCharKey?: string;
@@ -149,21 +160,31 @@ const LIMIT_REACHED_RE =
   /limit\s*reached|rate\s*limit|quota\s*exceeded|too\s*many\s*requests/i;
 
 function getQaPassScore(state: Obj | null | undefined): number {
-  return clampInt(state?.qaPassScore, 1, 100, getRuntimeSetting("DEFAULT_QA_PASS_SCORE"));
+  return productionPolicy(state ?? {}).qaPassScore;
 }
-
 function getProjectJobWaitTimeoutMs(state: Obj | null | undefined): number {
-  const raw = state?.managerTimeoutSeconds;
-  const num =
-    typeof raw === "number"
-      ? raw
-      : typeof raw === "string" && raw.trim()
-        ? Number(raw)
-        : NaN;
-  if (Number.isFinite(num) && num >= 60 && num <= 3600) {
-    return Math.round(num) * 1000;
+  return productionPolicy(state ?? {}).timeoutMs;
+}
+function failProduction(m: Manager, progress: ManagerProgress, reason: string): void {
+  const stamp = new Date().toISOString();
+  for (const job of Object.values(progress.jobs)) {
+    if (job.imageModel) db.prepare("UPDATE relay_image_jobs SET status = 'cancelled', stage = 'cancelled', completed_at = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND status IN ('queued','running','persisting')").run(stamp, stamp, job.id, m.owner_id);
+    else {
+      db.prepare("UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status IN ('pending','processing')").run(stamp, job.id, m.owner_id);
+      insertMuseJobSync({ ownerId: m.owner_id, recipient: job.recipient, action: "command", params: {command: "stop", prompt: "/stop", thread_id: m.conversation_id} });
+    }
   }
-  return getRuntimeSetting("JOB_WAIT_TIMEOUT_MS");
+  for (const entry of Object.values(progress.keepalives ?? {})) {
+    db.prepare("UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status IN ('pending','processing')")
+      .run(stamp, entry.id, m.owner_id);
+  }
+  progress.jobs = {};
+  progress.pendingQa = {};
+  progress.keepalives = {};
+  save(m, progress, "error");
+  abortCinemaManager(m.project_id);
+  log(m, `Dừng sản xuất: ${reason}`);
+  relayEvents.emitToolProjectUpdated(m.project_id);
 }
 const CHAR_REF_LOCK_PREFIX =
   "Reference Lock: Match the exact person's face, hair color/style, skin tone, and wardrobe from the provided character reference image(s) with 100% fidelity; let the reference image override any conflicting appearance detail.\n";
@@ -383,6 +404,7 @@ function parseProgress(raw: string | undefined): ManagerProgress {
 
   return {
     ...(typeof parsed.title === "string" && parsed.title ? { title: parsed.title } : {}),
+    ...(typeof parsed.quotaWaitKey === "string" ? {quotaWaitKey: parsed.quotaWaitKey} : {}),
     epoch,
     ...(typeof parsed.reconciledCharKey === "string" && parsed.reconciledCharKey
       ? { reconciledCharKey: parsed.reconciledCharKey }
@@ -971,7 +993,53 @@ function loadAgencySkillsPrompt(mode: "compact" | "full" = "compact"): string {
   return cachedAgencySkillsPrompt;
 }
 
+class ControllerUpstreamError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+const CONTROLLER_RETRY_DELAYS_MS = [1000, 2000, 4000];
+
 async function ask(
+  tool: Obj,
+  m: Manager,
+  directive: string,
+  input: Obj,
+  images: string[] = [],
+  signal?: AbortSignal,
+): Promise<Obj> {
+  const epoch = parseProgress(m.progress_json).epoch;
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    const current = cinemaManagerInfo(m.project_id);
+    if (current?.status !== "running" || parseProgress(current.progress_json).epoch !== epoch) {
+      throw new Error("production_stopped");
+    }
+
+    try {
+      return await askOnce(tool, current, directive, input, images, signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!(error instanceof ControllerUpstreamError)) throw error;
+      const fresh = cinemaManagerInfo(m.project_id);
+      if (fresh?.status !== "running" || parseProgress(fresh.progress_json).epoch !== epoch) throw error;
+
+      const retryDelay = CONTROLLER_RETRY_DELAYS_MS[attempt];
+      if (retryDelay === undefined) {
+        db.transaction(() => {
+          failProduction(fresh, parseProgress(fresh.progress_json),
+            `LLM điều phối vẫn lỗi upstream sau ${CONTROLLER_RETRY_DELAYS_MS.length} lần thử lại (${error.code}).`);
+        }).immediate();
+        throw error;
+      }
+      log(fresh, `LLM điều phối gặp lỗi upstream (${error.code}). Thử lại ${attempt + 1}/${CONTROLLER_RETRY_DELAYS_MS.length}.`);
+      await delay(retryDelay, undefined, {signal});
+    }
+  }
+}
+
+async function askOnce(
   tool: Obj,
   m: Manager,
   directive: string,
@@ -1043,7 +1111,10 @@ async function ask(
     ts: new Date().toISOString(), type: "manager_exchange",
     exchangeId, conversationId: m.conversation_id, request: verboseRequest, response: result,
   });
-  if (!result.ok) throw new Error(result.message);
+  if (!result.ok) {
+    if (result.error === "aborted") throw new Error(result.message);
+    throw new ControllerUpstreamError(result.error, result.message);
+  }
   const parsed = parseCompletionPayload(result.content);
   if (!parsed.ok || !parsed.value || typeof parsed.value !== "object") {
     throw new Error("invalid_manager_json");
@@ -1068,6 +1139,7 @@ export async function askRelayController(
     const controller = await resolveMuseModel(m.owner_id, m.controller_recipient!);
     if (abort.signal.aborted || !projectExists(m.project_id)) throw new Error("project_deleted");
     if (!controller?.cap_chat) throw new Error("controller_unavailable");
+    await requireProductionQuota(m.owner_id, controller, abort.signal);
     const workspace = await ensureStudioWorkspace(m.project_id, m.owner_id);
     if (abort.signal.aborted || !projectExists(m.project_id)) throw new Error("project_deleted");
     const rules = workspace
@@ -1128,10 +1200,18 @@ export async function askRelayController(
     });
     try {
       const state = JSON.parse(tool.state_json) as Obj;
-      const timeoutMs = clampInt(state.managerTimeoutSeconds, 60, 3600, 600) * 1000;
+      const timeoutMs = getProjectJobWaitTimeoutMs(state);
       const result = await pollMuseResult(job.id, timeoutMs, abort.signal);
       if (abort.signal.aborted || !projectExists(m.project_id)) throw new Error("project_deleted");
-      if (result.kind !== "done") throw new Error(result.kind === "failed" ? result.error : "controller_timeout");
+      if (result.kind === "timeout") {
+        throw new ControllerUpstreamError("controller_timeout", "controller_timeout");
+      }
+      if (result.kind === "failed") {
+        if (/^(?:(?:openai_|responses_|anthropic_)?upstream_(?:failed|request_failed|error)|(?:controller_)?timeout(?:_\d+s)?|rate_limit(?:_exceeded)?|service_unavailable)$/i.test(result.error)) {
+          throw new ControllerUpstreamError(result.error, result.error);
+        }
+        throw new Error(result.error);
+      }
       try {
         linkGatewayFilesToConversation(m.owner_id, m.conversation_id, result.output);
       } catch {
@@ -1162,7 +1242,7 @@ export async function askRelayController(
     } finally {
       jobWaiters.delete(job.id);
       db.prepare(
-        "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status = 'pending'",
+        "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status IN ('pending', 'processing')",
       )
         .run(new Date().toISOString(), job.id, m.owner_id);
     }
@@ -1594,8 +1674,11 @@ async function processQaJob(
     }
 
     const output = safeReadResultOutput(result.output);
-    const filePath = output.paths[0];
-    if (!filePath) throw new Error("empty_qa_output");
+    const originalPath = output.paths[0];
+    if (!originalPath) throw new Error("empty_qa_output");
+    const filePath = job.conformVideoToFourSeconds
+      ? await conformGatewayVideoDuration(originalPath, ownerId, 4, ac.signal)
+      : originalPath;
     const images = await qaImages(filePath, ownerId);
     if (ac.signal.aborted || !projectExists(projectId)) return;
     for (const ref of job.refs || []) {
@@ -1653,7 +1736,7 @@ async function processQaJob(
         ? review.revised_prompt.trim().slice(0, 4000)
         : "";
     const revisedPrompt =
-      !review.approved && rawRevised && !TOPOLOGY_LEAK_RE.test(rawRevised)
+      (!review.approved || score < getQaPassScore(state)) && rawRevised && !TOPOLOGY_LEAK_RE.test(rawRevised)
         ? rawRevised
         : undefined;
 
@@ -1677,6 +1760,7 @@ async function processQaJob(
       const freshState = JSON.parse(freshTool.state_json) as Obj;
       const freshProgress = parseProgress(freshMgr.progress_json);
       if (freshProgress.epoch !== expectedEpoch) return;
+      if (!freshProgress.pendingQa[job.id]) return;
       delete freshProgress.pendingQa[job.id];
 
       const key = jobNodeKey(job);
@@ -1698,7 +1782,7 @@ async function processQaJob(
           recipient: job.recipient,
           museName: job.museName,
           createdAt: nowIso,
-          approved: review.approved,
+          approved: review.approved === true && score >= getQaPassScore(freshState),
           score,
           reason: review.reason.trim().slice(0, 500),
           ...(revisedPrompt ? { revisedPrompt } : {}),
@@ -1708,9 +1792,13 @@ async function processQaJob(
           ? existingCandidates
           : [...existingCandidates, candidate];
 
-        const verdictVi = review.approved ? "ĐẠT" : "TỪ CHỐI";
+        if (!candidate.approved && !existingCandidates.some(c => c.id === candidate.id)) {
+          prev.museQaFails = (prev.museQaFails ?? 0) + (job.imageModel ? 0 : 1);
+          prev.imageQaFails = (prev.imageQaFails ?? 0) + (job.imageModel ? 1 : 0);
+        }
+        const verdictVi = candidate.approved ? "ĐẠT" : "TỪ CHỐI";
         const revisedSuffix =
-          !review.approved && candidate.revisedPrompt
+          !candidate.approved && candidate.revisedPrompt
             ? `\nPrompt mới: ${candidate.revisedPrompt}`
             : "";
         log(
@@ -1724,7 +1812,7 @@ async function processQaJob(
           summary: `QA ${freshTargetLabel} (${job.museName}): ${verdictVi} (${score}/100)`,
           details: {
             target: key,
-            approved: review.approved,
+            approved: candidate.approved,
             score,
             reason: candidate.reason,
           },
@@ -1750,7 +1838,9 @@ async function processQaJob(
             db.prepare(
               "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status = 'pending'",
             ).run(nowIso, otherJob.id, ownerId);
-            if (!stoppedRecipients.has(otherJob.recipient.toLowerCase())) {
+            if (otherJob.imageModel) {
+              db.prepare("UPDATE relay_image_jobs SET status = 'cancelled', stage = 'cancelled' WHERE id = ? AND owner_id = ? AND status IN ('queued','running','persisting')").run(otherJob.id, ownerId);
+            } else if (!stoppedRecipients.has(otherJob.recipient.toLowerCase())) {
               stoppedRecipients.add(otherJob.recipient.toLowerCase());
               insertMuseJobSync({
                 ownerId,
@@ -1787,6 +1877,17 @@ async function processQaJob(
           if (applyTargetCandidates(freshState, job, nextCandidates)) {
             stateModified = true;
           }
+        }
+
+        if (!candidate.approved && qaFailureDecision(freshState, job.kind, prev.museQaFails ?? 0, prev.imageQaFails ?? 0).stop) {
+          freshProgress.nodes[key] = {...prev, candidates: nextCandidates, failed: true, error: "max_qa_fails_reached"};
+          applyTargetError(freshState, job.node === "asset"
+            ? {targetType: "asset", assetIndex: job.assetIndex ?? 0}
+            : {targetType: "scene", scene: job.scene, node: job.node}, "max_qa_fails_reached");
+          db.prepare("UPDATE relay_tool_projects SET state_json = ?, state_revision = state_revision + 1, updated_at = ? WHERE id = ? AND owner_id = ?")
+            .run(JSON.stringify(freshState), nowIso, projectId, ownerId);
+          failProduction(freshMgr, freshProgress, `${freshTargetLabel} đã chạm giới hạn QA fail tối đa (tổng agent sản xuất và model ảnh).`);
+          return;
         }
 
         const rewire = applyDynamicEdgeRewiring({
@@ -2305,156 +2406,6 @@ function buildNodeRefs(state: Obj, target: ReadyNode): string[] {
   return ordered;
 }
 
-export interface AgentUsageMetrics {
-  freePercent: number | null;
-  additionalTokens: number | null;
-}
-
-function parseFiniteNum(val: unknown): number | null {
-  if (typeof val === "number") return Number.isFinite(val) ? val : null;
-  if (typeof val === "string") {
-    const trimmed = val.trim();
-    if (!trimmed) return null;
-    const n = Number(trimmed);
-    return Number.isFinite(n) ? n : null;
-  }
-  return null;
-}
-
-function parseJsonObjectFromText(raw: string): Obj | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const direct = JSON.parse(trimmed);
-    if (direct && typeof direct === "object" && !Array.isArray(direct)) return direct as Obj;
-  } catch {
-    // Fallback to fenced or embedded JSON extraction below.
-  }
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
-  if (fenced?.[1]) {
-    try {
-      const inner = JSON.parse(fenced[1].trim());
-      if (inner && typeof inner === "object" && !Array.isArray(inner)) return inner as Obj;
-    } catch {
-      // Ignore malformed fenced JSON.
-    }
-  }
-  const firstBrace = trimmed.indexOf("{");
-  const lastBrace = trimmed.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    try {
-      const sliced = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
-      if (sliced && typeof sliced === "object" && !Array.isArray(sliced)) return sliced as Obj;
-    } catch {
-      // Ignore malformed slice.
-    }
-  }
-  return null;
-}
-
-/** Parses human-readable token counts such as "31B", "500M tokens left", or "120K". */
-export function parseTokenMagnitude(val: unknown): number | null {
-  if (typeof val === "number") return Number.isFinite(val) ? Math.max(0, val) : null;
-  if (typeof val !== "string") return null;
-  const cleaned = val.trim().replace(/,/g, "");
-  if (!cleaned) return null;
-  if (/^(?:none|n\/a|null|hết|-)$/i.test(cleaned)) return 0;
-  const match = /^~?\s*([0-9]+(?:\.[0-9]+)?)\s*(trillion|t|billion|b|million|m|thousand|k)?(?:\b|[^a-z]|$)/i.exec(
-    cleaned,
-  );
-  if (!match) return null;
-  const num = Number(match[1]);
-  if (!Number.isFinite(num)) return null;
-  const suffix = (match[2] ?? "").toLowerCase();
-  const multipliers: Record<string, number> = {
-    k: 1e3,
-    thousand: 1e3,
-    m: 1e6,
-    million: 1e6,
-    b: 1e9,
-    billion: 1e9,
-    t: 1e12,
-    trillion: 1e12,
-  };
-  return num * (multipliers[suffix] ?? 1);
-}
-
-/** Returns true only when emailOwner is present and its domain does not end with gmail.com. */
-export function isNonGmailEmail(emailOwner: string | null | undefined): boolean {
-  const email = typeof emailOwner === "string" ? emailOwner.trim() : "";
-  if (!email) return false;
-  return !/(?:^|[@.])gmail\.com$/i.test(email);
-}
-
-function parseUsageMetricsFromOutput(rawOutput: string): AgentUsageMetrics | null {
-  let outer: Obj | null = null;
-  try {
-    const parsed = JSON.parse(rawOutput);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      outer = parsed as Obj;
-    }
-  } catch {
-    return null;
-  }
-  if (!outer) return null;
-
-  let payload: Obj | null = null;
-  if (outer.notes && typeof outer.notes === "object" && !Array.isArray(outer.notes)) {
-    payload = outer.notes as Obj;
-  } else if (typeof outer.notes === "string") {
-    payload = parseJsonObjectFromText(outer.notes);
-  }
-  if (!payload && typeof outer.text === "string") {
-    payload = parseJsonObjectFromText(outer.text);
-  }
-  if (
-    !payload &&
-    ("weekly_remaining_percent" in outer ||
-      "weekly_used_percent" in outer ||
-      "additional_tokens_remaining" in outer)
-  ) {
-    payload = outer;
-  }
-  if (!payload) return null;
-
-  const rawRemaining = parseFiniteNum(payload.weekly_remaining_percent);
-  const rawUsed = parseFiniteNum(payload.weekly_used_percent);
-  const freePercent =
-    rawRemaining !== null
-      ? Math.max(0, Math.min(100, rawRemaining))
-      : rawUsed !== null
-        ? Math.max(0, Math.min(100, 100 - rawUsed))
-        : null;
-  const additionalTokens = parseTokenMagnitude(payload.additional_tokens_remaining);
-  if (freePercent === null && additionalTokens === null) return null;
-  return { freePercent, additionalTokens };
-}
-
-function getAgentUsageMetricsMap(ownerId: string): Map<string, AgentUsageMetrics> {
-  const rows = db
-    .prepare(
-      `SELECT LOWER(m.recipient) AS recipient, r.output AS output
-       FROM relay_messages m
-       JOIN relay_results r ON r.message_id = m.id
-       WHERE m.owner_id = ?
-         AND m.action = 'command'
-         AND json_extract(m.params, '$.command') = 'usage'
-         AND r.status = 'done'
-       ORDER BY r.created_at DESC, m.created_at DESC, r.rowid DESC
-       LIMIT 500`,
-    )
-    .all(ownerId) as Array<{ recipient: string; output: string }>;
-
-  const map = new Map<string, AgentUsageMetrics>();
-  for (const row of rows) {
-    const rec = row.recipient.toLowerCase();
-    if (map.has(rec)) continue;
-    const metrics = parseUsageMetricsFromOutput(row.output);
-    if (metrics) map.set(rec, metrics);
-  }
-  return map;
-}
-
 function getAgentLatestSpeedMap(ownerId: string, kind: JobKind): Map<string, number> {
   const rows = db
     .prepare(
@@ -2596,6 +2547,7 @@ export function selectNextFreeAgent(opts: {
     const rejections =
       typeof rawRejections === "number" && Number.isFinite(rawRejections) ? rawRejections : 0;
     const usage = usageMetricsMap?.get(rec);
+    if (usageMetricsMap && !hasProductionQuota(usage)) continue;
     const storedQa =
       typeof candidate.last_qa_score === "number" && Number.isFinite(candidate.last_qa_score)
         ? candidate.last_qa_score
@@ -2742,6 +2694,7 @@ function dispatchNodeJob(opts: {
   const isAsset = node.targetType === "asset";
   const scene = isAsset ? undefined : state.scenes[node.scene];
   const asset = isAsset ? state.assets?.[node.assetIndex] : undefined;
+  const durationSeconds = scene?.plan?.durationSeconds || state.defaultVideoDuration;
   const job = insertMuseJobSync({
     ownerId: m.owner_id,
     recipient: chosen.recipient,
@@ -2754,7 +2707,7 @@ function dispatchNodeJob(opts: {
           : state.aspectRatio,
       ...(node.kind === "image"
         ? { count: 1 }
-        : { duration_seconds: scene?.plan?.durationSeconds || state.defaultVideoDuration }),
+        : { duration_seconds: durationSeconds === 4 ? 5 : durationSeconds }),
       reference_file_paths: refs,
       thread_id: m.conversation_id,
     },
@@ -2786,6 +2739,7 @@ function dispatchNodeJob(opts: {
         scene: node.scene,
         node: node.node,
         kind: node.kind,
+        ...(node.kind === "video" && durationSeconds === 4 ? {conformVideoToFourSeconds: true} : {}),
         recipient: chosen.recipient,
         museName: chosen.name,
         prompt,
@@ -2827,6 +2781,7 @@ function cutoffTimedOutRounds(opts: {
   const nowIso = new Date(nowMs).toISOString();
   const jobsByNode = new Map<string, ActiveJob[]>();
   for (const job of Object.values(progress.jobs)) {
+    if (job.imageModel) continue;
     const k = jobNodeKey(job);
     const list = jobsByNode.get(k);
     if (list) list.push(job);
@@ -2951,8 +2906,8 @@ function dispatchTaskMemoryResets(opts: {
  * Finalizes any target (`asset` or `(scene, node)`) whose entire round has finished
  * (`activeJobs === 0 && pendingQa === 0` and `dispatchedInRound >= targetCount`,
  * no capable agents, or round timed out).
- * Selects the highest-scoring approved candidate (`>= MIN_GOOD_SCORE` or final attempt),
- * supplements low-score approved rounds, or retries rejected/empty rounds up to `MAX_QA_ATTEMPTS`.
+ * Selects candidates meeting the project QA score and retries completed rounds.
+ * Actual QA failures from both agent types share the project hard-stop budget.
  */
 function finalizeCompletedRounds(opts: {
   m: Manager;
@@ -3054,7 +3009,8 @@ function finalizeCompletedRounds(opts: {
     const counts = countTargetParts(progress, t.key);
     if (counts.activeJobs > 0 || counts.pendingQaCount > 0) continue;
 
-    const rawTargetCount = t.kind === "video" ? videoTarget : imageTarget;
+    const fallbackRound = qaFailureDecision(state, t.kind, nodeState.museQaFails ?? 0, nodeState.imageQaFails ?? 0).useImageAgent;
+    const rawTargetCount = fallbackRound ? 1 : t.kind === "video" ? videoTarget : imageTarget;
     const { targetCount, nonExcludedCapable, excludedSet } = resolveEffectiveTargetCount(
       rawTargetCount,
       capableByKind[t.kind],
@@ -3067,13 +3023,13 @@ function finalizeCompletedRounds(opts: {
     if (dispatchedInRound < targetCount && hasCapableAgents && !isTimedOut) continue;
 
     const candidates = Array.isArray(nodeState.candidates) ? nodeState.candidates : [];
-    const approved = candidates.filter((c) => c.approved);
+    const approved = candidates.filter((c) => c.approved && c.score >= getQaPassScore(state));
     const maxApprovedScore = approved.reduce((best, c) => Math.max(best, c.score), -1);
     const attemptsSoFar = nodeState.attempts || 0;
 
     if (
       approved.length > 0 &&
-      (maxApprovedScore >= getRuntimeSetting("MIN_GOOD_SCORE") || attemptsSoFar >= getRuntimeSetting("MAX_QA_ATTEMPTS") - 1)
+      maxApprovedScore >= getQaPassScore(state)
     ) {
       selectWinningCandidate({
         m,
@@ -3126,7 +3082,7 @@ function finalizeCompletedRounds(opts: {
         ? bestRejected.revisedPrompt.trim().slice(0, 4000)
         : cleanFallback;
 
-    if (attempts >= getRuntimeSetting("MAX_QA_ATTEMPTS")) {
+    if (attempts >= productionPolicy(state).maxQaFails) {
       if (approved.length > 0) {
         selectWinningCandidate({
           m,
@@ -3146,8 +3102,8 @@ function finalizeCompletedRounds(opts: {
         );
         const hasQaRejections = failedRecipients.length > 0;
         const reason = bestRejected?.reason
-          ? `qa_rejected_after_${getRuntimeSetting("MAX_QA_ATTEMPTS")}_attempts: ${bestRejected.reason}`
-          : nodeState.error || `qa_rejected_after_${getRuntimeSetting("MAX_QA_ATTEMPTS")}_attempts`;
+          ? `qa_rejected_after_${productionPolicy(state).maxQaFails}_attempts: ${bestRejected.reason}`
+          : nodeState.error || `qa_rejected_after_${productionPolicy(state).maxQaFails}_attempts`;
 
         if (hasQaRejections) {
           dispatchTaskMemoryResets({
@@ -3168,6 +3124,8 @@ function finalizeCompletedRounds(opts: {
               (rec) => !nextExcluded.has(rec.toLowerCase()),
             );
             progress.nodes[t.key] = {
+              museQaFails: nodeState.museQaFails,
+              imageQaFails: nodeState.imageQaFails,
               attempts: 0,
               ...(nextRevision ? { revision: nextRevision } : {}),
               candidates: [],
@@ -3180,11 +3138,11 @@ function finalizeCompletedRounds(opts: {
             stateUpdated = true;
             log(
               m,
-              `${t.label} không đạt QA sau ${getRuntimeSetting("MAX_QA_ATTEMPTS")} lượt — đã yêu cầu ${failedNames.join(", ")} xóa hết bộ nhớ về nhiệm vụ này và đổi sang agent khác (còn ${remainingCapable.length} agent khả dụng)`,
+              `${t.label} không đạt QA sau ${productionPolicy(state).maxQaFails} lượt — đã yêu cầu ${failedNames.join(", ")} xóa hết bộ nhớ về nhiệm vụ này và đổi sang agent khác (còn ${remainingCapable.length} agent khả dụng)`,
             );
             historyEntries?.push({
               type: "memory_reset_rotation",
-              summary: `Memory reset & agent rotation for ${t.label} after ${getRuntimeSetting("MAX_QA_ATTEMPTS")} QA rejections`,
+              summary: `Memory reset & agent rotation for ${t.label} after ${productionPolicy(state).maxQaFails} QA rejections`,
               details: {
                 target: t.key,
                 rotatedOut: failedNames,
@@ -3195,6 +3153,8 @@ function finalizeCompletedRounds(opts: {
           }
 
           progress.nodes[t.key] = {
+            museQaFails: nodeState.museQaFails,
+            imageQaFails: nodeState.imageQaFails,
             attempts,
             failed: true,
             error: reason.slice(0, 500),
@@ -3210,6 +3170,8 @@ function finalizeCompletedRounds(opts: {
           );
         } else {
           progress.nodes[t.key] = {
+            museQaFails: nodeState.museQaFails,
+            imageQaFails: nodeState.imageQaFails,
             attempts,
             failed: true,
             error: reason.slice(0, 500),
@@ -3221,7 +3183,7 @@ function finalizeCompletedRounds(opts: {
           }
           log(
             m,
-            `Thất bại ${t.label} sau ${getRuntimeSetting("MAX_QA_ATTEMPTS")} lượt QA: ${reason.slice(0, 200)}`,
+            `Thất bại ${t.label} sau ${productionPolicy(state).maxQaFails} lượt QA: ${reason.slice(0, 200)}`,
           );
         }
       }
@@ -3232,6 +3194,8 @@ function finalizeCompletedRounds(opts: {
       const additionalCount = Math.max(1, targetCount - approved.length);
       const nextDispatched = Math.max(0, targetCount - additionalCount);
       progress.nodes[t.key] = {
+        museQaFails: nodeState.museQaFails,
+        imageQaFails: nodeState.imageQaFails,
         attempts,
         ...(nodeState.revision ? { revision: nodeState.revision } : {}),
         candidates: approved,
@@ -3247,12 +3211,14 @@ function finalizeCompletedRounds(opts: {
       stateUpdated = true;
       log(
         m,
-        `Điểm QA thấp ${t.label} (${maxApprovedScore}/100 < ${getRuntimeSetting("MIN_GOOD_SCORE")}) — giao thêm ${additionalCount} lượt`,
+        `Điểm QA thấp ${t.label} (${maxApprovedScore}/100 < ${getQaPassScore(state)}) — giao thêm ${additionalCount} lượt`,
       );
       continue;
     }
 
     progress.nodes[t.key] = {
+      museQaFails: nodeState.museQaFails,
+      imageQaFails: nodeState.imageQaFails,
       attempts,
       ...(nextRevision ? { revision: nextRevision } : {}),
       candidates: [],
@@ -3267,7 +3233,7 @@ function finalizeCompletedRounds(opts: {
     stateUpdated = true;
     log(
       m,
-      `Thử lại ${t.label} (lần ${attempts}/${getRuntimeSetting("MAX_QA_ATTEMPTS")}) với prompt đã chỉnh sửa`,
+      `Thử lại ${t.label} (lần ${attempts}/${productionPolicy(state).maxQaFails}) với prompt đã chỉnh sửa`,
     );
   }
 
@@ -3362,8 +3328,9 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
       .get(m.project_id, m.owner_id) as Obj | undefined;
     if (!initialTool) return;
 
-    const recipients = (JSON.parse(initialTool.muse_recipients_json) as string[])
-      .filter((recipient) => recipient.toLowerCase() !== m.controller_recipient?.toLowerCase());
+    const recipients = [...new Set((JSON.parse(initialTool.muse_recipients_json) as string[])
+      .map(recipient => recipient.toLowerCase()))]
+      .filter(recipient => recipient !== m.controller_recipient?.toLowerCase());
     const muses = (
       await Promise.all(recipients.map((r) => resolveMuseModel(m.owner_id, r)))
     ).filter((x): x is MuseRow => x !== null);
@@ -3397,9 +3364,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
       if (!Array.isArray(state.scenes) || !state.scenes.length) {
         throw new Error("storyboard_required");
       }
-      const imageTarget = clampInt(state.genCountPerNode, 1, 4, 1);
-      const videoTarget = clampInt(state.videoGenCountPerNode, 1, 4, 1);
-      const roundTimeoutMs = clampInt(state.managerTimeoutSeconds, 60, 3600, 600) * 1000;
+      const roundTimeoutMs = getProjectJobWaitTimeoutMs(state);
       jobWaitTimeoutMs = getProjectJobWaitTimeoutMs(state);
       const progress = parseProgress(freshMgr.progress_json);
       progressEpoch = progress.epoch;
@@ -3429,11 +3394,13 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
           continue;
         }
         if (!inFlightQa.has(qaJob.id)) {
-          const resultRow = db
-            .prepare(
-              "SELECT status, output, error FROM relay_results WHERE message_id = ? AND owner_id = ?",
-            )
-            .get(qaJob.id, freshMgr.owner_id) as RelayResultRow | undefined;
+          let resultRow: RelayResultRow | undefined;
+          if (qaJob.imageModel) {
+            const image = db.prepare("SELECT status, output_json FROM relay_image_jobs WHERE id = ? AND owner_id = ?").get(qaJob.id, freshMgr.owner_id) as Obj | undefined;
+            if (image?.status === "succeeded") resultRow = { status: "done", output: JSON.stringify({file_paths: (JSON.parse(image.output_json) as Obj[]).map(x => x.file_path)}), error: null };
+          } else {
+            resultRow = db.prepare("SELECT status, output, error FROM relay_results WHERE message_id = ? AND owner_id = ?").get(qaJob.id, freshMgr.owner_id) as RelayResultRow | undefined;
+          }
           if (!resultRow) {
             delete progress.pendingQa[qaJob.id];
           } else {
@@ -3448,6 +3415,24 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
       harvestKeepalives(freshMgr, progress, nowMs);
 
       for (const job of Object.values(progress.jobs)) {
+        if (job.imageModel) {
+          const image = db.prepare("SELECT status, output_json, error_code FROM relay_image_jobs WHERE id = ? AND owner_id = ?").get(job.id, freshMgr.owner_id) as Obj | undefined;
+          if (image && ["queued", "running", "persisting"].includes(image.status) && nowMs - job.startedAt < jobWaitTimeoutMs) continue;
+          delete progress.jobs[job.id];
+          if (image?.status === "succeeded") {
+            const paths = (JSON.parse(image.output_json) as Obj[]).map(x => x.file_path);
+            progress.pendingQa[job.id] = job;
+            qaToLaunch.push({job, result: {status: "done", output: JSON.stringify({file_paths: paths}), error: null}});
+          } else {
+            if (image && ["queued", "running", "persisting"].includes(image.status)) db.prepare("UPDATE relay_image_jobs SET status = 'cancelled', stage = 'cancelled', updated_at = ? WHERE id = ? AND owner_id = ?").run(new Date(nowMs).toISOString(), job.id, freshMgr.owner_id);
+            const node = progress.nodes[jobNodeKey(job)] ?? {attempts: 0};
+            node.failed = true; node.error = image?.error_code || "image_model_job_failed";
+            progress.nodes[jobNodeKey(job)] = node;
+            save(freshMgr, progress);
+            postTxError = new Error(node.error);
+          }
+          continue;
+        }
         const result = db
           .prepare(
             "SELECT status, output, error FROM relay_results WHERE message_id = ? AND owner_id = ?",
@@ -3607,13 +3592,18 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
       });
 
       for (const jobId of Object.keys(progress.jobs)) {
-        jobsToArm.push(jobId);
+        if (!progress.jobs[jobId]?.imageModel) jobsToArm.push(jobId);
       }
 
       const capableByKind: Record<JobKind, MuseRow[]> = {
         image: muses.filter((x) => Boolean(x.cap_image)),
         video: muses.filter((x) => Boolean(x.cap_video)),
       };
+
+      const imageTarget = capableByKind.image.length
+        ? clampInt(state.genCountPerNode, 1, capableByKind.image.length, 1) : 0;
+      const videoTarget = capableByKind.video.length
+        ? clampInt(state.videoGenCountPerNode, 1, capableByKind.video.length, 1) : 0;
 
       // 3.5. Finalize any completed candidate rounds (pick highest-scoring winner, supplement, or retry/fail).
       if (
@@ -3691,7 +3681,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
         }
 
         for (const rn of readyNodes) {
-          if (!capableByKind[rn.kind].length) {
+          if (!capableByKind[rn.kind].length && !qaFailureDecision(state, rn.kind, progress.nodes[rn.targetType === "asset" ? assetNodeKey(rn.assetIndex) : nodeKey(rn.scene, rn.node)]?.museQaFails ?? 0, 0).useImageAgent) {
             save(freshMgr, progress);
             postTxError = new Error(`no_capable_agent_${rn.kind}`);
             return;
@@ -3699,7 +3689,18 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
         }
 
         const cursors = JSON.parse(tool.rr_cursors_json || '{"image":0,"video":0,"chat":0}') as Obj;
-        const usageMetricsMap = getAgentUsageMetricsMap(freshMgr.owner_id);
+        const usageMetricsMap = checkProductionQuotas(freshMgr.owner_id, muses.filter(agent => isMuseLive(agent, nowMs)), nowMs);
+        const waitingKinds = new Set(readyNodes.filter(node => {
+          const key = node.targetType === "asset" ? assetNodeKey(node.assetIndex) : nodeKey(node.scene, node.node);
+          const progressNode = progress.nodes[key];
+          return !qaFailureDecision(state, node.kind, progressNode?.museQaFails ?? 0, progressNode?.imageQaFails ?? 0).useImageAgent &&
+            !capableByKind[node.kind].some(agent => hasProductionQuota(usageMetricsMap.get(agent.recipient.toLowerCase())));
+        }).map(node => node.kind));
+        const quotaWaitKey = [...waitingKinds].sort().join(",");
+        if (quotaWaitKey && quotaWaitKey !== progress.quotaWaitKey) {
+          log(freshMgr, `Chờ quota (${quotaWaitKey}): đang kiểm tra /usage; chỉ giao việc khi agent còn quota free hoặc bổ sung.`);
+        }
+        progress.quotaWaitKey = quotaWaitKey;
         const latestSpeedByKind: Record<JobKind, Map<string, number>> = {
           image: getAgentLatestSpeedMap(freshMgr.owner_id, "image"),
           video: getAgentLatestSpeedMap(freshMgr.owner_id, "video"),
@@ -3728,6 +3729,24 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               : nodeKey(rn.scene, rn.node);
           let nodeState = progress.nodes[key] ?? { attempts: 0 };
           if (nodeState.safetyRevisionPending) continue;
+          const decision = qaFailureDecision(state, rn.kind, nodeState.museQaFails ?? 0, nodeState.imageQaFails ?? 0);
+          if (decision.stop) { failProduction(freshMgr, progress, `${key} đã chạm giới hạn QA fail tối đa (tổng agent sản xuất và model ảnh).`); return; }
+          if (decision.useImageAgent) {
+            if (countTargetParts(progress, key).activeJobs > 0 || countTargetParts(progress, key).pendingQaCount > 0) continue;
+            const prompt = buildDispatchPrompt(state, progress, rn);
+            const refs = buildNodeRefs(state, rn);
+            const image = enqueueProductionImage(freshMgr.owner_id, freshMgr.project_id, {
+              agent_id: productionPolicy(state).imageAgentId, client_request_id: randomUUID(), prompt,
+              reference_file_paths: refs, operation: "auto", options: {},
+            });
+            const job: ActiveJob = {id: image.id, imageModel: true, scene: rn.targetType === "scene" ? rn.scene : -1,
+              ...(rn.targetType === "asset" ? {assetIndex: rn.assetIndex} : {}), node: rn.node, kind: "image",
+              recipient: image.agent_id, museName: image.agent_name, prompt, refs, startedAt: nowMs};
+            progress.jobs[job.id] = job;
+            progress.nodes[key] = {...nodeState, dispatchedInRound: 1, roundStartedAt: nowMs, roundRecipients: [image.agent_id]};
+            log(freshMgr, `Giao việc ${formatJobTargetLabel(state, job)} → ${image.agent_name} (model ảnh)`, [], "agent", undefined, undefined, undefined, job.id);
+            continue;
+          }
           const rawTargetCount = rn.kind === "video" ? videoTarget : imageTarget;
           let { targetCount, excludedSet } = resolveEffectiveTargetCount(
             rawTargetCount,
@@ -3738,7 +3757,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             (agent) => !excludedSet.has(agent.recipient.toLowerCase()),
           );
           if (!available.length && excludedSet.size) {
-            const maxQaAttempts = getRuntimeSetting("MAX_QA_ATTEMPTS");
+            const maxQaAttempts = productionPolicy(state).maxQaFails;
             const currentAttempts = nodeState.attempts || 0;
             if (capableByKind[rn.kind].length > 0 && currentAttempts < maxQaAttempts) {
               nodeState = { ...nodeState };
@@ -3819,7 +3838,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
         // 7. Keep unassigned / idle live agents awake with silent action:"chat" standby pings.
         dispatchIdleKeepalives({
           m: freshMgr,
-          muses,
+          muses: muses.filter(agent => hasProductionQuota(usageMetricsMap.get(agent.recipient.toLowerCase()))),
           progress,
           busyRecipients,
           recentActivityMap,
@@ -4117,7 +4136,7 @@ export async function startCinemaManager(
       const wasPoolExhaustedUnderMax =
         typeof nodeState.error === "string" &&
         nodeState.error.startsWith("no_alternative_agent_") &&
-        (nodeState.attempts || 0) < getRuntimeSetting("MAX_QA_ATTEMPTS");
+        (nodeState.attempts || 0) < productionPolicy(state).maxQaFails;
       delete nodeState.failed;
       delete nodeState.error;
       delete nodeState.roundStartedAt;

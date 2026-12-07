@@ -1,3 +1,4 @@
+import { npcRestroomDelay } from "./officeLayout";
 import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
@@ -275,6 +276,7 @@ const COLORS = [
 const HAIRS = ["#1e293b", "#451a03", "#78350f", "#b45309", "#334155", "#7c2d12"];
 
 interface NpcRestroomVisit {
+  startedAt: number;
   kind: "restroom" | "washFace";
   phase: "outbound" | "rest" | "return";
   route: OfficeWaypoint[];
@@ -1513,7 +1515,7 @@ export function OfficeCanvas3D({
             actor.tz = visit.homePos.z;
             actor.tRot = visit.homeRot;
             actor.state = "sit";
-            nextNpcRestroomRef.current.set(id, now + 42 + Math.random() * 44);
+            nextNpcRestroomRef.current.set(id, now + npcRestroomDelay(42, 44, now - visit.startedAt));
             return;
           }
           actor.tx = wp.x;
@@ -1526,7 +1528,7 @@ export function OfficeCanvas3D({
               actor.tz = visit.homePos.z;
               actor.tRot = visit.homeRot;
               actor.state = "sit";
-              nextNpcRestroomRef.current.set(id, now + 42 + Math.random() * 44);
+              nextNpcRestroomRef.current.set(id, now + npcRestroomDelay(42, 44, now - visit.startedAt));
             }
           }
         }
@@ -1549,7 +1551,7 @@ export function OfficeCanvas3D({
         staggerOffset: number,
       ) => {
         if (!nextNpcRestroomRef.current.has(id)) {
-          nextNpcRestroomRef.current.set(id, now + staggerOffset + Math.random() * 20);
+          nextNpcRestroomRef.current.set(id, now + npcRestroomDelay(staggerOffset, 20));
         }
         if (!canLeave || now < nextNpcRestroomRef.current.get(id)!) return false;
         const kind: "restroom" | "washFace" = Math.random() < 0.65 ? "restroom" : "washFace";
@@ -1558,6 +1560,7 @@ export function OfficeCanvas3D({
         const line = lines[Math.floor(Math.random() * lines.length)]!;
         const { outbound, returnRoute } = buildNpcRestroomRoute(role, homePos, target, curPos);
         npcRestroomVisitsRef.current.set(id, {
+          startedAt: now,
           kind,
           phase: "outbound",
           route: outbound,

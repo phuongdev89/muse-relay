@@ -62,11 +62,22 @@ try {
   let worker = await getWorker();
   assert.equal(worker.connection_state, "live");
   assert.equal(worker.muse_online, true);
-  assert.equal(worker.live_status, "sleeping", "fresh polling cannot keep a worker awake 149 minutes after work");
+  assert.equal(worker.live_status, "idle_awake", "fresh polling matches sidebar Live even with no recent work");
+
+  const report = db.prepare(`INSERT INTO relay_reported_status (muse_id, status, at)
+    SELECT id, ?, ? FROM relay_muses WHERE recipient = ?
+    ON CONFLICT(muse_id) DO UPDATE SET status = excluded.status, at = excluded.at`);
+  report.run("Sleep", now, recipient);
+  assert.equal((await getWorker()).live_status, "sleeping");
+  report.run("Live", now, recipient);
+  assert.equal((await getWorker()).live_status, "idle_awake");
+  report.run("Live", old, recipient);
+  assert.equal((await getWorker()).connection_state, "offline");
+  db.prepare("DELETE FROM relay_reported_status").run();
 
   insertMessage(randomUUID(), "chat", "Agent, confirm standby for upcoming production work. Reply briefly with OK.", now);
   worker = await getWorker();
-  assert.equal(worker.live_status, "sleeping", "standby ping must not wake the avatar");
+  assert.equal(worker.live_status, "idle_awake", "a Live worker stays idle after standby ping");
 
   db.prepare("UPDATE relay_messages SET completed_at = ? WHERE id = ?").run(new Date(Date.now() - 5 * 60_000).toISOString(), messageId);
   worker = await getWorker();
@@ -85,12 +96,12 @@ try {
     .run(JSON.stringify(progress), project);
   db.prepare("UPDATE relay_messages SET created_at = ?, claim_expires_at = ? WHERE id = ?").run(old, old, messageId);
   worker = await getWorker();
-  assert.equal(worker.live_status, "sleeping", "paused manager and expired processing jobs cannot keep the avatar working");
+  assert.equal(worker.live_status, "idle_awake", "expired jobs do not override the Live connection");
   assert.equal(worker.active_jobs_count, 0, "expired processing job gives active_jobs_count = 0 in room");
 
   db.prepare("UPDATE relay_cinema_managers SET status = 'running' WHERE project_id = ?").run(project);
   worker = await getWorker();
-  assert.equal(worker.live_status, "sleeping", "running manager cannot revive an expired job");
+  assert.equal(worker.live_status, "idle_awake", "running manager cannot revive an expired job");
   assert.equal(worker.active_jobs_count, 0);
 
   // ---- Fleet-wide Office endpoint (GET /api/office/fleet) ----
@@ -172,7 +183,7 @@ try {
   fleet = await getFleet();
   let artist = fleet.members.find((m: any) => m.display_name === "Artist");
   assert.equal(artist.connection_state, "live");
-  assert.equal(artist.live_status, "sleeping", "standby ping must not wake fleet Muse");
+  assert.equal(artist.live_status, "idle_awake", "Live agent remains idle after standby ping");
   assert.equal(artist.active_jobs_count, 0, "standby ping must not increment active_jobs_count");
   db.prepare("DELETE FROM relay_messages WHERE id = ?").run(standbyPendingId);
 
@@ -262,8 +273,8 @@ try {
     .run(old, old, artistMsgId);
   fleet = await getFleet();
   artist = fleet.members.find((m: any) => m.display_name === "Artist");
-  assert.equal(artist.live_status, "sleeping", "stale/expired message leaves fleet Muse sleeping");
-  assert.equal(artist.activity_state, "offline");
+  assert.equal(artist.live_status, "idle_awake", "stale work does not make a Live agent sleep");
+  assert.equal(artist.activity_state, "idle");
   assert.equal(artist.active_jobs_count, 0, "sleeping Muse with expired job has active_jobs_count = 0");
 
   // Fleet director summary from relay_openai_messages

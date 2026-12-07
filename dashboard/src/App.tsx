@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { isChatAgent } from "./lib/imageAgents";
 import { useRailPreference } from "./lib/useRailPreference";
 import { PwaInstallPrompt } from "./components/layout/PwaInstallPrompt";
 import {
@@ -615,7 +614,7 @@ export default function App() {
                 toolId={active.toolId}
                 projectId={active.projectId ?? null}
                 muses={muses}
-                openaiAgents={openaiAgents.filter(isChatAgent)}
+                openaiAgents={openaiAgents}
                 inspectorOpen={effectiveInspectorOpen}
                 onToggleInspector={toggleInspector}
                 onSelectProject={(projectId, opts) =>

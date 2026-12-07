@@ -2362,7 +2362,7 @@ function parseCinemaFlowStoryboard(raw: unknown, fallbackTopic = ""): CinemaFlow
     const s = item as Record<string, unknown>;
     const dur =
       typeof s.durationSeconds === "number" && Number.isFinite(s.durationSeconds)
-        ? Math.max(5, Math.min(10, Math.round(s.durationSeconds)))
+        ? Math.max(4, Math.min(10, Math.round(s.durationSeconds)))
         : idx === 0
           ? 5
           : 8;
@@ -2426,6 +2426,7 @@ export async function listToolProjects(
 }
 
 export async function createToolProject(input: {
+  production_settings?: Record<string, unknown>;
   llm_managed?: boolean;
   controller_recipient?: string | null;
   tool_id: string;
@@ -2459,6 +2460,7 @@ export async function getToolProject(
 export async function updateToolProject(
   id: string,
   patch: {
+    production_settings?: Record<string, unknown>;
     name?: string;
     description?: string;
     openai_agent_id?: string;

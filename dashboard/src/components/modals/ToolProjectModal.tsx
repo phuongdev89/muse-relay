@@ -1,4 +1,4 @@
-import { isChatAgent } from "../../lib/imageAgents";
+import { isChatAgent, isImageAgent } from "../../lib/imageAgents";
 import { useMemo, useState } from "react";
 import { createToolProject, updateToolProject } from "../../lib/api";
 import { museConnectionInfo } from "../../lib/format";
@@ -53,6 +53,12 @@ export function ToolProjectModal(props: {
     }
     return new Set();
   });
+  const stored = (project?.state ?? {}) as Record<string, unknown>;
+  const [productionSettings, setProductionSettings] = useState<Record<string, unknown>>(() => Object.fromEntries(
+    ["managerTimeoutSeconds", "qaPassScore", "maxQaFails", "imageQaFailsBeforeFallback", "imageAgentId"].map(key => [key, stored[key] ?? null]),
+  ));
+  const imageAgents = allOpenaiAgents.filter(agent => isImageAgent(agent) && !agent.archived_at);
+  const setSetting = (key: string, value: unknown) => setProductionSettings(current => ({...current, [key]: value}));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const productionMuses = muses.filter((muse) =>
@@ -105,6 +111,7 @@ export function ToolProjectModal(props: {
     setSaving(true);
     const res = project
       ? await updateToolProject(project.id, {
+          production_settings: productionSettings,
           name: trimmedName,
           description: trimmedDesc,
           openai_agent_id: controllerRecipient ? "" : openaiAgentId,
@@ -114,6 +121,7 @@ export function ToolProjectModal(props: {
         })
       : await createToolProject({
           tool_id: toolId,
+          production_settings: productionSettings,
           name: trimmedName,
           description: trimmedDesc,
           openai_agent_id: controllerRecipient ? "" : openaiAgentId,
@@ -134,7 +142,7 @@ export function ToolProjectModal(props: {
         : t("studio.createdToast", { name: res.project.name }),
     );
     onSaved(res.project, !isEdit);
-    if (res.project.manager?.enabled) window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
+    if (res.project.manager?.conversation_id) window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
     onClose();
   }
 
@@ -246,6 +254,31 @@ export function ToolProjectModal(props: {
           )}
         </fieldset>
 
+        <fieldset className="cinema-project-fields">
+          <legend>{lang === "vi" ? "Cấu hình sản xuất" : "Production settings"}</legend>
+          <p className="hint">{lang === "vi" ? "Để trống để kế thừa global. Giá trị riêng của project được ưu tiên. Giới hạn QA tính cho từng ảnh/video; chạm giới hạn sẽ dừng toàn bộ sản xuất." : "Leave blank to inherit global settings. Project values take priority. The QA limit applies per image/video; reaching it stops production."}</p>
+          {([
+            ["managerTimeoutSeconds", lang === "vi" ? "Timeout (giây)" : "Timeout (seconds)", 60, 3600],
+            ["qaPassScore", lang === "vi" ? "Điểm QA đạt" : "QA pass score", 1, 100],
+            ["maxQaFails", lang === "vi" ? "QA fail tối đa sẽ dừng" : "Maximum QA failures before stopping", 1, 100],
+          ] as const).map(([key, label, min, max]) => <label key={key} htmlFor={`tp-${key}`}>{label}
+            <input id={`tp-${key}`} type="number" min={min} max={max} step={1} placeholder="Global"
+              value={productionSettings[key] == null ? "" : String(productionSettings[key])}
+              onChange={event => setSetting(key, event.target.value === "" ? null : Number(event.target.value))}/>
+          </label>)}
+          <label htmlFor="tp-image-agent">{lang === "vi" ? "Agent model ảnh dự phòng" : "Fallback image model"}
+            <select id="tp-image-agent" value={String(productionSettings.imageAgentId ?? "")} onChange={event => setSetting("imageAgentId", event.target.value || null)}>
+              <option value="">{lang === "vi" ? "Không sử dụng" : "None"}</option>
+              {imageAgents.map(agent => <option key={agent.id} value={agent.id}>{agent.name} ({agent.model})</option>)}
+            </select>
+          </label>
+          {Boolean(productionSettings.imageAgentId) && <label htmlFor="tp-image-fails">{lang === "vi" ? "QA ảnh fail tối đa sẽ gọi model ảnh" : "Image QA failures before calling image model"}
+            <input id="tp-image-fails" type="number" min={1} max={100} step={1} placeholder="Global"
+              value={productionSettings.imageQaFailsBeforeFallback == null ? "" : String(productionSettings.imageQaFailsBeforeFallback)}
+              onChange={event => setSetting("imageQaFailsBeforeFallback", event.target.value === "" ? null : Number(event.target.value))}/>
+            <span className="hint">{lang === "vi" ? "Tổng QA fail của agent sản xuất + model ảnh chạm giới hạn dừng thì dừng hẳn. Video chỉ áp dụng giới hạn dừng." : "Production-agent plus image-model failures share the stop limit. Video uses only the stop limit."}</span>
+          </label>}
+        </fieldset>
         <ErrorMsg text={error} />
         <footer className="actions">
           <button type="button" className="btn-ghost" onClick={onClose}>{t("common.cancel")}</button>

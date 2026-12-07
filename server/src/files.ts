@@ -634,6 +634,56 @@ export function readGatewayFileBuffer(
   };
 }
 
+/** Produces a Canvas clip at its intended duration while preserving the full shot. */
+export async function conformGatewayVideoDuration(
+  gwPath: string,
+  ownerId: string,
+  seconds: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("invalid_video_duration");
+  if (!getGatewayFileForOwner(gwPath, ownerId)) throw new Error("gateway_file_not_found");
+  const file = readGatewayFileBuffer(gwPath);
+  const dir = await mkdtemp(path.join(tmpdir(), "canvas-video-"));
+  try {
+    const input = path.join(dir, "input");
+    const output = path.join(dir, "clip.mp4");
+    await writeFile(input, file.buffer);
+    const probe = await execFileAsync("ffprobe", [
+      "-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "v:0",
+      "-show_entries", "stream=duration:format=duration", "-of", "json", input,
+    ], { timeout: 15_000, signal });
+    const info = JSON.parse(probe.stdout);
+    const duration = Number(info.streams?.[0]?.duration ?? info.format?.duration);
+    if (!info.streams?.length || !Number.isFinite(duration) || duration <= 0) {
+      throw new Error("invalid_video_duration");
+    }
+    if (Math.abs(duration - seconds) < 0.005) return gwPath;
+
+    const tempo = duration / seconds;
+    await execFileAsync("ffmpeg", [
+      "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-i", input,
+      "-map", "0:v:0", "-map", "0:a:0?", "-t", String(seconds),
+      "-vf", `setpts=(PTS-STARTPTS)/${tempo},fps=30,tpad=stop_mode=clone:stop_duration=1`,
+      "-af", `atempo=${tempo},apad`,
+      "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-movflags", "+faststart", output,
+    ], { timeout: 60_000, signal });
+    const buffer = await readFile(output);
+    signal?.throwIfAborted();
+    return saveGatewayFile({
+      ownerId,
+      uploaderKind: "api",
+      filename: `${path.parse(file.name).name}-${seconds}s.mp4`,
+      mimeType: "video/mp4",
+      buffer,
+    }).gwPath;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 /** Converts a Gateway raster image buffer into a Vision-safe data URI, resizing/re-encoding to JPEG when > maxDirectBytes. */
 export async function imageBufferToVisionDataUrl(
   buffer: Buffer,

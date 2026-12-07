@@ -145,7 +145,7 @@ BƯỚC 4 — SCHEMA CLAIM (công việc nhận về)
       "thread_id": "string | null",   // tùy chọn, khớp ^[A-Za-z0-9_-]{1,64}$
       "aspect_ratio": "9:16|16:9|1:1|4:5|3:4 (image, chat) | 9:16|16:9 (video)",
       "count": 1-4,
-      "duration_seconds": 5-10,
+      "duration_seconds": 4-10,
       "resource_type": "auto|none|image|video|document|archive",
       "output_format": "auto|md|txt|csv|docx|xlsx|zip",
       "reference_file_paths": ["..."]      // định dạng gw://<uuid>/<name> (tối đa 4 cho image/chat hoặc 2 cho video); tải qua reference_signed_urls hoặc /functions/v1/files/:id

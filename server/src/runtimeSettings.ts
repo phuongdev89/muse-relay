@@ -9,6 +9,7 @@ export type RuntimeSettingKey =
   | "JOB_WAIT_TIMEOUT_MS"
   | "WARM_STAY_ON_WINDOW_MS"
   | "STAY_ON_KEEPALIVE_INTERVAL_MS"
+  | "IMAGE_QA_FAILS_BEFORE_FALLBACK"
   | "MAX_QA_ATTEMPTS"
   | "MIN_GOOD_SCORE"
   | "DEFAULT_QA_PASS_SCORE";
@@ -146,6 +147,14 @@ const RUNTIME_SETTINGS_SCHEMA: readonly RuntimeSettingMeta[] = [
       "Minimum interval in milliseconds between stay-on keepalive pings to keep an agent ready.",
   },
   {
+    key: "IMAGE_QA_FAILS_BEFORE_FALLBACK",
+    labelVi: "QA ảnh fail tối đa sẽ gọi model ảnh",
+    labelEn: "Image QA failures before image-model fallback",
+    category: "qa", type: "number", min: 1, max: 100, defaultValue: 2,
+    descriptionVi: "Ngưỡng mặc định để chuyển sang model ảnh đã chọn trong project. Chỉ áp dụng cho ảnh; giới hạn dừng vẫn tính tổng QA fail của cả hai loại agent.",
+    descriptionEn: "Default image QA failure threshold for switching to a project's selected image model. Video is excluded; the stop limit counts failures from both agent types.",
+  },
+  {
     key: "MAX_QA_ATTEMPTS",
     labelVi: "Số lần thử QA tối đa",
     labelEn: "Max QA Attempts",
@@ -155,9 +164,9 @@ const RUNTIME_SETTINGS_SCHEMA: readonly RuntimeSettingMeta[] = [
     max: 10,
     defaultValue: 3,
     descriptionVi:
-      "Số lượt thử lại tối đa khi một node không đạt QA trước khi xoay vòng agent hoặc báo thất bại.",
+      "Tổng QA fail tối đa cho mỗi ảnh/video trước khi dừng toàn bộ sản xuất; gồm cả agent sản xuất và model ảnh. Project có thể ghi đè.",
     descriptionEn:
-      "Maximum number of QA attempts for a node before rotating agents or failing the node.",
+      "Maximum combined production-agent and image-model QA failures per image/video before stopping production. Projects may override this.",
   },
   {
     key: "MIN_GOOD_SCORE",

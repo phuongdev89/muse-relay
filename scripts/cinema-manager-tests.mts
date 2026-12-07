@@ -1002,25 +1002,15 @@ try {
   assert.equal(scarceJobs.length, 2, "dispatches across all 2 available live image agents");
   assert.equal(scarceProg.nodes["0:startFrame"].dispatchedInRound, 2);
 
-  // Finish wave 1 (2 jobs) -> remaining 2 slots of roundTarget=4 fill immediately without exceeding 4!
   completeJob(scarceJobs[0].id, scarceFiles[0]!.gwPath);
   completeJob(scarceJobs[1].id, scarceFiles[1]!.gwPath);
-  await waitForIdleCinemaManagersForTest(scarceProject);
-
-  scarceProg = JSON.parse(cinemaManagerInfo(scarceProject)!.progress_json);
-  scarceJobs = Object.values(scarceProg.jobs) as Array<any>;
-  assert.equal(scarceJobs.length, 2, "fills remaining 2 slots of targetCount=4 once agents finish");
-  assert.equal(scarceProg.nodes["0:startFrame"].dispatchedInRound, 4);
-
-  completeJob(scarceJobs[0].id, scarceFiles[2]!.gwPath);
-  completeJob(scarceJobs[1].id, scarceFiles[3]!.gwPath);
   await waitForIdleCinemaManagersForTest(scarceProject);
 
   const scarceState = JSON.parse(
     (db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(scarceProject) as any).state_json,
   );
-  assert.equal(scarceState.scenes[0].startFrame.candidates.length, 4, "never exceeds targetCount=4 in a round");
-  assert.ok(scarceState.scenes[0].startFrame.selected?.file_path, "finalized after all 4 slots completed");
+  assert.equal(scarceState.scenes[0].startFrame.candidates.length, 2, "caps the round at two routed image workers");
+  assert.ok(scarceState.scenes[0].startFrame.selected?.file_path, "finalizes without dispatching a duplicate wave");
   customQaResponder = null;
 
   db.prepare("UPDATE relay_cinema_managers SET status = 'paused' WHERE project_id = ?").run(scarceProject);

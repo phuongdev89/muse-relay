@@ -963,3 +963,10 @@
     min-height: 30px;
   }
 }
+
+.office-production-logs { position: absolute; z-index: 30; top: 0; right: 0; bottom: 0; width: min(440px, 100%); display: flex; flex-direction: column; gap: 12px; padding: 16px; background: var(--panel, #171b27); color: var(--text, #eee); border-left: 1px solid var(--border, #394052); box-shadow: -12px 0 32px #0004; }
+.office-production-logs > header { display: flex; align-items: center; justify-content: space-between; }
+.office-production-log-items { overflow: auto; min-height: 0; flex: 1; }
+.office-production-log-items article { padding: 12px 0; border-bottom: 1px solid var(--border, #394052); }
+.office-production-log-items pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 6px 0; }
+.office-production-log-items small { opacity: .65; }

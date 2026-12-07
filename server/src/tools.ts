@@ -1,3 +1,5 @@
+import { checkProductionQuotas, hasProductionQuota, requireProductionQuota } from "./productionQuota.js";
+import { PRODUCTION_SETTING_KEYS } from "./productionSettings.js";
 import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
@@ -21,6 +23,7 @@ import {
 import { recordOfficeApprovalsFromStateDiff } from "./office.js";
 import { validateResourcePath } from "./resources.js";
 import {
+  conformGatewayVideoDuration,
   extractGatewayFileIds,
   getGatewayFileForOwner,
   parseGatewayFilePath,
@@ -85,6 +88,7 @@ export type ToolProjectStatus = "active" | "done";
 
 export interface ToolProjectSummary {
   manager?: ReturnType<typeof cinemaManagerInfo>;
+  state: Record<string, unknown>;
   id: string;
   tool_id: string;
   name: string;
@@ -403,6 +407,7 @@ function rowToProjectSummary(row: ToolProjectDbRow): ToolProjectSummary {
   const { topic, scene_count } = extractSummaryFromState(state);
   return {
     manager: cinemaManagerInfo(row.id),
+    state: Object.fromEntries(PRODUCTION_SETTING_KEYS.filter(key => key in state).map(key => [key, state[key]])),
     id: row.id,
     tool_id: row.tool_id,
     name: row.name,
@@ -1570,7 +1575,7 @@ Strict storyboard structural & parallel DAG rules:
    - Connect "start_i" -> "end_i" for continuous single-camera shots where the End Frame must preserve the exact Start Frame setup. Omit "start_i" -> "end_i" only if start and end are visually independent cuts.
    - Connect "end_i" -> "start_j" ONLY when scene j is an exact direct physical/frame continuation from scene i's ending frame. Independent scenes/angles should NOT depend on prior scenes' end frames so they generate in parallel.
    - Keep incoming edges concise (<= 4 total visual refs per frame including character refs).
-6. Model durations: Supported integer seconds clamped strictly between 5 and 10 (5, 6, 7, 8, 9, 10) for Muse video relay compatibility.
+6. Model durations: Supported integer seconds clamped strictly between 4 and 10 (4, 5, 6, 7, 8, 9, 10) for Muse video relay compatibility.
 7. Output budget & escaping: Keep every asset prompt, startPrompt, endPrompt, and videoPrompt vivid, complete, and strictly under 3000 characters. Inside JSON strings, escape newlines properly as \\n before Negative: (e.g., "...\\nNegative: ...").
 
 Mandatory prompt engineering standard (Star Topology + First->Last Context Locking + Frames-to-Video 3A):
@@ -1813,7 +1818,7 @@ function normalizeCinemaFlowStoryboard(
     const rawDuration = hasNumericDuration ? Number(s.durationSeconds) : NaN;
     const fallbackDuration = idx === 0 ? 5 : 8;
     const durationSeconds = Number.isFinite(rawDuration)
-      ? Math.min(10, Math.max(5, Math.round(rawDuration)))
+      ? Math.min(10, Math.max(4, Math.round(rawDuration)))
       : fallbackDuration;
 
     return {
@@ -1883,6 +1888,24 @@ function handleListProjects(req: Request, res: Response): void {
   res.json({ projects: rows.map(rowToProjectSummary) });
 }
 
+function validateProductionSettings(raw: unknown, ownerId: string): Record<string, unknown> {
+  if (!isRecord(raw)) throw new Error("invalid_production_settings");
+  const ranges: Record<string, [number, number]> = { managerTimeoutSeconds: [60, 3600], qaPassScore: [1, 100], maxQaFails: [1, 100], imageQaFailsBeforeFallback: [1, 100] };
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!(PRODUCTION_SETTING_KEYS as readonly string[]).includes(key)) throw new Error("invalid_production_setting");
+    if (value === null) { result[key] = null; continue; }
+    if (key === "imageAgentId") {
+      if (value !== "" && (typeof value !== "string" || !db.prepare("SELECT id FROM relay_agents_openai WHERE id = ? AND owner_id = ? AND modality = 'image' AND archived_at IS NULL").get(value, ownerId))) throw new Error("invalid_image_agent");
+    } else {
+      const [min, max] = ranges[key]!;
+      if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) throw new Error(`invalid_${key}`);
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
 async function handleCreateProject(req: Request, res: Response): Promise<void> {
   const auth = getOwnerAuth(req);
   if (!isRecord(req.body)) {
@@ -1943,6 +1966,9 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
     return;
   }
 
+  let productionSettings: Record<string, unknown> = {};
+  try { if (req.body.production_settings !== undefined) productionSettings = validateProductionSettings(req.body.production_settings, auth.userId); }
+  catch (error) { res.status(400).json({ error: (error as Error).message }); return; }
   const id = randomUUID();
   const now = new Date().toISOString();
   const initialRrCursors: RrCursors = { image: 0, video: 0, chat: 0 };
@@ -1964,13 +1990,13 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
     description,
     agentCheck.agentId,
     JSON.stringify(productionRecipients),
-    "{}",
+    JSON.stringify(productionSettings),
     JSON.stringify(initialRrCursors),
     now,
     now,
   );
   const llmManaged = req.body.llm_managed ?? (controller.recipient !== null);
-  if (llmManaged || controller.recipient) {
+  {
     ensureCinemaManagerConversation(id, auth.userId, llmManaged);
     configureCinemaManager(id, auth.userId, llmManaged);
     if (controller.recipient) {
@@ -1991,7 +2017,7 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
       description,
       openai_agent_id: agentCheck.agentId,
       muse_recipients: productionRecipients,
-      state: {},
+      state: productionSettings,
       state_revision: 0,
       status: "active",
       rr_cursors: initialRrCursors,
@@ -2413,6 +2439,7 @@ const updateProjectTx = db.transaction(
     openaiAgentId?: string;
     museRecipientsJson?: string;
     incomingState?: Record<string, unknown>;
+    productionSettings?: Record<string, unknown>;
     baseStateRevision?: number;
     baseUpdatedAt?: string;
     status?: ToolProjectStatus;
@@ -2436,10 +2463,19 @@ const updateProjectTx = db.transaction(
         opts.baseStateRevision,
         opts.baseUpdatedAt,
       );
+      const stored = parseJsonObject(latest.state_json);
+      for (const key of PRODUCTION_SETTING_KEYS) {
+        if (key in stored) mergedState[key] = stored[key];
+        else delete mergedState[key];
+      }
       nextStateJson = JSON.stringify(mergedState);
       nextStateRevision = latest.state_revision + 1;
     }
 
+    if (opts.productionSettings !== undefined) {
+      nextStateJson = JSON.stringify({ ...parseJsonObject(nextStateJson), ...opts.productionSettings });
+      nextStateRevision = latest.state_revision + 1;
+    }
     const nextStatus = opts.status ?? normalizeProjectStatus(latest.status);
 
     updateProjectStmt.run(
@@ -2458,9 +2494,7 @@ const updateProjectTx = db.transaction(
     if (opts.llmManaged !== undefined || opts.controllerRecipient !== undefined) {
       const existingManager = cinemaManagerInfo(opts.projectId);
       const enabled = opts.llmManaged ?? Boolean(existingManager?.enabled);
-      if (opts.controllerRecipient && !existingManager) {
-        ensureCinemaManagerConversation(opts.projectId, opts.ownerId, enabled);
-      }
+      ensureCinemaManagerConversation(opts.projectId, opts.ownerId, enabled);
       configureCinemaManager(opts.projectId, opts.ownerId, enabled);
       if (opts.controllerRecipient !== undefined) {
         db.prepare("UPDATE relay_cinema_managers SET controller_recipient = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?")
@@ -2508,7 +2542,8 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     req.body.muse_recipients === undefined &&
     req.body.state === undefined &&
     req.body.controller_recipient === undefined &&
-    req.body.llm_managed === undefined;
+    req.body.llm_managed === undefined &&
+    req.body.production_settings === undefined;
 
   if (cinemaManagerInfo(existing.id)?.status === "running" && !isStatusOnlyPatch) {
     res.status(409).json({ error: "Stop LLM production before editing this project" }); return;
@@ -2614,6 +2649,9 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     nextRecipientsJson = JSON.stringify(museCheck.recipients);
   }
 
+  let productionSettings: Record<string, unknown> | undefined;
+  try { if (req.body.production_settings !== undefined) productionSettings = validateProductionSettings(req.body.production_settings, auth.userId); }
+  catch (error) { res.status(400).json({ error: (error as Error).message }); return; }
   let incomingState: Record<string, unknown> | undefined;
   if (req.body.state !== undefined) {
     if (!isRecord(req.body.state)) {
@@ -2656,6 +2694,7 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     openaiAgentId: nextAgentId,
     museRecipientsJson: nextRecipientsJson,
     incomingState,
+    productionSettings,
     baseStateRevision,
     baseUpdatedAt,
     status: nextStatus,
@@ -3109,6 +3148,7 @@ async function runSingleMuseGenerationJob(opts: {
   } = opts;
 
   try {
+    await requireProductionQuota(ownerId, targetMuse, signal);
     const resolvedRefs = await resolveRefsForTargetMuse(
       refPaths,
       targetMuse,
@@ -3145,12 +3185,13 @@ async function runSingleMuseGenerationJob(opts: {
         : {
             prompt: jobPrompt,
             aspect_ratio: aspectRatio,
-            duration_seconds: durationSeconds,
+            duration_seconds: Math.max(5, durationSeconds),
             ...(resolvedRefs.length > 0
               ? { reference_file_paths: resolvedRefs }
               : {}),
           };
 
+    await requireProductionQuota(ownerId, targetMuse, signal);
     const job = await insertMuseJob({
       ownerId,
       recipient: targetMuse.recipient,
@@ -3188,11 +3229,17 @@ async function runSingleMuseGenerationJob(opts: {
     }
 
     const output = readResultOutput(outcome.output);
+    const paths: string[] = [];
+    for (const filePath of output.paths) {
+      paths.push(kind === "video" && durationSeconds === 4
+        ? await conformGatewayVideoDuration(filePath, ownerId, durationSeconds, signal)
+        : filePath);
+    }
     return {
       index: jobIndex,
       recipient: targetMuse.recipient,
       muse_name: targetMuse.name,
-      file_paths: output.paths,
+      file_paths: paths,
       error: null,
     };
   } catch (err) {
@@ -3301,12 +3348,11 @@ async function handleProjectGenerate(
     if (
       typeof req.body.count !== "number" ||
       !Number.isInteger(req.body.count) ||
-      req.body.count < 1 ||
-      req.body.count > 4
+      req.body.count < 1
     ) {
       res.status(400).json({
         error: "invalid_count",
-        message: "count must be an integer 1-4",
+        message: "count must be a positive integer",
       });
       return;
     }
@@ -3322,12 +3368,12 @@ async function handleProjectGenerate(
     if (
       typeof req.body.duration_seconds !== "number" ||
       !Number.isInteger(req.body.duration_seconds) ||
-      req.body.duration_seconds < 5 ||
+      req.body.duration_seconds < 4 ||
       req.body.duration_seconds > 10
     ) {
       res.status(400).json({
         error: "invalid_duration_seconds",
-        message: "duration_seconds must be an integer 5-10",
+        message: "duration_seconds must be an integer 4-10",
       });
       return;
     }
@@ -3374,8 +3420,9 @@ async function handleProjectGenerate(
   }
 
   const controller = cinemaManagerInfo(project.id)?.controller_recipient;
-  const configuredRecipients = parseMuseRecipients(project.muse_recipients_json)
-    .filter((recipient) => recipient.toLowerCase() !== controller?.toLowerCase());
+  const configuredRecipients = [...new Set(parseMuseRecipients(project.muse_recipients_json)
+    .map(recipient => recipient.toLowerCase()))]
+    .filter(recipient => recipient !== controller?.toLowerCase());
   const resolvedMuses = await Promise.all(
     configuredRecipients.map((rec) => resolveMuseModel(auth.userId, rec)),
   );
@@ -3392,6 +3439,14 @@ async function handleProjectGenerate(
     return;
   }
 
+  if (count > capable.length) {
+    res.status(400).json({
+      error: "invalid_count",
+      message: `count exceeds the ${capable.length} configured ${kind} workers`,
+    });
+    return;
+  }
+
   const liveCapable = capable.filter((muse) => isMuseLive(muse));
   if (liveCapable.length === 0) {
     res.status(503).json({
@@ -3401,12 +3456,19 @@ async function handleProjectGenerate(
     return;
   }
 
-  const jobCount = count;
+  const quotas = checkProductionQuotas(auth.userId, liveCapable);
+  const quotaCapable = liveCapable.filter(agent => hasProductionQuota(quotas.get(agent.recipient.toLowerCase())));
+  if (!quotaCapable.length) {
+    res.status(409).json({error: liveCapable.some(agent => !quotas.has(agent.recipient.toLowerCase())) ? "quota_check_pending" : "agent_quota_exhausted",
+      message: "Đang kiểm tra hạn mức hoặc agent đã hết quota. Chỉ giao việc khi còn quota free hoặc bổ sung."});
+    return;
+  }
+  const jobCount = Math.min(count, quotaCapable.length);
   const assignedMuses = reserveMuseRoundRobinTx.immediate(
     project.id,
     auth.userId,
     kind,
-    liveCapable,
+    quotaCapable,
     jobCount,
   );
   if (!assignedMuses) {

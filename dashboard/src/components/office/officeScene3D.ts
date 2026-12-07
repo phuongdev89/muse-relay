@@ -1,3 +1,4 @@
+import { officeDeskGrid } from "./officeLayout";
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import type { OfficeFleetProject } from "../../types";
@@ -1545,24 +1546,15 @@ export function buildOfficeEnvironment(
   const loungeCols =
     projectCount <= 1 ? 1 : projectCount <= 4 ? 2 : Math.min(3, Math.ceil(projectCount / 2));
   const loungeRows = projectCount > 0 ? Math.ceil(projectCount / loungeCols) : 0;
-  const leftW = Math.max(13.6, 5.2 + loungeCols * 4.0 + 2.2);
+  const leftW = Math.max(12.2, 5.0 + loungeCols * 3.6 + 2.0);
   const bossRoomD = 8.8;
   const loungeD = Math.max(15.2, 3.6 + loungeRows * 3.8);
 
-  const deskCols =
-    museCount === 0
-      ? 0
-      : museCount <= 2
-        ? museCount
-        : museCount <= 6
-          ? 3
-          : museCount <= 12
-            ? 4
-            : Math.min(6, Math.ceil(Math.sqrt(museCount * 1.35)));
-  const deskRows = deskCols > 0 ? Math.ceil(museCount / deskCols) : 0;
-  const deskStepX = 4.2;
+  const deskGrid = officeDeskGrid(museCount);
+  const deskRows = deskGrid.rows;
+  const deskStepX = deskGrid.stepX;
   const deskStepZ = 4.6;
-  const workW = Math.max(18.0, 2.8 + Math.max(1, deskCols) * deskStepX + 4.8);
+  const workW = deskGrid.width;
   const workD = Math.max(24.0, 5.2 + deskRows * deskStepZ + 2.5);
 
   const bedCols = museCount === 0 ? 0 : museCount <= 6 ? 1 : 2;
@@ -1829,7 +1821,7 @@ export function buildOfficeEnvironment(
   });
   const windows: OfficePositions["windows"] = [];
   const scenery = Array.from({ length: 4 }, (_, i) => makeScenery(i));
-  const winCount = Math.max(3, Math.min(5, Math.floor((workW - 4) / 5.5)));
+  const winCount = Math.max(1, Math.min(5, Math.floor((workW - 4) / 4.8)));
   const winStart = workDivX + 3.2;
   const winEnd = dormDivX - 4.2;
   const winStep = winCount > 1 ? (winEnd - winStart) / (winCount - 1) : 0;
@@ -2446,7 +2438,7 @@ export function buildOfficeEnvironment(
   projects.forEach((proj, idx) => {
     const col = idx % loungeCols;
     const row = Math.floor(idx / loungeCols);
-    const sofaX = minX + 6.6 + col * 4.0;
+    const sofaX = minX + 6.6 + col * 3.6;
     const sofaZ = bossDivZ + 2.5 + row * 3.8;
     const sofaColor = sofaColors[idx % sofaColors.length]!;
     const pillowColor = pillowAccents[idx % pillowAccents.length]!;
@@ -2734,8 +2726,7 @@ export function buildOfficeEnvironment(
   ];
 
   for (let i = 0; i < museCount; i++) {
-    const col = i % deskCols;
-    const row = Math.floor(i / deskCols);
+    const {column: col, row} = deskGrid.slot(i);
     const dx = workDivX + 3.2 + col * deskStepX;
     const dz = minZ + 4.8 + row * deskStepZ;
     const desk = new THREE.Group();

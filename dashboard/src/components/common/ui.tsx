@@ -91,8 +91,9 @@ export function Modal(props: {
   labelledBy: string;
   children: ReactNode;
   wide?: boolean;
+  belowDialog?: ReactNode;
 }) {
-  const { open, dismissable = true, onClose, labelledBy, children, wide } = props;
+  const { open, dismissable = true, onClose, labelledBy, children, wide, belowDialog } = props;
   const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -132,6 +133,7 @@ export function Modal(props: {
       >
         {children}
       </div>
+      {belowDialog}
     </div>
   );
 }

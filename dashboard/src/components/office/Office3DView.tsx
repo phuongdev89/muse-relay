@@ -1,3 +1,4 @@
+import { OfficeProductionLogs } from "./OfficeProductionLogs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchUsageReports, getOfficeFleet, type UsageReport } from "../../lib/api";
 import { tNow, useLang, type I18nKey } from "../../lib/i18n";
@@ -34,7 +35,8 @@ export function Office3DView({
   usageReports: propUsageReports,
   onOpenMuse,
 }: Office3DViewProps) {
-  const { t } = useLang();
+  const { t, lang } = useLang();
+  const [logsOpen, setLogsOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<OfficeRoomSnapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [fetchedUsageReports, setFetchedUsageReports] = useState<Map<string, UsageReport>>(
@@ -168,7 +170,8 @@ export function Office3DView({
   if (projects.length > 0) statParts.push(t("office3d.stat.guests", { count: projects.length }));
 
   return (
-    <div className="office3d-root">
+    <div className="office3d-root" style={{position: "relative"}}>
+      {logsOpen && <OfficeProductionLogs onClose={() => setLogsOpen(false)} />}
       <header className="office3d-topbar">
         <div className="office3d-topbar-left">
           <h2 className="office3d-title">{t("office3d.title")}</h2>
@@ -180,6 +183,7 @@ export function Office3DView({
         </div>
 
         <div className="office3d-topbar-right">
+          <button type="button" className="office-btn-sm" aria-expanded={logsOpen} aria-controls="office-production-logs" onClick={() => setLogsOpen(open => !open)}>{lang === "vi" ? "Nhật ký" : "Logs"}</button>
           {selectedRecipient && onOpenMuse && (
             <button
               type="button"

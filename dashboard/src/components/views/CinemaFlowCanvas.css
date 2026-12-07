@@ -957,9 +957,17 @@
   background: rgba(190, 18, 60, 0.9);
 }
 
-.cf-cand-grid {
+.cf-cand-pages {
   width: 100%;
   height: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.cf-cand-grid {
+  flex: 1;
+  min-height: 0;
   padding: 0.35rem;
   display: grid;
   gap: 0.35rem;
@@ -972,6 +980,7 @@
 
 .cf-cand-grid.count-2 {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
 }
 
 .cf-cand-grid.count-3,
@@ -980,21 +989,38 @@
   grid-template-rows: repeat(2, minmax(0, 1fr));
 }
 
-.cf-cand-streaming-pill {
-  position: absolute;
-  left: 8px;
-  bottom: 8px;
-  display: inline-flex;
+.cf-cand-footer {
+  display: flex;
+  justify-content: space-between;
   align-items: center;
   gap: 0.35rem;
-  padding: 0.2rem 0.5rem;
-  border-radius: var(--radius-pill);
-  background: rgba(15, 23, 42, 0.85);
-  border: 1px solid rgba(56, 189, 248, 0.45);
-  color: #e0f2fe;
+  padding: 0 0.35rem 0.3rem;
+}
+
+.cf-cand-progress,
+.cf-cand-pagination {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
   font: 600 0.64rem var(--font-mono);
-  pointer-events: none;
-  z-index: 3;
+}
+
+.cf-cand-pagination {
+  flex: none;
+  margin-left: auto;
+}
+
+.cf-cand-pagination button {
+  display: grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.4rem;
+  border: 1px solid var(--color-rule-strong);
+  border-radius: 4px;
+}
+
+.cf-cand-pagination button:disabled {
+  opacity: 0.4;
 }
 
 .cf-cand-tile {
@@ -1201,3 +1227,22 @@
   color: var(--color-ink);
   white-space: pre;
 }
+
+.cf-count-slider .cf-field-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.cf-count-slider input[type="range"] {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--color-accent);
+}
+
+.cf-preview-navigation { display: flex; align-items: center; gap: 4px; }
+.cf-preview-navigation .cf-modal-media-box { flex: 1; min-width: 0; }
+.cf-preview-count { text-align: center; }
+.cf-preview-nodes { position: relative; display: flex; gap: 6px; overflow-x: auto; max-width: 46rem; padding: 6px; margin: 8px auto 0; border: 1px solid var(--color-rule-strong); border-radius: 12px; background: var(--color-paper-2); }
+.cf-preview-nodes button { flex: none; white-space: nowrap; }
+.cf-preview-navigation button { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; }

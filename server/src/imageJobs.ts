@@ -24,7 +24,7 @@ interface JobRow {
   output_json: string; error_code: string | null; error_message: string | null;
   created_at: string; started_at: string | null; completed_at: string | null; updated_at: string;
 }
-interface JobSnapshot { name: string; model: string; base_url: string; config: ImageConfig; effective_prompt: string; provider_fingerprint: string; }
+interface JobSnapshot { production_project_id?: string; name: string; model: string; base_url: string; config: ImageConfig; effective_prompt: string; provider_fingerprint: string; }
 interface PersistedOutput { index: number; file_path: string; width: number; height: number; mime_type: string; revised_prompt?: string; }
 interface StagedOutput { index: number; filename?: string; url?: string; revised_prompt?: string; error_code?: string; }
 interface OutputManifest { outputs: StagedOutput[]; }
@@ -179,18 +179,24 @@ async function persistOutputs(row: JobRow): Promise<void> {
     finishJob(row.id, "failed", outputs.length ? "image_partial_output" : "image_output_save_failed", outputs.length ? "Some images were saved; another output could not be imported. Saved images are still available." : "The provider result was received, but image files could not be imported safely.");
   } else { finishJob(row.id, "succeeded"); removeStaging(row.id); }
 }
+function assertProductionAccess(row: JobRow, snapshot: JobSnapshot): boolean {
+  if (!snapshot.production_project_id) return false;
+  const project = db.prepare(`SELECT p.state_json FROM relay_tool_projects p JOIN relay_cinema_managers m ON m.project_id = p.id AND m.owner_id = p.owner_id WHERE p.id = ? AND p.owner_id = ? AND m.enabled = 1 AND m.status = 'running'`).get(snapshot.production_project_id, row.owner_id) as {state_json: string} | undefined;
+  if (!project || parseJson<Record<string, unknown>>(project.state_json, {}).imageAgentId !== row.agent_id) reject("image_production_access_revoked", 403);
+  return true;
+}
 async function runJob(id: string): Promise<void> {
   let row = jobById(id); if (!row) return;
   try {
     if (row.status === "persisting") { await persistOutputs(row); return; }
     const agent = agentById(row.agent_id, row.owner_id);
     if (!actorActive(row.actor_id, row.owner_id)) reject("image_actor_disabled", 403);
+    const snapshot = parseJson<JobSnapshot>(row.snapshot_json, {} as JobSnapshot);
     if (row.conversation_id) assertMembership(conversationById(row.conversation_id, row.owner_id), agent.id, row.owner_id);
-    else {
+    else if (!assertProductionAccess(row, snapshot)) {
       const actor = db.prepare("SELECT role FROM owner_users WHERE id = ?").get(row.actor_id) as { role: string } | undefined;
       if (actor?.role !== "admin") reject("admin_required", 403);
     }
-    const snapshot = parseJson<JobSnapshot>(row.snapshot_json, {} as JobSnapshot);
     assertProviderUnchanged(agent, snapshot);
     const refs = await references(parseJson<string[]>(row.input_json, []), row.owner_id, snapshot.config);
     if (stopped) { db.prepare("UPDATE relay_image_jobs SET status = 'queued', stage = 'queued', started_at = NULL WHERE id = ? AND status = 'running' AND upstream_started_at IS NULL").run(id); return; }
@@ -199,16 +205,16 @@ async function runJob(id: string): Promise<void> {
     const currentAgent = agentById(row.agent_id, row.owner_id);
     assertProviderUnchanged(currentAgent, snapshot);
     if (row.conversation_id) assertMembership(conversationById(row.conversation_id, row.owner_id), row.agent_id, row.owner_id);
-    else if (!(db.prepare("SELECT 1 FROM owner_users WHERE id = ? AND role = 'admin'").get(row.actor_id))) reject("admin_required", 403);
+    else if (!assertProductionAccess(row, snapshot) && !(db.prepare("SELECT 1 FROM owner_users WHERE id = ? AND role = 'admin'").get(row.actor_id))) reject("admin_required", 403);
     const stamp = now();
     const changed = db.prepare("UPDATE relay_image_jobs SET upstream_started_at = ?, stage = 'generating', updated_at = ? WHERE id = ? AND status = 'running'").run(stamp, stamp, id);
     if (!changed.changes) return;
     const response = await requestProviderImages({ baseUrl: snapshot.base_url, apiKey: currentAgent.api_key, model: snapshot.model, prompt: snapshot.effective_prompt, config: snapshot.config, options: parseJson(row.options_json, {}), operation: row.operation, references: refs });
-    if (!jobById(id)) return;
+    if (jobById(id)?.status !== "running") return;
     // Durable local staging is written before the DB moves to persisting.
     stageOutputs(id, response.outputs, snapshot.config);
     db.prepare("UPDATE relay_image_jobs SET status = 'persisting', stage = 'persisting', provider_request_id = ?, updated_at = ? WHERE id = ? AND status = 'running'").run(response.requestId, now(), id);
-    row = jobById(id); if (row) await persistOutputs(row);
+    row = jobById(id); if (row?.status === "persisting") await persistOutputs(row);
   } catch (err) {
     if (!jobById(id)) { removeStaging(id); return; }
     if (err instanceof ImageProviderError) finishJob(id, err.uncertain ? "unknown" : "failed", err.code, err.message);
@@ -260,7 +266,9 @@ function cancelConversationQueue(conversation: string, agentId: string): void {
   for (const row of jobs) cancelQueued(row, "image_participant_removed");
 }
 async function enqueue(req: Request, conversationId: string | null, adminTest: boolean) {
-  const auth = getOwnerAuth(req); const body = bodyOf(req);
+  return enqueueImage(getOwnerAuth(req), bodyOf(req), conversationId, adminTest);
+}
+function enqueueImage(auth: {userId: string; actorId: string; displayName: string}, body: Record<string, unknown>, conversationId: string | null, adminTest: boolean, productionProjectId?: string) {
   const allowed = new Set(["agent_id", "client_request_id", "operation", "prompt", "reference_file_paths", "options", "reply_to_message_id"]);
   if (Object.keys(body).some(k => !allowed.has(k))) reject("unknown_image_job_field");
   const agentId = uuid(body.agent_id, "invalid_agent_id");
@@ -278,7 +286,7 @@ async function enqueue(req: Request, conversationId: string | null, adminTest: b
   const optionsRaw = body.options ?? {};
   if (!object(optionsRaw)) reject("invalid_image_options");
   const reply = body.reply_to_message_id === undefined ? null : uuid(body.reply_to_message_id, "invalid_reply_to_message_id");
-  const hash = createHash("sha256").update(canonical({ agentId, conversationId, operation, prompt, refs, options: optionsRaw, reply, adminTest })).digest("hex");
+  const hash = createHash("sha256").update(canonical({ agentId, conversationId, operation, prompt, refs, options: optionsRaw, reply, adminTest, ...(productionProjectId ? {productionProjectId} : {}) })).digest("hex");
   const previous = db.prepare("SELECT * FROM relay_image_jobs WHERE owner_id = ? AND client_request_id = ?").get(auth.userId, requestId) as JobRow | undefined;
   if (previous) { if (previous.request_hash !== hash) reject("image_idempotency_conflict", 409); return { job: publicJob(previous), reused: true }; }
   const agent = agentById(agentId, auth.userId);
@@ -292,7 +300,7 @@ async function enqueue(req: Request, conversationId: string | null, adminTest: b
   // Enqueue performs no decoding or provider work. The bounded worker validates
   // the actual bytes only after queue/rate/concurrency admission.
   assertReferenceMetadata(refs, auth.userId, config);
-  const snapshot: JobSnapshot = { name: agent.name, model: agent.model, base_url: agent.base_url, config, effective_prompt: [agent.system_prompt?.trim(), prompt].filter(Boolean).join("\n\n"), provider_fingerprint: providerFingerprint(agent) };
+  const snapshot: JobSnapshot = { ...(productionProjectId ? {production_project_id: productionProjectId} : {}), name: agent.name, model: agent.model, base_url: agent.base_url, config, effective_prompt: [agent.system_prompt?.trim(), prompt].filter(Boolean).join("\n\n"), provider_fingerprint: providerFingerprint(agent) };
   const id = randomUUID(); const ownerMessage = conversationId ? randomUUID() : null; const resultMessage = conversationId ? randomUUID() : null; const stamp = now();
   const row = db.transaction(() => {
     const dup = db.prepare("SELECT * FROM relay_image_jobs WHERE owner_id = ? AND client_request_id = ?").get(auth.userId, requestId) as JobRow | undefined;
@@ -315,7 +323,7 @@ async function enqueue(req: Request, conversationId: string | null, adminTest: b
     }
     return jobById(id)!;
   })();
-  void pump();
+  queueMicrotask(() => { void pump(); });
   return { job: publicJob(row), reused: row.id !== id };
 }
 export function mountImageJobs(app: Express): void {
@@ -389,4 +397,11 @@ export function mountImageJobs(app: Express): void {
     })();
     res.json(result);
   }));
+}
+
+/** Internal production entry: verifies project ownership and its selected image model. */
+export function enqueueProductionImage(ownerId: string, projectId: string, body: Record<string, unknown>) {
+  const project = db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?").get(projectId, ownerId) as {state_json: string} | undefined;
+  if (!project || parseJson<Record<string, unknown>>(project.state_json, {}).imageAgentId !== body.agent_id) reject("image_agent_not_in_project", 403);
+  return enqueueImage({userId: ownerId, actorId: ownerId, displayName: "Production"}, body, null, false, projectId).job;
 }

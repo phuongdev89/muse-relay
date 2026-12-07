@@ -1,3 +1,6 @@
+import { CanvasCandidateGrid } from "../studio/CanvasCandidateGrid";
+import { type CanvasPreviewMedia, candidateIndexAfterDeletion, previewImageGallery, canvasPreviewImages, canvasFrameCandidatePreviews, candidateImageTitle } from "../studio/canvasPreview";
+import { ImagePreviewNavigation, ImagePreviewNodeStrip } from "../studio/ImagePreviewNavigation";
 import {
   Fragment,
   useCallback,
@@ -69,6 +72,7 @@ import {
 import { Modal, copyText, toast } from "../common/ui";
 import { ProjectDoneButton } from "../studio/ProjectDoneButton";
 import { CanvasImageUploadButton } from "../studio/CanvasImageUploadButton";
+import { CanvasCountSlider } from "../studio/CanvasCountSlider";
 import "./CinemaFlowCanvas.css";
 
 const CARD_WIDTH = 320;
@@ -82,7 +86,6 @@ const PORT_IN_Y_OFFSET = 72;
 const PORT_OUT_Y_OFFSET = 300;
 
 const ASPECT_RATIOS = ["9:16", "16:9", "1:1", "4:5", "3:4"] as const;
-const CANDIDATE_COUNTS = [1, 2, 3, 4] as const;
 
 const WONDER_MINIS_KNOWLEDGE = {
   version: "CINEMAFLOW - 2026-11-26",
@@ -146,7 +149,7 @@ const SAMPLE_STORYBOARD_JSON = JSON.stringify(SAMPLE_STORYBOARD_DATA, null, 2);
 
 function clampDuration(raw: unknown, fallback = 8): number {
   const num = typeof raw === "number" && Number.isFinite(raw) ? Math.round(raw) : fallback;
-  return Math.max(5, Math.min(10, num));
+  return Math.max(4, Math.min(10, num));
 }
 
 function clampSceneCount(raw: unknown, fallback = 8): number {
@@ -374,7 +377,7 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
       ? r.aspectRatio
       : "9:16";
   const genCountPerNode =
-    typeof r.genCountPerNode === "number" && r.genCountPerNode >= 1 && r.genCountPerNode <= 4
+    typeof r.genCountPerNode === "number" && r.genCountPerNode >= 1 && Number.isFinite(r.genCountPerNode)
       ? Math.round(r.genCountPerNode)
       : 4;
   const videoAspectRatio =
@@ -385,7 +388,7 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
   const videoGenCountPerNode =
     typeof r.videoGenCountPerNode === "number" &&
     r.videoGenCountPerNode >= 1 &&
-    r.videoGenCountPerNode <= 4
+    Number.isFinite(r.videoGenCountPerNode)
       ? Math.round(r.videoGenCountPerNode)
       : 1;
   const defaultVideoDuration = clampDuration(r.defaultVideoDuration, 8);
@@ -1482,11 +1485,9 @@ export function CinemaFlowCanvas(props: {
   const aspectRatioRef = useRef<string>(aspectRatio);
   aspectRatioRef.current = aspectRatio;
   const genCountRef = useRef<number>(genCountPerNode);
-  genCountRef.current = genCountPerNode;
   const videoAspectRatioRef = useRef<string>(videoAspectRatio);
   videoAspectRatioRef.current = videoAspectRatio;
   const videoGenCountRef = useRef<number>(videoGenCountPerNode);
-  videoGenCountRef.current = videoGenCountPerNode;
   const autoSequentialRef = useRef<boolean>(autoSequential);
   autoSequentialRef.current = autoSequential;
   const autoReuseRef = useRef<boolean>(autoReuseImages);
@@ -1694,12 +1695,9 @@ export function CinemaFlowCanvas(props: {
   const [showKnowledgeModal, setShowKnowledgeModal] = useState(false);
   const [showSampleModal, setShowSampleModal] = useState(false);
   const [copiedSample, setCopiedSample] = useState(false);
-  const [previewMedia, setPreviewMedia] = useState<{
-    file_path: string;
-    type: "image" | "video";
-    title: string;
-    museName?: string;
-  } | null>(null);
+  const [previewMedia, setPreviewMedia] = useState<CanvasPreviewMedia | null>(null);
+  const previewImages = useMemo(() => canvasPreviewImages(characterImages, scenes), [characterImages, scenes]);
+  const candidatePreviewImages = useMemo(() => canvasFrameCandidatePreviews(scenes), [scenes]);
   const [candidateModal, setCandidateModal] = useState<
     | {
         kind: "frame";
@@ -1716,6 +1714,27 @@ export function CinemaFlowCanvas(props: {
       }
     | null
   >(null);
+
+  const imageCandidate = candidateModal && candidateModal.kind !== "video" ? candidateModal : null;
+  const currentCandidateImage = imageCandidate
+    ? candidatePreviewImages.find(item => item.title === candidateImageTitle(imageCandidate) && item.candidate.id === imageCandidate.candidate.id)
+    : undefined;
+  const activePreview = candidateModal?.kind === "video"
+    ? {file_path: candidateModal.candidate.file_path, type: "video" as const, title: t("cf.vidCandidateModalTitle", {index: candidateModal.candidateIndex + 1}), museName: candidateModal.candidate.muse_name}
+    : currentCandidateImage ?? previewMedia;
+  const imageGallery = activePreview?.type === "image" ? previewImageGallery(previewImages, activePreview) : null;
+  const closePreview = () => {
+    setCandidateModal(null);
+    setPreviewMedia(null);
+  };
+  const navigatePreview = (media: CanvasPreviewMedia) => {
+    const candidate = media.isCandidate
+      ? candidatePreviewImages.find(item => item.nodeKey === media.nodeKey && item.file_path === media.file_path)
+      : undefined;
+    setCandidateModal(candidate ?? null);
+    setPreviewMedia(candidate ? null : media);
+  };
+
 
   const [candidateApprovalBusy, setCandidateApprovalBusy] = useState(false);
 
@@ -1834,6 +1853,10 @@ export function CinemaFlowCanvas(props: {
   }, [muses, project.muse_recipients, project.manager?.controller_recipient]);
   const imageMuses = useMemo(() => assignedMuses.filter((m) => m.cap_image), [assignedMuses]);
   const videoMuses = useMemo(() => assignedMuses.filter((m) => m.cap_video), [assignedMuses]);
+  const imageCount = Math.min(genCountPerNode, imageMuses.length);
+  const videoCount = Math.min(videoGenCountPerNode, videoMuses.length);
+  genCountRef.current = imageCount;
+  videoGenCountRef.current = videoCount;
   const liveImageMuses = useMemo(
     () => imageMuses.filter((m) => museConnectionInfo(m).state === "live"),
     [imageMuses],
@@ -2612,6 +2635,9 @@ export function CinemaFlowCanvas(props: {
         return [];
       }
 
+      const count = Math.min(explicitCount ?? genCountRef.current, genCountRef.current);
+      if (!count) return [];
+
       const frameKey = `${sceneIdx}_${frameType}`;
       const nodeKey = `${frameType}_${sceneIdx}`;
       cancelNodeJob("frame", frameKey);
@@ -2634,7 +2660,6 @@ export function CinemaFlowCanvas(props: {
         }
       }
 
-      const count = explicitCount ?? genCountRef.current;
       setFrameTotalMap((prev) => ({ ...prev, [nodeKey]: count }));
 
       const nextScenesForFlush = scenesRef.current.map((s, idx) => {
@@ -3158,37 +3183,29 @@ export function CinemaFlowCanvas(props: {
     }
   };
 
-  const handleDeleteCandidate = (
-    sceneIdx: number,
-    frameType: "start" | "end",
-    candIdx: number,
-  ) => {
-    const targetFrame =
-      frameType === "start"
-        ? scenesRef.current[sceneIdx]?.startFrame
-        : scenesRef.current[sceneIdx]?.endFrame;
-    const removed = targetFrame?.candidates[candIdx];
-    if (removed) {
-      deletedCandidateIdsRef.current.add(removed.id);
-      if (removed.file_path) {
-        deletedCandidatePathsRef.current.add(removed.file_path);
-      }
-    }
-    setScenes((prev) =>
-      prev.map((s, idx) => {
-        if (idx !== sceneIdx) return s;
-        const base = frameType === "start" ? s.startFrame : s.endFrame;
-        const remaining = base.candidates.filter((_, i) => i !== candIdx);
-        const nextFrame =
-          !base.isGenerating && remaining.length === 1 && !base.selected
-            ? { ...base, selected: remaining[0]!, candidates: [], isExactVisualReuse: false }
-            : { ...base, candidates: remaining };
-        return frameType === "start"
-          ? { ...s, startFrame: nextFrame }
-          : { ...s, endFrame: nextFrame };
-      }),
-    );
-    setCandidateModal(null);
+  const handleDeleteCandidate = (target: NonNullable<typeof imageCandidate>) => {
+    if (managerRunning) return;
+    const {sceneIndex, frameType, candidate} = target;
+    const frameKey = frameType === "start" ? "startFrame" : "endFrame";
+    const targetFrame = scenesRef.current[sceneIndex]?.[frameKey];
+    if (!targetFrame || targetFrame.isGenerating) return;
+    const deletedIndex = targetFrame.candidates.findIndex(item =>
+      item.id === candidate.id && item.file_path === candidate.file_path);
+    if (deletedIndex < 0) return;
+
+    deletedCandidateIdsRef.current.add(candidate.id);
+    if (candidate.file_path) deletedCandidatePathsRef.current.add(candidate.file_path);
+
+    const removeCandidate = (items: CinemaFlowMediaRef[]) => items.filter(item =>
+      item.id !== candidate.id || item.file_path !== candidate.file_path);
+    const remaining = removeCandidate(targetFrame.candidates);
+    setScenes(prev => prev.map((scene, index) => index === sceneIndex
+      ? {...scene, [frameKey]: {...scene[frameKey], candidates: removeCandidate(scene[frameKey].candidates)}}
+      : scene));
+
+    const candidateIndex = candidateIndexAfterDeletion(remaining, deletedIndex);
+    const next = remaining[candidateIndex];
+    setCandidateModal(next ? {...target, candidateIndex, candidate: next} : null);
   };
 
   const handleClearSelectedFrame = (sceneIdx: number, frameType: "start" | "end") => {
@@ -3406,6 +3423,9 @@ export function CinemaFlowCanvas(props: {
         toast(tNow("cf.edgeMaxRefsWarn", { max: 6 }));
       }
 
+      const count = videoGenCountRef.current;
+      if (!count) return null;
+
       const vidKey = `video_${sceneIdx}`;
       cancelNodeJob("video", vidKey);
       vidAbortRef.current[vidKey]?.abort();
@@ -3424,7 +3444,6 @@ export function CinemaFlowCanvas(props: {
         }
       }
 
-      const count = videoGenCountRef.current;
       setVideoTotalMap((prev) => ({ ...prev, [vidKey]: count }));
 
       const nextScenesForFlush = scenesRef.current.map((s, idx) =>
@@ -3926,11 +3945,49 @@ export function CinemaFlowCanvas(props: {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    const importProjectId = project.id;
     const reader = new FileReader();
     reader.onload = () => {
       void (async () => {
         try {
-          const parsed = JSON.parse(String(reader.result ?? "")) as unknown;
+          const document = JSON.parse(String(reader.result ?? ""));
+          if (document?.format === "cinemaflow-canvas-v1") {
+            const state = document.canvas;
+            if (!state || !Array.isArray(state.scenes) || !state.scenes.every(
+              (scene: unknown) => scene && typeof scene === "object" && "plan" in scene && "startFrame" in scene && "endFrame" in scene && "video" in scene,
+            )) throw new Error("Invalid CinemaFlow canvas backup");
+            if (!isMountedRef.current || activeProjectIdRef.current !== importProjectId || managerRunning || isAutoGenerating || isBatchRendering) throw new Error("Stop production before importing a canvas backup");
+            const next = hydrateState(state);
+            const snapshot = buildPersistableSnapshot(next);
+            const saved = await saveSnapshotNow(snapshot, JSON.stringify(snapshot));
+            if (!isMountedRef.current || activeProjectIdRef.current !== importProjectId) return;
+            if (!saved.project) throw new Error(saved.error || tNow("api.failed"));
+            const restored = hydrateState(saved.project.state);
+            setTopicInput(restored.topicInput);
+            setSceneCount(restored.sceneCount);
+            setAspectRatio(restored.aspectRatio);
+            setGenCountPerNode(restored.genCountPerNode);
+            setVideoAspectRatio(restored.videoAspectRatio ?? "9:16");
+            setVideoGenCountPerNode(restored.videoGenCountPerNode ?? 1);
+            setDefaultVideoDuration(restored.defaultVideoDuration);
+            setAutoSequential(restored.autoSequential);
+            setAutoReuseImages(restored.autoReuseImages);
+            setCharacterImages(restored.characterImages);
+            setStoryboard(restored.storyboard);
+            scenesRef.current = restored.scenes;
+            setScenes(restored.scenes);
+            setNodePositions(restored.nodePositions);
+            setImageEdges(restored.imageEdges ?? []);
+            setVideoEdges(restored.videoEdges ?? []);
+            setPreviewMedia(null);
+            setCandidateModal(null);
+            setPendingConnectFrom(null);
+            setConnecting(null);
+            window.setTimeout(() => fitView(), 120);
+            setJsonStatus({ type: "ok", text: `Imported ${next.scenes.length} scenes with resource paths.` });
+            return;
+          }
+          const parsed: unknown = document;
           let rawScenes: unknown[] = [];
           const obj =
             parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -4018,11 +4075,13 @@ export function CinemaFlowCanvas(props: {
   };
 
   const handleExportJson = () => {
-    if (scenes.length === 0) {
+    if (scenes.length === 0 && characterImages.length === 0) {
       setJsonStatus({ type: "err", text: "No scenes to export yet." });
       return;
     }
     const payload = {
+      format: "cinemaflow-canvas-v1",
+      canvas: persistableSnapshot,
       topic: topicInput || project.name,
       sceneCount: scenes.length,
       exportedAt: new Date().toISOString(),
@@ -4038,7 +4097,7 @@ export function CinemaFlowCanvas(props: {
         stateChange: s.plan.stateChange,
       })),
     };
-    triggerJsonDownload(payload, `${project.name.replace(/[^a-zA-Z0-9_-]+/g, "_")}_prompts.json`);
+    triggerJsonDownload(payload, `${project.name.replace(/[^a-zA-Z0-9_-]+/g, "_")}_canvas.json`);
     setJsonStatus({ type: "ok", text: `Exported ${scenes.length} scenes.` });
   };
 
@@ -4933,21 +4992,12 @@ export function CinemaFlowCanvas(props: {
                 </div>
               </div>
 
-              <div className="cf-field">
-                <span className="cf-field-label">{t("cf.imgCountLabel")}</span>
-                <div className="cf-seg-row">
-                  {CANDIDATE_COUNTS.map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      className={`cf-seg-btn${genCountPerNode === n ? " active" : ""}`}
-                      onClick={() => setGenCountPerNode(n)}
-                    >
-                      x{n}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <CanvasCountSlider
+                label={t("cf.imgCountLabel")}
+                value={imageCount}
+                max={imageMuses.length}
+                onChange={setGenCountPerNode}
+              />
 
               <label className="cf-toggle-row">
                 <div>
@@ -5039,6 +5089,7 @@ export function CinemaFlowCanvas(props: {
                             setPreviewMedia({
                               file_path: img.file_path,
                               type: "image",
+                              nodeKey: "characters",
                               title: `Character #${idx + 1}`,
                             })
                           }
@@ -5253,21 +5304,12 @@ export function CinemaFlowCanvas(props: {
                 </div>
               </div>
 
-              <div className="cf-field">
-                <span className="cf-field-label">{t("cf.vidCountLabel")}</span>
-                <div className="cf-seg-row">
-                  {CANDIDATE_COUNTS.map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      className={`cf-seg-btn${videoGenCountPerNode === n ? " active" : ""}`}
-                      onClick={() => setVideoGenCountPerNode(n)}
-                    >
-                      x{n}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <CanvasCountSlider
+                label={t("cf.vidCountLabel")}
+                value={videoCount}
+                max={videoMuses.length}
+                onChange={setVideoGenCountPerNode}
+              />
 
               {scenes.length > 0 && (
                 <div className="cf-node-actions">
@@ -5376,7 +5418,7 @@ export function CinemaFlowCanvas(props: {
               const isUploading = frame.isUploading
                 || (isManagedUploading && managedFrameUpload.frameKey === `${idx}_${frameType}`);
               const label = `${scene.plan.id}_${frameType.toUpperCase()}`;
-              const totalExpected = frameTotalMap[nodeKey] ?? genCountPerNode;
+              const totalExpected = frameTotalMap[nodeKey] ?? imageCount;
               return (
                 <div
                   className={`cf-node cf-node-frame frame-${frameType}`}
@@ -5441,6 +5483,7 @@ export function CinemaFlowCanvas(props: {
                                 setPreviewMedia({
                                   file_path: frame.selected!.file_path,
                                   type: "image",
+                                  nodeKey: `${frameType}_${idx}`,
                                   title: label,
                                   museName: frame.selected?.muse_name,
                                 })
@@ -5472,48 +5515,43 @@ export function CinemaFlowCanvas(props: {
                           </div>
                         </div>
                       ) : frame.candidates.length > 0 ? (
-                        <>
-                          <div
-                            className={`cf-cand-grid count-${Math.min(4, frame.candidates.length)}`}
-                          >
-                            {frame.candidates.map((cand, cIdx) => (
-                              <button
-                                key={cand.id}
-                                type="button"
-                                className="cf-cand-tile"
-                                onClick={() =>
-                                  setCandidateModal({
-                                    kind: "frame",
-                                    sceneIndex: idx,
-                                    frameType,
-                                    candidateIndex: cIdx,
-                                    candidate: cand,
-                                  })
-                                }
-                              >
-                                <ResourceThumbImage
-                                  path={cand.file_path}
-                                  alt={`${label} #${cIdx + 1}`}
-                                />
-                                {cand.muse_name && (
-                                  <span className="cf-muse-pill sm">{cand.muse_name}</span>
-                                )}
-                                <span className="cf-cand-idx">#{cIdx + 1}</span>
-                              </button>
-                            ))}
-                          </div>
-                          {frame.isGenerating && (
-                            <div className="cf-cand-streaming-pill">
-                              <span className="cf-spinner sm" aria-hidden="true" />
-                              <span>
-                                {t("cf.generatingProgress", {
-                                  ready: frame.candidates.length,
-                                  total: totalExpected,
-                                })}
-                              </span>
-                            </div>
+                        <CanvasCandidateGrid
+                          items={frame.candidates}
+                          renderItem={(cand, cIdx) => (
+                            <button
+                              key={cand.id}
+                              type="button"
+                              className="cf-cand-tile"
+                              onClick={() =>
+                                setCandidateModal({
+                                  kind: "frame",
+                                  sceneIndex: idx,
+                                  frameType,
+                                  candidateIndex: cIdx,
+                                  candidate: cand,
+                                })
+                              }
+                            >
+                              <ResourceThumbImage
+                                path={cand.file_path}
+                                alt={`${label} #${cIdx + 1}`}
+                              />
+                              {cand.muse_name && (
+                                <span className="cf-muse-pill sm">{cand.muse_name}</span>
+                              )}
+                              <span className="cf-cand-idx">#{cIdx + 1}</span>
+                            </button>
                           )}
-                        </>
+                          progress={frame.isGenerating && <>
+                            <span className="cf-spinner sm" aria-hidden="true" />
+                            <span>
+                              {t("cf.generatingProgress", {
+                                ready: frame.candidates.length,
+                                total: totalExpected,
+                              })}
+                            </span>
+                          </>}
+                        />
                       ) : frame.isGenerating ? (
                         <div className="cf-media-placeholder">
                           <span className="cf-spinner" aria-hidden="true" />
@@ -5559,7 +5597,7 @@ export function CinemaFlowCanvas(props: {
                         onClick={() => void handleGenerateCandidates(idx, frameType)}
                       >
                         <WandIcon size={12} />
-                        <span>{t("cf.genImagesBtn", { count: genCountPerNode })}</span>
+                        <span>{t("cf.genImagesBtn", { count: imageCount })}</span>
                       </button>
 
                       {frameType === "start" && status.canAutoReuse && (
@@ -5625,7 +5663,7 @@ export function CinemaFlowCanvas(props: {
                 {/* Tier 4: VIDEO */}
                 {(() => {
                   const vidCandidates = scene.video.candidates ?? [];
-                  const vidTotalExpected = videoTotalMap[`video_${idx}`] ?? videoGenCountPerNode;
+                  const vidTotalExpected = videoTotalMap[`video_${idx}`] ?? videoCount;
                   return (
                     <div
                       className={`cf-node cf-node-video${vidStatus.canRender ? " ready" : ""}`}
@@ -5718,44 +5756,39 @@ export function CinemaFlowCanvas(props: {
                               </div>
                             </div>
                           ) : vidCandidates.length > 0 ? (
-                            <>
-                              <div
-                                className={`cf-cand-grid count-${Math.min(4, vidCandidates.length)}`}
-                              >
-                                {vidCandidates.map((cand, cIdx) => (
-                                  <button
-                                    key={cand.id}
-                                    type="button"
-                                    className="cf-cand-tile"
-                                    onClick={() =>
-                                      setCandidateModal({
-                                        kind: "video",
-                                        sceneIndex: idx,
-                                        candidateIndex: cIdx,
-                                        candidate: cand,
-                                      })
-                                    }
-                                  >
-                                    <ResourceVideoPlayer path={cand.file_path} preview />
-                                    {cand.muse_name && (
-                                      <span className="cf-muse-pill sm">{cand.muse_name}</span>
-                                    )}
-                                    <span className="cf-cand-idx">#{cIdx + 1}</span>
-                                  </button>
-                                ))}
-                              </div>
-                              {scene.video.isRendering && (
-                                <div className="cf-cand-streaming-pill">
-                                  <span className="cf-spinner sm" aria-hidden="true" />
-                                  <span>
-                                    {t("cf.generatingProgress", {
-                                      ready: vidCandidates.length,
-                                      total: vidTotalExpected,
-                                    })}
-                                  </span>
-                                </div>
+                            <CanvasCandidateGrid
+                              items={vidCandidates}
+                              renderItem={(cand, cIdx) => (
+                                <button
+                                  key={cand.id}
+                                  type="button"
+                                  className="cf-cand-tile"
+                                  onClick={() =>
+                                    setCandidateModal({
+                                      kind: "video",
+                                      sceneIndex: idx,
+                                      candidateIndex: cIdx,
+                                      candidate: cand,
+                                    })
+                                  }
+                                >
+                                  <ResourceVideoPlayer path={cand.file_path} preview />
+                                  {cand.muse_name && (
+                                    <span className="cf-muse-pill sm">{cand.muse_name}</span>
+                                  )}
+                                  <span className="cf-cand-idx">#{cIdx + 1}</span>
+                                </button>
                               )}
-                            </>
+                              progress={scene.video.isRendering && <>
+                                <span className="cf-spinner sm" aria-hidden="true" />
+                                <span>
+                                  {t("cf.generatingProgress", {
+                                    ready: vidCandidates.length,
+                                    total: vidTotalExpected,
+                                  })}
+                                </span>
+                              </>}
+                            />
                           ) : scene.video.isRendering ? (
                             <div className="cf-media-placeholder">
                               <span className="cf-spinner" aria-hidden="true" />
@@ -5826,7 +5859,7 @@ export function CinemaFlowCanvas(props: {
                           </div>
                           <input
                             type="range"
-                            min={5}
+                            min={4}
                             max={10}
                             value={scene.plan.durationSeconds}
                             onChange={(e) =>
@@ -5864,11 +5897,11 @@ export function CinemaFlowCanvas(props: {
                               ? t("cf.videoRendering")
                               : scene.video.file_path
                                 ? t("cf.videoRerenderBtn", {
-                                    count: videoGenCountPerNode,
+                                    count: videoCount,
                                     sec: scene.plan.durationSeconds,
                                   })
                                 : t("cf.videoRenderBtn", {
-                                    count: videoGenCountPerNode,
+                                    count: videoCount,
                                     sec: scene.plan.durationSeconds,
                                   })}
                           </span>
@@ -5914,129 +5947,106 @@ export function CinemaFlowCanvas(props: {
         )}
       </div>
 
-      {/* Candidate Inspect Modal (Frame & Video) */}
-      {candidateModal && (
-        <Modal open onClose={() => setCandidateModal(null)} labelledBy="cf-cand-title">
-          <h2 id="cf-cand-title">
-            {candidateModal.kind === "video"
-              ? t("cf.vidCandidateModalTitle", { index: candidateModal.candidateIndex + 1 })
-              : t("cf.candidateModalTitle", { index: candidateModal.candidateIndex + 1 })}
-          </h2>
-          {candidateModal.candidate.muse_name && (
-            <p className="lead">Muse: {candidateModal.candidate.muse_name}</p>
-          )}
-          <div className="cf-modal-media-box">
-            {candidateModal.kind === "video" ? (
-              <ResourceVideoPlayer path={candidateModal.candidate.file_path} autoPlay />
-            ) : (
-              <ResourceThumbImage
-                path={candidateModal.candidate.file_path}
-                alt="Candidate preview"
-                fullRes
-              />
-            )}
-          </div>
-          <p className="lead">
-            {manager?.enabled
-              ? (lang === "vi" ? "Duyệt tài nguyên này để chốt node." : "Approve this resource to finish the node.")
-              : candidateModal.kind === "video"
-              ? t("cf.vidCandidateModalNote")
-              : t("cf.candidateModalNote")}
-          </p>
-          <div className="actions">
-            <button
-              type="button"
-              className="btn"
-              disabled={candidateApprovalBusy || (Boolean(manager?.enabled) && Boolean(
-                candidateModal.kind === "video"
-                  ? scenes[candidateModal.sceneIndex]?.video.file_path
-                  : scenes[candidateModal.sceneIndex]?.[candidateModal.frameType === "start" ? "startFrame" : "endFrame"].selected
-              ))}
-              onClick={() =>
-                manager?.enabled
-                  ? void approveManagedCandidate(candidateModal)
-                  : candidateModal.kind === "video"
-                  ? handleSelectVideoCandidate(
-                      candidateModal.sceneIndex,
-                      candidateModal.candidate,
-                    )
-                  : handleSelectCandidate(
-                      candidateModal.sceneIndex,
-                      candidateModal.frameType,
-                      candidateModal.candidate,
-                    )
-              }
-            >
-              <CheckIcon size={14} />
-              <span>{manager?.enabled ? (lang === "vi" ? "Duyệt tài nguyên" : "Approve resource") : t("cf.candidateCommitBtn")}</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger"
-              disabled={Boolean(manager?.enabled) || candidateApprovalBusy}
-              onClick={() =>
-                candidateModal.kind === "video"
-                  ? handleDeleteVideoCandidate(
-                      candidateModal.sceneIndex,
-                      candidateModal.candidateIndex,
-                    )
-                  : handleDeleteCandidate(
-                      candidateModal.sceneIndex,
-                      candidateModal.frameType,
-                      candidateModal.candidateIndex,
-                    )
-              }
-            >
-              <TrashIcon size={14} />
-              <span>{t("cf.candidateDeleteBtn")}</span>
-            </button>
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={() => setCandidateModal(null)}
-            >
-              {t("common.cancel")}
-            </button>
-          </div>
-        </Modal>
-      )}
-
-      {/* Lightbox Media Preview Modal */}
-      {previewMedia && (
-        <Modal open onClose={() => setPreviewMedia(null)} labelledBy="cf-preview-title">
+      {activePreview && (
+        <Modal open onClose={closePreview} labelledBy="cf-preview-title"
+          belowDialog={imageGallery && <ImagePreviewNodeStrip gallery={imageGallery} onNavigate={navigatePreview} />}
+        >
           <h2 id="cf-preview-title">
-            {previewMedia.title}
-            {previewMedia.museName ? ` · ${previewMedia.museName}` : ""}
+            {activePreview.title}
+            {activePreview.museName ? ` · ${activePreview.museName}` : ""}
           </h2>
-          <div className="cf-modal-media-box">
-            {previewMedia.type === "video" ? (
-              <ResourceVideoPlayer path={previewMedia.file_path} autoPlay />
-            ) : (
-              <ResourceThumbImage
-                path={previewMedia.file_path}
-                alt={previewMedia.title}
-                fullRes
-              />
-            )}
-          </div>
-          <div className="actions">
-            <button
-              type="button"
-              className="btn"
-              onClick={() =>
-                void downloadGatewayFile(
-                  previewMedia.file_path,
-                  fileName(previewMedia.file_path),
-                )
-              }
-            >
-              <DownloadIcon size={14} />
-              <span>{t("res.download")}</span>
-            </button>
-            <button type="button" className="btn-ghost" onClick={() => setPreviewMedia(null)}>
-              {t("common.close")}
-            </button>
-          </div>
+          {imageGallery ? (
+            <ImagePreviewNavigation gallery={imageGallery} onNavigate={navigatePreview}>
+              <div className="cf-modal-media-box">
+                <ResourceThumbImage path={activePreview.file_path} alt={activePreview.title} fullRes />
+              </div>
+            </ImagePreviewNavigation>
+          ) : (
+            <div className="cf-modal-media-box"><ResourceVideoPlayer path={activePreview.file_path} autoPlay /></div>
+          )}
+          {candidateModal ? (
+            <>
+              <p className="lead">
+                {manager?.enabled
+                  ? (lang === "vi" ? "Duyệt tài nguyên này để chốt node." : "Approve this resource to finish the node.")
+                  : t(candidateModal.kind === "video" ? "cf.vidCandidateModalNote" : "cf.candidateModalNote")}
+              </p>
+              <div className="actions">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={candidateApprovalBusy || (Boolean(manager?.enabled) && Boolean(
+                    candidateModal.kind === "video"
+                      ? scenes[candidateModal.sceneIndex]?.video.file_path
+                      : scenes[candidateModal.sceneIndex]?.[candidateModal.frameType === "start" ? "startFrame" : "endFrame"].selected
+                  ))}
+                  onClick={() =>
+                    manager?.enabled
+                      ? void approveManagedCandidate(candidateModal)
+                      : candidateModal.kind === "video"
+                      ? handleSelectVideoCandidate(
+                          candidateModal.sceneIndex,
+                          candidateModal.candidate,
+                        )
+                      : handleSelectCandidate(
+                          candidateModal.sceneIndex,
+                          candidateModal.frameType,
+                          candidateModal.candidate,
+                        )
+                  }
+                >
+                  <CheckIcon size={14} />
+                  <span>{manager?.enabled && candidateModal.kind === "video" ? (lang === "vi" ? "Duyệt tài nguyên" : "Approve resource") : t("cf.candidateCommitBtn")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={candidateApprovalBusy || (candidateModal.kind === "video"
+                    ? Boolean(manager?.enabled)
+                    : managerRunning || Boolean(scenes[candidateModal.sceneIndex]?.[
+                      candidateModal.frameType === "start" ? "startFrame" : "endFrame"
+                    ].isGenerating))}
+                  onClick={() =>
+                    candidateModal.kind === "video"
+                      ? handleDeleteVideoCandidate(
+                          candidateModal.sceneIndex,
+                          candidateModal.candidateIndex,
+                        )
+                      : handleDeleteCandidate(candidateModal)
+                  }
+                >
+                  <TrashIcon size={14} />
+                  <span>{t("cf.candidateDeleteBtn")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => setCandidateModal(null)}
+                >
+                  {t("common.cancel")}
+                </button>
+              </div>
+            </>
+          ) : previewMedia && (
+            <div className="actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  void downloadGatewayFile(
+                    previewMedia.file_path,
+                    fileName(previewMedia.file_path),
+                  )
+                }
+              >
+                <DownloadIcon size={14} />
+                <span>{t("res.download")}</span>
+              </button>
+              <button type="button" className="btn-ghost" onClick={() => setPreviewMedia(null)}>
+                {t("common.close")}
+              </button>
+            </div>
+          )}
         </Modal>
       )}
 
