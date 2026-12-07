@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { describeToolMediaObjective, getToolMediaObjective } from "../../lib/api";
 import { useLang } from "../../lib/i18n";
 
-export function MediaObjective({ projectId, mediaKey, prompt, kind }: {
+export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacterReference }: {
   projectId: string;
   mediaKey: string;
   prompt: string;
   kind: "image" | "video";
+  hasCharacterReference: boolean;
 }) {
   const { t, lang } = useLang();
   const [description, setDescription] = useState<string | null>(null);
@@ -38,6 +39,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind }: {
       prompt,
       kind,
       language: lang,
+      has_character_reference: hasCharacterReference,
     }, controller.signal);
     if (controller.signal.aborted) return;
     setDescription(result.description);

@@ -91,9 +91,23 @@ export function Modal(props: {
   labelledBy: string;
   children: ReactNode;
   wide?: boolean;
+  overlayClassName?: string;
+  dialogClassName?: string;
+  dialogEdge?: ReactNode;
   belowDialog?: ReactNode;
 }) {
-  const { open, dismissable = true, onClose, labelledBy, children, wide, belowDialog } = props;
+  const {
+    open,
+    dismissable = true,
+    onClose,
+    labelledBy,
+    children,
+    wide,
+    overlayClassName,
+    dialogClassName,
+    dialogEdge,
+    belowDialog,
+  } = props;
   const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -114,9 +128,13 @@ export function Modal(props: {
     return () => document.removeEventListener("keydown", onKey);
   }, [open, dismissable, onClose]);
   if (!open) return null;
+  const overlayCls = ["overlay", overlayClassName ?? ""].filter(Boolean).join(" ");
+  const cls = ["dialog", "fade", wide ? "dialog-wide" : "", dialogClassName ?? ""]
+    .filter(Boolean)
+    .join(" ");
   return (
     <div
-      className="overlay"
+      className={overlayCls}
       role="dialog"
       aria-modal="true"
       aria-labelledby={labelledBy}
@@ -129,8 +147,9 @@ export function Modal(props: {
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className={`dialog fade${wide ? " dialog-wide" : ""}`}
+        className={cls}
       >
+        {dialogEdge}
         {children}
       </div>
       {belowDialog}

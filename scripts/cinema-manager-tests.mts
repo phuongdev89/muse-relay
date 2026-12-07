@@ -3504,8 +3504,8 @@ try {
   assert.equal(db.prepare("SELECT 1 FROM relay_groups WHERE id = ?").get(delGroupId), undefined, "companion group deleted");
   assert.equal(db.prepare("SELECT 1 FROM relay_messages WHERE id = ?").get(ctrlMsgId), undefined, "controller thread message deleted");
   assert.equal(db.prepare("SELECT 1 FROM relay_openai_messages WHERE conversation_id = ?").get(delConvId), undefined, "companion openai messages deleted");
-  assert.equal(db.prepare("SELECT 1 FROM relay_verbose_details WHERE conversation_id = ?").get(delConvId), undefined, "verbose details deleted");
-  assert.equal(db.prepare("SELECT 1 FROM relay_production_verbose WHERE project_id = ?").get(delProjId), undefined, "production verbose journal deleted");
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relay_verbose_details'").get(), undefined, "verbose details table absent");
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relay_production_verbose'").get(), undefined, "production verbose journal table absent");
 
   let studioExistsAfter = true;
   try { await access(path.join(dir, "studio-projects", delProjId)); } catch { studioExistsAfter = false; }

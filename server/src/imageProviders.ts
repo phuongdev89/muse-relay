@@ -219,3 +219,25 @@ export async function downloadImageOutput(raw: string, config: ImageConfig, sign
   }
   fail("image_output_redirect_rejected");
 }
+
+/** Alias for `downloadImageOutput` enforcing allowlist + SSRF socket pinning. */
+export const fetchAllowlistedOutputUrl = downloadImageOutput;
+
+/** Decodes or allowlist-fetches a provider image output and validates raster dimensions/bytes. */
+export async function resolveAndValidateProviderOutput(
+  output: ProviderImageOutput,
+  config: ImageConfig,
+  signal?: AbortSignal,
+): Promise<{ bytes: Buffer; raster: RasterImage }> {
+  let bytes: Buffer;
+  if (output.b64_json !== undefined) {
+    bytes = decodeImageBase64(output.b64_json, config.max_output_bytes);
+  } else if (output.url) {
+    bytes = await fetchAllowlistedOutputUrl(output.url, config, signal);
+  } else {
+    fail("unsupported_image_response");
+  }
+  const raster = await validateRasterImage(bytes, config.max_output_bytes, config.max_pixels);
+  return { bytes, raster };
+}
+

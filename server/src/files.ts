@@ -83,6 +83,47 @@ export function getFilesRootDir(): string {
   return dir;
 }
 
+export function getThumbCacheDir(): string {
+  const dir = path.resolve(path.dirname(dbPath), "thumb-cache");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/**
+ * Best-effort removal of cached thumbnails (`<fileId>_<sha256>_<variant>.webp`)
+ * from `thumb-cache` for the given Gateway file IDs.
+ */
+export function cleanupThumbCacheForFileIds(fileIds: Iterable<string>): void {
+  const ids = new Set<string>();
+  for (const raw of fileIds) {
+    if (typeof raw !== "string") continue;
+    const clean = raw.trim().toLowerCase();
+    if (UUID_RE.test(clean)) ids.add(clean);
+  }
+  if (ids.size === 0) return;
+
+  const cacheDir = path.resolve(path.dirname(dbPath), "thumb-cache");
+  if (!fs.existsSync(cacheDir)) return;
+
+  try {
+    const entries = fs.readdirSync(cacheDir);
+    for (const entry of entries) {
+      const sep = entry.indexOf("_");
+      if (sep !== 36) continue;
+      const prefix = entry.slice(0, 36).toLowerCase();
+      if (ids.has(prefix)) {
+        try {
+          fs.rmSync(path.join(cacheDir, entry), { force: true });
+        } catch {
+          // Best-effort thumb cleanup.
+        }
+      }
+    }
+  } catch {
+    // Best-effort thumb cleanup.
+  }
+}
+
 function fileSigningKey(): string {
   return (
     process.env.RELAY_SIGNING_SECRET?.trim() ||
@@ -313,12 +354,19 @@ export function linkGatewayFilesToConversation(
 }
 
 /**
- * Best-effort post-commit unlinking of Gateway files under `data/files/`.
+ * Best-effort post-commit unlinking of Gateway files under `data/files/`
+ * and their corresponding cached thumbnails under `data/thumb-cache/`.
  * Never deletes paths outside `getFilesRootDir()`.
  */
 export function unlinkGatewayDiskFiles(diskPaths: Iterable<string>): void {
+  const fileIdsToClean: string[] = [];
   for (const relOrAbs of diskPaths) {
     if (!relOrAbs) continue;
+    const base = path.basename(relOrAbs);
+    if (base.length > 37 && base[36] === "_") {
+      const maybeId = base.slice(0, 36).toLowerCase();
+      if (UUID_RE.test(maybeId)) fileIdsToClean.push(maybeId);
+    }
     const abs = resolveSafeDiskPath(relOrAbs);
     if (!abs) continue;
     try {
@@ -326,6 +374,9 @@ export function unlinkGatewayDiskFiles(diskPaths: Iterable<string>): void {
     } catch {
       // Best-effort disk unlink.
     }
+  }
+  if (fileIdsToClean.length > 0) {
+    cleanupThumbCacheForFileIds(fileIdsToClean);
   }
 }
 
@@ -390,6 +441,7 @@ export function saveGatewayFile(opts: {
       const abs = resolveSafeDiskPath(existing.disk_path);
       if (!abs || !fs.existsSync(abs)) {
         db.prepare("DELETE FROM relay_files WHERE id = ?").run(existing.id);
+        cleanupThumbCacheForFileIds([existing.id]);
         continue;
       }
       if (messageId && claimId && recipient) {

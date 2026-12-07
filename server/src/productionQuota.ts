@@ -185,6 +185,24 @@ export function checkProductionQuotas(ownerId: string, agents: MuseRow[], nowMs 
   return fresh;
 }
 
+export function selectNonExhaustedAgents(
+  ownerId: string,
+  agents: MuseRow[],
+): { eligible: MuseRow[]; exhausted: MuseRow[] } {
+  const latestQuotas = getAgentUsageMetricsMap(ownerId);
+  const eligible: MuseRow[] = [];
+  const exhausted: MuseRow[] = [];
+  for (const agent of agents) {
+    const latest = latestQuotas.get(agent.recipient.toLowerCase());
+    if (latest && !hasProductionQuota(latest)) {
+      exhausted.push(agent);
+    } else {
+      eligible.push(agent);
+    }
+  }
+  return { eligible, exhausted };
+}
+
 export async function requireProductionQuota(ownerId: string, agent: MuseRow, signal?: AbortSignal): Promise<void> {
   if (hasProductionQuota(checkProductionQuotas(ownerId, [agent]).get(agent.recipient.toLowerCase()))) return;
   const check = db.prepare(`SELECT id FROM relay_messages WHERE owner_id = ? AND LOWER(recipient) = ? AND action = 'command'

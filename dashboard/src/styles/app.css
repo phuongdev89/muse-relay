@@ -1734,6 +1734,27 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   from { background-position: 130% 0; }
   to { background-position: -90% 0; }
 }
+.res-media-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  padding: 0.5rem;
+  background: var(--color-paper-2);
+  color: var(--color-ink-3);
+  font-size: var(--text-xs);
+  text-align: center;
+  overflow: hidden;
+}
+.res-media-fallback > span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .res-media-thumb:hover .res-media-frame > img.res-media-full,
 .res-media-thumb:hover .res-media-frame > video { transform: scale(1.015); }
 .res-play-overlay {

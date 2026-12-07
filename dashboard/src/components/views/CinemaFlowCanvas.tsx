@@ -1,6 +1,23 @@
 import { MediaObjective } from "../studio/MediaObjective";
 import { CanvasCandidateGrid } from "../studio/CanvasCandidateGrid";
-import { type CanvasPreviewMedia, candidateIndexAfterDeletion, previewImageGallery, canvasPreviewImages, canvasFrameCandidatePreviews, candidateImageTitle, canvasPreviewObjective } from "../studio/canvasPreview";
+import {
+  type CanvasPreviewMedia,
+  appendCandidateToNode,
+  candidateIndexAfterDeletion,
+  previewImageGallery,
+  previewVideoGallery,
+  canvasPreviewImages,
+  canvasPreviewVideos,
+  canvasFrameCandidatePreviews,
+  canvasVideoCandidatePreviews,
+  candidateImageTitle,
+  canvasPreviewObjective,
+  getUnapprovedImageNodeKey,
+  getPreviousFrameNodePreview,
+} from "../studio/canvasPreview";
+import { downloadGatewayFile, ResourceThumbImage } from "../studio/canvasMedia";
+import { LlmImageGenerateAction } from "../studio/LlmImageGenerateAction";
+import { PreviousNodeEdgeToggle, PreviousNodePreviewPane } from "../studio/PreviousNodePreviewPanel";
 import { ImagePreviewNavigation, ImagePreviewNodeStrip } from "../studio/ImagePreviewNavigation";
 import {
   Fragment,
@@ -18,18 +35,19 @@ import {
   cancelToolProjectJob,
   approveCinemaResource,
   controlCinemaManager,
+  generateNodeLlmImage,
   getToolProject,
   fetchToolProjectJobs,
   generateToolMediaStream,
   generateToolStoryboard,
   getResourceTempLink,
-  getResourceThumbUrl,
   updateToolProject,
   uploadGatewayFile,
 } from "../../lib/api";
 import { fileName } from "../../lib/resources";
 import { museConnectionInfo } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
+import { isImageAgent } from "../../lib/imageAgents";
 import { newUuid } from "../../lib/uuid";
 import type {
   CinemaFlowEdge,
@@ -573,6 +591,12 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
     sanitizeEdges(r.imageEdges, isFrameNodeKey, scenes.length) ??
     (scenes.length > 0 ? buildDefaultImageEdges(scenes.length) : []);
   const hydratedVideoEdges = sanitizeEdges(r.videoEdges, isVideoNodeKey, scenes.length) ?? [];
+  const imageAgentId =
+    typeof r.imageAgentId === "string"
+      ? r.imageAgentId
+      : r.imageAgentId === null
+        ? null
+        : undefined;
 
   return {
     version: "2026-11-26",
@@ -585,6 +609,7 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
     defaultVideoDuration,
     autoSequential,
     autoReuseImages,
+    ...(imageAgentId !== undefined ? { imageAgentId } : {}),
     characterImages,
     storyboard,
     scenes,
@@ -604,6 +629,7 @@ function buildPersistableSnapshot(params: {
   defaultVideoDuration: number;
   autoSequential: boolean;
   autoReuseImages: boolean;
+  imageAgentId?: string | null;
   characterImages: CinemaFlowMediaRef[];
   storyboard: CinemaFlowStoryboard | null;
   scenes: CinemaFlowSceneState[];
@@ -622,6 +648,7 @@ function buildPersistableSnapshot(params: {
     defaultVideoDuration: params.defaultVideoDuration,
     autoSequential: params.autoSequential,
     autoReuseImages: params.autoReuseImages,
+    ...(params.imageAgentId !== undefined ? { imageAgentId: params.imageAgentId } : {}),
     characterImages: params.characterImages,
     storyboard: params.storyboard,
     scenes: params.scenes.map((s) => ({
@@ -1241,73 +1268,6 @@ function triggerJsonDownload(data: unknown, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-async function downloadGatewayFile(path: string, filename: string): Promise<void> {
-  const res = await getResourceTempLink(path);
-  if (!res.link) {
-    toast(res.error || tNow("api.failed"));
-    return;
-  }
-  try {
-    const response = await fetch(res.link);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const blob = await response.blob();
-    const objectUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objectUrl;
-    a.download = filename || fileName(path);
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
-  } catch {
-    window.open(res.link, "_blank", "noopener,noreferrer");
-  }
-}
-
-function ResourceThumbImage(props: {
-  path: string;
-  alt: string;
-  className?: string;
-  fullRes?: boolean;
-}) {
-  const { path, alt, className, fullRes = false } = props;
-  const [url, setUrl] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    setUrl(null);
-    if (fullRes) {
-      void getResourceTempLink(path).then((res) => {
-        if (!cancelled) setUrl(res.link);
-      });
-    } else {
-      void getResourceThumbUrl(path).then((thumb) => {
-        if (cancelled) return;
-        if (thumb) {
-          setUrl(thumb);
-        } else {
-          void getResourceTempLink(path).then((res) => {
-            if (!cancelled) setUrl(res.link);
-          });
-        }
-      });
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [path, fullRes]);
-
-  if (!url) {
-    return (
-      <div className="cf-media-placeholder">
-        <ImageIcon size={20} />
-        <span>{fileName(path)}</span>
-      </div>
-    );
-  }
-  return <img src={url} alt={alt} className={className} loading="lazy" />;
-}
-
 function ResourceVideoPlayer(props: { path: string; autoPlay?: boolean; preview?: boolean }) {
   const { path, autoPlay = false, preview = false } = props;
   const { t } = useLang();
@@ -1400,6 +1360,9 @@ export function CinemaFlowCanvas(props: {
   );
   const [autoSequential, setAutoSequential] = useState<boolean>(initialHydrated.autoSequential);
   const [autoReuseImages, setAutoReuseImages] = useState<boolean>(initialHydrated.autoReuseImages);
+  const [imageAgentId, setImageAgentId] = useState<string | null | undefined>(
+    initialHydrated.imageAgentId,
+  );
   const [characterImages, setCharacterImages] = useState<CinemaFlowMediaRef[]>(
     initialHydrated.characterImages,
   );
@@ -1442,6 +1405,7 @@ export function CinemaFlowCanvas(props: {
         defaultVideoDuration: initialHydrated.defaultVideoDuration,
         autoSequential: initialHydrated.autoSequential,
         autoReuseImages: initialHydrated.autoReuseImages,
+        imageAgentId: initialHydrated.imageAgentId,
         characterImages: initialHydrated.characterImages,
         storyboard: initialHydrated.storyboard,
         scenes: initialHydrated.scenes,
@@ -1698,7 +1662,9 @@ export function CinemaFlowCanvas(props: {
   const [copiedSample, setCopiedSample] = useState(false);
   const [previewMedia, setPreviewMedia] = useState<CanvasPreviewMedia | null>(null);
   const previewImages = useMemo(() => canvasPreviewImages(characterImages, scenes), [characterImages, scenes]);
+  const previewVideos = useMemo(() => canvasPreviewVideos(scenes), [scenes]);
   const candidatePreviewImages = useMemo(() => canvasFrameCandidatePreviews(scenes), [scenes]);
+  const candidatePreviewVideos = useMemo(() => canvasVideoCandidatePreviews(scenes), [scenes]);
   const [candidateModal, setCandidateModal] = useState<
     | {
         kind: "frame";
@@ -1721,17 +1687,192 @@ export function CinemaFlowCanvas(props: {
     ? candidatePreviewImages.find(item => item.title === candidateImageTitle(imageCandidate) && item.candidate.id === imageCandidate.candidate.id)
     : undefined;
   const activePreview = candidateModal?.kind === "video"
-    ? {file_path: candidateModal.candidate.file_path, type: "video" as const, nodeKey: `video_${candidateModal.sceneIndex}`, title: t("cf.vidCandidateModalTitle", {index: candidateModal.candidateIndex + 1}), museName: candidateModal.candidate.muse_name}
+    ? {
+        file_path: candidateModal.candidate.file_path,
+        type: "video" as const,
+        nodeKey: `video_${candidateModal.sceneIndex}`,
+        nodeLabel: `${scenes[candidateModal.sceneIndex]?.plan.id ?? `S${String(candidateModal.sceneIndex + 1).padStart(2, "0")}`}_VIDEO`,
+        title: t("cf.vidCandidateModalTitle", {index: candidateModal.candidateIndex + 1}),
+        museName: candidateModal.candidate.muse_name,
+        isCandidate: true,
+      }
     : currentCandidateImage ?? previewMedia;
   const previewObjective = activePreview ? canvasPreviewObjective(activePreview, scenes) : null;
   const imageGallery = activePreview?.type === "image" ? previewImageGallery(previewImages, activePreview) : null;
+  const videoGallery = activePreview?.type === "video" ? previewVideoGallery(previewVideos, activePreview) : null;
+  const activeGallery = imageGallery ?? videoGallery;
+  const unapprovedImageNodeKey = getUnapprovedImageNodeKey(activePreview, scenes);
+  const previousFramePreview = useMemo(
+    () => getPreviousFrameNodePreview(activePreview, scenes, imageEdges),
+    [activePreview, scenes, imageEdges],
+  );
+  const [previousNodeOpen, setPreviousNodeOpen] = useState(false);
+  const isPreviewModalOpen = Boolean(activePreview);
+  useEffect(() => {
+    if (!isPreviewModalOpen) setPreviousNodeOpen(false);
+  }, [isPreviewModalOpen]);
+  const activePreviewNodeKeyRef = useRef<string | null>(null);
+  activePreviewNodeKeyRef.current = activePreview?.nodeKey ?? null;
+
+  const activeImageAgents = useMemo(
+    () => openaiAgents.filter((a) => isImageAgent(a) && !a.archived_at),
+    [openaiAgents],
+  );
+  const stateImageAgentId =
+    typeof (project.state as CinemaFlowProjectState | null)?.imageAgentId === "string"
+      ? String((project.state as CinemaFlowProjectState).imageAgentId)
+      : "";
+  const defaultImageAgentId = useMemo(
+    () =>
+      stateImageAgentId && activeImageAgents.some((a) => a.id === stateImageAgentId)
+        ? stateImageAgentId
+        : activeImageAgents[0]?.id ?? "",
+    [activeImageAgents, stateImageAgentId],
+  );
+  const [selectedLlmImageAgentId, setSelectedLlmImageAgentId] = useState<string>(defaultImageAgentId);
+  useEffect(() => {
+    setSelectedLlmImageAgentId((cur) =>
+      cur && activeImageAgents.some((a) => a.id === cur) ? cur : defaultImageAgentId,
+    );
+  }, [activeImageAgents, defaultImageAgentId]);
+  const [llmImageBusy, setLlmImageBusy] = useState(false);
+
+  const handleGenerateLlmImageForNode = async (nodeKey: string) => {
+    if (llmImageBusy) return;
+    const agentId = selectedLlmImageAgentId || defaultImageAgentId;
+    if (!agentId) {
+      toast(t("cf.callLlmImageNoAgent"));
+      return;
+    }
+    const match = /^(start|end)_(\d+)$/.exec(nodeKey);
+    if (!match) return;
+    const frameType = match[1] as "start" | "end";
+    const sceneIndex = Number(match[2]);
+    const frameKey = frameType === "start" ? "startFrame" : "endFrame";
+    const localNodePrompt = scenesRef.current[sceneIndex]?.[frameKey]?.prompt?.trim() ?? "";
+    const targetProjectId = project.id;
+
+    setLlmImageBusy(true);
+    try {
+      const res = await generateNodeLlmImage(targetProjectId, {
+        node_key: nodeKey,
+        agent_id: agentId,
+        ...(localNodePrompt ? { prompt: localNodePrompt } : {}),
+      });
+      if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+      if (res.error) {
+        toast(t("common.errorPrefix", { err: res.error }));
+        return;
+      }
+
+      syncProjectCursor(res.updated_at, res.state_revision);
+
+      const currentCandidates = scenesRef.current[sceneIndex]?.[frameKey]?.candidates ?? [];
+      let nextCandidates: CinemaFlowMediaRef[] | null = null;
+      if (Array.isArray(res.candidates)) {
+        nextCandidates = res.candidates;
+      } else {
+        let newCandidate: CinemaFlowMediaRef | null = res.candidate;
+        if (!newCandidate && res.project?.state) {
+          const serverState = hydrateState(res.project.state);
+          const serverCandidates = serverState.scenes[sceneIndex]?.[frameKey]?.candidates ?? [];
+          const added = serverCandidates.filter(
+            (sc) => !currentCandidates.some((cc) => cc.id === sc.id),
+          );
+          newCandidate = added[added.length - 1] ?? serverCandidates[serverCandidates.length - 1] ?? null;
+        }
+        if (newCandidate) {
+          nextCandidates = appendCandidateToNode(currentCandidates, newCandidate);
+        }
+      }
+
+      let targetCandidateIndex = -1;
+      let targetCandidate: CinemaFlowMediaRef | null = null;
+      if (nextCandidates) {
+        const authoritativeCandidates = nextCandidates;
+        const nextScenes = scenesRef.current.map((s, idx) =>
+          idx === sceneIndex
+            ? {
+                ...s,
+                [frameKey]: {
+                  ...s[frameKey],
+                  candidates: authoritativeCandidates,
+                  error: null,
+                },
+              }
+            : s,
+        );
+        scenesRef.current = nextScenes;
+        setScenes(nextScenes);
+
+        if (res.candidate) {
+          const matchedIdx = authoritativeCandidates.findIndex((c) => c.id === res.candidate?.id);
+          targetCandidateIndex = matchedIdx >= 0 ? matchedIdx : authoritativeCandidates.length - 1;
+        } else {
+          targetCandidateIndex = authoritativeCandidates.length - 1;
+        }
+        targetCandidate = authoritativeCandidates[targetCandidateIndex] ?? res.candidate ?? null;
+
+        const prevSaved = lastSavedSnapshotObjRef.current;
+        const nextSaved: CinemaFlowProjectState = {
+          ...prevSaved,
+          scenes: prevSaved.scenes.map((s, idx) =>
+            idx === sceneIndex
+              ? {
+                  ...s,
+                  [frameKey]: {
+                    ...s[frameKey],
+                    candidates: authoritativeCandidates,
+                  },
+                }
+              : s,
+          ),
+        };
+        const nextSavedJson = JSON.stringify(nextSaved);
+        lastSavedSnapshotObjRef.current = nextSaved;
+        lastSavedSnapshotRef.current = nextSavedJson;
+
+        const nextLiveSnap = buildPersistableSnapshot({
+          ...persistableSnapshotRef.current,
+          scenes: nextScenes,
+        });
+        if (JSON.stringify(nextLiveSnap) === nextSavedJson) {
+          setSaveStatus("saved");
+        }
+      }
+
+      if (res.project) {
+        onProjectUpdatedRef.current(res.project);
+      }
+      if (
+        targetCandidate &&
+        targetCandidateIndex >= 0 &&
+        activePreviewNodeKeyRef.current === nodeKey
+      ) {
+        setCandidateModal({
+          kind: "frame",
+          sceneIndex,
+          frameType,
+          candidateIndex: targetCandidateIndex,
+          candidate: targetCandidate,
+        });
+        setPreviewMedia(null);
+      }
+      toast(t("cf.callLlmImageSuccess"));
+    } finally {
+      if (isMountedRef.current) setLlmImageBusy(false);
+    }
+  };
+
   const closePreview = () => {
     setCandidateModal(null);
     setPreviewMedia(null);
   };
   const navigatePreview = (media: CanvasPreviewMedia) => {
     const candidate = media.isCandidate
-      ? candidatePreviewImages.find(item => item.nodeKey === media.nodeKey && item.file_path === media.file_path)
+      ? (media.type === "video" ? candidatePreviewVideos : candidatePreviewImages).find(
+          (item) => item.nodeKey === media.nodeKey && item.file_path === media.file_path,
+        )
       : undefined;
     setCandidateModal(candidate ?? null);
     setPreviewMedia(candidate ? null : media);
@@ -1817,6 +1958,7 @@ export function CinemaFlowCanvas(props: {
     setDefaultVideoDuration(next.defaultVideoDuration);
     setAutoSequential(next.autoSequential);
     setAutoReuseImages(next.autoReuseImages);
+    setImageAgentId(next.imageAgentId);
     setCharacterImages(next.characterImages);
     setStoryboard(next.storyboard);
     scenesRef.current = next.scenes;
@@ -1831,6 +1973,24 @@ export function CinemaFlowCanvas(props: {
     lastSavedSnapshotRef.current = JSON.stringify(snap);
     setSaveStatus("saved");
   }, [cleanupLocalListeners, project.id, project.state, project.state_revision, project.updated_at]);
+
+  useEffect(() => {
+    if (hydratedProjectIdRef.current !== project.id) return;
+    const st = project.state as Partial<CinemaFlowProjectState> | null;
+    if (!st || typeof st !== "object" || !("imageAgentId" in st)) return;
+    const nextId =
+      typeof st.imageAgentId === "string"
+        ? st.imageAgentId
+        : st.imageAgentId === null
+          ? null
+          : undefined;
+    setImageAgentId(nextId);
+    const prevSaved = lastSavedSnapshotObjRef.current;
+    const nextSaved: CinemaFlowProjectState =
+      nextId !== undefined ? { ...prevSaved, imageAgentId: nextId } : prevSaved;
+    lastSavedSnapshotObjRef.current = nextSaved;
+    lastSavedSnapshotRef.current = JSON.stringify(nextSaved);
+  }, [project.id, project.state, project.state_revision]);
 
   // Assigned agents metadata
   const assignedOpenai = useMemo(
@@ -1883,6 +2043,7 @@ export function CinemaFlowCanvas(props: {
         defaultVideoDuration,
         autoSequential,
         autoReuseImages,
+        imageAgentId,
         characterImages,
         storyboard,
         scenes,
@@ -1900,6 +2061,7 @@ export function CinemaFlowCanvas(props: {
       defaultVideoDuration,
       autoSequential,
       autoReuseImages,
+      imageAgentId,
       characterImages,
       storyboard,
       scenes,
@@ -5962,24 +6124,47 @@ export function CinemaFlowCanvas(props: {
 
       {activePreview && (
         <Modal open onClose={closePreview} labelledBy="cf-preview-title"
-          belowDialog={imageGallery && <ImagePreviewNodeStrip gallery={imageGallery} onNavigate={navigatePreview} />}
+          overlayClassName="cf-preview-overlay"
+          dialogClassName={`cf-preview-dialog${previousNodeOpen && previousFramePreview ? " has-prev-open" : ""}`}
+          dialogEdge={
+            <PreviousNodeEdgeToggle
+              previousNode={previousFramePreview}
+              open={previousNodeOpen}
+              onToggle={() => setPreviousNodeOpen((cur) => !cur)}
+            />
+          }
+          belowDialog={activeGallery && <ImagePreviewNodeStrip gallery={activeGallery} onNavigate={navigatePreview} />}
         >
-          <h2 id="cf-preview-title">
-            {activePreview.title}
-            {activePreview.museName ? ` · ${activePreview.museName}` : ""}
-          </h2>
-          {imageGallery ? (
-            <ImagePreviewNavigation gallery={imageGallery} onNavigate={navigatePreview}>
-              <div className="cf-modal-media-box">
-                <ResourceThumbImage path={activePreview.file_path} alt={activePreview.title} fullRes />
-              </div>
-            </ImagePreviewNavigation>
-          ) : (
-            <div className="cf-modal-media-box"><ResourceVideoPlayer path={activePreview.file_path} autoPlay /></div>
-          )}
+          <div className="cf-preview-split">
+            <PreviousNodePreviewPane
+              previousNode={previousFramePreview}
+              open={previousNodeOpen}
+            />
+            <div className="cf-preview-main">
+              <h2 id="cf-preview-title">
+                {activePreview.title}
+                {activePreview.museName ? ` · ${activePreview.museName}` : ""}
+              </h2>
+              {activeGallery ? (
+                <ImagePreviewNavigation gallery={activeGallery} onNavigate={navigatePreview}>
+                  <div className="cf-modal-media-box">
+                    {imageGallery ? (
+                      <ResourceThumbImage path={activePreview.file_path} alt={activePreview.title} fullRes />
+                    ) : (
+                      <ResourceVideoPlayer key={activePreview.file_path} path={activePreview.file_path} autoPlay />
+                    )}
+                  </div>
+                </ImagePreviewNavigation>
+              ) : (
+                <div className="cf-modal-media-box"><ResourceVideoPlayer key={activePreview.file_path} path={activePreview.file_path} autoPlay /></div>
+              )}
+            </div>
+          </div>
           {previewObjective && (
             <MediaObjective key={JSON.stringify([project.id, previewObjective.mediaKey])}
-              projectId={project.id} kind={activePreview.type} {...previewObjective} />
+              projectId={project.id} kind={activePreview.type}
+              hasCharacterReference={characterImages.some(image => Boolean(image.file_path?.trim()))}
+              {...previewObjective} />
           )}
           {candidateModal ? (
             <>
@@ -5992,7 +6177,7 @@ export function CinemaFlowCanvas(props: {
                 <button
                   type="button"
                   className="btn"
-                  disabled={candidateApprovalBusy || (Boolean(manager?.enabled) && Boolean(
+                  disabled={candidateApprovalBusy || llmImageBusy || (Boolean(manager?.enabled) && Boolean(
                     candidateModal.kind === "video"
                       ? scenes[candidateModal.sceneIndex]?.video.file_path
                       : scenes[candidateModal.sceneIndex]?.[candidateModal.frameType === "start" ? "startFrame" : "endFrame"].selected
@@ -6018,7 +6203,7 @@ export function CinemaFlowCanvas(props: {
                 <button
                   type="button"
                   className="btn btn-danger"
-                  disabled={candidateApprovalBusy || (candidateModal.kind === "video"
+                  disabled={candidateApprovalBusy || llmImageBusy || (candidateModal.kind === "video"
                     ? Boolean(manager?.enabled)
                     : managerRunning || Boolean(scenes[candidateModal.sceneIndex]?.[
                       candidateModal.frameType === "start" ? "startFrame" : "endFrame"
@@ -6035,6 +6220,15 @@ export function CinemaFlowCanvas(props: {
                   <TrashIcon size={14} />
                   <span>{t("cf.candidateDeleteBtn")}</span>
                 </button>
+                <LlmImageGenerateAction
+                  nodeKey={unapprovedImageNodeKey}
+                  imageAgents={activeImageAgents}
+                  selectedAgentId={selectedLlmImageAgentId}
+                  onSelectAgentId={setSelectedLlmImageAgentId}
+                  busy={llmImageBusy}
+                  disabled={candidateApprovalBusy}
+                  onGenerate={(key) => void handleGenerateLlmImageForNode(key)}
+                />
                 <button
                   type="button"
                   className="btn-ghost"
@@ -6046,6 +6240,15 @@ export function CinemaFlowCanvas(props: {
             </>
           ) : previewMedia && (
             <div className="actions">
+              <LlmImageGenerateAction
+                nodeKey={unapprovedImageNodeKey}
+                imageAgents={activeImageAgents}
+                selectedAgentId={selectedLlmImageAgentId}
+                onSelectAgentId={setSelectedLlmImageAgentId}
+                busy={llmImageBusy}
+                disabled={candidateApprovalBusy}
+                onGenerate={(key) => void handleGenerateLlmImageForNode(key)}
+              />
               <button
                 type="button"
                 className="btn"

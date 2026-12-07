@@ -349,11 +349,17 @@ export default function App() {
   }, [conversations, fleetItems, ownerPrefix, readsVersion, activeConvId, tabVisible]);
 
   const unreadCount = ownerEmail ? unreadConvIds.size : 0;
+  const [canvasTitle, setCanvasTitle] = useState<string | null>(null);
+  const activeCanvasTitle = active?.kind === "studio" && canvasTitle?.trim() ? canvasTitle.trim() : null;
   useEffect(() => {
-    const originalTitle = document.title;
-    if (unreadCount > 0) document.title = `(${unreadCount}) ${originalTitle}`;
-    return () => { document.title = originalTitle; };
-  }, [unreadCount]);
+    const baseTitle = activeCanvasTitle
+      ? `${activeCanvasTitle} — Muse Relay`
+      : "Muse Relay — Command Center";
+    document.title = unreadCount > 0 ? `(${unreadCount}) ${baseTitle}` : baseTitle;
+    return () => {
+      document.title = "Muse Relay — Command Center";
+    };
+  }, [unreadCount, activeCanvasTitle]);
 
   async function logout() {
     await logoutOwner();
@@ -628,6 +634,7 @@ export default function App() {
                   )
                 }
                 onOpenAgentsTab={isAdmin ? () => switchRoom({ kind: "agents", tab: "agents" }) : undefined}
+                onCanvasTitleChange={setCanvasTitle}
               />
             ) : active?.kind === "agents" && isAdmin ? (
               <ConsoleView

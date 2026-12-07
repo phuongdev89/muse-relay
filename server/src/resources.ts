@@ -1,5 +1,8 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { Request, Response } from "express";
+import sharp from "sharp";
 import { getOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { env } from "./env.js";
@@ -8,19 +11,32 @@ import {
   buildGatewayApiProxyUrl,
   getGatewayFileById,
   getGatewayFileForOwner,
+  getThumbCacheDir,
   isGatewayFilePath,
   linkGatewayFilesToConversation,
   parseGatewayFilePath,
   readGatewayFileBuffer,
   resolveConversationIdByThread,
+  resolveSafeDiskPath,
   saveGatewayFile,
   streamGatewayFileToResponse,
+  type GatewayFileRecord,
 } from "./files.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const THREAD_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const RAW_TOKEN_LEEWAY_SEC = 30;
+const MAX_FALLBACK_THUMB_BYTES = 5 * 1024 * 1024;
+
+type ThumbVariant = "card" | "preview";
+interface ThumbResult {
+  buffer: Buffer;
+  contentType: string;
+  etag: string;
+}
+
+const inFlightThumbs = new Map<string, Promise<ThumbResult>>();
 
 /** Validates a Gateway-native `gw://<file_id>/<filename>` path. */
 export function validateResourcePath(raw: unknown): string | null {
@@ -214,20 +230,95 @@ export async function handleResourceTempLink(
   });
 }
 
+async function generateAndCacheThumb(
+  record: GatewayFileRecord,
+  absPath: string,
+  thumbPath: string,
+  variant: ThumbVariant,
+): Promise<ThumbResult> {
+  const safeSha = record.sha256.toLowerCase();
+  const etag = `"${safeSha}-${variant}"`;
+
+  try {
+    const cached = await readFile(thumbPath);
+    if (cached.length > 0) {
+      return { buffer: cached, contentType: "image/webp", etag };
+    }
+  } catch {
+    // Cache miss; generate below.
+  }
+
+  const maxDim = variant === "preview" ? 1400 : 480;
+  const quality = variant === "preview" ? 85 : 78;
+  const mime = (record.mime_type || "").toLowerCase();
+  const isSvg =
+    mime === "image/svg+xml" || record.filename.toLowerCase().endsWith(".svg");
+
+  try {
+    const input = isSvg
+      ? sharp(absPath, { density: 144, failOn: "none" })
+      : sharp(absPath, { failOn: "none" });
+    const webpBuf = await input
+      .rotate()
+      .resize({
+        width: maxDim,
+        height: maxDim,
+        fit: "inside",
+        withoutEnlargement: true,
+      })
+      .webp({ quality })
+      .toBuffer();
+
+    const tmpPath = `${thumbPath}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tmpPath, webpBuf);
+      await rename(tmpPath, thumbPath);
+    } catch {
+      await rm(tmpPath, { force: true }).catch(() => {});
+    }
+
+    return { buffer: webpBuf, contentType: "image/webp", etag };
+  } catch {
+    // Safe fallback for SVG or undecodable/unsupported image formats (e.g. .ico).
+    if (isSvg || record.size_bytes <= MAX_FALLBACK_THUMB_BYTES) {
+      const rawBuf = await readFile(absPath);
+      return {
+        buffer: rawBuf,
+        contentType: isSvg ? "image/svg+xml" : record.mime_type,
+        etag: `"${safeSha}-raw"`,
+      };
+    }
+    throw new ResourceApiError(422, "thumbnail_generation_failed");
+  }
+}
+
 /**
  * `POST /api/resources/thumb`
- * Serves an image preview directly from local Gateway storage (`gw://`).
+ * Serves a resized WebP thumbnail (`card` or `preview`) from persistent disk
+ * cache (`data/thumb-cache/`), generating on demand with `sharp`.
  */
 export async function handleResourceThumb(
   req: Request,
   res: Response,
 ): Promise<void> {
-  const rawPath = (req.body as { path?: unknown } | undefined)?.path;
-  const cleanPath = validateResourcePath(rawPath);
+  const body = req.body as { path?: unknown; variant?: unknown } | undefined;
+  const cleanPath = validateResourcePath(body?.path);
   if (!cleanPath) {
     res.status(400).json({ error: "invalid_path" });
     return;
   }
+
+  const rawVariant = body?.variant;
+  if (
+    rawVariant !== undefined &&
+    rawVariant !== null &&
+    rawVariant !== "card" &&
+    rawVariant !== "preview"
+  ) {
+    res.status(400).json({ error: "invalid_variant" });
+    return;
+  }
+  const variant: ThumbVariant = rawVariant === "preview" ? "preview" : "card";
 
   const auth = getOwnerAuth(req);
   const record = getGatewayFileForOwner(cleanPath, auth.userId);
@@ -240,13 +331,54 @@ export async function handleResourceThumb(
     res.status(404).json({ error: "unsupported_thumbnail_type" });
     return;
   }
+
+  const absPath = resolveSafeDiskPath(record.disk_path);
+  if (!absPath) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+
+  const safeId = record.id.toLowerCase();
+  const safeSha = record.sha256.toLowerCase();
+  const cacheKey = `${safeId}_${safeSha}_${variant}`;
+  const thumbPath = path.join(getThumbCacheDir(), `${cacheKey}.webp`);
+
   try {
-    const { buffer } = readGatewayFileBuffer(cleanPath);
-    res
-      .set("Content-Type", record.mime_type)
-      .set("Cache-Control", "private, max-age=604800, immutable")
-      .send(buffer);
+    const cached = await readFile(thumbPath);
+    if (cached.length > 0) {
+      res
+        .set("Content-Type", "image/webp")
+        .set("Cache-Control", "private, max-age=604800, immutable")
+        .set("ETag", `"${safeSha}-${variant}"`)
+        .send(cached);
+      return;
+    }
   } catch {
+    // Cache miss; generate or join in-flight job.
+  }
+
+  let pending = inFlightThumbs.get(cacheKey);
+  if (!pending) {
+    pending = generateAndCacheThumb(record, absPath, thumbPath, variant).finally(
+      () => {
+        inFlightThumbs.delete(cacheKey);
+      },
+    );
+    inFlightThumbs.set(cacheKey, pending);
+  }
+
+  try {
+    const result = await pending;
+    res
+      .set("Content-Type", result.contentType)
+      .set("Cache-Control", "private, max-age=604800, immutable")
+      .set("ETag", result.etag)
+      .send(result.buffer);
+  } catch (err) {
+    if (err instanceof ResourceApiError) {
+      res.status(err.statusCode).json({ error: err.code });
+      return;
+    }
     res.status(404).json({ error: "not_found" });
   }
 }

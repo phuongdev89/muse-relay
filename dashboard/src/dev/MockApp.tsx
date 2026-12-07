@@ -745,9 +745,11 @@ export function installMockHarness(): void {
 
     if (path === "/api/resources/thumb" && method === "POST") {
       let mediaPath = "/mock/image.png";
+      let variant: "card" | "preview" = "card";
       try {
-        const body = JSON.parse(String(init?.body ?? "{}")) as { path?: unknown };
+        const body = JSON.parse(String(init?.body ?? "{}")) as { path?: unknown; variant?: unknown };
         if (typeof body.path === "string" && body.path) mediaPath = body.path;
+        if (body.variant === "preview") variant = "preview";
       } catch {
         // default path
       }
@@ -759,7 +761,7 @@ export function installMockHarness(): void {
           headers: { "Content-Type": stored.blob.type },
         });
       }
-      const label = fileName(mediaPath).replace(/\.[^.]+$/, "") || "MOCK";
+      const label = fileName(mediaPath).replace(/\.[^.]+$/, "") || (variant === "preview" ? "PREVIEW" : "MOCK");
       const svgUrl = makeMockSvgDataUrl(label);
       const svgText = decodeURIComponent(svgUrl.replace(/^data:image\/svg\+xml;utf8,/, ""));
       return new Response(new Blob([svgText], { type: "image/svg+xml" }), {
@@ -995,6 +997,79 @@ export function installMockHarness(): void {
         p.id === projId ? { ...p, manager: nextManager, updated_at: new Date().toISOString() } : p,
       );
       return respond({ manager: nextManager });
+    }
+
+    const toolNodeGenLlmMatch = path.match(
+      /^\/api\/tools\/projects\/([^/]+)\/nodes\/generate-llm-image$/,
+    );
+    if (toolNodeGenLlmMatch && method === "POST") {
+      const projId = decodeURIComponent(toolNodeGenLlmMatch[1]);
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      } catch {
+        // ignore
+      }
+      const found = mockToolProjects.find((p) => p.id === projId);
+      if (!found) return respond({ error: "not_found" }, 404);
+      const nodeKey = typeof body.node_key === "string" ? body.node_key : "";
+      const agentId = typeof body.agent_id === "string" ? body.agent_id : "";
+      const agent = mockOpenAIAgents.find((a) => a.id === agentId);
+      const gwId = `mock-llm-${mockHex(4)}`;
+      const candidate = {
+        id: `llm-${mockHex(4)}`,
+        file_path: `gw://${gwId}/${nodeKey || "node"}.png`,
+        muse_recipient: agentId || undefined,
+        muse_name: agent?.name ?? "LLM Image",
+        created_at: new Date().toISOString(),
+      };
+      const match = /^(asset|start|end)_(\d+)$/.exec(nodeKey);
+      const rawState = (found.state && typeof found.state === "object"
+        ? { ...(found.state as Record<string, unknown>) }
+        : {}) as Record<string, unknown>;
+      let candidates: unknown[] = [candidate];
+      if (match) {
+        const kind = match[1];
+        const index = Number(match[2]);
+        if (kind === "asset" && Array.isArray(rawState.assets)) {
+          const nextAssets = rawState.assets.map((asset, idx) => {
+            if (idx !== index || !asset || typeof asset !== "object") return asset;
+            const a = asset as Record<string, unknown>;
+            const prevCands = Array.isArray(a.candidates) ? a.candidates : [];
+            candidates = [...prevCands, candidate];
+            return { ...a, candidates };
+          });
+          rawState.assets = nextAssets;
+        } else if ((kind === "start" || kind === "end") && Array.isArray(rawState.scenes)) {
+          const frameKey = kind === "start" ? "startFrame" : "endFrame";
+          const nextScenes = rawState.scenes.map((scene, idx) => {
+            if (idx !== index || !scene || typeof scene !== "object") return scene;
+            const sc = scene as Record<string, unknown>;
+            const frame =
+              sc[frameKey] && typeof sc[frameKey] === "object"
+                ? (sc[frameKey] as Record<string, unknown>)
+                : {};
+            const prevCands = Array.isArray(frame.candidates) ? frame.candidates : [];
+            candidates = [...prevCands, candidate];
+            return { ...sc, [frameKey]: { ...frame, candidates } };
+          });
+          rawState.scenes = nextScenes;
+        }
+      }
+      const nextRevision = (found.state_revision ?? 0) + 1;
+      const nextUpdatedAt = new Date().toISOString();
+      mockToolProjects = mockToolProjects.map((p) =>
+        p.id === projId
+          ? { ...p, state: rawState, state_revision: nextRevision, updated_at: nextUpdatedAt }
+          : p,
+      );
+      return respond({
+        ok: true,
+        candidate,
+        candidates,
+        state_revision: nextRevision,
+        updated_at: nextUpdatedAt,
+      });
     }
 
     const toolJobsMatch = path.match(/^\/api\/tools\/projects\/([^/]+)\/jobs$/);

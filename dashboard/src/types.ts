@@ -413,6 +413,7 @@ export interface CinemaFlowProjectState {
   autoReuseImages: boolean;
   managerTimeoutSeconds?: number;
   qaPassScore?: number;
+  imageAgentId?: string | null;
   characterImages: CinemaFlowMediaRef[];
   assets?: CinemaFlowAssetState[];
   storyboard: CinemaFlowStoryboard | null;

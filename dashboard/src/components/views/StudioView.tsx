@@ -103,6 +103,7 @@ export function StudioView(props: {
     opts?: { replace?: boolean },
   ) => void;
   onOpenAgentsTab?: () => void;
+  onCanvasTitleChange?: (title: string | null) => void;
 }) {
   const {
     toolId,
@@ -113,6 +114,7 @@ export function StudioView(props: {
     onToggleInspector,
     onSelectProject,
     onOpenAgentsTab,
+    onCanvasTitleChange,
   } = props;
   const { lang, t } = useLang();
   const now = useDashboardClock();
@@ -216,6 +218,18 @@ export function StudioView(props: {
   const canRenderActiveCanvas = Boolean(
     activeProject && (!projectId || activeProject.id === projectId),
   );
+
+  const activeCanvasTitle =
+    canRenderActiveCanvas && activeProject?.name?.trim()
+      ? activeProject.name.trim()
+      : null;
+
+  useEffect(() => {
+    onCanvasTitleChange?.(activeCanvasTitle);
+    return () => {
+      onCanvasTitleChange?.(null);
+    };
+  }, [activeCanvasTitle, onCanvasTitleChange]);
 
   const hasRunningProject = useMemo(
     () => projects.some((p) => p.manager?.status === "running"),

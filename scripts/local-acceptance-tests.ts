@@ -3874,8 +3874,31 @@ async function main(): Promise<void> {
         body: JSON.stringify({ path: rawOut.gw_path }),
       });
       assert.equal(thumbPng.status, 200);
-      assert.equal(thumbPng.headers.get("content-type"), "image/png");
-      assert.deepEqual(Buffer.from(await thumbPng.arrayBuffer()), rawPng);
+      assert.equal(thumbPng.headers.get("content-type"), "image/webp");
+      const thumbBuf = Buffer.from(await thumbPng.arrayBuffer());
+      assert.ok(thumbBuf.length > 12, "WebP thumbnail should be non-empty");
+      assert.equal(thumbBuf.subarray(0, 4).toString("ascii"), "RIFF");
+      assert.equal(thumbBuf.subarray(8, 12).toString("ascii"), "WEBP");
+
+      const rawPngTl = await httpJson(`${srv4.baseUrl}/api/resources/temp-link`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerTok4}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ path: rawOut.gw_path }),
+      });
+      assert.equal(rawPngTl.status, 200);
+      const rawPngProxy = await fetch(`${srv4.baseUrl}${(rawPngTl.body as { link: string }).link}`);
+      assert.equal(rawPngProxy.status, 200);
+      assert.deepEqual(Buffer.from(await rawPngProxy.arrayBuffer()), rawPng);
+
+      const rawPngSig = crypto
+        .createHmac("sha256", signingSecret)
+        .update(`resource-raw-v1|${rawOut.gw_path}|${rawExp}`)
+        .digest("hex");
+      const rawPngRes = await fetch(
+        `${srv4.baseUrl}/api/resources/raw?path=${encodeURIComponent(rawOut.gw_path)}&exp=${rawExp}&sig=${rawPngSig}`,
+      );
+      assert.equal(rawPngRes.status, 200);
+      assert.deepEqual(Buffer.from(await rawPngRes.arrayBuffer()), rawPng);
 
       const thumbTxt = await fetch(`${srv4.baseUrl}/api/resources/thumb`, {
         method: "POST",

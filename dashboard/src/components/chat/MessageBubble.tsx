@@ -442,8 +442,9 @@ function rememberDims(path: string, d: { w: number; h: number }): void {
 
 function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
   const { lang, t } = useLang();
+  const kind = resourceKind(path);
   const [temp, setTemp] = useState<ResourceTempLinkResult | null>(null);
-  const [thumbUrl, setThumbUrl] = useState<string | null>(null);
+  const [thumbUrl, setThumbUrl] = useState<string | null | undefined>(undefined);
   const [fullReady, setFullReady] = useState(false);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(
     () => dimsByPath.get(path) ?? null,
@@ -454,19 +455,23 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
   useEffect(() => {
     let cancelled = false;
     setTemp(null);
-    setThumbUrl(null);
+    setThumbUrl(undefined);
     setFullReady(false);
     setDims(dimsByPath.get(path) ?? null);
-    void getResourceTempLink(path).then((res) => {
-      if (!cancelled) setTemp(res);
-    });
-    void getResourceThumbUrl(path).then((url) => {
-      if (!cancelled) setThumbUrl(url);
-    });
+    if (kind !== "image") {
+      void getResourceTempLink(path).then((res) => {
+        if (!cancelled) setTemp(res);
+      });
+    }
+    if (kind === "image" || kind === "video") {
+      void getResourceThumbUrl(path, "card").then((url) => {
+        if (!cancelled) setThumbUrl(url);
+      });
+    }
     return () => {
       cancelled = true;
     };
-  }, [path]);
+  }, [path, kind]);
 
   const onFullImageLoad = (e: SyntheticEvent<HTMLImageElement>) => {
     const img = e.currentTarget;
@@ -479,7 +484,6 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
     setFullReady(true);
   };
 
-  const kind = resourceKind(path);
   const name = fileName(path);
   const link = temp?.link ?? null;
 
@@ -523,9 +527,9 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
           aria-label={t("res.previewModalTitle", { name })}
         >
           {/* Frame always mounts so the card keeps its height while the
-           * temp link / thumb / full media are still loading. */}
+           * thumb / video temp link is still loading. */}
           <span className="res-media-frame" style={frameStyle}>
-            {thumbUrl && (
+            {kind === "video" && thumbUrl && (
               <img
                 className="res-media-lqip"
                 src={thumbUrl}
@@ -534,9 +538,9 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
                 draggable={false}
               />
             )}
-            {kind === "image" && link && (
+            {kind === "image" && thumbUrl && (
               <img
-                src={link}
+                src={thumbUrl}
                 alt={name}
                 loading="lazy"
                 draggable={false}
@@ -561,7 +565,15 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
                 </span>
               </>
             )}
-            {!link && <span className="res-media-skeleton" aria-hidden="true" />}
+            {kind === "image" && thumbUrl === null && (
+              <span className="res-media-fallback" aria-label={name}>
+                <ResourceKindIcon path={path} size={24} />
+                <span>{name}</span>
+              </span>
+            )}
+            {((kind === "image" && thumbUrl === undefined) || (kind === "video" && !link)) && (
+              <span className="res-media-skeleton" aria-hidden="true" />
+            )}
           </span>
         </button>
       )}
@@ -635,6 +647,8 @@ export function ResourceGallery({
 }) {
   const { lang, t } = useLang();
   const [thumbs, setThumbs] = useState<Map<string, ResourceTempLinkResult>>(new Map());
+  const [imagePreviewUrls, setImagePreviewUrls] = useState<Map<string, string | null>>(new Map());
+  const [imageCardUrls, setImageCardUrls] = useState<Map<string, string | null>>(new Map());
   const [attempt, setAttempt] = useState(0);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [hintVisible, setHintVisible] = useState(true);
@@ -652,18 +666,28 @@ export function ResourceGallery({
   const path = paths[clamped];
   const name = fileName(path);
   const previewKind = previewKindOf(path);
-  const temp = thumbs.get(path) ?? null;
+  const temp = previewKind === "image" ? null : (thumbs.get(path) ?? null);
   const { downloading, download } = useResourceDownload(path, name);
 
-  // Prefetch temp links for every sibling (cached upstream, 30 min TTL) —
-  // feeds the filmstrip, the stage, and the header size info. Nav is instant.
+  // Prefetch cached preview/card thumbs for images, and temp links ONLY for
+  // non-image resources (video/audio/pdf/text). Nav is instant.
   const pathsKey = paths.join("\n");
   useEffect(() => {
     let cancelled = false;
+    const force = attempt > 0;
     for (const p of pathsKey.split("\n")) {
-      void getResourceTempLink(p).then((res) => {
-        if (!cancelled) setThumbs((prev) => new Map(prev).set(p, res));
-      });
+      if (previewKindOf(p) === "image") {
+        void getResourceThumbUrl(p, "preview", { force }).then((url) => {
+          if (!cancelled) setImagePreviewUrls((prev) => new Map(prev).set(p, url));
+        });
+        void getResourceThumbUrl(p, "card", { force }).then((url) => {
+          if (!cancelled) setImageCardUrls((prev) => new Map(prev).set(p, url));
+        });
+      } else {
+        void getResourceTempLink(p).then((res) => {
+          if (!cancelled) setThumbs((prev) => new Map(prev).set(p, res));
+        });
+      }
     }
     return () => {
       cancelled = true;
@@ -671,7 +695,7 @@ export function ResourceGallery({
   }, [pathsKey, attempt]);
 
   // Keep the previous media mounted (dimmed) until the new one is displayed —
-  // no blank flash while the next temp link / content is fetching.
+  // no blank flash while the next thumb / temp link / content is fetching.
   const prevPathRef = useRef(path);
   useEffect(() => {
     if (prevPathRef.current !== path) {
@@ -733,7 +757,7 @@ export function ResourceGallery({
   useEffect(() => {
     const active = stripRef.current?.querySelector<HTMLElement>(".res-thumb.active");
     active?.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
-  }, [clamped, thumbs]);
+  }, [clamped, thumbs, imageCardUrls]);
 
   const downloadSlot = (
     <button
@@ -749,6 +773,23 @@ export function ResourceGallery({
   );
 
   const renderBody = (bodyPath: string, stale: boolean) => {
+    if (previewKindOf(bodyPath) === "image") {
+      const previewUrl = imagePreviewUrls.get(bodyPath);
+      const imgPhase = previewUrl === undefined ? "loading" : previewUrl ? "ready" : "error";
+      return (
+        <ResourcePreviewBody
+          key={bodyPath}
+          path={bodyPath}
+          link={previewUrl ?? null}
+          linkPhase={imgPhase}
+          onRetryTempLink={() => setAttempt((a) => a + 1)}
+          downloadSlot={downloadSlot}
+          pdfActionsRef={stale ? staleActionsRef : printRef}
+          sizeHint={null}
+          onReady={stale ? undefined : markReady}
+        />
+      );
+    }
     const tt = thumbs.get(bodyPath) ?? null;
     return (
       <ResourcePreviewBody
@@ -887,6 +928,7 @@ export function ResourceGallery({
             const tt = thumbs.get(p) ?? null;
             const k = previewKindOf(p);
             const thumbLink = tt?.link ?? null;
+            const imgThumb = k === "image" ? (imageCardUrls.get(p) ?? imagePreviewUrls.get(p) ?? null) : null;
             return (
               <button
                 key={p}
@@ -897,8 +939,8 @@ export function ResourceGallery({
                 aria-current={i === clamped ? "true" : undefined}
                 title={fileName(p)}
               >
-                {thumbLink && k === "image" ? (
-                  <img src={thumbLink} alt="" loading="lazy" draggable={false} />
+                {k === "image" && imgThumb ? (
+                  <img src={imgThumb} alt="" loading="lazy" draggable={false} />
                 ) : thumbLink && k === "video" ? (
                   <video src={thumbLink} preload="metadata" muted playsInline tabIndex={-1} />
                 ) : (

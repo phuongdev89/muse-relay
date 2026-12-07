@@ -4,6 +4,7 @@ import {mkdtemp,rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import path from "node:path";
 import {createRequire} from "node:module";
+import {EventEmitter} from "node:events";
 const dir=await mkdtemp(path.join(tmpdir(),"production-quota-"));
 process.env.RELAY_DB_PATH=path.join(dir,"test.db");
 process.env.RELAY_SIGNING_SECRET="test-quota-only";
@@ -18,14 +19,29 @@ const owner=randomUUID(),agent=randomUUID(),recipient=randomUUID();
 async function route(method:string,url:string,body:any={},id?:string){
   const handler=app.router.stack.find((l:any)=>l.route?.path===url&&l.route.methods[method]).route.stack.at(-1).handle;
   let code=200,payload:any;
-  await handler({body,params:{id},query:{tool_id:"cinemaflow"},auth:{userId:owner,actorId:owner,role:"admin",displayName:"Owner"}},
-    {status(n:number){code=n;return this;},json(value:any){payload=value;return this;}});
-  return {code,payload};
+  const events:Array<{event:string;data:any}>=[];
+  const res:any=new EventEmitter();
+  res.writableEnded=false;res.destroyed=false;
+  res.status=(n:number)=>{code=n;return res;};
+  res.setHeader=()=>{};
+  res.flushHeaders=()=>{};
+  res.json=(value:any)=>{payload=value;res.writableEnded=true;return res;};
+  res.write=(chunk:string)=>{
+    const m=/event:\s*(\S+)\ndata:\s*(.+)\n/.exec(chunk);
+    if(m){
+      events.push({event:m[1]!,data:JSON.parse(m[2]!)});
+      if(m[1]==='started'){res.emit('close');}
+    }
+    return true;
+  };
+  res.end=()=>{res.writableEnded=true;};
+  await handler({body,params:{id},query:{tool_id:"cinemaflow"},auth:{userId:owner,actorId:owner,role:"admin",displayName:"Owner"}},res);
+  return {code,payload,events};
 }
 const usages=()=> (db.prepare("SELECT count(*) n FROM relay_messages WHERE action='command' AND json_extract(params,'$.command')='usage'").get() as any).n;
-function report(payload:any, at=Date.now()){
-  const pending=db.prepare("SELECT id FROM relay_messages WHERE recipient=? AND action='command' AND json_extract(params,'$.command')='usage' AND status IN ('pending','processing') ORDER BY rowid DESC LIMIT 1").get(recipient) as any;
-  const job=pending??insertMuseJobSync({ownerId:owner,recipient,action:"command",params:{command:"usage",prompt:"/usage"}})!;
+function report(payload:any, at=Date.now(), rec=recipient){
+  const pending=db.prepare("SELECT id FROM relay_messages WHERE recipient=? AND action='command' AND json_extract(params,'$.command')='usage' AND status IN ('pending','processing') ORDER BY rowid DESC LIMIT 1").get(rec) as any;
+  const job=pending??insertMuseJobSync({ownerId:owner,recipient:rec,action:"command",params:{command:"usage",prompt:"/usage"}})!;
   db.prepare("UPDATE relay_messages SET status='done' WHERE id=?").run(job.id);
   db.prepare("INSERT INTO relay_results(id,message_id,owner_id,status,output,created_at) VALUES(?,?,?,'done',?,?)").run(randomUUID(),job.id,owner,JSON.stringify({notes:payload}),new Date(at).toISOString());
 }
@@ -48,11 +64,12 @@ try{
     const invalid=await route('post','/api/tools/projects/:id/generate',{kind:'video',prompt:'Test',aspect_ratio:'9:16',duration_seconds},id);
     assert.equal(invalid.code,400);
   }
-  const fourSeconds=await route('post','/api/tools/projects/:id/generate',{kind:'video',prompt:'Test',aspect_ratio:'9:16',duration_seconds:4},id);
-  assert.equal(fourSeconds.payload.error,'quota_check_pending','4s passes duration validation and reaches quota admission');
-  const manual=await route('post','/api/tools/projects/:id/generate',{kind:'image',prompt:'Test scene',aspect_ratio:'9:16',count:1},id);
-  assert.equal(manual.code,409);
-  assert.equal(manual.payload.error,'quota_check_pending');
+  const fourSeconds=await route('post','/api/tools/projects/:id/generate',{kind:'video',prompt:'Test',aspect_ratio:'9:16',duration_seconds:4,stream:true},id);
+  assert.equal(fourSeconds.code,200,'4s video starts immediately without blocking on pending quota check');
+  assert.equal(fourSeconds.events.find(e=>e.event==='started')?.data?.jobs?.length,1);
+  const manual=await route('post','/api/tools/projects/:id/generate',{kind:'image',prompt:'Test scene',aspect_ratio:'9:16',count:1,stream:true},id);
+  assert.equal(manual.code,200,'manual image starts immediately while quota refreshes in background');
+  assert.equal(manual.events.find(e=>e.event==='started')?.data?.jobs?.length,1);
   const muse=db.prepare('SELECT * FROM relay_muses WHERE recipient=?').get(recipient) as any;
   assert.equal(usages(),1);
   assert.equal(checkProductionQuotas(owner,[muse]).size,0);
@@ -61,6 +78,19 @@ try{
   assert.equal(hasProductionQuota(checkProductionQuotas(owner,[muse]).get(recipient)),false);
   const exhausted=await route('post','/api/tools/projects/:id/generate',{kind:'image',prompt:'Test scene',aspect_ratio:'9:16'},id);
   assert.equal(exhausted.payload.error,'agent_quota_exhausted');
+  // x10 dispatch must preserve full count=10 even when 9/10 muses have stale/used reports
+  const fleetRecipients=[recipient,...Array.from({length:9},()=>randomUUID())];
+  for (let i=1;i<fleetRecipients.length;i++) {
+    db.prepare("INSERT INTO relay_muses(id,owner_id,recipient,name,setup_done,cap_image,cap_video,last_claim_at) VALUES(?,?,?,?,1,1,1,?)").run(randomUUID(),owner,fleetRecipients[i],`Worker-${i+1}`,new Date().toISOString());
+    const prior=insertMuseJobSync({ownerId:owner,recipient:fleetRecipients[i]!,action:'image',params:{prompt:'Prior'}})!;
+    db.prepare("UPDATE relay_messages SET status='done',completed_at=? WHERE id=?").run(new Date(Date.now()+10).toISOString(),prior.id);
+  }
+  report({weekly_remaining_percent:50,additional_tokens_remaining:0},Date.now(),recipient);
+  const fleetProj=await route('post','/api/tools/projects',{tool_id:'cinemaflow',name:'Fleet x10',description:'',openai_agent_id:agent,muse_recipients:fleetRecipients,llm_managed:false});
+  assert.equal(fleetProj.code,201);
+  const x10=await route('post','/api/tools/projects/:id/generate',{kind:'image',prompt:'Batch 10',aspect_ratio:'9:16',count:10,stream:true},fleetProj.payload.project.id);
+  assert.equal(x10.code,200);
+  assert.equal(x10.events.find(e=>e.event==='started')?.data?.jobs?.length,10,'x10 dispatches all 10 jobs instead of clamping to fresh-quota count');
   report({weekly_remaining_percent:0,additional_tokens_remaining:'2M'});
   assert.equal(hasProductionQuota(checkProductionQuotas(owner,[muse]).get(recipient)),true,'additional quota alone authorizes work');
   report({weekly_remaining_percent:10,additional_tokens_remaining:0});

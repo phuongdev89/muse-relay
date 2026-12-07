@@ -6,6 +6,7 @@ import type {
   CinemaFlowAssetKind,
   CinemaFlowAssetPlan,
   CinemaFlowEdge,
+  CinemaFlowMediaRef,
   CinemaFlowProjectState,
   CinemaFlowScenePlan,
   CinemaFlowSceneRole,
@@ -470,38 +471,59 @@ const NOT_CONFIGURED_TTL_MS = 30 * 1000;
 const tempLinkCache = new Map<string, { res: ResourceTempLinkResult; expiresAt: number }>();
 const inflightTempLinks = new Map<string, Promise<ResourceTempLinkResult>>();
 
-// ---- resource thumbs (blur-up placeholders) --------------------------------
+// ---- resource thumbs (cached JPEG variants) --------------------------------
+
+export type ResourceThumbVariant = "card" | "preview";
 
 const thumbCache = new Map<string, { url: string | null; expiresAt: number }>();
+const inflightThumbs = new Map<string, Promise<string | null>>();
 const THUMB_TTL_MS = 60 * 60 * 1000;
 const THUMB_MISS_TTL_MS = 5 * 60 * 1000;
 
-/** Tiny JPEG preview (server-cached, immutable paths). Null = no thumbnail
- * exists for this path (docs/audio) — cached briefly so cards stop retrying. */
-export async function getResourceThumbUrl(path: string): Promise<string | null> {
+/** Cached thumbnail preview (`card` for grids/cards, `preview` for modals/lightbox).
+ * Null = no thumbnail exists for this path (docs/audio) — cached briefly so cards stop retrying. */
+export async function getResourceThumbUrl(
+  path: string,
+  variant: ResourceThumbVariant = "card",
+  opts?: { force?: boolean },
+): Promise<string | null> {
   const key = path.trim();
-  const cached = thumbCache.get(key);
-  if (cached && Date.now() < cached.expiresAt) return cached.url;
-  try {
-    const response = await fetch("/api/resources/thumb", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: buildAuthHeaders({
-        "Content-Type": "application/json",
-      }),
-      body: JSON.stringify({ path: key }),
-    });
-    if (!response.ok) {
-      thumbCache.set(key, { url: null, expiresAt: Date.now() + THUMB_MISS_TTL_MS });
-      return null;
-    }
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    thumbCache.set(key, { url, expiresAt: Date.now() + THUMB_TTL_MS });
-    return url;
-  } catch {
-    return null;
+  if (!key) return null;
+  const cacheKey = `${variant}:${key}`;
+  if (!opts?.force) {
+    const cached = thumbCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) return cached.url;
+    const existing = inflightThumbs.get(cacheKey);
+    if (existing) return existing;
   }
+
+  const task = (async (): Promise<string | null> => {
+    try {
+      const response = await fetch("/api/resources/thumb", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: buildAuthHeaders({
+          "Content-Type": "application/json",
+        }),
+        body: JSON.stringify({ path: key, variant }),
+      });
+      if (!response.ok) {
+        thumbCache.set(cacheKey, { url: null, expiresAt: Date.now() + THUMB_MISS_TTL_MS });
+        return null;
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      thumbCache.set(cacheKey, { url, expiresAt: Date.now() + THUMB_TTL_MS });
+      return url;
+    } catch {
+      return null;
+    } finally {
+      inflightThumbs.delete(cacheKey);
+    }
+  })();
+
+  inflightThumbs.set(cacheKey, task);
+  return task;
 }
 
 async function readJsonPayload(res: Response): Promise<Record<string, unknown> | null> {
@@ -2505,7 +2527,13 @@ export async function getToolMediaObjective(projectId: string, mediaKey: string,
 
 export async function describeToolMediaObjective(
   projectId: string,
-  input: { media_key: string; prompt: string; kind: "image" | "video"; language: "vi" | "en" },
+  input: {
+    media_key: string;
+    prompt: string;
+    kind: "image" | "video";
+    language: "vi" | "en";
+    has_character_reference: boolean;
+  },
   signal: AbortSignal,
 ) {
   const { payload, error } = await gatewayRequest(
@@ -3646,4 +3674,81 @@ export async function approveCinemaResource(
     body: JSON.stringify({ target_key: targetKey, file_path: filePath, manual_upload: manualUpload }),
   });
   return { error };
+}
+
+export interface GenerateNodeLlmImageInput {
+  node_key: string;
+  agent_id: string;
+  prompt?: string;
+}
+
+export interface GenerateNodeLlmImageResult {
+  project: ToolProject | null;
+  candidate: CinemaFlowMediaRef | null;
+  candidates?: CinemaFlowMediaRef[];
+  state_revision?: number;
+  updated_at?: string;
+  error: string | null;
+}
+
+function parseMediaRefPayload(raw: unknown): CinemaFlowMediaRef | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const filePath = typeof r.file_path === "string" ? r.file_path.trim() : "";
+  if (!filePath) return null;
+  const id = typeof r.id === "string" && r.id.trim() ? r.id.trim() : `llm-${Date.now()}`;
+  return {
+    id,
+    file_path: filePath,
+    ...(typeof r.muse_recipient === "string" ? { muse_recipient: r.muse_recipient } : {}),
+    ...(typeof r.muse_name === "string" ? { muse_name: r.muse_name } : {}),
+    ...(typeof r.created_at === "string" ? { created_at: r.created_at } : {}),
+  };
+}
+
+export async function generateNodeLlmImage(
+  projectId: string,
+  input: GenerateNodeLlmImageInput,
+): Promise<GenerateNodeLlmImageResult> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/nodes/generate-llm-image`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+  if (error) {
+    return { project: null, candidate: null, error };
+  }
+  const project = parseToolProject(
+    payload?.project ?? (payload?.id && payload?.state ? payload : null),
+    payload?.active_jobs,
+  );
+  const candidate =
+    parseMediaRefPayload(payload?.candidate ?? payload?.media_ref) ??
+    (typeof payload?.file_path === "string" && payload.file_path.trim()
+      ? {
+          id: typeof payload.id === "string" && payload.id ? payload.id : `llm-${Date.now()}`,
+          file_path: payload.file_path.trim(),
+          ...(typeof payload.agent_name === "string" ? { muse_name: payload.agent_name } : {}),
+          created_at: new Date().toISOString(),
+        }
+      : null);
+  const candidates = Array.isArray(payload?.candidates)
+    ? payload.candidates
+        .map(parseMediaRefPayload)
+        .filter((item): item is CinemaFlowMediaRef => Boolean(item))
+    : undefined;
+  return {
+    project,
+    candidate,
+    ...(candidates ? { candidates } : {}),
+    state_revision:
+      typeof payload?.state_revision === "number"
+        ? payload.state_revision
+        : project?.state_revision,
+    updated_at:
+      typeof payload?.updated_at === "string" ? payload.updated_at : project?.updated_at,
+    error: null,
+  };
 }

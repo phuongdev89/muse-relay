@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {canvasPreviewImages,candidateIndexAfterDeletion,previewImageGallery,canvasFrameCandidatePreviews,canvasAssetCandidatePreviews,canvasPreviewObjective} from '../dashboard/src/components/studio/canvasPreview.js';
+import {canvasPreviewImages,canvasPreviewVideos,candidateIndexAfterDeletion,previewImageGallery,previewVideoGallery,canvasFrameCandidatePreviews,canvasVideoCandidatePreviews,canvasAssetCandidatePreviews,canvasPreviewObjective,getPreviousFrameNodePreview} from '../dashboard/src/components/studio/canvasPreview.js';
 const image=(file_path:string)=>({id:file_path,file_path});
 const remaining=[image('before'),image('after'),image('last')] as any[];
 assert.equal(candidateIndexAfterDeletion(remaining,1),1,'deleting the middle opens the following image');
@@ -10,8 +10,9 @@ assert.equal(candidateIndexAfterDeletion(remaining,3),2,'deleting the last opens
 assert.equal(candidateIndexAfterDeletion([image('')] as any[],0),-1,'ignore entries without images');
 assert.equal(candidateIndexAfterDeletion([],0),-1,'close only after the final image is deleted');
 const scenes:any[]=[
- {plan:{id:'S01'},startFrame:{selected:image('start1'),candidates:[image(''),image('candidate1')]},endFrame:{selected:null,candidates:[]}},
- {plan:{id:'S02'},startFrame:{selected:image('start2'),candidates:[]},endFrame:{selected:image('end2'),candidates:[image('candidate2')]}},
+ {plan:{id:'S01'},startFrame:{selected:image('start1'),candidates:[image(''),image('candidate1')]},endFrame:{selected:null,candidates:[]},video:{file_path:null,candidates:[image('vid1_a'),image('vid1_b')]}},
+ {plan:{id:'S02'},startFrame:{selected:image('start2'),candidates:[]},endFrame:{selected:image('end2'),candidates:[image('candidate2')]},video:{file_path:null,candidates:[]}},
+ {plan:{id:'S03'},startFrame:{selected:null,candidates:[]},endFrame:{selected:null,candidates:[]},video:{file_path:'vid3_sel',candidates:[image('vid3_cand')]}},
 ];
 const items=canvasPreviewImages([image('reference')],scenes,[{nameVi:'Asset',selected:image('asset'),candidates:[]} as any]);
 assert.deepEqual(items.map(x=>x.file_path),['reference','asset','start1','candidate1','start2','end2','candidate2']);
@@ -26,6 +27,37 @@ const shared=canvasPreviewImages([image('start1')],scenes);
 assert.equal(previewImageGallery(shared,{...shared[0]!,nodeKey:'start_0'}).activeKey,'start_0','resolve shared paths within the clicked node');
 assert.equal(gallery.items[(0-1+gallery.items.length)%gallery.items.length]!.file_path,'candidate2','back wraps to final image');
 assert.equal(previewImageGallery(items,{file_path:'video',type:'video',title:'Video'}).items.length,0);
+assert.equal(getPreviousFrameNodePreview(items[2],scenes),null);
+assert.equal(getPreviousFrameNodePreview(items[2],scenes,[{id:'e0',from:'end_1',to:'start_0'}]),null,'shot 1 start never shows a previous node');
+assert.equal(getPreviousFrameNodePreview(items[0],scenes),null,'characters reference has no previous node');
+assert.equal(getPreviousFrameNodePreview(items[1],scenes),null,'asset node has no previous node');
+const prevForEnd0=getPreviousFrameNodePreview({file_path:'x',type:'image',title:'S01_END',nodeKey:'end_0'},scenes);
+assert.deepEqual(prevForEnd0,{nodeKey:'start_0',nodeLabel:'S01_START',file_path:'start1',museName:undefined,isApproved:true});
+const prevForStart1=getPreviousFrameNodePreview(items[4],scenes);
+assert.deepEqual(prevForStart1,{nodeKey:'end_0',nodeLabel:'S01_END',file_path:null,museName:undefined,isApproved:false});
+const customEdgeScenes:any[]=[
+ {plan:{id:'S01'},startFrame:{selected:image('s1'),candidates:[]},endFrame:{selected:null,candidates:[image('e1_cand')]}},
+ {plan:{id:'S02'},startFrame:{selected:image('s2'),candidates:[]},endFrame:{selected:image('e2'),candidates:[]}},
+];
+assert.equal(getPreviousFrameNodePreview({file_path:'s2',type:'image',title:'S02_START',nodeKey:'start_1'},customEdgeScenes)?.file_path,'e1_cand','falls back to candidate when previous node is unapproved');
+assert.equal(getPreviousFrameNodePreview({file_path:'s2',type:'image',title:'S02_START',nodeKey:'start_1'},customEdgeScenes,[{id:'e1',from:'start_0',to:'start_1'}])?.nodeKey,'start_0','respects custom incoming edge');
+assert.equal(getPreviousFrameNodePreview({file_path:'vid1_a',type:'video',title:'S01_VIDEO',nodeKey:'video_0'},scenes),null,'video preview ignores frame comparison');
+const videoItems=canvasPreviewVideos(scenes);
+assert.deepEqual(videoItems.map(x=>x.file_path),['vid1_a','vid1_b','vid3_sel','vid3_cand']);
+const vidCandidates=canvasVideoCandidatePreviews(scenes);
+assert.equal(vidCandidates.length,3);
+const vidGallery=previewVideoGallery(videoItems,vidCandidates[0]!);
+assert.equal(vidGallery.activeKey,'video_0');
+assert.equal(vidGallery.imageIndex,0);
+assert.equal(vidGallery.imageCount,2);
+assert.equal(vidGallery.next?.file_path,'vid1_b','next video advances within same video node');
+const vidLastInNode=previewVideoGallery(videoItems,vidGallery.next!);
+assert.equal(vidLastInNode.next?.file_path,'vid3_sel','next video skips empty video node and enters next node');
+assert.equal(vidLastInNode.next?.isCandidate,false);
+assert.equal(previewVideoGallery(videoItems,vidLastInNode.next!).previous?.file_path,'vid1_b','previous video returns to last video of previous node');
+assert.equal(vidGallery.previous?.file_path,'vid3_cand','back from first video wraps to final video');
+assert.equal(vidGallery.nodes.map(n=>n.key).join(','),'video_0,video_2');
+assert.equal(previewVideoGallery(videoItems,{file_path:'img',type:'image',title:'Image'}).items.length,0);
 const candidates=canvasFrameCandidatePreviews(scenes);
 assert.equal(candidates.length,2);
 assert.equal(candidates[0]!.candidateIndex,1,'skipping empty files preserves original approval/deletion index');
