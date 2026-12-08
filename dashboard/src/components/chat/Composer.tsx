@@ -55,7 +55,6 @@ export function Composer(props: {
   requireMention?: boolean;
   /** active parent message being replied to */
   replyTo?: ReplyToMeta | null;
-  ownerApprove?: boolean;
   onCancelReply?: () => void;
   /** incrementing signal to focus the textarea (e.g. when Reply is clicked) */
   focusSignal?: number;
@@ -454,11 +453,6 @@ export function Composer(props: {
             <ReplyIcon size={13} className="composer-reply-icon" />
             <div className="composer-reply-meta">
               <span className="composer-reply-who">
-                {props.ownerApprove && (
-                  <span className="composer-owner-approve-badge">
-                    {t("msg.ownerApprove")}
-                  </span>
-                )}
                 {t("msg.replyingTo", { name: props.replyTo.sender })}
               </span>
               {props.replyTo.excerpt && (

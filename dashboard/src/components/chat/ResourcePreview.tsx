@@ -440,13 +440,21 @@ const MD_COMPONENTS: Components = {
   },
 };
 
-function MarkdownView({ text }: { text: string }) {
+export function MarkdownView({ text }: { text: string }) {
   return (
     <div className="res-md-preview">
       <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
         {text}
       </Markdown>
     </div>
+  );
+}
+
+export function TextCodeView({ text }: { text: string }) {
+  return (
+    <pre className="res-code-view">
+      <code>{text}</code>
+    </pre>
   );
 }
 
@@ -629,7 +637,7 @@ function JsonView({ text }: { text: string }) {
 
   if (!parsed.ok) {
     // Not valid JSON → fall back to the raw text view
-    return <pre className="res-code-view"><code>{text}</code></pre>;
+    return <TextCodeView text={text} />;
   }
 
   return (
@@ -791,10 +799,6 @@ function FetchedPreview(p: {
     case "text":
       if (p.kind === "md") return <MarkdownView text={state.text} />;
       if (p.kind === "json") return <JsonView text={state.text} />;
-      return (
-        <pre className="res-code-view">
-          <code>{state.text}</code>
-        </pre>
-      );
+      return <TextCodeView text={state.text} />;
   }
 }

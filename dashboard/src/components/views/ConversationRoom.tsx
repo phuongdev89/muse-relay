@@ -3,7 +3,9 @@ import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useHideMuseEmail } from "../../lib/useMuseEmailPreference";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
+  approveCinemaMessage,
   callOpenAIChatCompletion,
+  controlCinemaManager,
   listImageJobs,
   fetchImageJob,
   deleteConversation,
@@ -13,17 +15,20 @@ import {
   fetchOpenAIMessages,
   fetchMessageVerbose,
   fetchUsageReports,
+  getToolProject,
   claimPendingOpenAIMessage,
   insertOpenAIMessage,
   sendGroupMessage,
   sendMessage,
   sendUsageRequest,
   sendVersionRequest,
+  subscribeToolProjectEvents,
   updateConversationSystemPrompt,
   updateGroupRules,
   updateOpenAIMessage,
   uploadGatewayFile,
   type OpenAIChatHistoryTurn,
+  type OpenAIStructuredMessageItem,
   type ThreadPageCursor,
   type UsageReport,
 } from "../../lib/api";
@@ -75,18 +80,31 @@ import type {
 } from "../../types";
 import { Composer } from "../chat/Composer";
 import {
+  ConversationRenameInline,
+  useConversationRename,
+} from "../chat/ConversationRenameForm";
+import {
   ArrowDownIcon,
   ChevronDownIcon,
   EditIcon,
   ImageIcon,
+  LayersIcon,
   PanelRightIcon,
   PaperclipIcon,
+  PlayIcon,
   RefreshIcon,
+  StopIcon,
   TrashIcon,
 } from "../common/Icons";
 import { MarqueeText } from "../common/MarqueeText";
+import { NavigationLink } from "../common/NavigationLink";
 import { MarkdownBody } from "../chat/MarkdownBody";
-import { MessageBubble, ResourceCards, UrlPreviews } from "../chat/MessageBubble";
+import {
+  extractGatewayPathsFromText,
+  MessageBubble,
+  ResourceCards,
+  UrlPreviews,
+} from "../chat/MessageBubble";
 import { ThreadHistoryBanner } from "../chat/ThreadHistoryBanner";
 import { UsageBar } from "../chat/UsageBar";
 import { ErrorMsg, Modal, toast } from "../common/ui";
@@ -126,6 +144,7 @@ interface InflightOpenAI {
   ref: string;
   name: string;
   startedAt: string;
+  streamedText?: string;
 }
 
 interface UnifiedItem {
@@ -178,9 +197,38 @@ export function ConversationRoom(props: {
 }) {
   const { project, conversation: initialConversation, muses, openaiAgents, onPathsChange, embedded = false } = props;
   const [imageMembership, setImageMembership] = useState<{id: string; participants: Conversation["participants"]; revision: number} | null>(null);
-  const conversation = useMemo(() => imageMembership?.id === initialConversation.id && imageMembership.revision >= (initialConversation.image_membership_revision ?? 0)
-    ? {...initialConversation, participants: imageMembership.participants, image_membership_revision: imageMembership.revision}
-    : initialConversation, [initialConversation, imageMembership]);
+  const [renamedTitle, setRenamedTitle] = useState<{
+    id: string;
+    baseTitle: string;
+    title: string;
+  } | null>(null);
+  const conversation = useMemo(() => {
+    const withMembers =
+      imageMembership?.id === initialConversation.id &&
+      imageMembership.revision >= (initialConversation.image_membership_revision ?? 0)
+        ? {
+            ...initialConversation,
+            participants: imageMembership.participants,
+            image_membership_revision: imageMembership.revision,
+          }
+        : initialConversation;
+    return renamedTitle?.id === withMembers.id &&
+      renamedTitle.baseTitle === withMembers.title
+      ? { ...withMembers, title: renamedTitle.title }
+      : withMembers;
+  }, [initialConversation, imageMembership, renamedTitle]);
+  const rename = useConversationRename(
+    conversation.id,
+    conversation.title,
+    (updated) => {
+      setRenamedTitle({
+        id: updated.id,
+        baseTitle: initialConversation.title,
+        title: updated.title,
+      });
+      props.onConversationUpdated?.();
+    },
+  );
   const x = useImageText();
   const [imageMembersOpen, setImageMembersOpen] = useState(false);
   const [imageMode, setImageMode] = useState(false);
@@ -210,10 +258,16 @@ export function ConversationRoom(props: {
   const [openaiMsgs, setOpenaiMsgs] = useState<OpenAIMessage[]>([]);
   const [optimisticSends, setOptimisticSends] = useState<OptimisticConvSend[]>([]);
   const [inflightOai, setInflightOai] = useState<InflightOpenAI[]>([]);
+  const [pendingOpenAIText, setPendingOpenAIText] = useState<Record<string, string>>({});
   const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
   const [replyTo, setReplyTo] = useState<ReplyToMeta | null>(null);
-  const [ownerApprove, setOwnerApprove] = useState(false);
   const [replyFocusTick, setReplyFocusTick] = useState(0);
+  const [groupSendError, setGroupSendError] = useState("");
+  const [managerStatus, setManagerStatus] = useState<string | null>(
+    conversation.production_manager_status ?? null,
+  );
+  const [managerBusy, setManagerBusy] = useState(false);
+  const [approvingMsgIds, setApprovingMsgIds] = useState<Set<string>>(() => new Set());
   const [isDragging, setIsDragging] = useState(false);
 
   const [loading, setLoading] = useState(true);
@@ -522,6 +576,36 @@ export function ConversationRoom(props: {
   }, [conversation.id, conversation.system_prompt]);
 
   useEffect(() => {
+    setManagerStatus(conversation.production_manager_status ?? null);
+  }, [conversation.id, conversation.production_manager_status]);
+
+  useEffect(() => {
+    const prodId = conversation.production_project_id;
+    if (!prodId || !conversation.production_manager_enabled) return;
+    let alive = true;
+    const syncStatus = async () => {
+      const res = await getToolProject(prodId);
+      if (!alive || !res.project) return;
+      setManagerStatus(res.project.manager?.status ?? null);
+    };
+    void syncStatus();
+    const unsub = subscribeToolProjectEvents(prodId, {
+      onUpdate: () => {
+        void syncStatus();
+      },
+    });
+    const onUpdated = () => {
+      void syncStatus();
+    };
+    window.addEventListener("cinemaflow:conversation-updated", onUpdated);
+    return () => {
+      alive = false;
+      unsub();
+      window.removeEventListener("cinemaflow:conversation-updated", onUpdated);
+    };
+  }, [conversation.production_project_id, conversation.production_manager_enabled]);
+
+  useEffect(() => {
     roomEpochRef.current += 1;
     museCursorRef.current = null;
     groupCursorRef.current = null;
@@ -539,8 +623,11 @@ export function ConversationRoom(props: {
     setOpenaiMsgs([]);
     setOptimisticSends([]);
     setInflightOai([]);
+    setPendingOpenAIText({});
     setAttachedFiles([]);
     setReplyTo(null);
+    setGroupSendError("");
+    setApprovingMsgIds(new Set());
     setIsDragging(false);
     setUsageReports(new Map());
     dragDepthRef.current = 0;
@@ -814,7 +901,7 @@ export function ConversationRoom(props: {
           copyValue: b.text || undefined,
           text: b.text,
           isMarkdown: !isOwner && Boolean(b.text),
-          paths: b.paths,
+          paths: [...new Set([...b.paths, ...extractGatewayPathsFromText(b.text)])],
           refPaths: b.refPaths,
           notes: isOwner ? b.notes : formatMuseVerboseNotes(b.notes, b.workerChatId, b.runnerId),
           errorText: failed && !b.text ? b.error ?? t("api.failed") : null,
@@ -859,7 +946,9 @@ export function ConversationRoom(props: {
         let failed = false;
         let statusText: string | null = null;
         let errorText: string | null = null;
-        let ownerPaths: string[] = [...(m.file_paths ?? [])];
+        let ownerPaths: string[] = [
+          ...new Set([...(m.file_paths ?? []), ...extractGatewayPathsFromText(m.content)]),
+        ];
         let ownerReplyTo: ReplyToMeta | null = m.reply_to ?? null;
         const ownerDisplayText = stripReplyPrefix(stripResourceInputNote(m.content));
         let pendingTypingItem: UnifiedItem | null = null;
@@ -1037,7 +1126,9 @@ export function ConversationRoom(props: {
           copyValue: failed ? errText ?? undefined : m.content,
           text: failed ? "" : m.content,
           isMarkdown: !failed && Boolean(m.content),
-          paths: m.file_paths ?? [],
+          paths: failed
+            ? []
+            : [...new Set([...(m.file_paths ?? []), ...extractGatewayPathsFromText(m.content)])],
           notes: null,
           errorText: errText,
           replyTo: m.reply_to ?? null,
@@ -1162,7 +1253,7 @@ export function ConversationRoom(props: {
             copyValue: b.text || undefined,
             text: b.text,
             isMarkdown: !isOwner && Boolean(b.text),
-            paths: b.paths,
+            paths: [...new Set([...b.paths, ...extractGatewayPathsFromText(b.text)])],
             refPaths: b.refPaths,
             notes: isOwner ? b.notes : formatMuseVerboseNotes(b.notes, b.workerChatId, b.runnerId),
             errorText: failed && !b.text ? b.error ?? t("api.failed") : null,
@@ -1532,8 +1623,11 @@ export function ConversationRoom(props: {
       ? `[Replying to ${activeReplyTo.sender}: "${activeReplyTo.excerpt}"]\n\n${rawPrompt}`
       : rawPrompt;
 
+    const isNonProdGroup = Boolean(conversation.group_id) && !conversation.is_production;
+
     await Promise.allSettled(
       targets.map(async (target) => {
+        const dispatchKey = isNonProdGroup ? newUuid() : undefined;
         try {
           if (!target.agent) {
             await insertOpenAIMessage({
@@ -1556,6 +1650,11 @@ export function ConversationRoom(props: {
               conversationId: conversation.id,
               attachmentFilePaths: attachmentPaths,
               messageId: ownerMessageId,
+              onDelta: conversation.group_id ? (delta) => {
+                setInflightOai((cur) => cur.map((item) => item.reqId === target.reqId
+                  ? { ...item, streamedText: (item.streamedText ?? "") + delta }
+                  : item));
+              } : undefined,
             },
           );
 
@@ -1570,6 +1669,34 @@ export function ConversationRoom(props: {
               error: res.error ?? t("convRoom.noResponse"),
               verbose_exchange_id: res.verboseExchangeId,
             });
+          } else if (isNonProdGroup && res.messages && res.messages.length > 0) {
+            let savedAny = false;
+            let saveError = false;
+            for (let idx = 0; idx < res.messages.length; idx++) {
+              const msg = res.messages[idx];
+              const saved = await insertOpenAIMessage({
+                conversation_id: conversation.id,
+                role: "agent",
+                agent_ref: target.agent.id,
+                agent_name: target.agent.name,
+                content: msg.content,
+                status: "done",
+                error: null,
+                verbose_exchange_id: idx === 0 ? res.verboseExchangeId : undefined,
+              });
+              if (saved.error || !saved.data) saveError = true;
+              else savedAny = true;
+            }
+            if (savedAny && !saveError) {
+              await dispatchStructuredGroupReply({
+                agentRef: target.agent.id,
+                agentName: target.agent.name,
+                chatType: res.chatType,
+                messages: res.messages,
+                fullContent: res.content,
+                dispatchKey,
+              });
+            }
           } else {
             const saved = await insertOpenAIMessage({
               conversation_id: conversation.id,
@@ -1614,6 +1741,8 @@ export function ConversationRoom(props: {
     }
   }
 
+  const fanoutSentIdsRef = useRef<Set<string>>(new Set());
+
   // v10 cross-tag (OpenAI -> Muse): scan a collaborator reply for exactly one
   // tagged LIVE muse and carry the chain on through submit_message with the
   // speaker identity. 0 or >= 2 tags -> chain stop, mirroring the edge's
@@ -1627,6 +1756,7 @@ export function ConversationRoom(props: {
   ) {
     const groupId = conversation.group_id;
     if (!groupId) return;
+    if (pendingMessageId && fanoutSentIdsRef.current.has(pendingMessageId)) return;
     const liveMuses = museParticipants.filter((p) => museByRef.has(p.ref));
     const spans = parseMentionSpans(reply, liveMuses.map((p) => p.name));
     const taggedNames = new Set(
@@ -1636,6 +1766,9 @@ export function ConversationRoom(props: {
     const tagName = [...taggedNames][0];
     const target = liveMuses.find((p) => p.name.toLowerCase() === tagName);
     if (!target) return;
+    if (pendingMessageId) {
+      fanoutSentIdsRef.current.add(pendingMessageId);
+    }
     // Mirror the edge's truncateUtterance(3800): submit_message enforces the
     // 1-4000 prompt constraint and would reject the whole fan-out otherwise.
     const truncated = reply.length > 3800 ? `${reply.slice(0, 3800)}…` : reply;
@@ -1651,6 +1784,57 @@ export function ConversationRoom(props: {
     });
     if (error) {
       console.error("openai cross-tag fanout failed:", error);
+    }
+  }
+
+  /** Dispatches structured JSON split messages (non-Project-Canvas group chat)
+   * with stable retry idempotency (`dispatch_key` or `pending_message_id`). */
+  async function dispatchStructuredGroupReply(params: {
+    agentRef: string;
+    agentName: string;
+    chatType?: "single" | "multiple";
+    messages: OpenAIStructuredMessageItem[];
+    fullContent: string;
+    dispatchKey?: string;
+    pendingMessageId?: string;
+  }) {
+    const groupId = conversation.group_id;
+    if (!groupId) return;
+    if (params.pendingMessageId && fanoutSentIdsRef.current.has(params.pendingMessageId)) return;
+    if (params.pendingMessageId) {
+      fanoutSentIdsRef.current.add(params.pendingMessageId);
+    }
+    const fallbackText =
+      params.fullContent || params.messages.map((m) => m.content).join("\n\n");
+    const truncated = fallbackText.length > 3800 ? `${fallbackText.slice(0, 3800)}…` : fallbackText;
+    const { error } = await sendGroupMessage({
+      groupId,
+      prompt: truncated,
+      ownerName: params.agentName,
+      speaker: params.pendingMessageId
+        ? {
+            kind: "openai",
+            ref: params.agentRef,
+            name: params.agentName,
+            pending_message_id: params.pendingMessageId,
+          }
+        : {
+            kind: "openai",
+            ref: params.agentRef,
+            name: params.agentName,
+            turn: 1,
+            dispatch_key: params.dispatchKey,
+          },
+      structuredMessages: {
+        chat_type: params.chatType ?? "single",
+        messages: params.messages.map((m) => ({
+          recipient: m.recipient,
+          content: m.content,
+        })),
+      },
+    });
+    if (error) {
+      console.error("openai structured group dispatch failed:", error);
     }
   }
 
@@ -1707,16 +1891,58 @@ export function ConversationRoom(props: {
     const res = await callOpenAIChatCompletion(liveAgent, historyTurns, row.content, {
       conversationId: conversation.id,
       messageId: row.id,
+      attachmentFilePaths: row.file_paths,
+      onDelta: (delta) => {
+        if (convIdRef.current !== conversation.id) return;
+        const key = `oai-agent-${row.id}`;
+        setPendingOpenAIText((cur) => ({ ...cur, [key]: (cur[key] ?? "") + delta }));
+      },
     });
 
+    const isNonProdGroup = Boolean(conversation.group_id) && !conversation.is_production;
     if (res.error || !res.content) {
       await updateOpenAIMessage(row.id, {
         status: "failed",
         error: res.error ?? t("convRoom.noResponse"),
         verbose_exchange_id: res.verboseExchangeId,
       });
+    } else if (isNonProdGroup && res.messages && res.messages.length > 0) {
+      const saveError = await updateOpenAIMessage(row.id, {
+        status: "done",
+        content: res.messages[0].content,
+        error: null,
+        verbose_exchange_id: res.verboseExchangeId,
+      });
+      if (!saveError) {
+        let extraInsertFailed = false;
+        for (const extraMsg of res.messages.slice(1)) {
+          const extraSaved = await insertOpenAIMessage({
+            conversation_id: conversation.id,
+            role: "agent",
+            agent_ref: liveAgent.id,
+            agent_name: liveAgent.name,
+            content: extraMsg.content,
+            status: "done",
+            error: null,
+          });
+          if (extraSaved.error || !extraSaved.data) {
+            extraInsertFailed = true;
+            console.error("insert extra structured group message failed:", extraSaved.error);
+          }
+        }
+        if (!extraInsertFailed) {
+          await dispatchStructuredGroupReply({
+            agentRef: liveAgent.id,
+            agentName: liveAgent.name,
+            chatType: res.chatType,
+            messages: res.messages,
+            fullContent: res.content,
+            pendingMessageId: row.id,
+          });
+        }
+      }
     } else {
-      await updateOpenAIMessage(row.id, {
+      const saveError = await updateOpenAIMessage(row.id, {
         status: "done",
         content: res.content,
         error: null,
@@ -1726,9 +1952,14 @@ export function ConversationRoom(props: {
       // row itself (owner-scoped, status-checked) — the client never supplies
       // a mutable number here, so the GROUP_TURN_LIMIT budget can't be reset
       // by a buggy dashboard state.
-      await fanoutOpenaiReplyToMuse(liveAgent.id, liveAgent.name, res.content, row.id);
+      if (!saveError) await fanoutOpenaiReplyToMuse(liveAgent.id, liveAgent.name, res.content, row.id);
     }
-    void refreshOpenaiMsgs();
+    await refreshOpenaiMsgs();
+    setPendingOpenAIText((cur) => {
+      const next = { ...cur };
+      delete next[`oai-agent-${row.id}`];
+      return next;
+    });
   }
 
   const singleMuseAlive = Boolean(singleMuseRef && museByRef.has(singleMuseRef));
@@ -1972,15 +2203,12 @@ export function ConversationRoom(props: {
           if (!distMap) return;
           byRecipient = distMap;
         }
-        const activeOwnerApprove = ownerApprove;
-        if (activeOwnerApprove) setOwnerApprove(false);
         const { error: gErr } = await sendGroupMessage({
           groupId: conversation.group_id,
           prompt: rawPrompt,
           ownerName: ownerDisplayName,
           referenceFilePathsByRecipient: byRecipient,
           replyTo: activeReplyTo,
-          ownerApprove: activeOwnerApprove,
         });
         if (convIdRef.current !== convId) return;
         if (gErr) {
@@ -2108,36 +2336,69 @@ export function ConversationRoom(props: {
     rawText: string,
     messageId?: string,
     fileCount = 0,
-    isOwnerApprove = false,
   ) {
     const fallbackText =
       fileCount > 0 ? t("res.attachedFiles", { count: fileCount }) : undefined;
-    setOwnerApprove(isOwnerApprove);
     setReplyTo(buildReplyToMeta(sender, rawText, { messageId, fallbackText }));
     setReplyFocusTick((n) => n + 1);
   }
 
-  function handleSend(action: RelayMessageAction, params: MessageParams, files: File[]) {
-    if (ownerApprove && conversation.group_id && conversation.is_production) {
-      const groupId = conversation.group_id;
-      return sendGroupMessage({
-        groupId,
-        prompt: params.prompt ?? "",
-        ownerName: ownerDisplayName,
-        replyTo: params.reply_to,
-        ownerApprove: true,
-      }).then(({ error }) => {
-        if (error) {
-          toast(t("common.errorPrefix", { err: error }));
-          return;
-        }
-        if (convIdRef.current !== conversation.id) return;
-        setOwnerApprove(false);
-        setReplyTo(null);
-        void load();
-        props.onMessageSent?.();
+  async function handleToggleProductionManager() {
+    const prodId = conversation.production_project_id;
+    if (!prodId || managerBusy) return;
+    const isRunning = managerStatus === "running";
+    const action = isRunning ? "stop" : "start";
+    setManagerBusy(true);
+    try {
+      const res = await controlCinemaManager(prodId, action);
+      if (res.error) {
+        toast(res.error);
+        return;
+      }
+      setManagerStatus(res.manager?.status ?? (isRunning ? "paused" : "running"));
+      toast(
+        action === "start"
+          ? t("studio.managerStartedToast", { name: conversation.title })
+          : t("studio.managerStoppedToast", { name: conversation.title }),
+      );
+      window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
+      props.onConversationUpdated?.();
+    } finally {
+      setManagerBusy(false);
+    }
+  }
+
+  async function handleApproveQaMessage(messageId: string) {
+    const prodId = conversation.production_project_id;
+    if (!prodId || approvingMsgIds.has(messageId)) return;
+    setApprovingMsgIds((cur) => new Set(cur).add(messageId));
+    try {
+      const res = await approveCinemaMessage(prodId, messageId);
+      if (res.error || !res.ok) {
+        toast(t("common.errorPrefix", { err: res.error ?? t("api.failed") }));
+        return;
+      }
+      toast(t("convRoom.approvedToast"));
+      window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
+      void load();
+      props.onMessageSent?.();
+    } finally {
+      setApprovingMsgIds((cur) => {
+        const next = new Set(cur);
+        next.delete(messageId);
+        return next;
       });
     }
+  }
+
+  function handleSend(action: RelayMessageAction, params: MessageParams, files: File[]) {
+    if (conversation.group_id && /cinemaflow/i.test(params.prompt ?? "")) {
+      const errMsg = t("convRoom.cinemaFlowBannedErr");
+      setGroupSendError(errMsg);
+      toast(errMsg);
+      return;
+    }
+    if (groupSendError) setGroupSendError("");
     const trimmedPrompt = (params.prompt ?? "").trim();
     if (
       conversation.mode === "muse_single" &&
@@ -2367,17 +2628,41 @@ export function ConversationRoom(props: {
             roster share one line (chips scroll horizontally on overflow),
             the project/mode/updated subtitle lives in the title tooltip, and
             the action cluster stays pinned right. */}
-        <h2
-          title={`${conversation.title} — ${project.name} · ${t(MODE_KEY[conversation.mode])} · ${
-            loadError
-              ? t("museRoom.loadErr", { err: loadError })
-              : updatedAt
-                ? t("ov.updated", { time: `${fmtClock(updatedAt, lang)} · ${fmtRelativeAge(updatedAt.toISOString(), lang, now)}` })
-                : t("ov.loading")
-          }`}
-        >
-          <MarqueeText text={conversation.title} />
-        </h2>
+        {rename.editing ? (
+          <ConversationRenameInline
+            draft={rename.draft}
+            saving={rename.saving}
+            error={rename.error}
+            onDraftChange={rename.updateDraft}
+            onSave={() => void rename.save()}
+            onCancel={rename.cancel}
+          />
+        ) : (
+          <div className="conv-title-wrap">
+            <h2
+              title={`${conversation.title} — ${project.name} · ${t(MODE_KEY[conversation.mode])} · ${
+                loadError
+                  ? t("museRoom.loadErr", { err: loadError })
+                  : updatedAt
+                    ? t("ov.updated", { time: `${fmtClock(updatedAt, lang)} · ${fmtRelativeAge(updatedAt.toISOString(), lang, now)}` })
+                    : t("ov.loading")
+              }`}
+            >
+              <MarqueeText text={conversation.title} />
+            </h2>
+            {!embedded && (
+              <button
+                type="button"
+                className="btn-ghost btn-icon-only conv-rename-btn"
+                onClick={rename.start}
+                title={t("convRoom.renameTitle")}
+                aria-label={t("convRoom.renameTitle")}
+              >
+                <EditIcon size={13} />
+              </button>
+            )}
+          </div>
+        )}
         <div
           className="members-chips members-chips-inline"
           role="list"
@@ -2422,6 +2707,33 @@ export function ConversationRoom(props: {
           />
         )}
         <div className="pane-actions">
+          {conversation.production_project_id && conversation.production_manager_enabled && (
+            <button
+              type="button"
+              className={`btn-sm conv-manager-btn ${managerStatus === "running" ? "btn-danger" : "btn"}`}
+              disabled={managerBusy}
+              onClick={() => void handleToggleProductionManager()}
+              title={managerStatus === "running" ? t("cf.managerStopBtn") : t("cf.managerStartBtn")}
+              aria-label={managerStatus === "running" ? t("cf.managerStopBtn") : t("cf.managerStartBtn")}
+            >
+              {managerStatus === "running" ? <StopIcon size={13} /> : <PlayIcon size={13} />}
+              <span>{managerStatus === "running" ? t("cf.managerStopBtn") : t("cf.managerStartBtn")}</span>
+            </button>
+          )}
+          {conversation.production_project_id && (
+            <NavigationLink
+              room={{
+                kind: "studio",
+                toolId: conversation.production_tool_id || "cinemaflow",
+                projectId: conversation.production_project_id,
+              }}
+              className="btn-ghost btn-sm conv-open-canvas-btn"
+              title={t("convRoom.openCanvasTitle")}
+            >
+              <LayersIcon size={14} />
+              <span className="conv-open-canvas-label">{t("convRoom.openCanvas")}</span>
+            </NavigationLink>
+          )}
           <button type="button" className="btn-ghost btn-icon-only" title={x("manage")} aria-label={x("manage")} onClick={() => setImageMembersOpen(true)}><ImageIcon size={14} /></button>
           {!embedded && (
             <button
@@ -2607,21 +2919,15 @@ export function ConversationRoom(props: {
                   : undefined
               }
               onOwnerApprove={
-                Boolean(conversation.group_id && conversation.is_production) &&
+                Boolean(conversation.group_id && conversation.is_production && conversation.production_project_id) &&
                 it.isLlmAgent &&
                 it.text.startsWith("QA ") && it.paths.length > 0 &&
+                Boolean(it.messageId) &&
                 !it.isTyping &&
                 !it.failed &&
                 !it.id.startsWith("opt-") &&
                 !it.retryTempId
-                  ? () =>
-                      startReply(
-                        it.who ?? ownerDisplayName,
-                        it.text || it.errorText || "",
-                        it.messageId,
-                        it.paths.length,
-                        true,
-                      )
+                  ? () => void handleApproveQaMessage(it.messageId!)
                   : undefined
               }
               onRetry={it.retryTempId ? () => retrySend(it.retryTempId!) : undefined}
@@ -2636,7 +2942,11 @@ export function ConversationRoom(props: {
                   <ResourceCards paths={it.refPaths} />
                 </>
               )}
-              {it.isTyping ? (
+              {it.isTyping && pendingOpenAIText[it.id] ? (
+                <div className="body" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                  {pendingOpenAIText[it.id]}
+                </div>
+              ) : it.isTyping ? (
                 <div
                   className="body typing-dots"
                   role="status"
@@ -2685,15 +2995,17 @@ export function ConversationRoom(props: {
               timeIso={inf.startedAt}
               statusText={t("convRoom.thinking", { name: inf.name })}
             >
-              <div
-                className="body typing-dots"
-                role="status"
-                aria-label={t("convRoom.generatingAria")}
-              >
-                <span />
-                <span />
-                <span />
-              </div>
+              {inf.streamedText ? (
+                <div className="body" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+                  {inf.streamedText}
+                </div>
+              ) : (
+                <div className="body typing-dots" role="status" aria-label={t("convRoom.generatingAria")}>
+                  <span />
+                  <span />
+                  <span />
+                </div>
+              )}
             </MessageBubble>
           ))}
           </div>
@@ -2717,6 +3029,7 @@ export function ConversationRoom(props: {
         <button type="button" className={`btn-ghost btn-sm${showImageComposer ? " is-active" : ""}`} aria-pressed={showImageComposer} onClick={() => setImageMode(true)}>{x("generate")}</button>
       </div>}
       {imageAgents.length > 0 && <div className="image-composer-slot" hidden={!showImageComposer}><ImageComposer key={conversation.id} conversation={conversation} agents={imageAgents} seed={imageSeed} onSubmitted={job => {mergeImageJobs([job]); props.onMessageSent?.(); props.onThreadActivity?.(); forceScrollRef.current = true;}}/></div>}
+      {groupSendError && <ErrorMsg text={groupSendError} />}
       <Composer
         hidden={showImageComposer || !hasChatParticipants}
         compact={embedded}
@@ -2735,10 +3048,8 @@ export function ConversationRoom(props: {
         // OpenAI side (owner bubble appears), so they keep sending.
         requireMention={conversation.mode === "muse_group"}
         replyTo={replyTo}
-        ownerApprove={ownerApprove}
         onCancelReply={() => {
           setReplyTo(null);
-          setOwnerApprove(false);
         }}
         focusSignal={replyFocusTick}
       />

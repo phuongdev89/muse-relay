@@ -1,6 +1,7 @@
 import { officeDeskGrid } from "./officeLayout";
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import type { OfficeFleetProject } from "../../types";
 
 export interface OfficeWaypoint {
@@ -39,6 +40,7 @@ export interface OfficePositions {
   };
   workDivX: number;
   dormDivX: number;
+  entranceMinZ: number;
   bossDivZ: number;
   doorBossToWork: OfficeWaypoint;
   doorBossToLounge: OfficeWaypoint;
@@ -63,11 +65,9 @@ export interface OfficePositions {
   baristaPickup: OfficeFacingPoint;
   baristaTeasePoint: OfficeFacingPoint;
   loungeGuests: OfficeLoungeGuestSpot[];
-  canteen: {
-    water: OfficeFacingPoint;
-    vending: OfficeFacingPoint;
-    coffee: OfficeFacingPoint;
-  };
+  cafeOrder: OfficeFacingPoint;
+  cafeHandoff: OfficeFacingPoint;
+  cafeSupplies: Record<"drink" | "coffee" | "snack", OfficeWaypoint>;
   restroom: {
     toilet: OfficeFacingPoint;
     sink: OfficeFacingPoint;
@@ -80,7 +80,12 @@ export interface OfficePositions {
   loungeAisleX: number;
   desks: Array<{ x: number; z: number }>;
   deskStacks: THREE.Group[][];
-  deskScreenMaterials: THREE.MeshStandardMaterial[];
+  deskDevices: Array<{
+    lid: THREE.Group;
+    tablet: THREE.Group;
+    screen: THREE.MeshStandardMaterial;
+    progress: number;
+  }>;
   beds: Array<{ x: number; y: number; z: number; rot: number }>;
   plants: Array<{ x: number; z: number }>;
   windows: Array<{ x: number; z: number; view: THREE.Mesh }>;
@@ -1343,6 +1348,149 @@ export function roundedBox(
   return m;
 }
 
+interface MergePart {
+  geo: THREE.BufferGeometry;
+  pos?: [number, number, number];
+  rot?: [number, number, number];
+  scale?: [number, number, number];
+  color?: THREE.ColorRepresentation;
+}
+
+const _mergeMat4 = new THREE.Matrix4();
+const _mergePos = new THREE.Vector3();
+const _mergeQuat = new THREE.Quaternion();
+const _mergeEuler = new THREE.Euler();
+const _mergeScale = new THREE.Vector3();
+const _mergeColor = new THREE.Color();
+
+function ensureCompatibleGeo(
+  src: THREE.BufferGeometry,
+  vertexColor?: THREE.ColorRepresentation
+): THREE.BufferGeometry {
+  const g = src.clone();
+  if (!g.index) {
+    const count = g.attributes.position.count;
+    const indices = new Uint32Array(count);
+    for (let i = 0; i < count; i++) indices[i] = i;
+    g.setIndex(new THREE.BufferAttribute(indices, 1));
+  }
+  const count = g.attributes.position.count;
+  if (!g.attributes.normal) {
+    g.computeVertexNormals();
+  }
+  if (!g.attributes.uv) {
+    g.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+  }
+  for (const key of Object.keys(g.attributes)) {
+    if (key !== "position" && key !== "normal" && key !== "uv" && !(vertexColor !== undefined && key === "color")) {
+      g.deleteAttribute(key);
+    }
+  }
+  if (vertexColor !== undefined) {
+    _mergeColor.set(vertexColor);
+    const colors = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      colors[i * 3] = _mergeColor.r;
+      colors[i * 3 + 1] = _mergeColor.g;
+      colors[i * 3 + 2] = _mergeColor.b;
+    }
+    g.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  }
+  return g;
+}
+
+function bakeMergedGeo(parts: MergePart[], cacheKey?: string): THREE.BufferGeometry {
+  if (cacheKey) {
+    const cached = sharedGeoCache.get(cacheKey);
+    if (cached) return cached;
+  }
+
+  const prepared = parts.map((p) => {
+    const g = ensureCompatibleGeo(p.geo, p.color);
+    _mergePos.set(p.pos?.[0] ?? 0, p.pos?.[1] ?? 0, p.pos?.[2] ?? 0);
+    _mergeEuler.set(p.rot?.[0] ?? 0, p.rot?.[1] ?? 0, p.rot?.[2] ?? 0);
+    _mergeQuat.setFromEuler(_mergeEuler);
+    _mergeScale.set(p.scale?.[0] ?? 1, p.scale?.[1] ?? 1, p.scale?.[2] ?? 1);
+    _mergeMat4.compose(_mergePos, _mergeQuat, _mergeScale);
+    g.applyMatrix4(_mergeMat4);
+    return g;
+  });
+
+  const merged = mergeGeometries(prepared, false);
+  for (let i = 0; i < prepared.length; i++) prepared[i]!.dispose();
+  if (cacheKey) {
+    markShared(merged);
+    sharedGeoCache.set(cacheKey, merged);
+  }
+  return merged;
+}
+
+/** Merge repeated static opaque meshes sharing the same (material, shadow) into single draw calls. */
+function batchStaticGroup(root: THREE.Group, skipRoots: Set<THREE.Object3D>): void {
+  root.updateMatrixWorld(true);
+  interface BatchBucket {
+    mat: THREE.Material;
+    castShadow: boolean;
+    receiveShadow: boolean;
+    meshes: THREE.Mesh[];
+  }
+  const buckets = new Map<string, BatchBucket>();
+
+  const collect = (obj: THREE.Object3D) => {
+    if (skipRoots.has(obj)) return;
+    if (obj instanceof THREE.InstancedMesh) return;
+    if (obj instanceof THREE.Mesh) {
+      const mat = obj.material;
+      if (!Array.isArray(mat) && mat && !mat.transparent && obj.geometry?.attributes?.position) {
+        const key = `${mat.uuid}|${obj.castShadow ? 1 : 0}|${obj.receiveShadow ? 1 : 0}`;
+        let bucket = buckets.get(key);
+        if (!bucket) {
+          bucket = {
+            mat,
+            castShadow: obj.castShadow,
+            receiveShadow: obj.receiveShadow,
+            meshes: [],
+          };
+          buckets.set(key, bucket);
+        }
+        bucket.meshes.push(obj);
+      }
+      return;
+    }
+    const children = obj.children;
+    for (let i = 0; i < children.length; i++) {
+      collect(children[i]!);
+    }
+  };
+  collect(root);
+
+  buckets.forEach((bucket) => {
+    if (bucket.meshes.length < 2) return;
+    const prepared: THREE.BufferGeometry[] = [];
+    for (let i = 0; i < bucket.meshes.length; i++) {
+      const mesh = bucket.meshes[i]!;
+      const g = ensureCompatibleGeo(mesh.geometry);
+      g.applyMatrix4(mesh.matrixWorld);
+      prepared.push(g);
+    }
+    const merged = mergeGeometries(prepared, false);
+    for (let i = 0; i < prepared.length; i++) prepared[i]!.dispose();
+    if (!merged) return;
+
+    for (let i = 0; i < bucket.meshes.length; i++) {
+      const mesh = bucket.meshes[i]!;
+      mesh.parent?.remove(mesh);
+      if (mesh.geometry.userData?.shared !== true) {
+        mesh.geometry.dispose();
+      }
+    }
+    const batchedMesh = new THREE.Mesh(merged, bucket.mat);
+    batchedMesh.castShadow = bucket.castShadow;
+    batchedMesh.receiveShadow = bucket.receiveShadow;
+    root.add(batchedMesh);
+  });
+}
+
 /** Dispose non-shared geometries, materials, and PBR/canvas textures inside an Object3D subtree. */
 export function disposeObject3D(root: THREE.Object3D): void {
   const geometries = new Set<THREE.BufferGeometry>();
@@ -1350,6 +1498,9 @@ export function disposeObject3D(root: THREE.Object3D): void {
   const materials = new Set<THREE.Material>();
 
   root.traverse((obj) => {
+    if (obj instanceof THREE.InstancedMesh) {
+      obj.dispose();
+    }
     const mesh = obj as THREE.Mesh;
     if (mesh.geometry && mesh.geometry.userData?.shared !== true) {
       geometries.add(mesh.geometry);
@@ -1521,14 +1672,22 @@ function addAcousticSlatPanel(
   if (axis === "x") {
     group.add(sBox(widthSpan, height, 0.025, matBacking, centerSpan, centerY, fixedCoord));
     const slatGeo = sBoxGeo(0.055, height - 0.04, 0.035);
+    const parts: MergePart[] = [];
     for (let i = 0; i < count; i++) {
-      group.add(sMesh(slatGeo, matSlat, centerSpan + startOffset + i * slatPitch, centerY, fixedCoord + 0.022));
+      parts.push({ geo: slatGeo, pos: [centerSpan + startOffset + i * slatPitch, centerY, fixedCoord + 0.022] });
+    }
+    if (parts.length > 0) {
+      group.add(new THREE.Mesh(bakeMergedGeo(parts), matSlat));
     }
   } else {
     group.add(sBox(0.025, height, widthSpan, matBacking, fixedCoord, centerY, centerSpan));
     const slatGeo = sBoxGeo(0.035, height - 0.04, 0.055);
+    const parts: MergePart[] = [];
     for (let i = 0; i < count; i++) {
-      group.add(sMesh(slatGeo, matSlat, fixedCoord + 0.022, centerY, centerSpan + startOffset + i * slatPitch));
+      parts.push({ geo: slatGeo, pos: [fixedCoord + 0.022, centerY, centerSpan + startOffset + i * slatPitch] });
+    }
+    if (parts.length > 0) {
+      group.add(new THREE.Mesh(bakeMergedGeo(parts), matSlat));
     }
   }
 }
@@ -1538,34 +1697,39 @@ export function buildOfficeEnvironment(
   layout: { museCount: number; projects: OfficeFleetProject[] }
 ): { group: THREE.Group; positions: OfficePositions } {
   const group = new THREE.Group();
+  const skipStaticBatch = new Set<THREE.Object3D>();
   const museCount = Math.max(0, Math.floor(layout.museCount));
   const projects = layout.projects ?? [];
   const projectCount = projects.length;
 
-  // Dynamic zone sizing (>= 42 x 24 base size, scales cleanly with muses & projects)
+  // Size the rooms from their furniture and circulation requirements.
   const loungeCols =
     projectCount <= 1 ? 1 : projectCount <= 4 ? 2 : Math.min(3, Math.ceil(projectCount / 2));
   const loungeRows = projectCount > 0 ? Math.ceil(projectCount / loungeCols) : 0;
-  const leftW = Math.max(12.2, 5.0 + loungeCols * 3.6 + 2.0);
+  const leftW = Math.max(10.8, 5.0 + loungeCols * 3.35 + 2.0);
   const bossRoomD = 8.8;
-  const loungeD = Math.max(15.2, 3.6 + loungeRows * 3.8);
+  const loungeD = Math.max(9.5, 3.7 + loungeRows * 3.5);
 
   const deskGrid = officeDeskGrid(museCount);
   const deskRows = deskGrid.rows;
   const deskStepX = deskGrid.stepX;
-  const deskStepZ = 4.6;
+  const deskStepZ = 3.45;
   const workW = deskGrid.width;
-  const workD = Math.max(24.0, 5.2 + deskRows * deskStepZ + 2.5);
+  const workD = Math.max(0, 4.0 + Math.max(0, deskRows - 1) * deskStepZ + 3.75);
 
-  const bedCols = museCount === 0 ? 0 : museCount <= 6 ? 1 : 2;
-  const bedRows = bedCols > 0 ? Math.ceil(museCount / bedCols) : 0;
-  const bedStepX = 2.0;
-  const bedStepZ = 2.55;
-  const dormW = Math.max(6.2, 2.0 + Math.max(1, bedCols) * bedStepX + 1.1);
-  const dormD = Math.max(24.0, 2.2 + bedRows * bedStepZ + 4.4);
+  const bedStepX = 1.5;
+  const bedStepZ = 2.32;
+  const lowerBedCount = museCount <= 12 ? museCount : Math.ceil(museCount / 2);
+  const minOfficeDepth = Math.max(bossRoomD + loungeD, workD);
+  const entranceDepth = 3.4;
+  const bedsPerColumn = Math.max(1, Math.floor((minOfficeDepth + 2 - entranceDepth - 3.45) / bedStepZ) + 1);
+  const bedCols = Math.max(1, Math.ceil(lowerBedCount / bedsPerColumn));
+  const bedRows = Math.min(lowerBedCount, bedsPerColumn);
+  const dormW = Math.max(4.8, 3.65 + Math.max(0, bedCols - 1) * bedStepX);
+  const dormD = 3.45 + Math.max(0, bedRows - 1) * bedStepZ;
 
   const officeW = leftW + workW + dormW;
-  const officeD = Math.max(24.0, bossRoomD + loungeD, workD, dormD);
+  const officeD = Math.max(minOfficeDepth, dormD + entranceDepth);
   const minX = -officeW / 2;
   const maxX = officeW / 2;
   const minZ = -officeD / 2;
@@ -1574,6 +1738,8 @@ export function buildOfficeEnvironment(
   const workDivX = minX + leftW;
   const dormDivX = workDivX + workW;
   const bossDivZ = minZ + bossRoomD;
+  const actualLoungeDepth = maxZ - bossDivZ;
+  const entranceMinZ = maxZ - entranceDepth;
 
   // ---- Shared Realistic PBR Materials ----
   const oakMap = makeOakFloorTexture(
@@ -1726,11 +1892,11 @@ export function buildOfficeEnvironment(
     box(
       leftW - 1.3,
       0.028,
-      officeD - bossRoomD - 1.5,
+      actualLoungeDepth - 1.5,
       matLoungeCarpet,
       minX + leftW / 2,
       0.014,
-      bossDivZ + (officeD - bossRoomD) / 2,
+      bossDivZ + actualLoungeDepth / 2,
       false,
       true
     )
@@ -1739,28 +1905,27 @@ export function buildOfficeEnvironment(
     box(
       dormW - 1.3,
       0.028,
-      officeD - 6.1,
+      entranceMinZ - minZ - 0.65,
       matDormCarpet,
       dormDivX + dormW / 2,
       0.014,
-      minZ + (officeD - 6.0) / 2 + 0.6,
+      (minZ + entranceMinZ) / 2,
       false,
       true
     )
   );
-  group.add(sBox(3.4, 0.028, 7.6, matCanteenRug, dormDivX - 2.0, 0.014, minZ + 4.9, false, true));
 
   // ---- Back & Left Architectural Walls (major structural shadow casters) ----
   const wallH = 3.25;
   group.add(box(officeW + 0.4, wallH, 0.28, matWall, 0, wallH / 2, minZ - 0.14, true));
-  group.add(box(0.28, wallH, officeD + 0.28, matWall, minX - 0.14, wallH / 2, 0, true));
+  group.add(box(0.28, wallH, maxZ - minZ + 0.28, matWall, minX - 0.14, wallH / 2, (minZ + maxZ) / 2, true));
   // Top coping & recessed walnut baseboard + warm upper LED wall-graze cove
   group.add(box(officeW + 0.42, 0.08, 0.34, matWallTrim, 0, wallH + 0.04, minZ - 0.14));
-  group.add(box(0.34, 0.08, officeD + 0.3, matWallTrim, minX - 0.14, wallH + 0.04, 0));
+  group.add(box(0.34, 0.08, maxZ - minZ + 0.3, matWallTrim, minX - 0.14, wallH + 0.04, (minZ + maxZ) / 2));
   group.add(box(officeW, 0.14, 0.04, matDarkWood, 0, 0.07, minZ + 0.02));
-  group.add(box(0.04, 0.14, officeD, matDarkWood, minX + 0.02, 0.07, 0));
+  group.add(box(0.04, 0.14, maxZ - minZ, matDarkWood, minX + 0.02, 0.07, (minZ + maxZ) / 2));
   group.add(box(officeW - 0.4, 0.035, 0.05, matWarmGlow, 0, wallH - 0.14, minZ + 0.025));
-  group.add(box(0.05, 0.035, officeD - 0.4, matWarmGlow, minX + 0.025, wallH - 0.14, 0));
+  group.add(box(0.05, 0.035, maxZ - minZ - 0.4, matWarmGlow, minX + 0.025, wallH - 0.14, (minZ + maxZ) / 2));
 
   // Acoustic Walnut Wood-Slat Feature Panels (shared slat geometry, zero shadow overhead)
   addAcousticSlatPanel(group, "x", minZ + 0.015, minX + 4.6, 5.2, 2.55, 1.48, matFeltDark, matWood);
@@ -1770,7 +1935,7 @@ export function buildOfficeEnvironment(
   for (const acX of [minX + leftW * 0.55, workDivX + workW * 0.5, dormDivX + dormW * 0.5]) {
     const ac = new THREE.Group();
     ac.position.set(acX, 2.94, minZ + 0.06);
-    ac.add(sRoundedBox(2.1, 0.18, 0.12, 0.03, matWallTrim));
+    ac.add(sBox(2.1, 0.18, 0.12, matWallTrim));
     ac.add(sBox(1.92, 0.03, 0.13, matAnodizedBlack, 0, -0.02, 0.01));
     ac.add(sBox(1.92, 0.03, 0.13, matAnodizedBlack, 0, 0.03, 0.01));
     group.add(ac);
@@ -1839,15 +2004,16 @@ export function buildOfficeEnvironment(
     );
     view.position.z = 0.085;
     view.userData.scenery = scenery;
+    skipStaticBatch.add(view);
     wg.add(view);
     windows.push({ x: wx, z: minZ + 1.6, view });
 
     wg.add(sBox(0.065, 1.82, 0.14, matWinFrame, -1.05, 0, 0.11));
     wg.add(sBox(0.065, 1.82, 0.14, matWinFrame, 1.05, 0, 0.11));
     wg.add(sBox(4.24, 0.055, 0.13, matWinFrame, 0, 0.48, 0.11));
-    wg.add(sRoundedBox(4.54, 0.13, 0.2, 0.025, matAnodizedBlack, 0, 1.02, 0.08));
+    wg.add(sBox(4.54, 0.13, 0.2, matAnodizedBlack, 0, 1.02, 0.08));
     wg.add(sBox(4.18, 0.12, 0.02, matWallTrim, 0, 0.88, 0.11));
-    wg.add(sRoundedBox(4.66, 0.07, 0.32, 0.015, matMarble, 0, -1.01, 0.1));
+    wg.add(sBox(4.66, 0.07, 0.32, matMarble, 0, -1.01, 0.1));
     wg.add(sBox(4.2, 1.78, 0.025, matWinGlass, 0, 0, 0.11));
     group.add(wg);
   }
@@ -1864,14 +2030,14 @@ export function buildOfficeEnvironment(
   const doorLoungeToWork = { x: workDivX - 1.1, z: doorLoungeWorkZ };
   const doorWorkToLounge = { x: workDivX + 1.1, z: doorLoungeWorkZ };
 
-  const restroomZ = maxZ - 3.6;
-  const doorDormZ = minZ + 9.2;
+  const restroomZ = maxZ - 2.55;
+  const doorDormZ = minZ + 6.45;
   const doorWorkToDorm = { x: dormDivX - 1.1, z: doorDormZ };
   const doorDormToWork = { x: dormDivX + 1.1, z: doorDormZ };
 
-  const doorRestroomZ = maxZ - 1.75;
-  const doorWorkToRestroom = { x: dormDivX - 1.1, z: doorRestroomZ };
-  const doorRestroomToWork = { x: dormDivX + 1.1, z: doorRestroomZ };
+  const doorRestroomZ = maxZ - 0.6;
+  const doorWorkToRestroom = { x: workDivX + 0.85, z: doorRestroomZ };
+  const doorRestroomToWork = { x: workDivX - 0.65, z: doorRestroomZ };
 
   const partitionMats: GlassPartitionMaterials = {
     glass: matGlass,
@@ -1881,13 +2047,14 @@ export function buildOfficeEnvironment(
   };
 
   addGlassPartitionWithGap(group, "z", workDivX, minZ, bossDivZ, doorBossWorkZ, 1.2, partitionMats);
-  addGlassPartitionWithGap(group, "z", workDivX, bossDivZ, maxZ, doorLoungeWorkZ, 1.4, partitionMats);
+  addGlassPartitionWithGap(group, "z", workDivX, bossDivZ, restroomZ, doorLoungeWorkZ, 1.4, partitionMats);
   addGlassPartitionWithGap(group, "x", bossDivZ, minX, workDivX, loungeAisleX, 1.2, partitionMats);
-  addGlassPartitionWithGap(group, "z", dormDivX, minZ, restroomZ, doorDormZ, 1.2, partitionMats);
-  addGlassPartitionWithGap(group, "z", dormDivX, restroomZ, maxZ, doorRestroomZ, 1.0, partitionMats);
+  addGlassPartitionWithGap(group, "z", workDivX, restroomZ, maxZ, doorRestroomZ, 0.95, partitionMats);
+  addGlassPartitionWithGap(group, "z", dormDivX, minZ, entranceMinZ, doorDormZ, 1.2, partitionMats);
+  group.add(box(dormW, 2.05, 0.12, matFrostedGlass, dormDivX + dormW / 2, 1.025, entranceMinZ));
 
   // ---- Magnetic Glass Presentation Whiteboard in Waiting Lounge ----
-  const wbZ = bossDivZ + 9.2;
+  const wbZ = Math.min(maxZ - 1.85, bossDivZ + 8.0);
   const wbGroup = new THREE.Group();
   wbGroup.position.set(minX + 0.06, 1.78, wbZ);
   wbGroup.add(sBox(0.05, 1.68, 3.48, matAnodizedBlack));
@@ -1913,7 +2080,7 @@ export function buildOfficeEnvironment(
     marker.rotation.x = Math.PI / 2;
     wbGroup.add(marker);
   });
-  wbGroup.add(sRoundedBox(0.06, 0.04, 0.14, 0.01, matFeltDark, 0.08, -0.79, 0.55));
+  wbGroup.add(sBox(0.06, 0.04, 0.14, matFeltDark, 0.08, -0.79, 0.55));
   group.add(wbGroup);
 
   // ---- Lush Indoor Architectural Plants (shared geometries, only pot casts shadow) ----
@@ -2014,16 +2181,15 @@ export function buildOfficeEnvironment(
   addPlant(minX + 0.9, minZ + 0.9, 1.12, false);
   addPlant(workDivX - 0.8, minZ + 0.9, 1.02, false);
   addPlant(workDivX + 0.9, minZ + 0.9, 1.12, true);
-  addPlant(dormDivX - 4.2, minZ + 0.9, 1.06, true);
-  addPlant(dormDivX - 4.4, maxZ - 1.1, 1.12, true);
-  addPlant(minX + 0.9, bossDivZ + 0.9, 1.06, false);
+  addPlant(dormDivX - 0.9, minZ + 0.9, 1.06, true);
+  addPlant(dormDivX - 0.85, maxZ - 0.8, 1.12, true);
+  addPlant(workDivX - 0.65, bossDivZ + 0.85, 1.06, false);
   addPlant(minX + 0.9, maxZ - 1.0, 1.12, false);
-  addPlant(workDivX - 0.9, maxZ - 1.0, 1.06, false);
 
   // ---- Realistic 5-Star Ergonomic Office Chair (shared parts, only seat & back cast shadows) ----
   const matCaster = getSharedStdMat("caster", { color: "#0f172a", roughness: 0.5 });
   const chairHubGeo = sCylGeo(0.065, 0.075, 0.06, 10);
-  const chairSpokeGeo = sRBoxGeo(0.05, 0.035, 0.34, 0.012);
+  const chairSpokeGeo = sBoxGeo(0.05, 0.035, 0.34);
   const chairWheelGeo = sCylGeo(0.032, 0.032, 0.036, 8);
   const chairPistonGeo = sCylGeo(0.032, 0.038, 0.32, 10);
 
@@ -2065,10 +2231,10 @@ export function buildOfficeEnvironment(
     back.rotation.x = -0.08;
     g.add(back);
 
-    const spine = sRoundedBox(0.09, 0.46, 0.045, 0.015, matAnodizedBlack, 0, 0.64, -0.33);
+    const spine = sBox(0.09, 0.46, 0.045, matAnodizedBlack, 0, 0.64, -0.33);
     spine.rotation.x = -0.08;
     g.add(spine);
-    g.add(sRoundedBox(seatW * 0.68, 0.07, 0.04, 0.015, matAnodizedBlack, 0, 0.72, -0.34));
+    g.add(sBox(seatW * 0.68, 0.07, 0.04, matAnodizedBlack, 0, 0.72, -0.34));
 
     if (executive) {
       g.add(sRoundedBox(0.46, 0.18, 0.12, 0.045, upholstery, 0, 1.38, -0.31, true));
@@ -2077,8 +2243,8 @@ export function buildOfficeEnvironment(
 
     for (const side of [-1, 1]) {
       const armX = side * (seatW * 0.5 + 0.03);
-      g.add(sRoundedBox(0.035, 0.24, 0.045, 0.01, baseMat, armX, 0.56, -0.04));
-      g.add(sRoundedBox(0.085, 0.035, 0.32, 0.015, matAnodizedBlack, armX, 0.68, 0.02));
+      g.add(sBox(0.035, 0.24, 0.045, baseMat, armX, 0.56, -0.04));
+      g.add(sBox(0.085, 0.035, 0.32, matAnodizedBlack, armX, 0.68, 0.02));
     }
 
     group.add(g);
@@ -2091,8 +2257,8 @@ export function buildOfficeEnvironment(
   for (const sz of [-1.2, 0, 1.2]) {
     shelf.add(sBox(0.52, 2.34, 0.045, matAnodizedBlack, 0.02, 1.17, sz));
   }
-  shelf.add(sRoundedBox(0.04, 0.64, 1.12, 0.01, matWood, 0.24, 0.36, -0.6));
-  shelf.add(sRoundedBox(0.04, 0.64, 1.12, 0.01, matWood, 0.24, 0.36, 0.6));
+  shelf.add(sBox(0.04, 0.64, 1.12, matWood, 0.24, 0.36, -0.6));
+  shelf.add(sBox(0.04, 0.64, 1.12, matWood, 0.24, 0.36, 0.6));
   shelf.add(sBox(0.03, 0.16, 0.02, matBrass, 0.27, 0.42, -0.1));
   shelf.add(sBox(0.03, 0.16, 0.02, matBrass, 0.27, 0.42, 0.1));
 
@@ -2151,7 +2317,7 @@ export function buildOfficeEnvironment(
     shelf.add(sBox(0.3, 0.35, 0.075, binderMat, 0.08, 1.42, 0.18 + k * 0.12));
     shelf.add(sBox(0.01, 0.06, 0.045, matBrushedSteel, 0.232, 1.36, 0.18 + k * 0.12));
   }
-  const award = sRoundedBox(0.04, 0.28, 0.22, 0.01, matBrass, 0.1, 1.38, -0.62);
+  const award = sBox(0.04, 0.28, 0.22, matBrass, 0.1, 1.38, -0.62);
   award.rotation.z = -0.12;
   shelf.add(award);
   for (let k = 0; k < 6; k++) {
@@ -2183,27 +2349,27 @@ export function buildOfficeEnvironment(
     dirDeskGroup.add(sBox(0.22, 0.018, 0.025, matBrass, -1.52, dy, -0.73));
     dirDeskGroup.add(sBox(0.22, 0.018, 0.025, matBrass, 1.52, dy, -0.73));
   }
-  dirDeskGroup.add(sRoundedBox(1.45, 0.014, 0.78, 0.015, matFeltDark, 0, 0.832, -0.18));
+  dirDeskGroup.add(sBox(1.45, 0.014, 0.78, matFeltDark, 0, 0.832, -0.18));
 
   const monMain = new THREE.Group();
   monMain.position.set(-0.42, 1.24, 0.22);
   monMain.rotation.y = Math.PI - 0.12;
-  monMain.add(sRoundedBox(1.28, 0.68, 0.035, 0.015, matAnodizedBlack));
+  monMain.add(sBox(1.28, 0.68, 0.035, matAnodizedBlack));
   monMain.add(sBox(1.22, 0.62, 0.01, matExecScreenMain, 0, 0, 0.02));
   dirDeskGroup.add(monMain);
 
   const monSec = new THREE.Group();
   monSec.position.set(0.68, 1.2, 0.16);
   monSec.rotation.y = Math.PI + 0.24;
-  monSec.add(sRoundedBox(0.96, 0.56, 0.035, 0.015, matAnodizedBlack));
+  monSec.add(sBox(0.96, 0.56, 0.035, matAnodizedBlack));
   monSec.add(sBox(0.9, 0.5, 0.01, matExecScreenSec, 0, 0, 0.02));
   dirDeskGroup.add(monSec);
 
-  dirDeskGroup.add(sRoundedBox(0.28, 0.02, 0.2, 0.01, matBrushedSteel, 0.12, 0.835, 0.34));
+  dirDeskGroup.add(sBox(0.28, 0.02, 0.2, matBrushedSteel, 0.12, 0.835, 0.34));
   dirDeskGroup.add(sBox(0.045, 0.36, 0.045, matBrushedSteel, 0.12, 1.01, 0.34));
   dirDeskGroup.add(sBox(1.1, 0.035, 0.04, matBrushedSteel, 0.12, 1.16, 0.28));
 
-  dirDeskGroup.add(sRoundedBox(0.48, 0.022, 0.17, 0.008, matKeyboard, -0.08, 0.845, -0.26));
+  dirDeskGroup.add(sBox(0.48, 0.022, 0.17, matKeyboard, -0.08, 0.845, -0.26));
   const bossMouse = sMesh(sSphereGeo(0.045, 10, 8), matAnodizedBlack, 0.32, 0.845, -0.26);
   bossMouse.scale.set(0.75, 0.42, 1.25);
   dirDeskGroup.add(bossMouse);
@@ -2243,23 +2409,23 @@ export function buildOfficeEnvironment(
   secDesk.position.set(secDeskX, 0, secDeskZ);
   secDesk.rotation.y = -Math.PI / 2;
   secDesk.add(sRoundedBox(2.2, 0.08, 1.05, 0.03, matWood, 0, 0.76, 0, true, true));
-  secDesk.add(sRoundedBox(0.1, 0.74, 0.98, 0.02, matAnodizedBlack, -1.02, 0.37, 0, true));
-  secDesk.add(sRoundedBox(0.1, 0.74, 0.98, 0.02, matAnodizedBlack, 1.02, 0.37, 0, true));
+  secDesk.add(sBox(0.1, 0.74, 0.98, matAnodizedBlack, -1.02, 0.37, 0, true));
+  secDesk.add(sBox(0.1, 0.74, 0.98, matAnodizedBlack, 1.02, 0.37, 0, true));
   secDesk.add(sBox(1.96, 0.62, 0.04, matDarkWood, 0, 0.42, 0.42));
   for (let sx = -0.84; sx <= 0.84; sx += 0.14) {
     secDesk.add(sBox(0.05, 0.58, 0.02, matWood, sx, 0.42, 0.45));
   }
-  secDesk.add(sRoundedBox(0.86, 0.5, 0.032, 0.015, matAnodizedBlack, -0.22, 1.12, 0.16));
+  secDesk.add(sBox(0.86, 0.5, 0.032, matAnodizedBlack, -0.22, 1.12, 0.16));
   secDesk.add(sBox(0.8, 0.44, 0.01, matSecScreen, -0.22, 1.12, 0.14));
   secDesk.add(sBox(0.04, 0.22, 0.04, matBrushedSteel, -0.22, 0.9, 0.2));
-  secDesk.add(sRoundedBox(0.22, 0.018, 0.16, 0.01, matBrushedSteel, -0.22, 0.808, 0.2));
-  secDesk.add(sRoundedBox(0.44, 0.02, 0.15, 0.008, matKeyboard, -0.22, 0.812, -0.14));
+  secDesk.add(sBox(0.22, 0.018, 0.16, matBrushedSteel, -0.22, 0.808, 0.2));
+  secDesk.add(sBox(0.44, 0.02, 0.15, matKeyboard, -0.22, 0.812, -0.14));
 
   const ipPhone = new THREE.Group();
   ipPhone.position.set(-0.78, 0.82, -0.05);
   ipPhone.rotation.y = 0.25;
-  ipPhone.add(sRoundedBox(0.2, 0.05, 0.18, 0.012, matAnodizedBlack));
-  ipPhone.add(sRoundedBox(0.055, 0.035, 0.19, 0.015, matDarkMetal, -0.06, 0.035, 0));
+  ipPhone.add(sBox(0.2, 0.05, 0.18, matAnodizedBlack));
+  ipPhone.add(sBox(0.055, 0.035, 0.19, matDarkMetal, -0.06, 0.035, 0));
   ipPhone.add(sBox(0.08, 0.01, 0.06, matCoolLed, 0.04, 0.028, -0.02));
   secDesk.add(ipPhone);
 
@@ -2297,10 +2463,11 @@ export function buildOfficeEnvironment(
   const secretaryBossPickup = { x: minX + 7.2, z: minZ + 3.6 };
 
   // ---- Bottom-Left: Waiting Lounge & Fluted Cafe Bar ----
-  const barX = minX + 2.3;
+  const barX = minX + 2.55;
   const barZ = bossDivZ + 4.2;
   const barGroup = new THREE.Group();
   barGroup.position.set(barX, 0, barZ);
+  group.add(sBox(4.1, 0.028, 6.9, matCanteenRug, minX + 2.2, 0.033, bossDivZ + 4.2, false, true));
 
   barGroup.add(sBox(0.88, 0.1, 4.12, matAnodizedBlack, -0.02, 0.05, 0));
   barGroup.add(sBox(0.03, 0.025, 4.08, matWarmGlow, 0.44, 0.09, 0));
@@ -2313,15 +2480,15 @@ export function buildOfficeEnvironment(
     barGroup.add(sBox(0.055, 0.88, 0.035, matWood, fx, 0.54, 2.1));
   }
   barGroup.add(sBox(0.04, 0.025, 4.24, matWarmGlow, 0.5, 0.99, 0));
-  barGroup.add(sRoundedBox(1.18, 0.09, 4.44, 0.028, matMarble, 0.06, 1.045, 0, true));
+  barGroup.add(sRoundedBox(1.18, 0.09, 4.44, 0.028, matMarble, 0.06, 1.045, 0));
 
   const matPorcelain = getSharedStdMat("porcelain", { color: "#f8fafc", roughness: 0.16, metalness: 0.04 });
 
   // Commercial Dual-Group Stainless Steel Espresso Machine
   const esp = new THREE.Group();
   esp.position.set(-0.04, 1.09, -1.28);
-  esp.add(sRoundedBox(0.52, 0.44, 0.78, 0.035, matBrushedSteel, 0, 0.22, 0));
-  esp.add(sRoundedBox(0.46, 0.36, 0.72, 0.02, matAnodizedBlack, 0.02, 0.22, 0));
+  esp.add(sBox(0.52, 0.44, 0.78, matBrushedSteel, 0, 0.22, 0));
+  esp.add(sBox(0.46, 0.36, 0.72, matAnodizedBlack, 0.02, 0.22, 0));
   esp.add(sBox(0.18, 0.035, 0.7, matChrome, -0.26, 0.02, 0));
   for (const gz of [-0.18, 0.18]) {
     esp.add(sMesh(sCylGeo(0.055, 0.05, 0.07, 10), matChrome, -0.24, 0.24, gz));
@@ -2392,7 +2559,7 @@ export function buildOfficeEnvironment(
     );
     barGroup.add(sMesh(sCylGeo(0.01, 0.012, 0.07, 8), matBrass, -0.14, 1.31, 0.68 + si * 0.12));
   });
-  barGroup.add(sRoundedBox(0.14, 0.11, 0.16, 0.015, matAnodizedBlack, 0.16, 1.145, 1.18));
+  barGroup.add(sBox(0.14, 0.11, 0.16, matAnodizedBlack, 0.16, 1.145, 1.18));
   barGroup.add(sBox(0.1, 0.13, 0.12, matStackCream, 0.16, 1.17, 1.18));
 
   const menuBoard = new THREE.Group();
@@ -2419,7 +2586,7 @@ export function buildOfficeEnvironment(
     footRing.rotation.x = Math.PI / 2;
     stool.add(footRing);
     stool.add(sMesh(sCylGeo(0.23, 0.21, 0.09, 16), matCognacLeather, 0, 0.67, 0, true));
-    stool.add(sRoundedBox(0.08, 0.14, 0.34, 0.03, matCognacLeather, 0.18, 0.75, 0));
+    stool.add(sBox(0.08, 0.14, 0.34, matCognacLeather, 0.18, 0.75, 0));
     group.add(stool);
   });
 
@@ -2438,8 +2605,8 @@ export function buildOfficeEnvironment(
   projects.forEach((proj, idx) => {
     const col = idx % loungeCols;
     const row = Math.floor(idx / loungeCols);
-    const sofaX = minX + 6.6 + col * 3.6;
-    const sofaZ = bossDivZ + 2.5 + row * 3.8;
+    const sofaX = minX + 6.55 + col * 3.35;
+    const sofaZ = bossDivZ + 2.25 + row * 3.5;
     const sofaColor = sofaColors[idx % sofaColors.length]!;
     const pillowColor = pillowAccents[idx % pillowAccents.length]!;
     const sofaMat = getSharedStdMat(`sofa:${sofaColor}`, { color: sofaColor, roughness: 0.82 });
@@ -2478,7 +2645,7 @@ export function buildOfficeEnvironment(
     const teaTable = new THREE.Group();
     teaTable.position.set(sofaX, 0, tableZ);
     teaTable.add(sRoundedBox(1.38, 0.055, 0.78, 0.025, matDarkWood, 0, 0.45, 0, true));
-    teaTable.add(sRoundedBox(1.12, 0.025, 0.56, 0.01, matWood, 0, 0.2, 0));
+    teaTable.add(sBox(1.12, 0.025, 0.56, matWood, 0, 0.2, 0));
     teaTable.add(sBox(0.32, 0.022, 0.24, matStackCream, -0.22, 0.225, 0.04));
     teaTable.add(sBox(0.28, 0.018, 0.22, matMagBlue, 0.2, 0.222, -0.03));
     for (const [lx, lz] of [
@@ -2490,7 +2657,7 @@ export function buildOfficeEnvironment(
       teaTable.add(sMesh(sCylGeo(0.032, 0.022, 0.44, 8), matDarkWood, lx, 0.22, lz));
     }
 
-    teaTable.add(sRoundedBox(0.56, 0.024, 0.38, 0.015, matWood, -0.14, 0.49, 0));
+    teaTable.add(sBox(0.56, 0.024, 0.38, matWood, -0.14, 0.49, 0));
     const teapot = sMesh(sSphereGeo(0.115, 12, 10), matPorcelain, -0.22, 0.585, 0);
     teapot.scale.set(1, 0.82, 1);
     const potLid = sMesh(sCylGeo(0.048, 0.058, 0.025, 10), matPorcelain, -0.22, 0.675, 0);
@@ -2533,13 +2700,13 @@ export function buildOfficeEnvironment(
     });
   });
 
-  // ---- Center: Workroom + Canteen Corner ----
+  // ---- Café equipment along the back of the bar ----
   // 1) Sleek Stainless & White Water Cooler
-  const waterX = dormDivX - 1.05;
-  const waterZ = minZ + 2.4;
+  const waterX = minX + 0.56;
+  const waterZ = bossDivZ + 1.42;
   const cooler = new THREE.Group();
   cooler.position.set(waterX, 0, waterZ);
-  cooler.rotation.y = -Math.PI / 2;
+  cooler.rotation.y = Math.PI / 2;
   cooler.add(
     sRoundedBox(
       0.54,
@@ -2592,18 +2759,17 @@ export function buildOfficeEnvironment(
   group.add(cooler);
 
   // 2) Modern Matte-Charcoal & Crimson Glass-Front Vending Machine
-  const vendX = dormDivX - 1.05;
-  const vendZ = minZ + 4.9;
+  const vendX = minX + 0.62;
+  const vendZ = bossDivZ + 2.88;
   const vend = new THREE.Group();
   vend.position.set(vendX, 0, vendZ);
-  vend.rotation.y = -Math.PI / 2;
+  vend.rotation.y = Math.PI / 2;
   vend.add(sRoundedBox(1.16, 2.06, 0.82, 0.04, matAnodizedBlack, 0, 1.03, 0, true));
   vend.add(
-    sRoundedBox(
+    sBox(
       0.05,
       1.98,
       0.84,
-      0.02,
       getSharedStdMat("vendTrim", { color: "#be123c", roughness: 0.38 }),
       -0.56,
       1.03,
@@ -2621,7 +2787,7 @@ export function buildOfficeEnvironment(
     getSharedStdMat(`vendItem:${c}`, { color: c, roughness: 0.35, metalness: 0.25 })
   );
   const vendCanGeo = sCylGeo(0.042, 0.042, 0.14, 10);
-  const vendSnackGeo = sRBoxGeo(0.1, 0.16, 0.06, 0.015);
+  const vendSnackGeo = sBoxGeo(0.1, 0.16, 0.06);
   for (let sr = 0; sr < 4; sr++) {
     const shelfY = 1.68 - sr * 0.28;
     vend.add(sBox(0.68, 0.02, 0.14, matBrushedSteel, -0.12, shelfY - 0.09, 0.35));
@@ -2632,35 +2798,35 @@ export function buildOfficeEnvironment(
     }
   }
   vend.add(sBox(0.72, 1.22, 0.025, matGlass, -0.12, 1.28, 0.42));
-  vend.add(sRoundedBox(0.22, 0.72, 0.04, 0.015, matDarkMetal, 0.39, 1.32, 0.41));
+  vend.add(sBox(0.22, 0.72, 0.04, matDarkMetal, 0.39, 1.32, 0.41));
   vend.add(sBox(0.15, 0.09, 0.015, matCoolLed, 0.39, 1.56, 0.435));
   vend.add(
-    sRoundedBox(0.12, 0.14, 0.025, 0.01, getSharedStdMat("nfcPad", { color: "#facc15" }), 0.39, 1.34, 0.432)
+    sBox(0.12, 0.14, 0.025, getSharedStdMat("nfcPad", { color: "#facc15" }), 0.39, 1.34, 0.432)
   );
-  vend.add(sRoundedBox(0.74, 0.3, 0.09, 0.02, matDarkMetal, -0.12, 0.36, 0.39));
+  vend.add(sBox(0.74, 0.3, 0.09, matDarkMetal, -0.12, 0.36, 0.39));
   vend.add(sBox(0.66, 0.2, 0.02, matBrushedSteel, -0.12, 0.36, 0.43));
   group.add(vend);
 
   // 3) Coffee Pantry Counter & Stainless Recycling Bin
-  const coffeeX = dormDivX - 1.1;
-  const coffeeZ = minZ + 7.4;
+  const coffeeX = minX + 0.61;
+  const coffeeZ = bossDivZ + 4.72;
   const coffeeStation = new THREE.Group();
   coffeeStation.position.set(coffeeX, 0, coffeeZ);
-  coffeeStation.rotation.y = -Math.PI / 2;
+  coffeeStation.rotation.y = Math.PI / 2;
   coffeeStation.add(sRoundedBox(1.32, 0.88, 0.72, 0.03, matWood, 0, 0.44, 0, true));
-  coffeeStation.add(sRoundedBox(0.6, 0.74, 0.03, 0.01, matDarkWood, -0.32, 0.44, 0.36));
-  coffeeStation.add(sRoundedBox(0.6, 0.74, 0.03, 0.01, matDarkWood, 0.32, 0.44, 0.36));
+  coffeeStation.add(sBox(0.6, 0.74, 0.03, matDarkWood, -0.32, 0.44, 0.36));
+  coffeeStation.add(sBox(0.6, 0.74, 0.03, matDarkWood, 0.32, 0.44, 0.36));
   coffeeStation.add(sBox(0.02, 0.18, 0.03, matBrushedSteel, -0.06, 0.56, 0.385));
   coffeeStation.add(sBox(0.02, 0.18, 0.03, matBrushedSteel, 0.06, 0.56, 0.385));
-  coffeeStation.add(sRoundedBox(1.4, 0.07, 0.78, 0.025, matMarble, 0, 0.915, 0, true));
+  coffeeStation.add(sRoundedBox(1.4, 0.07, 0.78, 0.025, matMarble, 0, 0.915, 0));
   coffeeStation.add(sBox(1.4, 0.14, 0.04, matMarble, 0, 1.01, -0.37));
 
-  coffeeStation.add(sRoundedBox(0.52, 0.48, 0.42, 0.03, matAnodizedBlack, -0.26, 1.19, -0.04));
+  coffeeStation.add(sBox(0.52, 0.48, 0.42, matAnodizedBlack, -0.26, 1.19, -0.04));
   coffeeStation.add(sBox(0.42, 0.14, 0.08, matBrushedSteel, -0.26, 1.18, 0.18));
   coffeeStation.add(sBox(0.14, 0.08, 0.015, matCoolLed, -0.26, 1.32, 0.175));
   coffeeStation.add(sMesh(sCylGeo(0.1, 0.065, 0.18, 12), matBeanHopper, -0.26, 1.52, -0.04));
 
-  coffeeStation.add(sRoundedBox(0.24, 0.09, 0.18, 0.015, matDarkWood, 0.18, 0.995, -0.08));
+  coffeeStation.add(sBox(0.24, 0.09, 0.18, matDarkWood, 0.18, 0.995, -0.08));
   coffeeStation.add(sBox(0.08, 0.09, 0.06, matStickyYellow, 0.13, 1.05, -0.08));
   coffeeStation.add(sBox(0.05, 0.14, 0.05, matWood, 0.23, 1.07, -0.08));
   const pantryMugGeo = sCylGeo(0.052, 0.044, 0.11, 10);
@@ -2679,42 +2845,46 @@ export function buildOfficeEnvironment(
   coffeeStation.add(trashRim);
   group.add(coffeeStation);
 
-  const canteen: OfficePositions["canteen"] = {
-    water: { x: waterX - 1.1, z: waterZ, rot: Math.PI / 2 },
-    vending: { x: vendX - 1.2, z: vendZ, rot: Math.PI / 2 },
-    coffee: { x: coffeeX - 1.2, z: coffeeZ, rot: Math.PI / 2 },
+  const microwave = new THREE.Group();
+  microwave.position.set(minX + 0.62, 0, bossDivZ + 6.16);
+  microwave.rotation.y = Math.PI / 2;
+  microwave.add(sBox(0.95, 0.9, 0.76, matDarkWood, 0, 0.45, 0));
+  microwave.add(sRoundedBox(0.78, 0.39, 0.55, 0.03, matBrushedSteel, 0, 1.09, 0));
+  microwave.add(sBox(0.55, 0.25, 0.024, matAnodizedBlack, -0.065, 1.09, 0.28));
+  microwave.add(sBox(0.1, 0.05, 0.025, matCoolLed, 0.28, 1.18, 0.28));
+  microwave.add(sBox(0.025, 0.17, 0.04, matChrome, 0.17, 1.09, 0.3));
+  group.add(microwave);
+
+  const cafeOrder: OfficeFacingPoint = { x: barX + 1.55, z: barZ + 1.25, rot: -Math.PI / 2 };
+  const cafeHandoff: OfficeFacingPoint = { x: baristaHome.x, z: cafeOrder.z, rot: Math.PI / 2 };
+  const cafeSupplies: OfficePositions["cafeSupplies"] = {
+    drink: { x: baristaHome.x, z: waterZ },
+    coffee: { x: baristaHome.x, z: coffeeZ },
+    snack: { x: baristaHome.x, z: vendZ },
   };
 
-  // ---- Staff Workstations (shared geometries, 1 shared screen canvas, zero small-prop shadows) ----
+  // ---- Staff Workstations (InstancedMesh furniture + 2-mesh toggleable stacks + independent screens) ----
   const desks: OfficePositions["desks"] = [];
   const deskStacks: OfficePositions["deskStacks"] = [];
-  const deskScreenMaterials: THREE.MeshStandardMaterial[] = [];
+  const deskDevices: OfficePositions["deskDevices"] = [];
 
-  const matStackInk = getSharedStdMat("stackInk", { color: "#334155", roughness: 0.8 });
   const matStackClip = getSharedStdMat("stackClip", { color: "#dc2626", metalness: 0.4, roughness: 0.35 });
+  const matStackBody = getSharedStdMat("stackBodyVC", {
+    color: "#ffffff",
+    vertexColors: true,
+    roughness: 0.68,
+  });
   const matLedDot = getSharedStdMat("ledDot", {
     color: "#22c55e",
     emissive: "#22c55e",
     emissiveIntensity: 0.9,
   });
   const matCoffeeLiquid = getSharedStdMat("coffeeLiquid", { color: "#3b1d0a", roughness: 0.14 });
+  const matMugBase = getSharedStdMat("mugInstBase", { color: "#ffffff", roughness: 0.28 });
+  const matPenBase = getSharedStdMat("penInstBase", { color: "#ffffff", roughness: 0.4 });
   const mugColors = ["#ea580c", "#0284c7", "#0d9488", "#4f46e5", "#e11d48"];
-  const mugMats = mugColors.map((c) => getSharedStdMat(`mug:${c}`, { color: c, roughness: 0.28 }));
-  const folderCovers = ["#facc15", "#38bdf8", "#fb923c", "#a78bfa", "#34d399", "#f472b6"].map((c) =>
-    getSharedStdMat(`folder:${c}`, { color: c, roughness: 0.65 })
-  );
-  const penMats = ["#ef4444", "#38bdf8", "#facc15"].map((c) =>
-    getSharedStdMat(`pen:${c}`, { color: c, roughness: 0.4 })
-  );
-
-  // Pre-resolved workstation & document stack geometries (shared across all museCount desks)
-  const deskGrommetGeo = sCylGeo(0.038, 0.038, 0.01, 10);
-  const deskMouseGeo = sSphereGeo(0.042, 10, 8);
-  const deskMugBodyGeo = sCylGeo(0.052, 0.046, 0.11, 10);
-  const deskMugCoffeeGeo = sCylGeo(0.045, 0.045, 0.01, 10);
-  const deskMugHandleGeo = sTorusGeo(0.032, 0.009, 6, 10, Math.PI * 1.15);
-  const deskPenCupGeo = sCylGeo(0.04, 0.036, 0.1, 8);
-  const deskPenGeo = sCylGeo(0.006, 0.006, 0.14, 6);
+  const folderHexes = ["#facc15", "#38bdf8", "#fb923c", "#a78bfa", "#34d399", "#f472b6"];
+  const penHexes = ["#ef4444", "#38bdf8", "#facc15"];
 
   const stackOffsets: Array<[number, number, number]> = [
     [-0.95, 0.22, 0.08],
@@ -2725,179 +2895,447 @@ export function buildOfficeEnvironment(
     [0.64, -0.26, 0.04],
   ];
 
-  for (let i = 0; i < museCount; i++) {
-    const {column: col, row} = deskGrid.slot(i);
-    const dx = workDivX + 3.2 + col * deskStepX;
-    const dz = minZ + 4.8 + row * deskStepZ;
-    const desk = new THREE.Group();
-    desk.position.set(dx, 0, dz);
-
-    // Ash desktop (ONLY desktop casts & receives shadow on the workstation)
-    desk.add(sRoundedBox(2.5, 0.075, 1.24, 0.03, matDeskTop, 0, 0.765, 0, true, true));
-    desk.add(sBox(2.46, 0.022, 1.2, matAnodizedBlack, 0, 0.72, 0));
-    desk.add(sMesh(deskGrommetGeo, matAnodizedBlack, -0.72, 0.806, -0.42));
-
-    for (const lx of [-1.06, 1.06]) {
-      desk.add(sRoundedBox(0.065, 0.7, 0.08, 0.015, matDarkMetal, lx, 0.37, 0));
-      desk.add(sRoundedBox(0.09, 0.045, 0.96, 0.015, matDarkMetal, lx, 0.035, 0));
-      desk.add(sBox(0.08, 0.015, 0.08, matChrome, lx, 0.008, -0.42));
-      desk.add(sBox(0.08, 0.015, 0.08, matChrome, lx, 0.008, 0.42));
-    }
-    desk.add(sBox(2.06, 0.05, 0.18, matAnodizedBlack, 0, 0.66, -0.34));
-
-    const pcTower = new THREE.Group();
-    pcTower.position.set(0.84, 0.24, -0.18);
-    pcTower.add(sRoundedBox(0.22, 0.44, 0.46, 0.02, matAnodizedBlack));
-    pcTower.add(sBox(0.18, 0.36, 0.01, matDarkMetal, 0, 0, 0.232));
-    pcTower.add(sBox(0.035, 0.012, 0.01, matLedDot, 0, 0.16, 0.236));
-    desk.add(pcTower);
-
-    desk.add(sRoundedBox(0.92, 0.01, 0.42, 0.015, matFeltDark, 0, 0.808, 0.16));
-
-    // Per-desk CanvasTexture wrapping the single shared 512x512 IDE canvas (0 canvas redraws!)
-    const deskTex = makeScreenTexture();
-    const deskScreenMat = new THREE.MeshStandardMaterial({
-      map: deskTex,
-      emissiveMap: deskTex,
-      emissive: "#ffffff",
-      emissiveIntensity: 0.25,
-      roughness: 0.18,
-    });
-    deskScreenMaterials.push(deskScreenMat);
-
-    desk.add(sRoundedBox(1.16, 0.66, 0.035, 0.015, matAnodizedBlack, 0, 1.21, -0.26));
-    desk.add(sBox(1.1, 0.6, 0.01, deskScreenMat, 0, 1.21, -0.238));
-    desk.add(sBox(0.02, 0.01, 0.01, matLedDot, 0.5, 0.892, -0.24));
-    desk.add(sBox(0.055, 0.3, 0.04, matBrushedSteel, 0, 0.95, -0.29));
-    desk.add(sRoundedBox(0.28, 0.018, 0.2, 0.01, matBrushedSteel, 0, 0.812, -0.26));
-
-    desk.add(sRoundedBox(0.46, 0.022, 0.16, 0.008, matKeyboard, -0.05, 0.822, 0.18));
-    const mouse = sMesh(deskMouseGeo, matAnodizedBlack, 0.31, 0.822, 0.18);
-    mouse.scale.set(0.75, 0.42, 1.25);
-    desk.add(mouse);
-
-    const mugMat = mugMats[i % mugMats.length]!;
-    const mugGroup = new THREE.Group();
-    mugGroup.position.set(0.52, 0.86, 0.26);
-    const mugHandle = sMesh(deskMugHandleGeo, mugMat, 0.054, 0, 0);
-    mugHandle.rotation.z = -Math.PI / 2;
-    mugGroup.add(
-      sMesh(deskMugBodyGeo, mugMat),
-      sMesh(deskMugCoffeeGeo, matCoffeeLiquid, 0, 0.048, 0),
-      mugHandle
+  if (museCount > 0) {
+    const deskTopGeo = sRBoxGeo(2.5, 0.075, 1.24, 0.03);
+    const deskBlackGeo = bakeMergedGeo(
+      [
+        { geo: sBoxGeo(2.46, 0.022, 1.2), pos: [0, 0.72, 0] },
+        { geo: sCylGeo(0.038, 0.038, 0.01, 10), pos: [-0.72, 0.806, -0.42] },
+        { geo: sBoxGeo(2.06, 0.05, 0.18), pos: [0, 0.66, -0.34] },
+        { geo: sBoxGeo(0.22, 0.44, 0.46), pos: [0.84, 0.24, -0.18] },
+        { geo: sBoxGeo(0.9, 0.035, 0.51), pos: [0, 0.825, -0.015] },
+        { geo: sSphereGeo(0.042, 10, 8), pos: [0.31, 0.822, 0.18], scale: [0.75, 0.42, 1.25] },
+        { geo: sCylGeo(0.04, 0.036, 0.1, 8), pos: [-0.44, 0.855, -0.22] },
+        { geo: sBoxGeo(0.08, 0.012, 0.15), pos: [-0.44, 0.812, 0.24] },
+      ],
+      "desk:anodizedBlack"
     );
-    desk.add(mugGroup);
+    const deskDarkMetalGeo = bakeMergedGeo(
+      [
+        { geo: sBoxGeo(0.065, 0.7, 0.08), pos: [-1.06, 0.37, 0] },
+        { geo: sBoxGeo(0.09, 0.045, 0.96), pos: [-1.06, 0.035, 0] },
+        { geo: sBoxGeo(0.065, 0.7, 0.08), pos: [1.06, 0.37, 0] },
+        { geo: sBoxGeo(0.09, 0.045, 0.96), pos: [1.06, 0.035, 0] },
+        { geo: sBoxGeo(0.18, 0.36, 0.01), pos: [0.84, 0.24, 0.052] },
+      ],
+      "desk:darkMetal"
+    );
+    const deskChromeGeo = bakeMergedGeo(
+      [
+        { geo: sBoxGeo(0.08, 0.015, 0.08), pos: [-1.06, 0.008, -0.42] },
+        { geo: sBoxGeo(0.08, 0.015, 0.08), pos: [-1.06, 0.008, 0.42] },
+        { geo: sBoxGeo(0.08, 0.015, 0.08), pos: [1.06, 0.008, -0.42] },
+        { geo: sBoxGeo(0.08, 0.015, 0.08), pos: [1.06, 0.008, 0.42] },
+      ],
+      "desk:chrome"
+    );
+    const deskLedGeo = bakeMergedGeo(
+      [
+        { geo: sBoxGeo(0.035, 0.012, 0.01), pos: [0.84, 0.4, 0.056] },
+        { geo: sBoxGeo(0.02, 0.01, 0.01), pos: [0.5, 0.892, -0.24] },
+      ],
+      "desk:led"
+    );
+    const deskKeyboardGeo = sBoxGeo(0.46, 0.022, 0.16);
+    const deskStickyGeo = sBoxGeo(0.09, 0.014, 0.09);
+    const deskCoffeeGeo = sCylGeo(0.045, 0.045, 0.01, 10);
+    const deskMugGeo = bakeMergedGeo(
+      [
+        { geo: sCylGeo(0.052, 0.046, 0.11, 10) },
+        { geo: sTorusGeo(0.032, 0.009, 6, 10, Math.PI * 1.15), pos: [0.054, 0, 0], rot: [0, 0, -Math.PI / 2] },
+      ],
+      "desk:mug"
+    );
+    const deskPenGeo = sCylGeo(0.006, 0.006, 0.14, 6);
 
-    desk.add(sMesh(deskPenCupGeo, matAnodizedBlack, -0.44, 0.855, -0.22));
-    penMats.forEach((pMat, pi) => {
-      const pen = sMesh(deskPenGeo, pMat, -0.45 + pi * 0.012, 0.89, -0.22);
-      pen.rotation.z = (pi - 1) * 0.14;
-      desk.add(pen);
+    const stackClipGeo = sBoxGeo(0.075, 0.026, 0.048);
+    const stackBodyGeos = folderHexes.map((fHex, si) =>
+      bakeMergedGeo(
+        [
+          { geo: sBoxGeo(0.3, 0.022, 0.4), pos: [0, 0.011, 0], color: fHex },
+          { geo: sBoxGeo(0.05, 0.022, 0.14), pos: [0.165, 0.011, -0.08], color: fHex },
+          { geo: sBoxGeo(0.27, 0.024, 0.37), pos: [-0.006, 0.034, 0.004], color: "#ffffff" },
+          { geo: sBoxGeo(0.27, 0.024, 0.37), pos: [0.008, 0.058, -0.005], color: "#f1f5f9" },
+          { geo: sBoxGeo(0.27, 0.024, 0.37), pos: [-0.004, 0.082, 0.006], color: "#ffffff" },
+          { geo: sBoxGeo(0.26, 0.024, 0.36), pos: [0.005, 0.106, -0.004], color: "#f1f5f9" },
+          { geo: sBoxGeo(0.26, 0.022, 0.36), pos: [0, 0.129, 0], color: "#ffffff" },
+          { geo: sBoxGeo(0.18, 0.005, 0.024), pos: [-0.01, 0.143, -0.09], color: "#334155" },
+          { geo: sBoxGeo(0.16, 0.005, 0.02), pos: [-0.02, 0.143, -0.02], color: "#334155" },
+          { geo: sBoxGeo(0.14, 0.005, 0.02), pos: [-0.03, 0.143, 0.05], color: "#334155" },
+        ],
+        `deskStackBody:${si}`
+      )
+    );
+
+    const instDeskTop = new THREE.InstancedMesh(deskTopGeo, matDeskTop, museCount);
+    instDeskTop.castShadow = true;
+    instDeskTop.receiveShadow = true;
+    const instDeskBlack = new THREE.InstancedMesh(deskBlackGeo, matAnodizedBlack, museCount);
+    const instDeskDarkMetal = new THREE.InstancedMesh(deskDarkMetalGeo, matDarkMetal, museCount);
+    const instDeskChrome = new THREE.InstancedMesh(deskChromeGeo, matChrome, museCount);
+    const instDeskLed = new THREE.InstancedMesh(deskLedGeo, matLedDot, museCount);
+    const instDeskKeyboard = new THREE.InstancedMesh(deskKeyboardGeo, matKeyboard, museCount);
+    const instDeskSticky = new THREE.InstancedMesh(deskStickyGeo, matStickyYellow, museCount);
+    const instDeskCoffee = new THREE.InstancedMesh(deskCoffeeGeo, matCoffeeLiquid, museCount);
+    const instDeskMug = new THREE.InstancedMesh(deskMugGeo, matMugBase, museCount);
+    const instDeskPens = new THREE.InstancedMesh(deskPenGeo, matPenBase, museCount * penHexes.length);
+
+    // Pre-baked standard staff chair geometries (instanced across all museCount workstations)
+    const staffChairMat = getSharedStdMat("chair:#2563eb:0", {
+      color: "#2563eb",
+      roughness: 0.68,
+      metalness: 0.02,
     });
-    desk.add(sRoundedBox(0.08, 0.012, 0.15, 0.01, matAnodizedBlack, -0.44, 0.812, 0.24));
-    desk.add(sBox(0.09, 0.014, 0.09, matStickyYellow, 0.42, 0.812, -0.18));
+    const chairDarkMetalParts: MergePart[] = [{ geo: chairHubGeo, pos: [0, 0.09, 0] }];
+    const chairCasterParts: MergePart[] = [];
+    for (let s = 0; s < 5; s++) {
+      const sa = (s / 5) * Math.PI * 2;
+      const sinA = Math.sin(sa);
+      const cosA = Math.cos(sa);
+      chairDarkMetalParts.push({
+        geo: chairSpokeGeo,
+        pos: [sinA * 0.16, 0.075, cosA * 0.16],
+        rot: [0.1, sa, 0],
+      });
+      chairCasterParts.push({
+        geo: chairWheelGeo,
+        pos: [sinA * 0.32, 0.032, cosA * 0.32],
+        rot: [0, sa, Math.PI / 2],
+      });
+    }
+    chairDarkMetalParts.push(
+      { geo: sBoxGeo(0.035, 0.24, 0.045), pos: [-0.35, 0.56, -0.04] },
+      { geo: sBoxGeo(0.035, 0.24, 0.045), pos: [0.35, 0.56, -0.04] }
+    );
+    const staffChairDarkMetalGeo = bakeMergedGeo(chairDarkMetalParts, "staffChair:darkMetal");
+    const staffChairCasterGeo = bakeMergedGeo(chairCasterParts, "staffChair:caster");
+    const staffChairChromeGeo = bakeMergedGeo(
+      [{ geo: chairPistonGeo, pos: [0, 0.25, 0] }],
+      "staffChair:chrome"
+    );
+    const staffChairBlackGeo = bakeMergedGeo(
+      [
+        { geo: sBoxGeo(0.24, 0.055, 0.26), pos: [0, 0.41, -0.02] },
+        { geo: sBoxGeo(0.09, 0.46, 0.045), pos: [0, 0.64, -0.33], rot: [-0.08, 0, 0] },
+        { geo: sBoxGeo(0.64 * 0.68, 0.07, 0.04), pos: [0, 0.72, -0.34] },
+        { geo: sBoxGeo(0.085, 0.035, 0.32), pos: [-0.35, 0.68, 0.02] },
+        { geo: sBoxGeo(0.085, 0.035, 0.32), pos: [0.35, 0.68, 0.02] },
+      ],
+      "staffChair:black"
+    );
+    const staffChairUpholsteryGeo = bakeMergedGeo(
+      [
+        { geo: sRBoxGeo(0.64, 0.1, 0.62, 0.045), pos: [0, 0.47, 0.02] },
+        { geo: sRBoxGeo(0.6, 0.64, 0.1, 0.04), pos: [0, 0.82, -0.28], rot: [-0.08, 0, 0] },
+      ],
+      "staffChair:upholstery"
+    );
 
-    // 6 toggleable A4 document stacks per desk (shared geometries, no shadow casting)
-    const museStacks: THREE.Group[] = stackOffsets.map(([sx, sz, rotY], si) => {
-      const stack = new THREE.Group();
-      stack.position.set(sx, 0.805, sz);
-      stack.rotation.y = rotY;
-      const folderMat = folderCovers[si % folderCovers.length]!;
-      stack.add(sBox(0.3, 0.022, 0.4, folderMat, 0, 0.011, 0));
-      stack.add(sBox(0.05, 0.022, 0.14, folderMat, 0.165, 0.011, -0.08));
-      stack.add(sBox(0.27, 0.024, 0.37, matStackWhite, -0.006, 0.034, 0.004));
-      stack.add(sBox(0.27, 0.024, 0.37, matStackCream, 0.008, 0.058, -0.005));
-      stack.add(sBox(0.27, 0.024, 0.37, matStackWhite, -0.004, 0.082, 0.006));
-      stack.add(sBox(0.26, 0.024, 0.36, matStackCream, 0.005, 0.106, -0.004));
-      stack.add(sBox(0.26, 0.022, 0.36, matStackWhite, 0, 0.129, 0));
-      stack.add(sBox(0.18, 0.005, 0.024, matStackInk, -0.01, 0.143, -0.09));
-      stack.add(sBox(0.16, 0.005, 0.02, matStackInk, -0.02, 0.143, -0.02));
-      stack.add(sBox(0.14, 0.005, 0.02, matStackInk, -0.03, 0.143, 0.05));
-      stack.add(sBox(0.075, 0.026, 0.048, matStackClip, 0.08, 0.148, -0.15));
-      stack.visible = false;
-      desk.add(stack);
-      return stack;
-    });
-    deskStacks.push(museStacks);
+    const instChairDarkMetal = new THREE.InstancedMesh(staffChairDarkMetalGeo, matDarkMetal, museCount);
+    const instChairCaster = new THREE.InstancedMesh(staffChairCasterGeo, matCaster, museCount);
+    const instChairChrome = new THREE.InstancedMesh(staffChairChromeGeo, matChrome, museCount);
+    const instChairBlack = new THREE.InstancedMesh(staffChairBlackGeo, matAnodizedBlack, museCount);
+    const instChairUpholstery = new THREE.InstancedMesh(staffChairUpholsteryGeo, staffChairMat, museCount);
+    instChairUpholstery.castShadow = true;
 
-    group.add(desk);
-    createChair(dx, dz + 0.92, Math.PI, "#2563eb");
-    desks.push({ x: dx, z: dz + 0.92 });
+    const dummy = new THREE.Object3D();
+    const tmpColor = new THREE.Color();
+
+    for (let i = 0; i < museCount; i++) {
+      const { column: col, row } = deskGrid.slot(i);
+      const dx = workDivX + 2.8 + col * deskStepX;
+      const dz = minZ + 4.0 + row * deskStepZ;
+
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, 1, 1);
+
+      dummy.position.set(dx, 0.765, dz);
+      dummy.updateMatrix();
+      instDeskTop.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(dx, 0, dz);
+      dummy.updateMatrix();
+      instDeskBlack.setMatrixAt(i, dummy.matrix);
+      instDeskDarkMetal.setMatrixAt(i, dummy.matrix);
+      instDeskChrome.setMatrixAt(i, dummy.matrix);
+      instDeskLed.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(dx, 0.849, dz - 0.055);
+      dummy.updateMatrix();
+      instDeskKeyboard.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(dx + 0.42, 0.812, dz - 0.18);
+      dummy.updateMatrix();
+      instDeskSticky.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(dx + 0.52, 0.908, dz + 0.26);
+      dummy.updateMatrix();
+      instDeskCoffee.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(dx + 0.52, 0.86, dz + 0.26);
+      dummy.updateMatrix();
+      instDeskMug.setMatrixAt(i, dummy.matrix);
+      instDeskMug.setColorAt(i, tmpColor.set(mugColors[i % mugColors.length]!));
+
+      for (let pi = 0; pi < penHexes.length; pi++) {
+        const penIdx = i * penHexes.length + pi;
+        dummy.position.set(dx - 0.45 + pi * 0.012, 0.89, dz - 0.22);
+        dummy.rotation.set(0, 0, (pi - 1) * 0.14);
+        dummy.updateMatrix();
+        instDeskPens.setMatrixAt(penIdx, dummy.matrix);
+        instDeskPens.setColorAt(penIdx, tmpColor.set(penHexes[pi]!));
+      }
+
+      // Per-desk CanvasTexture wrapping the single shared 512x512 IDE canvas (0 canvas redraws!)
+      const deskTex = makeScreenTexture();
+      const deskScreenMat = new THREE.MeshStandardMaterial({
+        map: deskTex,
+        emissiveMap: deskTex,
+        emissive: "#ffffff",
+        emissiveIntensity: 0.25,
+        roughness: 0.18,
+      });
+      const lid = new THREE.Group();
+      lid.position.set(dx, 0.857, dz - 0.265);
+      lid.add(sBox(0.9, 0.51, 0.028, matAnodizedBlack, 0, 0.255, 0));
+      lid.add(sBox(0.84, 0.45, 0.006, deskScreenMat, 0, 0.255, 0.017));
+      group.add(lid);
+      skipStaticBatch.add(lid);
+
+      const tablet = new THREE.Group();
+      tablet.position.set(dx, 0.89, dz + 0.22);
+      tablet.visible = false;
+      tablet.add(sRoundedBox(0.68, 0.04, 0.43, 0.024, matAnodizedBlack));
+      const paper = getSharedStdMat("tabletDisplay", { color: "#f9eddc", roughness: 0.75 });
+      tablet.add(sBox(0.59, 0.004, 0.35, paper, 0, 0.022, 0));
+      for (const [stroke, color] of ["#df746f", "#5d94b0", "#e6aa57"].entries()) {
+        const paint = getSharedStdMat(`tabletPaint:${color}`, { color, roughness: 0.8 });
+        const mark = sBox(0.15, 0.004, 0.055, paint, -0.17 + stroke * 0.15, 0.025, -0.06 + stroke * 0.035);
+        mark.rotation.y = 0.35;
+        tablet.add(mark);
+      }
+      group.add(tablet);
+      skipStaticBatch.add(tablet);
+      deskDevices.push({ lid, tablet, screen: deskScreenMat, progress: 0 });
+
+      // 6 toggleable A4 document stacks per desk (2 meshes per stack instead of 11)
+      const museStacks: THREE.Group[] = stackOffsets.map(([sx, sz, rotY], si) => {
+        const stack = new THREE.Group();
+        stack.position.set(dx + sx, 0.805, dz + sz);
+        stack.rotation.y = rotY;
+        stack.add(new THREE.Mesh(stackBodyGeos[si % stackBodyGeos.length]!, matStackBody));
+        stack.add(sMesh(stackClipGeo, matStackClip, 0.08, 0.148, -0.15));
+        stack.visible = false;
+        skipStaticBatch.add(stack);
+        group.add(stack);
+        return stack;
+      });
+      deskStacks.push(museStacks);
+
+      // Staff ergonomic chair instance
+      dummy.position.set(dx, 0, dz + 0.92);
+      dummy.rotation.set(0, Math.PI, 0);
+      dummy.updateMatrix();
+      instChairDarkMetal.setMatrixAt(i, dummy.matrix);
+      instChairCaster.setMatrixAt(i, dummy.matrix);
+      instChairChrome.setMatrixAt(i, dummy.matrix);
+      instChairBlack.setMatrixAt(i, dummy.matrix);
+      instChairUpholstery.setMatrixAt(i, dummy.matrix);
+
+      desks.push({ x: dx, z: dz + 0.92 });
+    }
+
+    const deskInstMeshes: THREE.InstancedMesh[] = [
+      instDeskTop,
+      instDeskBlack,
+      instDeskDarkMetal,
+      instDeskChrome,
+      instDeskLed,
+      instDeskKeyboard,
+      instDeskSticky,
+      instDeskCoffee,
+      instDeskMug,
+      instDeskPens,
+      instChairDarkMetal,
+      instChairCaster,
+      instChairChrome,
+      instChairBlack,
+      instChairUpholstery,
+    ];
+    for (let k = 0; k < deskInstMeshes.length; k++) {
+      const inst = deskInstMeshes[k]!;
+      inst.instanceMatrix.needsUpdate = true;
+      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+      inst.computeBoundingSphere();
+      group.add(inst);
+    }
   }
 
-  // ---- Right Side: Dormitory Single Beds + Restroom ----
+  // ---- Right Side: Compact Dormitory Single Beds (InstancedMesh) + Restroom ----
   const beds: OfficePositions["beds"] = [];
   const matMattress = getSharedStdMat("mattress", { color: "#f8fafc", roughness: 0.88 });
   const matSheetCollar = getSharedStdMat("sheetCollar", { color: "#ffffff", roughness: 0.82 });
   const matPillow = getSharedStdMat("bedPillow", { color: "#ffffff", roughness: 0.8 });
   const matSlipper = getSharedStdMat("slipper", { color: "#64748b", roughness: 0.85 });
-  const blanketMats = ["#3b82f6", "#10b981", "#8b5cf6", "#ec4899", "#f59e0b"].map((c) =>
-    getSharedStdMat(`blanket:${c}`, { color: c, roughness: 0.86 })
-  );
-  const bedLegGeo = sCylGeo(0.04, 0.03, 0.2, 8);
-  const slipperGeo = sSphereGeo(0.055, 8, 6);
+  const matBlanketBase = getSharedStdMat("blanketInstBase", { color: "#ffffff", roughness: 0.86 });
+  const blanketColors = ["#3b82f6", "#10b981", "#8b5cf6", "#ec4899", "#f59e0b"];
 
-  for (let i = 0; i < museCount; i++) {
-    const col = i % bedCols;
-    const row = Math.floor(i / bedCols);
-    const bx = dormDivX + 2.4 + col * bedStepX;
-    const bz = minZ + 2.2 + row * bedStepZ;
-    const matBlanket = blanketMats[i % blanketMats.length]!;
-    const bed = new THREE.Group();
-    bed.position.set(bx, 0, bz);
+  if (museCount > 0) {
+    const bedLegGeo = sCylGeo(0.04, 0.03, 0.2, 8);
+    const slipperGeo = sSphereGeo(0.055, 8, 6);
+    const bedLegsGeo = bakeMergedGeo(
+      [
+        { geo: bedLegGeo, pos: [-0.5, 0.1, -0.96] },
+        { geo: bedLegGeo, pos: [0.5, 0.1, -0.96] },
+        { geo: bedLegGeo, pos: [-0.5, 0.1, 0.96] },
+        { geo: bedLegGeo, pos: [0.5, 0.1, 0.96] },
+      ],
+      "bed:legs"
+    );
+    const bedWoodGeo = bakeMergedGeo(
+      [
+        { geo: sBoxGeo(1.14, 0.16, 2.04), pos: [0, 0.26, 0] },
+        { geo: sBoxGeo(1.18, 0.86, 0.09), pos: [0, 0.56, -0.99] },
+        { geo: sBoxGeo(1.16, 0.36, 0.07), pos: [0, 0.34, 1.0] },
+      ],
+      "bed:wood"
+    );
+    const bedPadGeo = sBoxGeo(1.02, 0.42, 0.05);
+    const bedMattressGeo = sRBoxGeo(1.04, 0.18, 1.9, 0.045);
+    const bedPillowGeo = sRBoxGeo(0.7, 0.14, 0.4, 0.055);
+    const bedBlanketGeo = sRBoxGeo(1.08, 0.13, 1.18, 0.045);
+    const bedCollarGeo = sBoxGeo(1.09, 0.045, 0.22);
+    const bedRugGeo = sBoxGeo(0.24, 0.016, 0.54);
+    const bedSlippersGeo = bakeMergedGeo(
+      [
+        { geo: slipperGeo, pos: [-0.59, 0.038, -0.16], scale: [1.3, 0.42, 0.78] },
+        { geo: slipperGeo, pos: [-0.59, 0.038, -0.02], scale: [1.3, 0.42, 0.78] },
+      ],
+      "bed:slippers"
+    );
 
-    for (const [lx, lz] of [
-      [-0.5, -0.96],
-      [0.5, -0.96],
-      [-0.5, 0.96],
-      [0.5, 0.96],
-    ]) {
-      bed.add(sMesh(bedLegGeo, matDarkWood, lx, 0.1, lz));
+    const instBedLegs = new THREE.InstancedMesh(bedLegsGeo, matDarkWood, museCount);
+    const instBedWood = new THREE.InstancedMesh(bedWoodGeo, matWood, museCount);
+    instBedWood.castShadow = true;
+    const instBedPad = new THREE.InstancedMesh(bedPadGeo, matFeltDark, museCount);
+    const instBedMattress = new THREE.InstancedMesh(bedMattressGeo, matMattress, museCount);
+    const instBedPillow = new THREE.InstancedMesh(bedPillowGeo, matPillow, museCount);
+    const instBedBlanket = new THREE.InstancedMesh(bedBlanketGeo, matBlanketBase, museCount);
+    const instBedCollar = new THREE.InstancedMesh(bedCollarGeo, matSheetCollar, museCount);
+    const instBedRug = new THREE.InstancedMesh(bedRugGeo, matLoungeCarpet, museCount);
+    const instBedSlippers = new THREE.InstancedMesh(bedSlippersGeo, matSlipper, museCount);
+
+    const dummy = new THREE.Object3D();
+    const tmpColor = new THREE.Color();
+
+    for (let i = 0; i < museCount; i++) {
+      const upper = i >= lowerBedCount;
+      const bunkIndex = i % lowerBedCount;
+      const col = Math.floor(bunkIndex / bedRows);
+      const row = bunkIndex % bedRows;
+      const level = upper ? 1.12 : 0;
+      const bx = dormDivX + 2.25 + col * bedStepX;
+      const bz = minZ + 1.6 + row * bedStepZ;
+
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, 1, 1);
+
+      dummy.position.set(bx, level, bz);
+      dummy.updateMatrix();
+      instBedLegs.setMatrixAt(i, dummy.matrix);
+      instBedWood.setMatrixAt(i, dummy.matrix);
+      if (upper) {
+        dummy.scale.setScalar(0);
+        dummy.updateMatrix();
+      }
+      instBedSlippers.setMatrixAt(i, dummy.matrix);
+      dummy.scale.setScalar(1);
+
+      dummy.position.set(bx, level + 0.68, bz - 0.96);
+      dummy.updateMatrix();
+      instBedPad.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(bx, level + 0.42, bz);
+      dummy.updateMatrix();
+      instBedMattress.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(bx, level + 0.56, bz - 0.68);
+      dummy.rotation.set(0.1, 0, 0);
+      dummy.updateMatrix();
+      instBedPillow.setMatrixAt(i, dummy.matrix);
+      dummy.rotation.set(0, 0, 0);
+
+      dummy.position.set(bx, level + 0.495, bz + 0.34);
+      dummy.updateMatrix();
+      instBedBlanket.setMatrixAt(i, dummy.matrix);
+      instBedBlanket.setColorAt(i, tmpColor.set(blanketColors[i % blanketColors.length]!));
+
+      dummy.position.set(bx, level + 0.555, bz - 0.16);
+      dummy.updateMatrix();
+      instBedCollar.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(bx - 0.57, level + 0.022, bz - 0.1);
+      dummy.updateMatrix();
+      if (upper) {
+        dummy.scale.setScalar(0);
+        dummy.updateMatrix();
+      }
+      instBedRug.setMatrixAt(i, dummy.matrix);
+      if (upper) {
+        for (const x of [bx - 0.51, bx + 0.51]) {
+          for (const z of [bz - 0.95, bz + 0.95]) {
+            group.add(sBox(0.075, 1.65, 0.075, matDarkWood, x, 0.825, z));
+          }
+        }
+        group.add(sBox(0.075, 0.12, 1.75, matWood, bx + 0.51, 1.77, bz));
+        for (let rung = 1; rung <= 4; rung++) {
+          group.add(sBox(0.42, 0.055, 0.07, matWood, bx + 0.26, rung * 0.28, bz + 0.98));
+        }
+      }
+
+      // ~1.72m chibi rotated -Math.PI/2 lies right on top of the y=0.51 mattress with head centered on pillow (bz - 0.72)
+      beds.push({ x: bx, y: level + 0.52, z: bz + 0.52, rot: 0 });
     }
-    bed.add(sRoundedBox(1.14, 0.16, 2.04, 0.025, matWood, 0, 0.26, 0, true));
-    bed.add(sRoundedBox(1.18, 0.86, 0.09, 0.025, matWood, 0, 0.56, -0.99, true));
-    bed.add(sRoundedBox(1.02, 0.42, 0.05, 0.02, matFeltDark, 0, 0.68, -0.96));
-    bed.add(sRoundedBox(1.16, 0.36, 0.07, 0.02, matWood, 0, 0.34, 1.0));
 
-    // Quilted piped mattress (center y = 0.42, height = 0.18 => top surface y = 0.51)
-    bed.add(sRoundedBox(1.04, 0.18, 1.9, 0.045, matMattress, 0, 0.42, 0, true));
-
-    const pillow = sRoundedBox(0.7, 0.14, 0.4, 0.055, matPillow, 0, 0.56, -0.68);
-    pillow.rotation.x = 0.1;
-    bed.add(pillow);
-
-    bed.add(sRoundedBox(1.08, 0.13, 1.18, 0.045, matBlanket, 0, 0.495, 0.34));
-    bed.add(sRoundedBox(1.09, 0.045, 0.22, 0.02, matSheetCollar, 0, 0.555, -0.16));
-
-    bed.add(sRoundedBox(0.32, 0.016, 0.56, 0.01, matLoungeCarpet, -0.46, 0.022, -0.1));
-    for (const szOff of [-0.16, -0.02]) {
-      const slipper = sMesh(slipperGeo, matSlipper, -0.46, 0.038, szOff);
-      slipper.scale.set(1.3, 0.42, 0.78);
-      bed.add(slipper);
+    const bedInstMeshes: THREE.InstancedMesh[] = [
+      instBedLegs,
+      instBedWood,
+      instBedPad,
+      instBedMattress,
+      instBedPillow,
+      instBedBlanket,
+      instBedCollar,
+      instBedRug,
+      instBedSlippers,
+    ];
+    for (let k = 0; k < bedInstMeshes.length; k++) {
+      const inst = bedInstMeshes[k]!;
+      inst.instanceMatrix.needsUpdate = true;
+      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+      inst.computeBoundingSphere();
+      group.add(inst);
     }
-
-    group.add(bed);
-    // ~1.72m chibi rotated -Math.PI/2 lies right on top of the y=0.51 mattress with head centered on pillow (bz - 0.72)
-    beds.push({ x: bx, y: 0.52, z: bz + 0.52, rot: 0 });
   }
 
   // ---- Compact Architectural Restroom ("phòng vệ sinh") ----
-  const restroomW = Math.min(dormW - 0.3, 4.8);
-  const restroomMaxX = dormDivX + restroomW;
+  const restroomW = 2.85;
+  const restroomMaxX = workDivX;
+  const restroomMinX = restroomMaxX - restroomW;
+  const restroomDepth = maxZ - restroomZ;
   const matRestroomTile = getSharedStdMat("restroomTile", {
     map: makePorcelainTileTexture(3, 2),
     roughness: 0.26,
     metalness: 0.04,
   });
   group.add(
-    box(restroomW - 0.2, 0.036, 3.45, matRestroomTile, dormDivX + restroomW / 2, 0.022, maxZ - 1.8, false, true)
+    box(restroomW - 0.2, 0.036, restroomDepth - 0.12, matRestroomTile, restroomMinX + restroomW / 2, 0.022, restroomZ + restroomDepth / 2, false, true)
   );
 
   const matRestroomWall = getSharedStdMat("restroomWall", { color: "#f1f5f9", roughness: 0.52 });
-  group.add(box(restroomW, 2.38, 0.12, matRestroomWall, dormDivX + restroomW / 2, 1.19, restroomZ, true));
-  group.add(box(0.12, 2.38, 3.6, matRestroomWall, restroomMaxX, 1.19, restroomZ + 1.8, true));
-  group.add(box(restroomW - 0.06, 1.12, 0.14, matRestroomTile, dormDivX + restroomW / 2, 0.56, restroomZ + 0.01));
-  group.add(box(0.14, 1.12, 3.54, matRestroomTile, restroomMaxX - 0.01, 0.56, restroomZ + 1.8));
+  group.add(box(restroomW, 2.38, 0.12, matRestroomWall, restroomMinX + restroomW / 2, 1.19, restroomZ, true));
+  group.add(box(0.12, 2.38, restroomDepth, matRestroomWall, restroomMinX, 1.19, restroomZ + restroomDepth / 2, true));
+  group.add(box(restroomW - 0.06, 1.12, 0.14, matRestroomTile, restroomMinX + restroomW / 2, 0.56, restroomZ + 0.01));
+  group.add(box(0.14, 1.12, restroomDepth - 0.06, matRestroomTile, restroomMinX + 0.01, 0.56, restroomZ + restroomDepth / 2));
 
   const matCeramic = getSharedStdMat("ceramic", { color: "#ffffff", roughness: 0.14, metalness: 0.05 });
 
@@ -2926,13 +3364,13 @@ export function buildOfficeEnvironment(
   group.add(toilet);
 
   // Floating Walnut & Carrara Marble Vanity + Backlit Halo LED Mirror
-  const sinkX = dormDivX + 2.05;
+  const sinkX = restroomMinX + 0.72;
   const sinkZ = restroomZ + 0.62;
   const vanity = new THREE.Group();
   vanity.position.set(sinkX, 0, sinkZ);
   vanity.add(sRoundedBox(1.06, 0.52, 0.56, 0.03, matWood, 0, 0.52, 0, true));
-  vanity.add(sRoundedBox(0.98, 0.2, 0.025, 0.01, matDarkWood, 0, 0.62, 0.28));
-  vanity.add(sRoundedBox(0.98, 0.2, 0.025, 0.01, matDarkWood, 0, 0.39, 0.28));
+  vanity.add(sBox(0.98, 0.2, 0.025, matDarkWood, 0, 0.62, 0.28));
+  vanity.add(sBox(0.98, 0.2, 0.025, matDarkWood, 0, 0.39, 0.28));
   vanity.add(sBox(0.28, 0.018, 0.025, matChrome, 0, 0.66, 0.3));
   vanity.add(sBox(0.28, 0.018, 0.025, matChrome, 0, 0.43, 0.3));
   vanity.add(sRoundedBox(1.12, 0.07, 0.6, 0.02, matMarble, 0, 0.81, 0));
@@ -2949,8 +3387,8 @@ export function buildOfficeEnvironment(
   );
   basinWell.scale.set(1.2, 1, 0.86);
   const faucetPost = sMesh(sCylGeo(0.022, 0.026, 0.19, 10), matChrome, 0, 0.93, -0.18);
-  const faucetSpout = sRoundedBox(0.03, 0.024, 0.14, 0.008, matChrome, 0, 1.0, -0.12);
-  const faucetLever = sRoundedBox(0.022, 0.014, 0.08, 0.005, matChrome, 0, 1.035, -0.16);
+  const faucetSpout = sBox(0.03, 0.024, 0.14, matChrome, 0, 1.0, -0.12);
+  const faucetLever = sBox(0.022, 0.014, 0.08, matChrome, 0, 1.035, -0.16);
   faucetLever.rotation.x = -0.2;
   const soapBottle = sMesh(
     sCylGeo(0.038, 0.042, 0.13, 10),
@@ -2964,11 +3402,10 @@ export function buildOfficeEnvironment(
 
   vanity.add(sBox(0.03, 0.03, 0.34, matChrome, -0.62, 0.72, 0.02));
   vanity.add(
-    sRoundedBox(
+    sBox(
       0.05,
       0.28,
       0.24,
-      0.015,
       getSharedStdMat("handTowel", { color: "#f8fafc", roughness: 0.9 }),
       -0.62,
       0.59,
@@ -2990,11 +3427,10 @@ export function buildOfficeEnvironment(
   group.add(vanity);
 
   group.add(
-    sRoundedBox(
+    sBox(
       0.92,
       0.024,
       0.5,
-      0.01,
       getSharedStdMat("bathMat", { color: "#cbd5e1", roughness: 0.95 }),
       sinkX,
       0.042,
@@ -3007,11 +3443,11 @@ export function buildOfficeEnvironment(
   const restroom: OfficePositions["restroom"] = {
     toilet: { x: toiletX, z: restroomZ + 1.38, rot: 0 },
     sink: { x: sinkX, z: restroomZ + 1.42, rot: Math.PI },
-    bounds: { minX: dormDivX, maxX: restroomMaxX, minZ: restroomZ, maxZ },
+    bounds: { minX: restroomMinX, maxX: restroomMaxX, minZ: restroomZ, maxZ: maxZ },
   };
 
-  // ---- Front-Center: Architectural Entrance Portal, Badge Reader & Security Guard Station ----
-  const entranceX = Math.max(workDivX + 3.0, Math.min(dormDivX - 3.0, 0));
+  // ---- Front-right entrance and security desk ----
+  const entranceX = maxX - 1.55;
   const entranceZ = maxZ - 0.15;
   const entrancePortal = new THREE.Group();
   entrancePortal.position.set(entranceX, 0, entranceZ);
@@ -3024,7 +3460,7 @@ export function buildOfficeEnvironment(
   entrancePortal.add(sBox(1.2, 0.18, 0.056, matFrostedGlass, 0.64, 1.08, 0));
   entrancePortal.add(sBox(0.03, 0.52, 0.11, matBrushedSteel, -0.1, 1.08, 0));
   entrancePortal.add(sBox(0.03, 0.52, 0.11, matBrushedSteel, 0.1, 1.08, 0));
-  entrancePortal.add(sRoundedBox(0.52, 0.2, 0.07, 0.015, matAnodizedBlack, 0, 2.88, -0.02));
+  entrancePortal.add(sBox(0.52, 0.2, 0.07, matAnodizedBlack, 0, 2.88, -0.02));
   entrancePortal.add(
     sBox(
       0.44,
@@ -3036,7 +3472,7 @@ export function buildOfficeEnvironment(
       -0.052
     )
   );
-  entrancePortal.add(sRoundedBox(0.09, 0.16, 0.04, 0.01, matAnodizedBlack, 1.32, 1.18, -0.1));
+  entrancePortal.add(sBox(0.09, 0.16, 0.04, matAnodizedBlack, 1.32, 1.18, -0.1));
   entrancePortal.add(sBox(0.05, 0.015, 0.01, matLedDot, 1.32, 1.23, -0.122));
   entrancePortal.add(
     sBox(
@@ -3057,7 +3493,7 @@ export function buildOfficeEnvironment(
   group.add(entrancePortal);
 
   // Security Guard Chair + Compact Guard Desk/Podium
-  const guardHome: OfficeFacingPoint = { x: entranceX - 2.0, z: maxZ - 1.4, rot: Math.PI / 4 };
+  const guardHome: OfficeFacingPoint = { x: entranceX - 1.9, z: maxZ - 1.55, rot: Math.PI / 4 };
   createChair(guardHome.x, guardHome.z, guardHome.rot, "#1e3a8a");
 
   const guardDesk = new THREE.Group();
@@ -3073,7 +3509,7 @@ export function buildOfficeEnvironment(
     emissiveIntensity: 0.6,
     roughness: 0.2,
   });
-  guardDesk.add(sRoundedBox(0.46, 0.32, 0.03, 0.01, matAnodizedBlack, -0.18, 0.99, 0.08));
+  guardDesk.add(sBox(0.46, 0.32, 0.03, matAnodizedBlack, -0.18, 0.99, 0.08));
   guardDesk.add(sBox(0.42, 0.28, 0.01, matCctv, -0.18, 0.99, 0.06));
   guardDesk.add(sBox(0.04, 0.1, 0.04, matBrushedSteel, -0.18, 0.84, 0.09));
   guardDesk.add(
@@ -3087,6 +3523,9 @@ export function buildOfficeEnvironment(
   group.add(guardDesk);
 
   const sneakPoint = { x: entranceX, z: maxZ - 1.2 };
+
+  // Merge all remaining repeated static opaque meshes (slats, plants, glass frames, lounge, etc.)
+  batchStaticGroup(group, skipStaticBatch);
 
   scene.add(group);
 
@@ -3106,6 +3545,7 @@ export function buildOfficeEnvironment(
       },
       workDivX,
       dormDivX,
+      entranceMinZ,
       bossDivZ,
       doorBossToWork,
       doorBossToLounge,
@@ -3124,16 +3564,18 @@ export function buildOfficeEnvironment(
       baristaPickup,
       baristaTeasePoint,
       loungeGuests,
-      canteen,
+      cafeOrder,
+      cafeHandoff,
+      cafeSupplies,
       restroom,
       guardHome,
       sneakPoint,
-      workAisleZ: minZ + 7.2,
+      workAisleZ: minZ + 6.45,
       workLeftAisleX: workDivX + 1.25,
       loungeAisleX,
       desks,
       deskStacks,
-      deskScreenMaterials,
+      deskDevices,
       beds,
       plants,
       windows,

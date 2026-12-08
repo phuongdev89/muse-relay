@@ -32,6 +32,7 @@ import {
   ChevronRightIcon,
   CopyIcon,
   DownloadIcon,
+  EyeIcon,
   FileTextIcon,
   LinkIcon,
   PlayIcon,
@@ -443,6 +444,13 @@ function rememberDims(path: string, d: { w: number; h: number }): void {
 function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
   const { lang, t } = useLang();
   const kind = resourceKind(path);
+  const previewKind = previewKindOf(path);
+  const isDocPreviewable =
+    previewKind === "md" ||
+    previewKind === "text" ||
+    previewKind === "json" ||
+    previewKind === "pdf" ||
+    previewKind === "binary";
   const [temp, setTemp] = useState<ResourceTempLinkResult | null>(null);
   const [thumbUrl, setThumbUrl] = useState<string | null | undefined>(undefined);
   const [fullReady, setFullReady] = useState(false);
@@ -582,15 +590,48 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
         <audio className="res-media-audio" controls preload="metadata" src={link} />
       )}
 
-      <div className="res-card-info">
-        <span className="res-name" title={name}>{name}</span>
-        <span className="res-kind">
-          {resourceLabel(path, lang)}
-          {temp?.size != null ? ` · ${fmtFileSize(temp.size, lang)}` : ""}
-        </span>
-      </div>
+      {isDocPreviewable ? (
+        <button
+          type="button"
+          className="res-card-info res-card-preview-trigger"
+          onClick={onOpen}
+          title={t("res.previewModalTitle", { name })}
+          aria-label={t("res.previewModalTitle", { name })}
+        >
+          <span className="res-doc-badge" aria-hidden="true">
+            <ResourceKindIcon path={path} size={16} />
+          </span>
+          <span className="res-card-info-meta">
+            <span className="res-name" title={name}>{name}</span>
+            <span className="res-kind">
+              {resourceLabel(path, lang)}
+              {temp?.size != null ? ` · ${fmtFileSize(temp.size, lang)}` : ""}
+            </span>
+          </span>
+        </button>
+      ) : (
+        <div className="res-card-info">
+          <span className="res-name" title={name}>{name}</span>
+          <span className="res-kind">
+            {resourceLabel(path, lang)}
+            {temp?.size != null ? ` · ${fmtFileSize(temp.size, lang)}` : ""}
+          </span>
+        </div>
+      )}
 
       <div className="res-actions">
+        {isDocPreviewable && (
+          <button
+            type="button"
+            className="btn-quiet res-action-pill res-preview-btn"
+            title={t("res.previewModalTitle", { name })}
+            aria-label={`${t("res.openPreview")} ${name}`}
+            onClick={onOpen}
+          >
+            <EyeIcon size={13} />
+            <span>{t("res.openPreview")}</span>
+          </button>
+        )}
         <button
           type="button"
           className="btn-quiet res-action-pill"
@@ -962,6 +1003,23 @@ export function ResourceGallery({
       </div>
     </div>
   );
+}
+
+const GW_PATH_RE = /gw:\/\/[^\s<>"')\]}`/]+\/[^\s<>"')\]}`]+/gi;
+
+/** Extracts deduplicated `gw://<id>/<filename>` paths embedded directly in message text. */
+export function extractGatewayPathsFromText(text: string): string[] {
+  if (!text || !text.includes("gw://")) return [];
+  const matches = text.match(GW_PATH_RE) ?? [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, "");
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
 }
 
 export function ResourceCards({ paths }: { paths: string[] }) {

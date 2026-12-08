@@ -275,3 +275,215 @@ export function getPreviousFrameNodePreview(
     isApproved: Boolean(selected),
   };
 }
+
+export type MediaOrientation = "landscape" | "portrait" | "square";
+
+export interface MediaDimensions {
+  width: number;
+  height: number;
+}
+
+export interface PreviewStageLayout {
+  width: number;
+  height: number;
+  orientation: MediaOrientation;
+  aspectW: number;
+  aspectH: number;
+  sideBySideObjective: boolean;
+  arrowMode: "outside" | "overlay";
+  dialogWidth: number | null;
+}
+
+const DEFAULT_FALLBACK_DIMS: MediaDimensions = { width: 16, height: 9 };
+
+function isValidDimensions(dims: MediaDimensions | null | undefined): dims is MediaDimensions {
+  return Boolean(
+    dims &&
+      Number.isFinite(dims.width) &&
+      Number.isFinite(dims.height) &&
+      dims.width > 0 &&
+      dims.height > 0,
+  );
+}
+
+/** Classifies natural media dimensions as landscape, portrait, or square. */
+export function detectMediaOrientation(dims: MediaDimensions | null | undefined): MediaOrientation {
+  if (!isValidDimensions(dims)) return "landscape";
+  const ratio = dims.width / dims.height;
+  if (ratio >= 0.92 && ratio <= 1.08) return "square";
+  return ratio > 1.08 ? "landscape" : "portrait";
+}
+
+/** Parses aspect strings such as "9:16", "16:9", "1:1", or "4:5" into dimensions. */
+export function parseAspectRatioDimensions(aspectRatio: string | null | undefined): MediaDimensions | null {
+  if (!aspectRatio) return null;
+  const match = /^\s*(\d+(?:\.\d+)?)\s*[:/x]\s*(\d+(?:\.\d+)?)\s*$/i.exec(aspectRatio);
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  return isValidDimensions({ width, height }) ? { width, height } : null;
+}
+
+/**
+ * Computes exact aspect-matched media frame dimensions and dialog width for the
+ * CinemaFlow preview dialog across desktop and mobile viewports.
+ */
+export function computePreviewStageFrame(opts: {
+  naturalDims: MediaDimensions | null | undefined;
+  fallbackAspectRatio?: string | null;
+  viewportWidth: number;
+  viewportHeight: number;
+  hasObjective: boolean;
+  hasPrevNodeOpen: boolean;
+  hasSideArrows?: boolean;
+  navItemCount?: number;
+}): PreviewStageLayout {
+  const vw = Math.max(320, Math.round(opts.viewportWidth || 1280));
+  const vh = Math.max(460, Math.round(opts.viewportHeight || 800));
+  const isDesktop = vw >= 860;
+
+  const dims = isValidDimensions(opts.naturalDims)
+    ? opts.naturalDims
+    : (parseAspectRatioDimensions(opts.fallbackAspectRatio) ?? DEFAULT_FALLBACK_DIMS);
+  const ratio = dims.width / dims.height;
+  const orientation = detectMediaOrientation(dims);
+
+  const hasArrows = Boolean(opts.hasSideArrows);
+  const arrowMode: "outside" | "overlay" =
+    isDesktop || orientation !== "landscape" ? "outside" : "overlay";
+  const arrowGutter = hasArrows && arrowMode === "outside" ? (isDesktop ? 76 : 68) : 0;
+
+  const navCount = Math.max(0, opts.navItemCount ?? 0);
+  const itemsPerRow = isDesktop ? 8 : 4;
+  const estimatedNavRows = navCount >= 2 ? Math.max(1, Math.ceil(navCount / itemsPerRow)) : 0;
+  const navExtraHeight = Math.max(0, estimatedNavRows - 1) * (isDesktop ? 32 : 28);
+
+  const dialogPadX = isDesktop ? 28 : 20;
+  const prevPaneW =
+    isDesktop && opts.hasPrevNodeOpen
+      ? Math.round(Math.min(260, Math.max(190, vw * 0.19)))
+      : 0;
+  const prevGap = prevPaneW > 0 ? 12 : 0;
+
+  // Desktop portrait & square place Objective beside the image to avoid tall vertical stacking.
+  let sideBySideObjective =
+    isDesktop && opts.hasObjective && (orientation === "portrait" || orientation === "square");
+  let objColW = sideBySideObjective
+    ? Math.round(
+        prevPaneW > 0
+          ? Math.min(350, Math.max(250, vw * 0.24))
+          : Math.min(400, Math.max(290, vw * 0.27)),
+      )
+    : 0;
+  let objGap = sideBySideObjective ? 12 : 0;
+
+  const maxDesktopDialogW = Math.round(Math.min(vw * 0.94, 1180));
+  if (
+    sideBySideObjective &&
+    maxDesktopDialogW - dialogPadX - prevPaneW - prevGap - arrowGutter - objGap - objColW < 220
+  ) {
+    sideBySideObjective = false;
+    objColW = 0;
+    objGap = 0;
+  }
+
+  let maxStageW: number;
+  let maxStageH: number;
+  if (isDesktop) {
+    const horizontalUsed = dialogPadX + prevPaneW + prevGap + arrowGutter + objGap + objColW;
+    const rawAvailW = maxDesktopDialogW - horizontalUsed;
+    maxStageW =
+      orientation === "landscape" && !opts.hasPrevNodeOpen
+        ? Math.min(rawAvailW, 780)
+        : rawAvailW;
+    maxStageW = Math.max(200, maxStageW);
+
+    if (sideBySideObjective) {
+      const capH = orientation === "square" ? 480 : 560;
+      maxStageH = Math.max(220, Math.min(vh * 0.64, vh - 220 - navExtraHeight, capH));
+    } else {
+      const reservedVertical = (opts.hasObjective ? 320 : 210) + navExtraHeight;
+      maxStageH = Math.max(190, Math.min(vh * 0.56, vh - reservedVertical));
+    }
+  } else {
+    const mobileDialogW = Math.min(vw - 16, 720);
+    maxStageW = Math.max(160, mobileDialogW - dialogPadX - arrowGutter);
+    if (orientation === "portrait") {
+      maxStageH = Math.max(175, Math.min(vh * 0.36, 300) - Math.min(36, navExtraHeight * 0.4));
+    } else if (orientation === "square") {
+      maxStageH = Math.max(175, Math.min(vh * 0.37, 300));
+    } else {
+      maxStageH = Math.max(150, Math.min(vh * 0.34, 280));
+    }
+  }
+
+  let width = maxStageW;
+  let height = width / ratio;
+  if (height > maxStageH) {
+    height = maxStageH;
+    width = height * ratio;
+  }
+  if (width > maxStageW) {
+    width = maxStageW;
+    height = width / ratio;
+  }
+
+  const fittedW = Math.max(1, Math.round(width));
+  const fittedH = Math.max(1, Math.round(height));
+
+  let dialogWidth: number | null = null;
+  if (isDesktop) {
+    const stageTotalW = fittedW + arrowGutter;
+    const contentW = sideBySideObjective
+      ? prevPaneW + prevGap + stageTotalW + objGap + objColW
+      : Math.max(opts.hasObjective ? 460 : 380, prevPaneW + prevGap + stageTotalW);
+    dialogWidth = Math.min(maxDesktopDialogW, Math.max(380, dialogPadX + contentW));
+  }
+
+  return {
+    width: fittedW,
+    height: fittedH,
+    orientation,
+    aspectW: dims.width,
+    aspectH: dims.height,
+    sideBySideObjective,
+    arrowMode,
+    dialogWidth,
+  };
+}
+
+/**
+ * Computes candidate progress counts (`ready / total`) so deleting received
+ * candidates while agents are still submitting preserves the true pending count.
+ */
+export function computeNodeCandidateProgress(opts: {
+  readyCount: number;
+  expectedTotal: number;
+  completedCount?: number;
+}): { ready: number; total: number; pending: number } {
+  const ready = Math.max(0, Math.floor(opts.readyCount));
+  const expected = Math.max(1, Math.floor(opts.expectedTotal));
+  const completed =
+    opts.completedCount !== undefined && Number.isFinite(opts.completedCount)
+      ? Math.max(0, Math.floor(opts.completedCount))
+      : ready;
+  const pending = Math.max(0, expected - completed);
+  const total = Math.max(ready, ready + pending);
+  return { ready, total, pending };
+}
+
+/** Filters out candidates explicitly deleted by the user (by id or file_path). */
+export function filterDeletedMediaRefs(
+  items: CinemaFlowMediaRef[],
+  deletedIds?: ReadonlySet<string>,
+  deletedPaths?: ReadonlySet<string>,
+): CinemaFlowMediaRef[] {
+  if ((!deletedIds || deletedIds.size === 0) && (!deletedPaths || deletedPaths.size === 0)) {
+    return items;
+  }
+  return items.filter(
+    (item) =>
+      (!deletedIds || !deletedIds.has(item.id)) &&
+      (!deletedPaths || !item.file_path || !deletedPaths.has(item.file_path)),
+  );
+}

@@ -31,6 +31,7 @@ import { OpenAIAgentModal } from "../modals/OpenAIAgentModal";
 import { AgentsAdminView } from "./AgentsAdminView";
 import { ApiDocsTab } from "./ApiDocsView";
 import { ApiLogsTab } from "./ApiLogsView";
+import { KocAdminView } from "./KocAdminView";
 import { MigrationsView } from "./MigrationsView";
 import { UsersAdminView } from "./UsersAdminView";
 
@@ -39,6 +40,7 @@ import { UsersAdminView } from "./UsersAdminView";
  * Agents gets a dynamic sub (fleet counts), the rest a static one. */
 const TAB_HEAD: Record<ConsoleTab, { titleKey: I18nKey; subKey: I18nKey }> = {
   agents: { titleKey: "mc.tabAgents", subKey: "agents.sub" },
+  kocs: { titleKey: "mc.tabKocs", subKey: "kocs.sub" },
   migrations: { titleKey: "mc.tabMigrations", subKey: "mc.tabMigrationsSub" },
   keys: { titleKey: "mc.tabKeys", subKey: "keys.sub" },
   docs: { titleKey: "mc.tabDocs", subKey: "docs.sub" },
@@ -83,6 +85,8 @@ export function ConsoleView(props: {
   const [oaiCreateOpen, setOaiCreateOpen] = useState(false);
   const [keysCreateOpen, setKeysCreateOpen] = useState(false);
   const [keysRefreshTick, setKeysRefreshTick] = useState(0);
+  const [kocCreateOpen, setKocCreateOpen] = useState(false);
+  const [kocRefreshTick, setKocRefreshTick] = useState(0);
   const head = TAB_HEAD[tab];
 
   return (
@@ -125,6 +129,27 @@ export function ConsoleView(props: {
                 type="button"
                 className="btn-ghost"
                 onClick={props.onRefresh}
+                title={t("common.refresh")}
+                aria-label={t("common.refresh")}
+              >
+                <RefreshIcon size={14} />
+                <span className="hide-xs">{t("common.refresh")}</span>
+              </button>
+            </>
+          ) : tab === "kocs" ? (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setKocCreateOpen(true)}
+              >
+                <PlusIcon size={14} />
+                <span>{t("kocs.addBtn")}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setKocRefreshTick((n) => n + 1)}
                 title={t("common.refresh")}
                 aria-label={t("common.refresh")}
               >
@@ -199,6 +224,15 @@ export function ConsoleView(props: {
       {tab === "agents" && (
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabAgents")}>
           <AgentsAdminView {...restProps} onAddOpenAI={() => setOaiCreateOpen(true)} />
+        </div>
+      )}
+      {tab === "kocs" && (
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabKocs")}>
+          <KocAdminView
+            createOpen={kocCreateOpen}
+            onCloseCreate={() => setKocCreateOpen(false)}
+            refreshTick={kocRefreshTick}
+          />
         </div>
       )}
       {tab === "migrations" && (

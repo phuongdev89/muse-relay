@@ -24,9 +24,11 @@ const { requireOwnerAuth } = await import("../server/src/auth.js");
 const { db } = await import("../server/src/db.js");
 const { relayEvents } = await import("../server/src/events.js");
 const {
+  buildCinemaManagerGroupRules,
   cancelProjectWaiters,
   configureCinemaManager,
   cinemaManagerInfo,
+  handleCinemaOwnerChat,
   isNonGmailEmail,
   mountCinemaManagers,
   parseTokenMagnitude,
@@ -2741,6 +2743,11 @@ try {
       studioSbSys.includes("Use low-angle framing for hero teapot shots."),
     "storyboard prepends merged rules.md",
   );
+  assert.ok(
+    studioSbSys.includes("this production project") &&
+      studioSbSys.includes('"CinemaFlow" in group chat or production prompts'),
+    "system_prompt.md replaces CinemaFlow project wording and bans CinemaFlow mentions",
+  );
 
   // Start CinemaManager on studioProjId: Muse job prompts stay topology-clean, and QA ask() receives Studio Workspace prefix + logs history.jsonl.
   db.prepare("UPDATE relay_messages SET status = 'failed' WHERE status IN ('pending', 'processing')").run();
@@ -3873,6 +3880,258 @@ try {
     } finally {
       customQaResponder = prevQaResponder;
     }
+  }
+
+  // 14. Text triggers removed from handleCinemaOwnerChat; direct manager & message_id approve APIs work;
+  //     conversation manager metadata exposed; CinemaFlow banned in group chat and prompts.
+  {
+    const btnProjId = randomUUID();
+    const btnIso = new Date().toISOString();
+    const btnHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` };
+    db.prepare(
+      `INSERT INTO relay_tool_projects
+       (id, owner_id, tool_id, name, openai_agent_id, muse_recipients_json, state_json, created_at, updated_at)
+       VALUES (?, ?, 'cinemaflow', 'Button Control Project', ?, ?, ?, ?, ?)`,
+    ).run(
+      btnProjId,
+      owner,
+      openaiAgentId,
+      JSON.stringify([recipients[0]]),
+      JSON.stringify({
+        storyboard: { topic: "No Text Triggers" },
+        scenes: [makeScene(1)],
+        aspectRatio: "9:16",
+      }),
+      btnIso,
+      btnIso,
+    );
+    configureCinemaManager(btnProjId, owner, true);
+    const btnMgrBefore = cinemaManagerInfo(btnProjId)!;
+    assert.equal(btnMgrBefore.status, "idle");
+
+    // Conversation metadata includes production_manager_enabled and production_manager_status
+    const convListRes1 = await fetch(`${apiBaseUrl}/api/conversations`, { headers: btnHeaders });
+    assert.equal(convListRes1.status, 200);
+    const convList1 = ((await convListRes1.json()) as { data: Array<Record<string, unknown>> }).data;
+    const btnConv1 = convList1.find((c) => c.id === btnMgrBefore.conversation_id);
+    assert.ok(btnConv1, "companion conversation must be returned by GET /api/conversations");
+    assert.equal(btnConv1.production_manager_enabled, true);
+    assert.equal(btnConv1.production_manager_status, "idle");
+
+    // Text messages containing "start", "tiếp tục", "bắt đầu" do NOT start manager
+    for (const startText of ["start", "tiếp tục sản xuất", "bắt đầu làm thôi"]) {
+      await handleCinemaOwnerChat({
+        projectId: btnProjId,
+        ownerId: owner,
+        conversationId: btnMgrBefore.conversation_id,
+        groupId: btnMgrBefore.group_id,
+        prompt: startText,
+      });
+      assert.equal(
+        cinemaManagerInfo(btnProjId)!.status,
+        "idle",
+        `handleCinemaOwnerChat("${startText}") must NOT start production`,
+      );
+      const submitStartRes = await fetch(`${apiBaseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: btnHeaders,
+        body: JSON.stringify({
+          group_id: btnMgrBefore.group_id,
+          action: "chat",
+          params: { prompt: startText },
+        }),
+      });
+      assert.equal(submitStartRes.status, 201);
+      assert.equal(cinemaManagerInfo(btnProjId)!.status, "idle");
+    }
+
+    // Direct API POST /manager { action: "start" } DOES start production
+    const apiStartRes = await fetch(`${apiBaseUrl}/api/tools/projects/${btnProjId}/manager`, {
+      method: "POST",
+      headers: btnHeaders,
+      body: JSON.stringify({ action: "start" }),
+    });
+    assert.equal(apiStartRes.status, 200);
+    assert.equal(cinemaManagerInfo(btnProjId)!.status, "running");
+
+    const convListRes2 = await fetch(`${apiBaseUrl}/api/conversations`, { headers: btnHeaders });
+    const btnConv2 = (((await convListRes2.json()) as { data: Array<Record<string, unknown>> }).data).find(
+      (c) => c.id === btnMgrBefore.conversation_id,
+    );
+    assert.equal(btnConv2?.production_manager_status, "running");
+
+    // Text messages containing "stop", "pause", "dừng" do NOT stop manager
+    for (const stopText of ["stop", "pause", "dừng lại nhé"]) {
+      await handleCinemaOwnerChat({
+        projectId: btnProjId,
+        ownerId: owner,
+        conversationId: btnMgrBefore.conversation_id,
+        groupId: btnMgrBefore.group_id,
+        prompt: stopText,
+      });
+      assert.equal(
+        cinemaManagerInfo(btnProjId)!.status,
+        "running",
+        `handleCinemaOwnerChat("${stopText}") must NOT stop production`,
+      );
+      await fetch(`${apiBaseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: btnHeaders,
+        body: JSON.stringify({
+          group_id: btnMgrBefore.group_id,
+          action: "chat",
+          params: { prompt: stopText },
+        }),
+      });
+      assert.equal(cinemaManagerInfo(btnProjId)!.status, "running");
+    }
+
+    // Direct API POST /manager { action: "stop" } DOES stop production
+    const apiStopRes = await fetch(`${apiBaseUrl}/api/tools/projects/${btnProjId}/manager`, {
+      method: "POST",
+      headers: btnHeaders,
+      body: JSON.stringify({ action: "stop" }),
+    });
+    assert.equal(apiStopRes.status, 200);
+    assert.equal(cinemaManagerInfo(btnProjId)!.status, "paused");
+
+    const convListRes3 = await fetch(`${apiBaseUrl}/api/conversations`, { headers: btnHeaders });
+    const btnConv3 = (((await convListRes3.json()) as { data: Array<Record<string, unknown>> }).data).find(
+      (c) => c.id === btnMgrBefore.conversation_id,
+    );
+    assert.equal(btnConv3?.production_manager_status, "paused");
+
+    // Text messages containing "duyệt" / "approve" with reply_to.message_id do NOT approve resource
+    const qaCand = {
+      id: randomUUID(),
+      filePath: `gw://${randomUUID()}/qa-btn.png`,
+      recipient: recipients[0],
+      museName: "Fixture",
+      createdAt: new Date().toISOString(),
+      approved: false,
+      score: 55,
+      reason: "Needs review",
+    };
+    db.prepare("UPDATE relay_cinema_managers SET progress_json = ? WHERE project_id = ?").run(
+      JSON.stringify({
+        jobs: {},
+        pendingQa: {},
+        nodes: { "0:startFrame": { attempts: 0, candidates: [qaCand] } },
+      }),
+      btnProjId,
+    );
+    const qaBubbleId = randomUUID();
+    db.prepare(
+      `INSERT INTO relay_openai_messages
+       (id, conversation_id, owner_id, role, agent_name, content, file_paths)
+       VALUES (?, ?, ?, 'agent', 'Fixture', 'QA S01 (startFrame): cần duyệt', ?)`,
+    ).run(qaBubbleId, btnMgrBefore.conversation_id, owner, JSON.stringify([qaCand.filePath]));
+
+    for (const approveText of ["duyệt", "approve"]) {
+      await handleCinemaOwnerChat({
+        projectId: btnProjId,
+        ownerId: owner,
+        conversationId: btnMgrBefore.conversation_id,
+        groupId: btnMgrBefore.group_id,
+        prompt: approveText,
+        replyTo: { message_id: qaBubbleId },
+      });
+      const stateAfterChat = JSON.parse(
+        (db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(btnProjId) as { state_json: string })
+          .state_json,
+      );
+      assert.equal(
+        stateAfterChat.scenes[0].startFrame.selected ?? null,
+        null,
+        `handleCinemaOwnerChat("${approveText}") must NOT approve resource`,
+      );
+      await fetch(`${apiBaseUrl}/api/messages/submit`, {
+        method: "POST",
+        headers: btnHeaders,
+        body: JSON.stringify({
+          group_id: btnMgrBefore.group_id,
+          action: "chat",
+          params: { prompt: approveText, reply_to: { message_id: qaBubbleId } },
+        }),
+      });
+      const stateAfterSubmit = JSON.parse(
+        (db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(btnProjId) as { state_json: string })
+          .state_json,
+      );
+      assert.equal(
+        stateAfterSubmit.scenes[0].startFrame.selected ?? null,
+        null,
+        `chat submit("${approveText}") without owner_approve must NOT approve resource`,
+      );
+    }
+
+    // Direct API POST /manager/approve with { message_id } DOES approve the QA bubble!
+    const badMsgApprove = await fetch(`${apiBaseUrl}/api/tools/projects/${btnProjId}/manager/approve`, {
+      method: "POST",
+      headers: btnHeaders,
+      body: JSON.stringify({ message_id: "" }),
+    });
+    assert.equal(badMsgApprove.status, 400);
+
+    const apiMsgApprove = await fetch(`${apiBaseUrl}/api/tools/projects/${btnProjId}/manager/approve`, {
+      method: "POST",
+      headers: btnHeaders,
+      body: JSON.stringify({ message_id: qaBubbleId }),
+    });
+    assert.equal(apiMsgApprove.status, 200, await apiMsgApprove.clone().text());
+    assert.deepEqual(await apiMsgApprove.json(), { ok: true });
+    const stateAfterApiApprove = JSON.parse(
+      (db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(btnProjId) as { state_json: string })
+        .state_json,
+    );
+    assert.equal(stateAfterApiApprove.scenes[0].startFrame.selected.file_path, qaCand.filePath);
+    await fetch(`${apiBaseUrl}/api/tools/projects/${btnProjId}/manager`, {
+      method: "POST",
+      headers: btnHeaders,
+      body: JSON.stringify({ action: "stop" }),
+    });
+    await waitForIdleCinemaManagersForTest(btnProjId);
+
+    // CinemaFlow ban in group rules, workspace system prompt, and group endpoints
+    const prodRules = buildCinemaManagerGroupRules({
+      projectName: "CinemaFlow",
+      projectDescription: "Desc",
+      groupName: "Phòng sản xuất test",
+      museMembers: [{ muse_recipient: recipients[0]!, name: "Agent0" }],
+      openaiAgentName: "Director",
+    });
+    assert.equal(/cinemaflow/i.test(prodRules.replace(/CẤM nhắc từ "CinemaFlow"[^\n]*/g, "")), false);
+    assert.ok(prodRules.includes('CẤM nhắc từ "CinemaFlow"'));
+
+    const cfBanSubmit = await fetch(`${apiBaseUrl}/api/messages/submit`, {
+      method: "POST",
+      headers: btnHeaders,
+      body: JSON.stringify({
+        group_id: btnMgrBefore.group_id,
+        action: "chat",
+        params: { prompt: "Test CinemaFlow mention" },
+      }),
+    });
+    assert.equal(cfBanSubmit.status, 400);
+    assert.equal(((await cfBanSubmit.json()) as { error: string }).error, "cinemaflow_forbidden_in_group");
+
+    const cfBanOaiPost = await fetch(
+      `${apiBaseUrl}/api/conversations/${btnMgrBefore.conversation_id}/openai-messages`,
+      {
+        method: "POST",
+        headers: btnHeaders,
+        body: JSON.stringify({
+          role: "agent",
+          agent_ref: openaiAgentId,
+          agent_name: "Director",
+          content: "CinemaFlow production reply",
+          status: "done",
+        }),
+      },
+    );
+    assert.equal(cfBanOaiPost.status, 400);
+    assert.equal(((await cfBanOaiPost.json()) as { error: string }).error, "cinemaflow_forbidden_in_group");
+    console.log("PASS no chat text triggers for start/stop/approve, direct message_id approve, conversation manager metadata, and CinemaFlow ban");
   }
 
   console.log(

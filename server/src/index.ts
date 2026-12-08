@@ -21,6 +21,7 @@ import {
 } from "./resources.js";
 import { env } from "./env.js";
 import { mountFiles } from "./files.js";
+import { mountKocs } from "./kocLibrary.js";
 import { mountGateway } from "./gateway.js";
 import { handleOpenAIChat, handleOpenAITest } from "./openai.js";
 import { mountOwnerApi } from "./ownerApi.js";
@@ -120,6 +121,7 @@ mountOwnerApi(app);
 mountImageJobs(app);
 mountProductionVerbose(app);
 mountFiles(app);
+mountKocs(app);
 
 // API key management (/api/keys, /api/usage/*) and the OpenAI-compatible /v1
 // gateway — both must be mounted before the /api 404 catch-all below and

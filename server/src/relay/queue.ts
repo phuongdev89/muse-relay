@@ -19,14 +19,19 @@ import {
   verifyMessageSignature,
 } from "./crypto.js";
 import {
+  CINEMAFLOW_BAN_RE,
   GROUP_TURN_LIMIT,
   buildGroupContext,
   buildGroupRules,
   fanoutGroupMessage,
+  loadGroupRoster,
   parseMentionTargets,
   truncateUtterance,
+  validateStructuredGroupPayload,
+  type GroupFanoutTarget,
   type GroupMemberLike,
 } from "./groups.js";
+import { findCinemaProjectByGroup } from "../studioWorkspace.js";
 import {
   markSatisfiedPatchReconciled,
   reconcileSatisfiedPendingPatchesForMuse,
@@ -900,7 +905,7 @@ export async function submitResult(
             const referenceFilePaths: string[] = [];
             const rawPaths = result.output["file_paths"];
             if (
-              museTargets.length === 1 &&
+              targets.length === 1 &&
               Array.isArray(rawPaths) &&
               rawPaths.length > 0
             ) {
@@ -971,6 +976,7 @@ export async function submitRelayMessage(
     group_id?: unknown;
     owner_name?: unknown;
     speaker?: unknown;
+    structured_messages?: unknown;
     reference_file_paths_by_recipient?: unknown;
   };
 
@@ -1018,7 +1024,14 @@ export async function submitRelayMessage(
         ownerName = reqBody.owner_name.trim();
       }
 
-      let speaker: { ref: string; name: string; turn: number } | null = null;
+      let speaker: {
+        ref: string;
+        name: string;
+        turn: number;
+        convId: string;
+        pendingMessageId?: string;
+        dispatchKey?: string;
+      } | null = null;
       if (reqBody.speaker !== undefined) {
         const raw = reqBody.speaker;
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -1039,11 +1052,34 @@ export async function submitRelayMessage(
           };
         }
 
+        let dispatchKey: string | undefined;
+        if (rec["dispatch_key"] !== undefined && rec["dispatch_key"] !== null) {
+          if (
+            typeof rec["dispatch_key"] !== "string" ||
+            rec["dispatch_key"].trim().length < 1 ||
+            rec["dispatch_key"].trim().length > 128
+          ) {
+            return {
+              status: 400,
+              body: {
+                error: "speaker.dispatch_key must be a string of 1-128 characters",
+              },
+            };
+          }
+          dispatchKey = rec["dispatch_key"].trim();
+        }
+
         const rawPendingId = rec["pending_message_id"];
         let pendingRow: {
           id: string;
+          role: string;
+          agent_ref: string | null;
+          status: string;
           turn: number | null;
           conversation_id: string;
+          execution_kind: string;
+          image_job_id: string | null;
+          fanout_dispatched_at: string | null;
         } | null = null;
         if (rawPendingId !== undefined && rawPendingId !== null) {
           const pendingId =
@@ -1058,15 +1094,36 @@ export async function submitRelayMessage(
           }
           const data = db
             .prepare(
-              `SELECT id, turn, conversation_id
+              `SELECT id, role, agent_ref, status, turn, conversation_id, execution_kind, image_job_id, fanout_dispatched_at
                FROM relay_openai_messages
-               WHERE id = ? AND owner_id = ? AND status = 'pending'`,
+               WHERE id = ? AND owner_id = ?`,
             )
             .get(pendingId, ownerId) as
-            | { id: string; turn: number | null; conversation_id: string }
+            | {
+                id: string;
+                role: string;
+                agent_ref: string | null;
+                status: string;
+                turn: number | null;
+                conversation_id: string;
+                execution_kind: string;
+                image_job_id: string | null;
+                fanout_dispatched_at: string | null;
+              }
             | undefined;
-          if (!data) {
+          if (
+            !data ||
+            data.role !== "agent" ||
+            data.execution_kind !== "chat" ||
+            data.image_job_id !== null ||
+            (data.status !== "pending" && data.status !== "done") ||
+            (data.agent_ref !== null &&
+              data.agent_ref.toLowerCase() !== ref.toLowerCase())
+          ) {
             return { status: 403, body: { error: "speaker_not_allowed" } };
+          }
+          if (data.fanout_dispatched_at !== null) {
+            return { status: 409, body: { error: "duplicate_fanout" } };
           }
           pendingRow = data;
         }
@@ -1149,10 +1206,54 @@ export async function submitRelayMessage(
             pendingRow.turn >= 1
               ? pendingRow.turn
               : 1,
+          convId: String(convRow.id),
+          ...(pendingRow !== null ? { pendingMessageId: pendingRow.id } : {}),
+          ...(dispatchKey !== undefined ? { dispatchKey } : {}),
         };
       }
 
-      const validated = validateParams("chat", reqBody.params);
+      const cinemaProj = findCinemaProjectByGroup(groupId, ownerId);
+      const isNonCanvasOpenAISpeaker = Boolean(speaker && !cinemaProj);
+      const fullRoster = loadGroupRoster({
+        groupId,
+        ownerId,
+        ...(speaker?.convId ? { conversationId: speaker.convId } : {}),
+      });
+
+      let structuredValidation: ReturnType<typeof validateStructuredGroupPayload> | null =
+        null;
+      let paramsInput = reqBody.params;
+      if (isNonCanvasOpenAISpeaker && reqBody.structured_messages !== undefined) {
+        if (
+          !reqBody.structured_messages ||
+          typeof reqBody.structured_messages !== "object" ||
+          Array.isArray(reqBody.structured_messages)
+        ) {
+          return { status: 400, body: { error: "invalid_structured_json" } };
+        }
+        structuredValidation = validateStructuredGroupPayload({
+          raw: reqBody.structured_messages,
+          roster: fullRoster,
+          selfId: speaker!.ref,
+          selfName: speaker!.name,
+          forbiddenOwnerNames: [ownerName, env.ownerDisplayName],
+        });
+        if (!structuredValidation.ok) {
+          return { status: 400, body: { error: structuredValidation.error } };
+        }
+        const rawParamsObj =
+          reqBody.params && typeof reqBody.params === "object" && !Array.isArray(reqBody.params)
+            ? (reqBody.params as Record<string, unknown>)
+            : null;
+        if (!rawParamsObj || rawParamsObj["prompt"] === undefined) {
+          paramsInput = {
+            ...(rawParamsObj ?? {}),
+            prompt: structuredValidation.combinedContent.slice(0, 4000),
+          };
+        }
+      }
+
+      const validated = validateParams("chat", paramsInput);
       const byRecipientMap = parseReferenceFilePathsByRecipient(
         reqBody.reference_file_paths_by_recipient,
       );
@@ -1177,14 +1278,29 @@ export async function submitRelayMessage(
         }
       }
       const rawUtterance = String(validated.params["prompt"]);
-      const members = db
-        .prepare(
-          `SELECT muse_recipient, name
-           FROM relay_group_members
-           WHERE group_id = ?`,
-        )
-        .all(groupId) as Array<{ muse_recipient: string; name: string }>;
-      if (members.length < 1) {
+      if (CINEMAFLOW_BAN_RE.test(rawUtterance)) {
+        return { status: 400, body: { error: "cinemaflow_forbidden_in_group" } };
+      }
+
+      if (
+        isNonCanvasOpenAISpeaker &&
+        structuredValidation === null &&
+        rawUtterance.trim().startsWith("{")
+      ) {
+        structuredValidation = validateStructuredGroupPayload({
+          raw: rawUtterance,
+          roster: fullRoster,
+          selfId: speaker!.ref,
+          selfName: speaker!.name,
+          forbiddenOwnerNames: [ownerName, env.ownerDisplayName],
+        });
+        if (!structuredValidation.ok) {
+          return { status: 400, body: { error: structuredValidation.error } };
+        }
+      }
+
+      const members = fullRoster.filter((m) => m.kind !== "openai");
+      if (fullRoster.length < 1) {
         return { status: 400, body: { error: "group_has_no_members" } };
       }
 
@@ -1233,19 +1349,40 @@ export async function submitRelayMessage(
         }
       }
 
-      const targets = parseMentionTargets(
-        rawUtterance,
-        members,
-        speaker ? speaker.ref : null,
-      );
-
       if (speaker) {
-        if (targets.length === 0 || speaker.turn >= GROUP_TURN_LIMIT) {
-          return {
-            status: 201,
-            body: { group_id: groupId, message_ids: [], status: "recorded" },
-          };
-        }
+        const dispatches: Array<{ target: GroupFanoutTarget; utterance: string }> =
+          structuredValidation && structuredValidation.ok
+            ? structuredValidation.messages
+                .filter(
+                  (
+                    item,
+                  ): item is {
+                    recipient: string;
+                    recipient_kind: "muse" | "openai";
+                    recipient_ref: string;
+                    content: string;
+                  } =>
+                    item.recipient !== null &&
+                    item.recipient_kind !== null &&
+                    item.recipient_ref !== null,
+                )
+                .map((item) => ({
+                  target: {
+                    kind: item.recipient_kind,
+                    recipient: item.recipient_ref,
+                    name: item.recipient,
+                  },
+                  utterance: truncateUtterance(item.content),
+                }))
+            : parseMentionTargets(rawUtterance, fullRoster, speaker.ref).map(
+                (target) => ({
+                  target,
+                  utterance: truncateUtterance(rawUtterance),
+                }),
+              );
+
+        const effectiveDispatches =
+          speaker.turn >= GROUP_TURN_LIMIT ? [] : dispatches;
         const fanout = fanoutGroupMessage({
           groupId,
           ownerId,
@@ -1253,18 +1390,38 @@ export async function submitRelayMessage(
           fromName: speaker.name,
           turn: speaker.turn + 1,
           utterance: truncateUtterance(rawUtterance),
-          targets,
+          targets: effectiveDispatches.map((d) => d.target),
+          dispatches: effectiveDispatches,
+          conversationId: speaker.convId,
+          ...(speaker.pendingMessageId
+            ? { consumePendingMessageId: speaker.pendingMessageId }
+            : {}),
+          ...(speaker.dispatchKey ? { dispatchKey: speaker.dispatchKey } : {}),
         });
+        if (fanout.duplicate) {
+          return { status: 409, body: { error: "duplicate_fanout" } };
+        }
+        if (effectiveDispatches.length === 0) {
+          return {
+            status: 201,
+            body: { group_id: groupId, message_ids: [], status: "recorded" },
+          };
+        }
         return {
           status: 201,
           body: {
             group_id: groupId,
             message_ids: fanout.messageIds,
+            ...(fanout.openaiMessageIds.length > 0
+              ? { openai_message_ids: fanout.openaiMessageIds }
+              : {}),
             status: "pending",
             expires_at: fanout.expiresAt,
           },
         };
       }
+
+      const targets = parseMentionTargets(rawUtterance, members, null);
 
       const replyTo = validated.params["reply_to"] as ReplyToMeta | undefined;
       const formattedUtterance = prependReplyQuote(rawUtterance, replyTo);

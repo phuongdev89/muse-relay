@@ -53,6 +53,8 @@ export interface ChibiActor {
   tag: HTMLDivElement;
   zzzEl: HTMLElement;
   bubbleEl: HTMLDivElement;
+  nameEl: HTMLDivElement;
+  fillEl?: HTMLDivElement;
   tx: number;
   ty: number;
   tz: number;
@@ -1817,7 +1819,7 @@ function makeMesh(
   const m = new THREE.Mesh(geo, mat);
   m.userData.sharedGeo = true;
   m.castShadow = castShadow;
-  m.receiveShadow = castShadow;
+  m.receiveShadow = false;
   return m;
 }
 
@@ -2257,17 +2259,19 @@ export function createChibi3D(
   zzzDiv.textContent = "Zzz";
   tag.appendChild(zzzDiv);
 
+  let fillDiv: HTMLDivElement | undefined;
   if (cfg.quota !== undefined) {
     const safeQuota = Number.isFinite(cfg.quota) ? Math.max(0, Math.min(100, cfg.quota)) : 0;
     const barDiv = document.createElement("div");
     barDiv.className = "office-3d-bar";
-    const fillDiv = document.createElement("div");
+    fillDiv = document.createElement("div");
     fillDiv.className = "office-3d-fill";
     fillDiv.style.width = `${safeQuota}%`;
     fillDiv.style.background =
       safeQuota > 60 ? "#22c55e" : safeQuota > 30 ? "#f59e0b" : "#ef4444";
     barDiv.appendChild(fillDiv);
     tag.appendChild(barDiv);
+    tag.dataset.quota = String(safeQuota);
   }
 
   const nameDiv = document.createElement("div");
@@ -2298,12 +2302,61 @@ export function createChibi3D(
     tag,
     zzzEl: zzzDiv,
     bubbleEl: bubbleDiv,
+    nameEl: nameDiv,
+    fillEl: fillDiv,
     tx: cfg.x,
     ty: 0,
     tz: cfg.z,
     tRot: cfg.rot || 0,
     state: cfg.state || "idle",
   };
+}
+
+const bubbleOverflowCache = new Map<string, number>();
+const pendingBubbleMeasurements = new Set<HTMLElement>();
+let bubbleMeasureRafId = 0;
+
+function applyBubbleOverflow(
+  bubble: HTMLElement,
+  kind: string | null | undefined,
+  overflow: number,
+): void {
+  const isScrolling = overflow > 2;
+  const className = `office-3d-bubble${kind ? ` kind-${kind}` : ""}${isScrolling ? " is-scrolling" : ""}`;
+  if (bubble.className !== className) bubble.className = className;
+  if (isScrolling) {
+    bubble.style.setProperty("--bubble-shift", `-${overflow}px`);
+    bubble.style.setProperty("--bubble-duration", `${Math.max(4, overflow / 32 + 2)}s`);
+  } else {
+    bubble.style.removeProperty("--bubble-shift");
+    bubble.style.removeProperty("--bubble-duration");
+  }
+}
+
+function flushBubbleMeasurements(): void {
+  bubbleMeasureRafId = 0;
+  if (pendingBubbleMeasurements.size === 0) return;
+
+  // Read phase: measure all queued bubbles together before any DOM writes
+  const measured: Array<{ bubble: HTMLElement; text: string; overflow: number }> = [];
+  pendingBubbleMeasurements.forEach((bubble) => {
+    if (!bubble.isConnected || bubble.style.display === "none") return;
+    const inner = bubble.firstElementChild as HTMLElement | null;
+    const text = bubble.dataset.text;
+    if (!inner || !text) return;
+    const overflow = Math.max(0, inner.scrollWidth - (bubble.clientWidth - 16));
+    measured.push({ bubble, text, overflow });
+  });
+  pendingBubbleMeasurements.clear();
+
+  // Write phase: apply classes & CSS variables after all layout reads
+  for (let i = 0; i < measured.length; i++) {
+    const item = measured[i]!;
+    if (bubbleOverflowCache.size >= 500) bubbleOverflowCache.clear();
+    bubbleOverflowCache.set(item.text, item.overflow);
+    if (item.bubble.dataset.text !== item.text || item.bubble.style.display === "none") continue;
+    applyBubbleOverflow(item.bubble, item.bubble.dataset.kind || null, item.overflow);
+  }
 }
 
 export function setActorBubble(
@@ -2317,16 +2370,22 @@ export function setActorBubble(
     else if (/safety/i.test(clean)) clean = "safety: bị chặn nội dung rồi";
     else if (/timeout|timed[_ -]?out/i.test(clean)) clean = "timeout: máy đơ rồi";
   }
-  actor.tag.classList.toggle("has-bubble", Boolean(clean));
+  const hasBubble = Boolean(clean);
+  if (actor.tag.classList.contains("has-bubble") !== hasBubble) {
+    actor.tag.classList.toggle("has-bubble", hasBubble);
+  }
+  const bubble = actor.bubbleEl;
   if (!clean) {
-    actor.bubbleEl.style.display = "none";
-    actor.bubbleEl.textContent = "";
-    actor.bubbleEl.className = "office-3d-bubble";
-    delete actor.bubbleEl.dataset.text;
+    pendingBubbleMeasurements.delete(bubble);
+    if (bubble.style.display !== "none") bubble.style.display = "none";
+    if (bubble.textContent) bubble.textContent = "";
+    if (bubble.className !== "office-3d-bubble") bubble.className = "office-3d-bubble";
+    delete bubble.dataset.text;
+    delete bubble.dataset.kind;
     return;
   }
-  actor.bubbleEl.style.display = "block";
-  const bubble = actor.bubbleEl;
+  if (bubble.style.display !== "block") bubble.style.display = "block";
+  bubble.dataset.kind = kind ?? "";
   if (bubble.dataset.text !== clean) {
     bubble.dataset.text = clean;
     bubble.title = clean;
@@ -2336,10 +2395,18 @@ export function setActorBubble(
     inner.textContent = clean;
     bubble.replaceChildren(inner);
   }
-  const inner = bubble.firstElementChild as HTMLElement;
-  const overflow = Math.max(0, inner.scrollWidth - (bubble.clientWidth - 16));
-  const className = `office-3d-bubble${kind ? ` kind-${kind}` : ""}${overflow > 2 ? " is-scrolling" : ""}`;
-  if (bubble.className !== className) bubble.className = className;
-  bubble.style.setProperty("--bubble-shift", `-${overflow}px`);
-  bubble.style.setProperty("--bubble-duration", `${Math.max(4, overflow / 32 + 2)}s`);
+
+  const cachedOverflow = bubbleOverflowCache.get(clean);
+  if (cachedOverflow !== undefined) {
+    pendingBubbleMeasurements.delete(bubble);
+    applyBubbleOverflow(bubble, kind, cachedOverflow);
+    return;
+  }
+
+  // Apply non-scrolling class immediately, then measure asynchronously on next frame
+  applyBubbleOverflow(bubble, kind, 0);
+  pendingBubbleMeasurements.add(bubble);
+  if (!bubbleMeasureRafId && typeof requestAnimationFrame === "function") {
+    bubbleMeasureRafId = requestAnimationFrame(flushBubbleMeasurements);
+  }
 }

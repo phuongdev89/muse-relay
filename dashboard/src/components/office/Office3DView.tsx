@@ -1,6 +1,7 @@
 import { OfficeProductionLogs } from "./OfficeProductionLogs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchUsageReports, getOfficeFleet, type UsageReport } from "../../lib/api";
+import { getConfig } from "../../lib/config";
 import { tNow, useLang, type I18nKey } from "../../lib/i18n";
 import type { Muse, OfficeRoomSnapshot } from "../../types";
 import { OfficeCanvas3D, type OfficeCameraPreset } from "./OfficeCanvas3D";
@@ -85,9 +86,24 @@ export function Office3DView({
   }, []);
 
   useEffect(() => {
-    void loadOffice();
-    const timer = setInterval(() => void loadOffice(), 2000);
-    return () => clearInterval(timer);
+    if (!document.hidden) {
+      void loadOffice();
+    }
+    const timer = setInterval(() => {
+      if (!document.hidden) {
+        void loadOffice();
+      }
+    }, 2000);
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        void loadOffice();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [loadOffice]);
 
   useEffect(() => {
@@ -113,6 +129,20 @@ export function Office3DView({
   const projects = snapshot?.projects ?? [];
   const recentApprovals = snapshot?.recentApprovals ?? [];
   const briefingActive = Boolean(room?.briefing_active);
+  let configOwnerName = "";
+  try {
+    configOwnerName = getConfig().ownerDisplayName;
+  } catch {
+    configOwnerName = "";
+  }
+  const bossDisplayName =
+    snapshot?.control_mode === "manual"
+      ? snapshot.boss_name?.trim() || configOwnerName || "Owner"
+      : director?.display_name || undefined;
+  const secretaryDisplayName =
+    snapshot?.control_mode === "manual"
+      ? snapshot.secretary_name?.trim() || undefined
+      : undefined;
 
   const isMemberWorking = (m: (typeof staffMembers)[number]) =>
     m.live_status === "working" ||
@@ -222,6 +252,8 @@ export function Office3DView({
         <div className="office3d-canvas-pane">
           <OfficeCanvas3D
             director={director}
+            bossDisplayName={bossDisplayName}
+            secretaryDisplayName={secretaryDisplayName}
             members={staffMembers}
             tasks={tasks}
             briefingActive={briefingActive}

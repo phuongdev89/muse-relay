@@ -19,6 +19,11 @@ import {
   buildStudioLlmPrefix,
   findCinemaProjectByConversation,
 } from "./studioWorkspace.js";
+import {
+  CINEMAFLOW_BAN_RE,
+  loadGroupRoster,
+  validateStructuredGroupPayload,
+} from "./relay/groups.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -94,11 +99,23 @@ interface GroupRow {
 
 type ChatContentPart =
   | { type: "text"; text: string }
-  | { type: "image_url"; image_url: { url: string } };
+  | { type: "image_url"; image_url: { url: string } }
+  | { type: "file"; file: { file_id: string } };
 
 interface ChatMessage {
   role: "system" | "user" | "assistant";
   content: string | ChatContentPart[];
+}
+
+export interface OpenAIProviderUploadConfig {
+  baseUrl: string;
+  apiKey: string;
+  wireApi: OpenAIWireApi;
+  uploadFn?: (opts: {
+    url: string;
+    headers: Record<string, string>;
+    form: FormData;
+  }) => Promise<{ fileId: string }>;
 }
 
 function validateHttpUrl(target: string): string | null {
@@ -149,6 +166,27 @@ export function normalizeChatCompletionsUrl(
   return normalizeOpenAITargetUrl(baseUrl, wireApi);
 }
 
+/** Derives the upstream provider's `/files` multipart upload URL from `baseUrl` and `wireApi`. */
+export function normalizeOpenAIFilesUrl(
+  baseUrl: string,
+  wireApi: OpenAIWireApi = "chat_completions",
+): string | null {
+  const clean = baseUrl.trim().replace(/\/+$/, "");
+  if (!clean) return null;
+  const apiBase = clean.replace(/\/(?:chat\/completions|responses|messages)$/i, "");
+  const lower = apiBase.toLowerCase();
+  if (wireApi === "anthropic") {
+    const target = lower.endsWith("/files")
+      ? apiBase
+      : lower.endsWith("/v1")
+        ? `${apiBase}/files`
+        : `${apiBase}/v1/files`;
+    return validateHttpUrl(target);
+  }
+  const target = lower.endsWith("/files") ? apiBase : `${apiBase}/files`;
+  return validateHttpUrl(target);
+}
+
 function flattenChatContentText(content: string | ChatContentPart[]): string {
   if (typeof content === "string") return content;
   return content
@@ -169,6 +207,7 @@ function buildResponsesPayload(opts: {
   stream: boolean;
   maxTokens?: number;
   temperature?: number;
+  responseFormatJson?: boolean;
 }): Record<string, unknown> {
   const systemParts: string[] = [];
   const input: Array<Record<string, unknown>> = [];
@@ -204,6 +243,11 @@ function buildResponsesPayload(opts: {
           type: "input_image",
           image_url: part.image_url.url,
         });
+      } else if (part.type === "file" && role === "user") {
+        contentItems.push({
+          type: "input_file",
+          file_id: part.file.file_id,
+        });
       }
     }
     if (contentItems.length > 0) {
@@ -231,6 +275,9 @@ function buildResponsesPayload(opts: {
   }
   if (opts.temperature !== undefined) {
     body.temperature = opts.temperature;
+  }
+  if (opts.responseFormatJson) {
+    body.text = { format: { type: "json_object" } };
   }
   return body;
 }
@@ -286,6 +333,14 @@ function buildAnthropicPayload(opts: {
               },
             });
           }
+        } else if (part.type === "file") {
+          blocks.push({
+            type: "document",
+            source: {
+              type: "file",
+              file_id: part.file.file_id,
+            },
+          });
         }
       }
     }
@@ -328,19 +383,23 @@ const CODEX_CLI_USER_AGENT =
   "codex_cli_rs/0.118.0 (Linux 6.6.0; x86_64) xterm-256color";
 const CLAUDE_CODE_USER_AGENT = "claude-cli/2.1.63 (external, cli)";
 
-function buildWireHeaders(
+export function buildWireHeaders(
   apiKey: string,
   wireApi: OpenAIWireApi,
   stream: boolean,
+  opts?: { omitContentType?: boolean; enableAnthropicFilesBeta?: boolean },
 ): Record<string, string> {
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(opts?.omitContentType ? {} : { "Content-Type": "application/json" }),
     ...(stream ? { Accept: "text/event-stream" } : {}),
   };
   if (wireApi === "anthropic") {
     headers["x-api-key"] = apiKey;
     headers["Authorization"] = `Bearer ${apiKey}`;
     headers["anthropic-version"] = "2023-06-01";
+    if (opts?.enableAnthropicFilesBeta) {
+      headers["anthropic-beta"] = "files-api-2025-04-14";
+    }
     headers["User-Agent"] = CLAUDE_CODE_USER_AGENT;
     headers["x-app"] = "cli";
     headers["X-Stainless-Lang"] = "js";
@@ -353,6 +412,14 @@ function buildWireHeaders(
     headers["originator"] = "codex_cli_rs";
   }
   return headers;
+}
+
+function messagesContainUploadedFile(messages: ChatMessage[]): boolean {
+  return messages.some(
+    (msg) =>
+      Array.isArray(msg.content) &&
+      msg.content.some((part) => part.type === "file"),
+  );
 }
 
 export function extractCompletionContent(
@@ -641,13 +708,14 @@ async function readHttpBodyText(
   return Buffer.concat(chunks).toString("utf8");
 }
 
-function buildWireRequestBody(opts: {
+export function buildWireRequestBody(opts: {
   wireApi: OpenAIWireApi;
   model: string;
   messages: ChatMessage[];
   stream: boolean;
   maxTokens?: number;
   temperature?: number;
+  responseFormatJson?: boolean;
 }): Record<string, unknown> {
   if (opts.wireApi === "responses") {
     return buildResponsesPayload(opts);
@@ -662,6 +730,7 @@ function buildWireRequestBody(opts: {
   };
   if (opts.maxTokens !== undefined) body.max_tokens = opts.maxTokens;
   if (opts.temperature !== undefined) body.temperature = opts.temperature;
+  if (opts.responseFormatJson) body.response_format = { type: "json_object" };
   return body;
 }
 
@@ -680,7 +749,10 @@ export async function fetchOpenAIChatStreamed(opts: {
   wireApi?: OpenAIWireApi;
   idleTimeoutMs?: number;
   signal?: AbortSignal;
+  responseFormatJson?: boolean;
+  requireStreamCompletion?: boolean;
   onProgress?: (info: OpenAIChatStreamProgress) => void;
+  onTextDelta?: (text: string) => void;
 }): Promise<
   | { ok: true; content: string }
   | { ok: false; error: string; message: string; isTimeout?: boolean }
@@ -719,13 +791,17 @@ export async function fetchOpenAIChatStreamed(opts: {
   try {
     const upstream = await postJsonStream({
       url: opts.targetUrl,
-      headers: buildWireHeaders(opts.apiKey, wireApi, true),
+      headers: buildWireHeaders(opts.apiKey, wireApi, true, {
+        enableAnthropicFilesBeta:
+          wireApi === "anthropic" && messagesContainUploadedFile(opts.messages),
+      }),
       body: JSON.stringify(
         buildWireRequestBody({
           wireApi,
           model: opts.model,
           messages: opts.messages,
           stream: true,
+          responseFormatJson: opts.responseFormatJson,
         }),
       ),
       signal: controller.signal,
@@ -786,8 +862,14 @@ export async function fetchOpenAIChatStreamed(opts: {
     let contentChars = 0;
     let reasoningChars = 0;
     let currentSseEvent = "";
+    let completionReceived = false;
 
+    let emittedParts = 0;
     const emitProgress = () => {
+      while (emittedParts < parts.length) {
+        const delta = parts[emittedParts++];
+        if (delta) opts.onTextDelta?.(delta);
+      }
       opts.onProgress?.({
         chars: contentChars + reasoningChars,
         contentChars,
@@ -923,6 +1005,7 @@ export async function fetchOpenAIChatStreamed(opts: {
       const choices = Array.isArray(obj.choices) ? obj.choices : [];
       const first = choices[0] as Record<string, unknown> | undefined;
       if (first) {
+        completionReceived ||= typeof first.finish_reason === "string";
         const delta = first.delta as Record<string, unknown> | undefined;
         const msg = first.message as Record<string, unknown> | undefined;
         let progressed = false;
@@ -1000,10 +1083,15 @@ export async function fetchOpenAIChatStreamed(opts: {
             };
           }
           if (resLine.done) {
+            streamDone = true;
             break;
           }
         }
       }
+    }
+
+    if ((opts.onTextDelta || opts.requireStreamCompletion) && !streamDone && !completionReceived) {
+      return { ok: false, error: "openai_upstream_failed", message: "OpenAI stream ended before completion" };
     }
 
     const content = parts.length > 0 ? parts.join("") : fallbackCompletedText;
@@ -1276,10 +1364,95 @@ function formatTempLinkNote(
   return `[Attachment: ${fallbackName} (Gateway path: ${resourcePath}; temporary link unavailable)]`;
 }
 
-async function hydrateAttachmentsIntoLastUserMessage(
+/** Extracts valid `gw://<uuid>/<filename>` paths embedded directly inside text. */
+export function extractGatewayPathsFromText(text: string): string[] {
+  if (!text || !text.includes("gw://")) return [];
+  const matches = text.match(/gw:\/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[^\s<>"')\]}]+/gi) ?? [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, "");
+    const valid = validateResourcePath(cleaned);
+    if (!valid || !isGatewayFilePath(valid) || seen.has(valid)) continue;
+    seen.add(valid);
+    out.push(valid);
+    if (out.length >= MAX_ATTACHMENTS) break;
+  }
+  return out;
+}
+
+/**
+ * Validates ownership & disk readability of a `gw://` file, reads its bytes,
+ * and uploads it via `multipart/form-data` to the upstream provider's `/files` API.
+ */
+export async function uploadGatewayFileToProvider(
+  gwPath: string,
+  ownerId: string,
+  provider: OpenAIProviderUploadConfig,
+): Promise<{ fileId: string; name: string; size: number; mimeType: string }> {
+  const record = getGatewayFileForOwner(gwPath, ownerId);
+  if (!record) {
+    throw new Error("gateway_file_not_found");
+  }
+  const filesUrl = normalizeOpenAIFilesUrl(provider.baseUrl, provider.wireApi);
+  if (!filesUrl) {
+    throw new Error("invalid_files_url");
+  }
+
+  const fileData = readGatewayFileBuffer(gwPath);
+  const mimeType =
+    fileData.mimeType?.split(";")[0]?.trim() || "application/octet-stream";
+
+  const form = new FormData();
+  if (provider.wireApi !== "anthropic") {
+    form.append("purpose", "user_data");
+  }
+  form.append(
+    "file",
+    new Blob([new Uint8Array(fileData.buffer)], { type: mimeType }),
+    fileData.name,
+  );
+
+  const headers = buildWireHeaders(provider.apiKey, provider.wireApi, false, {
+    omitContentType: true,
+    enableAnthropicFilesBeta: provider.wireApi === "anthropic",
+  });
+
+  if (provider.uploadFn) {
+    const uploaded = await provider.uploadFn({ url: filesUrl, headers, form });
+    const fileId = nonEmptyString(uploaded?.fileId);
+    if (!fileId) {
+      throw new Error("provider_upload_missing_file_id");
+    }
+    return { fileId, name: fileData.name, size: fileData.size, mimeType };
+  }
+
+  const res = await fetch(filesUrl, {
+    method: "POST",
+    headers,
+    body: form,
+    signal: AbortSignal.timeout(60_000),
+  });
+  const rawText = await res.text();
+  if (!res.ok) {
+    throw new Error(formatOpenAIHttpError(res.status, rawText));
+  }
+  const parsedResult = parseCompletionPayload(rawText);
+  if (!parsedResult.ok || !parsedResult.value || typeof parsedResult.value !== "object") {
+    throw new Error("provider_upload_invalid_json");
+  }
+  const fileId = nonEmptyString((parsedResult.value as { id?: unknown }).id);
+  if (!fileId) {
+    throw new Error("provider_upload_missing_file_id");
+  }
+  return { fileId, name: fileData.name, size: fileData.size, mimeType };
+}
+
+export async function hydrateAttachmentsIntoLastUserMessage(
   messages: ChatMessage[],
   attachmentPaths: string[],
   ownerId: string,
+  provider?: OpenAIProviderUploadConfig,
 ): Promise<ChatMessage[]> {
   if (attachmentPaths.length === 0) {
     return messages;
@@ -1296,7 +1469,25 @@ async function hydrateAttachmentsIntoLastUserMessage(
 
   const textNotes: string[] = [];
   const imageParts: ChatContentPart[] = [];
+  const fileParts: ChatContentPart[] = [];
   let remainingTextBudget = MAX_TEXT_CHARS_TOTAL;
+
+  const tryMultipartUpload = async (filePath: string, fallbackName: string): Promise<boolean> => {
+    if (!provider) return false;
+    try {
+      const uploaded = await uploadGatewayFileToProvider(filePath, ownerId, provider);
+      fileParts.push({ type: "file", file: { file_id: uploaded.fileId } });
+      textNotes.push(
+        `[Attached file uploaded to provider: ${uploaded.name} (${uploaded.size} bytes, ${uploaded.mimeType}, file_id: ${uploaded.fileId})]`,
+      );
+      return true;
+    } catch (err) {
+      console.warn(
+        `[openai] multipart file upload failed for ${fallbackName}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+  };
 
   for (const filePath of attachmentPaths) {
     if (!isGatewayFilePath(filePath)) {
@@ -1313,12 +1504,17 @@ async function hydrateAttachmentsIntoLastUserMessage(
     const imageMime = IMAGE_MIME_BY_EXT[ext];
 
     if (imageMime) {
+      let handledImage = false;
       try {
         const dl = await readGatewayImageAsDataUrl(filePath, {
           fallbackMimeType: imageMime,
         });
         imageParts.push({ type: "image_url", image_url: { url: dl.dataUrl } });
+        handledImage = true;
       } catch {
+        handledImage = await tryMultipartUpload(filePath, fallbackName);
+      }
+      if (!handledImage) {
         textNotes.push(formatTempLinkNote(filePath, fallbackName, ownerId));
       }
       continue;
@@ -1342,18 +1538,24 @@ async function hydrateAttachmentsIntoLastUserMessage(
           handledAsText = true;
         }
       } catch {
-        // Fall through to temp link fallback when oversized or read fails.
+        // Fall through to multipart upload when oversized or decode fails.
       }
       if (!handledAsText) {
-        textNotes.push(formatTempLinkNote(filePath, fallbackName, ownerId));
+        const uploaded = await tryMultipartUpload(filePath, fallbackName);
+        if (!uploaded) {
+          textNotes.push(formatTempLinkNote(filePath, fallbackName, ownerId));
+        }
       }
       continue;
     }
 
-    textNotes.push(formatTempLinkNote(filePath, fallbackName, ownerId));
+    const uploaded = await tryMultipartUpload(filePath, fallbackName);
+    if (!uploaded) {
+      textNotes.push(formatTempLinkNote(filePath, fallbackName, ownerId));
+    }
   }
 
-  if (textNotes.length === 0 && imageParts.length === 0) {
+  if (textNotes.length === 0 && imageParts.length === 0 && fileParts.length === 0) {
     return messages;
   }
 
@@ -1369,19 +1571,25 @@ async function hydrateAttachmentsIntoLastUserMessage(
       : origText;
 
   nextMessages[lastUserIdx] =
-    imageParts.length > 0
+    imageParts.length > 0 || fileParts.length > 0
       ? {
           role: "user",
-          content: [{ type: "text", text: combinedText }, ...imageParts],
+          content: [
+            { type: "text", text: combinedText || "See attached file(s)." },
+            ...imageParts,
+            ...fileParts,
+          ],
         }
       : { role: "user", content: combinedText };
 
   return nextMessages;
 }
 
-function buildRosterNote(
+export function buildRosterNote(
   conv: ConversationRow,
   group: GroupRow | null,
+  selfAgent?: { id?: string; name?: string },
+  opts?: { structuredGroupJson?: boolean },
 ): string | undefined {
   const parts: string[] = [];
   const label = nonEmptyString(group?.name) ?? nonEmptyString(conv.title);
@@ -1393,19 +1601,32 @@ function buildRosterNote(
   const rawParticipants = Array.isArray(conv.participants)
     ? conv.participants
     : [];
+  const selfId = nonEmptyString(selfAgent?.id)?.toLowerCase();
+  const selfName = nonEmptyString(selfAgent?.name);
+
+  const exactHandles: string[] = [];
+  const exactOtherNames: string[] = [];
   const participantLabels = rawParticipants
     .map((entry) => {
       if (!entry || typeof entry !== "object") return null;
-      const p = entry as { kind?: unknown; name?: unknown };
+      const p = entry as { kind?: unknown; ref?: unknown; name?: unknown };
       const name = nonEmptyString(p.name);
       if (!name) return null;
-      const kind =
-        p.kind === "muse"
-          ? "Muse"
-          : p.kind === "openai"
-            ? "Direct API"
-            : "Agent";
-      return `${name} (${kind})`;
+      exactHandles.push(`@${name}`);
+      const refLower = nonEmptyString(p.ref)?.toLowerCase();
+      const isSelf =
+        p.kind === "openai" &&
+        ((selfId && refLower === selfId) ||
+          (selfName && name.toLowerCase() === selfName.toLowerCase()));
+      if (!isSelf) {
+        exactOtherNames.push(name);
+      }
+      const kind = isSelf
+        ? "Direct API, you — never tag yourself"
+        : p.kind === "openai"
+          ? "Direct API"
+          : "Agent";
+      return `@${name} (${kind})`;
     })
     .filter((item): item is string => item !== null);
 
@@ -1415,14 +1636,36 @@ function buildRosterNote(
     );
   }
 
+  const tagDiscipline = opts?.structuredGroupJson
+    ? [
+        exactHandles.length > 0
+          ? `MANDATORY TAG FORMAT: Exact roster handles are ${exactHandles.join(", ")}.`
+          : null,
+        `ABBREVIATION RULE: Even if ${env.ownerDisplayName} or prior context refers to a member by an abbreviated or short name, infer the full roster name ONLY when that abbreviation uniquely matches a single member in the roster; if it matches multiple members or none (ambiguous), do NOT guess—set "recipient": null and ask ${env.ownerDisplayName} for clarification.`,
+        `STRICT JSON OUTPUT ONLY: You MUST respond with strictly valid JSON only (no markdown code fences, no extra prose outside JSON) matching this exact schema: {"chat_type":"single"|"multiple","messages":[{"recipient":"<exact roster member name or null for Owner-only>","content":"<non-empty message text>"}]}.`,
+        `RULES: Use "chat_type": "single" with exactly 1 item in "messages" for a single reply, or "chat_type": "multiple" when sending separate messages to multiple roster members. Each "recipient" must be either null (Owner-only reply) or an exact roster member name from [${exactOtherNames.join(", ")}] (never yourself, never ${env.ownerDisplayName}, never "Owner", never "all" or "@all"). Do NOT prepend "[YourName]:". Never mention "CinemaFlow" in group chat.`,
+      ]
+        .filter(Boolean)
+        .join(" ")
+    : [
+        exactHandles.length > 0
+          ? `MANDATORY TAG FORMAT: Exact roster handles are ${exactHandles.join(", ")}.`
+          : null,
+        `To hand off work or trigger another agent in this conversation, you MUST output their exact full @Name verbatim from the roster above (live routing triggers ONLY from exact roster tags). Never invent or output shortened @aliases.`,
+        `ABBREVIATION RULE: Even if ${env.ownerDisplayName} or prior context refers to a member by an abbreviated or short name, infer the full roster name ONLY when that abbreviation uniquely matches a single member in the roster, and output that member's exact full @Name; if it matches multiple members or none (ambiguous), do NOT guess—ask ${env.ownerDisplayName} for clarification without tagging.`,
+        `TURN DISCIPLINE: Do NOT prepend "[YourName]:". Tag AT MOST ONE member per reply when passing the baton; never use @all (Owner-only), never tag ${env.ownerDisplayName}, and never tag yourself. Omit @Name when concluding directly to ${env.ownerDisplayName}. Never mention "CinemaFlow" in group chat.`,
+      ]
+        .filter(Boolean)
+        .join(" ");
+
   const groupRules = nonEmptyString(group?.rules);
   if (groupRules) {
-    parts.push(
-      `Group system prompt:\n${groupRules}\nNote: You are a Direct API collaborator in this conversation; do not prepend "[Name]:" or rely on "@Name" tags to trigger Muse agents.`,
-    );
+    parts.push(`Group system prompt:\n${groupRules}\n\n${tagDiscipline}`);
+  } else if (participantLabels.length > 0) {
+    parts.push(tagDiscipline);
   }
 
-  return parts.length > 0 ? parts.join(" ") : undefined;
+  return parts.length > 0 ? parts.join("\n\n") : undefined;
 }
 
 function extractLastUserMessageText(messages: ChatMessage[]): string {
@@ -1459,6 +1702,7 @@ export async function handleOpenAIChat(
     conversation_id?: unknown;
     attachment_file_paths?: unknown;
     message_id?: unknown;
+    stream?: unknown;
   };
 
   const agentId = nonEmptyString(body.agent_id);
@@ -1492,13 +1736,34 @@ export async function handleOpenAIChat(
   }
 
   const auth = getOwnerAuth(req);
-  if (body.message_id !== undefined && (
-    typeof body.message_id !== "string" || !UUID_RE.test(body.message_id) || !conversationId ||
-    !db.prepare("SELECT id FROM relay_openai_messages WHERE id = ? AND conversation_id = ? AND owner_id = ? AND execution_kind = 'chat' AND image_job_id IS NULL")
-      .get(body.message_id, conversationId, auth.userId)
-  )) {
-    res.status(400).json({ error: "invalid_message_id" });
-    return;
+  let storedMessagePaths: string[] = [];
+  if (body.message_id !== undefined) {
+    const msgRow =
+      typeof body.message_id === "string" && UUID_RE.test(body.message_id) && conversationId
+        ? (db
+            .prepare(
+              "SELECT id, file_paths FROM relay_openai_messages WHERE id = ? AND conversation_id = ? AND owner_id = ? AND execution_kind = 'chat' AND image_job_id IS NULL",
+            )
+            .get(body.message_id, conversationId, auth.userId) as
+            | { id: string; file_paths?: string | null }
+            | undefined)
+        : undefined;
+    if (!msgRow) {
+      res.status(400).json({ error: "invalid_message_id" });
+      return;
+    }
+    if (typeof msgRow.file_paths === "string") {
+      try {
+        const parsedPaths = JSON.parse(msgRow.file_paths) as unknown;
+        if (Array.isArray(parsedPaths)) {
+          storedMessagePaths = parsedPaths
+            .map((p) => validateResourcePath(p))
+            .filter((p): p is string => Boolean(p));
+        }
+      } catch {
+        // ignore malformed file_paths JSON
+      }
+    }
   }
   const lookup = await fetchOpenAIAgentById(agentId, auth.userId);
   if (lookup.error) {
@@ -1531,6 +1796,8 @@ export async function handleOpenAIChat(
   let rosterNote: string | undefined;
   let studioPrefix: string | undefined;
   let studioUpdateNotice: string | undefined;
+  let convGroupId: string | undefined;
+  let structuredGroupJson = false;
   if (conversationId) {
     const rawConv = db
       .prepare(
@@ -1568,6 +1835,7 @@ export async function handleOpenAIChat(
 
     let groupRow: GroupRow | null = null;
     const groupId = nonEmptyString(convRow.group_id);
+    convGroupId = groupId;
     if (groupId && UUID_RE.test(groupId)) {
       const rawGroup = db
         .prepare(
@@ -1578,9 +1846,19 @@ export async function handleOpenAIChat(
         groupRow = rawGroup;
       }
     }
-    rosterNote = buildRosterNote(convRow, groupRow);
 
     const cinemaProj = findCinemaProjectByConversation(conversationId, auth.userId);
+    structuredGroupJson = Boolean(convGroupId && !cinemaProj);
+    rosterNote = buildRosterNote(
+      convRow,
+      groupRow,
+      {
+        id: agentId,
+        name: nonEmptyString(lookup.row.name),
+      },
+      { structuredGroupJson },
+    );
+
     if (cinemaProj) {
       const ownerMessage = extractLastUserMessageText(messages);
       if (ownerMessage) {
@@ -1615,10 +1893,23 @@ export async function handleOpenAIChat(
     .filter(Boolean)
     .join("\n\n---\n\n");
 
+  const inlineUserPaths = extractGatewayPathsFromText(
+    extractLastUserMessageText(messages),
+  );
+  const mergedAttachmentPaths: string[] = [];
+  const seenAttPaths = new Set<string>();
+  for (const p of [...attachmentPaths, ...storedMessagePaths, ...inlineUserPaths]) {
+    if (seenAttPaths.has(p)) continue;
+    seenAttPaths.add(p);
+    mergedAttachmentPaths.push(p);
+    if (mergedAttachmentPaths.length >= MAX_ATTACHMENTS) break;
+  }
+
   const hydratedMessages = await hydrateAttachmentsIntoLastUserMessage(
     messages,
-    attachmentPaths,
+    mergedAttachmentPaths,
     auth.userId,
+    { baseUrl, apiKey, wireApi },
   );
 
   const finalMessages: ChatMessage[] = combinedSystemPrompt
@@ -1637,14 +1928,37 @@ export async function handleOpenAIChat(
       request: { targetUrl, wireApi, model, messages: finalMessages },
     });
   }
+  const streaming = body.stream === true;
+  const disconnected = new AbortController();
+  const onClose = () => disconnected.abort();
+  const writeEvent = (event: string, data: unknown) => {
+    if (!res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  if (streaming) {
+    res.set({
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no",
+    });
+    res.on("close", onClose);
+    res.flushHeaders();
+  }
   const result = await fetchOpenAIChatStreamed({
     targetUrl,
     apiKey,
     model,
     wireApi,
     messages: finalMessages,
-    idleTimeoutMs: 180_000,
-  });
+    idleTimeoutMs: 300_000,
+    responseFormatJson: structuredGroupJson,
+    requireStreamCompletion: structuredGroupJson,
+    ...(streaming ? {
+      signal: disconnected.signal,
+      ...(structuredGroupJson ? {} : { onTextDelta: (text: string) => writeEvent("delta", { text }) }),
+      onProgress: () => writeEvent("progress", {}),
+    } : {}),
+  }).finally(() => res.off("close", onClose));
+  if (res.destroyed) return;
   if (conversationId) {
     const project = findCinemaProjectByConversation(conversationId, auth.userId);
     if (project) {
@@ -1658,20 +1972,92 @@ export async function handleOpenAIChat(
   if (!result.ok) {
     if (result.isTimeout) {
       console.error(
-        `openai chat timeout after 180s: host=${new URL(targetUrl).host} model=${model}`,
+        `openai chat timeout after 300s: host=${new URL(targetUrl).host} model=${model}`,
       );
     }
-    res.status(502).json({
+    const payload = {
       content: null,
       verbose_exchange_id: verboseExchangeId,
       error: result.isTimeout
-        ? "timeout_180s"
+        ? "timeout_300s"
         : result.error === "empty_openai_reply"
           ? "empty_reply"
           : result.message,
-    });
+    };
+    if (streaming) {
+      writeEvent("done", payload);
+      res.end();
+    } else {
+      res.status(502).json(payload);
+    }
     return;
   }
 
-  res.json({ content: result.content, error: null, verbose_exchange_id: verboseExchangeId });
+  if (structuredGroupJson && convGroupId) {
+    const roster = loadGroupRoster({
+      groupId: convGroupId,
+      ownerId: auth.userId,
+      conversationId,
+    });
+    const validation = validateStructuredGroupPayload({
+      raw: result.content,
+      roster,
+      selfId: agentId,
+      selfName: nonEmptyString(lookup.row.name),
+      forbiddenOwnerNames: [env.ownerDisplayName],
+    });
+    if (!validation.ok) {
+      const payload = {
+        content: null,
+        error: validation.error,
+        verbose_exchange_id: verboseExchangeId,
+      };
+      if (streaming) {
+        writeEvent("done", payload);
+        res.end();
+      } else {
+        res.status(502).json(payload);
+      }
+      return;
+    }
+
+    const payload = {
+      content: validation.combinedContent,
+      chat_type: validation.chat_type,
+      messages: validation.messages,
+      error: null,
+      verbose_exchange_id: verboseExchangeId,
+    };
+    if (streaming) {
+      writeEvent("delta", { text: validation.combinedContent });
+      writeEvent("done", payload);
+      res.end();
+    } else {
+      res.json(payload);
+    }
+    return;
+  }
+
+  if (convGroupId && CINEMAFLOW_BAN_RE.test(result.content)) {
+    const payload = {
+      content: null,
+      error: "cinemaflow_forbidden_in_group",
+      verbose_exchange_id: verboseExchangeId,
+    };
+    if (streaming) {
+      writeEvent("done", payload);
+      res.end();
+    } else {
+      res.status(502).json(payload);
+    }
+    return;
+  }
+
+  const payload = { content: result.content, error: null, verbose_exchange_id: verboseExchangeId };
+  if (streaming) {
+    writeEvent("done", payload);
+    res.end();
+  } else {
+    res.json(payload);
+  }
 }

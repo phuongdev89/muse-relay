@@ -20,6 +20,7 @@ import {
   syncConversationFilesFromDb,
 } from "./fileGc.js";
 import { submitRelayMessage } from "./relay/index.js";
+import { CINEMAFLOW_BAN_RE } from "./relay/groups.js";
 import {
   analyzeAndMergeOwnerMessageToRules,
   findCinemaProjectByGroup,
@@ -304,10 +305,68 @@ interface ConversationDbRow {
   system_prompt: string | null;
   created_at: string;
   is_production?: number;
+  production_project_id?: string | null;
+  production_tool_id?: string | null;
+  production_manager_enabled?: number | null;
+  production_manager_status?: string | null;
   image_membership_revision: number;
 }
 
+const CONVERSATION_SELECT_COLUMNS = `
+  id, project_id, title, mode, group_id, participants, system_prompt, image_membership_revision, created_at,
+  (
+    SELECT tp.id
+    FROM relay_cinema_managers m
+    JOIN relay_tool_projects tp
+      ON tp.id = m.project_id AND tp.owner_id = relay_conversations.owner_id
+    WHERE m.owner_id = relay_conversations.owner_id
+      AND (m.conversation_id = relay_conversations.id OR m.group_id = relay_conversations.group_id)
+    LIMIT 1
+  ) AS production_project_id,
+  (
+    SELECT tp.tool_id
+    FROM relay_cinema_managers m
+    JOIN relay_tool_projects tp
+      ON tp.id = m.project_id AND tp.owner_id = relay_conversations.owner_id
+    WHERE m.owner_id = relay_conversations.owner_id
+      AND (m.conversation_id = relay_conversations.id OR m.group_id = relay_conversations.group_id)
+    LIMIT 1
+  ) AS production_tool_id,
+  (
+    SELECT m.enabled
+    FROM relay_cinema_managers m
+    WHERE m.owner_id = relay_conversations.owner_id
+      AND (m.conversation_id = relay_conversations.id OR m.group_id = relay_conversations.group_id)
+    LIMIT 1
+  ) AS production_manager_enabled,
+  (
+    SELECT m.status
+    FROM relay_cinema_managers m
+    WHERE m.owner_id = relay_conversations.owner_id
+      AND (m.conversation_id = relay_conversations.id OR m.group_id = relay_conversations.group_id)
+    LIMIT 1
+  ) AS production_manager_status,
+  EXISTS(
+    SELECT 1 FROM relay_cinema_managers m
+    WHERE m.owner_id = relay_conversations.owner_id
+      AND (m.conversation_id = relay_conversations.id OR m.group_id = relay_conversations.group_id)
+  ) AS is_production
+`;
+
 function mapConversationRow(row: ConversationDbRow) {
+  const productionProjectId =
+    typeof row.production_project_id === "string" && row.production_project_id.length > 0
+      ? row.production_project_id
+      : null;
+  const productionToolId =
+    typeof row.production_tool_id === "string" && row.production_tool_id.length > 0
+      ? row.production_tool_id
+      : null;
+  const rawManagerStatus = row.production_manager_status;
+  const productionManagerStatus: "idle" | "running" | "paused" | null =
+    rawManagerStatus === "idle" || rawManagerStatus === "running" || rawManagerStatus === "paused"
+      ? rawManagerStatus
+      : null;
   return {
     id: row.id,
     project_id: row.project_id,
@@ -320,7 +379,11 @@ function mapConversationRow(row: ConversationDbRow) {
         ? row.system_prompt
         : null,
     created_at: row.created_at,
-    is_production: Boolean(row.is_production),
+    is_production: Boolean(productionProjectId || row.is_production),
+    production_project_id: productionProjectId,
+    production_tool_id: productionToolId,
+    production_manager_enabled: Boolean(row.production_manager_enabled),
+    production_manager_status: productionManagerStatus,
     image_membership_revision: row.image_membership_revision ?? 0,
   };
 }
@@ -1539,9 +1602,9 @@ export function mountOwnerApi(app: Express): void {
 
       const conv = db
         .prepare(
-          "SELECT id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
+          "SELECT id, group_id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
         )
-        .get(convId, auth.userId) as { id: string } | undefined;
+        .get(convId, auth.userId) as { id: string; group_id: string | null } | undefined;
       if (!conv) {
         res.status(404).json({ error: "conversation_not_found" });
         return;
@@ -1591,9 +1654,9 @@ export function mountOwnerApi(app: Express): void {
 
       const conv = db
         .prepare(
-          "SELECT id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
+          "SELECT id, group_id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
         )
-        .get(convId, auth.userId) as { id: string } | undefined;
+        .get(convId, auth.userId) as { id: string; group_id: string | null } | undefined;
       if (!conv) {
         res.status(404).json({ error: "conversation_not_found" });
         return;
@@ -1623,6 +1686,10 @@ export function mountOwnerApi(app: Express): void {
 
       if (typeof body.content !== "string") {
         res.status(400).json({ error: "invalid_content" });
+        return;
+      }
+      if (conv.group_id !== null && CINEMAFLOW_BAN_RE.test(body.content)) {
+        res.status(400).json({ error: "cinemaflow_forbidden_in_group" });
         return;
       }
 
@@ -1718,8 +1785,28 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
 
-      const protectedMessage = db.prepare("SELECT id FROM relay_openai_messages WHERE id = ? AND owner_id = ? AND (execution_kind = 'image' OR image_job_id IS NOT NULL)").get(id, auth.userId);
-      if (protectedMessage) { res.status(403).json({ error: "image_message_server_owned" }); return; }
+      const existingMsg = db
+        .prepare(
+          `SELECT m.id, m.execution_kind, m.image_job_id, c.group_id
+           FROM relay_openai_messages m
+           JOIN relay_conversations c ON c.id = m.conversation_id
+           WHERE m.id = ? AND m.owner_id = ?`,
+        )
+        .get(id, auth.userId) as
+        | {
+            id: string;
+            execution_kind: string;
+            image_job_id: string | null;
+            group_id: string | null;
+          }
+        | undefined;
+      if (
+        existingMsg &&
+        (existingMsg.execution_kind === "image" || existingMsg.image_job_id !== null)
+      ) {
+        res.status(403).json({ error: "image_message_server_owned" });
+        return;
+      }
       const body = (req.body ?? {}) as Record<string, unknown>;
       const sets: string[] = [];
       const values: unknown[] = [];
@@ -1739,6 +1826,14 @@ export function mountOwnerApi(app: Express): void {
       if (body.content !== undefined) {
         if (typeof body.content !== "string") {
           res.status(400).json({ error: "invalid_content" });
+          return;
+        }
+        if (
+          existingMsg &&
+          existingMsg.group_id !== null &&
+          CINEMAFLOW_BAN_RE.test(body.content)
+        ) {
+          res.status(400).json({ error: "cinemaflow_forbidden_in_group" });
           return;
         }
         sets.push("content = ?");
@@ -2121,12 +2216,7 @@ export function mountOwnerApi(app: Express): void {
       const auth = getOwnerAuth(req);
       const rows = db
         .prepare(
-          `SELECT id, project_id, title, mode, group_id, participants, system_prompt, image_membership_revision, created_at,
-                  EXISTS(
-                    SELECT 1 FROM relay_cinema_managers m
-                    WHERE m.group_id = relay_conversations.group_id
-                      AND m.owner_id = relay_conversations.owner_id
-                  ) AS is_production
+          `SELECT ${CONVERSATION_SELECT_COLUMNS}
            FROM relay_conversations
            WHERE owner_id = ?
            ORDER BY created_at ASC`,
@@ -2295,6 +2385,61 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
       res.json({ ok: true });
+    },
+  );
+
+  app.patch(
+    "/api/conversations/:id",
+    requireOwnerAuth,
+    jsonParser,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const id = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(id)) {
+        res.status(400).json({ error: "invalid_conversation_id" });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { title?: unknown };
+      const title = typeof body.title === "string" ? body.title.trim() : "";
+      if (title.length < 1 || title.length > 80) {
+        res.status(400).json({ error: "invalid_title" });
+        return;
+      }
+
+      const updatedRow = db.transaction(() => {
+        const conv = db
+          .prepare(
+            "SELECT id, group_id FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
+          )
+          .get(id, auth.userId) as { id: string; group_id: string | null } | undefined;
+        if (!conv) return null;
+
+        db.prepare(
+          "UPDATE relay_conversations SET title = ?, title_customized = 1 WHERE id = ? AND owner_id = ?",
+        ).run(title, id, auth.userId);
+
+        if (conv.group_id) {
+          db.prepare(
+            "UPDATE relay_groups SET name = ? WHERE id = ? AND owner_id = ?",
+          ).run(title.slice(0, 64), conv.group_id, auth.userId);
+        }
+
+        return db
+          .prepare(
+            `SELECT ${CONVERSATION_SELECT_COLUMNS}
+             FROM relay_conversations
+             WHERE id = ? AND owner_id = ?
+             LIMIT 1`,
+          )
+          .get(id, auth.userId) as ConversationDbRow | undefined;
+      }).immediate();
+
+      if (!updatedRow) {
+        res.status(404).json({ error: "conversation_not_found" });
+        return;
+      }
+      res.json({ data: mapConversationRow(updatedRow) });
     },
   );
 

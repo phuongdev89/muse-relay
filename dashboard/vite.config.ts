@@ -6,6 +6,11 @@ import { defineConfig } from "vite";
 export default defineConfig({
   plugins: [react()],
   server: {
+    watch: {
+      usePolling: true,
+      interval: 1000,
+      ignored: ["**/node_modules/**", "**/dist/**"],
+    },
     proxy: {
       // /v1 (and the /api family) live on the Express server — without the
       // /v1 proxy a dev-mode request like /v1/models falls through to the

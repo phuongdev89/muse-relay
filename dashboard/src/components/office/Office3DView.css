@@ -20,13 +20,9 @@
   justify-content: space-between;
   gap: 14px;
   padding: 10px 18px;
-  background: linear-gradient(180deg, rgba(15, 23, 42, 0.92) 0%, rgba(9, 14, 28, 0.96) 100%);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.96) 0%, rgba(9, 14, 28, 0.98) 100%);
   border-bottom: 1px solid rgba(148, 163, 184, 0.16);
-  box-shadow:
-    0 4px 20px rgba(2, 6, 23, 0.4),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.03);
+  box-shadow: 0 4px 16px rgba(2, 6, 23, 0.38);
   flex: none;
 }
 
@@ -97,9 +93,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 8px 18px;
-  background: linear-gradient(90deg, rgba(127, 29, 29, 0.42) 0%, rgba(69, 10, 10, 0.36) 100%);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: linear-gradient(90deg, rgba(127, 29, 29, 0.88) 0%, rgba(69, 10, 10, 0.92) 100%);
   border-bottom: 1px solid rgba(248, 113, 113, 0.38);
   color: #fecaca;
   font-size: 12px;
@@ -678,7 +672,6 @@
   gap: 3px;
   pointer-events: none;
   user-select: none;
-  will-change: transform;
   contain: layout style;
   z-index: 1;
 }
@@ -705,13 +698,10 @@
   border-radius: 999px;
   white-space: nowrap;
   border: 1px solid rgba(148, 163, 184, 0.28);
-  box-shadow:
-    0 2px 8px rgba(2, 6, 23, 0.52),
-    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  box-shadow: 0 2px 6px rgba(2, 6, 23, 0.45);
   transition:
     transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
     border-color 160ms ease,
-    box-shadow 160ms ease,
     background 160ms ease,
     color 160ms ease;
 }
@@ -719,10 +709,7 @@
 .office-3d-tag:hover .office-3d-name {
   border-color: rgba(125, 211, 252, 0.7);
   background: linear-gradient(180deg, rgba(22, 34, 59, 0.96) 0%, rgba(12, 20, 38, 0.98) 100%);
-  box-shadow:
-    0 4px 12px rgba(2, 6, 23, 0.58),
-    0 0 0 2px rgba(56, 189, 248, 0.2),
-    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22);
   transform: translateY(-1px);
 }
 
@@ -730,11 +717,7 @@
   border-color: #38bdf8;
   color: #ffffff;
   background: linear-gradient(180deg, rgba(14, 42, 71, 0.96) 0%, rgba(10, 25, 47, 0.99) 100%);
-  box-shadow:
-    0 4px 14px rgba(2, 6, 23, 0.62),
-    0 0 0 2px rgba(56, 189, 248, 0.3),
-    0 0 14px rgba(56, 189, 248, 0.48),
-    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.34);
   transform: translateY(-1px);
 }
 
@@ -745,15 +728,11 @@
   border-radius: 999px;
   overflow: hidden;
   border: 1px solid rgba(148, 163, 184, 0.26);
-  box-shadow:
-    0 1px 4px rgba(2, 6, 23, 0.48),
-    inset 0 1px 1px rgba(0, 0, 0, 0.6);
 }
 
 .office-3d-fill {
   height: 100%;
   border-radius: 999px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
   transition:
     width 320ms cubic-bezier(0.16, 1, 0.3, 1),
     background-color 240ms ease;
@@ -767,9 +746,7 @@
   font-size: 11.5px;
   letter-spacing: 0.06em;
   padding: 1px 4px;
-  text-shadow:
-    0 2px 6px rgba(2, 6, 23, 0.9),
-    0 0 10px rgba(56, 189, 248, 0.45);
+  text-shadow: 0 1px 2px rgba(2, 6, 23, 0.85);
   animation: office3dFloatZ 2.2s cubic-bezier(0.45, 0, 0.55, 1) infinite;
 }
 
@@ -795,10 +772,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  box-shadow:
-    0 6px 18px rgba(2, 6, 23, 0.58),
-    0 2px 5px rgba(2, 6, 23, 0.4),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  box-shadow: 0 4px 10px rgba(2, 6, 23, 0.48);
   margin-bottom: 3px;
   animation: office3dBubblePop 0.22s cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -822,10 +796,7 @@
   border-left-color: #fbbf24;
   background: linear-gradient(180deg, rgba(69, 26, 3, 0.96) 0%, rgba(38, 14, 3, 0.98) 100%);
   color: #fef3c7;
-  box-shadow:
-    0 6px 18px rgba(2, 6, 23, 0.58),
-    0 0 12px rgba(245, 158, 11, 0.18),
-    inset 0 1px 0 rgba(254, 243, 199, 0.16);
+  box-shadow: 0 4px 10px rgba(2, 6, 23, 0.48);
 }
 
 .office-3d-bubble.kind-receive {
@@ -833,10 +804,7 @@
   border-left-color: #38bdf8;
   background: linear-gradient(180deg, rgba(12, 45, 72, 0.96) 0%, rgba(8, 28, 48, 0.98) 100%);
   color: #e0f2fe;
-  box-shadow:
-    0 6px 18px rgba(2, 6, 23, 0.58),
-    0 0 12px rgba(56, 189, 248, 0.18),
-    inset 0 1px 0 rgba(224, 242, 254, 0.16);
+  box-shadow: 0 4px 10px rgba(2, 6, 23, 0.48);
 }
 
 .office-3d-bubble.kind-work {
@@ -844,10 +812,7 @@
   border-left-color: #22d3ee;
   background: linear-gradient(180deg, rgba(15, 29, 46, 0.96) 0%, rgba(9, 18, 32, 0.98) 100%);
   color: #ecfeff;
-  box-shadow:
-    0 6px 18px rgba(2, 6, 23, 0.58),
-    0 0 12px rgba(34, 211, 238, 0.16),
-    inset 0 1px 0 rgba(207, 250, 254, 0.15);
+  box-shadow: 0 4px 10px rgba(2, 6, 23, 0.48);
 }
 
 .office-3d-bubble.kind-present {
@@ -855,10 +820,7 @@
   border-left-color: #4ade80;
   background: linear-gradient(180deg, rgba(6, 48, 28, 0.96) 0%, rgba(4, 31, 18, 0.98) 100%);
   color: #dcfce7;
-  box-shadow:
-    0 6px 18px rgba(2, 6, 23, 0.58),
-    0 0 12px rgba(34, 197, 94, 0.18),
-    inset 0 1px 0 rgba(220, 252, 231, 0.16);
+  box-shadow: 0 4px 10px rgba(2, 6, 23, 0.48);
 }
 
 .office-3d-bubble.kind-error {
@@ -866,10 +828,7 @@
   border-left-color: #fb7185;
   background: linear-gradient(180deg, rgba(76, 5, 25, 0.96) 0%, rgba(48, 4, 17, 0.98) 100%);
   color: #ffe4e6;
-  box-shadow:
-    0 6px 18px rgba(2, 6, 23, 0.6),
-    0 0 14px rgba(244, 63, 94, 0.24),
-    inset 0 1px 0 rgba(255, 228, 230, 0.18);
+  box-shadow: 0 4px 10px rgba(2, 6, 23, 0.5);
 }
 
 .office-3d-bubble.kind-chat {
@@ -877,10 +836,7 @@
   border-left-color: #818cf8;
   background: linear-gradient(180deg, rgba(30, 27, 75, 0.96) 0%, rgba(19, 17, 52, 0.98) 100%);
   color: #e0e7ff;
-  box-shadow:
-    0 6px 18px rgba(2, 6, 23, 0.58),
-    0 0 12px rgba(129, 140, 248, 0.18),
-    inset 0 1px 0 rgba(224, 231, 255, 0.16);
+  box-shadow: 0 4px 10px rgba(2, 6, 23, 0.48);
 }
 
 @keyframes office3dBubblePop {

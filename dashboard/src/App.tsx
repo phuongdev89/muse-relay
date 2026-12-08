@@ -771,6 +771,7 @@ export default function App() {
             onNewConversation={
               activeProject ? () => setNewConvProject(activeProject) : undefined
             }
+            onConversationUpdated={() => void loadConversations()}
           />
         </div>
       </div>

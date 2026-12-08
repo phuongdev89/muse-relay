@@ -390,6 +390,14 @@ export function initSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS relay_group_posts_group_idx
       ON relay_group_posts(group_id, created_at);
 
+    CREATE TABLE IF NOT EXISTS relay_group_dispatch_keys (
+      owner_id TEXT NOT NULL,
+      group_id TEXT NOT NULL,
+      dispatch_key TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      PRIMARY KEY (owner_id, group_id, dispatch_key)
+    );
+
     CREATE TABLE IF NOT EXISTS relay_openai_messages (
       id TEXT PRIMARY KEY,
       conversation_id TEXT NOT NULL REFERENCES relay_conversations(id) ON DELETE CASCADE,
@@ -404,6 +412,7 @@ export function initSchema(db: Database.Database): void {
       reply_to TEXT,
       turn INTEGER CHECK (turn IS NULL OR (turn >= 1 AND turn <= 999)),
       claimed_at TEXT,
+      fanout_dispatched_at TEXT,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     );
     CREATE INDEX IF NOT EXISTS relay_openai_messages_conv_idx
@@ -519,6 +528,7 @@ export function initSchema(db: Database.Database): void {
   ensureColumn(db, "relay_agents_openai", "image_config_json", "TEXT");
   ensureColumn(db, "relay_agents_openai", "archived_at", "TEXT");
   ensureColumn(db, "relay_conversations", "image_membership_revision", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "relay_conversations", "title_customized", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "relay_openai_messages", "execution_kind", "TEXT NOT NULL DEFAULT 'chat' CHECK (execution_kind IN ('chat','image'))");
   ensureColumn(db, "relay_openai_messages", "image_job_id", "TEXT");
   db.exec(`
@@ -774,6 +784,11 @@ function migrateLegacyColumnsAndJson(db: Database.Database): void {
       "ALTER TABLE relay_openai_messages RENAME COLUMN dropbox_paths TO file_paths",
     );
   }
+  if (!openaiCols.some((c) => c.name === "fanout_dispatched_at")) {
+    db.exec(
+      "ALTER TABLE relay_openai_messages ADD COLUMN fanout_dispatched_at TEXT",
+    );
+  }
 
   // 3. Idempotent JSON key & rules migration pass on existing rows.
   db.transaction(() => {
@@ -901,6 +916,27 @@ function migrateLegacyColumnsAndJson(db: Database.Database): void {
         }
       }
     }
+
+    const legacyTagRule =
+      "- Muốn agent khác tiếp nối, phải tag chính xác @Tên agent đó trong output.text.";
+    const strictTagRule =
+      "- Muốn agent khác tiếp nối, BẮT BUỘC dùng đúng tên đầy đủ @Tên trong roster ở trên trong output.text (không tự rút gọn @Tên). Nếu Owner dùng tên viết tắt, chỉ suy ra tên đầy đủ khi tên viết tắt đó khớp DUY NHẤT một thành viên trong roster; nếu mơ hồ hoặc khớp nhiều thành viên thì không đoán mà hỏi lại Owner.";
+    const strictTagGroupRows = db
+      .prepare(
+        "SELECT id, rules FROM relay_groups WHERE rules IS NOT NULL AND rules LIKE ?",
+      )
+      .all(`%${legacyTagRule}%`) as Array<{ id: string; rules: string }>;
+    if (strictTagGroupRows.length > 0) {
+      const updGroupTag = db.prepare(
+        "UPDATE relay_groups SET rules = ? WHERE id = ?",
+      );
+      for (const row of strictTagGroupRows) {
+        const nextRules = row.rules.replaceAll(legacyTagRule, strictTagRule);
+        if (nextRules !== row.rules) {
+          updGroupTag.run(nextRules, row.id);
+        }
+      }
+    }
   })();
 
   db.exec(`
@@ -966,6 +1002,34 @@ function migrateLegacyColumnsAndJson(db: Database.Database): void {
       ON office_tasks(project_id, owner_id, status);
     CREATE INDEX IF NOT EXISTS idx_office_tasks_linked_msg
       ON office_tasks(linked_message_id);
+
+    -- ---- KOC Library tables (2) -------------------------------------------
+
+    CREATE TABLE IF NOT EXISTS relay_kocs (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+      persona TEXT NOT NULL DEFAULT '',
+      avatar_image_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_kocs_owner_updated
+      ON relay_kocs(owner_id, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS relay_koc_images (
+      id TEXT PRIMARY KEY,
+      koc_id TEXT NOT NULL REFERENCES relay_kocs(id) ON DELETE CASCADE,
+      owner_id TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      disk_path TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_koc_images_koc_created
+      ON relay_koc_images(koc_id, created_at ASC);
   `);
 }
 

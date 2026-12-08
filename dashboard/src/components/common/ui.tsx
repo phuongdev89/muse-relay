@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { tNow, useLang, type I18nKey } from "../../lib/i18n";
 
 // ---- toast -----------------------------------------------------------------
@@ -93,6 +93,7 @@ export function Modal(props: {
   wide?: boolean;
   overlayClassName?: string;
   dialogClassName?: string;
+  dialogStyle?: CSSProperties;
   dialogEdge?: ReactNode;
   belowDialog?: ReactNode;
 }) {
@@ -105,6 +106,7 @@ export function Modal(props: {
     wide,
     overlayClassName,
     dialogClassName,
+    dialogStyle,
     dialogEdge,
     belowDialog,
   } = props;
@@ -148,6 +150,7 @@ export function Modal(props: {
         ref={dialogRef}
         tabIndex={-1}
         className={cls}
+        style={dialogStyle}
       >
         {dialogEdge}
         {children}

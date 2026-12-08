@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { describeToolMediaObjective, getToolMediaObjective } from "../../lib/api";
 import { useLang } from "../../lib/i18n";
+import { RefreshIcon } from "../common/Icons";
+import { sanitizeObjectiveHtml } from "./sanitizeObjectiveHtml";
 
 export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacterReference }: {
   projectId: string;
@@ -15,51 +17,104 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   const [loading, setLoading] = useState(true);
   const [asking, setAsking] = useState(false);
   const request = useRef<AbortController | null>(null);
+  const autoRequestedKey = useRef<string | null>(null);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    request.current = controller;
-    void getToolMediaObjective(projectId, mediaKey, controller.signal).then(result => {
-      if (controller.signal.aborted) return;
-      setDescription(result.description);
-      setError(result.error);
-      setLoading(false);
-    });
-    return () => request.current?.abort();
-  }, [projectId, mediaKey]);
-
-  const ask = async () => {
-    if (!prompt || asking) return;
-    const controller = new AbortController();
-    request.current = controller;
+  const runDescribe = useCallback(async (force: boolean, signal?: AbortSignal) => {
+    const trimmedPrompt = prompt.trim();
+    if (!trimmedPrompt) return;
+    let controller: AbortController | null = null;
+    let activeSignal = signal;
+    if (!activeSignal) {
+      request.current?.abort();
+      controller = new AbortController();
+      request.current = controller;
+      activeSignal = controller.signal;
+    }
     setAsking(true);
     setError(null);
     const result = await describeToolMediaObjective(projectId, {
       media_key: mediaKey,
-      prompt,
+      prompt: trimmedPrompt,
       kind,
       language: lang,
       has_character_reference: hasCharacterReference,
-    }, controller.signal);
-    if (controller.signal.aborted) return;
-    setDescription(result.description);
+      ...(force ? { force: true } : {}),
+    }, activeSignal);
+    if (activeSignal.aborted) return;
+    if (result.description) {
+      setDescription(result.description);
+    }
     setError(result.error);
     setAsking(false);
-  };
+  }, [hasCharacterReference, kind, lang, mediaKey, projectId, prompt]);
+
+  useEffect(() => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const compositeKey = `${projectId}:${mediaKey}`;
+    setDescription(null);
+    setError(null);
+    setLoading(true);
+    setAsking(false);
+
+    void getToolMediaObjective(projectId, mediaKey, controller.signal).then(async (result) => {
+      if (controller.signal.aborted) return;
+      setDescription(result.description);
+      setError(result.error);
+      setLoading(false);
+
+      if (
+        result.description === null &&
+        !result.error &&
+        prompt.trim() &&
+        autoRequestedKey.current !== compositeKey
+      ) {
+        autoRequestedKey.current = compositeKey;
+        await runDescribe(false, controller.signal);
+      }
+    });
+
+    return () => {
+      controller.abort();
+      if (request.current === controller) {
+        request.current = null;
+      }
+    };
+  }, [mediaKey, projectId, prompt, runDescribe]);
+
+  const sanitizedHtml = useMemo(
+    () => (description ? sanitizeObjectiveHtml(description) : ""),
+    [description],
+  );
+
+  const regenDisabled = !prompt.trim() || loading || asking;
 
   return (
     <section className="cf-media-objective" aria-label={t(kind === "image" ? "cf.imageObjective" : "cf.videoObjective")}>
       <div className="cf-media-objective-header">
         <strong>{t(kind === "image" ? "cf.imageObjective" : "cf.videoObjective")}</strong>
-        {!description && !loading && (
-          <button className="btn-ghost btn-sm" type="button" disabled={!prompt || asking} onClick={() => void ask()}>
-            {t(asking ? "cf.askingObjective" : "cf.askObjective")}
-          </button>
-        )}
+        <button
+          className="btn-ghost btn-xs"
+          type="button"
+          disabled={regenDisabled}
+          onClick={() => void runDescribe(true)}
+          title={t("cf.regenObjective")}
+          aria-label={t("cf.regenObjective")}
+        >
+          <RefreshIcon size={13} className={asking ? "cf-spin" : undefined} />
+        </button>
       </div>
-      {description && <p aria-live="polite">{description}</p>}
+      {sanitizedHtml && (
+        <div
+          className="cf-media-objective-body"
+          aria-live="polite"
+          dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+        />
+      )}
       {loading && <p role="status">{t("cf.loadingObjective")}</p>}
-      {!loading && !description && !prompt && <p>{t("cf.noObjectivePrompt")}</p>}
+      {!loading && asking && !sanitizedHtml && <p role="status">{t("cf.askingObjective")}</p>}
+      {!loading && !asking && !sanitizedHtml && !prompt.trim() && <p>{t("cf.noObjectivePrompt")}</p>}
       {error && <p role="alert">{error}</p>}
     </section>
   );

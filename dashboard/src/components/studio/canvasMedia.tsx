@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getResourceTempLink, getResourceThumbUrl } from "../../lib/api";
-import { tNow } from "../../lib/i18n";
+import { tNow, useLang } from "../../lib/i18n";
 import { fileName } from "../../lib/resources";
-import { ImageIcon } from "../common/Icons";
+import { ImageIcon, RefreshIcon, VideoIcon } from "../common/Icons";
 import { toast } from "../common/ui";
+import type { MediaDimensions } from "./canvasPreview";
 
 /** Fetch a signed temp link and trigger a raw file download. Never used for <img> display. */
 export async function downloadGatewayFile(path: string, filename: string): Promise<void> {
@@ -35,9 +36,13 @@ export function ResourceThumbImage(props: {
   alt: string;
   className?: string;
   fullRes?: boolean;
+  onDimensions?: (dims: MediaDimensions) => void;
 }) {
-  const { path, alt, className, fullRes = false } = props;
+  const { path, alt, className, fullRes = false, onDimensions } = props;
   const [url, setUrl] = useState<string | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const onDimensionsRef = useRef(onDimensions);
+  onDimensionsRef.current = onDimensions;
 
   useEffect(() => {
     let cancelled = false;
@@ -51,6 +56,13 @@ export function ResourceThumbImage(props: {
     };
   }, [path, fullRes]);
 
+  useLayoutEffect(() => {
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      onDimensionsRef.current?.({ width: img.naturalWidth, height: img.naturalHeight });
+    }
+  }, [url]);
+
   if (!url) {
     return (
       <div className="cf-media-placeholder">
@@ -59,5 +71,98 @@ export function ResourceThumbImage(props: {
       </div>
     );
   }
-  return <img src={url} alt={alt} className={className} loading="lazy" />;
+  return (
+    <img
+      ref={imgRef}
+      src={url}
+      alt={alt}
+      className={className}
+      loading={fullRes ? "eager" : "lazy"}
+      onLoad={(e) => {
+        const { naturalWidth, naturalHeight } = e.currentTarget;
+        if (naturalWidth > 0 && naturalHeight > 0) {
+          onDimensionsRef.current?.({ width: naturalWidth, height: naturalHeight });
+        }
+      }}
+    />
+  );
+}
+
+/** Streams a gateway video via signed temp link and optionally reports natural video dimensions. */
+export function ResourceVideoPlayer(props: {
+  path: string;
+  autoPlay?: boolean;
+  preview?: boolean;
+  onDimensions?: (dims: MediaDimensions) => void;
+}) {
+  const { path, autoPlay = false, preview = false, onDimensions } = props;
+  const { t } = useLang();
+  const [url, setUrl] = useState<string | null>(null);
+  const [err, setErr] = useState("");
+  const [tick, setTick] = useState(0);
+  const onDimensionsRef = useRef(onDimensions);
+  onDimensionsRef.current = onDimensions;
+
+  useEffect(() => {
+    let cancelled = false;
+    setUrl(null);
+    setErr("");
+    void getResourceTempLink(path).then((res) => {
+      if (cancelled) return;
+      if (res.link) setUrl(res.link);
+      else setErr(res.error || tNow("api.failed"));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [path, tick]);
+
+  if (err) {
+    if (preview) {
+      return (
+        <div className="cf-media-placeholder">
+          <VideoIcon size={18} />
+          <span>{fileName(path)}</span>
+        </div>
+      );
+    }
+    return (
+      <div className="cf-media-placeholder">
+        <span>{err}</span>
+        <button
+          type="button"
+          className="btn-ghost btn-sm"
+          onClick={() => setTick((n) => n + 1)}
+        >
+          <RefreshIcon size={12} />
+          <span>{t("common.retry")}</span>
+        </button>
+      </div>
+    );
+  }
+  if (!url) {
+    return (
+      <div className="cf-media-placeholder">
+        <span className="cf-spinner" aria-hidden="true" />
+      </div>
+    );
+  }
+  if (preview) {
+    return <video src={url} muted playsInline preload="metadata" className="cf-video-el" />;
+  }
+  return (
+    <video
+      src={url}
+      controls
+      autoPlay={autoPlay}
+      playsInline
+      className="cf-video-el"
+      onLoadedMetadata={(e) => {
+        const { videoWidth, videoHeight } = e.currentTarget;
+        if (videoWidth > 0 && videoHeight > 0) {
+          onDimensionsRef.current?.({ width: videoWidth, height: videoHeight });
+        }
+      }}
+    />
+  );
 }

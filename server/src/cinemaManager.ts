@@ -87,6 +87,7 @@ export interface NodeCandidate {
   score: number;
   reason: string;
   revisedPrompt?: string;
+  qaPending?: boolean;
 }
 
 export interface NodeProgressState {
@@ -144,6 +145,7 @@ export interface Manager {
   progress_json: string;
   updated_at: string;
   chat_project_id?: string;
+  active_targets?: string[];
 }
 
 interface RelayResultRow {
@@ -691,17 +693,27 @@ export function buildCinemaManagerGroupRules(opts: {
   museMembers: GroupMemberLike[];
   openaiAgentName: string;
 }): string {
-  const projectLabel = opts.projectName.trim() || opts.groupName;
+  const rawProjectName = opts.projectName.trim();
+  const rawGroupName = opts.groupName.trim();
+  const safeGroupName =
+    rawGroupName && !/cinemaflow/i.test(rawGroupName)
+      ? rawGroupName
+      : "Phòng sản xuất";
+  const projectLabel =
+    rawProjectName && !/cinemaflow/i.test(rawProjectName)
+      ? rawProjectName
+      : safeGroupName;
   const desc = opts.projectDescription.trim();
   const extName = opts.openaiAgentName.trim();
   const headerLines = [
-    `PHÒNG SẢN XUẤT CINEMAFLOW — Dự án "${projectLabel}".`,
+    `PHÒNG SẢN XUẤT — Dự án "${projectLabel}".`,
     ...(desc ? [`Mô tả dự án: ${desc}`] : []),
     `Vai trò: Bạn là agent thực thi sản xuất hình ảnh/video theo từng cảnh (startFrame, endFrame, video) dựa trên brief và file tham chiếu được giao; cộng tác viên API trực tiếp (${extName || "Điều phối viên"}) phụ trách điều phối storyboard, duyệt QA và phân công từng bước theo chỉ đạo của Owner.`,
     "- Thực hiện đúng prompt và thông số của từng lệnh giao việc; trả về kết quả file qua Gateway (gw://) theo đúng định dạng yêu cầu.",
+    '- CẤM nhắc từ "CinemaFlow" trong tin nhắn hoặc prompt nhóm.',
   ];
   const baseRules = buildGroupRules(
-    opts.groupName,
+    safeGroupName,
     opts.museMembers,
     extName ? [{ name: extName }] : [],
   );
@@ -758,13 +770,24 @@ export function cinemaManagerInfo(projectId: string): Manager | undefined {
     )
     .get(projectId) as Manager | undefined;
   if (!row) return undefined;
-  const cf = parseProgress(row.progress_json).controllerFailover;
+  const progress = parseProgress(row.progress_json);
+  const cf = progress.controllerFailover;
   const activeSlot: ControllerSlot = hasSecondaryController(row) && cf?.activeSlot === 2 ? 2 : 1;
   const secondaryTurnsRemaining = activeSlot === 2 ? (cf?.secondaryTurnsRemaining ?? 0) : 0;
+  const activeTargets =
+    row.status === "running"
+      ? Array.from(
+          new Set([
+            ...Object.values(progress.jobs).map(jobNodeKey),
+            ...Object.values(progress.pendingQa).map(jobNodeKey),
+          ]),
+        )
+      : [];
   return {
     ...row,
     active_controller_slot: activeSlot,
     secondary_turns_remaining: secondaryTurnsRemaining,
+    active_targets: activeTargets,
   };
 }
 
@@ -1626,6 +1649,38 @@ function applyTargetCandidates(
   return true;
 }
 
+function recordPendingQaCandidate(
+  state: Obj,
+  progress: ManagerProgress,
+  job: ActiveJob,
+  filePath: string,
+  nowIso: string,
+): boolean {
+  const key = jobNodeKey(job);
+  const prev = progress.nodes[key] ?? { attempts: 0 };
+  const existingCandidates = Array.isArray(prev.candidates) ? prev.candidates : [];
+  if (existingCandidates.some((c) => c.id === job.id)) {
+    return false;
+  }
+  const candidate: NodeCandidate = {
+    id: job.id,
+    filePath,
+    recipient: job.recipient,
+    museName: job.museName,
+    createdAt: nowIso,
+    approved: false,
+    score: 0,
+    reason: "Đang chờ QA",
+    qaPending: true,
+  };
+  const nextCandidates = [...existingCandidates, candidate];
+  progress.nodes[key] = {
+    ...prev,
+    candidates: nextCandidates,
+  };
+  return applyTargetCandidates(state, job, nextCandidates);
+}
+
 function applyTargetWinner(
   state: Obj,
   target: { targetType: "asset"; assetIndex: number } | { targetType: "scene"; scene: number; node: SceneNodeType },
@@ -2056,23 +2111,25 @@ async function processQaJob(
 
       if (!alreadySelected) {
         const prev = freshProgress.nodes[key] ?? { attempts: 0 };
+        const existingCandidates = Array.isArray(prev.candidates) ? prev.candidates : [];
+        const existingEntry = existingCandidates.find((c) => c.id === job.id);
         const candidate: NodeCandidate = {
           id: job.id,
           filePath,
           recipient: job.recipient,
           museName: job.museName,
-          createdAt: nowIso,
+          createdAt: existingEntry?.createdAt ?? nowIso,
           approved: review.approved === true && score >= getQaPassScore(freshState),
           score,
           reason: review.reason.trim().slice(0, 500),
           ...(revisedPrompt ? { revisedPrompt } : {}),
         };
-        const existingCandidates = Array.isArray(prev.candidates) ? prev.candidates : [];
-        const nextCandidates = existingCandidates.some((c) => c.id === candidate.id)
-          ? existingCandidates
+        const nextCandidates = existingEntry
+          ? existingCandidates.map((c) => (c.id === candidate.id ? candidate : c))
           : [...existingCandidates, candidate];
 
-        if (!candidate.approved && !existingCandidates.some(c => c.id === candidate.id)) {
+        const isNewQaEvaluation = !existingEntry || existingEntry.qaPending === true;
+        if (!candidate.approved && isNewQaEvaluation) {
           prev.museQaFails = (prev.museQaFails ?? 0) + (job.imageModel ? 0 : 1);
           prev.imageQaFails = (prev.imageQaFails ?? 0) + (job.imageModel ? 1 : 0);
         }
@@ -3652,22 +3709,13 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
       const progress = parseProgress(freshMgr.progress_json);
       progressEpoch = progress.epoch;
 
-      // 1. Non-blocking title initialization from storyboard topic or project name.
+      // 1. Non-blocking internal title initialization from project name
+      // (preserve conversation/group title instead of overwriting with storyboard topic).
       if (!progress.title) {
-        const titleText = String(state.storyboard?.topic || tool.name || "CinemaFlow")
+        const titleText = String(tool.name || "CinemaFlow")
           .trim()
           .slice(0, 80);
         progress.title = titleText || "CinemaFlow";
-        db.prepare("UPDATE relay_conversations SET title = ? WHERE id = ? AND owner_id = ?").run(
-          progress.title,
-          freshMgr.conversation_id,
-          freshMgr.owner_id,
-        );
-        db.prepare("UPDATE relay_groups SET name = ? WHERE id = ? AND owner_id = ?").run(
-          progress.title.slice(0, 64),
-          freshMgr.group_id,
-          freshMgr.owner_id,
-        );
       }
 
       // 2. Recover any pendingQa entries (e.g. after server restart).
@@ -3696,6 +3744,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
       const nowMs = Date.now();
       const nowUnix = Math.floor(nowMs / 1000);
       harvestKeepalives(freshMgr, progress, nowMs);
+      let harvestStateUpdated = false;
 
       for (const job of Object.values(progress.jobs)) {
         if (job.imageModel) {
@@ -3703,16 +3752,33 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
           if (image && ["queued", "running", "persisting"].includes(image.status) && nowMs - job.startedAt < jobWaitTimeoutMs) continue;
           delete progress.jobs[job.id];
           if (image?.status === "succeeded") {
-            const paths = (JSON.parse(image.output_json) as Obj[]).map(x => x.file_path);
+            if (isJobTargetSelected(state, job)) continue;
+            const paths = (JSON.parse(image.output_json) as Obj[])
+              .map((x) => (typeof x.file_path === "string" ? x.file_path.trim() : ""))
+              .filter(Boolean);
+            if (
+              paths.length > 0 &&
+              recordPendingQaCandidate(
+                state,
+                progress,
+                job,
+                paths[0]!,
+                new Date(nowMs).toISOString(),
+              )
+            ) {
+              harvestStateUpdated = true;
+            }
             progress.pendingQa[job.id] = job;
             qaToLaunch.push({job, result: {status: "done", output: JSON.stringify({file_paths: paths}), error: null}});
           } else {
             if (image && ["queued", "running", "persisting"].includes(image.status)) db.prepare("UPDATE relay_image_jobs SET status = 'cancelled', stage = 'cancelled', updated_at = ? WHERE id = ? AND owner_id = ?").run(new Date(nowMs).toISOString(), job.id, freshMgr.owner_id);
-            const node = progress.nodes[jobNodeKey(job)] ?? {attempts: 0};
-            node.failed = true; node.error = image?.error_code || "image_model_job_failed";
-            progress.nodes[jobNodeKey(job)] = node;
-            save(freshMgr, progress);
-            postTxError = new Error(node.error);
+            if (!isJobTargetSelected(state, job)) {
+              const node = progress.nodes[jobNodeKey(job)] ?? {attempts: 0};
+              node.failed = true; node.error = image?.error_code || "image_model_job_failed";
+              progress.nodes[jobNodeKey(job)] = node;
+              save(freshMgr, progress);
+              postTxError = new Error(node.error);
+            }
           }
           continue;
         }
@@ -3794,6 +3860,17 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             job.recipient,
             undefined, job.id,
           );
+          if (
+            recordPendingQaCandidate(
+              state,
+              progress,
+              job,
+              output.paths[0]!,
+              new Date(nowMs).toISOString(),
+            )
+          ) {
+            harvestStateUpdated = true;
+          }
           progress.pendingQa[job.id] = job;
           qaToLaunch.push({ job, result });
           continue;
@@ -3860,6 +3937,14 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             );
           }
         }
+      }
+
+      if (harvestStateUpdated) {
+        db.prepare(
+          "UPDATE relay_tool_projects SET state_json = ?, state_revision = state_revision + 1, updated_at = ? WHERE id = ? AND owner_id = ?",
+        ).run(JSON.stringify(state), new Date(nowMs).toISOString(), freshMgr.project_id, freshMgr.owner_id);
+        shouldEmitProjectUpdate = true;
+        save(freshMgr, progress);
       }
 
       // 3.25. Cut off any active node rounds that exceeded roundTimeoutMs.
@@ -4611,13 +4696,6 @@ export async function startCinemaManager(
   return { ok: true, manager: cinemaManagerInfo(projectId) };
 }
 
-const CHAT_STOP_RE =
-  /(?:^|\s)(?:stop|pause|dừng(?:\s+lại)?|tạm\s+dừng|ngừng(?:\s+lại)?)(?:\s+(?:sản\s+xuất|chạy|production|work|đi|nhé|nha|lại))?(?:$|\s|[.!?])/i;
-const CHAT_START_RE =
-  /(?:^|\s)(?:continue|resume|start|tiếp\s+tục|chạy\s+tiếp|bắt\s+đầu(?:\s+lại)?)(?:\s+(?:sản\s+xuất|chạy|production|work|đi|nhé|nha|làm))?(?:$|\s|[.!?])/i;
-const OWNER_APPROVE_RE =
-  /\b(?:owner[-_\s]?approve|approve|duyệt|chốt|đồng\s*ý|chấp\s*nhận|pass|lấy\s*(?:bản|ảnh|video)\s*này)\b/i;
-
 function parseTargetSpecFromNodeKey(
   key: string,
 ): { targetType: "asset"; assetIndex: number } | { targetType: "scene"; scene: number; node: SceneNodeType } | null {
@@ -4665,7 +4743,49 @@ export function approveCinemaResource(opts: {
       opts.targetKey && opts.targetKey !== key ? [] :
         (node.candidates ?? []).filter(candidate => paths.includes(candidate.filePath)).map(candidate => ({ key, candidate })),
     );
-    const match = matches.length === 1 ? matches[0] : undefined;
+    let match = opts.targetKey
+      ? matches[0]
+      : matches.length === 1
+        ? matches[0]
+        : undefined;
+    if (!match && !opts.manualUpload && opts.targetKey && paths.length > 0) {
+      const targetSpec = parseTargetSpecFromNodeKey(opts.targetKey);
+      const stateCands: unknown[] = !targetSpec
+        ? []
+        : targetSpec.targetType === "asset"
+          ? Array.isArray(state.assets?.[targetSpec.assetIndex]?.candidates)
+            ? state.assets[targetSpec.assetIndex].candidates
+            : []
+          : targetSpec.node === "video"
+            ? Array.isArray(state.scenes?.[targetSpec.scene]?.video?.candidates)
+              ? state.scenes[targetSpec.scene].video.candidates
+              : []
+            : Array.isArray(state.scenes?.[targetSpec.scene]?.[targetSpec.node]?.candidates)
+              ? state.scenes[targetSpec.scene][targetSpec.node].candidates
+              : [];
+      const ref = stateCands.find(
+        (c): c is Obj =>
+          Boolean(c) &&
+          typeof c === "object" &&
+          typeof (c as Obj).file_path === "string" &&
+          paths.includes((c as Obj).file_path),
+      );
+      if (ref) {
+        match = {
+          key: opts.targetKey,
+          candidate: {
+            id: typeof ref.id === "string" && ref.id.trim() ? ref.id : randomUUID(),
+            filePath: String(ref.file_path),
+            recipient: typeof ref.muse_recipient === "string" ? ref.muse_recipient : "",
+            museName: typeof ref.muse_name === "string" && ref.muse_name.trim() ? ref.muse_name : "LLM",
+            createdAt: typeof ref.created_at === "string" ? ref.created_at : new Date().toISOString(),
+            approved: true,
+            score: 100,
+            reason: "Owner approved",
+          },
+        };
+      }
+    }
     const key = opts.manualUpload ? opts.targetKey : match?.key;
     if (!key) return null;
     const target = parseTargetSpecFromNodeKey(key);
@@ -4695,7 +4815,9 @@ export function approveCinemaResource(opts: {
     }
     const candidates = opts.manualUpload
       ? [...existing.filter(item => item.filePath !== winner.filePath), winner]
-      : existing.map(item => item.id === winner.id ? winner : item);
+      : existing.some(item => item.id === winner.id || item.filePath === winner.filePath)
+        ? existing.map(item => (item.id === winner.id || item.filePath === winner.filePath ? winner : item))
+        : [...existing, winner];
     if (!applyTargetWinner(state, target, winner, candidates)) return null;
     if (opts.manualUpload && target.targetType === "scene") {
       state.scenes[target.scene][target.node].isExactVisualReuse = false;
@@ -4707,17 +4829,29 @@ export function approveCinemaResource(opts: {
       if (jobNodeKey(job) !== key) continue;
       delete progress.jobs[job.id];
       cancelled.push(job.id);
-      db.prepare(
-        "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status = 'pending'",
-      ).run(now, job.id, opts.ownerId);
-      if (db.prepare(
-        "SELECT 1 FROM relay_messages WHERE id = ? AND owner_id = ? AND status = 'processing'",
-      ).get(job.id, opts.ownerId)) {
-        recipients.add(job.recipient.toLowerCase());
+      if (job.imageModel) {
+        db.prepare(
+          "UPDATE relay_image_jobs SET status = 'cancelled', stage = 'cancelled', updated_at = ? WHERE id = ? AND owner_id = ? AND status IN ('queued','running','persisting')",
+        ).run(now, job.id, opts.ownerId);
+      } else {
+        db.prepare(
+          "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status = 'pending'",
+        ).run(now, job.id, opts.ownerId);
+        if (
+          job.recipient &&
+          db.prepare(
+            "SELECT 1 FROM relay_messages WHERE id = ? AND owner_id = ? AND status = 'processing'",
+          ).get(job.id, opts.ownerId)
+        ) {
+          recipients.add(job.recipient.toLowerCase());
+        }
       }
     }
     for (const job of Object.values(progress.pendingQa)) {
-      if (jobNodeKey(job) === key) delete progress.pendingQa[job.id];
+      if (jobNodeKey(job) === key) {
+        delete progress.pendingQa[job.id];
+        cancelled.push(job.id);
+      }
     }
 
     let stopsQueued = 0;
@@ -4767,29 +4901,7 @@ export async function handleCinemaOwnerChat(opts: {
   const m = cinemaManagerInfo(opts.projectId);
   if (!m?.enabled) return;
 
-  // 1. Chat control: stop / pause or continue / resume / start
-  if (CHAT_STOP_RE.test(trimmed)) {
-    stopCinemaManager(opts.projectId, opts.ownerId);
-    return;
-  }
-  if (CHAT_START_RE.test(trimmed)) {
-    const res = await startCinemaManager(opts.projectId, opts.ownerId);
-    if (!res.ok) {
-      log(m, `Không thể tiếp tục sản xuất: ${res.message || res.error}`);
-    }
-    return;
-  }
-
-  if (opts.replyTo?.message_id && OWNER_APPROVE_RE.test(trimmed)) {
-    approveCinemaResource({
-      projectId: opts.projectId,
-      ownerId: opts.ownerId,
-      messageId: opts.replyTo.message_id,
-    });
-    return;
-  }
-
-  // 3. General @mention / feedback -> update roles.md / rules.md
+  // General @mention / feedback -> update roles.md / rules.md
   if (trimmed.includes("@")) {
     await analyzeAndMergeOwnerMessageToRules({
       projectId: opts.projectId,
@@ -4807,14 +4919,34 @@ export function mountCinemaManagers(app: Express): void {
     requireOwnerAuth,
     express.json({ limit: "16kb" }),
     async (req, res) => {
-      const { target_key, file_path, manual_upload } = req.body ?? {};
+      const { target_key, file_path, manual_upload, message_id } = req.body ?? {};
+      const ownerId = getOwnerAuth(req).userId;
+      if (message_id !== undefined) {
+        if (
+          typeof message_id !== "string" ||
+          !message_id.trim() ||
+          manual_upload !== undefined
+        ) {
+          res.status(400).json({ error: "invalid_resource_approval" });
+          return;
+        }
+        const ok = approveCinemaResource({
+          projectId: String(req.params.id),
+          ownerId,
+          messageId: message_id.trim(),
+          ...(typeof target_key === "string" && parseTargetSpecFromNodeKey(target_key)
+            ? { targetKey: target_key }
+            : {}),
+        });
+        res.status(ok ? 200 : 409).json(ok ? { ok } : { error: "resource_no_longer_approvable" });
+        return;
+      }
       const target = typeof target_key === "string" ? parseTargetSpecFromNodeKey(target_key) : null;
       if (!target || typeof file_path !== "string" || !file_path ||
           (manual_upload !== undefined && typeof manual_upload !== "boolean")) {
         res.status(400).json({ error: "invalid_resource_approval" });
         return;
       }
-      const ownerId = getOwnerAuth(req).userId;
       if (manual_upload) {
         if ((target.targetType === "scene" && target.node === "video") ||
             !file_path.startsWith("gw://") || !getGatewayFileForOwner(file_path, ownerId)) {

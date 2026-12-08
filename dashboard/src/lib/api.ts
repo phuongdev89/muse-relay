@@ -17,6 +17,8 @@ import type {
   FleetActivityItem,
   GroupBubble,
   GroupPost,
+  Koc,
+  KocImage,
   MessageParams,
   MigrationOverview,
   MigrationSyncSummary,
@@ -421,6 +423,10 @@ export async function sendGroupMessage(input: {
    * discipline on its behalf. */
   speaker?: SpeakerContext;
   ownerApprove?: boolean;
+  structuredMessages?: {
+    chat_type: "single" | "multiple";
+    messages: Array<{ recipient: string | null; content: string }>;
+  };
 }): Promise<{ error: string | null }> {
   const params: Record<string, unknown> = { prompt: input.prompt };
   if (input.referenceFilePaths && input.referenceFilePaths.length > 0) {
@@ -440,6 +446,9 @@ export async function sendGroupMessage(input: {
   }
   if (input.ownerApprove) {
     body.owner_approve = true;
+  }
+  if (input.structuredMessages) {
+    body.structured_messages = input.structuredMessages;
   }
   if (
     input.referenceFilePathsByRecipient &&
@@ -1334,6 +1343,7 @@ function mapOpenAIProxyError(codeOrMsg: string): string {
     case "timeout_45s":
     case "timeout_20s":
       return tNow("api.timeoutTest");
+    case "timeout_300s":
     case "timeout_180s":
     case "timeout_60s":
       return tNow("api.timeoutChat");
@@ -1427,6 +1437,14 @@ export interface OpenAIChatOptions {
   conversationId?: string;
   attachmentFilePaths?: string[];
   messageId?: string;
+  onDelta?: (text: string) => void;
+}
+
+export interface OpenAIStructuredMessageItem {
+  recipient: string | null;
+  recipient_kind?: "muse" | "openai" | null;
+  recipient_ref?: string | null;
+  content: string;
 }
 
 export async function callOpenAIChatCompletion(
@@ -1434,13 +1452,24 @@ export async function callOpenAIChatCompletion(
   history: OpenAIChatHistoryTurn[],
   prompt: string,
   options?: AbortSignal | OpenAIChatOptions,
-): Promise<{ content?: string; error?: string; verboseExchangeId?: string }> {
+): Promise<{
+  content?: string;
+  chatType?: "single" | "multiple";
+  messages?: OpenAIStructuredMessageItem[];
+  error?: string;
+  verboseExchangeId?: string;
+}> {
   const opts: OpenAIChatOptions =
     options && options instanceof AbortSignal ? { signal: options } : (options ?? {});
   const signal = opts.signal;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 190000);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const resetTimeout = () => {
+    clearTimeout(timeout);
+    timeout = setTimeout(() => controller.abort(), 310_000);
+  };
+  resetTimeout();
   const onExternalAbort = () => controller.abort();
   signal?.addEventListener("abort", onExternalAbort);
 
@@ -1466,6 +1495,7 @@ export async function callOpenAIChatCompletion(
       }),
       body: JSON.stringify({
         agent_id: agent.id,
+        ...(opts.onDelta ? { stream: true } : {}),
         messages,
         ...(opts.conversationId ? { conversation_id: opts.conversationId } : {}),
         ...(opts.messageId ? { message_id: opts.messageId } : {}),
@@ -1480,7 +1510,18 @@ export async function callOpenAIChatCompletion(
       return { error: tNow("api.sessionExpired") };
     }
 
-    const payload = await readJsonPayload(res);
+    let payload: Record<string, unknown> | null = null;
+    if (res.ok && res.body && res.headers.get("content-type")?.includes("text/event-stream")) {
+      await readSseJsonStream(res.body, (event, parsed) => {
+        if (!parsed || typeof parsed !== "object") return;
+        resetTimeout();
+        const frame = parsed as Record<string, unknown>;
+        if (event === "delta" && typeof frame.text === "string") opts.onDelta?.(frame.text);
+        if (event === "done") payload = frame;
+      });
+    } else {
+      payload = await readJsonPayload(res);
+    }
     if (!payload) {
       return { error: res.ok ? tNow("api.invalidJson") : `HTTP ${res.status}` };
     }
@@ -1491,11 +1532,47 @@ export async function callOpenAIChatCompletion(
       return { error: mapOpenAIProxyError(rawErr || `HTTP ${res.status}`), verboseExchangeId };
     }
 
-    const content = typeof payload.content === "string" ? payload.content : "";
+    const chatType =
+      payload.chat_type === "single" || payload.chat_type === "multiple"
+        ? payload.chat_type
+        : undefined;
+    const parsedMessages = Array.isArray(payload.messages)
+      ? payload.messages
+          .filter((m): m is Record<string, unknown> => Boolean(m) && typeof m === "object")
+          .map((m) => ({
+            recipient: typeof m.recipient === "string" && m.recipient.trim() ? m.recipient.trim() : null,
+            recipient_kind:
+              m.recipient_kind === "muse" || m.recipient_kind === "openai"
+                ? (m.recipient_kind as "muse" | "openai")
+                : m.recipient_kind === null
+                  ? null
+                  : undefined,
+            recipient_ref:
+              typeof m.recipient_ref === "string"
+                ? m.recipient_ref
+                : m.recipient_ref === null
+                  ? null
+                  : undefined,
+            content: typeof m.content === "string" ? m.content : "",
+          }))
+          .filter((m) => m.content.trim().length > 0)
+      : undefined;
+
+    const rawContent = typeof payload.content === "string" ? payload.content : "";
+    const content = rawContent.trim()
+      ? rawContent
+      : parsedMessages && parsedMessages.length > 0
+        ? parsedMessages.map((m) => m.content).join("\n\n")
+        : "";
     if (!content.trim()) {
       return { error: tNow("api.emptyReply"), verboseExchangeId };
     }
-    return { content, verboseExchangeId };
+    return {
+      content,
+      ...(chatType ? { chatType } : {}),
+      ...(parsedMessages && parsedMessages.length > 0 ? { messages: parsedMessages } : {}),
+      verboseExchangeId,
+    };
   } catch (err) {
     if (isAbortError(err)) {
       return { error: tNow("api.timeoutChat") };
@@ -1618,6 +1695,20 @@ function normalizeConversation(row: Record<string, unknown>): Conversation {
         ? row.system_prompt
         : null,
     is_production: Boolean(row.is_production),
+    production_project_id:
+      typeof row.production_project_id === "string" && row.production_project_id.trim().length > 0
+        ? row.production_project_id.trim()
+        : null,
+    production_tool_id:
+      typeof row.production_tool_id === "string" && row.production_tool_id.trim().length > 0
+        ? row.production_tool_id.trim()
+        : null,
+    production_manager_enabled: Boolean(row.production_manager_enabled),
+    production_manager_status:
+      typeof row.production_manager_status === "string" &&
+      row.production_manager_status.trim().length > 0
+        ? row.production_manager_status.trim()
+        : null,
     created_at: String(row.created_at),
   };
 }
@@ -1650,6 +1741,23 @@ export async function createConversation(input: {
   const row = payload?.data;
   if (!row || typeof row !== "object") return { error: tNow("api.createConvFailed") };
   return { data: normalizeConversation(row as Record<string, unknown>), error: null };
+}
+
+export async function renameConversation(id: string, title: string): Promise<Conversation> {
+  const trimmed = title.trim();
+  const { payload, error } = await gatewayRequest(
+    `/api/conversations/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ title: trimmed }),
+    },
+  );
+  if (error) throw new Error(error);
+  const row = payload?.data;
+  if (!row || typeof row !== "object") {
+    throw new Error(tNow("api.failed"));
+  }
+  return normalizeConversation(row as Record<string, unknown>);
 }
 
 export async function updateConversationSystemPrompt(
@@ -2252,6 +2360,13 @@ function parseToolProjectManager(raw: unknown): ToolProject["manager"] | undefin
     Number.isFinite(m.secondary_turns_remaining)
       ? { secondary_turns_remaining: m.secondary_turns_remaining }
       : {}),
+    ...(Array.isArray(m.active_targets)
+      ? {
+          active_targets: m.active_targets.filter(
+            (item): item is string => typeof item === "string" && item.trim().length > 0,
+          ),
+        }
+      : {}),
   };
 }
 
@@ -2298,8 +2413,8 @@ function normalizeSceneRole(raw: unknown, idx: number, total: number): CinemaFlo
     return raw;
   }
   if (idx === 0) return "hook";
+  if (idx === total - 1 && total > 1) return "reward";
   if (idx === 1) return "setup";
-  if (idx === total - 1) return "reward";
   return "body";
 }
 
@@ -2533,6 +2648,7 @@ export async function describeToolMediaObjective(
     kind: "image" | "video";
     language: "vi" | "en";
     has_character_reference: boolean;
+    force?: boolean;
   },
   signal: AbortSignal,
 ) {
@@ -2561,6 +2677,7 @@ export async function updateToolProject(
     secondary_controller_recipient?: string | null;
     status?: ToolProjectStatus;
     state?: CinemaFlowProjectState | Record<string, unknown>;
+    deleted_candidate_paths?: string[];
     base_updated_at?: string;
     base_state_revision?: number;
   },
@@ -2620,6 +2737,21 @@ export async function controlCinemaManager(
     },
   );
   return { manager: parseToolProjectManager(payload?.manager), error };
+}
+
+export async function approveCinemaMessage(
+  projectId: string,
+  messageId: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/manager/approve`,
+    {
+      method: "POST",
+      body: JSON.stringify({ message_id: messageId }),
+    },
+  );
+  if (error) return { ok: false, error };
+  return { ok: payload?.ok !== false, error: null };
 }
 
 export interface ToolStoryboardProgress {
@@ -3749,6 +3881,204 @@ export async function generateNodeLlmImage(
         : project?.state_revision,
     updated_at:
       typeof payload?.updated_at === "string" ? payload.updated_at : project?.updated_at,
+    error: null,
+  };
+}
+
+// ---- KOC management & character library materialization --------------------
+
+function parseKocImage(raw: unknown): KocImage | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const id = typeof r.id === "string" ? r.id.trim() : "";
+  const thumbUrl =
+    typeof r.thumb_url === "string" && r.thumb_url.trim()
+      ? r.thumb_url.trim()
+      : typeof r.url === "string" && r.url.trim()
+        ? r.url.trim()
+        : "";
+  if (!id || !thumbUrl) return null;
+  const rawFilename =
+    r.filename === null || typeof r.filename === "string"
+      ? r.filename
+      : r.original_name === null || typeof r.original_name === "string"
+        ? r.original_name
+        : undefined;
+  return {
+    id,
+    thumb_url: thumbUrl,
+    ...(typeof r.file_url === "string" && r.file_url.trim()
+      ? { file_url: r.file_url.trim() }
+      : {}),
+    ...(typeof r.koc_id === "string" ? { koc_id: r.koc_id } : {}),
+    ...(typeof r.file_path === "string" ? { file_path: r.file_path } : {}),
+    ...(rawFilename !== undefined ? { filename: rawFilename } : {}),
+    ...(r.mime_type === null || typeof r.mime_type === "string"
+      ? { mime_type: r.mime_type }
+      : {}),
+    ...(r.size_bytes === null || typeof r.size_bytes === "number"
+      ? { size_bytes: r.size_bytes }
+      : {}),
+    ...(typeof r.created_at === "string" ? { created_at: r.created_at } : {}),
+  };
+}
+
+function parseKoc(raw: unknown): Koc | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const id = typeof r.id === "string" ? r.id.trim() : "";
+  const name = typeof r.name === "string" ? r.name : "";
+  if (!id || !name) return null;
+  const images = Array.isArray(r.images)
+    ? r.images.map(parseKocImage).filter((img): img is KocImage => Boolean(img))
+    : [];
+  return {
+    id,
+    name,
+    persona: typeof r.persona === "string" ? r.persona : "",
+    avatar_image_id:
+      typeof r.avatar_image_id === "string" && r.avatar_image_id.trim()
+        ? r.avatar_image_id.trim()
+        : null,
+    images,
+    created_at: typeof r.created_at === "string" ? r.created_at : "",
+    updated_at: typeof r.updated_at === "string" ? r.updated_at : "",
+  };
+}
+
+export async function listKocs(): Promise<{ kocs: Koc[]; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/kocs");
+  if (error) return { kocs: [], error };
+  const rawList = Array.isArray(payload?.kocs)
+    ? payload.kocs
+    : Array.isArray(payload?.data)
+      ? payload.data
+      : Array.isArray(payload)
+        ? (payload as unknown[])
+        : null;
+  if (!rawList) return { kocs: [], error: tNow("api.invalidJson") };
+  return {
+    kocs: rawList.map(parseKoc).filter((item): item is Koc => Boolean(item)),
+    error: null,
+  };
+}
+
+export async function createKoc(input: {
+  name: string;
+  persona: string;
+}): Promise<{ koc: Koc | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/kocs", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { koc: null, error };
+  const koc = parseKoc(payload?.koc ?? payload?.data ?? payload);
+  if (!koc) return { koc: null, error: tNow("api.invalidJson") };
+  return { koc, error: null };
+}
+
+export async function updateKoc(
+  id: string,
+  patch: {
+    name?: string;
+    persona?: string;
+    avatar_image_id?: string | null;
+  },
+): Promise<{ koc: Koc | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(`/api/kocs/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+  if (error) return { koc: null, error };
+  const koc = parseKoc(payload?.koc ?? payload?.data ?? payload);
+  if (!koc) return { koc: null, error: tNow("api.invalidJson") };
+  return { koc, error: null };
+}
+
+export async function deleteKoc(id: string): Promise<string | null> {
+  const { error } = await gatewayRequest(`/api/kocs/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  return error;
+}
+
+export async function uploadKocImage(
+  kocId: string,
+  file: File,
+): Promise<{ image: KocImage | null; error: string | null }> {
+  if (file.size <= 0 || file.size > MAX_UPLOAD_BYTES) {
+    return {
+      image: null,
+      error: tNow("composer.fileSizeErr", { name: file.name }),
+    };
+  }
+  try {
+    const res = await fetch(`/api/kocs/${encodeURIComponent(kocId)}/images`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: buildAuthHeaders({
+        "Content-Type": "application/octet-stream",
+        "x-file-name": encodeURIComponent(file.name),
+      }),
+      body: file,
+    });
+    const payload = await readJsonPayload(res);
+    if (res.status === 401) {
+      setAuthToken(null);
+      window.dispatchEvent(new Event("mr:session-expired"));
+      return { image: null, error: tNow("api.sessionExpired") };
+    }
+    if (!res.ok) {
+      const errMsg =
+        typeof payload?.message === "string" && payload.message.trim()
+          ? payload.message.trim()
+          : "";
+      const errCode =
+        typeof payload?.error === "string" && payload.error.trim()
+          ? payload.error.trim()
+          : "";
+      return { image: null, error: errMsg || errCode || `HTTP ${res.status}` };
+    }
+    const image = parseKocImage(payload?.image ?? payload?.data ?? payload);
+    if (!image) return { image: null, error: tNow("api.invalidJson") };
+    return { image, error: null };
+  } catch (err) {
+    return { image: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function deleteKocImage(kocId: string, imageId: string): Promise<string | null> {
+  const { error } = await gatewayRequest(
+    `/api/kocs/${encodeURIComponent(kocId)}/images/${encodeURIComponent(imageId)}`,
+    { method: "DELETE" },
+  );
+  return error;
+}
+
+export async function materializeKocRefs(
+  kocId: string,
+  imageIds: string[],
+): Promise<{ refs: CinemaFlowMediaRef[]; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/kocs/${encodeURIComponent(kocId)}/materialize`,
+    {
+      method: "POST",
+      body: JSON.stringify({ image_ids: imageIds }),
+    },
+  );
+  if (error) return { refs: [], error };
+  const rawList = Array.isArray(payload?.refs)
+    ? payload.refs
+    : Array.isArray(payload?.media_refs)
+      ? payload.media_refs
+      : Array.isArray(payload?.data)
+        ? payload.data
+        : null;
+  if (!rawList) return { refs: [], error: tNow("api.invalidJson") };
+  return {
+    refs: rawList
+      .map(parseMediaRefPayload)
+      .filter((item): item is CinemaFlowMediaRef => Boolean(item)),
     error: null,
   };
 }

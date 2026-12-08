@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {canvasPreviewImages,canvasPreviewVideos,candidateIndexAfterDeletion,previewImageGallery,previewVideoGallery,canvasFrameCandidatePreviews,canvasVideoCandidatePreviews,canvasAssetCandidatePreviews,canvasPreviewObjective,getPreviousFrameNodePreview} from '../dashboard/src/components/studio/canvasPreview.js';
+import {canvasPreviewImages,canvasPreviewVideos,candidateIndexAfterDeletion,previewImageGallery,previewVideoGallery,canvasFrameCandidatePreviews,canvasVideoCandidatePreviews,canvasAssetCandidatePreviews,canvasPreviewObjective,getPreviousFrameNodePreview,detectMediaOrientation,parseAspectRatioDimensions,computePreviewStageFrame,computeNodeCandidateProgress,filterDeletedMediaRefs} from '../dashboard/src/components/studio/canvasPreview.js';
 const image=(file_path:string)=>({id:file_path,file_path});
 const remaining=[image('before'),image('after'),image('last')] as any[];
 assert.equal(candidateIndexAfterDeletion(remaining,1),1,'deleting the middle opens the following image');
@@ -93,6 +93,122 @@ assert.notEqual(canvasPreviewObjective({...candidate, nodeKey: "end_0"}, objecti
 assert.equal(canvasPreviewObjective({file_path: "clip", type: "video", title: "Video", nodeKey: "video_0"}, objectiveScenes).prompt, "Follow the character across the room");
 assert.equal(canvasPreviewObjective(assets[0]!, objectiveScenes, [{id: "asset", prompt: "Show the prop"} as any]).prompt, "Show the prop");
 assert.equal(canvasPreviewObjective(items[0]!, objectiveScenes).prompt, "");
+
+// Orientation detection & responsive stage sizing tests
+assert.equal(detectMediaOrientation({ width: 1280, height: 720 }), "landscape");
+assert.equal(detectMediaOrientation({ width: 720, height: 1280 }), "portrait");
+assert.equal(detectMediaOrientation({ width: 1024, height: 1024 }), "square");
+assert.equal(detectMediaOrientation({ width: 1050, height: 1000 }), "square");
+assert.equal(detectMediaOrientation({ width: 400, height: 500 }), "portrait");
+assert.equal(detectMediaOrientation(null), "landscape");
+assert.deepEqual(parseAspectRatioDimensions("9:16"), { width: 9, height: 16 });
+assert.deepEqual(parseAspectRatioDimensions("16:9"), { width: 16, height: 9 });
+assert.equal(parseAspectRatioDimensions("invalid"), null);
+
+const desktopPortrait = computePreviewStageFrame({
+  naturalDims: { width: 720, height: 1280 },
+  viewportWidth: 1440,
+  viewportHeight: 900,
+  hasObjective: true,
+  hasPrevNodeOpen: false,
+  hasSideArrows: true,
+  navItemCount: 8,
+});
+assert.equal(desktopPortrait.orientation, "portrait");
+assert.equal(desktopPortrait.sideBySideObjective, true);
+assert.equal(desktopPortrait.arrowMode, "outside");
+assert.ok(Math.abs(desktopPortrait.width / desktopPortrait.height - 9 / 16) < 0.02, "portrait ratio preserved");
+assert.ok((desktopPortrait.dialogWidth ?? 0) < 900, "portrait dialog avoids excessive empty width");
+
+const desktopLandscape = computePreviewStageFrame({
+  naturalDims: { width: 1920, height: 1080 },
+  viewportWidth: 1440,
+  viewportHeight: 900,
+  hasObjective: true,
+  hasPrevNodeOpen: false,
+  hasSideArrows: true,
+  navItemCount: 8,
+});
+assert.equal(desktopLandscape.orientation, "landscape");
+assert.equal(desktopLandscape.sideBySideObjective, false);
+assert.ok(Math.abs(desktopLandscape.width / desktopLandscape.height - 16 / 9) < 0.02, "landscape ratio preserved");
+
+const desktopSquare = computePreviewStageFrame({
+  naturalDims: { width: 1024, height: 1024 },
+  viewportWidth: 1440,
+  viewportHeight: 900,
+  hasObjective: true,
+  hasPrevNodeOpen: false,
+  hasSideArrows: false,
+  navItemCount: 16,
+});
+assert.equal(desktopSquare.orientation, "square");
+assert.equal(desktopSquare.sideBySideObjective, true);
+assert.equal(desktopSquare.width, desktopSquare.height, "square dimensions match 1:1");
+
+const mobilePortrait = computePreviewStageFrame({
+  naturalDims: { width: 720, height: 1280 },
+  viewportWidth: 375,
+  viewportHeight: 812,
+  hasObjective: true,
+  hasPrevNodeOpen: false,
+  hasSideArrows: true,
+  navItemCount: 14,
+});
+assert.equal(mobilePortrait.orientation, "portrait");
+assert.equal(mobilePortrait.sideBySideObjective, false);
+assert.equal(mobilePortrait.arrowMode, "outside");
+assert.equal(mobilePortrait.dialogWidth, null);
+assert.ok(mobilePortrait.width + 68 <= 359, "mobile portrait stage + flanking arrows fit within 375px viewport");
+
+const mobileLandscape = computePreviewStageFrame({
+  naturalDims: { width: 1280, height: 720 },
+  viewportWidth: 375,
+  viewportHeight: 812,
+  hasObjective: true,
+  hasPrevNodeOpen: false,
+  hasSideArrows: true,
+  navItemCount: 14,
+});
+assert.equal(mobileLandscape.orientation, "landscape");
+assert.equal(mobileLandscape.arrowMode, "overlay");
+assert.ok(mobileLandscape.width <= 355 && mobileLandscape.width >= 320, "mobile landscape uses full inner width");
+
+// Candidate progress during incremental delivery & deletion
+assert.deepEqual(
+  computeNodeCandidateProgress({ readyCount: 2, expectedTotal: 4, completedCount: 2 }),
+  { ready: 2, total: 4, pending: 2 },
+  "initial incremental progress 2/4 with 2 pending",
+);
+assert.deepEqual(
+  computeNodeCandidateProgress({ readyCount: 1, expectedTotal: 4, completedCount: 2 }),
+  { ready: 1, total: 3, pending: 2 },
+  "deleting 1 candidate while 2 agents remain keeps pending=2 and adjusts total to 1/3",
+);
+assert.deepEqual(
+  computeNodeCandidateProgress({ readyCount: 3, expectedTotal: 4, completedCount: 4 }),
+  { ready: 3, total: 3, pending: 0 },
+  "when all 4 agents complete after 1 deletion, progress settles at 3/3 with 0 pending",
+);
+assert.deepEqual(
+  computeNodeCandidateProgress({ readyCount: 2, expectedTotal: 0 }),
+  { ready: 2, total: 2, pending: 0 },
+  "fallback when expectedTotal is omitted",
+);
+
+// Deleted candidate path/id filtering
+const filteredRefs = filterDeletedMediaRefs(
+  [
+    { id: "c1", file_path: "/tmp/a.png", file_name: "a.png", mime_type: "image/png" },
+    { id: "c2", file_path: "/tmp/b.png", file_name: "b.png", mime_type: "image/png" },
+    { id: "c3", file_path: "/tmp/c.png", file_name: "c.png", mime_type: "image/png" },
+  ],
+  new Set(["c1"]),
+  new Set(["/tmp/b.png"]),
+);
+assert.equal(filteredRefs.length, 1);
+assert.equal(filteredRefs[0].id, "c3");
+
 const dir=await mkdtemp(path.join(tmpdir(),'canvas-duration-'));
 process.env.RELAY_DB_PATH=path.join(dir,'test.db');
 try{

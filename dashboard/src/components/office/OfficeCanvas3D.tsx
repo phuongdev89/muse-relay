@@ -95,9 +95,9 @@ function computePresetCamera(
     };
   }
   if (preset === "canteen") {
-    const cx = (pos.canteen.vending.x + bounds.maxX) * 0.5;
-    const cz = (bounds.minZ + bounds.maxZ) * 0.5 - 0.4;
-    const spanC = Math.max(11.5, bounds.maxX - pos.canteen.vending.x + 3);
+    const cx = (bounds.minX + pos.cafeOrder.x) * 0.5;
+    const cz = pos.baristaHome.z;
+    const spanC = Math.max(8, pos.cafeOrder.x - bounds.minX + 3);
     return {
       target: new THREE.Vector3(cx, 0.45, cz),
       position: new THREE.Vector3(
@@ -133,6 +133,7 @@ export interface OfficeCanvas3DMember {
   bunk_slot?: number;
   avatar_color?: string;
   active_jobs_count?: number;
+  active_action?: string | null;
 }
 
 export interface OfficeCanvas3DProps {
@@ -143,8 +144,11 @@ export interface OfficeCanvas3DProps {
     bubble_kind?: "assign" | "receive" | "work" | "present" | "error" | "chat" | null;
     event_id?: string | null;
   } | null;
+  bossDisplayName?: string;
+  secretaryDisplayName?: string;
   members: OfficeCanvas3DMember[];
   tasks: Array<{
+    task_type?: string;
     assignee_member_id: string | null;
     status: string;
   }>;
@@ -227,6 +231,7 @@ interface BaristaServiceState {
   line: string;
   thanked?: boolean;
   isHost?: boolean;
+  isCounterOrder?: boolean;
 }
 
 interface LeisurePlan {
@@ -239,6 +244,7 @@ interface LeisurePlan {
   facing: number;
   labelUntil: number;
   peerId?: string;
+  cafeServed?: boolean;
   label?: string;
   replied?: boolean;
   fightUntil?: number;
@@ -289,16 +295,28 @@ interface NpcRestroomVisit {
   line: string;
 }
 
+const CAFE_ORDERS = {
+  drink: { ask: "Cho mình một ly nước nhé.", serve: "Nước của bạn đây." },
+  coffee: { ask: "Cho mình một ly cà phê nhé.", serve: "Cà phê của bạn đây." },
+  snack: { ask: "Cho mình một phần đồ ăn vặt nhé.", serve: "Đồ ăn của bạn đây." },
+} as const;
+
+function isCafeOrder(kind: LeisureKind): kind is keyof typeof CAFE_ORDERS {
+  return kind === "drink" || kind === "coffee" || kind === "snack";
+}
+
 function getZoneForX(
   x: number,
   z: number,
   pos: OfficePositions,
 ): "boss" | "lounge" | "work" | "dorm" | "restroom" {
+  const restroom = pos.restroom.bounds;
+  if (x >= restroom.minX && x < restroom.maxX && z >= restroom.minZ && z <= restroom.maxZ) return "restroom";
   if (x < pos.workDivX) {
     return z < pos.bossDivZ ? "boss" : "lounge";
   }
-  if (x < pos.dormDivX) return "work";
-  return z >= pos.restroom.bounds.minZ ? "restroom" : "dorm";
+  if (x < pos.dormDivX || z >= pos.entranceMinZ) return "work";
+  return "dorm";
 }
 
 function buildSecretaryPath(
@@ -481,6 +499,20 @@ function stepGuardToward(
   const gz = guard.root.position.z;
   const curZone = getZoneForX(gx, gz, pos);
   const destZone = getZoneForX(destX, destZ, pos);
+  const atEntrance = gx >= pos.dormDivX && gz >= pos.entranceMinZ;
+  const headingToEntrance = destX >= pos.dormDivX && destZ >= pos.entranceMinZ;
+  const entranceCrossingZ = pos.entranceMinZ + 0.55;
+
+  if (atEntrance && !headingToEntrance) {
+    guard.tx = pos.dormDivX - 0.45;
+    guard.tz = entranceCrossingZ;
+    return;
+  }
+  if (curZone === "work" && headingToEntrance && !atEntrance && gz < entranceCrossingZ - 0.25) {
+    guard.tx = pos.dormDivX - 0.45;
+    guard.tz = entranceCrossingZ;
+    return;
+  }
 
   if (curZone === destZone) {
     guard.tx = destX;
@@ -509,7 +541,7 @@ function stepGuardToward(
   if (curZone === "dorm") {
     stepDoorX(pos.dormDivX, pos.doorDormToWork, pos.doorWorkToDorm);
   } else if (curZone === "restroom") {
-    stepDoorX(pos.dormDivX, pos.doorRestroomToWork, pos.doorWorkToRestroom);
+    stepDoorX(pos.workDivX, pos.doorRestroomToWork, pos.doorWorkToRestroom);
   } else if (curZone === "lounge") {
     if (destZone === "boss") {
       stepDoorZ(pos.bossDivZ, pos.doorBossToLounge, {
@@ -534,7 +566,7 @@ function stepGuardToward(
     if (destZone === "dorm") {
       stepDoorX(pos.dormDivX, pos.doorWorkToDorm, pos.doorDormToWork);
     } else if (destZone === "restroom") {
-      stepDoorX(pos.dormDivX, pos.doorWorkToRestroom, pos.doorRestroomToWork);
+      stepDoorX(pos.workDivX, pos.doorWorkToRestroom, pos.doorRestroomToWork);
     } else if (destZone === "boss") {
       stepDoorX(pos.workDivX, pos.doorWorkToBoss, pos.doorBossToWork);
     } else {
@@ -586,6 +618,8 @@ function buildNpcRestroomRoute(
 
 export function OfficeCanvas3D({
   director,
+  bossDisplayName,
+  secretaryDisplayName,
   members,
   tasks,
   projects = [],
@@ -656,6 +690,9 @@ export function OfficeCanvas3D({
   const npcRestroomVisitsRef = useRef(new Map<string, NpcRestroomVisit>());
   const nextNpcRestroomRef = useRef(new Map<string, number>());
   const workingDeskIndicesRef = useRef(new Set<number>());
+  const paintingDeskIndicesRef = useRef(new Set<number>());
+  const shadowDirtyRef = useRef(true);
+  const staffDeskMapRef = useRef(new Map<string, OfficeWaypoint>());
   const guestRepliesRef = useRef(
     new Map<string, { text: string; until: number; isApprovalOk?: boolean }>(),
   );
@@ -704,6 +741,8 @@ export function OfficeCanvas3D({
     renderer.toneMappingExposure = 1.06;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = true;
     wrap.prepend(renderer.domElement);
 
     const pmrem = new THREE.PMREMGenerator(renderer);
@@ -819,7 +858,7 @@ export function OfficeCanvas3D({
     const pos = initialEnv.positions;
     const dirActor = createChibi3D(scene, labelsEl, {
       id: "__director__",
-      name: director?.display_name || "Sếp LLM",
+      name: bossDisplayName || director?.display_name || "Sếp LLM",
       x: pos.bossHome.x,
       z: pos.bossHome.z,
       rot: pos.bossHome.rot,
@@ -829,7 +868,7 @@ export function OfficeCanvas3D({
     });
     const secActor = createChibi3D(scene, labelsEl, {
       id: "__secretary__",
-      name: "Thư ký",
+      name: secretaryDisplayName || "Thư ký",
       x: pos.secretaryHome.seatX,
       z: pos.secretaryHome.seatZ,
       rot: pos.secretaryHome.rot,
@@ -851,7 +890,7 @@ export function OfficeCanvas3D({
     });
     const baristaActor = createChibi3D(scene, labelsEl, {
       id: "__barista__",
-      name: "Pha chế",
+      name: "Lễ tân",
       x: pos.baristaHome.x,
       z: pos.baristaHome.z,
       rot: pos.baristaHome.rot,
@@ -869,13 +908,23 @@ export function OfficeCanvas3D({
     actorsRef.current.set("__barista__", baristaActor);
     nextBaristaServeRef.current = performance.now() / 1000 + 18 + Math.random() * 14;
 
-    const clock = new THREE.Clock();
     const projVec = new THREE.Vector3();
-    let lastTime = 0;
+    let lastPerfMs = performance.now();
+    let elapsedTime = 0;
     let rafId = 0;
+    let disposed = false;
+    let shadowFrameCounter = 0;
     let guardScoldUntil = 0;
     const hostReplies = new Map<string, { text: string; until: number }>();
     const fightClouds = new Map<string, THREE.Group>();
+    const activeWalkers: Array<[string, LeisurePlan, ChibiActor]> = [];
+    const activeClouds = new Set<string>();
+    const hasRestroomLeisurePlan = (): boolean => {
+      for (const p of leisurePlansRef.current.values()) {
+        if (p.kind === "restroom" || p.kind === "washFace") return true;
+      }
+      return false;
+    };
     const dustGeometry = new THREE.SphereGeometry(0.55, 8, 6);
     const dustMaterial = new THREE.MeshStandardMaterial({ color: "#d6d3cf", roughness: 1 });
     const sparkGeometry = new THREE.OctahedronGeometry(0.22);
@@ -1274,21 +1323,6 @@ export function OfficeCanvas3D({
       const tray = barista.accessories.tray;
       const isReacting = hostReplies.has("__barista__");
 
-      if (guests.length === 0) {
-        baristaServiceRef.current = null;
-        if (tray) tray.visible = false;
-        barista.tx = curPos.baristaHome.x;
-        barista.tz = curPos.baristaHome.z;
-        if (isReacting) {
-          barista.state = "receive";
-        } else {
-          barista.tRot = curPos.baristaHome.rot;
-          barista.state = "sleep";
-          setActorBubble(barista, null);
-        }
-        return;
-      }
-
       let service = baristaServiceRef.current;
       if (!service) {
         barista.tx = curPos.baristaHome.x;
@@ -1302,7 +1336,28 @@ export function OfficeCanvas3D({
         }
         if (tray) tray.visible = false;
 
-        if (!isReacting && now >= nextBaristaServeRef.current) {
+        const order = [...leisurePlansRef.current].find(([, plan]) =>
+          plan.phase === "rest" && !plan.cafeServed && isCafeOrder(plan.kind),
+        );
+        const orderKind = order?.[1].kind;
+        if (order && orderKind && isCafeOrder(orderKind)) {
+          const [id] = order;
+          const handoff = curPos.cafeHandoff;
+          service = {
+            phase: "outbound",
+            wpIndex: 0,
+            until: 0,
+            guestId: id,
+            serveX: handoff.x,
+            serveZ: handoff.z,
+            serveRot: handoff.rot,
+            line: CAFE_ORDERS[orderKind].serve,
+            route: [curPos.cafeSupplies[orderKind], handoff],
+            returnRoute: [curPos.baristaHome],
+            isCounterOrder: true,
+          };
+          baristaServiceRef.current = service;
+        } else if (!isReacting && guests.length > 0 && now >= nextBaristaServeRef.current) {
           const line = BARISTA_SERVE_LINES[Math.floor(Math.random() * BARISTA_SERVE_LINES.length)]!;
           type ServeCandidate = {
             id: string;
@@ -1394,7 +1449,7 @@ export function OfficeCanvas3D({
       if (service.phase === "outbound") {
         if (tray) tray.visible = true;
         barista.state = "present";
-        setActorBubble(barista, service.line, "chat");
+        setActorBubble(barista, service.isCounterOrder ? "Mình lấy đồ ngay." : service.line, "chat");
         const wp = service.route[service.wpIndex];
         if (!wp) {
           service.phase = "serve";
@@ -1418,7 +1473,15 @@ export function OfficeCanvas3D({
         if (!service.thanked) {
           service.thanked = true;
           const thanks = GUEST_THANKS_LINES[Math.floor(Math.random() * GUEST_THANKS_LINES.length)]!;
-          if (service.isHost) {
+          if (service.isCounterOrder) {
+            const plan = leisurePlansRef.current.get(service.guestId);
+            if (plan?.phase === "rest" && isCafeOrder(plan.kind)) {
+              plan.cafeServed = true;
+              plan.until = now + 6;
+              plan.label = thanks;
+              plan.labelUntil = now + 2.8;
+            }
+          } else if (service.isHost) {
             const busy =
               (service.guestId === "__director__" && bossApprovalAnnounceRef.current) ||
               (service.guestId === "__secretary__" && secretaryDeliveryRef.current);
@@ -1515,7 +1578,7 @@ export function OfficeCanvas3D({
             actor.tz = visit.homePos.z;
             actor.tRot = visit.homeRot;
             actor.state = "sit";
-            nextNpcRestroomRef.current.set(id, now + npcRestroomDelay(42, 44, now - visit.startedAt));
+            nextNpcRestroomRef.current.set(id, now + npcRestroomDelay(id === "__director__" ? 160 : 95, 60, now - visit.startedAt));
             return;
           }
           actor.tx = wp.x;
@@ -1528,7 +1591,7 @@ export function OfficeCanvas3D({
               actor.tz = visit.homePos.z;
               actor.tRot = visit.homeRot;
               actor.state = "sit";
-              nextNpcRestroomRef.current.set(id, now + npcRestroomDelay(42, 44, now - visit.startedAt));
+              nextNpcRestroomRef.current.set(id, now + npcRestroomDelay(id === "__director__" ? 160 : 95, 60, now - visit.startedAt));
             }
           }
         }
@@ -1536,10 +1599,7 @@ export function OfficeCanvas3D({
 
       // Keep restroom occupancy low (1 NPC or Muse inside at a time)
       const restroomBusy =
-        npcRestroomVisitsRef.current.size > 0 ||
-        [...leisurePlansRef.current.values()].some(
-          (p) => p.kind === "restroom" || p.kind === "washFace",
-        );
+        npcRestroomVisitsRef.current.size > 0 || hasRestroomLeisurePlan();
       if (restroomBusy) return;
 
       const tryStartVisit = (
@@ -1551,7 +1611,7 @@ export function OfficeCanvas3D({
         staggerOffset: number,
       ) => {
         if (!nextNpcRestroomRef.current.has(id)) {
-          nextNpcRestroomRef.current.set(id, now + npcRestroomDelay(staggerOffset, 20));
+          nextNpcRestroomRef.current.set(id, now + npcRestroomDelay(staggerOffset + (role === "director" ? 120 : 65), 40));
         }
         if (!canLeave || now < nextNpcRestroomRef.current.get(id)!) return false;
         const kind: "restroom" | "washFace" = Math.random() < 0.65 ? "restroom" : "washFace";
@@ -1632,13 +1692,19 @@ export function OfficeCanvas3D({
     };
 
     const animate = () => {
+      if (disposed || document.hidden) {
+        rafId = 0;
+        return;
+      }
       rafId = requestAnimationFrame(animate);
-      const t = clock.getElapsedTime();
-      const dt = Math.min(0.1, Math.max(0.001, t - lastTime));
-      lastTime = t;
+      const perfMs = performance.now();
+      const dt = Math.min(0.1, Math.max(0.001, (perfMs - lastPerfMs) / 1000));
+      lastPerfMs = perfMs;
+      elapsedTime += dt;
+      const t = elapsedTime;
       const cw = viewW;
       const ch = viewH;
-      const now = performance.now() / 1000;
+      const now = perfMs / 1000;
       const positions = positionsRef.current;
       if (!positions) return;
 
@@ -1710,37 +1776,31 @@ export function OfficeCanvas3D({
         let plan = leisurePlansRef.current.get(id);
         if (!nextLeisureRef.current.has(id)) nextLeisureRef.current.set(id, now + 3 + Math.random() * 9);
         if (!plan && now >= nextLeisureRef.current.get(id)!) {
-          const peer = [...idleHomesRef.current.entries()].find(
-            ([peerId, peerHome]) =>
+          let peerEntry: [string, OfficeWaypoint] | undefined;
+          for (const entry of idleHomesRef.current) {
+            const [peerId, peerHome] = entry;
+            if (
               peerId !== id &&
               !leisurePlansRef.current.has(peerId) &&
               Math.abs(peerHome.z - home.z) < 1 &&
-              Math.abs(peerHome.x - home.x) < 5,
-          );
-          const restroomOccupied =
-            npcRestroomVisitsRef.current.size > 0 ||
-            [...leisurePlansRef.current.values()].some(
-              (p) => p.kind === "restroom" || p.kind === "washFace",
-            );
+              Math.abs(peerHome.x - home.x) < 5
+            ) {
+              peerEntry = entry;
+              break;
+            }
+          }
+          const cafeOccupied = [...leisurePlansRef.current.values()].some((plan) => isCafeOrder(plan.kind));
+          const restroomOccupied = npcRestroomVisitsRef.current.size > 0 || hasRestroomLeisurePlan();
           const activities: LeisureKind[] = [
-            "walk",
-            "window",
-            "drink",
-            "coffee",
-            "snack",
-            "guard",
-            "sneak",
-            "secretary",
-            "boss",
-            "leaves",
-            "teaseBarista",
-            ...(!restroomOccupied ? (["restroom", "washFace"] as const) : []),
+            "walk", "window", "guard", "sneak", "secretary", "boss", "leaves", "teaseBarista",
           ];
+          if (!cafeOccupied) activities.push("drink", "coffee", "snack");
+          if (!restroomOccupied && Math.random() < 0.25) activities.push("restroom", "washFace");
           const kind: LeisureKind =
-            Math.random() < 0.25 && peer
+            Math.random() < 0.25 && peerEntry
               ? "chat"
               : activities[Math.floor(Math.random() * activities.length)]!;
-          const aisleX = Math.min(positions.dormDivX - 3.6, home.x + 1.9);
+          const aisleX = Math.min(positions.dormDivX - 0.65, home.x + 1.65);
           const plant =
             positions.plants.length > 0
               ? positions.plants[Math.floor(Math.random() * positions.plants.length)]!
@@ -1751,14 +1811,10 @@ export function OfficeCanvas3D({
               : { x: (positions.workDivX + positions.dormDivX) / 2, z: positions.bounds.minZ + 1.6, view: null as unknown as THREE.Mesh };
 
           const destination: OfficeWaypoint =
-            kind === "chat" && peer
-              ? { x: (home.x + peer[1].x) / 2, z: home.z + 1.6 }
-              : kind === "drink"
-                ? { x: positions.canteen.water.x, z: positions.canteen.water.z }
-                : kind === "coffee"
-                  ? { x: positions.canteen.coffee.x, z: positions.canteen.coffee.z }
-                  : kind === "snack"
-                    ? { x: positions.canteen.vending.x, z: positions.canteen.vending.z }
+            kind === "chat" && peerEntry
+              ? { x: (home.x + peerEntry[1].x) / 2, z: home.z + 1.6 }
+              : isCafeOrder(kind)
+                ? positions.cafeOrder
                     : kind === "guard"
                       ? { x: positions.guardHome.x - 1.1, z: positions.guardHome.z - 0.6 }
                       : kind === "sneak"
@@ -1789,12 +1845,8 @@ export function OfficeCanvas3D({
           const facing =
             kind === "window"
               ? Math.PI
-              : kind === "drink"
-                ? positions.canteen.water.rot
-                : kind === "coffee"
-                  ? positions.canteen.coffee.rot
-                  : kind === "snack"
-                    ? positions.canteen.vending.rot
+              : isCafeOrder(kind)
+                ? positions.cafeOrder.rot
                     : kind === "teaseBarista"
                       ? positions.baristaTeasePoint.rot
                       : kind === "restroom"
@@ -1827,32 +1879,38 @@ export function OfficeCanvas3D({
               destination,
             ];
           } else if (kind === "restroom" || kind === "washFace") {
-            const frontWalkZ = Math.max(positions.workAisleZ, positions.doorWorkToRestroom.z);
+            const frontWalkZ = positions.doorWorkToRestroom.z;
             route = [
               { x: home.x, z: home.z + 1.4 },
               { x: aisleX, z: home.z + 1.4 },
-              { x: aisleX, z: frontWalkZ },
+              { x: aisleX, z: positions.workAisleZ },
+              { x: positions.workLeftAisleX, z: positions.workAisleZ },
               { x: positions.doorWorkToRestroom.x, z: frontWalkZ },
               positions.doorWorkToRestroom,
               positions.doorRestroomToWork,
               destination,
             ];
           } else if (kind === "guard" || kind === "sneak") {
-            const frontWalkZ = Math.max(positions.workAisleZ, positions.bounds.maxZ - 3.0);
-            route = [
-              { x: home.x, z: home.z + 1.4 },
-              { x: aisleX, z: home.z + 1.4 },
-              { x: aisleX, z: frontWalkZ },
-              { x: destination.x, z: frontWalkZ },
-              destination,
-            ];
-          } else if (kind === "drink" || kind === "coffee" || kind === "snack") {
+            const frontWalkZ = positions.entranceMinZ + 0.55;
             route = [
               { x: home.x, z: home.z + 1.4 },
               { x: aisleX, z: home.z + 1.4 },
               { x: aisleX, z: positions.workAisleZ },
-              { x: positions.dormDivX - 3.0, z: positions.workAisleZ },
-              { x: positions.dormDivX - 3.0, z: destination.z },
+              { x: positions.dormDivX - 0.65, z: positions.workAisleZ },
+              { x: positions.dormDivX - 0.65, z: frontWalkZ },
+              { x: destination.x, z: frontWalkZ },
+              destination,
+            ];
+          } else if (isCafeOrder(kind)) {
+            route = [
+              { x: home.x, z: home.z + 1.4 },
+              { x: aisleX, z: home.z + 1.4 },
+              { x: aisleX, z: positions.workAisleZ },
+              { x: positions.workLeftAisleX, z: positions.workAisleZ },
+              positions.doorWorkToLounge,
+              positions.doorLoungeToWork,
+              { x: positions.loungeAisleX, z: positions.bossDivZ + 4.5 },
+              { x: positions.cafeOrder.x, z: positions.bossDivZ + 4.5 },
               destination,
             ];
           } else {
@@ -1870,16 +1928,16 @@ export function OfficeCanvas3D({
             route,
           };
           leisurePlansRef.current.set(id, plan);
-          if (kind === "chat" && peer) {
-            leisurePlansRef.current.set(peer[0], {
+          if (kind === "chat" && peerEntry) {
+            leisurePlansRef.current.set(peerEntry[0], {
               kind,
-              home: peer[1],
+              home: peerEntry[1],
               waypoint: 0,
               phase: "outbound",
               until: 0,
               facing: Math.PI,
               labelUntil: now + 3,
-              route: [{ x: peer[1].x, z: peer[1].z + 1.6 }, { x: destination.x + 0.7, z: destination.z }],
+              route: [{ x: peerEntry[1].x, z: peerEntry[1].z + 1.6 }, { x: destination.x + 0.7, z: destination.z }],
             });
           }
         }
@@ -1904,7 +1962,9 @@ export function OfficeCanvas3D({
             }
           }
           actor.tRot = plan.facing;
-          if (["chat", "guard", "secretary", "boss"].includes(plan.kind)) actor.state = "receive";
+          if (plan.kind === "chat" || plan.kind === "guard" || plan.kind === "secretary" || plan.kind === "boss") {
+            actor.state = "receive";
+          }
           if (plan.kind === "restroom") actor.state = "sit";
           if (plan.kind === "secretary" || plan.kind === "boss") {
             const host = actorsRef.current.get(plan.kind === "secretary" ? "__secretary__" : "__director__");
@@ -1943,8 +2003,8 @@ export function OfficeCanvas3D({
             }
             if ((plan.kind === "sneak" || plan.kind === "leaves") && Number.isFinite(plan.until)) actor.state = "sad";
           }
-          if (plan.kind === "drink" || plan.kind === "coffee" || plan.kind === "snack") {
-            actor.state = "thinking";
+          if (isCafeOrder(plan.kind)) {
+            actor.state = plan.cafeServed ? "thinking" : "receive";
           }
           if (plan.kind === "fight") {
             const peer = actorsRef.current.get(plan.peerId ?? "");
@@ -1975,6 +2035,11 @@ export function OfficeCanvas3D({
               plan.kind === "sneak" || plan.kind === "leaves" || plan.kind === "teaseBarista"
                 ? Infinity
                 : now + 5 + Math.random() * 10;
+            if (isCafeOrder(plan.kind)) {
+              plan.until = Infinity;
+              plan.label = CAFE_ORDERS[plan.kind].ask;
+              plan.labelUntil = Infinity;
+            }
             if (plan.kind === "teaseBarista") {
               plan.labelUntil = now + 3.5;
               const barista = actorsRef.current.get("__barista__");
@@ -2020,31 +2085,23 @@ export function OfficeCanvas3D({
         const peer = actorsRef.current.get(peerId);
         if (!actor || !peer || actor.root.position.distanceTo(peer.root.position) > 1.6) touchingPairs.delete(key);
       });
-      const isLeisureTraveler = (id: string, plan: LeisurePlan) => {
+      activeWalkers.length = 0;
+      for (const [id, plan] of leisurePlansRef.current) {
+        if (plan.kind === "fight" || plan.phase === "rest" || resultDeliveriesRef.current.has(id)) continue;
         const actor = actorsRef.current.get(id);
-        return (
-          actor &&
-          plan.kind !== "fight" &&
-          plan.phase !== "rest" &&
-          !resultDeliveriesRef.current.has(id) &&
-          Math.hypot(actor.tx - actor.root.position.x, actor.tz - actor.root.position.z) > 0.08
-        );
-      };
-      const walkers = [...leisurePlansRef.current.entries()].filter(([id, plan]) => isLeisureTraveler(id, plan));
-      for (let a = 0; a < walkers.length; a++) {
-        const [id, plan] = walkers[a]!;
-        const actor = actorsRef.current.get(id);
-        if (!actor || !isLeisureTraveler(id, plan)) continue;
-        for (let b = a + 1; b < walkers.length; b++) {
-          const [peerId, peerPlan] = walkers[b]!;
-          const peer = actorsRef.current.get(peerId);
-          const pairKey = JSON.stringify([id, peerId].sort());
-          if (
-            !peer ||
-            !isLeisureTraveler(peerId, peerPlan) ||
-            touchingPairs.has(pairKey) ||
-            actor.root.position.distanceTo(peer.root.position) > 1.15
-          ) {
+        if (!actor) continue;
+        if (Math.hypot(actor.tx - actor.root.position.x, actor.tz - actor.root.position.z) > 0.08) {
+          activeWalkers.push([id, plan, actor]);
+        }
+      }
+      for (let a = 0; a < activeWalkers.length; a++) {
+        const [id, plan, actor] = activeWalkers[a]!;
+        if (plan.phase === "rest") continue;
+        for (let b = a + 1; b < activeWalkers.length; b++) {
+          const [peerId, peerPlan, peer] = activeWalkers[b]!;
+          if (peerPlan.phase === "rest") continue;
+          const pairKey = id < peerId ? `${id}\0${peerId}` : `${peerId}\0${id}`;
+          if (touchingPairs.has(pairKey) || actor.root.position.distanceTo(peer.root.position) > 1.15) {
             continue;
           }
           touchingPairs.set(pairKey, [id, peerId]);
@@ -2073,20 +2130,38 @@ export function OfficeCanvas3D({
         }
       }
 
-      // Guard intervention
+      // Guard intervention (single zero-alloc pass with priority ranking)
       const guard = actorsRef.current.get("__guard__");
       if (guard) {
-        const incidents = [...leisurePlansRef.current.entries()];
-        const incident =
-          incidents.find(([, plan]) => plan.kind === "fight" && plan.phase === "rest") ??
-          incidents.find(([, plan]) => plan.kind === "leaves" && plan.phase === "rest") ??
-          incidents.find(([, plan]) => plan.kind === "teaseBarista" && plan.phase === "rest") ??
-          incidents.find(([, plan]) => plan.kind === "sneak" && plan.phase === "rest") ??
-          incidents.find(([, plan]) => plan.kind === "guard" && plan.phase === "rest");
-        const visitor = incident && actorsRef.current.get(incident[0]);
+        let bestIncidentId = "";
+        let bestIncidentPlan: LeisurePlan | null = null;
+        let bestPriority = 0;
+        for (const [id, plan] of leisurePlansRef.current) {
+          if (plan.phase !== "rest") continue;
+          const prio =
+            plan.kind === "fight"
+              ? 5
+              : plan.kind === "leaves"
+                ? 4
+                : plan.kind === "teaseBarista"
+                  ? 3
+                  : plan.kind === "sneak"
+                    ? 2
+                    : plan.kind === "guard"
+                      ? 1
+                      : 0;
+          if (prio > bestPriority) {
+            bestPriority = prio;
+            bestIncidentId = id;
+            bestIncidentPlan = plan;
+            if (prio === 5) break;
+          }
+        }
+        const visitor = bestIncidentPlan ? actorsRef.current.get(bestIncidentId) : undefined;
 
-        if (incident && visitor) {
-          const [id, plan] = incident;
+        if (bestIncidentPlan && visitor) {
+          const id = bestIncidentId;
+          const plan = bestIncidentPlan;
           const destX =
             visitor.root.position.x +
             (plan.kind === "fight" ? 0 : plan.kind === "teaseBarista" ? 0.9 : -0.8);
@@ -2177,14 +2252,14 @@ export function OfficeCanvas3D({
         }
       });
 
-      // Fight dust clouds
-      const activeClouds = new Set<string>();
+      // Fight dust clouds (reuses pre-allocated activeClouds Set)
+      activeClouds.clear();
       leisurePlansRef.current.forEach((plan, id) => {
         if (plan.kind !== "fight" || plan.phase !== "rest" || Number.isFinite(plan.until) || !plan.peerId) return;
         const actor = actorsRef.current.get(id);
         const peer = actorsRef.current.get(plan.peerId);
         if (!actor || !peer || !idleHomesRef.current.has(plan.peerId)) return;
-        const key = JSON.stringify([id, plan.peerId].sort());
+        const key = id < plan.peerId ? `${id}\0${plan.peerId}` : `${plan.peerId}\0${id}`;
         if (activeClouds.has(key)) return;
         activeClouds.add(key);
         let cloud = fightClouds.get(key);
@@ -2208,12 +2283,14 @@ export function OfficeCanvas3D({
           puff.rotation.set(t * 4 + i, t * 6 + i, t * 8);
         });
       });
-      fightClouds.forEach((cloud, key) => {
-        if (!activeClouds.has(key)) {
-          scene.remove(cloud);
-          fightClouds.delete(key);
-        }
-      });
+      if (fightClouds.size > 0) {
+        fightClouds.forEach((cloud, key) => {
+          if (!activeClouds.has(key)) {
+            scene.remove(cloud);
+            fightClouds.delete(key);
+          }
+        });
+      }
 
       // Muse result deliveries to Boss
       resultDeliveriesRef.current.forEach((delivery, id) => {
@@ -2323,15 +2400,16 @@ export function OfficeCanvas3D({
         }
       });
 
-      // Pose, movement & GPU-composited nameplate projection for all actors
+      // Pose, dt-normalized movement & GPU-composited nameplate projection for all actors
       let idx = 0;
+      let anyActorMoving = fightClouds.size > 0;
       actorsRef.current.forEach((actor) => {
         idx += 1;
         const leisure = leisurePlansRef.current.get(actor.id);
         const npcVisit = npcRestroomVisitsRef.current.get(actor.id);
-        const isDrinkingWater = leisure?.kind === "drink" && leisure.phase === "rest";
-        const isDrinkingCoffee = leisure?.kind === "coffee" && leisure.phase === "rest";
-        const isEatingSnack = leisure?.kind === "snack" && leisure.phase === "rest";
+        const isDrinkingWater = leisure?.kind === "drink" && leisure.phase === "rest" && leisure.cafeServed === true;
+        const isDrinkingCoffee = leisure?.kind === "coffee" && leisure.phase === "rest" && leisure.cafeServed === true;
+        const isEatingSnack = leisure?.kind === "snack" && leisure.phase === "rest" && leisure.cafeServed === true;
         const isWashingFace =
           (leisure?.kind === "washFace" && leisure.phase === "rest") ||
           (npcVisit?.kind === "washFace" && npcVisit.phase === "rest");
@@ -2361,12 +2439,15 @@ export function OfficeCanvas3D({
         const dist = Math.hypot(dx, dz);
         let seatKind: "chair" | "sofa" | null = null;
         let showZzz = false;
+        const isWalking = dist > 0.08;
 
-        if (dist > 0.08) {
-          const step = Math.min(dist, actor.id === "__secretary__" ? 0.17 : 0.12);
+        if (isWalking) {
+          anyActorMoving = true;
+          const walkSpeed = actor.id === "__secretary__" ? 10.2 : 7.2;
+          const step = Math.min(dist, walkSpeed * dt);
           actor.root.position.x += (dx / dist) * step;
           actor.root.position.z += (dz / dist) * step;
-          actor.root.position.y += (actor.ty - actor.root.position.y) * 0.2;
+          actor.root.position.y += (actor.ty - actor.root.position.y) * Math.min(1, dt * 12);
           actor.root.rotation.y = lerpAngle(
             actor.root.rotation.y,
             Math.atan2(dx, dz),
@@ -2394,7 +2475,10 @@ export function OfficeCanvas3D({
           actor.headGroup.rotation.z = Math.sin(walkPhase) * 0.035;
           actor.bodyGroup.position.y = Math.abs(Math.sin(walkPhase)) * 0.055;
         } else {
-          actor.root.position.y += (actor.ty - actor.root.position.y) * 0.15;
+          if (Math.abs(actor.ty - actor.root.position.y) > 0.01) {
+            anyActorMoving = true;
+          }
+          actor.root.position.y += (actor.ty - actor.root.position.y) * Math.min(1, dt * 9);
           actor.root.rotation.y = lerpAngle(
             actor.root.rotation.y,
             actor.tRot,
@@ -2428,13 +2512,15 @@ export function OfficeCanvas3D({
                 actor.state === "sit" &&
                 Math.hypot(rx - positions.restroom.toilet.x, rz - positions.restroom.toilet.z) <
                   0.32;
-              const atStaffDesk =
-                !actor.id.startsWith("__") &&
-                !leisure &&
-                !resultDeliveriesRef.current.has(actor.id) &&
-                !isWalkingToSleep &&
-                !wakeTransitionsRef.current.has(actor.id) &&
-                positions.desks.some((d) => Math.hypot(rx - d.x, rz - d.z) < 0.32);
+              const myDesk = staffDeskMapRef.current.get(actor.id);
+              const atStaffDesk = Boolean(
+                myDesk &&
+                  !leisure &&
+                  !resultDeliveriesRef.current.has(actor.id) &&
+                  !isWalkingToSleep &&
+                  !wakeTransitionsRef.current.has(actor.id) &&
+                  Math.hypot(rx - myDesk.x, rz - myDesk.z) < 0.32,
+              );
 
               if (atBossChair || atSecChair || atGuardChair || atToilet || atStaffDesk) {
                 seatKind = "chair";
@@ -2468,8 +2554,17 @@ export function OfficeCanvas3D({
 
             if (actor.state === "work") {
               actor.torsoGroup.rotation.x = 0.08;
-              actor.armL.rotation.x = -0.75 + Math.sin(t * 16 + idx) * 0.18;
-              actor.armR.rotation.x = -0.75 - Math.sin(t * 16 + idx) * 0.18;
+              const paintingSlot = actor.tag.dataset.painting;
+              const device = paintingSlot ? positions.deskDevices[Number(paintingSlot)] : undefined;
+              const painting = !!device && device.progress >= 0.9;
+              if (device) {
+                actor.armL.rotation.x = -0.5;
+                actor.armR.rotation.x = painting ? -1 + Math.sin(t * 3 + idx) * 0.24 : -1.15;
+                actor.armR.rotation.z = painting ? Math.sin(t * 2.2 + idx) * 0.2 : device.progress * 0.35;
+              } else {
+                actor.armL.rotation.x = -0.75 + Math.sin(t * 16 + idx) * 0.18;
+                actor.armR.rotation.x = -0.75 - Math.sin(t * 16 + idx) * 0.18;
+              }
               actor.forearmL.rotation.x = -0.55;
               actor.forearmR.rotation.x = -0.55;
               actor.headGroup.rotation.y = Math.sin(t * 1.6 + idx) * 0.1;
@@ -2628,6 +2723,12 @@ export function OfficeCanvas3D({
           }
         }
 
+        const shadowSig = `${actor.state}:${isWalking ? 1 : 0}:${seatKind ?? ""}`;
+        if (actor.tag.dataset.lastShadowSig !== shadowSig) {
+          actor.tag.dataset.lastShadowSig = shadowSig;
+          shadowDirtyRef.current = true;
+        }
+
         const nextZzzDisplay = showZzz ? "block" : "none";
         if (actor.zzzEl.style.display !== nextZzzDisplay) {
           actor.zzzEl.style.display = nextZzzDisplay;
@@ -2677,10 +2778,12 @@ export function OfficeCanvas3D({
         }
       });
 
-      // Animate desk document placement drops (arc -> land on desk -> pulse ring + sparks)
-      if (deskDropEffectsRef.current.length > 0) {
-        const remainingDrops: DeskDropEffect[] = [];
-        for (const eff of deskDropEffectsRef.current) {
+      // Animate desk document placement drops in-place (zero array allocations)
+      const drops = deskDropEffectsRef.current;
+      if (drops.length > 0) {
+        anyActorMoving = true;
+        for (let di = drops.length - 1; di >= 0; di--) {
+          const eff = drops[di]!;
           eff.elapsed += dt;
           const flightDuration = 0.4;
           if (eff.elapsed < flightDuration) {
@@ -2690,7 +2793,6 @@ export function OfficeCanvas3D({
             eff.folder.position.y += Math.sin(u * Math.PI) * 0.26 + 0.04 * (1 - ease);
             eff.folder.rotation.x = 0.35 * (1 - ease);
             eff.folder.rotation.y = lerpAngle(eff.startRotY, eff.endRotY, ease);
-            remainingDrops.push(eff);
             continue;
           }
 
@@ -2729,15 +2831,13 @@ export function OfficeCanvas3D({
             sp.rotation.y += dt * 6;
           });
 
-          if (eff.elapsed < eff.duration) {
-            remainingDrops.push(eff);
-          } else {
+          if (eff.elapsed >= eff.duration) {
             scene.remove(eff.group);
             eff.ringMat.dispose();
             eff.sparkMat.dispose();
+            drops.splice(di, 1);
           }
         }
-        deskDropEffectsRef.current = remainingDrops;
       }
 
       // Animate desk stack pop-in bounce when a document lands
@@ -2762,20 +2862,66 @@ export function OfficeCanvas3D({
         });
       }
 
-      // Animate monitor screens ONLY for desks whose Muse is actively working
-      positions.deskScreenMaterials.forEach((mat, di) => {
-        if (workingDeskIndicesRef.current.has(di)) {
+      for (let di = 0; di < positions.deskDevices.length; di++) {
+        const device = positions.deskDevices[di]!;
+        const mat = device.screen;
+        const target = paintingDeskIndicesRef.current.has(di) ? 1 : 0;
+        if (device.progress !== target) {
+          device.progress = THREE.MathUtils.clamp(device.progress + Math.sign(target - device.progress) * dt * 1.5, 0, 1);
+          const closing = THREE.MathUtils.smoothstep(device.progress, 0, 0.62);
+          const drawing = THREE.MathUtils.smoothstep(device.progress, 0.62, 1);
+          device.lid.rotation.x = closing * (Math.PI / 2);
+          device.tablet.visible = drawing > 0;
+          device.tablet.position.x = device.lid.position.x + (1 - drawing) * 0.7;
+          device.tablet.position.y = 0.905 + Math.sin(Math.PI * drawing) * 0.19;
+          device.tablet.position.z = device.lid.position.z + 0.57;
+          device.tablet.rotation.y = (1 - drawing) * 0.3;
+        }
+        if (device.progress === 0 && workingDeskIndicesRef.current.has(di)) {
           if (mat.map) mat.map.offset.y = (t * 0.42 + di * 0.19) % 1;
           mat.emissiveIntensity = 0.65 + Math.sin(t * 6 + di) * 0.2;
-        } else {
+          mat.userData.wasWorking = true;
+        } else if (mat.userData.wasWorking) {
           if (mat.map) mat.map.offset.y = 0;
           mat.emissiveIntensity = 0.25;
+          mat.userData.wasWorking = false;
         }
-      });
+      }
+
+      if (shadowDirtyRef.current) {
+        renderer.shadowMap.needsUpdate = true;
+        shadowDirtyRef.current = false;
+        shadowFrameCounter = 0;
+      } else if (anyActorMoving) {
+        shadowFrameCounter = (shadowFrameCounter + 1) % 3;
+        if (shadowFrameCounter === 0) {
+          renderer.shadowMap.needsUpdate = true;
+        }
+      }
 
       renderer.render(scene, camera);
     };
-    animate();
+    if (!document.hidden) {
+      animate();
+    }
+
+    const handleVisibilityChange = () => {
+      if (disposed) return;
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        lastPerfMs = performance.now();
+        tagTransformCacheRef.current.clear();
+        shadowDirtyRef.current = true;
+        if (!rafId) {
+          animate();
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     const ro = new ResizeObserver(() => {
       const nw = wrap.clientWidth || 800;
@@ -2789,7 +2935,9 @@ export function OfficeCanvas3D({
     ro.observe(wrap);
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       ro.disconnect();
       controls.removeEventListener("start", handleControlStart);
       renderer.domElement.removeEventListener("pointerdown", handlePointerDown);
@@ -2839,6 +2987,7 @@ export function OfficeCanvas3D({
       presentedEventsRef.current.clear();
       jobBubbleTimersRef.current.clear();
       guestRepliesRef.current.clear();
+      staffDeskMapRef.current.clear();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -2864,6 +3013,7 @@ export function OfficeCanvas3D({
     const { group, positions } = buildOfficeEnvironment(scene, { museCount, projects });
     envGroupRef.current = group;
     positionsRef.current = positions;
+    shadowDirtyRef.current = true;
 
     if (controls) {
       controls.target.set(positions.bounds.centerX, 0, positions.bounds.centerZ);
@@ -2895,6 +3045,8 @@ export function OfficeCanvas3D({
     wakeTransitionsRef.current.clear();
     npcRestroomVisitsRef.current.clear();
     workingDeskIndicesRef.current.clear();
+    paintingDeskIndicesRef.current.clear();
+    staffDeskMapRef.current.clear();
     tagTransformCacheRef.current.clear();
     cameraGlideRef.current = null;
     secretaryQueueRef.current = [];
@@ -2949,7 +3101,7 @@ export function OfficeCanvas3D({
     const pos = positionsRef.current;
     if (!scene || !labelsEl || !pos) return;
 
-    const nextDirName = director?.display_name || "Sếp LLM";
+    const nextDirName = bossDisplayName || director?.display_name || "Sếp LLM";
     directorStateRef.current = {
       displayName: nextDirName,
       liveStatus: director?.live_status,
@@ -2960,11 +3112,18 @@ export function OfficeCanvas3D({
     const dirActor = actorsRef.current.get("__director__");
     if (dirActor && dirActor.name !== nextDirName) {
       dirActor.name = nextDirName;
-      const nameEl = dirActor.tag.querySelector(".office-3d-name");
-      if (nameEl) nameEl.textContent = nextDirName;
+      dirActor.nameEl.textContent = nextDirName;
+    }
+
+    const nextSecName = secretaryDisplayName || "Thư ký";
+    const secActor = actorsRef.current.get("__secretary__");
+    if (secActor && secActor.name !== nextSecName) {
+      secActor.name = nextSecName;
+      secActor.nameEl.textContent = nextSecName;
     }
 
     const activeIds = new Set(["__director__", "__secretary__", "__guard__", "__barista__"]);
+    let actorsChanged = false;
 
     // Sync Project Lounge Guests
     pos.loungeGuests.forEach((guestSpot, gi) => {
@@ -2988,6 +3147,7 @@ export function OfficeCanvas3D({
         });
         if (guestActor.accessories.teacup) guestActor.accessories.teacup.visible = true;
         actorsRef.current.set(guestId, guestActor);
+        actorsChanged = true;
       } else {
         if (!npcRestroomVisitsRef.current.has(guestId)) {
           guestActor.tx = guestSpot.seatX;
@@ -2996,8 +3156,7 @@ export function OfficeCanvas3D({
         }
         if (guestActor.name !== guestLabel) {
           guestActor.name = guestLabel;
-          const nameEl = guestActor.tag.querySelector(".office-3d-name");
-          if (nameEl) nameEl.textContent = guestLabel;
+          guestActor.nameEl.textContent = guestLabel;
         }
       }
     });
@@ -3036,7 +3195,22 @@ export function OfficeCanvas3D({
       seededInitialApprovalsRef.current = true;
     }
 
+    const activeTaskByMember = new Map<string, OfficeCanvas3DProps["tasks"][number]>();
+    for (let ti = 0; ti < tasks.length; ti++) {
+      const task = tasks[ti]!;
+      if (
+        task.assignee_member_id &&
+        task.status !== "approved" &&
+        task.status !== "done" &&
+        !activeTaskByMember.has(task.assignee_member_id)
+      ) {
+        activeTaskByMember.set(task.assignee_member_id, task);
+      }
+    }
+
     const nextWorkingDesks = new Set<number>();
+    const nextPaintingDesks = new Set<number>();
+    const nextStaffDesks = new Map<string, OfficeWaypoint>();
 
     // Sync Staff / Muses
     staffMembers.forEach((m, i) => {
@@ -3055,13 +3229,7 @@ export function OfficeCanvas3D({
       const desk = pos.desks[deskSlot]!;
       const bed = pos.beds[bunkIdx % pos.beds.length]!;
 
-      const memberTask =
-        tasks.find(
-          (t) =>
-            t.assignee_member_id === m.id &&
-            t.status !== "approved" &&
-            t.status !== "done",
-        ) ?? null;
+      const memberTask = activeTaskByMember.get(m.id) ?? null;
 
       const isReceiving =
         m.activity_state === "receiving" || m.live_status === "receiving";
@@ -3070,7 +3238,11 @@ export function OfficeCanvas3D({
         m.live_status === "working" ||
         memberTask?.status === "working" ||
         memberTask?.status === "in_progress";
-      if (isWorking) nextWorkingDesks.add(deskSlot);
+      const isPainting = (isWorking || isReceiving) && (m.active_action === undefined
+        ? memberTask?.task_type === "image"
+        : m.active_action === "image");
+      nextStaffDesks.set(m.id, desk);
+      if (isWorking && !isPainting) nextWorkingDesks.add(deskSlot);
       const isPresenting =
         memberTask?.status === "needs_approval" ||
         memberTask?.status === "delivering" ||
@@ -3120,20 +3292,25 @@ export function OfficeCanvas3D({
         actor.tag.style.cursor = "pointer";
         actor.tag.onclick = () => onSelectMemberRef.current(m.id);
         actorsRef.current.set(m.id, actor);
+        actorsChanged = true;
       } else {
         if (actor.name !== m.display_name) {
           actor.name = m.display_name;
-          const nameEl = actor.tag.querySelector(".office-3d-name");
-          if (nameEl) nameEl.textContent = m.display_name;
+          actor.nameEl.textContent = m.display_name;
         }
-        const fillEl = actor.tag.querySelector(".office-3d-fill") as HTMLElement | null;
-        if (fillEl) {
-          fillEl.style.width = `${quota}%`;
-          fillEl.style.background =
+        const quotaStr = String(quota);
+        if (actor.fillEl && actor.tag.dataset.quota !== quotaStr) {
+          actor.tag.dataset.quota = quotaStr;
+          actor.fillEl.style.width = `${quota}%`;
+          actor.fillEl.style.background =
             quota > 60 ? "#22c55e" : quota > 30 ? "#f59e0b" : "#ef4444";
         }
       }
-      actor.tag.classList.toggle("is-selected", m.id === selectedMemberId);
+      const nextSelected = m.id === selectedMemberId ? "1" : "0";
+      if (actor.tag.dataset.selected !== nextSelected) {
+        actor.tag.dataset.selected = nextSelected;
+        actor.tag.classList.toggle("is-selected", nextSelected === "1");
+      }
 
       const nowSec = performance.now() / 1000;
       const shouldQueueTask = Boolean(
@@ -3174,9 +3351,11 @@ export function OfficeCanvas3D({
             pendingDeskDropsRef.current.delete(deskSlot);
           }
         }
-        stacks.forEach((stack, si) => {
-          stack.visible = si < effectiveVisible;
-        });
+        for (let si = 0; si < stacks.length; si++) {
+          const stack = stacks[si]!;
+          const nextVis = si < effectiveVisible;
+          if (stack.visible !== nextVis) stack.visible = nextVis;
+        }
       }
 
       let jobBubbleExpired = false;
@@ -3214,7 +3393,7 @@ export function OfficeCanvas3D({
         }
         delete actor.tag.dataset.sleepPhase;
         if (
-          actor.root.position.x >= pos.dormDivX &&
+          getZoneForX(actor.root.position.x, actor.root.position.z, pos) === "dorm" &&
           !wakeTransitionsRef.current.has(m.id) &&
           !leisurePlansRef.current.has(m.id) &&
           !resultDeliveriesRef.current.has(m.id)
@@ -3222,8 +3401,8 @@ export function OfficeCanvas3D({
           wakeTransitionsRef.current.set(m.id, {
             wpIndex: 0,
             route: [
-              { x: actor.root.position.x, z: bed.z + 0.9 },
-              { x: pos.doorDormToWork.x + 0.6, z: bed.z + 0.9 },
+              { x: actor.root.position.x, z: bed.z + 0.64 },
+              { x: pos.doorDormToWork.x + 0.35, z: bed.z + 0.64 },
               pos.doorDormToWork,
               pos.doorWorkToDorm,
               { x: pos.dormDivX - 3.0, z: pos.workAisleZ },
@@ -3237,6 +3416,10 @@ export function OfficeCanvas3D({
       } else {
         wakeTransitionsRef.current.delete(m.id);
       }
+
+      const painting = isPainting && !isPresenting;
+      actor.tag.dataset.painting = painting ? String(deskSlot) : "";
+      if (painting) nextPaintingDesks.add(deskSlot);
 
       const canTakeBreak =
         !resultDeliveriesRef.current.has(m.id) &&
@@ -3324,8 +3507,8 @@ export function OfficeCanvas3D({
           actor.tx = desk.x;
           actor.ty = 0;
           actor.tz = desk.z;
-          actor.tRot = -Math.PI / 2;
-          actor.state = "receive";
+          actor.tRot = isPainting ? Math.PI : -Math.PI / 2;
+          actor.state = isPainting ? "work" : "receive";
         }
         actor.docMesh.visible = false;
       } else if (isWorking) {
@@ -3406,8 +3589,8 @@ export function OfficeCanvas3D({
               );
             }
             sleepRoute.push(
-              { x: pos.doorDormToWork.x + 0.6, z: bed.z + 0.9 },
-              { x: bed.x, z: bed.z + 0.9 },
+              { x: pos.doorDormToWork.x + 0.35, z: bed.z + 0.64 },
+              { x: bed.x, z: bed.z + 0.64 },
               { x: bed.x, z: bed.z },
             );
             sleepTransitionsRef.current.set(m.id, {
@@ -3444,6 +3627,8 @@ export function OfficeCanvas3D({
     });
 
     workingDeskIndicesRef.current = nextWorkingDesks;
+    paintingDeskIndicesRef.current = nextPaintingDesks;
+    staffDeskMapRef.current = nextStaffDesks;
 
     if (staffMembers.length > 0) {
       seededInitialEventsRef.current = true;
@@ -3468,9 +3653,13 @@ export function OfficeCanvas3D({
         presentedEventsRef.current.delete(id);
         jobBubbleTimersRef.current.delete(id);
         guestRepliesRef.current.delete(id);
+        actorsChanged = true;
       }
     });
-  }, [director, members, staffMembers, tasks, projects, projectsSig, recentApprovals, usageReports, selectedMemberId]);
+    if (actorsChanged) {
+      shadowDirtyRef.current = true;
+    }
+  }, [director, bossDisplayName, secretaryDisplayName, members, staffMembers, tasks, projects, projectsSig, recentApprovals, usageReports, selectedMemberId]);
 
   // Smooth camera glide when user picks a zone preset button in the HUD
   useEffect(() => {

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { ensureCinemaManagerConversation, type Manager } from "./cinemaManager.js";
 import { db } from "./db.js";
+import { env } from "./env.js";
 import {
   buildGatewayApiProxyUrl,
   getGatewayFileForOwner,
@@ -375,6 +376,7 @@ type ActivityState = "working" | "receiving" | "presenting" | "offline" | "idle"
 type BubbleKind = "assign" | "receive" | "work" | "present" | "error" | "chat";
 
 interface MemberChatActivity {
+  action?: string;
   liveStatus?: LiveStatus;
   bubbleText: string | null;
   bubbleKind: BubbleKind | null;
@@ -831,6 +833,7 @@ function computeMuseActivity(args: {
           const snippet = cleanBubbleText(String(job.prompt || "Xử lý tác vụ"));
           setMuseActivity(rec, {
             liveStatus: isBrandNew ? "receiving" : "working",
+            action: message.action,
             bubbleText: isBrandNew ? `📩 Nhận việc: ${snippet}` : `💻 ${snippet}`,
             bubbleKind: isBrandNew ? "receive" : "work",
             eventId: job.id ? `job-${job.id}` : null,
@@ -870,6 +873,7 @@ function computeMuseActivity(args: {
       const snippet = extractPromptSnippet(msg.params) || `Đang xử lý (${msg.action})`;
       setMuseActivity(rec, {
         liveStatus: "working",
+        action: msg.action,
         bubbleText: `💻 ${snippet}`,
         bubbleKind: "work",
         eventId: `msg-${msg.id}`,
@@ -889,6 +893,7 @@ function computeMuseActivity(args: {
       if (mName && !receivingTargets.includes(mName)) receivingTargets.push(mName);
       setMuseActivity(rec, {
         liveStatus: "receiving",
+        action: msg.action,
         bubbleText: `📩 Nhận việc: ${snippet}`,
         bubbleKind: "receive",
         eventId: `msg-${msg.id}`,
@@ -1074,6 +1079,7 @@ function enrichMusePresence(args: {
     live_status,
     activity_state: computeActivityState(live_status),
     active_jobs_count,
+    active_action: chatAct?.liveStatus ? chatAct.action ?? null : workingTask?.task_type ?? null,
     bubble_text,
     bubble_kind,
     event_id,
@@ -1085,7 +1091,42 @@ function buildFleetDirector(
   ownerId: string,
   receivingTargets: string[],
   nowMs: number,
+  manualBossName: string | null = null,
 ) {
+  if (manualBossName) {
+    if (receivingTargets.length === 0) {
+      return null;
+    }
+    return {
+      id: "__fleet_director__",
+      project_id: "fleet",
+      owner_id: ownerId,
+      member_kind: "human" as const,
+      member_ref: toHandle(manualBossName),
+      display_name: manualBossName,
+      agent_name: manualBossName,
+      login_handle: toHandle(manualBossName),
+      role_label: "Director",
+      zone_id: "meeting",
+      avatar_color: "#f59e0b",
+      desk_slot: 0,
+      bunk_slot: 0,
+      mood_state: "neutral",
+      mood_until: null,
+      is_active: true,
+      created_at: new Date(nowMs).toISOString(),
+      connection_state: "live" as ConnectionState,
+      muse_online: true,
+      setup_done: true,
+      last_claim_at: null,
+      live_status: "assigning" as LiveStatus,
+      activity_state: "idle" as ActivityState,
+      bubble_text: `📋 Giao việc → ${cleanBubbleText(receivingTargets.join(", "))}`,
+      bubble_kind: "assign" as BubbleKind,
+      event_id: `assign-${receivingTargets.join(",")}`,
+    };
+  }
+
   const oaiMsgs = db
     .prepare(
       `SELECT id, role, agent_name, content, status, created_at
@@ -1128,6 +1169,74 @@ function buildFleetDirector(
     bubble_text: activity.bubbleText,
     bubble_kind: activity.bubbleKind,
     event_id: activity.eventId,
+  };
+}
+
+interface FleetProjectContextRow {
+  id: string;
+  name: string;
+  openai_agent_id: string | null;
+  updated_at: string;
+  created_at: string;
+  manager_enabled: number;
+  manager_status: string;
+  primary_llm_name: string | null;
+}
+
+function resolveFleetControlContext(ownerId: string): {
+  projects: Array<{ id: string; name: string }>;
+  controlMode: "manual" | "llm";
+  bossName: string | null;
+  secretaryName: string | null;
+} {
+  const rows = db
+    .prepare(
+      `SELECT tp.id, tp.name, tp.openai_agent_id, tp.updated_at, tp.created_at,
+              COALESCE(cm.enabled, 0) AS manager_enabled,
+              COALESCE(cm.status, 'idle') AS manager_status,
+              oa.name AS primary_llm_name
+       FROM relay_tool_projects tp
+       LEFT JOIN relay_cinema_managers cm
+         ON cm.project_id = tp.id AND cm.owner_id = tp.owner_id
+       LEFT JOIN relay_agents_openai oa
+         ON LOWER(oa.id) = LOWER(tp.openai_agent_id) AND oa.owner_id = tp.owner_id
+       WHERE tp.owner_id = ? AND COALESCE(tp.status, 'active') != 'done'
+       ORDER BY tp.created_at ASC`,
+    )
+    .all(ownerId) as FleetProjectContextRow[];
+
+  const projects = rows.map((r) => ({ id: r.id, name: r.name }));
+  const runningLlm = rows.some((r) => r.manager_enabled === 1 && r.manager_status === "running");
+  const hasEnabledLlm = rows.some((r) => r.manager_enabled === 1);
+  const byRecency = [...rows].sort((a, b) => {
+    const updCmp = (b.updated_at || "").localeCompare(a.updated_at || "");
+    return updCmp !== 0 ? updCmp : (b.created_at || "").localeCompare(a.created_at || "");
+  });
+  const latestProject = byRecency[0];
+  const isManualControl =
+    !runningLlm &&
+    rows.length > 0 &&
+    (!hasEnabledLlm || latestProject?.manager_enabled === 0);
+
+  if (!isManualControl) {
+    return {
+      projects,
+      controlMode: "llm",
+      bossName: null,
+      secretaryName: null,
+    };
+  }
+
+  const manualWithLlm = byRecency.find(
+    (r) => r.manager_enabled === 0 && typeof r.primary_llm_name === "string" && r.primary_llm_name.trim(),
+  );
+  const secretaryName = manualWithLlm?.primary_llm_name?.trim() || null;
+
+  return {
+    projects,
+    controlMode: "manual",
+    bossName: env.ownerDisplayName,
+    secretaryName,
   };
 }
 
@@ -1317,7 +1426,14 @@ export function registerOfficeRoutes(app: Express): void {
       nowMs,
     });
 
-    const director = buildFleetDirector(auth.userId, receivingTargets, nowMs);
+    const fleetControl = resolveFleetControlContext(auth.userId);
+    const projects = fleetControl.projects;
+    const director = buildFleetDirector(
+      auth.userId,
+      receivingTargets,
+      nowMs,
+      fleetControl.controlMode === "manual" ? fleetControl.bossName : null,
+    );
 
     const enrichedMembers = muses.map((muse, idx) => ({
       id: muse.id,
@@ -1345,15 +1461,6 @@ export function registerOfficeRoutes(app: Express): void {
       }),
     }));
 
-    const projects = db
-      .prepare(
-        `SELECT id, name
-         FROM relay_tool_projects
-         WHERE owner_id = ? AND COALESCE(status, 'active') != 'done'
-         ORDER BY created_at ASC`,
-      )
-      .all(auth.userId) as Array<{ id: string; name: string }>;
-
     const activeProjectIds = new Set(projects.map((p) => p.id));
     const recentApprovals = getRecentOfficeApprovals(auth.userId, nowMs).filter(
       (ev) => !ev.project_id || activeProjectIds.has(ev.project_id),
@@ -1373,6 +1480,9 @@ export function registerOfficeRoutes(app: Express): void {
       },
       projects,
       recentApprovals,
+      control_mode: fleetControl.controlMode,
+      boss_name: fleetControl.bossName,
+      secretary_name: fleetControl.secretaryName,
       director,
       members: enrichedMembers,
       tasks: [],
@@ -1507,7 +1617,22 @@ export function registerOfficeRoutes(app: Express): void {
       };
     });
 
-    const director = enrichedMembers.find((m) => m.member_kind === "openai") ?? null;
+    const rawDirector = enrichedMembers.find((m) => m.member_kind === "openai") ?? null;
+    const roomMgr = db
+      .prepare("SELECT enabled FROM relay_cinema_managers WHERE project_id = ? AND owner_id = ? LIMIT 1")
+      .get(projectId, auth.userId) as { enabled: number } | undefined;
+    const isRoomManual = !roomMgr || roomMgr.enabled !== 1;
+    const primaryLlmRow = project.openai_agent_id
+      ? (db
+          .prepare("SELECT name FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ? LIMIT 1")
+          .get(project.openai_agent_id.toLowerCase(), auth.userId) as { name: string } | undefined)
+      : undefined;
+    const roomBossName = isRoomManual ? env.ownerDisplayName : null;
+    const roomSecretaryName = isRoomManual ? (primaryLlmRow?.name?.trim() || null) : null;
+    const director =
+      isRoomManual && rawDirector
+        ? { ...rawDirector, member_kind: "human" as const, display_name: env.ownerDisplayName }
+        : rawDirector;
 
     const findResult = db.prepare(
       "SELECT status, output, error, created_at FROM relay_results WHERE message_id = ? ORDER BY created_at DESC LIMIT 1",
@@ -1529,6 +1654,9 @@ export function registerOfficeRoutes(app: Express): void {
 
     res.json({
       room: formatOfficeRoom(room),
+      control_mode: isRoomManual ? "manual" : "llm",
+      boss_name: roomBossName,
+      secretary_name: roomSecretaryName,
       director,
       members: enrichedMembers,
       tasks: enrichedTasks,

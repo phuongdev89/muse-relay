@@ -191,6 +191,10 @@ export interface Conversation {
   system_prompt?: string | null;
   image_membership_revision?: number;
   is_production?: boolean;
+  production_project_id?: string | null;
+  production_tool_id?: string | null;
+  production_manager_enabled?: boolean;
+  production_manager_status?: string | null;
   created_at: string;
 }
 
@@ -263,16 +267,40 @@ export interface SpeakerContext {
   /** Pending row this dispatch answers; the edge resolves the chain turn
    * from it (status='pending', owner-scoped, conversation-matched). */
   pending_message_id?: string;
+  /** Stable idempotency key for a structured collaborator turn in group chat. */
+  dispatch_key?: string;
 }
 
 /** Mission Control sub-tabs — one room per section, driven by the sidebar
  * submenu (no in-page tab bar). Dashboard lives in Overview; Request History
  * lives inside API Keys. */
-export type ConsoleTab = "agents" | "migrations" | "keys" | "docs" | "users";
+export type ConsoleTab = "agents" | "kocs" | "migrations" | "keys" | "docs" | "users";
 
-/** Sidebar submenu order (Agents | API Keys | Users).
+/** Sidebar submenu order (Agents | KOCs | API Keys | Users).
  * Migrations lives under Agents header; API Docs & Request History live inside API Keys. */
-export const MC_TABS: ConsoleTab[] = ["agents", "keys", "users"];
+export const MC_TABS: ConsoleTab[] = ["agents", "kocs", "keys", "users"];
+
+export interface KocImage {
+  id: string;
+  koc_id?: string;
+  file_path?: string;
+  thumb_url: string;
+  file_url?: string;
+  filename?: string | null;
+  mime_type?: string | null;
+  size_bytes?: number | null;
+  created_at?: string;
+}
+
+export interface Koc {
+  id: string;
+  name: string;
+  persona: string;
+  avatar_image_id: string | null;
+  images: KocImage[];
+  created_at: string;
+  updated_at: string;
+}
 
 export type ActiveRoom =
   | { kind: "overview" }
@@ -285,11 +313,12 @@ export type ActiveRoom =
   | { kind: "muse"; recipient: string }
   | null;
 
-/** Valid Mission Control paths: "/agents" (agents),
+/** Valid Mission Control paths: "/agents" (agents), "/agents/kocs",
  * "/agents/migrations", "/agents/keys", "/agents/docs", "/agents/users".
  * Legacy "/agents/logs" resolves to "keys". */
 export function parseConsoleTab(raw: string | undefined): ConsoleTab {
   switch (raw) {
+    case "kocs":
     case "migrations":
     case "keys":
     case "docs":
@@ -459,6 +488,7 @@ export interface ToolProject {
     secondary_controller_recipient?: string | null;
     active_controller_slot?: 1 | 2;
     secondary_turns_remaining?: number;
+    active_targets?: string[];
   };
   id: string;
   tool_id: string;
@@ -593,6 +623,7 @@ export interface OfficeMember {
   setup_done?: boolean;
   last_claim_at?: string | null;
   active_jobs_count?: number;
+  active_action?: string | null;
 }
 
 export type OfficeTaskStatus =
@@ -652,6 +683,9 @@ export interface OfficeApprovalEvent {
 
 export interface OfficeRoomSnapshot {
   room: OfficeRoom;
+  control_mode?: "manual" | "llm";
+  boss_name?: string | null;
+  secretary_name?: string | null;
   director: OfficeMember | null;
   members: OfficeMember[];
   tasks: OfficeTask[];

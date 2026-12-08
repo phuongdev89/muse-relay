@@ -54,6 +54,7 @@ import {
 } from "./fileGc.js";
 import {
   insertMuseJob,
+  insertMuseJobSync,
   isMuseLive,
   pollMuseResult,
   readResultOutput,
@@ -87,13 +88,13 @@ const OPENAI_STORYBOARD_TIMEOUT_MS =
     : 600_000;
 const SSE_KEEPALIVE_INTERVAL_MS = 15_000;
 const PROJECT_EVENTS_KEEPALIVE_MS = 25_000;
-const MIN_SCENE_COUNT = 4;
+const MIN_SCENE_COUNT = 2;
 const MAX_SCENE_COUNT = 50;
 const MAX_ASSET_COUNT = 8;
 const MAX_MUSE_RECIPIENTS = 32;
 const MAX_PROMPT_CHARS = 4000;
 const MAX_MEDIA_OBJECTIVE_KEY_CHARS = 2048;
-const MAX_MEDIA_OBJECTIVE_CHARS = 1000;
+const MAX_MEDIA_OBJECTIVE_CHARS = 2000;
 const MEDIA_OBJECTIVE_TIMEOUT_MS = 300_000;
 
 export interface RrCursors {
@@ -149,6 +150,8 @@ export interface GenerationJobMeta {
   index: number;
   recipient: string;
   muse_name: string;
+  message_id?: string;
+  image_job_id?: string;
 }
 
 export interface GenerateJobResult {
@@ -331,6 +334,14 @@ function parseJobsMetaJson(raw: string): GenerationJobMeta[] {
     const metas: GenerationJobMeta[] = [];
     for (const item of parsed) {
       if (!isRecord(item)) continue;
+      const messageId =
+        typeof item.message_id === "string" && item.message_id.trim()
+          ? item.message_id.trim()
+          : undefined;
+      const imageJobId =
+        typeof item.image_job_id === "string" && item.image_job_id.trim()
+          ? item.image_job_id.trim()
+          : undefined;
       metas.push({
         index:
           typeof item.index === "number" && Number.isInteger(item.index) && item.index >= 0
@@ -338,6 +349,8 @@ function parseJobsMetaJson(raw: string): GenerationJobMeta[] {
             : metas.length,
         recipient: typeof item.recipient === "string" ? item.recipient : "",
         muse_name: typeof item.muse_name === "string" ? item.muse_name : "",
+        ...(messageId ? { message_id: messageId } : {}),
+        ...(imageJobId ? { image_job_id: imageJobId } : {}),
       });
     }
     return metas;
@@ -581,6 +594,12 @@ const updateGenJobResultsStmt = db.prepare(`
   WHERE id = ? AND project_id = ? AND owner_id = ? AND status = 'running'
 `);
 
+const updateGenJobMetaStmt = db.prepare(`
+  UPDATE relay_tool_generation_jobs
+  SET jobs_meta_json = ?, updated_at = ?
+  WHERE id = ? AND project_id = ? AND owner_id = ?
+`);
+
 const updateGenJobLastRevisionStmt = db.prepare(`
   UPDATE relay_tool_generation_jobs
   SET last_state_revision = ?, updated_at = ?
@@ -724,6 +743,118 @@ const startDetachedGenerationJobTx = db.transaction(
   },
 );
 
+const attachGenerationJobRefTx = db.transaction(
+  (opts: {
+    detachedJobId: string;
+    projectId: string;
+    ownerId: string;
+    jobIndex: number;
+    messageId?: string;
+    imageJobId?: string;
+  }): void => {
+    const row = selectGenJobByIdStmt.get(
+      opts.detachedJobId,
+      opts.projectId,
+      opts.ownerId,
+    ) as ToolGenerationJobDbRow | undefined;
+    if (!row) return;
+    const metas = parseJobsMetaJson(row.jobs_meta_json);
+    let updated = false;
+    const nextMetas = metas.map((meta) => {
+      if (meta.index !== opts.jobIndex) return meta;
+      updated = true;
+      return {
+        ...meta,
+        ...(opts.messageId ? { message_id: opts.messageId } : {}),
+        ...(opts.imageJobId ? { image_job_id: opts.imageJobId } : {}),
+      };
+    });
+    if (!updated) return;
+    updateGenJobMetaStmt.run(
+      JSON.stringify(nextMetas),
+      new Date().toISOString(),
+      opts.detachedJobId,
+      opts.projectId,
+      opts.ownerId,
+    );
+  },
+);
+
+const stopPendingAgentsForGenerationJobs = db.transaction(
+  (
+    projectId: string,
+    ownerId: string,
+    jobRows: Array<Pick<ToolGenerationJobDbRow, "id" | "jobs_meta_json" | "results_json">>,
+  ): void => {
+    if (jobRows.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const stoppedRecipients = new Set<string>();
+    let companionThreadId: string | null = null;
+    const getCompanionThreadId = (): string => {
+      if (!companionThreadId) {
+        companionThreadId = ensureCinemaManagerConversation(
+          projectId,
+          ownerId,
+          false,
+        ).conversation_id;
+      }
+      return companionThreadId;
+    };
+
+    const failPendingMsgStmt = db.prepare(
+      "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status = 'pending'",
+    );
+    const checkProcessingMsgStmt = db.prepare(
+      "SELECT 1 FROM relay_messages WHERE id = ? AND owner_id = ? AND status = 'processing'",
+    );
+    const cancelImageJobStmt = db.prepare(
+      "UPDATE relay_image_jobs SET status = 'cancelled', stage = 'cancelled', updated_at = ? WHERE id = ? AND owner_id = ? AND status IN ('queued','running','persisting')",
+    );
+
+    for (const row of jobRows) {
+      const metas = parseJobsMetaJson(row.jobs_meta_json);
+      const results = parseResultsJson(row.results_json);
+      const completedIndices = new Set<number>();
+      for (const res of results) {
+        const hasFiles =
+          Array.isArray(res.file_paths) &&
+          res.file_paths.some((p) => typeof p === "string" && p.trim().length > 0);
+        const hasFinalError = typeof res.error === "string" && res.error.trim().length > 0;
+        if (hasFiles || hasFinalError) {
+          completedIndices.add(res.index);
+        }
+      }
+
+      for (const meta of metas) {
+        if (completedIndices.has(meta.index)) continue;
+
+        if (meta.message_id) {
+          failPendingMsgStmt.run(nowIso, meta.message_id, ownerId);
+          const isProcessing = checkProcessingMsgStmt.get(meta.message_id, ownerId);
+          const recLower = meta.recipient.trim().toLowerCase();
+          if (isProcessing && recLower && !stoppedRecipients.has(recLower)) {
+            stoppedRecipients.add(recLower);
+            insertMuseJobSync({
+              ownerId,
+              recipient: recLower,
+              action: "command",
+              params: {
+                command: "stop",
+                prompt: "/stop",
+                thread_id: getCompanionThreadId(),
+              },
+            });
+          }
+        }
+
+        if (meta.image_job_id) {
+          cancelImageJobStmt.run(nowIso, meta.image_job_id, ownerId);
+        }
+      }
+    }
+  },
+);
+
 const mergeGenerationResultTx = db.transaction(
   (
     jobId: string,
@@ -790,6 +921,12 @@ const mergeGenerationResultTx = db.transaction(
     if (target.node_type === "start" || target.node_type === "end") {
       const frameKey = target.node_type === "start" ? "startFrame" : "endFrame";
       const existingFrame = isRecord(scene[frameKey]) ? scene[frameKey] : {};
+      if (hasValidSelectedMedia(existingFrame)) {
+        return {
+          updated_at: projRow.updated_at,
+          state_revision: projRow.state_revision,
+        };
+      }
       scene[frameKey] = {
         ...existingFrame,
         candidates: mergeCandidatesByPath(existingFrame.candidates, newRefs),
@@ -797,6 +934,12 @@ const mergeGenerationResultTx = db.transaction(
       };
     } else {
       const existingVideo = isRecord(scene.video) ? scene.video : {};
+      if (Boolean(nonEmptyString(existingVideo.file_path))) {
+        return {
+          updated_at: projRow.updated_at,
+          state_revision: projRow.state_revision,
+        };
+      }
       scene.video = {
         ...existingVideo,
         candidates: mergeCandidatesByPath(existingVideo.candidates, newRefs),
@@ -893,8 +1036,12 @@ const finalizeGenerationJobTx = db.transaction(
       const existingFrame = isRecord(scene[frameKey]) ? scene[frameKey] : {};
       const candidates = extractMediaRefObjects(existingFrame.candidates);
       const hasSelected = hasValidSelectedMedia(existingFrame);
+      const totalProducedFiles = results.reduce(
+        (sum, r) => sum + r.file_paths.filter((p) => typeof p === "string" && p.trim().length > 0).length,
+        0,
+      );
 
-      if (!hasSelected && candidates.length === 1) {
+      if (!hasSelected && candidates.length === 1 && (jobRow.expected_count <= 1 || totalProducedFiles <= 1)) {
         const promoted = candidates[0]!;
         scene[frameKey] = {
           ...existingFrame,
@@ -947,8 +1094,12 @@ const finalizeGenerationJobTx = db.transaction(
       const existingVideo = isRecord(scene.video) ? scene.video : {};
       const candidates = extractMediaRefObjects(existingVideo.candidates);
       const hasVideoPath = Boolean(nonEmptyString(existingVideo.file_path));
+      const totalProducedFiles = results.reduce(
+        (sum, r) => sum + r.file_paths.filter((p) => typeof p === "string" && p.trim().length > 0).length,
+        0,
+      );
 
-      if (!hasVideoPath && candidates.length === 1) {
+      if (!hasVideoPath && candidates.length === 1 && (jobRow.expected_count <= 1 || totalProducedFiles <= 1)) {
         const only = candidates[0]!;
         const nextVideo: Record<string, unknown> = {
           ...existingVideo,
@@ -1001,18 +1152,18 @@ const finalizeGenerationJobTx = db.transaction(
 );
 
 const cancelAllProjectJobsTx = db.transaction(
-  (projectId: string, ownerId: string): string[] => {
-    const running = selectRunningGenJobIdsByProjectStmt.all(
+  (projectId: string, ownerId: string): ToolGenerationJobDbRow[] => {
+    const running = selectRunningGenJobsByProjectStmt.all(
       projectId,
       ownerId,
-    ) as Array<{ id: string }>;
+    ) as ToolGenerationJobDbRow[];
     if (running.length === 0) return [];
     updateGenJobCancelledAllStmt.run(
       new Date().toISOString(),
       projectId,
       ownerId,
     );
-    return running.map((r) => r.id);
+    return running;
   },
 );
 
@@ -1666,6 +1817,15 @@ function buildCinemaFlowDirectorPrompt(
     ? "CRITICAL CHARACTER IDENTITY LOCK: Character reference image(s) are attached. Match the exact person's face, hair color/style, skin tone, age, and wardrobe from the attached character reference image(s) 100% faithfully across all startPrompt, endPrompt, videoPrompt, and any character-linked asset prompts. NEVER invent a conflicting ethnicity, hair color, or appearance."
     : "Character adaptability note: No character reference image is attached. Avoid hardcoding narrow or overly rigid human ethnicity, hair color, or facial details unless explicitly required by the topic so subject descriptions stay adaptable if character reference images are added later.";
 
+  const bodyRule =
+    sceneCount <= 2
+      ? '3. Two-scene structure: No middle body scenes — transition directly from S01 (role: "hook") to S02 (role: "reward").'
+      : `3. Body scenes (S02 to S${String(sceneCount - 1).padStart(2, "0")}): Coherent story progression with clear visual transitions.`;
+  const nodeKeyExamples =
+    sceneCount <= 2
+      ? 'scene S01 = "start_0"/"end_0", S02 = "start_1"/"end_1"'
+      : `scene S01 = "start_0"/"end_0", S02 = "start_1"/"end_1", ..., ${lastCode} = "start_${sceneCount - 1}"/"end_${sceneCount - 1}"`;
+
   return `You are a world-class creative video director and storyboard architect for "CinemaFlow 2026-11-26".
 You plan and design realistic cinematic video sequences for ANY topic, genre, or creative vision (cinematic narratives, commercial ads, DIY & craftsmanship, product showcases, culinary mastery, nature & travel, documentaries, etc.). Adapt cleanly to the given topic without hardcoding any unrelated character, brand, or setting.
 
@@ -1683,11 +1843,11 @@ User Reference Context & Shared Asset Budgeting (Pre-Production):
 Strict storyboard structural & parallel DAG rules:
 1. Exact scene count: ${sceneCount} scenes (S01 to ${lastCode}).
 2. Hook: Scene 01 must be an attention-grabbing hook (durationSeconds: 5 to 6).
-3. Body scenes: Coherent story progression with clear visual transitions.
+${bodyRule}
 4. Reward: Final scene (${lastCode}) must deliver a satisfying visual payoff, culmination, or climactic result.
 5. Non-linear parallel dependency graph ("imageEdges"):
    - Do NOT linearly chain every S(n) from S(n-1) by default! Instead, output "imageEdges": [{ "from": "...", "to": "..." }] representing ONLY real visual reference dependencies so independent shots and scenes run in parallel.
-   - Valid 0-based node keys: scene S01 = "start_0"/"end_0", S02 = "start_1"/"end_1", ..., ${lastCode} = "start_${sceneCount - 1}"/"end_${sceneCount - 1}"; assets = "asset_0", "asset_1", ...
+   - Valid 0-based node keys: ${nodeKeyExamples}; assets = "asset_0", "asset_1", ...
    - "from" can be "asset_k", "start_k", or "end_k"; "to" can be "start_i" or "end_i". Must form a valid acyclic DAG (no self-loops, no cycles).
    - Connect "asset_k" -> "start_i" or "end_i" whenever that shot shows that shared asset.
    - Connect "start_i" -> "end_i" for continuous single-camera shots where the End Frame must preserve the exact Start Frame setup. Omit "start_i" -> "end_i" only if start and end are visually independent cuts.
@@ -2272,6 +2432,14 @@ function handleCancelProjectJob(req: Request, res: Response): void {
       project.id,
       auth.userId,
     );
+    const freshRow = selectGenJobByIdStmt.get(jobId, project.id, auth.userId) as
+      | ToolGenerationJobDbRow
+      | undefined;
+    stopPendingAgentsForGenerationJobs(
+      project.id,
+      auth.userId,
+      freshRow ? [freshRow] : [existing],
+    );
     abortJobControllers([jobId]);
   }
 
@@ -2289,7 +2457,9 @@ function handleCancelAllProjectJobs(req: Request, res: Response): void {
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
 
-  const cancelledIds = cancelAllProjectJobsTx.immediate(project.id, auth.userId);
+  const cancelledRows = cancelAllProjectJobsTx.immediate(project.id, auth.userId);
+  const cancelledIds = cancelledRows.map((r) => r.id);
+  stopPendingAgentsForGenerationJobs(project.id, auth.userId, cancelledRows);
   abortJobControllers(cancelledIds);
 
   res.json({
@@ -2306,6 +2476,7 @@ function mergeIncomingProjectState(
   incomingState: Record<string, unknown>,
   baseStateRevision: number | undefined,
   baseUpdatedAt: string | undefined,
+  deletedCandidatePaths: ReadonlySet<string> = new Set(),
 ): Record<string, unknown> {
   const jobTargets = (
     baseStateRevision !== undefined
@@ -2398,10 +2569,14 @@ function mergeIncomingProjectState(
       const nextFrame: Record<string, unknown> = { ...cliFrame };
       const cliHasSelected = hasValidSelectedMedia(cliFrame);
       const srvHasSelected = hasValidSelectedMedia(srvFrame);
-      const cliCandidates = extractMediaRefObjects(cliFrame.candidates);
-      const srvCandidates = extractMediaRefObjects(srvFrame.candidates);
+      const cliCandidates = extractMediaRefObjects(cliFrame.candidates).filter(
+        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+      );
+      const srvCandidates = extractMediaRefObjects(srvFrame.candidates).filter(
+        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+      );
 
-      if (!cliHasSelected && srvHasSelected) {
+      if (!cliHasSelected && srvHasSelected && !deletedCandidatePaths.has(String((srvFrame.selected as Record<string, unknown>)?.file_path ?? ""))) {
         nextFrame.selected = srvFrame.selected;
         if (srvFrame.isExactVisualReuse === true) {
           nextFrame.isExactVisualReuse = true;
@@ -2413,6 +2588,8 @@ function mergeIncomingProjectState(
         (!cliHasSelected && !hasValidSelectedMedia(nextFrame) && srvCandidates.length > 0)
       ) {
         nextFrame.candidates = mergeCandidatesByPath(cliCandidates, srvCandidates);
+      } else if (deletedCandidatePaths.size > 0) {
+        nextFrame.candidates = cliCandidates;
       }
 
       updatedScene[frameKey] = nextFrame;
@@ -2469,10 +2646,14 @@ function mergeIncomingProjectState(
       const nextVideo: Record<string, unknown> = { ...cliVideo };
       const cliPath = nonEmptyString(cliVideo.file_path);
       const srvPath = nonEmptyString(srvVideo.file_path);
-      const cliCandidates = extractMediaRefObjects(cliVideo.candidates);
-      const srvCandidates = extractMediaRefObjects(srvVideo.candidates);
+      const cliCandidates = extractMediaRefObjects(cliVideo.candidates).filter(
+        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+      );
+      const srvCandidates = extractMediaRefObjects(srvVideo.candidates).filter(
+        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+      );
 
-      if (!cliPath && srvPath) {
+      if (!cliPath && srvPath && !deletedCandidatePaths.has(srvPath)) {
         nextVideo.file_path = srvPath;
         if (
           !nonEmptyString(nextVideo.muse_recipient) &&
@@ -2493,6 +2674,8 @@ function mergeIncomingProjectState(
         (!cliPath && !nonEmptyString(nextVideo.file_path) && srvCandidates.length > 0)
       ) {
         nextVideo.candidates = mergeCandidatesByPath(cliCandidates, srvCandidates);
+      } else if (deletedCandidatePaths.size > 0) {
+        nextVideo.candidates = cliCandidates;
       }
 
       updatedScene.video = nextVideo;
@@ -2594,6 +2777,7 @@ const updateProjectTx = db.transaction(
     openaiAgentId?: string;
     museRecipientsJson?: string;
     incomingState?: Record<string, unknown>;
+    deletedCandidatePaths?: ReadonlySet<string>;
     productionSettings?: Record<string, unknown>;
     baseStateRevision?: number;
     baseUpdatedAt?: string;
@@ -2619,6 +2803,7 @@ const updateProjectTx = db.transaction(
         opts.incomingState,
         opts.baseStateRevision,
         opts.baseUpdatedAt,
+        opts.deletedCandidatePaths ?? new Set(),
       );
       const stored = parseJsonObject(latest.state_json);
       for (const key of PRODUCTION_SETTING_KEYS) {
@@ -2702,6 +2887,42 @@ const updateProjectTx = db.transaction(
           opts.projectId,
           opts.ownerId,
         );
+      }
+    }
+    if (opts.name !== undefined) {
+      const linkedMgr = cinemaManagerInfo(opts.projectId);
+      if (linkedMgr && linkedMgr.owner_id === opts.ownerId) {
+        const convRow = db
+          .prepare(
+            "SELECT id, group_id, title_customized FROM relay_conversations WHERE id = ? AND owner_id = ? LIMIT 1",
+          )
+          .get(linkedMgr.conversation_id, opts.ownerId) as
+          | { id: string; group_id: string | null; title_customized: number }
+          | undefined;
+        if (convRow && Number(convRow.title_customized) === 0) {
+          const nextConvTitle = opts.name.slice(0, 80);
+          db.prepare(
+            "UPDATE relay_conversations SET title = ? WHERE id = ? AND owner_id = ? AND title_customized = 0",
+          ).run(nextConvTitle, convRow.id, opts.ownerId);
+          const groupId = convRow.group_id ?? linkedMgr.group_id;
+          if (groupId) {
+            db.prepare(
+              "UPDATE relay_groups SET name = ? WHERE id = ? AND owner_id = ?",
+            ).run(opts.name.slice(0, 64), groupId, opts.ownerId);
+          }
+          const parsedProgress = parseJsonObject(linkedMgr.progress_json);
+          if ("title" in parsedProgress && typeof parsedProgress.title === "string") {
+            parsedProgress.title = nextConvTitle;
+            db.prepare(
+              "UPDATE relay_cinema_managers SET progress_json = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?",
+            ).run(
+              JSON.stringify(parsedProgress),
+              opts.now,
+              opts.projectId,
+              opts.ownerId,
+            );
+          }
+        }
       }
     }
     const row = selectProjectByIdOwnerStmt.get(opts.projectId, opts.ownerId) as
@@ -2868,6 +3089,14 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     }
     incomingState = req.body.state;
   }
+  const deletedCandidatePaths = new Set<string>();
+  if (Array.isArray(req.body.deleted_candidate_paths)) {
+    for (const rawPath of req.body.deleted_candidate_paths) {
+      if (typeof rawPath === "string" && rawPath.trim()) {
+        deletedCandidatePaths.add(rawPath.trim());
+      }
+    }
+  }
   const existingMgr = cinemaManagerInfo(existing.id);
   let controllerRecipient: string | null | undefined;
   if (req.body.controller_recipient !== undefined || nextRecipientsJson !== undefined) {
@@ -2960,6 +3189,7 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     openaiAgentId: nextAgentId,
     museRecipientsJson: nextRecipientsJson,
     incomingState,
+    deletedCandidatePaths,
     productionSettings,
     baseStateRevision,
     baseUpdatedAt,
@@ -3049,7 +3279,129 @@ const selectLegacyMediaObjective = db.prepare(`
 const insertMediaObjective = db.prepare(
   "INSERT INTO relay_tool_media_objectives (project_id, media_key, description) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
 );
+const upsertMediaObjective = db.prepare(
+  "INSERT INTO relay_tool_media_objectives (project_id, media_key, description) VALUES (?, ?, ?) ON CONFLICT(project_id, media_key) DO UPDATE SET description = excluded.description",
+);
 const pendingMediaObjectives = new Map<string, Promise<string>>();
+
+const ALLOWED_OBJECTIVE_TAGS = new Set([
+  "mark",
+  "strong",
+  "b",
+  "em",
+  "i",
+  "p",
+  "ul",
+  "ol",
+  "li",
+  "br",
+  "span",
+]);
+const STRIP_BLOCK_TAG_RE =
+  /<(script|style|iframe|svg|math|object|embed|noscript|template)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const HTML_ENTITY_RE = /^&(?:amp|lt|gt|quot|apos|nbsp|#\d{1,6}|#x[0-9a-fA-F]{1,6});/;
+
+/**
+ * Strict allowlist HTML sanitizer for media objectives: keeps only safe
+ * inline/list formatting tags, strips all attributes, and removes or escapes
+ * any other tags/constructs.
+ */
+export function sanitizeObjectiveHtml(raw: string): string {
+  if (typeof raw !== "string") return "";
+  let src = raw.replace(/\0/g, "").replace(HTML_COMMENT_RE, "");
+  let prev: string;
+  do {
+    prev = src;
+    src = src.replace(STRIP_BLOCK_TAG_RE, "");
+  } while (src !== prev);
+
+  let out = "";
+  const openStack: string[] = [];
+  let i = 0;
+
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === "<") {
+      const tagMatch = /^<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/.exec(
+        src.slice(i),
+      );
+      if (tagMatch) {
+        let j = i + tagMatch[0].length;
+        let quote: string | null = null;
+        while (j < src.length) {
+          const c = src[j]!;
+          if (quote) {
+            if (c === quote) quote = null;
+          } else if (c === '"' || c === "'") {
+            quote = c;
+          } else if (c === ">") {
+            break;
+          }
+          j++;
+        }
+        if (j < src.length && src[j] === ">") {
+          const isClosing = tagMatch[1] === "/";
+          const tagName = tagMatch[2]!.toLowerCase();
+          if (ALLOWED_OBJECTIVE_TAGS.has(tagName)) {
+            if (tagName === "br") {
+              if (!isClosing) out += "<br>";
+            } else if (isClosing) {
+              const stackIdx = openStack.lastIndexOf(tagName);
+              if (stackIdx !== -1) {
+                while (openStack.length > stackIdx) {
+                  const popped = openStack.pop()!;
+                  out += `</${popped}>`;
+                }
+              }
+            } else {
+              openStack.push(tagName);
+              out += `<${tagName}>`;
+            }
+          }
+          i = j + 1;
+          continue;
+        }
+      }
+      out += "&lt;";
+      i++;
+      continue;
+    }
+
+    if (ch === ">") {
+      out += "&gt;";
+      i++;
+      continue;
+    }
+
+    if (ch === "&") {
+      const ent = HTML_ENTITY_RE.exec(src.slice(i));
+      if (ent) {
+        out += ent[0];
+        i += ent[0].length;
+        continue;
+      }
+      out += "&amp;";
+      i++;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  while (openStack.length > 0) {
+    out += `</${openStack.pop()!}>`;
+  }
+
+  const normalized = out.trim();
+  const plainText = normalized
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .trim();
+  if (!plainText) return "";
+  return normalized;
+}
 
 function getMediaObjective(projectId: string, mediaKey: string): string | null {
   const row = selectMediaObjective.get(projectId, mediaKey) as { description: string } | undefined;
@@ -3079,10 +3431,12 @@ async function generateMediaObjective(
   prompt: string,
   hasCharacterReference: boolean,
 ): Promise<string> {
-  // v2 describes the scene in plain language and omits generation settings.
+  // v3 returns concise, scannable HTML with <mark> keyword highlights and omits generation settings.
   const directive = [
     `Describe in ${language === "vi" ? "Vietnamese" : "English"} what the ${kind} generation prompt is intended to produce.`,
-    "Write one or two plain-language sentences. Start with the scene itself and keep the setting, actions, expressions, key objects, and where they appear. For video, preserve the order of meaningful actions.",
+    'Return concise, easy-to-scan HTML inside "description" using only simple tags: <p>, <ul>, <li>, <mark>, and <strong> (no attributes, no other tags).',
+    "Avoid a dense wall of text: start with a short <p> summary of the core scene, optionally followed by a compact <ul><li>...</li></ul> list of key visual beats when helpful (preserving action order for video), keeping total length concise and well under 2000 characters.",
+    "Use <mark>...</mark> to highlight the most important visual keywords the owner needs to notice at a glance (such as main subjects, key actions, props, setting/lighting cues, and expressions).",
     "Omit aspect ratio, rendering style (such as photorealistic), shot size, camera angle or movement, lens, resolution, and other generation settings. Keep visible details such as sunlight through a window and the placement of objects.",
     hasCharacterReference
       ? "The canvas has character reference imagery. Identify characters by name or role and skip physical traits such as facial features, body shape, skin tone, eye color, and hairstyle. Keep expressions, gaze, pose, and actions."
@@ -3121,7 +3475,8 @@ async function generateMediaObjective(
     const parsed = parseCompletionPayload(result.content);
     if (parsed.ok) value = parsed.value;
   }
-  const description = isRecord(value) ? nonEmptyString(value.description) : null;
+  const rawDescription = isRecord(value) ? nonEmptyString(value.description) : null;
+  const description = rawDescription ? sanitizeObjectiveHtml(rawDescription) : "";
   if (!description || description.length > MAX_MEDIA_OBJECTIVE_CHARS) {
     throw new Error("invalid_media_objective");
   }
@@ -3135,6 +3490,7 @@ async function handleCreateMediaObjective(req: Request, res: Response): Promise<
   const mediaKey = nonEmptyString(body.media_key);
   const prompt = nonEmptyString(body.prompt);
   const { kind, language } = body;
+  const force = body.force === true;
   if (!mediaKey || mediaKey.length > MAX_MEDIA_OBJECTIVE_KEY_CHARS) {
     res.status(400).json({ error: "invalid_media_key" });
     return;
@@ -3144,20 +3500,37 @@ async function handleCreateMediaObjective(req: Request, res: Response): Promise<
     res.status(400).json({ error: "invalid_media_objective_input" });
     return;
   }
-  const existing = getMediaObjective(project.id, mediaKey);
-  if (existing) {
-    res.json({ description: existing });
-    return;
+  if (!force) {
+    const existing = getMediaObjective(project.id, mediaKey);
+    if (existing) {
+      res.json({ description: existing });
+      return;
+    }
   }
   const key = `${project.id}:${mediaKey}`;
-  let pending = pendingMediaObjectives.get(key);
+  let pending = force ? undefined : pendingMediaObjectives.get(key);
   if (!pending) {
-    pending = generateMediaObjective(project, kind, language, prompt, body.has_character_reference === true)
-      .then(description => {
-        insertMediaObjective.run(project.id, mediaKey, description);
+    const currentPending = generateMediaObjective(
+      project,
+      kind,
+      language,
+      prompt,
+      body.has_character_reference === true,
+    )
+      .then((description) => {
+        if (force) {
+          upsertMediaObjective.run(project.id, mediaKey, description);
+        } else {
+          insertMediaObjective.run(project.id, mediaKey, description);
+        }
         return getMediaObjective(project.id, mediaKey) ?? description;
       })
-      .finally(() => pendingMediaObjectives.delete(key));
+      .finally(() => {
+        if (pendingMediaObjectives.get(key) === currentPending) {
+          pendingMediaObjectives.delete(key);
+        }
+      });
+    pending = currentPending;
     pendingMediaObjectives.set(key, pending);
   }
   try {
@@ -3562,6 +3935,7 @@ async function runSingleMuseGenerationJob(opts: {
   durationSeconds: number;
   refPaths: string[];
   targetMuse: MuseRow;
+  detachedJobId?: string | null;
   signal?: AbortSignal;
 }): Promise<GenerateJobResult> {
   const {
@@ -3577,6 +3951,7 @@ async function runSingleMuseGenerationJob(opts: {
     durationSeconds,
     refPaths,
     targetMuse,
+    detachedJobId,
     signal,
   } = opts;
 
@@ -3653,6 +4028,26 @@ async function runSingleMuseGenerationJob(opts: {
     }
 
     dispatchedJobId = job.id;
+    if (detachedJobId) {
+      attachGenerationJobRefTx.immediate({
+        detachedJobId,
+        projectId,
+        ownerId,
+        jobIndex,
+        messageId: job.id,
+      });
+      if (signal?.aborted) {
+        const cancelledRow = selectGenJobByIdStmt.get(
+          detachedJobId,
+          projectId,
+          ownerId,
+        ) as ToolGenerationJobDbRow | undefined;
+        if (cancelledRow) {
+          stopPendingAgentsForGenerationJobs(projectId, ownerId, [cancelledRow]);
+        }
+      }
+    }
+
     safeLogManualProduction({
       projectId,
       ownerId,
@@ -4046,6 +4441,7 @@ async function handleProjectGenerate(
       durationSeconds,
       refPaths: referencePaths,
       targetMuse,
+      detachedJobId,
       signal,
     });
 

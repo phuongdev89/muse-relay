@@ -8,6 +8,7 @@ import path from "node:path";
 const dir = await mkdtemp(path.join(os.tmpdir(), "office-presence-"));
 process.env.RELAY_DB_PATH = path.join(dir, "test.db");
 process.env.RELAY_SIGNING_SECRET = "office-presence-test";
+process.env.OWNER_DISPLAY_NAME = "Boss Env Name";
 const owner = randomUUID();
 process.env.RELAY_OWNER_ID = owner;
 const { db } = await import("../server/src/db.js");
@@ -86,8 +87,9 @@ try {
   db.prepare("UPDATE relay_messages SET completed_at = ?, status = 'processing', claim_expires_at = ?, created_at = ? WHERE id = ?")
     .run(null, new Date(Date.now() + 20 * 60_000).toISOString(), now, messageId);
   worker = await getWorker();
-  assert.equal(worker.live_status, "working", "a valid active claim keeps the worker at the desk");
+  assert.equal(worker.live_status, "working", "a valid active claim keeps the worker active");
   assert.equal(worker.active_jobs_count, 1, "active claim sets active_jobs_count to 1 in room");
+  assert.equal(worker.active_action, "image", "room presence identifies the active image claim");
 
   const progress = { epoch: 0, nodes: {}, pendingQa: {}, jobs: {
     [messageId]: { id: messageId, recipient, prompt: "Stale work", startedAt: Date.now() - 149 * 60_000 },
@@ -208,6 +210,7 @@ try {
   artist = fleet.members.find((m: any) => m.display_name === "Artist");
   assert.equal(artist.live_status, "working", "active claim marks fleet Muse as working");
   assert.equal(artist.activity_state, "working");
+  assert.equal(artist.active_action, "image", "fleet presence identifies the active image claim");
   assert.equal(artist.active_jobs_count, 1, "active processing message yields active_jobs_count = 1");
 
   const progressWithArtistJob = {
@@ -493,10 +496,100 @@ try {
   ]);
   assert.equal(fleet.recentApprovals.length, 4, "restored active project approvals appear in fleet again");
 
+  // Manual-control project Office identity (Boss from env, Secretary = primary LLM name)
+  const manualLeadAgent = randomUUID();
+  const rogueAgent = randomUUID();
+  db.prepare("INSERT INTO relay_agents_openai (id, owner_id, name, base_url, model, api_key) VALUES (?, ?, 'Manual Lead LLM', 'http://127.0.0.1:1', 'test', 'test')")
+    .run(manualLeadAgent, owner);
+  db.prepare("INSERT INTO relay_agents_openai (id, owner_id, name, base_url, model, api_key) VALUES (?, ?, 'Rogue Subagent', 'http://127.0.0.1:1', 'test', 'test')")
+    .run(rogueAgent, owner);
+  db.prepare("UPDATE relay_tool_projects SET openai_agent_id = ?, updated_at = ? WHERE id = ?")
+    .run(manualLeadAgent, new Date(Date.now() + 1000).toISOString(), proj2);
+  db.prepare("DELETE FROM relay_cinema_managers WHERE project_id = ?").run(proj2);
+
+  // Even if another agent submits a result or the project isn't the active LLM one, manual room & fleet keep Boss = env & Secretary = primary LLM
+  const manualRoomResp = await fetch(`http://127.0.0.1:${address.port}/api/office/rooms/${proj2}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(manualRoomResp.status, 200);
+  const manualRoom = (await manualRoomResp.json()) as any;
+  assert.equal(manualRoom.control_mode, "manual");
+  assert.equal(manualRoom.boss_name, "Boss Env Name");
+  assert.equal(manualRoom.secretary_name, "Manual Lead LLM");
+
+  // Make proj2 the most recently updated active project and simulate another muse processing/receiving a job
+  const activeManualMsgId = randomUUID();
+  insertMessage(activeManualMsgId, "image", "Manual job result", new Date(Date.now() + 2000).toISOString());
+  db.prepare("UPDATE relay_messages SET status = 'pending', completed_at = NULL WHERE id = ?")
+    .run(activeManualMsgId);
+  db.prepare("UPDATE relay_tool_projects SET updated_at = ? WHERE id = ?")
+    .run(new Date(Date.now() + 3000).toISOString(), proj2);
+  fleet = await getFleet();
+  assert.equal(fleet.control_mode, "manual");
+  assert.equal(fleet.boss_name, "Boss Env Name");
+  assert.equal(fleet.secretary_name, "Manual Lead LLM");
+  assert.equal(fleet.director?.display_name, "Boss Env Name", "fleet director must preserve env ownerDisplayName in manual mode");
+  db.prepare("UPDATE relay_messages SET status = 'done', completed_at = ? WHERE id = ?").run(now, activeManualMsgId);
+
+  // Deleted candidate paths must stay deleted when saving while a generation job is running, without blocking newer results
+  const serverRunningState = {
+    scenes: [
+      {
+        id: "sc-run",
+        startFrame: {
+          prompt: "Scene run",
+          candidates: [
+            { id: "cand-1", file_path: "/tmp/cand-1.png", file_name: "cand-1.png", mime_type: "image/png" },
+            { id: "cand-2", file_path: "/tmp/cand-2.png", file_name: "cand-2.png", mime_type: "image/png" },
+            { id: "cand-3", file_path: "/tmp/cand-3.png", file_name: "cand-3.png", mime_type: "image/png" },
+          ],
+          status: "generating",
+        },
+      },
+    ],
+  };
+  db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?")
+    .run(JSON.stringify(serverRunningState), proj2);
+  db.prepare(`INSERT INTO relay_tool_generation_jobs
+    (id, project_id, owner_id, scene_index, node_type, kind, status,
+     expected_count, results_json, jobs_meta_json, last_state_revision,
+     error, created_at, updated_at)
+    VALUES (?, ?, ?, 0, 'start', 'image', 'running', 4, '[]', '[]', 0, NULL, ?, ?)`)
+    .run(randomUUID(), proj2, owner, now, now);
+
+  const deleteWhileRunningPatch = await patchProject(proj2, {
+    state: {
+      scenes: [
+        {
+          id: "sc-run",
+          startFrame: {
+            prompt: "Scene run",
+            candidates: [
+              { id: "cand-2", file_path: "/tmp/cand-2.png", file_name: "cand-2.png", mime_type: "image/png" },
+            ],
+            status: "generating",
+          },
+        },
+      ],
+    },
+    deleted_candidate_paths: ["/tmp/cand-1.png"],
+  });
+  assert.equal(deleteWhileRunningPatch.status, 200);
+  const patchedState =
+    typeof deleteWhileRunningPatch.body.project.state_json === "string"
+      ? JSON.parse(deleteWhileRunningPatch.body.project.state_json)
+      : deleteWhileRunningPatch.body.project.state;
+  const patchedPaths = (patchedState.scenes?.[0]?.startFrame?.candidates || []).map((c: any) => c.file_path);
+  assert.deepEqual(
+    patchedPaths,
+    ["/tmp/cand-2.png", "/tmp/cand-3.png"],
+    "deleted_candidate_paths stays deleted while newer server result cand-3 is preserved",
+  );
+
   console.log("PASS office presence: heartbeat, idle sleep, standby, recent work, active claims, paused and expired jobs, plus fleet endpoint");
 } finally {
   stopCinemaManagers();
   await new Promise<void>((resolve) => server.close(() => resolve()));
   db.close();
-  await rm(dir, { recursive: true, force: true });
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
 }

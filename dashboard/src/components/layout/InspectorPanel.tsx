@@ -1,6 +1,6 @@
 import { fmtTimeWithAge } from "../../lib/format";
 import { useDashboardClock } from "../../lib/useDashboardClock";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { fileName, resourceLabel } from "../../lib/resources";
 import {
   fmtRelativeAge,
@@ -37,6 +37,11 @@ import {
   XIcon,
 } from "../common/Icons";
 import { Chip, copyText } from "../common/ui";
+import { NavigationLink } from "../common/NavigationLink";
+import {
+  ConversationRenameInline,
+  useConversationRename,
+} from "../chat/ConversationRenameForm";
 
 const STATUS_KEY: Record<string, I18nKey> = {
   processing: "chip.processing",
@@ -86,6 +91,7 @@ export function InspectorPanel(props: {
   onMuseAction: (action: "edit" | "rotate" | "delete" | "clear") => void;
   onEditProject?: () => void;
   onNewConversation?: () => void;
+  onConversationUpdated?: () => void;
 }) {
   const {
     desktopOpen,
@@ -162,6 +168,7 @@ export function InspectorPanel(props: {
               muses={muses}
               openaiAgents={openaiAgents}
               paths={threadPaths}
+              onConversationUpdated={props.onConversationUpdated}
             />
           ) : project && active?.kind === "project" ? (
             <ProjectInspector
@@ -396,12 +403,31 @@ function ConversationInspector(props: {
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
   paths: string[];
+  onConversationUpdated?: () => void;
 }) {
-  const { project, conversation, muses, openaiAgents, paths } = props;
+  const { project, conversation, muses, openaiAgents, paths, onConversationUpdated } = props;
   const { lang, t } = useLang();
   const now = useDashboardClock();
   const museMap = new Map(muses.map((m) => [m.recipient, m]));
   const oaiMap = new Map(openaiAgents.map((a) => [a.id, a]));
+
+  const [renamedTitle, setRenamedTitle] = useState<{
+    id: string;
+    baseTitle: string;
+    title: string;
+  } | null>(null);
+  const displayTitle =
+    renamedTitle?.id === conversation.id && renamedTitle.baseTitle === conversation.title
+      ? renamedTitle.title
+      : conversation.title;
+  const rename = useConversationRename(conversation.id, displayTitle, (updated) => {
+    setRenamedTitle({
+      id: updated.id,
+      baseTitle: conversation.title,
+      title: updated.title,
+    });
+    onConversationUpdated?.();
+  });
 
   return (
     <>
@@ -410,12 +436,57 @@ function ConversationInspector(props: {
           <MessageIcon size={18} />
         </span>
         <div className="insp-identity-info">
-          <strong className="insp-name">{conversation.title}</strong>
+          {rename.editing ? (
+            <ConversationRenameInline
+              className="is-inspector"
+              draft={rename.draft}
+              saving={rename.saving}
+              error={rename.error}
+              onDraftChange={rename.updateDraft}
+              onSave={() => void rename.save()}
+              onCancel={rename.cancel}
+            />
+          ) : (
+            <div className="insp-title-row">
+              <strong className="insp-name">{displayTitle}</strong>
+              {onConversationUpdated && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-icon-only conv-rename-btn"
+                  onClick={rename.start}
+                  title={t("convRoom.renameTitle")}
+                  aria-label={t("convRoom.renameTitle")}
+                >
+                  <EditIcon size={13} />
+                </button>
+              )}
+            </div>
+          )}
           <span className="insp-sub">
             {project.name} · {fmtTimeWithAge(conversation.created_at, lang, now)}
           </span>
         </div>
       </div>
+
+      {conversation.production_project_id && (
+        <div className="insp-section">
+          <span className="insp-label">{t("insp.quickActions")}</span>
+          <div className="insp-actions">
+            <NavigationLink
+              room={{
+                kind: "studio",
+                toolId: conversation.production_tool_id || "cinemaflow",
+                projectId: conversation.production_project_id,
+              }}
+              className="btn-ghost insp-action-btn"
+              title={t("convRoom.openCanvasTitle")}
+            >
+              <LayersIcon size={14} />
+              <span>{t("convRoom.openCanvas")}</span>
+            </NavigationLink>
+          </div>
+        </div>
+      )}
 
       <div className="insp-section">
         <span className="insp-label">{t("insp.opMode")}</span>
