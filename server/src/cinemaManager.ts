@@ -1040,13 +1040,13 @@ export function ensureCinemaManagerConversation(
     if (!tool) throw new Error("project_not_found");
     let chat = db
       .prepare(
-        "SELECT id FROM relay_projects WHERE owner_id = ? AND name = 'CinemaFlow' ORDER BY created_at LIMIT 1",
+        "SELECT id FROM relay_projects WHERE owner_id = ? AND name = 'Start-End Frames' AND description = '' ORDER BY created_at LIMIT 1",
       )
       .get(ownerId) as { id: string } | undefined;
     const now = new Date().toISOString();
     if (!chat) {
       chat = { id: randomUUID() };
-      db.prepare("INSERT INTO relay_projects (id, owner_id, name, description) VALUES (?, ?, 'CinemaFlow', '')").run(
+      db.prepare("INSERT INTO relay_projects (id, owner_id, name, description) VALUES (?, ?, 'Start-End Frames', '')").run(
         chat.id,
         ownerId,
       );

@@ -151,6 +151,12 @@ try {
   await request("POST", desk + "/projects", writer.token, 409, { ...draft, name: "Other" }, "project-key");
   const web = await request("GET", `/api/tools/projects/${first.project.id}`, admin);
   assert.equal(web.project.id, first.project.id);
+  const ingredients = await request("POST", desk + "/projects", writer.token, 201, {
+    name: "Ingredients acceptance",
+    tool_id: "ingredients",
+  }, "ingredients-project");
+  const ingredientProjects = await request("GET", "/api/tools/projects?tool_id=ingredients", admin);
+  assert.deepEqual(ingredientProjects.projects.map((row: { id: string }) => row.id), [ingredients.project.id]);
   console.log("PASS concurrent creates share one Studio project and detect conflicting replay");
 
   await request("GET", project, reader.token, 404);

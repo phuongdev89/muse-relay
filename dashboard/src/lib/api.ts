@@ -2651,9 +2651,12 @@ function parseCinemaFlowStoryboard(raw: unknown, fallbackTopic = ""): CinemaFlow
 export async function listToolProjects(
   toolId: string,
 ): Promise<{ projects: ToolProject[]; error: string | null }> {
-  const { payload, error } = await gatewayRequest(
+  let { payload, error } = await gatewayRequest(
     `/api/tools/projects?tool_id=${encodeURIComponent(toolId)}`,
   );
+  if (toolId === "ingredients" && error === "invalid_tool_id") {
+    ({ payload, error } = await gatewayRequest("/api/tools/projects"));
+  }
   if (error) return { projects: [], error };
   const rawList = Array.isArray(payload?.projects)
     ? payload.projects
@@ -2663,7 +2666,7 @@ export async function listToolProjects(
   if (!rawList) return { projects: [], error: tNow("api.invalidJson") };
   const projects = rawList
     .map(parseToolProject)
-    .filter((p): p is ToolProject => p !== null);
+    .filter((p): p is ToolProject => p !== null && p.tool_id === toolId);
   return { projects, error: null };
 }
 

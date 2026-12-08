@@ -1369,7 +1369,7 @@ const deleteProjectTx = db.transaction(
       db.prepare(
         `DELETE FROM relay_projects
          WHERE id = ? AND owner_id = ?
-           AND name = 'CinemaFlow' AND description = ''
+           AND name = 'Start-End Frames' AND description = ''
            AND NOT EXISTS (
              SELECT 1 FROM relay_conversations WHERE project_id = ?
            )`,
@@ -4688,7 +4688,7 @@ async function handleProjectGenerate(
 
 function getStudioProjectRow(projectId: string, ownerId: string): ToolProjectDbRow {
   const row = selectProjectByIdOwnerStmt.get(projectId, ownerId) as ToolProjectDbRow | undefined;
-  if (!row || row.tool_id !== "cinemaflow") throw new StudioError(404, "project_not_found");
+  if (!row || !FIXED_TOOL_IDS.has(row.tool_id)) throw new StudioError(404, "project_not_found");
   return row;
 }
 

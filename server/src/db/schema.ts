@@ -686,6 +686,17 @@ export function initSchema(db: Database.Database): void {
   `);
 
   migrateLegacyColumnsAndJson(db);
+  db.exec(`
+    UPDATE relay_projects AS project
+    SET name = 'Start-End Frames'
+    WHERE project.name = 'CinemaFlow' AND project.description = ''
+      AND EXISTS (
+        SELECT 1 FROM relay_conversations AS conversation
+        JOIN relay_cinema_managers AS manager ON manager.conversation_id = conversation.id
+          AND manager.owner_id = conversation.owner_id
+        WHERE conversation.project_id = project.id AND conversation.owner_id = project.owner_id
+      );
+  `);
   backfillConversationFiles(db);
 }
 
