@@ -4849,6 +4849,9 @@ export const saveDeskStudioStoryboard = db.transaction(
     const previousScenes = Array.isArray(previous.scenes) ? previous.scenes : [];
     const topologyChanged = previousScenes.length !== count ||
       plans.some((plan, index) => studioSceneIdAt(previous, index) !== plan.id);
+    const defaultImageEdges = topologyChanged && project.tool_id === "cinemaflow"
+      ? normalizeAndValidateImageEdges(undefined, count, 0, new Map())
+      : [];
     const scenes = plans.map((plan) => {
       const existing: unknown = previousScenes[findStudioScene(previous, plan.id)];
       const current = isRecord(existing) ? existing : {};
@@ -4867,14 +4870,14 @@ export const saveDeskStudioStoryboard = db.transaction(
       topicInput: topic,
       sceneCount: count,
       scenes,
-      ...(topologyChanged ? { imageEdges: [], videoEdges: [], nodePositions: {} } : {}),
+      ...(topologyChanged ? { imageEdges: defaultImageEdges, videoEdges: [], nodePositions: {} } : {}),
       storyboard: {
         ...previousStoryboard,
         topic,
         category: nonEmptyString(previousStoryboard.category) ?? "creative",
         totalDurationSeconds: plans.reduce((seconds, plan) => seconds + plan.durationSeconds, 0),
         scenes: plans,
-        ...(topologyChanged ? { imageEdges: [] } : {}),
+        ...(topologyChanged ? { imageEdges: defaultImageEdges } : {}),
       },
     };
     updateProjectStateStmt.run(JSON.stringify(state), project.state_revision + 1, new Date().toISOString(), projectId, ownerId);
