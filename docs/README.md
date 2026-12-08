@@ -6,11 +6,12 @@ Welcome to the Muse Relay documentation suite. Use the index below to find the g
 
 | Document | Language | Audience & Purpose |
 |---|---|---|
-| [Setup, Deployment & Operations Guide](setup-guide.md) | English | **Operators & developers** setting up a fresh local or production instance: prerequisites, `.env` variables, Supabase Auth & migrations, Edge Function deployment, dashboard workflows, acceptance tests, and troubleshooting. |
-| [Hướng dẫn Cài đặt, Triển khai & Vận hành](setup-guide.vi.md) | Tiếng Việt | **Người vận hành & lập trình viên** (bản tiếng Việt đầy đủ): yêu cầu hệ thống, cấu hình `.env`, thiết lập Supabase (Auth, 10 migrations, 2 secrets, 3 Edge Functions), chạy dev/production, sử dụng Dashboard, chạy suite test 53 assertions và xử lý sự cố. |
-| [Architecture & Security Reference](architecture.md) | English | **Engineers & security reviewers**: Express `server/` routes and middleware, React `dashboard/` module layout, Postgres schema & RLS across all 10 migrations, Edge Functions & Muse `claim_message`/`submit_result` contract, `relay_muses` telemetry, and the 4 invariant principles. |
-| [Supabase Relay Technical Spec](../supabase/README.md) | Tiếng Việt | **Backend & Muse integrators**: chi tiết 10 migration SQL, 3 Edge Functions (`submit_message`, `claim_message`, `submit_result`), contract claim/result phía Muse, cơ chế group fan-out, và quy trình vận hành/thu hồi token. |
-| [Client Submission Example](examples/submit-example.ts) | TypeScript | **Integrators**: minimal TypeScript example demonstrating Supabase Auth sign-in, `relay-inputs` reference upload, and `submit_message` invocation for `chat`, `image`, and `video`. |
+| [Setup, Deployment & Operations Guide](setup-guide.md) | English | **Operators & developers** setting up a fresh local or production instance: prerequisites, `.env` variables, owner auth & Ed25519 keygen, dashboard workflows, local acceptance tests, and troubleshooting. |
+| [Hướng dẫn Cài đặt, Triển khai & Vận hành](setup-guide.vi.md) | Tiếng Việt | **Người vận hành & lập trình viên** (bản tiếng Việt đầy đủ): yêu cầu hệ thống, cấu hình `.env`, khởi tạo xác thực & khóa Ed25519, chạy dev/production, sử dụng Dashboard, chạy suite kiểm thử cục bộ và xử lý sự cố. |
+| [Architecture & Security Reference](architecture.md) | English | **Engineers & security reviewers**: Express `server/` routes and SQLite WAL storage, React `dashboard/` module layout, `/functions/v1/*` WebSocket/HTTP contracts, Gateway-native `gw://` file transport, `relay_muses` telemetry, and security invariants. |
+| [Protocol v2.0.0 Specification](protocol-v2.0.0.md) | English | **Backend & agent integrators**: WebSocket (`/functions/v1/ws`), HTTP long-poll fallback, Gateway-native `gw://` upload/download, Ed25519 patch channel, and `/version` telemetry. |
+| [Client Submission Example](examples/submit-example.ts) | TypeScript | **Integrators**: minimal TypeScript example demonstrating Gateway owner login, `/api/resources/upload`, and `/api/messages/submit` invocation for `chat`, `image`, and `video`. |
+| [Kết nối Desk với Gateway v1](desk-gateway-setup.vi.md) | Tiếng Việt | Cấp quyền, tích hợp [OpenAPI](desk-gateway.v1.openapi.yaml) và chạy thử với [fixture](examples/desk-gateway-v1.json). |
 
 ## Quick Links
 

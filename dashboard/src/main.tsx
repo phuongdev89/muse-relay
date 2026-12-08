@@ -4,10 +4,56 @@ import App from "./App";
 import { RefreshIcon, StarIcon } from "./components/common/Icons";
 import { loadRuntimeConfig } from "./lib/config";
 import { getStoredLang, translate } from "./lib/i18n";
-import { initSupabase } from "./lib/supabase";
 import { applyTheme, getStoredTheme } from "./lib/theme";
+import { installMobilePwaGuards } from "./lib/mobilePwa";
 import "./styles/tokens.css";
 import "./styles/app.css";
+
+// Safari's keyboard changes the visual viewport without resizing the layout viewport.
+const mobilePwa = installMobilePwaGuards();
+function syncVisualViewport() {
+  const viewport = window.visualViewport;
+  if (!mobilePwa && viewport && viewport.scale !== 1) return;
+  const scale = mobilePwa ? (viewport?.scale ?? 1) : 1;
+  const height = viewport ? viewport.height * scale : window.innerHeight;
+  const top = scale === 1 ? Math.max(0, viewport?.offsetTop ?? 0) : 0;
+  if (mobilePwa) {
+    const editing = document.activeElement?.matches(
+      "input:not([type=button]):not([type=submit]):not([type=checkbox]):not([type=radio]), textarea, [contenteditable]:not([contenteditable=false])",
+    );
+    const keyboardOpen = Boolean(editing && window.innerHeight - height > 100);
+    document.documentElement.classList.toggle("pwa-keyboard-open", keyboardOpen);
+    // Let CSS track the complete installed-app viewport when the keyboard closes.
+    document.documentElement.style.setProperty("--app-viewport-height", keyboardOpen ? `${Math.round(height)}px` : "100dvh");
+    document.documentElement.style.setProperty("--app-viewport-top", keyboardOpen ? `${Math.round(top)}px` : "0px");
+    return;
+  }
+  document.documentElement.style.setProperty("--app-viewport-height", `${Math.round(height)}px`);
+  document.documentElement.style.setProperty("--app-viewport-top", `${Math.round(top)}px`);
+}
+syncVisualViewport();
+window.visualViewport?.addEventListener("resize", syncVisualViewport);
+window.visualViewport?.addEventListener("scroll", syncVisualViewport);
+window.addEventListener("resize", syncVisualViewport);
+let orientationTimers: number[] = [];
+window.addEventListener("orientationchange", () => {
+  requestAnimationFrame(syncVisualViewport);
+  // iOS publishes intermediate viewport sizes while rotating and moving its keyboard.
+  orientationTimers.forEach(window.clearTimeout);
+  orientationTimers = [300, 700].map((delay) => window.setTimeout(() => {
+    if (mobilePwa) window.scrollTo(0, 0);
+    syncVisualViewport();
+  }, delay));
+});
+window.addEventListener("pageshow", syncVisualViewport);
+document.addEventListener("focusin", () => requestAnimationFrame(syncVisualViewport));
+document.addEventListener("focusout", () => requestAnimationFrame(syncVisualViewport));
+
+if (import.meta.env.PROD && "serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    void navigator.serviceWorker.register("/sw.js").catch((error) => console.error("PWA registration failed", error));
+  });
+}
 
 function BootErrorCard({ message }: { message: string }) {
   const lang = getStoredLang();
@@ -56,14 +102,13 @@ async function boot() {
   const root = createRoot(document.getElementById("root")!);
 
   // Dev-only QA harness: ?mock=1 serves fixture data via a fetch intercept —
-  // no login, no Supabase, no backend. import.meta.env.DEV folds to `false` in
+  // no login, no backend. import.meta.env.DEV folds to `false` in
   // the production build, so this branch (and the dynamic import of the whole
   // dev/MockApp module) is dead-code eliminated and tree-shaken away.
   if (import.meta.env.DEV && new URLSearchParams(window.location.search).has("mock")) {
     const { installMockHarness, MockApp } = await import("./dev/MockApp");
     installMockHarness();
     await loadRuntimeConfig();
-    initSupabase();
     root.render(
       <StrictMode>
         <MockApp />
@@ -74,7 +119,6 @@ async function boot() {
 
   try {
     await loadRuntimeConfig();
-    initSupabase();
     root.render(
       <StrictMode>
         <App />

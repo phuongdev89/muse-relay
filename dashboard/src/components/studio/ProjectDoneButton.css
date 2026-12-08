@@ -1,0 +1,25 @@
+.project-done-btn {
+  gap: 0.32rem;
+}
+
+.project-done-btn:hover:not(:disabled) {
+  background: var(--color-ok-bg);
+  color: var(--color-ok);
+  border-color: rgba(52, 211, 153, 0.42);
+}
+
+.project-done-btn.is-done {
+  background: var(--color-ok-bg);
+  color: var(--color-ok);
+  border-color: rgba(52, 211, 153, 0.42);
+  font-weight: 600;
+}
+
+.project-done-btn.is-done:hover:not(:disabled) {
+  border-color: var(--color-ok);
+}
+
+.project-done-btn.is-saving {
+  opacity: 0.7;
+  cursor: wait;
+}

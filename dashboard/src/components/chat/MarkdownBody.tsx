@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { useLang } from "../../lib/i18n";
-import { splitMentionSegments } from "../../lib/mentions";
+import { splitAgentBadgeSegments } from "../../lib/mentions";
 import { CheckIcon, CopyIcon } from "../common/Icons";
 import { copyText } from "../common/ui";
 
@@ -22,41 +22,52 @@ function isSafeHttpUrl(url: string): boolean {
   }
 }
 
+function renderPlainWithBadges(
+  text: string,
+  keyPrefix: string,
+  mentionNames?: string[],
+  includeAll = false,
+): ReactNode[] {
+  if (!text || !mentionNames || mentionNames.length === 0) return text ? [text] : [];
+  const segments = splitAgentBadgeSegments(text, mentionNames, { includeAll });
+  if (segments.length === 1 && segments[0].type === "text") return [text];
+  return segments.map((seg, si) =>
+    seg.type === "mention" ? (
+      <span key={`${keyPrefix}-b${si}`} className={`mention-badge${seg.all ? " is-all" : ""}`}>
+        {seg.text}
+      </span>
+    ) : (
+      seg.text
+    ),
+  );
+}
+
 /**
  * Parses inline markdown tokens safely into React nodes (never uses dangerouslySetInnerHTML).
  * Supports `code`, **bold**, *italic* / _italic_, [label](url), and bare https:// links.
- * When `mentionNames` is provided (group rooms), @all/@Name tokens render as
- * mention badges — mention splitting runs BEFORE the token regex so roster
- * names containing spaces match exactly (server parseMentionTargets semantics).
+ * When `mentionNames` is provided, @Name (and @all when `includeAll` is true) and standalone
+ * participant names render as mention badges in prose/emphasis — never inside `<code>`, `<pre>`,
+ * URLs, or `gw://` paths.
  */
-function renderInline(text: string, keyPrefix: string, mentionNames?: string[]): ReactNode[] {
-  if (mentionNames && mentionNames.length > 0) {
-    const segments = splitMentionSegments(text, mentionNames);
-    if (segments.length > 1 || segments[0].type === "mention") {
-      const nodes: ReactNode[] = [];
-      segments.forEach((seg, si) => {
-        const key = `${keyPrefix}-m${si}`;
-        if (seg.type === "mention") {
-          nodes.push(
-            <span key={key} className={`mention-badge${seg.all ? " is-all" : ""}`}>
-              {seg.text}
-            </span>,
-          );
-        } else {
-          nodes.push(...renderInlineTokens(seg.text, `${key}t`, mentionNames));
-        }
-      });
-      return nodes;
-    }
-  }
-  return renderInlineTokens(text, keyPrefix, mentionNames);
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  mentionNames?: string[],
+  includeAll = false,
+): ReactNode[] {
+  return renderInlineTokens(text, keyPrefix, mentionNames, includeAll);
 }
 
-function renderInlineTokens(text: string, keyPrefix: string, mentionNames?: string[]): ReactNode[] {
+function renderInlineTokens(
+  text: string,
+  keyPrefix: string,
+  mentionNames?: string[],
+  includeAll = false,
+): ReactNode[] {
   const nodes: ReactNode[] = [];
-  // Order matters: inline code first, then markdown links, bold, italic, bare URLs
+  // Order matters: inline code first, then markdown links, bold, italic, bare URLs, gw:// paths
   const tokenRe =
-    /(`[^`\n]+`)|(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))|(\*\*([^*\n]+)\*\*)|(\*([^*\n]+)\*)|(_([^_\n]+)_)|(https?:\/\/[^\s<>"')\]]+)/g;
+    /(`[^`\n]+`)|(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))|(\*\*([^*\n]+)\*\*)|(\*([^*\n]+)\*)|((?:^|(?<=[\s(\[{"']))_([^_\n]+?)_(?=$|[\s.,!?;:)\]}"']))|(https?:\/\/[^\s<>"')\]]+)|(gw:\/\/[^\s<>"')\]]+)/g;
 
   let lastIdx = 0;
   let match: RegExpExecArray | null;
@@ -64,11 +75,18 @@ function renderInlineTokens(text: string, keyPrefix: string, mentionNames?: stri
 
   while ((match = tokenRe.exec(text)) !== null) {
     if (match.index > lastIdx) {
-      nodes.push(text.slice(lastIdx, match.index));
+      nodes.push(
+        ...renderPlainWithBadges(
+          text.slice(lastIdx, match.index),
+          `${keyPrefix}-p${idx}`,
+          mentionNames,
+          includeAll,
+        ),
+      );
     }
     const key = `${keyPrefix}-${idx++}`;
     if (match[1]) {
-      // Inline code
+      // Inline code (never badge agent names inside code)
       nodes.push(
         <code key={key} className="md-inline-code">
           {match[1].slice(1, -1)}
@@ -89,15 +107,21 @@ function renderInlineTokens(text: string, keyPrefix: string, mentionNames?: stri
       }
     } else if (match[5]) {
       // **bold**
-      nodes.push(<strong key={key}>{renderInline(match[6], `${key}b`, mentionNames)}</strong>);
+      nodes.push(
+        <strong key={key}>{renderInline(match[6], `${key}b`, mentionNames, includeAll)}</strong>,
+      );
     } else if (match[7]) {
       // *italic*
-      nodes.push(<em key={key}>{renderInline(match[8], `${key}i`, mentionNames)}</em>);
+      nodes.push(
+        <em key={key}>{renderInline(match[8], `${key}i`, mentionNames, includeAll)}</em>,
+      );
     } else if (match[9]) {
       // _italic_
-      nodes.push(<em key={key}>{renderInline(match[10], `${key}u`, mentionNames)}</em>);
+      nodes.push(
+        <em key={key}>{renderInline(match[10], `${key}u`, mentionNames, includeAll)}</em>,
+      );
     } else if (match[11]) {
-      // bare http(s) URL
+      // bare http(s) URL (never badge inside URL)
       const href = match[11];
       if (isSafeHttpUrl(href)) {
         nodes.push(
@@ -108,12 +132,17 @@ function renderInlineTokens(text: string, keyPrefix: string, mentionNames?: stri
       } else {
         nodes.push(href);
       }
+    } else if (match[12]) {
+      // gw:// resource path (keep plain text, never badge inside path)
+      nodes.push(match[12]);
     }
     lastIdx = tokenRe.lastIndex;
   }
 
   if (lastIdx < text.length) {
-    nodes.push(text.slice(lastIdx));
+    nodes.push(
+      ...renderPlainWithBadges(text.slice(lastIdx), `${keyPrefix}-end`, mentionNames, includeAll),
+    );
   }
 
   return nodes;
@@ -252,16 +281,31 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-function renderLinesWithBreaks(lines: string[], keyPrefix: string, mentionNames?: string[]): ReactNode[] {
+function renderLinesWithBreaks(
+  lines: string[],
+  keyPrefix: string,
+  mentionNames?: string[],
+  includeAll = false,
+): ReactNode[] {
   const out: ReactNode[] = [];
   lines.forEach((line, idx) => {
     if (idx > 0) out.push(<br key={`${keyPrefix}-br-${idx}`} />);
-    out.push(...renderInline(line, `${keyPrefix}-l${idx}`, mentionNames));
+    out.push(...renderInline(line, `${keyPrefix}-l${idx}`, mentionNames, includeAll));
   });
   return out;
 }
 
-export function MarkdownBody({ text, className, mentionNames }: { text: string; className?: string; mentionNames?: string[] }) {
+export function MarkdownBody({
+  text,
+  className,
+  mentionNames,
+  includeAll = false,
+}: {
+  text: string;
+  className?: string;
+  mentionNames?: string[];
+  includeAll?: boolean;
+}) {
   const blocks = parseBlocks(text);
 
   return (
@@ -277,21 +321,21 @@ export function MarkdownBody({ text, className, mentionNames }: { text: string; 
             const Tag = b.level === 1 ? "h3" : b.level === 2 ? "h4" : "h5";
             return (
               <Tag key={k} className={`md-h md-h${b.level}`}>
-                {renderInline(b.text, k, mentionNames)}
+                {renderInline(b.text, k, mentionNames, includeAll)}
               </Tag>
             );
           }
           case "quote":
             return (
               <blockquote key={k} className="md-quote">
-                {renderLinesWithBreaks(b.lines, k, mentionNames)}
+                {renderLinesWithBreaks(b.lines, k, mentionNames, includeAll)}
               </blockquote>
             );
           case "ul":
             return (
               <ul key={k} className="md-list">
                 {b.items.map((item, ii) => (
-                  <li key={`${k}-${ii}`}>{renderInline(item, `${k}-${ii}`)}</li>
+                  <li key={`${k}-${ii}`}>{renderInline(item, `${k}-${ii}`, mentionNames, includeAll)}</li>
                 ))}
               </ul>
             );
@@ -299,14 +343,14 @@ export function MarkdownBody({ text, className, mentionNames }: { text: string; 
             return (
               <ol key={k} className="md-list">
                 {b.items.map((item, ii) => (
-                  <li key={`${k}-${ii}`}>{renderInline(item, `${k}-${ii}`)}</li>
+                  <li key={`${k}-${ii}`}>{renderInline(item, `${k}-${ii}`, mentionNames, includeAll)}</li>
                 ))}
               </ol>
             );
           case "para":
             return (
               <p key={k} className="md-p">
-                {renderLinesWithBreaks(b.lines, k, mentionNames)}
+                {renderLinesWithBreaks(b.lines, k, mentionNames, includeAll)}
               </p>
             );
         }

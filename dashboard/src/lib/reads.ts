@@ -96,7 +96,7 @@ export function seedBaseline(ids: string[], iso: string): void {
 // ---- unread computation ------------------------------------------------------
 
 /** Group fan-out rows carry a `[<sender>]: ` prompt prefix (see
- * supabase/functions/_shared/relay.ts fanoutGroupMessage: prompt =
+ * server/src/relay/groups.ts fanoutGroupMessage: prompt =
  * `[${fromName}]: ${utterance}`). An owner utterance is the owner's own
  * writing — nothing the owner needs to read — so it never counts. */
 export function ownerPromptPrefix(ownerDisplayName: string): string {
@@ -107,22 +107,7 @@ function isOwnerUtterance(prompt: string | undefined, ownerPrefix: string): bool
   return typeof prompt === "string" && prompt.startsWith(ownerPrefix);
 }
 
-/** Latest counted fleet timestamp for one conversation, or null.
- *
- * Counts a fleet item when BOTH hold:
- * (a) `threadId` matches the conversation (group fan-out rows carry the
- *     group_id; muse_single / legacy mixed sends carry the conversation id);
- *     a null threadId is a plain direct-channel row — never conversation
- *     traffic;
- * (b) it is NOT an owner utterance (see ownerPromptPrefix). Muse rows count
- *     regardless of status — pending or answered, the muse saying something
- *     means there is something to read.
- *
- * Known v1 edge (accepted): owner sends on muse_single / legacy mixed rows
- * carry NO sender prefix, so the owner's own non-group sends count as
- * activity. In practice the open-room markRead effect advances the cursor the
- * moment the room is open, so the dot never survives a visit; a send fired
- * from elsewhere (other tab) may light the dot until the room is opened. */
+/** Latest incoming message or completed reply for a conversation. */
 export function latestConversationActivity(
   fleetItems: FleetActivityItem[],
   conv: Pick<Conversation, "id" | "group_id">,
@@ -134,10 +119,12 @@ export function latestConversationActivity(
     if (!threadId) continue; // direct-channel row — not conversation traffic
     if (threadId !== conv.id && threadId !== conv.group_id) continue;
     if (item.message?.action === "command") continue;
-    if (isOwnerUtterance(item.message?.params?.prompt, ownerPrefix)) continue;
-    const ts = item.message?.created_at;
-    if (!ts) continue;
-    if (latest === null || isAfter(ts, latest)) latest = ts;
+    const replyAt = item.result?.status === "done" ? item.result.created_at : null;
+    if (replyAt && (latest === null || isAfter(replyAt, latest))) latest = replyAt;
+    const prompt = item.message?.params?.prompt;
+    if (typeof prompt !== "string" || !/^\[[^\]]+\]: /.test(prompt) || isOwnerUtterance(prompt, ownerPrefix)) continue;
+    const sentAt = item.message.created_at;
+    if (sentAt && (latest === null || isAfter(sentAt, latest))) latest = sentAt;
   }
   return latest;
 }

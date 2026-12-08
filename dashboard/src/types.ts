@@ -1,6 +1,5 @@
-// Shared domain types for the dashboard. These mirror the live Supabase
-// schema — relay_messages / relay_results are production-frozen (Nyx), so
-// treat every field here as read-only contract.
+// Shared domain types for the dashboard. These mirror the SQLite gateway
+// schema — relay_messages / relay_results keep a stable wire contract.
 
 export type ActionMode = "chat" | "image" | "video";
 export type RelayMessageAction = ActionMode | "command";
@@ -9,7 +8,6 @@ export type MessageStatus = "pending" | "processing" | "done" | "failed";
 export interface Muse {
   recipient: string;
   name: string;
-  dropbox_root: string;
   email_owner?: string | null;
   /** direct-channel routing gates (UI-only; see relay_muses cap_* columns) */
   cap_chat: boolean;
@@ -25,6 +23,15 @@ export interface Muse {
   relay_features?: Record<string, unknown> | string[] | null;
   relay_code_sha256?: string | null;
   version_checked_at?: string | null;
+  reported_status?: { status: string; at: string } | null;
+  runner_progress?: {
+    runner_id: string | null;
+    stage: "booting" | "idle" | "processing" | "done" | "stuck" | "sleeping";
+    message_id: string | null;
+    message_ids: string[];
+    note: string | null;
+    at: string;
+  } | null;
   created_at: string;
 }
 
@@ -44,8 +51,7 @@ export interface MessageParams {
   duration_seconds?: number;
   resource_type?: string;
   output_format?: string;
-  reference_storage_paths?: string[];
-  reference_dropbox_paths?: string[];
+  reference_file_paths?: string[];
   reply_to?: ReplyToMeta;
 }
 
@@ -62,7 +68,7 @@ export interface RelayMessage {
 }
 
 export interface ResultOutput {
-  dropbox_paths?: string[];
+  file_paths?: string[];
   notes?: string | null;
   text?: string | null;
 }
@@ -72,6 +78,8 @@ export interface RelayResult {
   status: "done" | "failed";
   output: ResultOutput;
   error: string | null;
+  worker_chat_id?: string | null;
+  runner_id?: string | null;
   created_at: string;
 }
 
@@ -114,11 +122,13 @@ export interface GroupBubble {
   /** owner utterance (prefix stripped) or muse reply text */
   text: string;
   paths: string[];
-  /** Muse→Muse copy bridge: copies delivered into the recipient muse's root
-   * (fan-out row params.reference_dropbox_paths), visible/downloadable by the
-   * owner through the shared-folder hub. Empty for owner utterances. */
+  /** Agent→Agent handoff bridge: gateway files delivered to the recipient agent
+   * (fan-out row params.reference_file_paths), downloadable by the owner
+   * via /api/resources/temp-link. Empty for owner utterances. */
   refPaths: string[];
   notes: string | null;
+  workerChatId?: string | null;
+  runnerId?: string | null;
   error: string | null;
   replyTo?: ReplyToMeta | null;
 }
@@ -127,6 +137,8 @@ export interface GroupBubble {
 
 export type AgentKind = "muse" | "openai";
 
+export type OpenAIWireApi = "chat_completions" | "responses" | "anthropic";
+
 export interface OpenAIAgent {
   id: string;
   owner_id?: string;
@@ -134,6 +146,10 @@ export interface OpenAIAgent {
   base_url: string;
   model: string;
   api_key: string;
+  wire_api?: OpenAIWireApi;
+  modality?: "chat" | "image";
+  image_config?: ImageAgentConfig | null;
+  archived_at?: string | null;
   system_prompt: string;
   created_at: string;
 }
@@ -173,7 +189,41 @@ export interface Conversation {
   group_id: string | null;
   participants: ConversationParticipant[];
   system_prompt?: string | null;
+  image_membership_revision?: number;
+  is_production?: boolean;
+  production_project_id?: string | null;
+  production_tool_id?: string | null;
+  production_manager_enabled?: boolean;
+  production_manager_status?: string | null;
   created_at: string;
+}
+
+export interface ImageAgentConfig {
+  supports_generations: boolean;
+  supports_edits: boolean;
+  multipart_image_field: "image" | "image[]";
+  response_format: "auto" | "b64_json" | "url";
+  supported_options: Record<string, (string | number)[]>;
+  defaults: Record<string, string | number>;
+  max_input_images: number;
+  max_input_bytes: number;
+  max_output_images: number;
+  max_output_bytes: number;
+  max_pixels: number;
+  timeout_ms: number;
+  max_concurrency: number;
+  output_url_allowlist: {hostname: string; allow_private: boolean}[];
+}
+
+export interface ImageJob {
+  id: string; conversation_id: string | null; agent_id: string; agent_name: string; model: string;
+  operation: "generate" | "edit"; prompt: string; options: Record<string, string | number>;
+  reference_file_paths: string[]; output_file_paths: string[];
+  outputs: {file_path: string; index: number; width?: number; height?: number; mime_type?: string}[];
+  status: "queued" | "running" | "persisting" | "succeeded" | "failed" | "cancelled" | "unknown";
+  stage: string; owner_message_id: string; result_message_id: string;
+  error_code?: string | null; error_message?: string | null;
+  created_at: string; started_at?: string | null; completed_at?: string | null; updated_at: string;
 }
 
 export interface OpenAIMessage {
@@ -182,9 +232,11 @@ export interface OpenAIMessage {
   owner_id?: string;
   role: "owner" | "agent";
   agent_ref: string | null;
+  execution_kind?: "chat" | "image";
+  image_job_id?: string | null;
   agent_name: string;
   content: string;
-  dropbox_paths?: string[];
+  file_paths?: string[];
   reply_to?: ReplyToMeta | null;
   /** "pending" = v10 cross-tag dispatch request (a muse tagged this agent);
    * the dashboard must dispatch it and update the row to done/failed. */
@@ -215,18 +267,45 @@ export interface SpeakerContext {
   /** Pending row this dispatch answers; the edge resolves the chain turn
    * from it (status='pending', owner-scoped, conversation-matched). */
   pending_message_id?: string;
+  /** Stable idempotency key for a structured collaborator turn in group chat. */
+  dispatch_key?: string;
 }
 
 /** Mission Control sub-tabs — one room per section, driven by the sidebar
- * submenu (no in-page tab bar). "dashboard" = usage charts home. */
-export type ConsoleTab = "dashboard" | "agents" | "migrations" | "keys" | "docs" | "logs";
+ * submenu (no in-page tab bar). Dashboard lives in Overview; Request History
+ * lives inside API Keys. */
+export type ConsoleTab = "agents" | "kocs" | "migrations" | "keys" | "docs" | "users";
 
-/** Sidebar submenu order (Dashboard | Agents | API Keys | History).
- * Migrations lives under Agents header; API Docs lives inside API Keys. */
-export const MC_TABS: ConsoleTab[] = ["dashboard", "agents", "keys", "logs"];
+/** Sidebar submenu order (Agents | KOCs | API Keys | Users).
+ * Migrations lives under Agents header; API Docs & Request History live inside API Keys. */
+export const MC_TABS: ConsoleTab[] = ["agents", "kocs", "keys", "users"];
+
+export interface KocImage {
+  id: string;
+  koc_id?: string;
+  file_path?: string;
+  thumb_url: string;
+  file_url?: string;
+  filename?: string | null;
+  mime_type?: string | null;
+  size_bytes?: number | null;
+  created_at?: string;
+}
+
+export interface Koc {
+  id: string;
+  name: string;
+  persona: string;
+  avatar_image_id: string | null;
+  images: KocImage[];
+  created_at: string;
+  updated_at: string;
+}
 
 export type ActiveRoom =
   | { kind: "overview" }
+  | { kind: "office" }
+  | { kind: "settings" }
   | { kind: "studio"; toolId: string; projectId?: string }
   | { kind: "agents"; tab: ConsoleTab }
   | { kind: "project"; projectId: string }
@@ -234,24 +313,49 @@ export type ActiveRoom =
   | { kind: "muse"; recipient: string }
   | null;
 
-/** Valid Mission Control hash fragments: "#/agents" (legacy → dashboard),
- * "#/agents/migrations", "#/agents/keys", "#/agents/docs", "#/agents/logs", … */
+/** Valid Mission Control paths: "/agents" (agents), "/agents/kocs",
+ * "/agents/migrations", "/agents/keys", "/agents/docs", "/agents/users".
+ * Legacy "/agents/logs" resolves to "keys". */
 export function parseConsoleTab(raw: string | undefined): ConsoleTab {
   switch (raw) {
-    case "agents":
+    case "kocs":
     case "migrations":
     case "keys":
     case "docs":
-    case "logs":
+    case "users":
       return raw;
+    case "logs":
+      return "keys";
     default:
-      return "dashboard";
+      return "agents";
   }
 }
 
 // ---- Tool Studio Projects & CinemaFlow -------------------------------------
 
 export type CinemaFlowSceneRole = "hook" | "setup" | "body" | "reward";
+
+export type CinemaFlowAssetKind = "product" | "prop" | "setting" | "other";
+
+export interface CinemaFlowAssetPlan {
+  id: string;
+  nameVi: string;
+  kind: CinemaFlowAssetKind;
+  prompt: string;
+  usesCharacterRef?: boolean;
+}
+
+export interface CinemaFlowAssetState {
+  id: string;
+  nameVi: string;
+  kind: CinemaFlowAssetKind;
+  prompt: string;
+  usesCharacterRef?: boolean;
+  candidates: CinemaFlowMediaRef[];
+  selected: CinemaFlowMediaRef | null;
+  isGenerating?: boolean;
+  error?: string | null;
+}
 
 export interface CinemaFlowScenePlan {
   id: string;
@@ -272,13 +376,15 @@ export interface CinemaFlowStoryboard {
   topic: string;
   category: string;
   totalDurationSeconds: number;
+  assets?: CinemaFlowAssetPlan[];
   scenes: CinemaFlowScenePlan[];
+  imageEdges?: CinemaFlowEdge[];
   dependencyExplanation: string;
 }
 
 export interface CinemaFlowMediaRef {
   id: string;
-  dropbox_path: string;
+  file_path: string;
   muse_recipient?: string;
   muse_name?: string;
   created_at?: string;
@@ -288,6 +394,7 @@ export interface CinemaFlowFrameState {
   prompt: string;
   candidates: CinemaFlowMediaRef[];
   selected: CinemaFlowMediaRef | null;
+  selectedImages?: CinemaFlowMediaRef[];
   isGenerating?: boolean;
   isUploading?: boolean;
   error?: string | null;
@@ -295,7 +402,7 @@ export interface CinemaFlowFrameState {
 }
 
 export interface CinemaFlowVideoState {
-  dropbox_path: string | null;
+  file_path: string | null;
   candidates?: CinemaFlowMediaRef[];
   muse_recipient?: string;
   muse_name?: string;
@@ -334,7 +441,11 @@ export interface CinemaFlowProjectState {
   defaultVideoDuration: number;
   autoSequential: boolean;
   autoReuseImages: boolean;
+  managerTimeoutSeconds?: number;
+  qaPassScore?: number;
+  imageAgentId?: string | null;
   characterImages: CinemaFlowMediaRef[];
+  assets?: CinemaFlowAssetState[];
   storyboard: CinemaFlowStoryboard | null;
   scenes: CinemaFlowSceneState[];
   nodePositions: Record<string, CinemaFlowNodePosition>;
@@ -355,7 +466,7 @@ export interface ToolGenerationJob {
     index: number;
     recipient: string;
     muse_name: string;
-    dropbox_paths: string[];
+    file_paths: string[];
     error: string | null;
   }[];
   error: string | null;
@@ -364,13 +475,39 @@ export interface ToolGenerationJob {
   updated_at: string;
 }
 
+export type ToolProjectStatus = "active" | "done";
+export type ToolProjectOrchestrator = "desk" | "cinema_manager";
+
+export interface ToolProjectDeskOperator {
+  credential_id: string | null;
+  credential_name: string | null;
+  agent_name: string | null;
+  model: string | null;
+}
+
 export interface ToolProject {
+  orchestrator?: ToolProjectOrchestrator;
+  desk_operator?: ToolProjectDeskOperator | null;
+  manager?: {
+    enabled: number;
+    status: string;
+    conversation_id: string;
+    group_id: string;
+    chat_project_id: string;
+    controller_recipient?: string | null;
+    secondary_openai_agent_id?: string | null;
+    secondary_controller_recipient?: string | null;
+    active_controller_slot?: 1 | 2;
+    secondary_turns_remaining?: number;
+    active_targets?: string[];
+  };
   id: string;
   tool_id: string;
   name: string;
   description: string;
   openai_agent_id: string;
   muse_recipients: string[];
+  status?: ToolProjectStatus;
   state: CinemaFlowProjectState | Record<string, unknown> | null;
   topic?: string;
   scene_count?: number;
@@ -440,3 +577,155 @@ export interface MigrationSyncSummary {
   failedBlocked: string[];
   errors: string[];
 }
+
+
+// ---- Agent Office 3D -------------------------------------------------------
+
+export interface OfficeZone {
+  id: string;
+  label: string;
+  color: string;
+}
+
+export interface OfficeRoom {
+  project_id: string;
+  room_title: string;
+  conversation_id: string | null;
+  briefing_active: boolean;
+  sound_enabled: boolean;
+  approved_docs_count: number;
+  zones: OfficeZone[];
+  updated_at: string;
+}
+
+export interface OfficeMember {
+  id: string;
+  project_id: string;
+  member_kind: "muse" | "openai" | "human";
+  member_ref: string;
+  display_name: string;
+  login_handle: string;
+  role_label: string;
+  zone_id: string;
+  avatar_color: string;
+  desk_slot: number;
+  bunk_slot: number;
+  mood_state: "neutral" | "happy" | "sad";
+  mood_until: string | null;
+  is_active: boolean;
+  created_at: string;
+  // Computed live state from backend
+  live_status?:
+    | "sleeping"
+    | "idle_awake"
+    | "receiving"
+    | "working"
+    | "presenting"
+    | "briefing"
+    | "assigning"
+    | "thinking"
+    | "speaking"
+    | "error";
+  activity_state?: "working" | "receiving" | "presenting" | "offline" | "idle";
+  bubble_text?: string | null;
+  bubble_kind?: "assign" | "receive" | "work" | "present" | "error" | "chat" | null;
+  event_id?: string | null;
+  muse_online?: boolean;
+  setup_done?: boolean;
+  last_claim_at?: string | null;
+  active_jobs_count?: number;
+  active_action?: string | null;
+}
+
+export type OfficeTaskStatus =
+  | "working"
+  | "waiting"
+  | "blocked"
+  | "needs_approval"
+  | "approved"
+  | "rejected"
+  | "done";
+
+export interface OfficeTask {
+  id: string;
+  project_id: string;
+  title: string;
+  task_type: string;
+  urgent: boolean;
+  assigner_name: string;
+  assignee_member_id: string | null;
+  total_count: number;
+  done_count: number;
+  source_ref: string;
+  dest_ref: string;
+  deadline_at: string | null;
+  completion_rule: string;
+  status: OfficeTaskStatus;
+  review_note: string;
+  linked_message_id: string | null;
+  linked_result?: {
+    status: string;
+    output?: {
+      text?: string | null;
+      notes?: string | null;
+      files?: Array<{ url?: string; name?: string; mime?: string }>;
+    } | null;
+    error?: string | null;
+  } | null;
+  last_reminded_at: string | null;
+  read_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OfficeFleetProject {
+  id: string;
+  name: string;
+}
+
+export interface OfficeFleetGuest {
+  id: string;
+  name: string;
+  project_id?: string | null;
+}
+
+export interface OfficeApprovalEvent {
+  event_id: string;
+  project_id: string;
+  project_name: string;
+  kind: "asset" | "startFrame" | "endFrame" | "video" | "task";
+  label: string;
+  created_at: string;
+}
+
+export interface OfficeRoomSnapshot {
+  room: OfficeRoom;
+  control_mode?: "manual" | "llm";
+  boss_name?: string | null;
+  secretary_name?: string | null;
+  director: OfficeMember | null;
+  members: OfficeMember[];
+  tasks: OfficeTask[];
+  pendingApprovals: OfficeTask[];
+  approvedDocsCount: number;
+  projects?: OfficeFleetProject[];
+  guests?: OfficeFleetGuest[];
+  recentApprovals?: OfficeApprovalEvent[];
+  conversation?: Conversation | null;
+  chatProject?: Project | null;
+}
+
+export interface RuntimeSettingMeta {
+  key: string;
+  labelVi: string;
+  labelEn: string;
+  category: string;
+  type: "number" | string;
+  min: number;
+  max: number;
+  defaultValue: number;
+  value: number;
+  descriptionVi: string;
+  descriptionEn: string;
+}
+

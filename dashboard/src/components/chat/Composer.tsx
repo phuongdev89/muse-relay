@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { MAX_ATTACH_FILES, mergeAttachmentFiles } from "../../lib/dropbox";
+import { MAX_ATTACH_FILES, mergeAttachmentFiles } from "../../lib/resources";
 import { fmtFileSize } from "../../lib/format";
 import { useLang } from "../../lib/i18n";
 import { parseMentionSpans, splitMentionSegments } from "../../lib/mentions";
-import type { ActionMode, MessageParams, ReplyToMeta } from "../../types";
+import type { ActionMode, MessageParams, RelayMessageAction, ReplyToMeta } from "../../types";
 import {
   ChevronDownIcon,
   ImageIcon,
@@ -20,19 +20,25 @@ import { ErrorMsg } from "../common/ui";
 
 const MAX_PROMPT_LEN = 4000;
 const THREAD_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const SLASH_COMMANDS = ["usage", "version", "new", "stop"] as const;
+type SlashCommand = (typeof SLASH_COMMANDS)[number];
 
 // One composer, three modes (default chat). Builds the exact params payload
 // the submit_message contract validates server-side.
 export function Composer(props: {
   placeholder: string;
-  onSend: (action: ActionMode, params: MessageParams, files: File[]) => void | Promise<unknown>;
+  compact?: boolean;
+  hidden?: boolean;
+  onSend: (action: RelayMessageAction, params: MessageParams, files: File[]) => void | Promise<unknown>;
+  /** enables /usage, /version, /new, /stop slash-command autocomplete + action=command */
+  slashCommands?: boolean;
   /** image/video modes are disabled in group / openai / mixed rooms */
   mediaModes?: boolean;
   /** which action tabs to show (muse caps gate this in the direct channel) */
   allowedModes?: ActionMode[];
   /** hides the manual thread_id field when a conversation locks thread_id */
   hideThreadInput?: boolean;
-  /** allows attaching up to 4 files (<= 50 MB) to upload to Muse's Dropbox */
+  /** allows attaching up to 4 files (<= 50 MB) to upload to Gateway */
   allowAttachments?: boolean;
   /** optional controlled attachment list (used for room-wide drag & drop) */
   files?: File[];
@@ -110,6 +116,40 @@ export function Composer(props: {
       setMentionIdx((i) => Math.min(i, Math.max(mention.matches.length - 1, 0)));
     }
   }, [mentionOpen, mention?.matches.length]);
+  const [slashIdx, setSlashIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const slashMatches = useMemo(() => {
+    if (!props.slashCommands || mode !== "chat" || disabled || caret < 0) return null;
+    const upTo = prompt.slice(0, caret);
+    if (!upTo.startsWith("/") || upTo.includes(" ") || upTo.includes("\n")) return null;
+    const q = upTo.slice(1).toLowerCase();
+    return SLASH_COMMANDS.filter((c) => c.startsWith(q));
+  }, [props.slashCommands, mode, disabled, caret, prompt]);
+  const slashOpen =
+    slashMatches !== null && slashMatches.length > 0 && mentionFocus && !slashDismissed;
+  useEffect(() => {
+    setSlashDismissed(false);
+  }, [prompt]);
+  useEffect(() => {
+    if (slashOpen && slashMatches) {
+      setSlashIdx((i) => Math.min(i, Math.max(slashMatches.length - 1, 0)));
+    }
+  }, [slashOpen, slashMatches]);
+
+  function applySlashCommand(cmd: SlashCommand) {
+    const next = `/${cmd}`;
+    setPrompt(next);
+    setCaret(-1);
+    setSlashIdx(0);
+    setSlashDismissed(true);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(next.length, next.length);
+    });
+  }
+
   // The popup is portaled to document.body (fixed, above the textarea's top
   // edge): .composer-shell clips absolutely-positioned children with its
   // overflow:hidden, so anchoring inside the shell renders an invisible list.
@@ -124,7 +164,7 @@ export function Composer(props: {
     });
   }, []);
   useLayoutEffect(() => {
-    if (!mentionOpen) {
+    if (!mentionOpen && !slashOpen) {
       setPopupPos(null);
       return;
     }
@@ -135,7 +175,7 @@ export function Composer(props: {
       window.removeEventListener("resize", updatePopupPos);
       window.removeEventListener("scroll", updatePopupPos, true);
     };
-  }, [mentionOpen, updatePopupPos]);
+  }, [mentionOpen, slashOpen, updatePopupPos]);
 
   // If the allowed set changes under an open composer (caps edited elsewhere),
   // fall back to the first allowed tab instead of sending a gated action.
@@ -331,7 +371,6 @@ export function Composer(props: {
       params.output_format = outFmt;
       return params;
     }
-    params.reference_storage_paths = [];
     params.aspect_ratio = ar;
     if (mode === "image") {
       if (!(count >= 1 && count <= 4)) return t("composer.countErr");
@@ -360,17 +399,26 @@ export function Composer(props: {
       return;
     }
     const filesSnapshot = [...attachedFiles];
-    const modeSnapshot = mode;
+    const trimmed = prompt.trim();
+    const matchedCmd =
+      props.slashCommands && mode === "chat" && filesSnapshot.length === 0
+        ? SLASH_COMMANDS.find((c) => trimmed === `/${c}`)
+        : undefined;
+    const actionToSend: RelayMessageAction = matchedCmd ? "command" : mode;
+    const paramsToSend: MessageParams = matchedCmd
+      ? { command: matchedCmd, prompt: `/${matchedCmd}` }
+      : built;
 
     // Clear composer synchronously so user can immediately type the next message
     setPrompt("");
     setAttachedFiles([]);
     setCaret(-1);
     setMentionIdx(0);
+    setSlashIdx(0);
     setError("");
     props.onCancelReply?.();
 
-    void props.onSend(modeSnapshot, built, filesSnapshot);
+    void props.onSend(actionToSend, paramsToSend, filesSnapshot);
   }
 
   const charCount = prompt.length;
@@ -396,7 +444,7 @@ export function Composer(props: {
     mirrorSegments !== null && mirrorSegments.some((s) => s.type === "mention");
 
   return (
-    <div className="composer-block">
+    <div className="composer-block" hidden={props.hidden}>
       {disabled && disabledBanner}
 
       <div className={`composer-shell${disabled ? " is-disabled" : ""}`}>
@@ -428,7 +476,7 @@ export function Composer(props: {
         <div className="composer-textarea-wrap">
           <textarea
             ref={textareaRef}
-            rows={2}
+            rows={props.compact ? 1 : 2}
             value={prompt}
             disabled={disabled}
             placeholder={props.placeholder}
@@ -506,6 +554,29 @@ export function Composer(props: {
                   return;
                 }
               }
+              if (slashOpen && slashMatches && !isImeProcess) {
+                const n = slashMatches.length;
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setSlashIdx((i) => (i + 1) % n);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setSlashIdx((i) => (i - 1 + n) % n);
+                  return;
+                }
+                if (e.key === "Enter" || e.key === "Tab") {
+                  e.preventDefault();
+                  applySlashCommand(slashMatches[slashIdx % n] ?? slashMatches[0]);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setSlashDismissed(true);
+                  return;
+                }
+              }
               if (e.key === "Escape" && props.replyTo && !mentionOpen && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 props.onCancelReply?.();
@@ -562,6 +633,33 @@ export function Composer(props: {
                 onMouseEnter={() => setMentionIdx(i)}
               >
                 @{name}
+              </button>
+            ))}
+          </div>,
+          document.body,
+        )}
+
+        {slashOpen && slashMatches && popupPos && createPortal(
+          <div
+            className="mention-popup"
+            role="listbox"
+            aria-label="Slash commands"
+            style={{ left: popupPos.left, top: popupPos.top }}
+          >
+            {slashMatches.map((cmd, i) => (
+              <button
+                key={`slash-${cmd}`}
+                type="button"
+                role="option"
+                aria-selected={i === slashIdx % slashMatches.length}
+                className={`mention-item${i === slashIdx % slashMatches.length ? " is-active" : ""}`}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  applySlashCommand(cmd);
+                }}
+                onMouseEnter={() => setSlashIdx(i)}
+              >
+                /{cmd}
               </button>
             ))}
           </div>,

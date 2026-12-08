@@ -1,3 +1,4 @@
+import { isImageAgent,useImageText } from "../../lib/imageAgents";
 import { useMemo, useState } from "react";
 import { createProject, syncProjectAgents, updateProject } from "../../lib/api";
 import { useLang } from "../../lib/i18n";
@@ -19,6 +20,7 @@ export function ProjectWizard(props: {
   onSaved: (projectId: string, isNew: boolean) => void;
 }) {
   const { t } = useLang();
+  const x=useImageText();
   const isEdit = Boolean(props.project);
   const [name, setName] = useState(props.project?.name ?? "");
   const [description, setDescription] = useState(props.project?.description ?? "");
@@ -51,15 +53,15 @@ export function ProjectWizard(props: {
         agent_kind: "muse",
         agent_ref: m.recipient,
         agent_name: m.name,
-        sub: m.dropbox_root || "Muse Relay",
+        sub: m.relay_version ? `Muse Relay · v${m.relay_version}` : "Muse Relay",
       });
     }
-    for (const a of props.openaiAgents) {
+    for (const a of props.openaiAgents.filter(a=>!a.archived_at)) {
       list.push({
         agent_kind: "openai",
         agent_ref: a.id,
         agent_name: a.name,
-        sub: a.model,
+        sub: `${isImageAgent(a) ? x("image")+" · " : ""}${a.model}`,
       });
     }
     return list;

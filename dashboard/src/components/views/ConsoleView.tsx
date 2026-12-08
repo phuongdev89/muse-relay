@@ -1,20 +1,21 @@
+import { useImageText } from "../../lib/imageAgents";
+import { fmtTimeWithAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   createApiKey,
+  createDesktopApiKey,
   deleteApiKey,
-  fetchApiKeys,
-  fetchRelayUsageSummary,
-  fetchUsageSummary,
+  fetchManagedApiKeys,
+  type ApiKeyKind,
   revokeApiKey,
   type ApiKeyRow,
   type CreatedApiKey,
-  type RelayUsageSummary,
-  type UsageSummary,
+  type OwnerUser,
 } from "../../lib/api";
-import { fmtDayLabel, fmtRelativeAge, fmtTime, type MuseFleetSummary } from "../../lib/format";
-import { tNow, useLang, type I18nKey } from "../../lib/i18n";
+import { fmtRelativeAge, type MuseFleetSummary } from "../../lib/format";
+import { useLang, type I18nKey } from "../../lib/i18n";
 import type { ConsoleTab, Muse, OpenAIAgent, ProjectAgent } from "../../types";
-import { BarChart, CHART_COLORS, HBarChart, LineChart, type ChartSeries } from "../common/charts";
 import {
   CheckIcon,
   ChevronLeftIcon,
@@ -31,30 +32,30 @@ import { Chip, ErrorMsg, Modal, copyText, toast } from "../common/ui";
 import { OpenAIAgentModal } from "../modals/OpenAIAgentModal";
 import { AgentsAdminView } from "./AgentsAdminView";
 import { ApiDocsTab } from "./ApiDocsView";
+import { DesktopAgentDocsTab } from "./DesktopAgentDocsView";
 import { ApiLogsTab } from "./ApiLogsView";
+import { KocAdminView } from "./KocAdminView";
 import { MigrationsView } from "./MigrationsView";
-
-type NumDays = 7 | 14 | 30;
-
-const DAY_OPTIONS: NumDays[] = [7, 14, 30];
+import { UsersAdminView } from "./UsersAdminView";
 
 /** One pane-head per tab: the header carries the function's own title (the
  * same label the sidebar submenu uses), not a fixed "Mission Control" banner.
  * Agents gets a dynamic sub (fleet counts), the rest a static one. */
 const TAB_HEAD: Record<ConsoleTab, { titleKey: I18nKey; subKey: I18nKey }> = {
-  dashboard: { titleKey: "mc.tabDashboard", subKey: "mc.tabDashboardSub" },
   agents: { titleKey: "mc.tabAgents", subKey: "agents.sub" },
+  kocs: { titleKey: "mc.tabKocs", subKey: "kocs.sub" },
   migrations: { titleKey: "mc.tabMigrations", subKey: "mc.tabMigrationsSub" },
   keys: { titleKey: "mc.tabKeys", subKey: "keys.sub" },
   docs: { titleKey: "mc.tabDocs", subKey: "docs.sub" },
-  logs: { titleKey: "mc.tabLogs", subKey: "logs.sub" },
+  users: { titleKey: "mc.tabUsers", subKey: "users.sub" },
 };
 
 /** Mission Control — the admin home. One section per room, selected by the
  * sidebar submenu (prop `tab`); the old in-page tab bar is gone. Sections:
- * Dashboard (usage charts) · Agents · API Keys · API Docs · Request History. */
+ * Agents · Patches (Migrations) · API Keys (+ Request History) · API Docs · Users. */
 export function ConsoleView(props: {
   tab: ConsoleTab;
+  currentUser?: OwnerUser;
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
   projectAgents: ProjectAgent[];
@@ -71,7 +72,6 @@ export function ConsoleView(props: {
     patch: {
       name?: string;
       email_owner?: string | null;
-      dropbox_root?: string;
       cap_chat?: boolean;
       cap_image?: boolean;
       cap_video?: boolean;
@@ -83,133 +83,165 @@ export function ConsoleView(props: {
 }) {
   const { t } = useLang();
   const { tab, onSwitchTab, inspectorOpen, onToggleInspector, ...restProps } = props;
+  const x=useImageText();
+  const [imageCreateOpen,setImageCreateOpen]=useState(false);
   const [oaiCreateOpen, setOaiCreateOpen] = useState(false);
   const [keysCreateOpen, setKeysCreateOpen] = useState(false);
   const [keysRefreshTick, setKeysRefreshTick] = useState(0);
+  const [docsKey, setDocsKey] = useState<{ id: string; kind?: ApiKeyKind } | null>(null);
+  const [kocCreateOpen, setKocCreateOpen] = useState(false);
+  const [kocRefreshTick, setKocRefreshTick] = useState(0);
   const head = TAB_HEAD[tab];
+  const desktopDocs = tab === "docs" && docsKey?.kind === "desk";
+
+  useEffect(() => {
+    if (tab !== "docs") setDocsKey(null);
+  }, [tab]);
 
   return (
     <section className="console-pane fade" aria-label={t("console.aria")}>
       <div className="pane-head">
         <div className="pane-title-group">
-          <h2>{t(head.titleKey)}</h2>
+          <h2>{t(desktopDocs ? "keys.deskDocsTitle" : head.titleKey)}</h2>
           <span className="sub">
             {tab === "agents"
               ? t("agents.sub", { muses: props.muses.length, openai: props.openaiAgents.length })
-              : t(head.subKey)}
+              : t(desktopDocs ? "keys.deskDocsSubtitle" : head.subKey)}
           </span>
         </div>
-        {(tab === "agents" || tab === "migrations" || tab === "keys" || tab === "docs") && (
-          <>
-            <span className="grow" />
-            <div className="pane-head-actions">
-              {tab === "agents" ? (
-                <>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() => onSwitchTab("migrations")}
-                  >
-                    <WrenchIcon size={14} />
-                    <span>{t("agents.patchesBtn")}</span>
-                  </button>
-                  <button type="button" className="btn-ghost" onClick={props.onAddMuse}>
-                    <PlusIcon size={14} />
-                    <span>{t("agents.addMuse")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setOaiCreateOpen(true)}
-                  >
-                    <PlusIcon size={14} />
-                    <span>{t("agents.addOpenAI")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={props.onRefresh}
-                    title={t("common.refresh")}
-                    aria-label={t("common.refresh")}
-                  >
-                    <RefreshIcon size={14} />
-                    <span className="hide-xs">{t("common.refresh")}</span>
-                  </button>
-                </>
-              ) : tab === "migrations" ? (
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => onSwitchTab("agents")}
-                >
-                  <ChevronLeftIcon size={14} />
-                  <span>{t("mig.backToAgents")}</span>
-                </button>
-              ) : tab === "keys" ? (
-                <>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() => onSwitchTab("docs")}
-                  >
-                    <FileTextIcon size={14} />
-                    <span>{t("mc.tabDocs")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setKeysCreateOpen(true)}
-                  >
-                    <PlusIcon size={14} />
-                    <span>{t("keys.newBtn")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() => setKeysRefreshTick((n) => n + 1)}
-                    title={t("common.refresh")}
-                    aria-label={t("common.refresh")}
-                  >
-                    <RefreshIcon size={14} />
-                    <span className="hide-xs">{t("common.refresh")}</span>
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => onSwitchTab("keys")}
-                >
-                  <ChevronLeftIcon size={14} />
-                  <span>{t("keys.backToKeys")}</span>
-                </button>
-              )}
-              {(tab === "agents" || tab === "migrations") && (
-                <button
-                  type="button"
-                  className={`btn-ghost btn-inspector-toggle${inspectorOpen ? " active" : ""}`}
-                  onClick={onToggleInspector}
-                  aria-pressed={inspectorOpen}
-                  title={t("common.toggleInspector")}
-                  aria-label={t("common.toggleInspector")}
-                >
-                  <PanelRightIcon size={15} />
-                  <span className="hide-xs">{t("common.details")}</span>
-                </button>
-              )}
-            </div>
-          </>
-        )}
+        <span className="grow" />
+        <div className="pane-head-actions">
+          {tab === "agents" ? (
+            <>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => onSwitchTab("migrations")}
+              >
+                <WrenchIcon size={14} />
+                <span>{t("agents.patchesBtn")}</span>
+              </button>
+              <button type="button" className="btn-ghost" onClick={props.onAddMuse}>
+                <PlusIcon size={14} />
+                <span>{t("agents.addMuse")}</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setOaiCreateOpen(true)}
+              >
+                <PlusIcon size={14} />
+                <span>{t("agents.addOpenAI")}</span>
+              </button>
+              <button type="button" className="btn-ghost" onClick={()=>setImageCreateOpen(true)}><PlusIcon size={14}/><span>{x("add")}</span></button>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={props.onRefresh}
+                title={t("common.refresh")}
+                aria-label={t("common.refresh")}
+              >
+                <RefreshIcon size={14} />
+                <span className="hide-xs">{t("common.refresh")}</span>
+              </button>
+            </>
+          ) : tab === "kocs" ? (
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setKocCreateOpen(true)}
+              >
+                <PlusIcon size={14} />
+                <span>{t("kocs.addBtn")}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setKocRefreshTick((n) => n + 1)}
+                title={t("common.refresh")}
+                aria-label={t("common.refresh")}
+              >
+                <RefreshIcon size={14} />
+                <span className="hide-xs">{t("common.refresh")}</span>
+              </button>
+            </>
+          ) : tab === "migrations" ? (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => onSwitchTab("agents")}
+            >
+              <ChevronLeftIcon size={14} />
+              <span>{t("mig.backToAgents")}</span>
+            </button>
+          ) : tab === "keys" ? (
+            <>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => onSwitchTab("docs")}
+              >
+                <FileTextIcon size={14} />
+                <span>{t("mc.tabDocs")}</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setKeysCreateOpen(true)}
+              >
+                <PlusIcon size={14} />
+                <span>{t("keys.newBtn")}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setKeysRefreshTick((n) => n + 1)}
+                title={t("common.refresh")}
+                aria-label={t("common.refresh")}
+              >
+                <RefreshIcon size={14} />
+                <span className="hide-xs">{t("common.refresh")}</span>
+              </button>
+            </>
+          ) : tab === "docs" ? (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => onSwitchTab("keys")}
+            >
+              <ChevronLeftIcon size={14} />
+              <span>{t("keys.backToKeys")}</span>
+            </button>
+          ) : null}
+          {(tab === "agents" || tab === "migrations") && (
+            <button
+              type="button"
+              className={`btn-ghost btn-inspector-toggle${inspectorOpen ? " active" : ""}`}
+              onClick={onToggleInspector}
+              aria-pressed={inspectorOpen}
+              title={t("common.toggleInspector")}
+              aria-label={t("common.toggleInspector")}
+            >
+              <PanelRightIcon size={15} />
+              <span className="hide-xs">{t("common.details")}</span>
+            </button>
+          )}
+        </div>
       </div>
 
-      {tab === "dashboard" && (
-        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabDashboard")}>
-          <DashboardTab />
-        </div>
-      )}
       {tab === "agents" && (
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabAgents")}>
           <AgentsAdminView {...restProps} onAddOpenAI={() => setOaiCreateOpen(true)} />
+        </div>
+      )}
+      {tab === "kocs" && (
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabKocs")}>
+          <KocAdminView
+            createOpen={kocCreateOpen}
+            onCloseCreate={() => setKocCreateOpen(false)}
+            refreshTick={kocRefreshTick}
+          />
         </div>
       )}
       {tab === "migrations" && (
@@ -224,20 +256,25 @@ export function ConsoleView(props: {
             onOpenCreate={() => setKeysCreateOpen(true)}
             onCloseCreate={() => setKeysCreateOpen(false)}
             refreshTick={keysRefreshTick}
+            onUse={(key) => {
+              setDocsKey({ id: key.id, kind: key.kind });
+              onSwitchTab("docs");
+            }}
           />
+        </div>
+      )}
+      {tab === "users" && props.currentUser && (
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabUsers")}>
+          <UsersAdminView currentUser={props.currentUser} />
         </div>
       )}
       {tab === "docs" && (
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabDocs")}>
-          <ApiDocsTab />
-        </div>
-      )}
-      {tab === "logs" && (
-        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabLogs")}>
-          <ApiLogsTab />
+          {desktopDocs ? <DesktopAgentDocsTab /> : <ApiDocsTab keyId={docsKey?.id} />}
         </div>
       )}
 
+      {tab === "agents" && imageCreateOpen && <OpenAIAgentModal agent={null} modality="image" onClose={()=>setImageCreateOpen(false)} onSaved={()=>props.onOpenAIChanged()}/>}
       {tab === "agents" && oaiCreateOpen && (
         <OpenAIAgentModal
           agent={null}
@@ -246,269 +283,6 @@ export function ConsoleView(props: {
         />
       )}
     </section>
-  );
-}
-
-// ---- Dashboard tab: usage KPIs + charts -------------------------------------
-
-function dashboardDayData(
-  lang: "vi" | "en",
-  days: { date: string; chat?: number; image?: number; video?: number; requests?: number; errors?: number }[],
-  pick: (row: Record<string, number>) => Record<string, number>,
-): { label: string; values: Record<string, number> }[] {
-  return days.map((d) => ({
-    label: fmtDayLabel(d.date, lang),
-    values: pick(d as unknown as Record<string, number>),
-  }));
-}
-
-function DashboardTab() {
-  const { lang, t } = useLang();
-  const [days, setDays] = useState<NumDays>(14);
-  const [summary, setSummary] = useState<UsageSummary | null>(null);
-  const [relay, setRelay] = useState<RelayUsageSummary | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-
-  const load = useCallback(async (d: NumDays) => {
-    setLoading(true);
-    const [s, r] = await Promise.all([fetchUsageSummary(d), fetchRelayUsageSummary(d)]);
-    if (s.error || r.error) {
-      setError(s.error || r.error || tNow("api.failed"));
-    } else {
-      setError("");
-      setSummary(s.summary);
-      setRelay(r.summary);
-    }
-    setLoading(false);
-  }, []);
-
-  useEffect(() => {
-    void load(days);
-  }, [days, load]);
-
-  const requestSeries: ChartSeries[] = useMemo(
-    () => [
-      { key: "requests", label: t("chart.seriesRequests"), color: CHART_COLORS[0] },
-      { key: "errors", label: t("chart.seriesErrors"), color: CHART_COLORS[3] },
-    ],
-    [t],
-  );
-  const relaySeries: ChartSeries[] = useMemo(
-    () => [
-      { key: "chat", label: t("chart.seriesChat"), color: CHART_COLORS[0] },
-      { key: "image", label: t("chart.seriesImage"), color: CHART_COLORS[1] },
-      { key: "video", label: t("chart.seriesVideo"), color: CHART_COLORS[2] },
-    ],
-    [t],
-  );
-
-  const requestData = useMemo(
-    () =>
-      summary
-        ? dashboardDayData(lang, summary.days, (row) => ({
-            requests: row.requests ?? 0,
-            errors: row.errors ?? 0,
-          }))
-        : [],
-    [summary, lang],
-  );
-
-  const relayData = useMemo(
-    () =>
-      relay
-        ? dashboardDayData(lang, relay.days, (row) => ({
-            chat: row.chat ?? 0,
-            image: row.image ?? 0,
-            video: row.video ?? 0,
-          }))
-        : [],
-    [relay, lang],
-  );
-
-  const avgLatency = useMemo(() => {
-    if (!summary || summary.days.length === 0) return null;
-    const totalRequests = summary.days.reduce((s, d) => s + d.requests, 0);
-    if (totalRequests <= 0) return null;
-    return Math.round(
-      summary.days.reduce((s, d) => s + d.avg_latency_ms * d.requests, 0) / totalRequests,
-    );
-  }, [summary]);
-
-  return (
-    <div className="overview-scroll">
-      {error && (
-        <div className="banner-error" role="alert">
-          <span>{t("console.loadErr", { err: error })}</span>
-          <button type="button" className="btn-ghost btn-sm" onClick={() => void load(days)}>
-            {t("common.retry")}
-          </button>
-        </div>
-      )}
-
-      <div className="kpi-grid">
-        <div className="kpi-card">
-          <span className="kpi-label">{t("console.kpiRequests")}</span>
-          <strong className="kpi-value">
-            {loading || !summary ? "—" : summary.totals.requests}
-          </strong>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">{t("console.kpiSuccess")}</span>
-          <strong className="kpi-value">
-            {/* server contract: success_rate is a 0–1 ratio (4 decimals) */}
-            {loading || !summary
-              ? "—"
-              : `${Math.round(summary.totals.success_rate * 100)}%`}
-          </strong>
-        </div>
-        <div className="kpi-card kpi-bad">
-          <span className="kpi-label">{t("console.kpiErrors")}</span>
-          <strong className="kpi-value">
-            {loading || !summary ? "—" : summary.totals.errors}
-          </strong>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">{t("console.kpiLatency")}</span>
-          <strong className="kpi-value">
-            {!loading && summary && avgLatency !== null ? (
-              <>
-                {avgLatency} <span className="kpi-unit">{t("console.unitMs")}</span>
-              </>
-            ) : (
-              "—"
-            )}
-          </strong>
-        </div>
-      </div>
-
-      <div className="filter-pills" role="group" aria-label={t("console.daysAria")}>
-        {DAY_OPTIONS.map((option) => (
-          <button
-            key={option}
-            type="button"
-            aria-pressed={days === option}
-            className={`filter-pill${days === option ? " on" : ""}`}
-            onClick={() => setDays(option)}
-          >
-            {t("console.days", { days: option })}
-          </button>
-        ))}
-      </div>
-
-      {!loading && !error && summary && summary.days.length === 0 ? (
-        <div className="ov-empty-card">
-          <p>{t("console.emptyData")}</p>
-        </div>
-      ) : (
-        <>
-          <section className="ov-section" aria-label={t("console.chartRequestsAria")}>
-            <div className="ov-section-head">
-              <div className="ov-section-title">
-                <h3>{t("console.chartRequestsTitle")}</h3>
-              </div>
-            </div>
-            <div className="chart-card">
-              {loading ? (
-                <div className="chart-skeleton">
-                  <div className="skeleton-line w-70" />
-                  <div className="skeleton-line w-40" />
-                </div>
-              ) : (
-                <LineChart
-                  data={requestData}
-                  series={requestSeries}
-                  ariaLabel={t("console.chartRequestsAria")}
-                  area
-                />
-              )}
-            </div>
-          </section>
-
-          <section className="ov-section" aria-label={t("console.chartRelayAria")}>
-            <div className="ov-section-head">
-              <div className="ov-section-title">
-                <h3>{t("console.chartRelayTitle")}</h3>
-              </div>
-            </div>
-            <div className="chart-card">
-              {loading ? (
-                <div className="chart-skeleton">
-                  <div className="skeleton-line w-70" />
-                  <div className="skeleton-line w-40" />
-                </div>
-              ) : (
-                <BarChart
-                  data={relayData}
-                  series={relaySeries}
-                  ariaLabel={t("console.chartRelayAria")}
-                />
-              )}
-            </div>
-          </section>
-
-          <section className="ov-section" aria-label={t("console.chartModelAria")}>
-            <div className="ov-section-head">
-              <div className="ov-section-title">
-                <h3>{t("console.chartModelTitle")}</h3>
-              </div>
-            </div>
-            <div className="chart-card">
-              {loading ? (
-                <div className="chart-skeleton">
-                  <div className="skeleton-line w-70" />
-                  <div className="skeleton-line w-40" />
-                </div>
-              ) : (
-                <HBarChart
-                  data={(summary?.by_model ?? []).map((m) => ({
-                    label: m.model,
-                    value: m.requests,
-                  }))}
-                  ariaLabel={t("console.chartModelAria")}
-                  color={CHART_COLORS[0]}
-                />
-              )}
-            </div>
-          </section>
-
-          <section className="ov-section" aria-label={t("console.byKeyAria")}>
-            <div className="ov-section-head">
-              <div className="ov-section-title">
-                <h3>{t("console.byKeyTitle")}</h3>
-              </div>
-            </div>
-            <div className="chart-card">
-              {!loading && (summary?.by_key ?? []).length === 0 ? (
-                <p className="chart-empty">{t("console.byKeyEmpty")}</p>
-              ) : (
-                <div className="keys-table keys-table-compact" role="table" aria-label={t("console.byKeyAria")}>
-                  <div className="keys-head" role="row">
-                    <span role="columnheader">{t("console.colKey")}</span>
-                    <span role="columnheader" className="keys-num">
-                      {t("console.colRequests")}
-                    </span>
-                  </div>
-                  {(summary?.by_key ?? []).map((row) => (
-                    <div className="keys-row" role="row" key={row.key_id || "deleted"}>
-                      {/* deleted keys ride usage rows with key_id null (FK on
-                       * delete set null) — show an explicit placeholder, never
-                       * an empty cell */}
-                      <span role="cell" className="keys-name">
-                        {row.key_name || row.key_id || t("keys.deletedKey")}
-                      </span>
-                      <span role="cell" className="keys-num">
-                        {row.requests}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </section>
-        </>
-      )}
-    </div>
   );
 }
 
@@ -533,8 +307,10 @@ function ApiKeysTab(props: {
   onOpenCreate: () => void;
   onCloseCreate: () => void;
   refreshTick: number;
+  onUse: (key: ApiKeyRow) => void;
 }) {
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const [keys, setKeys] = useState<ApiKeyRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -545,7 +321,7 @@ function ApiKeysTab(props: {
 
   const load = useCallback(async () => {
     setLoading(true);
-    const res = await fetchApiKeys();
+    const res = await fetchManagedApiKeys();
     setLoading(false);
     if (res.error) {
       setError(res.error);
@@ -563,7 +339,7 @@ function ApiKeysTab(props: {
   async function confirmRevoke(row: ApiKeyRow) {
     if (busy) return;
     setBusy(true);
-    const res = await revokeApiKey(row.id);
+    const res = await revokeApiKey(row.id, row.kind);
     setBusy(false);
     setRevokingId(null);
     if (res.error) {
@@ -608,6 +384,7 @@ function ApiKeysTab(props: {
             <div className="keys-table" role="table" aria-label={t("keys.aria")}>
               <div className="keys-head" role="row">
                 <span role="columnheader">{t("keys.colName")}</span>
+                <span role="columnheader">{t("keys.typeLabel")}</span>
                 <span role="columnheader">{t("keys.colKey")}</span>
                 <span role="columnheader">{t("keys.colCreated")}</span>
                 <span role="columnheader">{t("keys.colLastUsed")}</span>
@@ -625,6 +402,7 @@ function ApiKeysTab(props: {
                     <span role="cell" className="keys-name" title={row.name}>
                       {row.name}
                     </span>
+                    <span role="cell">{row.kind === "desk" ? "Desktop Agent" : "API Rest OpenAI Compatible"}</span>
                     <span role="cell" className="keys-keycell">
                       <code className="keys-prefix" title={secret ?? row.prefix}>
                         {secret ?? `${row.prefix}••••••••`}
@@ -642,11 +420,11 @@ function ApiKeysTab(props: {
                       )}
                     </span>
                     <span role="cell" className="keys-time">
-                      {fmtTime(row.created_at, lang)}
+                      {fmtTimeWithAge(row.created_at, lang, now)}
                     </span>
                     <span role="cell" className="keys-time">
                       {row.last_used_at
-                        ? fmtRelativeAge(row.last_used_at, lang)
+                        ? fmtRelativeAge(row.last_used_at, lang, now)
                         : t("keys.neverUsed")}
                     </span>
                     <span role="cell">
@@ -673,6 +451,9 @@ function ApiKeysTab(props: {
                         </>
                       ) : (
                         <>
+                          <button type="button" className="btn-ghost btn-sm" onClick={() => props.onUse(row)}>
+                            {t("keys.useBtn")}
+                          </button>
                           {status === "active" && (
                             <button
                               type="button"
@@ -702,6 +483,8 @@ function ApiKeysTab(props: {
         )
       )}
 
+      <ApiLogsTab keys={keys} refreshTick={props.refreshTick} />
+
       {props.createOpen && (
         <CreateKeyModal
           onClose={props.onCloseCreate}
@@ -716,14 +499,13 @@ function ApiKeysTab(props: {
       {createdKey && (
         <Modal open onClose={() => setCreatedKey(null)} labelledBy="nk-done-title">
           <h2 id="nk-done-title">{t("keys.createdTitle")}</h2>
-          <p className="lead">{t("keys.createdLead")}</p>
+          <p className="lead">{t(createdKey.kind === "desk" ? "keys.deskCreatedLead" : "keys.createdLead")}</p>
           <div className="token-panel">
             <div className="tp-head">
               <KeyIcon size={15} />
               <span>{createdKey.name}</span>
             </div>
             <KeySecretRow token={createdKey.key} />
-            <p className="token-note">{t("keys.createdLead")}</p>
           </div>
           <div className="actions">
             <button type="button" className="btn" onClick={() => setCreatedKey(null)}>
@@ -809,6 +591,8 @@ function CreateKeyModal(props: {
   const { t } = useLang();
   const [name, setName] = useState("");
   const [expiry, setExpiry] = useState("");
+  const [kind, setKind] = useState<ApiKeyKind>("openai");
+  const [canCreateProjects, setCanCreateProjects] = useState(true);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -832,7 +616,9 @@ function CreateKeyModal(props: {
       const parsed = new Date(`${expiry}T23:59:59`);
       expiresAt = Number.isFinite(parsed.getTime()) ? parsed.toISOString() : undefined;
     }
-    const res = await createApiKey(trimmed, expiresAt);
+    const res = kind === "desk"
+      ? await createDesktopApiKey(trimmed, canCreateProjects)
+      : await createApiKey(trimmed, expiresAt);
     setSaving(false);
     if (res.error || !res.key) {
       setError(t("keys.createErr", { err: res.error ?? "" }));
@@ -854,14 +640,28 @@ function CreateKeyModal(props: {
         autoComplete="off"
         onChange={(e) => setName(e.target.value)}
       />
-      <label htmlFor="nk-expiry">{t("keys.expiryLabel")}</label>
-      <input
-        id="nk-expiry"
-        type="date"
-        min={todayIso}
-        value={expiry}
-        onChange={(e) => setExpiry(e.target.value)}
-      />
+      <label htmlFor="nk-kind">{t("keys.typeLabel")}</label>
+      <select id="nk-kind" value={kind} onChange={(e) => setKind(e.target.value === "desk" ? "desk" : "openai")}>
+        <option value="openai">API Rest OpenAI Compatible</option>
+        <option value="desk">Desktop Agent</option>
+      </select>
+      {kind === "desk" ? (
+        <label>
+          <input type="checkbox" checked={canCreateProjects} onChange={(e) => setCanCreateProjects(e.target.checked)} />
+          {" "}{t("keys.deskCreateProjects")}
+        </label>
+      ) : (
+        <>
+          <label htmlFor="nk-expiry">{t("keys.expiryLabel")}</label>
+          <input
+            id="nk-expiry"
+            type="date"
+            min={todayIso}
+            value={expiry}
+            onChange={(e) => setExpiry(e.target.value)}
+          />
+        </>
+      )}
       <ErrorMsg text={error} />
       <div className="actions">
         <button
@@ -893,7 +693,7 @@ function DeleteKeyModal(props: {
     if (deleting) return;
     setDeleting(true);
     setError("");
-    const res = await deleteApiKey(props.row.id);
+    const res = await deleteApiKey(props.row.id, props.row.kind);
     setDeleting(false);
     if (res.error) {
       setError(t("keys.deleteErr", { err: res.error }));

@@ -1,26 +1,42 @@
+import { fmtRelativeAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   fetchMuseThread,
-  fetchUsageReports,
   sendMessage,
   sendUsageRequest,
   sendVersionRequest,
-  uploadFileToMuseDropbox,
+  uploadGatewayFile,
+  type ThreadPageCursor,
   type UsageReport,
 } from "../../lib/api";
+import {
+  mergeMuseThreadItems,
+  useReverseScrollRestore,
+  useReplyScroll,
+} from "../../lib/threadPaging";
 import { getConfig } from "../../lib/config";
 import {
   buildReplyToMeta,
   MAX_ATTACH_FILES,
   mergeAttachmentFiles,
-  stripDropboxInputNote,
+  stripResourceInputNote,
   stripReplyPrefix,
-} from "../../lib/dropbox";
-import { fmtClock, fmtTime, museConnectionInfo, ownerState, paramsSummary } from "../../lib/format";
+} from "../../lib/resources";
+import {
+  fmtClock,
+  fmtFullTime,
+  fmtTime,
+  formatMuseVerboseNotes,
+  museConnectionInfo,
+  ownerState,
+  paramsSummary,
+} from "../../lib/format";
 import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
-import type { ActionMode, MessageParams, Muse, ReplyToMeta, ThreadItem } from "../../types";
+import type { MessageParams, Muse, RelayMessageAction, ReplyToMeta, ThreadItem } from "../../types";
 import { Composer } from "../chat/Composer";
+import { ThreadHistoryBanner } from "../chat/ThreadHistoryBanner";
 import {
   ArrowDownIcon,
   KeyIcon,
@@ -40,7 +56,7 @@ import { Chip, toast } from "../common/ui";
 
 interface OptimisticSend {
   tempId: string;
-  action: ActionMode;
+  action: RelayMessageAction;
   params: MessageParams;
   prompt: string;
   finalPrompt?: string;
@@ -57,8 +73,11 @@ const POLL_MS = 10000;
 
 export function MuseRoom(props: {
   muse: Muse;
+  usageReports?: Map<string, UsageReport>;
+  onRefreshUsage?: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
+  canManage?: boolean;
   onOpenAction: (action: "edit" | "rotate" | "delete" | "clear") => void;
   onPathsChange: (paths: string[]) => void;
   onMessageSent?: () => void;
@@ -66,6 +85,7 @@ export function MuseRoom(props: {
 }) {
   const { muse, onPathsChange } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const ownerDisplayName = getConfig().ownerDisplayName;
 
   // Direct-channel routing gates: only the action tabs the muse's caps allow.
@@ -77,6 +97,9 @@ export function MuseRoom(props: {
   const [items, setItems] = useState<ThreadItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState("");
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [pending, setPending] = useState<OptimisticSend[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
@@ -84,16 +107,24 @@ export function MuseRoom(props: {
   const [replyFocusTick, setReplyFocusTick] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [isNearBottom, setIsNearBottom] = useState(true);
-  // v9 AI usage quota reports (keyed by lowercase recipient) for the header bar.
-  const [usageReports, setUsageReports] = useState<Map<string, UsageReport>>(new Map());
 
   const threadRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const forceScrollRef = useRef(true);
+  const initialScrolledRef = useRef(false);
+  const cursorRef = useRef<ThreadPageCursor | null>(null);
+  const cursorInitializedRef = useRef(false);
+  const loadingOlderRef = useRef(false);
+  const roomEpochRef = useRef(0);
   const lastPathsKeyRef = useRef("");
   const dragDepthRef = useRef(0);
   const recipientRef = useRef(muse.recipient);
   recipientRef.current = muse.recipient;
+
+  const { captureBeforePrepend, hasPendingRestore } = useReverseScrollRestore(
+    threadRef,
+    items.length,
+  );
 
   const scrollToBottom = useCallback((smooth = false) => {
     const el = threadRef.current;
@@ -105,20 +136,30 @@ export function MuseRoom(props: {
       });
       isNearBottomRef.current = true;
       setIsNearBottom(true);
+      initialScrolledRef.current = true;
     });
   }, []);
 
   const load = useCallback(async () => {
     const targetRecipient = muse.recipient;
-    const { items: fresh, error } = await fetchMuseThread(targetRecipient);
-    if (recipientRef.current !== targetRecipient) return;
+    const targetEpoch = roomEpochRef.current;
+    const { items: fresh, hasMore: freshHasMore, nextCursor, error } =
+      await fetchMuseThread(targetRecipient);
+    if (recipientRef.current !== targetRecipient || roomEpochRef.current !== targetEpoch) {
+      return;
+    }
     setLoading(false);
     if (error) {
       setLoadError(error);
       return;
     }
     setLoadError("");
-    setItems(fresh);
+    if (!cursorInitializedRef.current) {
+      cursorInitializedRef.current = true;
+      cursorRef.current = nextCursor;
+      setHasMore(freshHasMore && Boolean(nextCursor));
+    }
+    setItems((prev) => mergeMuseThreadItems(prev, fresh));
     setUpdatedAt(new Date());
     setPending((cur) =>
       cur.filter((o) => {
@@ -136,8 +177,40 @@ export function MuseRoom(props: {
     );
   }, [muse.recipient]);
 
-  // Poll + reload on room switch or explicit clear
+  const loadOlder = useCallback(async () => {
+    const targetRecipient = muse.recipient;
+    const targetEpoch = roomEpochRef.current;
+    if (loading || loadingOlderRef.current || !cursorRef.current) return;
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    setOlderError("");
+    const { items: older, hasMore: olderHasMore, nextCursor, error } =
+      await fetchMuseThread(targetRecipient, undefined, { cursor: cursorRef.current });
+    if (recipientRef.current !== targetRecipient || roomEpochRef.current !== targetEpoch) {
+      loadingOlderRef.current = false;
+      return;
+    }
+    loadingOlderRef.current = false;
+    setLoadingOlder(false);
+    if (error) {
+      setOlderError(error);
+      return;
+    }
+    cursorRef.current = nextCursor;
+    setHasMore(olderHasMore && Boolean(nextCursor));
+    if (older.length > 0) {
+      captureBeforePrepend();
+      setItems((prev) => mergeMuseThreadItems(prev, older));
+    }
+  }, [captureBeforePrepend, loading, muse.recipient]);
+
+  // Poll + reload on room switch or explicit clear (paused when tab is hidden)
   useEffect(() => {
+    roomEpochRef.current += 1;
+    cursorRef.current = null;
+    cursorInitializedRef.current = false;
+    loadingOlderRef.current = false;
+    initialScrolledRef.current = false;
     setItems([]);
     setPending([]);
     setAttachedFiles([]);
@@ -146,39 +219,45 @@ export function MuseRoom(props: {
     dragDepthRef.current = 0;
     setUpdatedAt(null);
     setLoadError("");
+    setHasMore(false);
+    setLoadingOlder(false);
+    setOlderError("");
     setLoading(true);
     forceScrollRef.current = true;
     isNearBottomRef.current = true;
     setIsNearBottom(true);
     void load();
-    const tmr = setInterval(() => void load(), POLL_MS);
-    return () => clearInterval(tmr);
+    const tmr = setInterval(() => {
+      if (!document.hidden) void load();
+    }, POLL_MS);
+    const onVisibilityChange = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(tmr);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [load, props.refreshTrigger]);
 
-  // v9 usage quota: parallel poll on the same 10s cadence as the thread load.
-  // Kept separate from `load` so the thread/auto-scroll logic stays untouched.
-  const loadUsage = useCallback(async () => {
-    const targetRecipient = muse.recipient;
-    const { reports, error } = await fetchUsageReports();
-    if (recipientRef.current !== targetRecipient) return;
-    if (error) return;
-    setUsageReports(reports);
-  }, [muse.recipient]);
-
-  useEffect(() => {
-    void loadUsage();
-    const tmr = setInterval(() => void loadUsage(), POLL_MS);
-    return () => clearInterval(tmr);
-  }, [loadUsage, props.refreshTrigger]);
+  const latestReplyAt = items.reduce((latest, item) => (
+    item.result ? Math.max(latest, Date.parse(item.result.created_at) || 0) : latest
+  ), 0);
+  const threadContentRef = useReplyScroll(
+    muse.recipient, latestReplyAt, loading, isNearBottomRef, hasPendingRestore, scrollToBottom,
+  );
 
   // Smart auto-scroll
   useEffect(() => {
     if (loading) return;
+    if (hasPendingRestore()) return;
     if (forceScrollRef.current || isNearBottomRef.current) {
       forceScrollRef.current = false;
       scrollToBottom(false);
+    } else {
+      initialScrolledRef.current = true;
     }
-  }, [items.length, pending.length, loading, muse.recipient, scrollToBottom]);
+  }, [items.length, pending.length, loading, muse.recipient, scrollToBottom, hasPendingRestore]);
 
   // Typing indicator tracking: the processing flip doesn't change items.length,
   // so the effect above never fires on it. Force-scroll when the muse starts
@@ -204,14 +283,14 @@ export function MuseRoom(props: {
     }
   }, [typingCount, scrollToBottom]);
 
-  // Aggregate deduplicated Dropbox paths for InspectorPanel
+  // Aggregate deduplicated Gateway file paths for InspectorPanel
   const aggregatedPaths = useMemo(() => {
     const seen = new Set<string>();
     for (const it of items) {
-      for (const p of it.message.params.reference_dropbox_paths ?? []) {
+      for (const p of it.message.params.reference_file_paths ?? []) {
         if (p) seen.add(p);
       }
-      for (const p of it.result?.output?.dropbox_paths ?? []) {
+      for (const p of it.result?.output?.file_paths ?? []) {
         if (p) seen.add(p);
       }
     }
@@ -232,12 +311,22 @@ export function MuseRoom(props: {
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
     isNearBottomRef.current = near;
     setIsNearBottom(near);
+    if (
+      initialScrolledRef.current &&
+      !loading &&
+      !loadingOlderRef.current &&
+      !olderError &&
+      hasMore &&
+      el.scrollTop <= 140
+    ) {
+      void loadOlder();
+    }
   }
 
   async function dispatchOptimisticSend(
     tempId: string,
     targetRecipient: string,
-    action: ActionMode,
+    action: RelayMessageAction,
     params: MessageParams,
     files: File[],
   ) {
@@ -245,12 +334,12 @@ export function MuseRoom(props: {
     if (files.length > 0) {
       const uploadedPaths: string[] = [];
       for (const file of files) {
-        const res = await uploadFileToMuseDropbox({
+        const res = await uploadGatewayFile({
           recipient: targetRecipient,
           threadId: params.thread_id,
           file,
         });
-        if (res.error || !res.dropbox_path) {
+        if (res.error || !res.file_path) {
           if (recipientRef.current !== targetRecipient) return;
           setPending((cur) =>
             cur.map((item) =>
@@ -259,7 +348,7 @@ export function MuseRoom(props: {
                     ...item,
                     status: "failed",
                     uploadingCount: undefined,
-                    error: t("dropbox.uploadErr", {
+                    error: t("res.uploadErr", {
                       name: file.name,
                       err: res.error ?? t("api.failed"),
                     }),
@@ -269,13 +358,13 @@ export function MuseRoom(props: {
           );
           return;
         }
-        uploadedPaths.push(res.dropbox_path);
+        uploadedPaths.push(res.file_path);
       }
 
-      const existingRefs = finalParams.reference_dropbox_paths ?? [];
+      const existingRefs = finalParams.reference_file_paths ?? [];
       finalParams = {
         ...finalParams,
-        reference_dropbox_paths: [...existingRefs, ...uploadedPaths],
+        reference_file_paths: [...existingRefs, ...uploadedPaths],
       };
     }
 
@@ -323,14 +412,14 @@ export function MuseRoom(props: {
 
   function startReply(sender: string, rawText: string, messageId?: string, fileCount = 0) {
     const fallbackText =
-      fileCount > 0 ? t("dropbox.attachedFiles", { count: fileCount }) : undefined;
+      fileCount > 0 ? t("res.attachedFiles", { count: fileCount }) : undefined;
     setReplyTo(buildReplyToMeta(sender, rawText, { messageId, fallbackText }));
     setReplyFocusTick((n) => n + 1);
   }
 
-  function handleSend(action: ActionMode, params: MessageParams, files: File[]) {
+  function handleSend(action: RelayMessageAction, params: MessageParams, files: File[]) {
     const trimmedPrompt = (params.prompt ?? "").trim();
-    if (action === "chat" && files.length === 0 && (trimmedPrompt === "/usage" || trimmedPrompt === "/version")) {
+    if ((action === "chat" || action === "command") && files.length === 0 && (trimmedPrompt === "/usage" || trimmedPrompt === "/version")) {
       const isVersion = trimmedPrompt === "/version";
       const targetRecipient = muse.recipient;
       void (async () => {
@@ -345,7 +434,7 @@ export function MuseRoom(props: {
         toast(t(isVersion ? "version.sent" : "usage.sent"));
         if (!isVersion) {
           window.setTimeout(() => {
-            if (recipientRef.current === targetRecipient) void loadUsage();
+            if (recipientRef.current === targetRecipient) props.onRefreshUsage?.();
           }, 12_000);
         }
       })();
@@ -412,7 +501,7 @@ export function MuseRoom(props: {
 
   const showSkeleton = loading && items.length === 0 && pending.length === 0 && !loadError;
   const hasContent = items.length > 0 || pending.length > 0;
-  const conn = museConnectionInfo(muse, lang);
+  const conn = museConnectionInfo(muse, lang, now);
   const isLocked = !conn.setupDone;
 
   function hasFilePayload(e: DragEvent<HTMLElement>): boolean {
@@ -474,8 +563,8 @@ export function MuseRoom(props: {
         <div className="drop-overlay" aria-hidden="true">
           <div className="drop-overlay-card">
             <PaperclipIcon size={24} />
-            <strong>{t("dropbox.dropTitle")}</strong>
-            <span>{t("dropbox.dropSub")}</span>
+            <strong>{t("res.dropTitle")}</strong>
+            <span>{t("res.dropSub")}</span>
           </div>
         </div>
       )}
@@ -489,20 +578,20 @@ export function MuseRoom(props: {
             <Chip state={conn.chipClass} label={conn.label} />
             <UsageBar
               compact
-              report={usageReports.get(muse.recipient.toLowerCase()) ?? null}
+              report={props.usageReports?.get(muse.recipient.toLowerCase()) ?? null}
             />
           </div>
           <span className="sub">
             {loadError
               ? t("museRoom.loadErr", { err: loadError })
               : updatedAt
-                ? `${conn.detail} · ${t("ov.updated", { time: fmtClock(updatedAt, lang) })}`
+                ? `${conn.detail} · ${t("ov.updated", { time: `${fmtClock(updatedAt, lang)} · ${fmtRelativeAge(updatedAt.toISOString(), lang, now)}` })}`
                 : `${conn.detail} · ${t("ov.loading")}`}
           </span>
         </div>
         <span className="grow" />
         <div className="pane-actions">
-          <button
+          {props.canManage && <><button
             type="button"
             className="btn-ghost btn-icon-only"
             onClick={() => props.onOpenAction("clear")}
@@ -515,7 +604,7 @@ export function MuseRoom(props: {
             onEdit={() => props.onOpenAction("edit")}
             onRotate={() => props.onOpenAction("rotate")}
             onDelete={() => props.onOpenAction("delete")}
-          />
+          /></>}
           <button
             type="button"
             className="btn-ghost btn-icon-only"
@@ -545,6 +634,7 @@ export function MuseRoom(props: {
           onScroll={handleScroll}
           aria-live="polite"
         >
+          <div className="thread-content" ref={threadContentRef}>
           {showSkeleton && (
             <div className="thread-skeleton" aria-label={t("museRoom.loadingAria")}>
               <div className="skel-bubble owner" />
@@ -560,11 +650,19 @@ export function MuseRoom(props: {
             </div>
           )}
 
+          <ThreadHistoryBanner
+            visible={items.length > 0}
+            loadingOlder={loadingOlder}
+            olderError={olderError}
+            hasMore={hasMore}
+            onLoadOlder={() => void loadOlder()}
+          />
+
           {items.map((it) => {
             const st = ownerState(it.message.status, it.message.expires_at, it.message.claim_expires_at);
             const summary = paramsSummary(it.message.action, it.message.params, lang);
-            const promptText = stripReplyPrefix(stripDropboxInputNote(it.message.params.prompt ?? ""));
-            const refPaths = it.message.params.reference_dropbox_paths ?? [];
+            const promptText = stripReplyPrefix(stripResourceInputNote(it.message.params.prompt ?? ""));
+            const refPaths = it.message.params.reference_file_paths ?? [];
             const ownerReplyTo = it.message.params.reply_to ?? null;
             return (
               <div key={it.message.id} className="exchange">
@@ -573,6 +671,8 @@ export function MuseRoom(props: {
                   state={st}
                   failed={st === "failed"}
                   timeLabel={fmtTime(it.message.created_at, lang)}
+                  timeTitle={fmtFullTime(it.message.created_at, lang)}
+                  timeIso={it.message.created_at}
                   copyValue={promptText}
                   replyTo={ownerReplyTo}
                   onReply={() => startReply(ownerDisplayName, promptText, it.message.id, refPaths.length)}
@@ -633,6 +733,8 @@ export function MuseRoom(props: {
                   state={o.status === "failed" ? "failed" : "pending"}
                   failed={o.status === "failed"}
                   timeLabel={fmtTime(new Date(o.sentAt).toISOString(), lang)}
+                  timeTitle={fmtFullTime(new Date(o.sentAt).toISOString(), lang)}
+                  timeIso={new Date(o.sentAt).toISOString()}
                   copyValue={o.prompt}
                   replyTo={o.replyTo}
                   footer={summary || null}
@@ -655,7 +757,7 @@ export function MuseRoom(props: {
                   <div className="body">{o.prompt}</div>
                   {o.files.length > 0 && (
                     <div className="statusline">
-                      {t("dropbox.attachedFiles", { count: o.files.length })}:{" "}
+                      {t("res.attachedFiles", { count: o.files.length })}:{" "}
                       {o.files.map((f) => f.name).join(", ")}
                     </div>
                   )}
@@ -666,6 +768,7 @@ export function MuseRoom(props: {
               </div>
             );
           })}
+          </div>
         </div>
 
         {!isNearBottom && hasContent && (
@@ -682,6 +785,7 @@ export function MuseRoom(props: {
       </div>
 
       <Composer
+        slashCommands
         placeholder={
           isLocked
             ? t("museRoom.composerLockedPlaceholder", { name: muse.name })
@@ -703,14 +807,14 @@ export function MuseRoom(props: {
               <span className="composer-lock-text">
                 {t("composer.lockText", { name: muse.name })}
               </span>
-              <button
+              {props.canManage && <button
                 type="button"
                 className="btn-ghost btn-sm composer-lock-btn"
                 onClick={() => props.onOpenAction("rotate")}
               >
                 <KeyIcon size={13} />
                 <span>{t("composer.getTokenRotate")}</span>
-              </button>
+              </button>}
             </div>
           ) : undefined
         }
@@ -728,6 +832,11 @@ function MuseReply(props: {
   const { result, message } = props.item;
   const r = result;
   if (!r) return null;
+  const verboseNotes = formatMuseVerboseNotes(
+    r.output?.notes,
+    r.worker_chat_id,
+    r.runner_id,
+  );
   if (r.status === "failed") {
     const errText = r.error || t("api.failed");
     return (
@@ -736,8 +845,10 @@ function MuseReply(props: {
         state="failed"
         failed
         timeLabel={fmtTime(r.created_at, lang)}
+        timeTitle={fmtFullTime(r.created_at, lang)}
+        timeIso={r.created_at}
         copyValue={errText}
-        notes={r.output?.notes ?? null}
+        notes={verboseNotes}
         onReply={() => props.onReply(errText, 0)}
       >
         <div className="body err">{errText}</div>
@@ -745,16 +856,18 @@ function MuseReply(props: {
     );
   }
   const text = r.output?.text ?? "";
-  const paths = r.output?.dropbox_paths ?? [];
+  const paths = r.output?.file_paths ?? [];
   return (
     <MessageBubble
       side="muse"
       state="done"
       timeLabel={t("museRoom.replyAt", { time: fmtTime(r.created_at, lang) })}
+      timeTitle={fmtFullTime(r.created_at, lang)}
+      timeIso={r.created_at}
       copyValue={text || undefined}
-      notes={r.output?.notes ?? null}
+      notes={verboseNotes}
       onReply={() => props.onReply(text, paths.length)}
-      footer={paths.length > 0 ? t("museRoom.dropboxFiles", { count: paths.length }) : null}
+      footer={paths.length > 0 ? t("museRoom.attachedFiles", { count: paths.length }) : null}
     >
       <ResourceCards paths={paths} />
       {text && (

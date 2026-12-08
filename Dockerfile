@@ -20,6 +20,8 @@ FROM node:22-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 
+RUN apk add --no-cache ffmpeg
+
 COPY package.json ./
 COPY server/package.json server/package-lock.json ./server/
 
@@ -27,6 +29,8 @@ RUN npm --prefix server ci --omit=dev && npm cache clean --force
 
 COPY --from=builder /app/server/dist ./server/dist
 COPY --from=builder /app/dashboard/dist ./dashboard/dist
+
+RUN mkdir -p /app/data/files && chown -R node:node /app/data
 
 USER node
 

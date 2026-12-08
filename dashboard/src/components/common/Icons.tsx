@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import { resourceKind, type ResourceKind } from "../../lib/dropbox";
+import { resourceKind, type ResourceKind } from "../../lib/resources";
 
 export interface IconProps {
   size?: number;
@@ -260,6 +260,23 @@ export function PlayIcon({ size = 14, className, style }: IconProps) {
       aria-hidden
     >
       <path d="M8 5.5v13a1 1 0 0 0 1.52.86l10.5-6.5a1 1 0 0 0 0-1.72L9.52 4.64A1 1 0 0 0 8 5.5z" />
+    </svg>
+  );
+}
+
+export function StopIcon({ size = 14, className, style }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      stroke="none"
+      className={className}
+      style={style}
+      aria-hidden
+    >
+      <rect x="6" y="6" width="12" height="12" rx="2.5" />
     </svg>
   );
 }

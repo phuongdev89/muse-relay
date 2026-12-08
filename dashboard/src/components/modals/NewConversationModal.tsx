@@ -1,5 +1,7 @@
+import { isImageAgent,useImageText } from "../../lib/imageAgents";
 import { useMemo, useState } from "react";
 import { createConversation, createGroup, deleteGroup } from "../../lib/api";
+import { buildDefaultGroupRulesTemplate } from "../../lib/groupRules";
 import { useLang, type I18nKey } from "../../lib/i18n";
 import type {
   Conversation,
@@ -19,22 +21,13 @@ const MODE_HINT_KEY: Record<ConversationMode, I18nKey> = {
   mixed: "modeHint.mixed",
 };
 
-/** Prefilled group rules (system prompt) for new group conversations.
- * Word choice matters: this text is fed to the agents themselves — address
- * them as "agent", never "Muse"/"bot" (each believes it is the only one). */
-export const DEFAULT_GROUP_RULES = [
-  "QUY CHẾ NHÓM (system prompt). Bạn là một agent thành viên của nhóm chat này, cùng Owner (người điều phối) và các agent thành viên khác.",
-  "- Chỉ trả lời khi bạn được @-gọi (@Tên của bạn, hoặc @all — chỉ Owner được dùng). Không được @-gọi thì im lặng, không gửi gì cả.",
-  "- Mỗi câu trả lời chỉ được @-gọi TỐI ĐA MỘT agent khác: đúng @Tên, không tự gọi chính mình, không gọi nhiều agent trong một output. Cần nhiều người tham gia thì @ đúng một agent điều phối, hoặc kết luận cho Owner rồi dừng.",
-  "- Trả lời ngắn gọn, đúng việc được hỏi; không xã giao dài dòng, không lặp lại nội dung agent khác đã nói.",
-  "- Tôn trọng lượt đi: chưa được @-gọi thì không spam, không nhắc lại câu cũ, không tự mở đề tài mới.",
-  "- Nếu claim có reference_dropbox_paths: đó là tài nguyên Owner/agent khác chuyển cho bạn qua cầu relay, file nằm trong Dropbox của bạn — tải trực tiếp và dùng làm ngữ cảnh.",
-].join("\n");
-
 function resolveConversationMode(
-  participants: ConversationParticipant[],
+  allParticipants: ConversationParticipant[],
+  agents: OpenAIAgent[],
 ): ConversationMode | null {
-  if (participants.length === 0) return null;
+  if (allParticipants.length === 0) return null;
+  const participants=allParticipants.filter(p=>p.kind!=="openai"||!isImageAgent(agents.find(a=>a.id===p.ref)));
+  if(participants.length===0)return "openai";
   const museCount = participants.filter((p) => p.kind === "muse").length;
   const openaiCount = participants.filter((p) => p.kind === "openai").length;
   if (museCount === 1 && openaiCount === 0) return "muse_single";
@@ -53,22 +46,24 @@ export function NewConversationModal(props: {
   onCreated: (conversation: Conversation) => void;
 }) {
   const { t } = useLang();
+  const x=useImageText();
   const [title, setTitle] = useState("");
-  const [rules, setRules] = useState<string>(DEFAULT_GROUP_RULES);
+  const [rulesCustomized, setRulesCustomized] = useState(false);
+  const [customRules, setCustomRules] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   const availableAgents = useMemo(() => {
     const museMap = new Map(props.muses.map((m) => [m.recipient, m]));
     const oaiMap = new Map(props.openaiAgents.map((a) => [a.id, a]));
-    return props.projectAgents.map((pa) => {
+    return props.projectAgents.filter(pa => pa.agent_kind !== "openai" || !oaiMap.get(pa.agent_ref)?.archived_at).map((pa) => {
       if (pa.agent_kind === "muse") {
         const m = museMap.get(pa.agent_ref);
         return {
           kind: "muse" as const,
           ref: pa.agent_ref,
           name: m?.name ?? pa.agent_name,
-          sub: m?.dropbox_root || "Muse Relay",
+          sub: m?.relay_version ? `Muse Relay · v${m.relay_version}` : "Muse Relay",
         };
       }
       const a = oaiMap.get(pa.agent_ref);
@@ -76,7 +71,7 @@ export function NewConversationModal(props: {
         kind: "openai" as const,
         ref: pa.agent_ref,
         name: a?.name ?? pa.agent_name,
-        sub: a?.model ?? "OpenAI Compatible",
+        sub: `${isImageAgent(a) ? x("image")+" · " : ""}${a?.model ?? "OpenAI Compatible"}`,
       };
     });
   }, [props.projectAgents, props.muses, props.openaiAgents]);
@@ -104,9 +99,27 @@ export function NewConversationModal(props: {
     });
   }
 
-  const participants = [...picked.values()];
-  const resolvedMode = resolveConversationMode(participants);
-  const museParticipants = participants.filter((p) => p.kind === "muse");
+  const participants = useMemo(() => [...picked.values()], [picked]);
+  const resolvedMode = resolveConversationMode(participants,props.openaiAgents);
+  const museParticipants = useMemo(
+    () => participants.filter((p) => p.kind === "muse"),
+    [participants],
+  );
+  const openaiParticipants = useMemo(
+    () => participants.filter((p) => p.kind === "openai" && !isImageAgent(props.openaiAgents.find(a=>a.id===p.ref))),
+    [participants],
+  );
+  const defaultRules = useMemo(
+    () =>
+      buildDefaultGroupRulesTemplate(
+        title.trim().slice(0, 64),
+        museParticipants.map((p) => p.name),
+        openaiParticipants.map((p) => p.name),
+      ),
+    [title, museParticipants, openaiParticipants],
+  );
+  const effectiveRules = rulesCustomized ? customRules : defaultRules;
+
   /** group conversations (muse_group / mixed with muses) create a relay group */
   const willCreateGroup =
     museParticipants.length >= 2 ||
@@ -136,7 +149,7 @@ export function NewConversationModal(props: {
           muse_recipient: m.ref,
           name: m.name.slice(0, 64),
         })),
-        rules,
+        effectiveRules,
       );
       if (gErr || !id) {
         setSaving(false);
@@ -237,13 +250,39 @@ export function NewConversationModal(props: {
        * linked relay group; hidden for muse_single / openai modes. */}
       {willCreateGroup && (
         <div className="new-conv-rules">
-          <label htmlFor="conv-group-rules">{t("newConv.rulesLabel")}</label>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "0.5rem",
+            }}
+          >
+            <label htmlFor="conv-group-rules" style={{ margin: 0 }}>
+              {t("newConv.rulesLabel")}
+            </label>
+            {rulesCustomized && (
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={() => {
+                  setRulesCustomized(false);
+                  setCustomRules("");
+                }}
+              >
+                {t("group.systemPromptResetDefault")}
+              </button>
+            )}
+          </div>
           <textarea
             id="conv-group-rules"
             rows={7}
-            value={rules}
+            value={effectiveRules}
             placeholder={t("group.systemPromptPlaceholder")}
-            onChange={(e) => setRules(e.target.value)}
+            onChange={(e) => {
+              setRulesCustomized(true);
+              setCustomRules(e.target.value);
+            }}
           />
           <span className="hint">{t("newConv.rulesHint")}</span>
         </div>

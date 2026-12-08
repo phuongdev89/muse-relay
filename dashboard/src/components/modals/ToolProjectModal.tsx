@@ -2,8 +2,22 @@ import { useMemo, useState } from "react";
 import { createToolProject, updateToolProject } from "../../lib/api";
 import { museConnectionInfo } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
+import { isChatAgent, isImageAgent } from "../../lib/imageAgents";
+import { formatDeskOperator, isDeskOrchestrated } from "../../lib/studioTools";
 import type { Muse, OpenAIAgent, ToolProject } from "../../types";
+import { CheckIcon, ImageIcon, LockIcon, MessageIcon, VideoIcon, XIcon } from "../common/Icons";
 import { ErrorMsg, Modal, toast } from "../common/ui";
+import "./ToolProjectModal.css";
+
+function parseAgentSelection(value: string): { kind: "openai" | "muse" | ""; id: string } {
+  if (!value) return { kind: "", id: "" };
+  const idx = value.indexOf(":");
+  if (idx === -1) return { kind: "", id: "" };
+  const kind = value.slice(0, idx);
+  const id = value.slice(idx + 1);
+  if (kind === "openai" || kind === "muse") return { kind, id };
+  return { kind: "", id: "" };
+}
 
 export function ToolProjectModal(props: {
   toolId: string;
@@ -15,19 +29,72 @@ export function ToolProjectModal(props: {
   onSaved: (project: ToolProject, isNew: boolean) => void;
   onOpenAgentsTab?: () => void;
 }) {
-  const { toolId, toolName, project, muses, openaiAgents, onClose, onSaved, onOpenAgentsTab } =
-    props;
+  const {
+    toolId,
+    toolName,
+    project,
+    muses,
+    openaiAgents: allOpenaiAgents,
+    onClose,
+    onSaved,
+    onOpenAgentsTab,
+  } = props;
+  const openaiAgents = useMemo(() => allOpenaiAgents.filter(isChatAgent), [allOpenaiAgents]);
+  const chatMuses = useMemo(() => muses.filter((muse) => muse.cap_chat), [muses]);
   const { lang, t } = useLang();
   const isEdit = Boolean(project);
+  const isDesk = isDeskOrchestrated(project);
 
   const [name, setName] = useState(project?.name ?? "");
   const [description, setDescription] = useState(project?.description ?? "");
+  const initialController =
+    project?.manager?.controller_recipient ??
+    (openaiAgents.length === 0 ? chatMuses[0]?.recipient ?? "" : "");
+  const [llmManaged, setLlmManaged] = useState(
+    project ? Boolean(project.manager?.enabled) : Boolean(initialController),
+  );
+  const [controllerRecipient, setControllerRecipient] = useState(initialController);
   const [openaiAgentId, setOpenaiAgentId] = useState<string>(() => {
     if (project?.openai_agent_id && openaiAgents.some((a) => a.id === project.openai_agent_id)) {
       return project.openai_agent_id;
     }
     return openaiAgents[0]?.id ?? "";
   });
+
+  const [secondarySelection, setSecondarySelection] = useState<string>(() => {
+    const secMuse = project?.manager?.secondary_controller_recipient;
+    if (
+      secMuse &&
+      secMuse.toLowerCase() !== initialController.toLowerCase() &&
+      chatMuses.some((m) => m.recipient.toLowerCase() === secMuse.toLowerCase())
+    ) {
+      const canonical =
+        chatMuses.find((m) => m.recipient.toLowerCase() === secMuse.toLowerCase())?.recipient ??
+        secMuse;
+      return `muse:${canonical}`;
+    }
+    const secOpenai = project?.manager?.secondary_openai_agent_id;
+    const primaryOpenai = initialController
+      ? ""
+      : project?.openai_agent_id && openaiAgents.some((a) => a.id === project.openai_agent_id)
+        ? project.openai_agent_id
+        : openaiAgents[0]?.id ?? "";
+    if (
+      secOpenai &&
+      secOpenai !== primaryOpenai &&
+      openaiAgents.some((a) => a.id === secOpenai)
+    ) {
+      return `openai:${secOpenai}`;
+    }
+    return "";
+  });
+
+  const secondaryParsed = parseAgentSelection(secondarySelection);
+  const secondaryControllerRecipient =
+    secondaryParsed.kind === "muse" ? secondaryParsed.id : null;
+  const secondaryOpenaiAgentId =
+    secondaryParsed.kind === "openai" ? secondaryParsed.id : null;
+
   const [selectedMuses, setSelectedMuses] = useState<Set<string>>(() => {
     const validByLower = new Map(
       muses.map((m) => [m.recipient.trim().toLowerCase(), m.recipient]),
@@ -42,8 +109,73 @@ export function ToolProjectModal(props: {
     }
     return new Set();
   });
+
+  const stored = (project?.state ?? {}) as Record<string, unknown>;
+  const imageAgents = useMemo(
+    () => allOpenaiAgents.filter((agent) => isImageAgent(agent) && !agent.archived_at),
+    [allOpenaiAgents],
+  );
+  const [productionSettings, setProductionSettings] = useState<Record<string, unknown>>(() => {
+    const initial = Object.fromEntries(
+      [
+        "managerTimeoutSeconds",
+        "qaPassScore",
+        "maxQaFails",
+        "imageQaFailsBeforeFallback",
+        "imageAgentId",
+      ].map((key) => [key, stored[key] ?? null]),
+    );
+    const rawImageAgentId = typeof initial.imageAgentId === "string" ? initial.imageAgentId : "";
+    if (!rawImageAgentId || !imageAgents.some((a) => a.id === rawImageAgentId)) {
+      initial.imageAgentId = null;
+    }
+    return initial;
+  });
+  const setSetting = (key: string, value: unknown) =>
+    setProductionSettings((current) => ({ ...current, [key]: value }));
+
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+
+  const productionMuses = useMemo(
+    () =>
+      muses.filter((muse) => {
+        const lower = muse.recipient.toLowerCase();
+        if (controllerRecipient && lower === controllerRecipient.toLowerCase()) return false;
+        if (
+          secondaryControllerRecipient &&
+          lower === secondaryControllerRecipient.toLowerCase()
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    [muses, controllerRecipient, secondaryControllerRecipient],
+  );
+
+  const productionCount = productionMuses.filter((muse) =>
+    selectedMuses.has(muse.recipient),
+  ).length;
+
+  const secondaryOpenaiOptions = useMemo(
+    () =>
+      openaiAgents.filter(
+        (agent) => !(!controllerRecipient && agent.id === openaiAgentId),
+      ),
+    [openaiAgents, controllerRecipient, openaiAgentId],
+  );
+
+  const secondaryMuseOptions = useMemo(
+    () =>
+      chatMuses.filter(
+        (muse) =>
+          !(
+            controllerRecipient &&
+            muse.recipient.toLowerCase() === controllerRecipient.toLowerCase()
+          ),
+      ),
+    [chatMuses, controllerRecipient],
+  );
 
   function toggleMuse(recipient: string) {
     setSelectedMuses((cur) => {
@@ -54,16 +186,32 @@ export function ToolProjectModal(props: {
     });
   }
 
+  function checkAllMuses() {
+    setSelectedMuses((cur) => {
+      const next = new Set(cur);
+      for (const muse of productionMuses) next.add(muse.recipient);
+      return next;
+    });
+  }
+
+  function uncheckAllMuses() {
+    setSelectedMuses((cur) => {
+      const next = new Set(cur);
+      for (const muse of productionMuses) next.delete(muse.recipient);
+      return next;
+    });
+  }
+
   const coverage = useMemo(() => {
     let imageCount = 0;
     let videoCount = 0;
-    for (const m of muses) {
+    for (const m of productionMuses) {
       if (!selectedMuses.has(m.recipient)) continue;
       if (m.cap_image) imageCount++;
       if (m.cap_video) videoCount++;
     }
     return { imageCount, videoCount };
-  }, [muses, selectedMuses]);
+  }, [productionMuses, selectedMuses]);
 
   async function submit() {
     if (saving) return;
@@ -75,30 +223,53 @@ export function ToolProjectModal(props: {
       setError(t("studio.modalErrName"));
       return;
     }
-    if (!openaiAgentId || !openaiAgents.some((a) => a.id === openaiAgentId)) {
+    if (
+      !isDesk &&
+      !controllerRecipient &&
+      (!openaiAgentId || !openaiAgents.some((a) => a.id === openaiAgentId))
+    ) {
       setError(t("studio.modalErrOpenai"));
       return;
     }
-    if (selectedMuses.size === 0) {
+    if (productionCount === 0) {
       setError(t("studio.modalErrMuses"));
       return;
     }
 
-    const recipients = [...selectedMuses];
+    const recipients = productionMuses
+      .filter((muse) => selectedMuses.has(muse.recipient))
+      .map((muse) => muse.recipient);
     setSaving(true);
     const res = project
-      ? await updateToolProject(project.id, {
-          name: trimmedName,
-          description: trimmedDesc,
-          openai_agent_id: openaiAgentId,
-          muse_recipients: recipients,
-        })
+      ? isDesk
+        ? await updateToolProject(project.id, {
+            production_settings: productionSettings,
+            name: trimmedName,
+            description: trimmedDesc,
+            muse_recipients: recipients,
+          })
+        : await updateToolProject(project.id, {
+            production_settings: productionSettings,
+            name: trimmedName,
+            description: trimmedDesc,
+            openai_agent_id: controllerRecipient ? "" : openaiAgentId,
+            muse_recipients: recipients,
+            llm_managed: llmManaged,
+            controller_recipient: controllerRecipient || null,
+            secondary_openai_agent_id: secondaryOpenaiAgentId || null,
+            secondary_controller_recipient: secondaryControllerRecipient || null,
+          })
       : await createToolProject({
           tool_id: toolId,
+          production_settings: productionSettings,
           name: trimmedName,
           description: trimmedDesc,
-          openai_agent_id: openaiAgentId,
+          openai_agent_id: controllerRecipient ? "" : openaiAgentId,
           muse_recipients: recipients,
+          llm_managed: llmManaged,
+          controller_recipient: controllerRecipient || null,
+          secondary_openai_agent_id: secondaryOpenaiAgentId || null,
+          secondary_controller_recipient: secondaryControllerRecipient || null,
         });
     setSaving(false);
 
@@ -113,136 +284,413 @@ export function ToolProjectModal(props: {
         : t("studio.createdToast", { name: res.project.name }),
     );
     onSaved(res.project, !isEdit);
+    if (res.project.manager?.conversation_id) {
+      window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
+    }
     onClose();
   }
 
+  const hasControllerChoices = openaiAgents.length > 0 || chatMuses.length > 0;
+
   return (
-    <Modal open onClose={onClose} labelledBy="tool-proj-modal-title">
-      <h2 id="tool-proj-modal-title">
-        {isEdit
-          ? t("studio.modalEditTitle", { name: project?.name ?? "" })
-          : t("studio.modalCreateTitle", { tool: toolName })}
-      </h2>
-      <p className="lead">{t("studio.modalLead")}</p>
-
-      <label htmlFor="tp-name">{t("studio.modalNameLabel")}</label>
-      <input
-        id="tp-name"
-        value={name}
-        maxLength={80}
-        placeholder={t("studio.modalNamePlaceholder")}
-        onChange={(e) => setName(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") void submit();
+    <Modal open wide onClose={onClose} labelledBy="tool-proj-modal-title">
+      <form
+        className="cinema-project-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit();
         }}
-      />
+      >
+        <header className="cinema-project-heading">
+          <h2 id="tool-proj-modal-title">
+            {isEdit
+              ? t("studio.modalEditTitle", { name: project?.name ?? "" })
+              : t("studio.modalCreateTitle", { tool: toolName })}
+          </h2>
+          <button
+            type="button"
+            className="btn-quiet"
+            aria-label={t("common.close")}
+            onClick={onClose}
+          >
+            <XIcon size={18} />
+          </button>
+        </header>
 
-      <label htmlFor="tp-desc">{t("studio.modalDescLabel")}</label>
-      <textarea
-        id="tp-desc"
-        rows={2}
-        value={description}
-        placeholder={t("studio.modalDescPlaceholder")}
-        onChange={(e) => setDescription(e.target.value)}
-      />
+        <div className="cinema-project-fields">
+          <label htmlFor="tp-name">
+            {t("studio.modalNameLabel")}
+            <input
+              id="tp-name"
+              value={name}
+              maxLength={80}
+              required
+              placeholder={t("studio.modalNamePlaceholder")}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </label>
+          <label htmlFor="tp-desc">
+            {t("studio.modalDescLabel")}
+            <textarea
+              id="tp-desc"
+              rows={1}
+              value={description}
+              placeholder={t("studio.modalDescPlaceholder")}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </label>
+        </div>
 
-      <label htmlFor="tp-openai">{t("studio.modalOpenaiLabel")}</label>
-      {openaiAgents.length === 0 ? (
-        <div className="studio-callout-warn" style={{ margin: "0.25rem 0 0" }}>
-          <span>{t("studio.modalOpenaiEmpty")}</span>
-          {onOpenAgentsTab && (
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              onClick={() => {
-                onClose();
-                onOpenAgentsTab();
-              }}
-            >
-              {t("studio.openAgentsTab")}
-            </button>
+        <div className="cinema-project-controller-box">
+          <div className="cinema-project-model">
+            <div className="cinema-project-model-field">
+              {isDesk ? (
+                <label htmlFor="tp-desk-agent">
+                  {t("studio.deskOperatorLabel")}
+                  <div className="cinema-desk-locked-field">
+                    <LockIcon size={13} />
+                    <input
+                      id="tp-desk-agent"
+                      type="text"
+                      readOnly
+                      disabled
+                      value={formatDeskOperator(project)}
+                    />
+                  </div>
+                </label>
+              ) : !hasControllerChoices ? (
+                <div className="studio-callout-warn">
+                  <span>{t("studio.modalOpenaiEmpty")}</span>
+                  {onOpenAgentsTab && (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm"
+                      onClick={() => {
+                        onClose();
+                        onOpenAgentsTab();
+                      }}
+                    >
+                      {t("studio.openAgentsTab")}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <label htmlFor="tp-agent">
+                  {t("studio.modalOpenaiLabel")}
+                  <select
+                    id="tp-agent"
+                    value={
+                      controllerRecipient
+                        ? `muse:${controllerRecipient}`
+                        : `openai:${openaiAgentId}`
+                    }
+                    onChange={(event) => {
+                      const parsed = parseAgentSelection(event.target.value);
+                      if (parsed.kind === "muse" && !controllerRecipient) setLlmManaged(true);
+                      const nextControllerRecipient = parsed.kind === "muse" ? parsed.id : "";
+                      const nextOpenaiId = parsed.kind === "openai" ? parsed.id : openaiAgentId;
+                      setControllerRecipient(nextControllerRecipient);
+                      if (parsed.kind === "openai") setOpenaiAgentId(parsed.id);
+
+                      const sec = parseAgentSelection(secondarySelection);
+                      if (
+                        (parsed.kind === "openai" &&
+                          sec.kind === "openai" &&
+                          sec.id === nextOpenaiId) ||
+                        (parsed.kind === "muse" &&
+                          sec.kind === "muse" &&
+                          sec.id.toLowerCase() === nextControllerRecipient.toLowerCase())
+                      ) {
+                        setSecondarySelection("");
+                      }
+                    }}
+                  >
+                    {openaiAgents.length > 0 && (
+                      <optgroup label="OpenAI">
+                        {openaiAgents.map((agent) => (
+                          <option key={agent.id} value={`openai:${agent.id}`}>
+                            {agent.name} ({agent.model})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {chatMuses.length > 0 && (
+                      <optgroup label="Muse">
+                        {chatMuses.map((muse) => (
+                          <option key={muse.recipient} value={`muse:${muse.recipient}`}>
+                            {muse.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                </label>
+              )}
+            </div>
+            <label className={`cinema-manager-toggle${isDesk ? " is-locked" : ""}`}>
+              <span>{t("studio.autoProduction")}</span>
+              <input
+                type="checkbox"
+                role="switch"
+                checked={isDesk ? true : llmManaged}
+                disabled={isDesk}
+                onChange={(e) => {
+                  if (isDesk) return;
+                  setLlmManaged(e.target.checked);
+                }}
+              />
+              <span className="cinema-switch-track" aria-hidden="true" />
+            </label>
+          </div>
+
+          {isDesk && (
+            <p className="hint cinema-desk-lock-hint">
+              <LockIcon size={12} />
+              <span>{t("studio.deskLockedAutoHint")}</span>
+            </p>
+          )}
+
+          {!isDesk && hasControllerChoices && (
+            <div className="cinema-secondary-controller">
+              <label htmlFor="tp-secondary-agent">
+                {t("studio.modalSecondaryControllerLabel")}
+                <select
+                  id="tp-secondary-agent"
+                  value={secondarySelection}
+                  onChange={(event) => setSecondarySelection(event.target.value)}
+                >
+                  <option value="">{t("studio.modalSecondaryControllerNone")}</option>
+                  {secondaryOpenaiOptions.length > 0 && (
+                    <optgroup label="OpenAI">
+                      {secondaryOpenaiOptions.map((agent) => (
+                        <option key={agent.id} value={`openai:${agent.id}`}>
+                          {agent.name} ({agent.model})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {secondaryMuseOptions.length > 0 && (
+                    <optgroup label="Muse">
+                      {secondaryMuseOptions.map((muse) => (
+                        <option key={muse.recipient} value={`muse:${muse.recipient}`}>
+                          {muse.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              </label>
+              <p className="hint">{t("studio.modalSecondaryControllerHint")}</p>
+            </div>
           )}
         </div>
-      ) : (
-        <select
-          id="tp-openai"
-          value={openaiAgentId}
-          onChange={(e) => setOpenaiAgentId(e.target.value)}
-        >
-          {openaiAgents.map((agent) => (
-            <option key={agent.id} value={agent.id}>
-              {agent.name} ({agent.model})
-            </option>
-          ))}
-        </select>
-      )}
 
-      <label>{t("studio.modalMusesLabel", { count: selectedMuses.size })}</label>
-      <div className="check-list">
-        {muses.map((muse) => {
-          const conn = museConnectionInfo(muse, lang);
-          const checked = selectedMuses.has(muse.recipient);
-          return (
-            <label key={muse.recipient} className="check-item check-item-split">
-              <span className="check-item-left">
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={() => toggleMuse(muse.recipient)}
-                />
-                <span className="check-item-name">{muse.name}</span>
-                <span className={`rail-direct-badge state-${conn.state}`}>
-                  {conn.shortLabel}
-                </span>
-              </span>
-              <span className="check-item-right studio-cap-tags">
-                {muse.cap_image && (
-                  <span className="studio-cap-tag cap-image">{t("studio.capImage")}</span>
-                )}
-                {muse.cap_video && (
-                  <span className="studio-cap-tag cap-video">{t("studio.capVideo")}</span>
-                )}
-                {muse.cap_chat && (
-                  <span className="studio-cap-tag cap-chat">{t("studio.capChat")}</span>
-                )}
-              </span>
-            </label>
-          );
-        })}
-        {muses.length === 0 && <span className="hint">{t("studio.modalMusesEmpty")}</span>}
-      </div>
+        <fieldset className="cinema-project-muses">
+          <legend className="cinema-sr-only">
+            {t("studio.modalMusesLabel", { count: productionCount })}
+          </legend>
+          <div className="cinema-muses-head">
+            <span className="cinema-muses-title" aria-hidden="true">
+              {t("studio.modalMusesLabel", { count: productionCount })}
+            </span>
+            <div className="cinema-muses-actions">
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={checkAllMuses}
+                disabled={
+                  productionMuses.length === 0 || productionCount === productionMuses.length
+                }
+              >
+                {t("studio.checkAllMuses")}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={uncheckAllMuses}
+                disabled={productionCount === 0}
+              >
+                {t("studio.uncheckAllMuses")}
+              </button>
+            </div>
+          </div>
 
-      {selectedMuses.size > 0 && (
-        <div className="studio-coverage-box">
-          <div className="studio-coverage-ok">
-            {t("studio.modalCoverageOk", {
-              img: coverage.imageCount,
-              vid: coverage.videoCount,
+          <div className="cinema-muse-grid">
+            {productionMuses.map((muse) => {
+              const conn = museConnectionInfo(muse, lang);
+              return (
+                <label key={muse.recipient} className="cinema-muse-card">
+                  <input
+                    type="checkbox"
+                    checked={selectedMuses.has(muse.recipient)}
+                    onChange={() => toggleMuse(muse.recipient)}
+                    aria-label={muse.name}
+                  />
+                  <span className="cinema-muse-check" aria-hidden="true">
+                    <CheckIcon size={12} />
+                  </span>
+                  <span className="cinema-muse-info">
+                    <strong title={muse.name}>{muse.name}</strong>
+                    <span className={`cinema-muse-status state-${conn.state}`}>
+                      {conn.shortLabel}
+                    </span>
+                  </span>
+                  <span className="cinema-muse-caps">
+                    {muse.cap_image && (
+                      <span
+                        role="img"
+                        aria-label={t("studio.capImage")}
+                        title={t("studio.capImage")}
+                      >
+                        <ImageIcon size={13} />
+                      </span>
+                    )}
+                    {muse.cap_video && (
+                      <span
+                        role="img"
+                        aria-label={t("studio.capVideo")}
+                        title={t("studio.capVideo")}
+                      >
+                        <VideoIcon size={13} />
+                      </span>
+                    )}
+                    {muse.cap_chat && (
+                      <span
+                        role="img"
+                        aria-label={t("studio.capChat")}
+                        title={t("studio.capChat")}
+                      >
+                        <MessageIcon size={13} />
+                      </span>
+                    )}
+                  </span>
+                </label>
+              );
             })}
           </div>
-          {coverage.imageCount === 0 && (
-            <div className="studio-coverage-warn">{t("studio.modalCoverageWarnNoImg")}</div>
+          {muses.length === 0 && <p className="hint">{t("studio.modalMusesEmpty")}</p>}
+          {productionCount > 0 && (
+            <div className="cinema-project-coverage" aria-live="polite">
+              <span>
+                {t("studio.modalCoverageOk", {
+                  img: coverage.imageCount,
+                  vid: coverage.videoCount,
+                })}
+              </span>
+              {coverage.imageCount === 0 && (
+                <span className="studio-coverage-warn">
+                  {t("studio.modalCoverageWarnNoImg")}
+                </span>
+              )}
+              {coverage.videoCount === 0 && (
+                <span className="studio-coverage-warn">
+                  {t("studio.modalCoverageWarnNoVid")}
+                </span>
+              )}
+            </div>
           )}
-          {coverage.videoCount === 0 && (
-            <div className="studio-coverage-warn">{t("studio.modalCoverageWarnNoVid")}</div>
-          )}
-        </div>
-      )}
+        </fieldset>
 
-      <ErrorMsg text={error} />
-      <div className="actions">
-        <button
-          type="button"
-          className={`btn${saving ? " is-loading" : ""}`}
-          disabled={saving || openaiAgents.length === 0 || muses.length === 0}
-          onClick={() => void submit()}
-        >
-          {saving ? t("common.saving") : isEdit ? t("common.saveChanges") : t("studio.newProject")}
-        </button>
-        <button type="button" className="btn-ghost" onClick={onClose}>
-          {t("common.cancel")}
-        </button>
-      </div>
+        <fieldset className="cinema-project-section cinema-project-image-section">
+          <legend>{t("studio.modalImageSectionTitle")}</legend>
+          <p className="hint">{t("studio.modalImageSectionDesc")}</p>
+          <div className="cinema-image-section-grid">
+            <label htmlFor="tp-image-agent">
+              {t("studio.modalImageAgentLabel")}
+              <select
+                id="tp-image-agent"
+                value={String(productionSettings.imageAgentId ?? "")}
+                onChange={(event) => setSetting("imageAgentId", event.target.value || null)}
+              >
+                <option value="">{t("studio.modalSecondaryControllerNone")}</option>
+                {imageAgents.map((agent) => (
+                  <option key={agent.id} value={agent.id}>
+                    {agent.name} ({agent.model})
+                  </option>
+                ))}
+              </select>
+            </label>
+            {Boolean(productionSettings.imageAgentId) && (
+              <label htmlFor="tp-image-fails">
+                {t("studio.modalImageFailsLabel")}
+                <input
+                  id="tp-image-fails"
+                  type="number"
+                  min={1}
+                  max={100}
+                  step={1}
+                  placeholder="Global"
+                  value={
+                    productionSettings.imageQaFailsBeforeFallback == null
+                      ? ""
+                      : String(productionSettings.imageQaFailsBeforeFallback)
+                  }
+                  onChange={(event) =>
+                    setSetting(
+                      "imageQaFailsBeforeFallback",
+                      event.target.value === "" ? null : Number(event.target.value),
+                    )
+                  }
+                />
+                <span className="hint">{t("studio.modalImageFailsHint")}</span>
+              </label>
+            )}
+          </div>
+        </fieldset>
+
+        <fieldset className="cinema-project-section cinema-project-production-section">
+          <legend>{t("studio.modalProductionTitle")}</legend>
+          <p className="hint">{t("studio.modalProductionDesc")}</p>
+          <div className="cinema-production-grid">
+            {(
+              [
+                ["managerTimeoutSeconds", t("studio.modalTimeoutLabel"), 60, 3600],
+                ["qaPassScore", t("studio.modalQaScoreLabel"), 1, 100],
+                ["maxQaFails", t("studio.modalMaxQaFailsLabel"), 1, 100],
+              ] as const
+            ).map(([key, label, min, max]) => (
+              <label key={key} htmlFor={`tp-${key}`}>
+                {label}
+                <input
+                  id={`tp-${key}`}
+                  type="number"
+                  min={min}
+                  max={max}
+                  step={1}
+                  placeholder="Global"
+                  value={
+                    productionSettings[key] == null ? "" : String(productionSettings[key])
+                  }
+                  onChange={(event) =>
+                    setSetting(
+                      key,
+                      event.target.value === "" ? null : Number(event.target.value),
+                    )
+                  }
+                />
+              </label>
+            ))}
+          </div>
+        </fieldset>
+
+        <ErrorMsg text={error} />
+        <footer className="actions">
+          <button type="button" className="btn-ghost" onClick={onClose}>
+            {t("common.cancel")}
+          </button>
+          <button
+            type="submit"
+            className={`btn${saving ? " is-loading" : ""}`}
+            disabled={saving || (!isDesk && !controllerRecipient && !openaiAgentId) || muses.length === 0}
+          >
+            {saving
+              ? t("common.saving")
+              : isEdit
+                ? t("common.saveChanges")
+                : t("studio.newProject")}
+          </button>
+        </footer>
+      </form>
     </Modal>
   );
 }

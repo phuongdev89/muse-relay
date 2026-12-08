@@ -1,5 +1,7 @@
+import { fmtTimeWithAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import type { UsageReport } from "../../lib/api";
-import { fmtRelativeAge, fmtTime } from "../../lib/format";
+import { fmtRelativeAge } from "../../lib/format";
 import { useLang } from "../../lib/i18n";
 
 // v9 AI usage quota ("hạn mức") display. The muse reports weekly AI-account
@@ -44,6 +46,7 @@ export function UsageBar(props: {
   compact?: boolean;
 }) {
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const { report, compact = false } = props;
 
   if (!report) {
@@ -65,7 +68,7 @@ export function UsageBar(props: {
       report.plan || null,
       t("usage.weeklyValue", { used, remaining }),
       report.weeklyResetAt
-        ? t("usage.resetAt", { time: fmtTime(report.weeklyResetAt, lang) })
+        ? t("usage.resetAt", { time: fmtTimeWithAge(report.weeklyResetAt, lang, now) })
         : null,
     ]
       .filter(Boolean)
@@ -117,10 +120,10 @@ export function UsageBar(props: {
       {(report.weeklyResetAt || report.checkedAt) && (
         <div className="usage-meta">
           {report.weeklyResetAt && (
-            <span>{t("usage.resetAt", { time: fmtTime(report.weeklyResetAt, lang) })}</span>
+            <span>{t("usage.resetAt", { time: fmtTimeWithAge(report.weeklyResetAt, lang, now) })}</span>
           )}
           {report.checkedAt && (
-            <span>{t("usage.checkedAgo", { age: fmtRelativeAge(report.checkedAt, lang) })}</span>
+            <span>{t("usage.checkedAgo", { age: fmtRelativeAge(report.checkedAt, lang, now) })}</span>
           )}
         </div>
       )}

@@ -1,3 +1,4 @@
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   clearAllMigrations,
@@ -35,6 +36,7 @@ function truncateKey(raw: string): string {
 
 export function MigrationsView(props: { onFleetChanged?: () => void }) {
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const [overview, setOverview] = useState<MigrationOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -704,7 +706,7 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
                           {`${appliedCount}/${stats.totalMuses} ${t("mig.statusApplied").toLowerCase()}`}
                         </span>
                         <span className="mig-time" title={fmtTime(mig.created_at, lang)}>
-                          {fmtRelativeAge(mig.created_at, lang)}
+                          {fmtRelativeAge(mig.created_at, lang, now)}
                         </span>
                         <button
                           type="button"

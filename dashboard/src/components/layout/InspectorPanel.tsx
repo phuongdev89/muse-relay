@@ -1,5 +1,7 @@
-import { useEffect } from "react";
-import { fileName, resourceLabel } from "../../lib/dropbox";
+import { fmtTimeWithAge } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
+import { useEffect, useState } from "react";
+import { fileName, resourceLabel } from "../../lib/resources";
 import {
   fmtRelativeAge,
   fmtTime,
@@ -35,6 +37,11 @@ import {
   XIcon,
 } from "../common/Icons";
 import { Chip, copyText } from "../common/ui";
+import { NavigationLink } from "../common/NavigationLink";
+import {
+  ConversationRenameInline,
+  useConversationRename,
+} from "../chat/ConversationRenameForm";
 
 const STATUS_KEY: Record<string, I18nKey> = {
   processing: "chip.processing",
@@ -80,9 +87,11 @@ export function InspectorPanel(props: {
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
   threadPaths: string[];
+  canManageMuses?: boolean;
   onMuseAction: (action: "edit" | "rotate" | "delete" | "clear") => void;
   onEditProject?: () => void;
   onNewConversation?: () => void;
+  onConversationUpdated?: () => void;
 }) {
   const {
     desktopOpen,
@@ -159,6 +168,7 @@ export function InspectorPanel(props: {
               muses={muses}
               openaiAgents={openaiAgents}
               paths={threadPaths}
+              onConversationUpdated={props.onConversationUpdated}
             />
           ) : project && active?.kind === "project" ? (
             <ProjectInspector
@@ -181,6 +191,7 @@ export function InspectorPanel(props: {
               muse={muse}
               summary={museSummary}
               paths={threadPaths}
+              canManage={props.canManageMuses}
               onAction={props.onMuseAction}
             />
           ) : (
@@ -292,6 +303,7 @@ function ProjectInspector(props: {
 }) {
   const { project, projectAgents, conversationsCount, muses, openaiAgents } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const museMap = new Map(muses.map((m) => [m.recipient, m]));
   const oaiMap = new Map(openaiAgents.map((a) => [a.id, a]));
 
@@ -335,7 +347,7 @@ function ProjectInspector(props: {
         </div>
         <div className="insp-kv">
           <span className="insp-k">{t("insp.createdDate")}</span>
-          <span className="insp-v">{fmtTime(project.created_at, lang)}</span>
+          <span className="insp-v">{fmtTimeWithAge(project.created_at, lang, now)}</span>
         </div>
       </div>
 
@@ -391,11 +403,31 @@ function ConversationInspector(props: {
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
   paths: string[];
+  onConversationUpdated?: () => void;
 }) {
-  const { project, conversation, muses, openaiAgents, paths } = props;
+  const { project, conversation, muses, openaiAgents, paths, onConversationUpdated } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const museMap = new Map(muses.map((m) => [m.recipient, m]));
   const oaiMap = new Map(openaiAgents.map((a) => [a.id, a]));
+
+  const [renamedTitle, setRenamedTitle] = useState<{
+    id: string;
+    baseTitle: string;
+    title: string;
+  } | null>(null);
+  const displayTitle =
+    renamedTitle?.id === conversation.id && renamedTitle.baseTitle === conversation.title
+      ? renamedTitle.title
+      : conversation.title;
+  const rename = useConversationRename(conversation.id, displayTitle, (updated) => {
+    setRenamedTitle({
+      id: updated.id,
+      baseTitle: conversation.title,
+      title: updated.title,
+    });
+    onConversationUpdated?.();
+  });
 
   return (
     <>
@@ -404,12 +436,57 @@ function ConversationInspector(props: {
           <MessageIcon size={18} />
         </span>
         <div className="insp-identity-info">
-          <strong className="insp-name">{conversation.title}</strong>
+          {rename.editing ? (
+            <ConversationRenameInline
+              className="is-inspector"
+              draft={rename.draft}
+              saving={rename.saving}
+              error={rename.error}
+              onDraftChange={rename.updateDraft}
+              onSave={() => void rename.save()}
+              onCancel={rename.cancel}
+            />
+          ) : (
+            <div className="insp-title-row">
+              <strong className="insp-name">{displayTitle}</strong>
+              {onConversationUpdated && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-icon-only conv-rename-btn"
+                  onClick={rename.start}
+                  title={t("convRoom.renameTitle")}
+                  aria-label={t("convRoom.renameTitle")}
+                >
+                  <EditIcon size={13} />
+                </button>
+              )}
+            </div>
+          )}
           <span className="insp-sub">
-            {project.name} · {fmtTime(conversation.created_at, lang)}
+            {project.name} · {fmtTimeWithAge(conversation.created_at, lang, now)}
           </span>
         </div>
       </div>
+
+      {conversation.production_project_id && (
+        <div className="insp-section">
+          <span className="insp-label">{t("insp.quickActions")}</span>
+          <div className="insp-actions">
+            <NavigationLink
+              room={{
+                kind: "studio",
+                toolId: conversation.production_tool_id || "cinemaflow",
+                projectId: conversation.production_project_id,
+              }}
+              className="btn-ghost insp-action-btn"
+              title={t("convRoom.openCanvasTitle")}
+            >
+              <LayersIcon size={14} />
+              <span>{t("convRoom.openCanvas")}</span>
+            </NavigationLink>
+          </div>
+        </div>
+      )}
 
       <div className="insp-section">
         <span className="insp-label">{t("insp.opMode")}</span>
@@ -441,7 +518,7 @@ function ConversationInspector(props: {
                   </span>
                   <code className="insp-member-id">
                     {p.kind === "muse"
-                      ? `Muse · ${liveMuse?.dropbox_root || p.ref}`
+                      ? `Muse · ${p.ref}`
                       : `OpenAI · ${liveOai?.model || p.ref}`}
                   </code>
                 </div>
@@ -461,7 +538,7 @@ function ConversationInspector(props: {
       </div>
 
       <div className="insp-section">
-        <span className="insp-label">{t("insp.dropboxFiles", { count: paths.length })}</span>
+        <span className="insp-label">{t("insp.threadFiles", { count: paths.length })}</span>
         <InspectorFileList paths={paths} emptyText={t("insp.noFilesConv")} />
       </div>
     </>
@@ -469,6 +546,7 @@ function ConversationInspector(props: {
 }
 
 function MuseInspector(props: {
+  canManage?: boolean;
   muse: Muse;
   summary: MuseFleetSummary | null;
   paths: string[];
@@ -476,8 +554,9 @@ function MuseInspector(props: {
 }) {
   const { muse, summary, paths } = props;
   const { lang, t } = useLang();
+  const now = useDashboardClock();
   const status = summary?.status ?? "idle";
-  const conn = museConnectionInfo(muse, lang);
+  const conn = museConnectionInfo(muse, lang, now);
 
   return (
     <>
@@ -507,7 +586,7 @@ function MuseInspector(props: {
             <span className="insp-k">{t("insp.firstConnected")}</span>
             <span className="insp-v">
               {muse.first_connected_at
-                ? `${fmtTime(muse.first_connected_at, lang)} · ${fmtRelativeAge(muse.first_connected_at, lang)}`
+                ? `${fmtTime(muse.first_connected_at, lang)} · ${fmtRelativeAge(muse.first_connected_at, lang, now)}`
                 : t("insp.notConnected")}
             </span>
           </div>
@@ -515,7 +594,7 @@ function MuseInspector(props: {
             <span className="insp-k">{t("insp.lastPoll")}</span>
             <span className="insp-v">
               {muse.last_claim_at
-                ? `${fmtTime(muse.last_claim_at, lang)} · ${fmtRelativeAge(muse.last_claim_at, lang)}`
+                ? `${fmtTime(muse.last_claim_at, lang)} · ${fmtRelativeAge(muse.last_claim_at, lang, now)}`
                 : t("common.none")}
             </span>
           </div>
@@ -523,7 +602,7 @@ function MuseInspector(props: {
             <span className="insp-k">{t("insp.lastResult")}</span>
             <span className="insp-v">
               {muse.last_result_at
-                ? `${fmtTime(muse.last_result_at, lang)} · ${fmtRelativeAge(muse.last_result_at, lang)}`
+                ? `${fmtTime(muse.last_result_at, lang)} · ${fmtRelativeAge(muse.last_result_at, lang, now)}`
                 : t("common.none")}
             </span>
           </div>
@@ -531,7 +610,7 @@ function MuseInspector(props: {
             <span className="insp-k">{t("insp.lastRotated")}</span>
             <span className="insp-v">
               {muse.token_rotated_at
-                ? `${fmtTime(muse.token_rotated_at, lang)} · ${fmtRelativeAge(muse.token_rotated_at, lang)}`
+                ? `${fmtTime(muse.token_rotated_at, lang)} · ${fmtRelativeAge(muse.token_rotated_at, lang, now)}`
                 : t("insp.neverRotated")}
             </span>
           </div>
@@ -557,31 +636,6 @@ function MuseInspector(props: {
         </div>
 
         <div className="insp-kv">
-          <span className="insp-k">{t("agents.metaDropbox")}</span>
-          <div className="insp-copy-row">
-            <code className="insp-code">{muse.dropbox_root || "/"}</code>
-            {muse.dropbox_root && (
-              <button
-                type="button"
-                className="btn-quiet btn-icon-copy"
-                title={t("agents.metaDropbox")}
-                aria-label={t("agents.metaDropbox")}
-                onClick={() => copyText(muse.dropbox_root, t("insp.copyRootToast"))}
-              >
-                <CopyIcon size={13} />
-              </button>
-            )}
-          </div>
-        </div>
-
-        {muse.email_owner && (
-          <div className="insp-kv">
-            <span className="insp-k">{t("insp.ownerEmail")}</span>
-            <span className="insp-v">{muse.email_owner}</span>
-          </div>
-        )}
-
-        <div className="insp-kv">
           <span className="insp-k">{t("insp.relayVersion")}</span>
           <span className="insp-v">
             {muse.relay_version
@@ -594,7 +648,7 @@ function MuseInspector(props: {
           <div className="insp-kv">
             <span className="insp-k">{t("insp.versionChecked")}</span>
             <span className="insp-v">
-              {fmtTime(muse.version_checked_at, lang)} · {fmtRelativeAge(muse.version_checked_at, lang)}
+              {fmtTimeWithAge(muse.version_checked_at, lang, now)} · {fmtRelativeAge(muse.version_checked_at, lang, now)}
             </span>
           </div>
         )}
@@ -610,16 +664,16 @@ function MuseInspector(props: {
 
         <div className="insp-kv">
           <span className="insp-k">{t("insp.createdDate")}</span>
-          <span className="insp-v">{fmtTime(muse.created_at, lang)}</span>
+          <span className="insp-v">{fmtTimeWithAge(muse.created_at, lang, now)}</span>
         </div>
       </div>
 
       <div className="insp-section">
-        <span className="insp-label">{t("insp.dropboxFiles", { count: paths.length })}</span>
+        <span className="insp-label">{t("insp.threadFiles", { count: paths.length })}</span>
         <InspectorFileList paths={paths} emptyText={t("insp.noFilesThread")} />
       </div>
 
-      <div className="insp-section">
+      {props.canManage && <div className="insp-section">
         <span className="insp-label">{t("insp.quickActions")}</span>
         <div className="insp-actions">
           <button type="button" className="btn-ghost insp-action-btn" onClick={() => props.onAction("edit")}>
@@ -647,7 +701,7 @@ function MuseInspector(props: {
             <span>{t("insp.deleteMuse")}</span>
           </button>
         </div>
-      </div>
+      </div>}
     </>
   );
 }
@@ -672,15 +726,15 @@ function OverviewInspector() {
       </div>
 
       <div className="insp-section">
-        <span className="insp-label">{t("insp.ovDropboxTitle")}</span>
+        <span className="insp-label">{t("insp.ovStorageTitle")}</span>
         <div className="insp-note-box">
           <div className="insp-note-line">
             <FolderIcon size={14} />
             <span>
-              {t("insp.ovDropboxLine")} <code>/&lt;email&gt;/</code>.
+              {t("insp.ovStorageLine")} <code>gw://</code>.
             </span>
           </div>
-          <p>{t("insp.ovDropboxNote")}</p>
+          <p>{t("insp.ovStorageNote")}</p>
         </div>
       </div>
     </>

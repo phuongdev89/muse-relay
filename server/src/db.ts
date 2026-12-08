@@ -1,17 +1,15 @@
-// ---- local SQLite store (lô 1 DB local, chốt 29/11) --------------------------
-// data/relay.db holds everything that is server-private and never touched by
-// Edge Functions: relay_api_keys (+key_secret), relay_api_usage and the
-// per-key last_used_at stamp. The Supabase copies of those two tables stay in
-// place (frozen, additive-only — no new writes) and are snapshot-imported once
-// per boot so existing keys survive the cutover. The relay queue
-// (relay_messages/relay_results/...) stays on Supabase by design — Muse trusts
-// it as the immutable middleman — and must never grow inside this file.
+// ---- Local SQLite store -----------------------------------------------------
+// data/relay.db is the single authoritative local store for the Gateway:
+// owner auth, API keys & usage metering, relay queues/messages/results, groups,
+// conversations, patches, tool projects, and gateway file metadata.
 
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
-import { serviceRestAllRows } from "./supabase.js";
+import { initSchema } from "./db/schema.js";
+
+export { initSchema };
 
 function resolveDbPath(): string {
   const override = process.env.RELAY_DB_PATH?.trim();
@@ -28,119 +26,9 @@ export const db = new Database(dbPath);
 db.pragma("journal_mode = WAL");
 db.pragma("busy_timeout = 5000");
 db.pragma("synchronous = NORMAL");
+db.pragma("foreign_keys = ON");
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS relay_api_keys (
-    id TEXT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    prefix TEXT NOT NULL,
-    key_hash TEXT NOT NULL UNIQUE,
-    key_secret TEXT,
-    created_at TEXT NOT NULL,
-    last_used_at TEXT,
-    revoked_at TEXT,
-    expires_at TEXT
-  );
-  CREATE INDEX IF NOT EXISTS idx_relay_api_keys_owner
-    ON relay_api_keys(owner_id);
-
-  CREATE TABLE IF NOT EXISTS relay_api_usage (
-    id TEXT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
-    key_id TEXT,
-    endpoint TEXT NOT NULL,
-    model TEXT,
-    status INTEGER NOT NULL,
-    latency_ms INTEGER NOT NULL,
-    prompt_tokens INTEGER,
-    completion_tokens INTEGER,
-    error TEXT,
-    created_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_relay_api_usage_owner_created
-    ON relay_api_usage(owner_id, created_at);
-  CREATE INDEX IF NOT EXISTS idx_relay_api_usage_key
-    ON relay_api_usage(key_id);
-
-  CREATE TABLE IF NOT EXISTS relay_tools (
-    id TEXT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    definition_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_relay_tools_owner
-    ON relay_tools(owner_id, updated_at);
-
-  CREATE TABLE IF NOT EXISTS relay_tool_runs (
-    id TEXT PRIMARY KEY,
-    tool_id TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
-    recipient TEXT NOT NULL,
-    status TEXT NOT NULL,
-    error TEXT,
-    params_json TEXT NOT NULL,
-    steps_json TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_relay_tool_runs_tool
-    ON relay_tool_runs(tool_id, created_at);
-  CREATE INDEX IF NOT EXISTS idx_relay_tool_runs_owner
-    ON relay_tool_runs(owner_id, created_at);
-
-  CREATE TABLE IF NOT EXISTS relay_tool_projects (
-    id TEXT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
-    tool_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    openai_agent_id TEXT NOT NULL,
-    muse_recipients_json TEXT NOT NULL,
-    state_json TEXT NOT NULL DEFAULT '{}',
-    state_revision INTEGER NOT NULL DEFAULT 0,
-    rr_cursors_json TEXT NOT NULL DEFAULT '{"image":0,"video":0,"chat":0}',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_relay_tool_projects_owner_tool
-    ON relay_tool_projects(owner_id, tool_id, updated_at DESC);
-
-  CREATE TABLE IF NOT EXISTS relay_tool_generation_jobs (
-    id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
-    scene_index INTEGER NOT NULL,
-    node_type TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    status TEXT NOT NULL,
-    expected_count INTEGER NOT NULL DEFAULT 1,
-    results_json TEXT NOT NULL DEFAULT '[]',
-    jobs_meta_json TEXT NOT NULL DEFAULT '[]',
-    last_state_revision INTEGER NOT NULL DEFAULT 0,
-    error TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_relay_tool_gen_jobs_proj_status
-    ON relay_tool_generation_jobs(project_id, status, created_at DESC);
-`);
-
-function ensureColumn(table: string, column: string, definitionSql: string): void {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-  if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definitionSql}`);
-  }
-}
-
-ensureColumn("relay_tool_projects", "state_revision", "INTEGER NOT NULL DEFAULT 0");
-ensureColumn(
-  "relay_tool_generation_jobs",
-  "last_state_revision",
-  "INTEGER NOT NULL DEFAULT 0",
-);
+initSchema(db);
 
 /**
  * Marks any leftover queued/running tool runs as failed on startup so
@@ -162,7 +50,7 @@ export function failStaleToolRuns(): number {
 export function failStaleGenerationJobs(): number {
   const res = db
     .prepare(
-      "UPDATE relay_tool_generation_jobs SET status = 'failed', error = 'server_restarted', updated_at = ? WHERE status = 'running'",
+      "UPDATE relay_tool_generation_jobs SET status = 'failed', error = 'server_restarted', updated_at = ? WHERE status IN ('queued', 'running') AND desk_launch_json IS NULL",
     )
     .run(new Date().toISOString());
   return Number(res.changes);
@@ -237,139 +125,6 @@ export function touchKeyLastUsed(keyId: string): void {
     );
   } catch (err) {
     console.error("last_used_at update failed:", err);
-  }
-}
-
-// ---- boot backfill from Supabase --------------------------------------------
-// One snapshot import per boot: existing keys (incl. key_secret) must survive
-// the cutover, and usage history keeps the dashboard windows meaningful.
-// Local last_used_at is intentionally not overwritten. Usage imports the last
-// 90 days (the retention window); ids already present are ignored — usage rows
-// are immutable once written.
-
-interface SupabaseKeyRow {
-  id: string;
-  owner_id: string;
-  name: string;
-  prefix: string;
-  key_hash: string;
-  key_secret: string | null;
-  created_at: string;
-  last_used_at: string | null;
-  revoked_at: string | null;
-  expires_at: string | null;
-}
-
-interface SupabaseUsageRow {
-  id: string;
-  owner_id: string;
-  key_id: string | null;
-  endpoint: string;
-  model: string | null;
-  status: number;
-  latency_ms: number;
-  prompt_tokens: number | null;
-  completion_tokens: number | null;
-  error: string | null;
-  created_at: string;
-}
-
-const upsertKeyStmt = db.prepare(`
-  INSERT INTO relay_api_keys
-    (id, owner_id, name, prefix, key_hash, key_secret, created_at,
-     last_used_at, revoked_at, expires_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  ON CONFLICT(id) DO UPDATE SET
-    owner_id = excluded.owner_id,
-    name = excluded.name,
-    prefix = excluded.prefix,
-    key_hash = excluded.key_hash,
-    key_secret = excluded.key_secret,
-    created_at = excluded.created_at,
-    revoked_at = excluded.revoked_at,
-    expires_at = excluded.expires_at
-`);
-
-const importUsageStmt = db.prepare(`
-  INSERT OR IGNORE INTO relay_api_usage
-    (id, owner_id, key_id, endpoint, model, status, latency_ms,
-     prompt_tokens, completion_tokens, error, created_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-`);
-
-/**
- * Snapshot-imports the frozen Supabase copies of relay_api_keys and
- * relay_api_usage into the local store. Never throws — a failed import logs a
- * warning and the server keeps serving from local data.
- */
-export async function syncFromSupabase(): Promise<void> {
-  try {
-    const keys = await serviceRestAllRows<SupabaseKeyRow>(
-      "relay_api_keys?select=id,owner_id,name,prefix,key_hash,key_secret,created_at,last_used_at,revoked_at,expires_at",
-    );
-    if (keys) {
-      const tx = db.transaction((rows: SupabaseKeyRow[]) => {
-        for (const row of rows) {
-          upsertKeyStmt.run(
-            row.id,
-            row.owner_id,
-            row.name,
-            row.prefix,
-            row.key_hash,
-            row.key_secret,
-            row.created_at,
-            row.last_used_at,
-            row.revoked_at,
-            row.expires_at,
-          );
-        }
-      });
-      tx(keys);
-      console.log(`[db] synced ${keys.length} api keys from Supabase`);
-    } else {
-      console.warn("[db] api key backfill skipped (Supabase lookup failed)");
-    }
-  } catch (err) {
-    console.warn("[db] api key backfill failed:", err);
-  }
-
-  try {
-    const since = new Date(
-      Date.now() - 90 * 86_400_000,
-    ).toISOString();
-    const usage = await serviceRestAllRows<SupabaseUsageRow>(
-      `relay_api_usage?select=id,owner_id,key_id,endpoint,model,status,latency_ms,prompt_tokens,completion_tokens,error,created_at&created_at=gte.${encodeURIComponent(since)}`,
-    );
-    if (usage) {
-      let imported = 0;
-      const tx = db.transaction((rows: SupabaseUsageRow[]) => {
-        for (const row of rows) {
-          imported += Number(
-            importUsageStmt.run(
-              row.id,
-              row.owner_id,
-              row.key_id,
-              row.endpoint,
-              row.model,
-              row.status,
-              row.latency_ms,
-              row.prompt_tokens,
-              row.completion_tokens,
-              row.error,
-              row.created_at,
-            ).changes,
-          );
-        }
-      });
-      tx(usage);
-      console.log(
-        `[db] synced ${imported}/${usage.length} usage rows from Supabase (90d window)`,
-      );
-    } else {
-      console.warn("[db] usage backfill skipped (Supabase lookup failed)");
-    }
-  } catch (err) {
-    console.warn("[db] usage backfill failed:", err);
   }
 }
 
@@ -461,17 +216,42 @@ export function cleanupMuseLocalData(ownerId: string, recipient: string): void {
         upd.run(JSON.stringify(filtered), nowIso, p.id, ownerId);
       }
     }
+    db.prepare(
+      "UPDATE relay_cinema_managers SET controller_recipient = NULL, updated_at = ? WHERE owner_id = ? AND LOWER(controller_recipient) = ?",
+    ).run(nowIso, ownerId, normRec);
+
+    db.prepare(
+      "UPDATE relay_cinema_managers SET secondary_controller_recipient = NULL, updated_at = ? WHERE owner_id = ? AND LOWER(secondary_controller_recipient) = ?",
+    ).run(nowIso, ownerId, normRec);
   });
   tx();
 }
 
 /**
- * Detaches local SQLite tool projects referencing a deleted OpenAI agent id.
+ * Detaches local SQLite tool projects and secondary controllers referencing a deleted OpenAI agent id.
  */
 export function cleanupOpenAIAgentLocalData(ownerId: string, agentId: string): void {
   const normId = agentId.trim().toLowerCase();
   const nowIso = new Date().toISOString();
-  db.prepare(
-    "UPDATE relay_tool_projects SET openai_agent_id = '', updated_at = ? WHERE owner_id = ? AND LOWER(openai_agent_id) = ?",
-  ).run(nowIso, ownerId, normId);
+  db.transaction(() => {
+    db.prepare(
+      "UPDATE relay_tool_projects SET openai_agent_id = '', updated_at = ? WHERE owner_id = ? AND LOWER(openai_agent_id) = ?",
+    ).run(nowIso, ownerId, normId);
+    db.prepare(
+      "UPDATE relay_cinema_managers SET secondary_openai_agent_id = NULL, updated_at = ? WHERE owner_id = ? AND LOWER(secondary_openai_agent_id) = ?",
+    ).run(nowIso, ownerId, normId);
+  })();
+}
+
+/**
+ * Truncates the WAL file and closes the SQLite connection cleanly during
+ * graceful server shutdown.
+ */
+export function closeDb(): void {
+  try {
+    db.pragma("wal_checkpoint(TRUNCATE)");
+  } catch (err) {
+    console.warn("[db] wal_checkpoint on close failed:", err);
+  }
+  db.close();
 }

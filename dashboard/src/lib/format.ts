@@ -7,6 +7,17 @@ const TIME_OPTS: Intl.DateTimeFormatOptions = {
   hour12: false,
 };
 
+const FULL_TIME_OPTS: Intl.DateTimeFormatOptions = {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+  timeZoneName: "short",
+};
+
 function intlLocale(lang: Lang): string {
   return lang === "en" ? "en-US" : "vi-VN";
 }
@@ -30,6 +41,35 @@ export function fmtTime(iso: string, lang: Lang = getStoredLang()): string {
   return sameDay
     ? time
     : `${d.toLocaleDateString(locale, { day: "2-digit", month: "2-digit" })} ${time}`;
+}
+
+/** Full date, time with seconds, and short timezone — used in `.when` hover tooltips. */
+export function fmtFullTime(iso: string, lang: Lang = getStoredLang()): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "";
+  return d.toLocaleString(intlLocale(lang), FULL_TIME_OPTS);
+}
+
+/** Formats Muse verbose block with optional X-Worker-Chat-Id / X-Runner-Id headers and notes. */
+export function formatMuseVerboseNotes(
+  notes?: string | null,
+  workerChatId?: string | null,
+  runnerId?: string | null,
+): string | null {
+  const metaLines: string[] = [];
+  const trimmedChatId = typeof workerChatId === "string" ? workerChatId.trim() : "";
+  const trimmedRunnerId = typeof runnerId === "string" ? runnerId.trim() : "";
+  const trimmedNotes = typeof notes === "string" ? notes.trim() : "";
+
+  if (trimmedChatId) metaLines.push(`X-Worker-Chat-Id: ${trimmedChatId}`);
+  if (trimmedRunnerId) metaLines.push(`X-Runner-Id: ${trimmedRunnerId}`);
+
+  const metaBlock = metaLines.join("\n");
+  if (metaBlock && trimmedNotes) return `${metaBlock}\n\n${trimmedNotes}`;
+  if (metaBlock) return metaBlock;
+  if (trimmedNotes) return trimmedNotes;
+  return null;
 }
 
 /** Wall-clock with seconds, for "last refreshed" indicators. */
@@ -178,19 +218,17 @@ export function initialsOf(name: string): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-/** Extracts Muse owner email from `email_owner` or `/<email>/` dropbox_root. */
+/** Extracts Muse owner email from `email_owner`. */
 export function museEmailOf(
-  muse: Pick<Muse, "email_owner" | "dropbox_root"> | undefined | null,
+  muse: Pick<Muse, "email_owner"> | undefined | null,
+  hidden: boolean,
 ): string | null {
   if (!muse) return null;
   const direct = muse.email_owner?.trim();
-  if (direct) return direct;
-  const root = muse.dropbox_root?.trim();
-  if (root && root.includes("@")) {
-    const stripped = root.replace(/^\/+|\/+$/g, "");
-    if (stripped && !stripped.includes("/")) return stripped;
-  }
-  return null;
+  if (!direct) return null;
+  if (!hidden) return direct;
+  const at = direct.lastIndexOf("@");
+  return at >= 0 ? `****${direct.slice(at)}` : "****";
 }
 
 /** Locale-aware file size formatter (B / KB / MB). */
@@ -219,23 +257,36 @@ export function fmtRelativeAge(
   if (!iso) return translate(lang, "common.none");
   const ts = new Date(iso).getTime();
   if (!Number.isFinite(ts)) return translate(lang, "common.unknown");
-  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
-  if (diffSec < 5) return translate(lang, "fmt.justNow");
+  const seconds = Math.floor(Math.abs(nowMs - ts) / 1000);
+  if (seconds === 0) return translate(lang, "fmt.justNow");
+  const sign = ts > nowMs ? 1 : -1;
   const rtf = RTF_CACHE[lang];
-  if (diffSec < 60) return rtf.format(-diffSec, "second");
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return rtf.format(-diffMin, "minute");
-  const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return rtf.format(-diffHour, "hour");
-  const diffDay = Math.floor(diffHour / 24);
-  return rtf.format(-diffDay, "day");
+  if (seconds < 60) return rtf.format(sign * seconds, "second");
+  if (seconds < 3600) return rtf.format(sign * Math.floor(seconds / 60), "minute");
+  if (seconds < 86400) return rtf.format(sign * Math.floor(seconds / 3600), "hour");
+  return rtf.format(sign * Math.floor(seconds / 86400), "day");
+}
+
+export function fmtChatTime(iso: string, lang: Lang, nowMs: number): string {
+  const sentAt = new Date(iso);
+  const timestamp = sentAt.getTime();
+  if (!Number.isFinite(timestamp)) return translate(lang, "common.unknown");
+  const seconds = Math.max(0, Math.floor((nowMs - timestamp) / 1000));
+  if (seconds < 5) return translate(lang, "fmt.justNow");
+  if (seconds < 60) return RTF_CACHE[lang].format(-seconds, "second");
+  if (seconds < 3600) return RTF_CACHE[lang].format(-Math.floor(seconds / 60), "minute");
+  return sentAt.toLocaleTimeString(intlLocale(lang), TIME_OPTS);
+}
+
+export function fmtTimeWithAge(iso: string, lang: Lang, nowMs: number): string {
+  const time = fmtTime(iso, lang);
+  return Number.isFinite(Date.parse(iso)) ? `${time} · ${fmtRelativeAge(iso, lang, nowMs)}` : time;
 }
 
 export type MuseConnectionState =
   | "not_setup"
   | "reconnecting"
   | "live"
-  | "standby"
   | "offline";
 
 export interface MuseConnectionInfo {
@@ -246,7 +297,7 @@ export interface MuseConnectionInfo {
   label: string;
   detail: string;
   chipClass: "pending" | "idle" | "processing" | "failed";
-  dotClass: "dot-pending" | "dot-live" | "dot-standby" | "dot-error";
+  dotClass: "dot-pending" | "dot-live" | "dot-error";
 }
 
 /** Derives setup, connection, and live heartbeat telemetry for a Muse. */
@@ -255,6 +306,25 @@ export function museConnectionInfo(
   lang: Lang = getStoredLang(),
   nowMs = Date.now(),
 ): MuseConnectionInfo {
+  if (muse.reported_status) {
+    const report = muse.reported_status;
+    const fresh = nowMs - Date.parse(report.at) <= 5 * 60_000;
+    const label = fresh ? report.status : "Error";
+    const normalized = label.toLowerCase();
+    const live = normalized === "live";
+    const error = normalized === "error" || normalized === "offline";
+    return {
+      setupDone: true,
+      connected: live,
+      state: live ? "live" : error ? "offline" : "reconnecting",
+      shortLabel: label,
+      label,
+      detail: fmtRelativeAge(report.at, lang, nowMs),
+      chipClass: live ? "idle" : error ? "failed" : "pending",
+      dotClass: live ? "dot-live" : error ? "dot-error" : "dot-pending",
+    };
+  }
+
   if (!muse.setup_done && !muse.last_claim_at) {
     return {
       setupDone: false,
@@ -292,7 +362,7 @@ export function museConnectionInfo(
 
   const age = Number.isFinite(claimMs) ? Math.max(0, nowMs - claimMs) : Infinity;
 
-  if (age <= 3 * 60_000) {
+  if (age <= 5 * 60_000) {
     return {
       setupDone: true,
       connected: true,
@@ -304,21 +374,6 @@ export function museConnectionInfo(
       }),
       chipClass: "idle",
       dotClass: "dot-live",
-    };
-  }
-
-  if (age <= 15 * 60_000) {
-    return {
-      setupDone: true,
-      connected: true,
-      state: "standby",
-      shortLabel: translate(lang, "conn.standbyShort"),
-      label: translate(lang, "conn.standbyLabel"),
-      detail: translate(lang, "conn.pollDetail", {
-        age: fmtRelativeAge(muse.last_claim_at, lang, nowMs),
-      }),
-      chipClass: "processing",
-      dotClass: "dot-standby",
     };
   }
 

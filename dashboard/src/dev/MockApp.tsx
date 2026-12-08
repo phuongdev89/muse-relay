@@ -7,15 +7,16 @@
 // Control, API Keys, charts, collapsed rail) without logging in.
 //
 // What it does:
-//   1. installMockHarness(): seeds a fake Supabase session into localStorage
-//      (so getOwnerJwt() in lib/api.ts resolves) and intercepts window.fetch
-//      for /api/keys*, /api/usage/* and /api/config with fixture JSON; every
-//      other URL (including Supabase REST calls) gets a 404 JSON.
+//   1. installMockHarness(): sets a mock local owner token and intercepts
+//      window.fetch for /api/* routes with fixture JSON; every unimplemented
+//      route returns a 404 JSON.
 //   2. MockApp(): renders the app shell directly with fixture data —
 //      Sidebar + ConsoleView (Mission Control) + OverviewView — bypassing
 //      App.tsx's login/boot flow entirely.
 import { useEffect, useMemo, useState } from "react";
-import type { ApiKeyRow } from "../lib/api";
+import { useRailPreference } from "../lib/useRailPreference";
+import { PwaInstallPrompt } from "../components/layout/PwaInstallPrompt";
+import { setAuthToken, type ApiKeyRow } from "../lib/api";
 import { MessageBubble } from "../components/chat/MessageBubble";
 import { MenuIcon, StarIcon } from "../components/common/Icons";
 import { Sidebar } from "../components/layout/Sidebar";
@@ -23,11 +24,14 @@ import { ToastHost } from "../components/common/ui";
 import { ConsoleView } from "../components/views/ConsoleView";
 import { ConversationRoom } from "../components/views/ConversationRoom";
 import { MuseRoom } from "../components/views/MuseRoom";
+import { Office3DView } from "../components/office/Office3DView";
 import { OverviewView } from "../components/views/OverviewView";
 import { StudioView } from "../components/views/StudioView";
 import { getConfig } from "../lib/config";
+import { fileName, isGatewayPath } from "../lib/resources";
 import { summarizeMuseFleet } from "../lib/format";
 import { useLang } from "../lib/i18n";
+import { locationToRoom, roomToPath } from "../lib/routes";
 import {
   computeUnreadConvIds,
   getReadCursor,
@@ -36,10 +40,10 @@ import {
 } from "../lib/reads";
 import { newUuid } from "../lib/uuid";
 import type { ActiveRoom, CinemaFlowProjectState, ToolProject } from "../types";
-import { parseConsoleTab, type MigrationPatchRun, type RelayMigration } from "../types";
+import type { MigrationPatchRun, RelayMigration } from "../types";
 import {
   MOCK_OWNER_EMAIL,
-  MOCK_SUPABASE_URL,
+  MOCK_PUBLIC_BASE_URL,
   mockApiKeys,
   mockConversations,
   mockFleetItems,
@@ -107,37 +111,6 @@ function buildMockUsageLogs(days: number): Array<{
     });
   }
   return rows;
-}
-
-/** Seeds the localStorage session key derived from the mock Supabase URL so
- * supabase-js getSession() resolves without any network call. */
-function seedMockSupabaseSession(): void {
-  const hostLabel = MOCK_SUPABASE_URL.replace(/^https?:\/\//, "").split(".")[0];
-  try {
-    localStorage.setItem(
-      `sb-${hostLabel}-auth-token`,
-      JSON.stringify({
-        access_token: "mock-owner-jwt",
-        token_type: "bearer",
-        expires_in: 315360000,
-        expires_at: Math.floor(Date.now() / 1000) + 315360000,
-        refresh_token: "mock-refresh-token",
-        user: {
-          id: "mock-owner-user",
-          aud: "authenticated",
-          role: "authenticated",
-          email: MOCK_OWNER_EMAIL,
-          email_confirmed_at: new Date().toISOString(),
-          app_metadata: { provider: "email", providers: ["email"] },
-          user_metadata: {},
-          identities: [],
-          created_at: new Date().toISOString(),
-        },
-      }),
-    );
-  } catch {
-    // storage unavailable — keys tab will just show its error state
-  }
 }
 
 function makeMockSvgDataUrl(label: string, bg = "#1e293b", accent = "#f59e0b"): string {
@@ -220,7 +193,7 @@ function buildMockCinemaFlowProject(): ToolProject {
           candidates: [],
           selected: {
             id: "qa-s1-start",
-            dropbox_path: "/mock/S01_START.png",
+            file_path: "/mock/S01_START.png",
             muse_name: mockMuses[0].name,
           },
         },
@@ -229,12 +202,12 @@ function buildMockCinemaFlowProject(): ToolProject {
           candidates: [],
           selected: {
             id: "qa-s1-end",
-            dropbox_path: "/mock/S01_END.png",
+            file_path: "/mock/S01_END.png",
             muse_name: mockMuses[1].name,
           },
         },
         video: {
-          dropbox_path: "/mock/S01_VIDEO.mp4",
+          file_path: "/mock/S01_VIDEO.mp4",
           muse_name: mockMuses[1].name,
           lastRenderDuration: 5,
           customVideoPrompt: "Slow motion maple syrup cascade over fluffy pancakes",
@@ -258,7 +231,7 @@ function buildMockCinemaFlowProject(): ToolProject {
           candidates: [],
           selected: {
             id: "qa-s2-start",
-            dropbox_path: "/mock/S02_START.png",
+            file_path: "/mock/S02_START.png",
             muse_name: mockMuses[0].name,
           },
         },
@@ -267,19 +240,19 @@ function buildMockCinemaFlowProject(): ToolProject {
           candidates: [
             {
               id: "qa-s2-c1",
-              dropbox_path: "/mock/S02_CAND_1.png",
+              file_path: "/mock/S02_CAND_1.png",
               muse_name: mockMuses[0].name,
             },
             {
               id: "qa-s2-c2",
-              dropbox_path: "/mock/S02_CAND_2.png",
+              file_path: "/mock/S02_CAND_2.png",
               muse_name: mockMuses[1].name,
             },
           ],
           selected: null,
         },
         video: {
-          dropbox_path: null,
+          file_path: null,
           customVideoPrompt: "Ladle pours smooth batter forming circular discs",
         },
       },
@@ -307,7 +280,7 @@ function buildMockCinemaFlowProject(): ToolProject {
           selected: null,
         },
         video: {
-          dropbox_path: null,
+          file_path: null,
           customVideoPrompt: "Chef flips pancake and plates with berries",
         },
       },
@@ -329,7 +302,20 @@ function buildMockCinemaFlowProject(): ToolProject {
     name: "CinemaFlow QA Demo",
     description: "Mock 3-scene workflow for visual node-height and edge QA",
     openai_agent_id: mockOpenAIAgents[0].id,
+    manager: {
+      enabled: 1,
+      status: "idle",
+      conversation_id: "conv-cf-mock-1",
+      group_id: "grp-cf-mock-1",
+      chat_project_id: "prj-cf-mock-1",
+      controller_recipient: null,
+      secondary_openai_agent_id: null,
+      secondary_controller_recipient: null,
+      active_controller_slot: 1,
+      secondary_turns_remaining: 0,
+    },
     muse_recipients: mockMuses.map((m) => m.recipient),
+    status: "active",
     state,
     topic: state.topicInput,
     scene_count: 3,
@@ -339,9 +325,9 @@ function buildMockCinemaFlowProject(): ToolProject {
   };
 }
 
-/** Installs the fetch intercept covering the v1 gateway surface. */
+/** Installs the fetch intercept covering the local owner + v1 gateway surface. */
 export function installMockHarness(): void {
-  seedMockSupabaseSession();
+  setAuthToken("mock-owner-token");
   let keys: ApiKeyRow[] = [...mockApiKeys];
   let mockMuseRows = [...mockMuses];
   let mockToolProjects: ToolProject[] = [buildMockCinemaFlowProject()];
@@ -406,6 +392,83 @@ export function installMockHarness(): void {
       headers: { "Content-Type": "application/json" },
     });
 
+  const mockGatewayFiles = new Map<
+    string,
+    { blob: Blob; objectUrl: string; name: string; size: number; contentType: string }
+  >();
+
+  const readHeader = (headers: HeadersInit | undefined, key: string): string | null => {
+    if (!headers) return null;
+    const target = key.toLowerCase();
+    if (headers instanceof Headers) return headers.get(key);
+    if (Array.isArray(headers)) {
+      const hit = headers.find(([k]) => k.toLowerCase() === target);
+      return hit ? hit[1] : null;
+    }
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target) return v;
+    }
+    return null;
+  };
+
+  const parseGatewayId = (mediaPath: string): string | null => {
+    if (!isGatewayPath(mediaPath)) return null;
+    const id = mediaPath.trim().slice("gw://".length).split("/").filter(Boolean)[0];
+    return id || null;
+  };
+
+  const handleMockUpload = (initReq: RequestInit | undefined, isFilesEndpoint: boolean) => {
+    const rawHeaderName = readHeader(initReq?.headers, "x-file-name");
+    let decodedHeaderName = "";
+    if (rawHeaderName) {
+      try {
+        decodedHeaderName = decodeURIComponent(rawHeaderName);
+      } catch {
+        decodedHeaderName = rawHeaderName;
+      }
+    }
+    const body = initReq?.body;
+    let blob: Blob | null = null;
+    let fallbackName = "upload.bin";
+    if (body instanceof FormData) {
+      const entry = body.get("file");
+      if (entry instanceof File) {
+        blob = entry;
+        fallbackName = entry.name || fallbackName;
+      }
+    } else if (body instanceof Blob) {
+      blob = body;
+      if (body instanceof File && body.name) fallbackName = body.name;
+    }
+    const rawName = decodedHeaderName || fallbackName;
+    const safeName = rawName.split(/[\\/]/).filter(Boolean).pop() || "upload.bin";
+    const size = blob ? blob.size : 1024;
+    const id = newUuid();
+    const gwPath = `gw://${id}/${safeName}`;
+    if (blob) {
+      mockGatewayFiles.set(id, {
+        blob,
+        objectUrl: URL.createObjectURL(blob),
+        name: safeName,
+        size,
+        contentType: blob.type || "application/octet-stream",
+      });
+    }
+    const contentType = blob?.type || "application/octet-stream";
+    return respond(
+      {
+        id,
+        path: gwPath,
+        file_path: gwPath,
+        url: `/api/files/${id}`,
+        name: safeName,
+        size,
+        mime_type: contentType,
+      },
+      isFilesEndpoint ? 201 : 200,
+    );
+  };
+
   window.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url =
       typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -424,16 +487,67 @@ export function installMockHarness(): void {
 
     if (path === "/api/config") {
       return respond({
-        supabaseUrl: MOCK_SUPABASE_URL,
-        supabasePublishableKey: "mock-anon-key",
+        publicBaseUrl: MOCK_PUBLIC_BASE_URL,
         ownerDisplayName: "QA Owner",
-        dropboxConfigured: true,
+        fileStorage: "gateway",
         patchPublicKey: "bW9jay1lZDI1NTE5LXB1YmtleS0zMmJ5dGVzMDAwMDAwMDA=",
+        authConfigured: true,
       });
     }
 
+    if (path === "/api/auth/me" && method === "GET") {
+      return respond({
+        user: {
+          id: "mock-owner-user",
+          email: MOCK_OWNER_EMAIL,
+          displayName: "QA Owner",
+          role: "admin",
+          workspaceOwnerId: "qa-owner",
+        },
+      });
+    }
+
+    if (path === "/api/auth/login" && method === "POST") {
+      return respond({
+        token: "mock-owner-token",
+        user: {
+          id: "mock-owner-user",
+          email: MOCK_OWNER_EMAIL,
+          displayName: "QA Owner",
+          role: "admin",
+          workspaceOwnerId: "qa-owner",
+        },
+      });
+    }
+
+    if (path === "/api/auth/logout" && method === "POST") {
+      return respond({ ok: true });
+    }
+
+    if (path === "/api/desk/credentials") {
+      if (method === "GET") {
+        return respond({ credentials: keys.filter((key) => key.kind === "desk").map(({ key, ...row }) => ({ ...row, token: key })) });
+      }
+      if (method === "POST") {
+        const { name } = JSON.parse(String(init?.body ?? "{}"));
+        const created: ApiKeyRow = {
+          id: newUuid(),
+          kind: "desk",
+          name,
+          prefix: "sk-desk-",
+          key: `sk-desk-${mockHex(21)}A`,
+          created_at: new Date().toISOString(),
+          last_used_at: null,
+          revoked_at: null,
+          expires_at: null,
+        };
+        keys = [created, ...keys];
+        return respond({ ...created, token: created.key }, 201);
+      }
+    }
+
     if (path === "/api/keys") {
-      if (method === "GET") return respond({ keys });
+      if (method === "GET") return respond({ keys: keys.filter((key) => key.kind !== "desk") });
       if (method === "POST") {
         let name = "Mock key";
         let expiresAt: string | null = null;
@@ -465,7 +579,7 @@ export function installMockHarness(): void {
       }
     }
 
-    const revokeMatch = path.match(/^\/api\/keys\/([^/]+)\/revoke$/);
+    const revokeMatch = path.match(/^\/api\/(?:keys|desk\/credentials)\/([^/]+)\/revoke$/);
     if (revokeMatch && method === "POST") {
       keys = keys.map((k) =>
         k.id === revokeMatch[1] ? { ...k, revoked_at: new Date().toISOString() } : k,
@@ -473,7 +587,7 @@ export function installMockHarness(): void {
       return respond({ ok: true });
     }
 
-    const deleteMatch = path.match(/^\/api\/keys\/([^/]+)$/);
+    const deleteMatch = path.match(/^\/api\/(?:keys|desk\/credentials)\/([^/]+)$/);
     if (deleteMatch && method === "DELETE") {
       keys = keys.filter((k) => k.id !== deleteMatch[1]);
       return respond({ ok: true });
@@ -600,16 +714,76 @@ export function installMockHarness(): void {
       return respond({ queued: 1, errors: [] });
     }
 
-    // ---- Mock Dropbox thumb & temp-link (inline SVG data URLs for QA) -------
-    if (path === "/api/dropbox/thumb" && method === "POST") {
-      let mediaPath = "/mock/image.png";
+    // ---- Mock Gateway file endpoints (inline SVG / Blob for QA) ---
+    if (path === "/api/files/upload" && method === "POST") {
+      return handleMockUpload(init, true);
+    }
+
+    if (path === "/api/resources/upload" && method === "POST") {
+      return handleMockUpload(init, false);
+    }
+
+    if (path === "/api/resources/distribute" && method === "POST") {
+      let sourcePaths: string[] = [];
+      let targetRecipients: string[] = [];
       try {
-        const body = JSON.parse(String(init?.body ?? "{}")) as { path?: unknown };
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          source_paths?: unknown;
+          target_recipients?: unknown;
+        };
+        if (Array.isArray(body.source_paths)) {
+          sourcePaths = body.source_paths.filter((p): p is string => typeof p === "string");
+        }
+        if (Array.isArray(body.target_recipients)) {
+          targetRecipients = body.target_recipients.filter((r): r is string => typeof r === "string");
+        }
+      } catch {
+        // default empty
+      }
+      const pathsByRecipient: Record<string, string[]> = {};
+      for (const r of targetRecipients) {
+        pathsByRecipient[r] = [...sourcePaths];
+      }
+      return respond({ paths_by_recipient: pathsByRecipient });
+    }
+
+    const mockFileGetMatch = path.match(/^\/api\/files\/([^/]+)$/);
+    if (mockFileGetMatch && method === "GET") {
+      const fileId = decodeURIComponent(mockFileGetMatch[1]);
+      const stored = mockGatewayFiles.get(fileId);
+      if (stored) {
+        return new Response(stored.blob, {
+          status: 200,
+          headers: { "Content-Type": stored.contentType },
+        });
+      }
+      const svgUrl = makeMockSvgDataUrl(fileId.slice(0, 12) || "FILE", "#0f172a", "#38bdf8");
+      const svgText = decodeURIComponent(svgUrl.replace(/^data:image\/svg\+xml;utf8,/, ""));
+      return new Response(new Blob([svgText], { type: "image/svg+xml" }), {
+        status: 200,
+        headers: { "Content-Type": "image/svg+xml" },
+      });
+    }
+
+    if (path === "/api/resources/thumb" && method === "POST") {
+      let mediaPath = "/mock/image.png";
+      let variant: "card" | "preview" = "card";
+      try {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { path?: unknown; variant?: unknown };
         if (typeof body.path === "string" && body.path) mediaPath = body.path;
+        if (body.variant === "preview") variant = "preview";
       } catch {
         // default path
       }
-      const label = mediaPath.split("/").pop()?.replace(/\.[^.]+$/, "") || "MOCK";
+      const gwId = parseGatewayId(mediaPath);
+      const stored = gwId ? mockGatewayFiles.get(gwId) : undefined;
+      if (stored && stored.blob.type.startsWith("image/")) {
+        return new Response(stored.blob, {
+          status: 200,
+          headers: { "Content-Type": stored.blob.type },
+        });
+      }
+      const label = fileName(mediaPath).replace(/\.[^.]+$/, "") || (variant === "preview" ? "PREVIEW" : "MOCK");
       const svgUrl = makeMockSvgDataUrl(label);
       const svgText = decodeURIComponent(svgUrl.replace(/^data:image\/svg\+xml;utf8,/, ""));
       return new Response(new Blob([svgText], { type: "image/svg+xml" }), {
@@ -618,7 +792,7 @@ export function installMockHarness(): void {
       });
     }
 
-    if (path === "/api/dropbox/temp-link" && method === "POST") {
+    if (path === "/api/resources/temp-link" && method === "POST") {
       let mediaPath = "/mock/image.png";
       try {
         const body = JSON.parse(String(init?.body ?? "{}")) as { path?: unknown };
@@ -626,7 +800,17 @@ export function installMockHarness(): void {
       } catch {
         // default path
       }
-      const name = mediaPath.split("/").pop() || "mock.png";
+      const gwId = parseGatewayId(mediaPath);
+      const stored = gwId ? mockGatewayFiles.get(gwId) : undefined;
+      if (stored) {
+        return respond({
+          link: stored.objectUrl,
+          name: stored.name,
+          size: stored.size,
+          path: mediaPath,
+        });
+      }
+      const name = fileName(mediaPath) || "mock.png";
       const label = name.replace(/\.[^.]+$/, "");
       return respond({
         link: makeMockSvgDataUrl(label, "#0f172a", "#38bdf8"),
@@ -645,6 +829,12 @@ export function installMockHarness(): void {
         } catch {
           // ignore
         }
+        const prodSettings =
+          body.production_settings &&
+          typeof body.production_settings === "object" &&
+          !Array.isArray(body.production_settings)
+            ? (body.production_settings as Record<string, unknown>)
+            : null;
         const created: ToolProject = {
           id: `cf-${mockHex(4)}`,
           tool_id: typeof body.tool_id === "string" ? body.tool_id : "cinemaflow",
@@ -654,10 +844,30 @@ export function installMockHarness(): void {
             typeof body.openai_agent_id === "string"
               ? body.openai_agent_id
               : mockOpenAIAgents[0].id,
+          manager: {
+            enabled: body.llm_managed ? 1 : 0,
+            status: "idle",
+            conversation_id: `conv-${mockHex(4)}`,
+            group_id: `grp-${mockHex(4)}`,
+            chat_project_id: `prj-${mockHex(4)}`,
+            controller_recipient:
+              typeof body.controller_recipient === "string" ? body.controller_recipient : null,
+            secondary_openai_agent_id:
+              typeof body.secondary_openai_agent_id === "string"
+                ? body.secondary_openai_agent_id
+                : null,
+            secondary_controller_recipient:
+              typeof body.secondary_controller_recipient === "string"
+                ? body.secondary_controller_recipient
+                : null,
+            active_controller_slot: 1,
+            secondary_turns_remaining: 0,
+          },
           muse_recipients: Array.isArray(body.muse_recipients)
             ? (body.muse_recipients as string[])
             : mockMuses.map((m) => m.recipient),
-          state: null,
+          status: body.status === "done" ? "done" : "active",
+          state: prodSettings,
           state_revision: 0,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
@@ -683,18 +893,80 @@ export function installMockHarness(): void {
         } catch {
           // ignore
         }
-        mockToolProjects = mockToolProjects.map((p) =>
-          p.id === projId
-            ? {
-                ...p,
-                ...(body.state !== undefined
-                  ? { state: body.state as ToolProject["state"] }
-                  : {}),
-                state_revision: (p.state_revision ?? 0) + 1,
-                updated_at: new Date().toISOString(),
-              }
-            : p,
-        );
+        mockToolProjects = mockToolProjects.map((p) => {
+          if (p.id !== projId) return p;
+          const prodSettings =
+            body.production_settings &&
+            typeof body.production_settings === "object" &&
+            !Array.isArray(body.production_settings)
+              ? (body.production_settings as Record<string, unknown>)
+              : null;
+          const baseState =
+            body.state !== undefined
+              ? (body.state as Record<string, unknown> | null)
+              : (p.state as Record<string, unknown> | null);
+          const nextState = prodSettings
+            ? { ...(baseState ?? {}), ...prodSettings }
+            : baseState;
+          const hasManagerPatch =
+            body.llm_managed !== undefined ||
+            body.controller_recipient !== undefined ||
+            body.secondary_openai_agent_id !== undefined ||
+            body.secondary_controller_recipient !== undefined;
+          return {
+            ...p,
+            ...(typeof body.name === "string" ? { name: body.name } : {}),
+            ...(typeof body.description === "string" ? { description: body.description } : {}),
+            ...(typeof body.openai_agent_id === "string"
+              ? { openai_agent_id: body.openai_agent_id }
+              : {}),
+            ...(Array.isArray(body.muse_recipients)
+              ? { muse_recipients: body.muse_recipients as string[] }
+              : {}),
+            ...(body.status === "active" || body.status === "done"
+              ? { status: body.status }
+              : {}),
+            ...(body.state !== undefined || prodSettings ? { state: nextState } : {}),
+            ...(hasManagerPatch
+              ? {
+                  manager: {
+                    enabled:
+                      body.llm_managed !== undefined
+                        ? body.llm_managed
+                          ? 1
+                          : 0
+                        : (p.manager?.enabled ?? 0),
+                    status: p.manager?.status ?? "idle",
+                    conversation_id: p.manager?.conversation_id ?? `conv-${mockHex(4)}`,
+                    group_id: p.manager?.group_id ?? `grp-${mockHex(4)}`,
+                    chat_project_id: p.manager?.chat_project_id ?? `prj-${mockHex(4)}`,
+                    controller_recipient:
+                      body.controller_recipient !== undefined
+                        ? typeof body.controller_recipient === "string"
+                          ? body.controller_recipient
+                          : null
+                        : (p.manager?.controller_recipient ?? null),
+                    secondary_openai_agent_id:
+                      body.secondary_openai_agent_id !== undefined
+                        ? typeof body.secondary_openai_agent_id === "string"
+                          ? body.secondary_openai_agent_id
+                          : null
+                        : (p.manager?.secondary_openai_agent_id ?? null),
+                    secondary_controller_recipient:
+                      body.secondary_controller_recipient !== undefined
+                        ? typeof body.secondary_controller_recipient === "string"
+                          ? body.secondary_controller_recipient
+                          : null
+                        : (p.manager?.secondary_controller_recipient ?? null),
+                    active_controller_slot: p.manager?.active_controller_slot ?? 1,
+                    secondary_turns_remaining: p.manager?.secondary_turns_remaining ?? 0,
+                  },
+                }
+              : {}),
+            state_revision: (p.state_revision ?? 0) + 1,
+            updated_at: new Date().toISOString(),
+          };
+        });
         const updated = mockToolProjects.find((p) => p.id === projId);
         return updated ? respond({ project: updated }) : respond({ error: "not_found" }, 404);
       }
@@ -702,6 +974,124 @@ export function installMockHarness(): void {
         mockToolProjects = mockToolProjects.filter((p) => p.id !== projId);
         return respond({ ok: true });
       }
+    }
+
+    const toolManagerMatch = path.match(/^\/api\/tools\/projects\/([^/]+)\/manager$/);
+    if (toolManagerMatch && method === "POST") {
+      const projId = decodeURIComponent(toolManagerMatch[1]);
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      } catch {
+        // ignore
+      }
+      const found = mockToolProjects.find((p) => p.id === projId);
+      if (!found) return respond({ error: "not_found" }, 404);
+      const action = body.action === "stop" ? "stop" : "start";
+      const nextManager = {
+        enabled: found.manager?.enabled ?? 1,
+        status: action === "start" ? "running" : "paused",
+        conversation_id: found.manager?.conversation_id ?? `conv-${mockHex(4)}`,
+        group_id: found.manager?.group_id ?? `grp-${mockHex(4)}`,
+        chat_project_id: found.manager?.chat_project_id ?? `prj-${mockHex(4)}`,
+        controller_recipient:
+          body.controller_recipient !== undefined
+            ? typeof body.controller_recipient === "string"
+              ? body.controller_recipient
+              : null
+            : (found.manager?.controller_recipient ?? null),
+        secondary_openai_agent_id:
+          body.secondary_openai_agent_id !== undefined
+            ? typeof body.secondary_openai_agent_id === "string"
+              ? body.secondary_openai_agent_id
+              : null
+            : (found.manager?.secondary_openai_agent_id ?? null),
+        secondary_controller_recipient:
+          body.secondary_controller_recipient !== undefined
+            ? typeof body.secondary_controller_recipient === "string"
+              ? body.secondary_controller_recipient
+              : null
+            : (found.manager?.secondary_controller_recipient ?? null),
+        active_controller_slot: (found.manager?.active_controller_slot ?? 1) as 1 | 2,
+        secondary_turns_remaining: found.manager?.secondary_turns_remaining ?? 0,
+      };
+      mockToolProjects = mockToolProjects.map((p) =>
+        p.id === projId ? { ...p, manager: nextManager, updated_at: new Date().toISOString() } : p,
+      );
+      return respond({ manager: nextManager });
+    }
+
+    const toolNodeGenLlmMatch = path.match(
+      /^\/api\/tools\/projects\/([^/]+)\/nodes\/generate-llm-image$/,
+    );
+    if (toolNodeGenLlmMatch && method === "POST") {
+      const projId = decodeURIComponent(toolNodeGenLlmMatch[1]);
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      } catch {
+        // ignore
+      }
+      const found = mockToolProjects.find((p) => p.id === projId);
+      if (!found) return respond({ error: "not_found" }, 404);
+      const nodeKey = typeof body.node_key === "string" ? body.node_key : "";
+      const agentId = typeof body.agent_id === "string" ? body.agent_id : "";
+      const agent = mockOpenAIAgents.find((a) => a.id === agentId);
+      const gwId = `mock-llm-${mockHex(4)}`;
+      const candidate = {
+        id: `llm-${mockHex(4)}`,
+        file_path: `gw://${gwId}/${nodeKey || "node"}.png`,
+        muse_recipient: agentId || undefined,
+        muse_name: agent?.name ?? "LLM Image",
+        created_at: new Date().toISOString(),
+      };
+      const match = /^(asset|start|end)_(\d+)$/.exec(nodeKey);
+      const rawState = (found.state && typeof found.state === "object"
+        ? { ...(found.state as Record<string, unknown>) }
+        : {}) as Record<string, unknown>;
+      let candidates: unknown[] = [candidate];
+      if (match) {
+        const kind = match[1];
+        const index = Number(match[2]);
+        if (kind === "asset" && Array.isArray(rawState.assets)) {
+          const nextAssets = rawState.assets.map((asset, idx) => {
+            if (idx !== index || !asset || typeof asset !== "object") return asset;
+            const a = asset as Record<string, unknown>;
+            const prevCands = Array.isArray(a.candidates) ? a.candidates : [];
+            candidates = [...prevCands, candidate];
+            return { ...a, candidates };
+          });
+          rawState.assets = nextAssets;
+        } else if ((kind === "start" || kind === "end") && Array.isArray(rawState.scenes)) {
+          const frameKey = kind === "start" ? "startFrame" : "endFrame";
+          const nextScenes = rawState.scenes.map((scene, idx) => {
+            if (idx !== index || !scene || typeof scene !== "object") return scene;
+            const sc = scene as Record<string, unknown>;
+            const frame =
+              sc[frameKey] && typeof sc[frameKey] === "object"
+                ? (sc[frameKey] as Record<string, unknown>)
+                : {};
+            const prevCands = Array.isArray(frame.candidates) ? frame.candidates : [];
+            candidates = [...prevCands, candidate];
+            return { ...sc, [frameKey]: { ...frame, candidates } };
+          });
+          rawState.scenes = nextScenes;
+        }
+      }
+      const nextRevision = (found.state_revision ?? 0) + 1;
+      const nextUpdatedAt = new Date().toISOString();
+      mockToolProjects = mockToolProjects.map((p) =>
+        p.id === projId
+          ? { ...p, state: rawState, state_revision: nextRevision, updated_at: nextUpdatedAt }
+          : p,
+      );
+      return respond({
+        ok: true,
+        candidate,
+        candidates,
+        state_revision: nextRevision,
+        updated_at: nextUpdatedAt,
+      });
     }
 
     const toolJobsMatch = path.match(/^\/api\/tools\/projects\/([^/]+)\/jobs$/);
@@ -748,8 +1138,8 @@ export function installMockHarness(): void {
       return respond({ logs: filtered.slice(offset, offset + limit), total: filtered.length });
     }
 
-    // ---- QA Enter-repro: the submit_message edge (direct + group fan-out) ----
-    if (path === "/functions/v1/submit_message" && method === "POST") {
+    // ---- QA Enter-repro: /api/messages/submit (direct + group fan-out) ------
+    if (path === "/api/messages/submit" && method === "POST") {
       let body: Record<string, unknown> = {};
       try {
         body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
@@ -766,75 +1156,168 @@ export function installMockHarness(): void {
         prompt: params.prompt ?? "",
         owner_name: body.owner_name ?? null,
       });
-      if (body.group_id) return respond({ ok: true });
+      if (body.group_id) {
+        return respond({
+          group_id: body.group_id,
+          message_ids: [],
+          status: "pending",
+          expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+        });
+      }
       return respond({
         message_id: `mock-${mockHex(12)}`,
+        status: "pending",
         expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
       });
     }
 
-    // GoTrue /user — requireUserId() needs it before any owner-scoped insert
-    if (path === "/auth/v1/user" && method === "GET") {
+    if (path === "/api/muses" && method === "GET") {
+      return respond({ data: mockMuseRows });
+    }
+    if (path === "/api/openai-agents" && method === "GET") {
+      return respond({ data: mockOpenAIAgents });
+    }
+    if (path === "/api/projects" && method === "GET") {
+      return respond({ data: mockProjects });
+    }
+    if (path === "/api/project-agents" && method === "GET") {
+      return respond({ data: mockProjectAgents });
+    }
+    if (path === "/api/conversations" && method === "GET") {
+      return respond({ data: mockConversations });
+    }
+    if (path === "/api/fleet/activity" && method === "GET") {
+      return respond({ items: mockFleetItems });
+    }
+    if (path === "/api/fleet/usage-reports" && method === "GET") {
+      return respond({ rows: [] });
+    }
+    if (path === "/api/fleet/command-states" && method === "GET") {
+      return respond({ rows: [] });
+    }
+    if (path === "/api/office/fleet" && method === "GET") {
       return respond({
-        id: "mock-owner-user",
-        aud: "authenticated",
-        role: "authenticated",
-        email: MOCK_OWNER_EMAIL,
-        email_confirmed_at: new Date().toISOString(),
-        app_metadata: { provider: "email", providers: ["email"] },
-        user_metadata: {},
-        identities: [],
-        created_at: new Date().toISOString(),
+        room: {
+          project_id: "fleet",
+          room_title: "Agent Office 3D",
+          conversation_id: null,
+          briefing_active: false,
+          sound_enabled: true,
+          approved_docs_count: 0,
+          zones: [],
+          updated_at: new Date().toISOString(),
+        },
+        director: null,
+        members: mockMuseRows.map((m, idx) => ({
+          id: `mock-member-${m.recipient}`,
+          project_id: "fleet",
+          member_kind: "muse",
+          member_ref: m.recipient,
+          display_name: m.name,
+          login_handle: m.recipient,
+          role_label: "Muse",
+          zone_id: "default",
+          avatar_color: idx % 2 === 0 ? "#38bdf8" : "#f59e0b",
+          desk_slot: idx,
+          bunk_slot: idx,
+          mood_state: "neutral",
+          mood_until: null,
+          is_active: true,
+          created_at: m.created_at,
+          live_status: idx === 0 ? "working" : "idle_awake",
+          activity_state: idx === 0 ? "working" : "idle",
+          active_jobs_count: idx === 0 ? 3 : 0,
+          bubble_text: idx === 0 ? "Đang xử lý 3 hồ sơ cùng lúc" : null,
+          bubble_kind: idx === 0 ? "work" : null,
+          muse_online: true,
+          setup_done: m.setup_done,
+          last_claim_at: m.last_claim_at,
+        })),
+        tasks: [],
+        pendingApprovals: [],
+        approvedDocsCount: 0,
+        projects: mockToolProjects
+          .filter((p) => p.status !== "done")
+          .map((p) => ({ id: p.id, name: p.name })),
+        guests: Array.from(
+          new Map(
+            mockConversations
+              .filter((c) => c.group_id || c.mode === "muse_group")
+              .map((c) => [
+                c.group_id ?? c.id,
+                {
+                  id: c.group_id ?? c.id,
+                  name: c.title,
+                  project_id: c.project_id ?? null,
+                },
+              ]),
+          ).values(),
+        ),
+        recentApprovals: [],
       });
     }
 
-    // PostgREST surface: reads return empty threads (clean rooms), inserts on
-    // relay_openai_messages echo a saved row so mixed sends land visibly.
-    const restMatch = path.match(/^\/rest\/v1\/([A-Za-z_]+)$/);
-    if (restMatch) {
-      const table = restMatch[1];
-      if (method === "POST" && table === "relay_openai_messages") {
+    if (/^\/api\/muses\/[^/]+\/thread$/.test(path) && method === "GET") {
+      return respond({ items: [] });
+    }
+
+    if (/^\/api\/groups\/[^/]+\/thread$/.test(path) && method === "GET") {
+      return respond({
+        posts: [],
+        members: mockMuseRows.map((m) => ({ muse_recipient: m.recipient, name: m.name })),
+        rules: null,
+        messages: [],
+        results: [],
+        muses: mockMuseRows.map((m) => ({ recipient: m.recipient, name: m.name })),
+      });
+    }
+
+    const oaiMsgsMatch = path.match(/^\/api\/conversations\/([^/]+)\/openai-messages$/);
+    if (oaiMsgsMatch) {
+      const convId = decodeURIComponent(oaiMsgsMatch[1]);
+      if (method === "GET") {
+        return respond({ data: [] });
+      }
+      if (method === "POST") {
         let body: Record<string, unknown> = {};
         try {
           body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         } catch {
           // fall through with empty body
         }
-        const single = Array.isArray(body) ? (body[0] ?? {}) : body;
         const row: Record<string, unknown> = {
           id: `mock-oai-${mockHex(10)}`,
-          conversation_id: String(single.conversation_id ?? "conv-3"),
-          role: single.role === "agent" ? "agent" : "owner",
-          agent_ref: single.agent_ref ?? null,
-          agent_name: String(single.agent_name ?? ""),
-          content: String(single.content ?? ""),
-          dropbox_paths: [],
-          reply_to: single.reply_to ?? null,
-          status: single.status === "failed" ? "failed" : "done",
-          error: single.error ?? null,
+          conversation_id: convId,
+          role: body.role === "agent" ? "agent" : "owner",
+          agent_ref: body.agent_ref ?? null,
+          agent_name: String(body.agent_name ?? ""),
+          content: String(body.content ?? ""),
+          file_paths: Array.isArray(body.file_paths) ? body.file_paths : [],
+          reply_to: body.reply_to ?? null,
+          status: body.status === "failed" ? "failed" : "done",
+          error: body.error ?? null,
           turn: null,
           claimed_at: null,
           created_at: new Date().toISOString(),
         };
-        return respond([row], 201);
-      }
-      if (method === "GET") {
-        if (table === "relay_group_members") {
-          return respond(
-            mockMuses.map((m) => ({ muse_recipient: m.recipient, name: m.name })),
-          );
-        }
-        if (table === "relay_groups") return respond([{ rules: null }]);
-        if (table === "relay_muses") {
-          return respond(mockMuses.map((m) => ({ recipient: m.recipient, name: m.name })));
-        }
-        // threads / posts / results / messages / agents / projects … → empty set
-        return respond([]);
+        return respond({ data: row }, 201);
       }
     }
 
-    // supabase REST writes (other tables), dropbox proxy, unknown routes —
-    // every one misses on purpose
+    if (/^\/api\/openai-messages\/[^/]+$/.test(path) && method === "PATCH") {
+      return respond({ ok: true });
+    }
+    if (/^\/api\/openai-messages\/[^/]+\/claim$/.test(path) && method === "POST") {
+      return respond({ claimed: true });
+    }
+    if (/^\/api\/groups\/[^/]+\/rules$/.test(path) && method === "PATCH") {
+      return respond({ ok: true });
+    }
+    if (/^\/api\/conversations\/[^/]+\/system-prompt$/.test(path) && method === "PATCH") {
+      return respond({ ok: true });
+    }
+
+    // unknown routes miss on purpose
     return respond({ error: "mock-harness: route not implemented" }, 404);
   }) as typeof window.fetch;
 }
@@ -845,6 +1328,7 @@ export function installMockHarness(): void {
  * intercepted by installMockHarness and logged to window.__sendLog. */
 function MockRoom({ spec }: { spec: string }) {
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const usageReports = useMemo(() => new Map(mockUsageReports), []);
   const conversation = mockConversations.find((c) => c.id === spec) ?? null;
   const muse =
     spec.startsWith("muse:")
@@ -872,7 +1356,9 @@ function MockRoom({ spec }: { spec: string }) {
     return (
       <main className="main">
         <MuseRoom
+          canManage
           muse={muse}
+          usageReports={usageReports}
           inspectorOpen={inspectorOpen}
           onToggleInspector={() => setInspectorOpen((cur) => !cur)}
           onOpenAction={() => undefined}
@@ -915,7 +1401,7 @@ function MockBubbles() {
           who="Nyx"
           timeLabel="10:26"
           state="done"
-          notes="queue wait 41s · render 2 clips @1080x1920 · s3→dropbox bridge ok"
+          notes="queue wait 41s · render 2 clips @1080x1920 · gateway files ok"
         >
           <p>Xong rồi nhé — 2 clip đã nằm trong thư mục /nyx/videos/intro/, mỗi clip 8s 1080x1920.</p>
         </MessageBubble>
@@ -936,24 +1422,6 @@ function MockBubbles() {
   );
 }
 
-function parseMockRoomFromHash(hash: string): ActiveRoom {
-  const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-  if (parts[0] === "agents") return { kind: "agents", tab: parseConsoleTab(parts[1]) };
-  if (parts[0] === "studio") {
-    const toolId = parts[1] || "cinemaflow";
-    let projectId: string | undefined;
-    if (parts[2]) {
-      try {
-        projectId = decodeURIComponent(parts[2]);
-      } catch {
-        projectId = parts[2];
-      }
-    }
-    return projectId ? { kind: "studio", toolId, projectId } : { kind: "studio", toolId };
-  }
-  return { kind: "overview" };
-}
-
 /** Minimal app shell with fixture data — Sidebar + Mission Control + Overview. */
 export function MockApp() {
   // Bubbles fixture view (?mock=1&bubbles=1): Verbose-toggle i18n evidence.
@@ -969,42 +1437,23 @@ export function MockApp() {
     [],
   );
   const [active, setActive] = useState<ActiveRoom>(() =>
-    // Mirror App.tsx hash routing so QA can verify #/agents/<tab> and #/studio/<toolId>/<projectId> deep links.
-    parseMockRoomFromHash(window.location.hash),
+    // Mirror App.tsx path routing so QA can verify /agents/<tab>, /office, and /studio/<toolId>/<projectId> deep links.
+    locationToRoom(window.location),
   );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const { t } = useLang();
   const [inspectorOpen, setInspectorOpen] = useState(true);
   // Same mr_rail_collapsed persistence contract as App.tsx so QA can verify
   // the collapsed-rail reload behaviour too.
-  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("mr_rail_collapsed") === "1";
-    } catch {
-      return false;
-    }
-  });
+  const [railCollapsed, toggleRailCollapse] = useRailPreference();
 
-  const toggleRailCollapse = () =>
-    setRailCollapsed((cur) => {
-      const next = !cur;
-      try {
-        localStorage.setItem("mr_rail_collapsed", next ? "1" : "0");
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-
-  // Mirror App.tsx back/forward handling so QA can drive the room via hash.
+  // Mirror App.tsx back/forward handling so QA can drive the room via History API.
   useEffect(() => {
     const apply = () => {
-      setActive(parseMockRoomFromHash(window.location.hash));
+      setActive(locationToRoom(window.location));
     };
-    window.addEventListener("hashchange", apply);
     window.addEventListener("popstate", apply);
     return () => {
-      window.removeEventListener("hashchange", apply);
       window.removeEventListener("popstate", apply);
     };
   }, []);
@@ -1034,46 +1483,46 @@ export function MockApp() {
   if (showBubbles) return <MockBubbles />;
   if (roomSpec) return <MockRoom spec={roomSpec} />;
 
-  // QA shell exposes overview, admin surfaces, and Tool Studio (#/studio/cinemaflow/<projectId>).
+  // QA shell exposes overview, office, admin surfaces, and Tool Studio (/studio/cinemaflow/<projectId>).
   const room: ActiveRoom =
     active?.kind === "agents"
       ? { kind: "agents", tab: active.tab }
-      : active?.kind === "studio"
-        ? {
-            kind: "studio",
-            toolId: active.toolId,
-            ...(active.projectId ? { projectId: active.projectId } : {}),
-          }
-        : { kind: "overview" };
+      : active?.kind === "office"
+        ? { kind: "office" }
+        : active?.kind === "studio"
+          ? {
+              kind: "studio",
+              toolId: active.toolId,
+              ...(active.projectId ? { projectId: active.projectId } : {}),
+            }
+          : { kind: "overview" };
   const switchRoom = (next: ActiveRoom, opts?: { replace?: boolean }) => {
-    if (next && next.kind === "agents") {
-      setActive({ kind: "agents", tab: next.tab });
-      const hash = next.tab === "dashboard" ? "#/agents" : `#/agents/${next.tab}`;
-      if (window.location.hash !== hash) {
-        if (opts?.replace) history.replaceState(null, "", hash);
-        else history.pushState(null, "", hash);
-      }
-    } else if (next && next.kind === "studio") {
-      setActive({
-        kind: "studio",
-        toolId: next.toolId,
-        ...(next.projectId ? { projectId: next.projectId } : {}),
-      });
-      const hash = next.projectId
-        ? `#/studio/${next.toolId}/${encodeURIComponent(next.projectId)}`
-        : `#/studio/${next.toolId}`;
-      if (window.location.hash !== hash) {
-        if (opts?.replace) history.replaceState(null, "", hash);
-        else history.pushState(null, "", hash);
-      }
-    } else {
-      setActive({ kind: "overview" });
+    const normalized: ActiveRoom =
+      next?.kind === "agents"
+        ? { kind: "agents", tab: next.tab }
+        : next?.kind === "office"
+          ? { kind: "office" }
+          : next?.kind === "studio"
+            ? {
+                kind: "studio",
+                toolId: next.toolId,
+                ...(next.projectId ? { projectId: next.projectId } : {}),
+              }
+            : { kind: "overview" };
+    setActive(normalized);
+    const targetPath = roomToPath(normalized);
+    const targetUrl = `${targetPath}${window.location.search}`;
+    if (window.location.pathname !== targetPath || Boolean(window.location.hash)) {
+      if (opts?.replace) history.replaceState(null, "", targetUrl);
+      else history.pushState(null, "", targetUrl);
     }
   };
 
   return (
     <div id="app-view" className={`fade${railCollapsed ? " rail-collapsed" : ""}`}>
+      <PwaInstallPrompt />
       <Sidebar
+        isAdmin
         muses={mockMuses}
         projects={mockProjects}
         projectAgents={mockProjectAgents}
@@ -1082,7 +1531,6 @@ export function MockApp() {
         fleetSummary={fleetSummary}
         usageReports={usageReports}
         active={room}
-        ownerEmail={MOCK_OWNER_EMAIL}
         mobileOpen={mobileNavOpen}
         collapsed={railCollapsed}
         onToggleCollapse={toggleRailCollapse}
@@ -1111,7 +1559,13 @@ export function MockApp() {
           </div>
         </header>
         <main className="main">
-          {room.kind === "studio" ? (
+          {room.kind === "office" ? (
+            <Office3DView
+              muses={mockMuses}
+              usageReports={usageReports}
+              onOpenMuse={() => switchRoom({ kind: "overview" })}
+            />
+          ) : room.kind === "studio" ? (
             <StudioView
               toolId={room.toolId}
               projectId={room.projectId ?? null}
@@ -1134,6 +1588,7 @@ export function MockApp() {
           ) : room.kind === "agents" ? (
             <ConsoleView
               tab={room.tab}
+              currentUser={{ id: "mock-owner-user", email: MOCK_OWNER_EMAIL, displayName: "QA Owner", role: "admin", workspaceOwnerId: "mock-owner-user" }}
               muses={mockMuses}
               openaiAgents={mockOpenAIAgents}
               projectAgents={mockProjectAgents}

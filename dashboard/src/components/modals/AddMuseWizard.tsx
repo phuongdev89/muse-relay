@@ -1,32 +1,16 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { createMuse, randomHex, rotateMuseToken, sha256Hex } from "../../lib/api";
 import { getConfig } from "../../lib/config";
-import { emailToRoot } from "../../lib/dropbox";
 import { useLang } from "../../lib/i18n";
-import { buildInstructions } from "../../lib/instructions";
-import { db } from "../../lib/supabase";
+import { buildInstructions, buildVerificationPrompt } from "../../lib/instructions";
 import { newUuid } from "../../lib/uuid";
 import type { Muse } from "../../types";
 import { CapsPicker, type MuseCaps } from "../common/CapsPicker";
-import {
-  CopyIcon,
-  DownloadIcon,
-  FolderIcon,
-  KeyIcon,
-  LockIcon,
-  UsersIcon,
-} from "../common/Icons";
+import { CopyIcon, DownloadIcon, KeyIcon } from "../common/Icons";
 import { TokenPanel } from "../common/TokenPanel";
 import { copyText, ErrorMsg, Modal, toast } from "../common/ui";
 
 type WizardStep = 1 | 2 | 3;
-
-function deriveEmailFromMuse(muse: Muse | null | undefined): string {
-  if (!muse) return "";
-  if (muse.email_owner?.trim()) return muse.email_owner.trim().toLowerCase();
-  const stripped = muse.dropbox_root.replace(/^\/+|\/+$/g, "").trim();
-  return stripped;
-}
 
 function slugifyMuseName(name: string): string {
   const ascii = name
@@ -41,12 +25,12 @@ function slugifyMuseName(name: string): string {
   return slug || "muse";
 }
 
-function downloadInstructionsFile(name: string, content: string): void {
+function downloadMarkdownFile(filename: string, content: string): void {
   const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `muse-relay-instruct-${slugifyMuseName(name)}.md`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -54,11 +38,11 @@ function downloadInstructionsFile(name: string, content: string): void {
 }
 
 /**
- * 3-step Add Muse onboarding wizard (also supports reopening at Step 2 for an
- * existing unclaimed Muse):
- *   1. Muse identity & capabilities (no DB write yet so user can go back)
- *   2. Dropbox shared-folder connection guide with one-click copy helpers
- *   3. Canonical onboarding instructions (Copy + Download .md) & RELAY_TOKEN
+ * 3-step Add Muse onboarding wizard (also supports reopening directly at Step 2
+ * for an existing unclaimed Muse, with Step 3 as the post-setup verification prompt):
+ *   1. Muse identity & capabilities -> Create
+ *   2. Canonical v2.0.0 onboarding instructions (Copy + Download .md) & RELAY_TOKEN
+ *   3. Post-setup verification prompt checklist (Copy + Download .md)
  */
 export function AddMuseWizard(props: {
   ownerEmail: string;
@@ -70,9 +54,11 @@ export function AddMuseWizard(props: {
   const { t } = useLang();
   const existingMuse = props.initialMuse ?? null;
   const isReopen = Boolean(existingMuse);
-  const [step, setStep] = useState<WizardStep>(existingMuse ? 2 : 1);
+  const cfg = getConfig();
+  const [step, setStep] = useState<WizardStep>(() => (existingMuse ? 2 : 1));
   const [name, setName] = useState(existingMuse?.name ?? "");
-  const [email, setEmail] = useState(() => deriveEmailFromMuse(existingMuse));
+  const [email, setEmail] = useState(existingMuse?.email_owner ?? "");
+  const emailInputRef = useRef<HTMLInputElement>(null);
   const [caps, setCaps] = useState<MuseCaps>({
     cap_chat: existingMuse?.cap_chat ?? true,
     cap_image: existingMuse?.cap_image ?? true,
@@ -86,26 +72,34 @@ export function AddMuseWizard(props: {
     recipient: string;
     token: string | null;
     instructions: string;
-  } | null>(null);
+    verificationPrompt: string;
+  } | null>(() =>
+    existingMuse
+      ? {
+          name: existingMuse.name,
+          recipient: existingMuse.recipient,
+          token: null,
+          instructions: buildInstructions({
+            name: existingMuse.name,
+            recipient: existingMuse.recipient,
+            patchPublicKey: cfg.patchPublicKey,
+          }),
+          verificationPrompt: buildVerificationPrompt({
+            name: existingMuse.name,
+            recipient: existingMuse.recipient,
+            patchPublicKey: cfg.patchPublicKey,
+          }),
+        }
+      : null,
+  );
 
-  const trimmedEmail = email.trim().toLowerCase();
-  const derivedRootFromEmail = emailToRoot(email);
-  const effectiveRoot =
-    existingMuse?.dropbox_root || derivedRootFromEmail || `/${trimmedEmail}/`;
-  const effectiveFolderName =
-    trimmedEmail || effectiveRoot.replace(/^\/+|\/+$/g, "") || "muse";
-  const rootPreview =
-    derivedRootFromEmail ?? (email.trim() ? t("wiz.rootInvalid") : t("wiz.rootPending"));
-  const ownerAccount = props.ownerEmail.trim() || getConfig().ownerDisplayName;
-
-  function validateStep1(): { trimmedName: string; derivedRoot: string } | null {
+  function validateStep1(): string | null {
     const trimmedName = name.trim();
     if (trimmedName.length < 1 || trimmedName.length > 64) {
       setError(t("wiz.nameErr"));
       return null;
     }
-    const derivedRoot = emailToRoot(email);
-    if (!derivedRoot || derivedRoot.length > 256) {
+    if (emailInputRef.current && !emailInputRef.current.checkValidity()) {
       setError(t("wiz.emailErr"));
       return null;
     }
@@ -113,32 +107,7 @@ export function AddMuseWizard(props: {
       setError(t("wiz.capsErr"));
       return null;
     }
-    return { trimmedName, derivedRoot };
-  }
-
-  function handleNextStep1() {
-    setError("");
-    if (!validateStep1()) return;
-    setStep(2);
-  }
-
-  function handleOpenExistingGuideStep3() {
-    if (!existingMuse) return;
-    setError("");
-    const { patchPublicKey } = getConfig();
-    const instructions = buildInstructions({
-      name: existingMuse.name,
-      recipient: existingMuse.recipient,
-      root: existingMuse.dropbox_root,
-      patchPublicKey,
-    });
-    setResult((prev) => ({
-      name: existingMuse.name,
-      recipient: existingMuse.recipient,
-      token: prev?.token ?? null,
-      instructions,
-    }));
-    setStep(3);
+    return trimmedName;
   }
 
   async function handleRotateExistingToken() {
@@ -153,6 +122,7 @@ export function AddMuseWizard(props: {
         setError(t("mm.rotateErr", { err }));
         return;
       }
+      const patchPublicKey = getConfig().patchPublicKey;
       setResult((prev) =>
         prev
           ? { ...prev, token: newToken }
@@ -163,8 +133,12 @@ export function AddMuseWizard(props: {
               instructions: buildInstructions({
                 name: existingMuse.name,
                 recipient: existingMuse.recipient,
-                root: existingMuse.dropbox_root,
-                patchPublicKey: getConfig().patchPublicKey,
+                patchPublicKey,
+              }),
+              verificationPrompt: buildVerificationPrompt({
+                name: existingMuse.name,
+                recipient: existingMuse.recipient,
+                patchPublicKey,
               }),
             },
       );
@@ -178,33 +152,24 @@ export function AddMuseWizard(props: {
   async function handleCreateMuse() {
     if (creating) return;
     setError("");
-    const valid = validateStep1();
-    if (!valid) {
+    const trimmedName = validateStep1();
+    if (!trimmedName) {
       setStep(1);
       return;
     }
-    const { trimmedName, derivedRoot } = valid;
 
     setCreating(true);
     try {
       const recipient = newUuid();
       const token = randomHex(32);
       const tokenHash = await sha256Hex(token);
-      const {
-        data: { user },
-      } = await db.auth.getUser();
-      if (!user) {
-        setError(t("wiz.sessionExpired"));
-        return;
-      }
+      const emailOwner = email.trim();
 
       const err = await createMuse({
-        owner_id: user.id,
         recipient,
         name: trimmedName,
         token_hash: tokenHash,
-        dropbox_root: derivedRoot,
-        email_owner: trimmedEmail,
+        email_owner: emailOwner || undefined,
         ...caps,
       });
       if (err) {
@@ -216,7 +181,11 @@ export function AddMuseWizard(props: {
       const instructions = buildInstructions({
         name: trimmedName,
         recipient,
-        root: derivedRoot,
+        patchPublicKey,
+      });
+      const verificationPrompt = buildVerificationPrompt({
+        name: trimmedName,
+        recipient,
         patchPublicKey,
       });
 
@@ -225,14 +194,14 @@ export function AddMuseWizard(props: {
         recipient,
         token,
         instructions,
+        verificationPrompt,
       });
-      setStep(3);
+      setStep(2);
       props.onCreated({
         recipient,
         name: trimmedName,
-        dropbox_root: derivedRoot,
-        email_owner: trimmedEmail,
         ...caps,
+        email_owner: emailOwner || null,
         setup_done: false,
         first_connected_at: null,
         last_claim_at: null,
@@ -247,23 +216,26 @@ export function AddMuseWizard(props: {
     }
   }
 
+  const totalSteps = isReopen ? 2 : 3;
+  const displayStep = isReopen ? step - 1 : step;
+
   return (
     <Modal
       open
       onClose={props.onClose}
-      // Step 3 holds a one-time token: Escape / backdrop click must not lose it
-      dismissable={step !== 3}
+      // Steps 2 & 3 preserve the one-time token in state: Escape / backdrop click must not lose it
+      dismissable={step === 1}
       labelledBy="wiz-title"
       wide
     >
       <div className="wiz-head">
         <h2 id="wiz-title">{t("wiz.title")}</h2>
-        <span className="wiz-step-badge">{t("wiz.stepCounter", { step, total: 3 })}</span>
+        <span className="wiz-step-badge">{t("wiz.stepCounter", { step: displayStep, total: totalSteps })}</span>
       </div>
       <div className="steps" aria-hidden="true">
-        <span className={step === 1 ? "on" : undefined} />
-        <span className={step === 2 ? "on" : undefined} />
-        <span className={step === 3 ? "on" : undefined} />
+        {Array.from({ length: totalSteps }, (_, idx) => (
+          <span key={idx} className={displayStep === idx + 1 ? "on" : undefined} />
+        ))}
       </div>
 
       {step === 1 && (
@@ -277,24 +249,27 @@ export function AddMuseWizard(props: {
             placeholder={t("wiz.namePlaceholder")}
             onChange={(e) => setName(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") handleNextStep1();
+              if (e.key === "Enter") {
+                void handleCreateMuse();
+              }
             }}
           />
-          <label htmlFor="w-email">{t("wiz.emailLabel")}</label>
+          <label htmlFor="w-email" style={{ marginTop: "var(--space-sm)" }}>
+            {t("wiz.emailLabel")}
+          </label>
           <input
+            ref={emailInputRef}
             id="w-email"
             type="email"
+            autoComplete="email"
             value={email}
+            maxLength={256}
             placeholder={t("wiz.emailPlaceholder")}
             onChange={(e) => setEmail(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") handleNextStep1();
+              if (e.key === "Enter") void handleCreateMuse();
             }}
           />
-          <p className="hint" style={{ marginTop: "var(--space-3xs)" }}>
-            {t("wiz.rootHintPrefix")} <code className="path">{rootPreview}</code>{" "}
-            {t("wiz.rootHintSuffix")}
-          </p>
           <label style={{ marginTop: "var(--space-sm)" }}>{t("wiz.capsLabel")}</label>
           <CapsPicker caps={caps} onChange={setCaps} />
           <p className="hint" style={{ marginTop: "var(--space-3xs)" }}>
@@ -302,10 +277,16 @@ export function AddMuseWizard(props: {
           </p>
           <ErrorMsg text={error} />
           <div className="actions">
-            <button type="button" className="btn" onClick={handleNextStep1}>
-              {t("wiz.nextBtn")}
+            <button
+              id="wiz-create"
+              type="button"
+              className={`btn${creating ? " is-loading" : ""}`}
+              disabled={creating}
+              onClick={() => void handleCreateMuse()}
+            >
+              {creating ? t("wiz.creating") : t("wiz.createBtn")}
             </button>
-            <button type="button" className="btn-ghost" onClick={props.onClose}>
+            <button type="button" className="btn-ghost" disabled={creating} onClick={props.onClose}>
               {t("common.cancel")}
             </button>
           </div>
@@ -313,138 +294,6 @@ export function AddMuseWizard(props: {
       )}
 
       {step === 2 && (
-        <>
-          <p className="lead">{t("wiz.leadStep2", { name: name.trim() })}</p>
-          <div className="wiz-guide-grid">
-            <section className="wiz-guide-card">
-              <div className="wiz-guide-head">
-                <FolderIcon size={15} />
-                <h3>{t("wiz.dbxCard1Title")}</h3>
-              </div>
-              <p className="wiz-guide-desc">{t("wiz.dbxCard1Desc")}</p>
-              <div className="wiz-copy-field">
-                <span className="wiz-copy-label">{t("wiz.dbxFolderLabel")}</span>
-                <div className="wiz-copy-row">
-                  <code className="wiz-copy-code">{effectiveFolderName}</code>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-sm"
-                    onClick={() => void copyText(effectiveFolderName, t("wiz.copiedFolder"))}
-                  >
-                    <CopyIcon size={13} />
-                    <span>{t("common.copy")}</span>
-                  </button>
-                </div>
-              </div>
-              <div className="wiz-copy-field">
-                <span className="wiz-copy-label">{t("wiz.dbxRootLabel")}</span>
-                <div className="wiz-copy-row">
-                  <code className="wiz-copy-code">{effectiveRoot}</code>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-sm"
-                    onClick={() =>
-                      void copyText(effectiveRoot, t("wiz.copiedRoot"))
-                    }
-                  >
-                    <CopyIcon size={13} />
-                    <span>{t("common.copy")}</span>
-                  </button>
-                </div>
-              </div>
-            </section>
-
-            <section className="wiz-guide-card">
-              <div className="wiz-guide-head">
-                <UsersIcon size={15} />
-                <h3>{t("wiz.dbxCard2Title")}</h3>
-              </div>
-              <p className="wiz-guide-desc">{t("wiz.dbxCard2Desc")}</p>
-              <div className="wiz-copy-field">
-                <span className="wiz-copy-label">{t("wiz.dbxOwnerLabel")}</span>
-                <div className="wiz-copy-row">
-                  <code className="wiz-copy-code">{ownerAccount}</code>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-sm"
-                    onClick={() => void copyText(ownerAccount, t("wiz.copiedOwner"))}
-                  >
-                    <CopyIcon size={13} />
-                    <span>{t("common.copy")}</span>
-                  </button>
-                </div>
-              </div>
-              <p className="wiz-guide-note">{t("wiz.dbxSameAccountNote", { root: effectiveRoot })}</p>
-            </section>
-
-            <section className="wiz-guide-card">
-              <div className="wiz-guide-head">
-                <LockIcon size={15} />
-                <h3>{t("wiz.dbxCard3Title")}</h3>
-              </div>
-              <ul className="wiz-perm-list">
-                <li>
-                  <strong>{t("wiz.dbxPermShareLabel")}</strong>{" "}
-                  <code className="wiz-inline-code">{t("wiz.dbxPermCanEdit")}</code> —{" "}
-                  <span>{t("wiz.dbxPermShareDesc")}</span>
-                </li>
-                <li>
-                  <strong>{t("wiz.dbxPermScopesLabel")}</strong>{" "}
-                  <code className="wiz-inline-code">files.metadata.read</code>,{" "}
-                  <code className="wiz-inline-code">files.content.read</code>,{" "}
-                  <code className="wiz-inline-code">files.content.write</code>
-                </li>
-              </ul>
-            </section>
-          </div>
-
-          <ErrorMsg text={error} />
-          <div className="actions">
-            {!isReopen && (
-              <button
-                type="button"
-                className="btn-ghost"
-                disabled={creating}
-                onClick={() => {
-                  setError("");
-                  setStep(1);
-                }}
-              >
-                {t("wiz.backBtn")}
-              </button>
-            )}
-            {isReopen ? (
-              <button
-                type="button"
-                className="btn"
-                onClick={handleOpenExistingGuideStep3}
-              >
-                {t("wiz.reopenNextBtn")}
-              </button>
-            ) : (
-              <button
-                id="wiz-create"
-                type="button"
-                className={`btn${creating ? " is-loading" : ""}`}
-                disabled={creating}
-                onClick={() => void handleCreateMuse()}
-              >
-                {creating ? t("wiz.creating") : t("wiz.createBtn")}
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn-ghost"
-              disabled={creating}
-              onClick={props.onClose}
-            >
-              {t("common.cancel")}
-            </button>
-          </div>
-        </>
-      )}
-
-      {step === 3 && (
         <>
           <p className="lead">{t("wiz.lead3")}</p>
           <div className="wiz-contract-head">
@@ -464,8 +313,8 @@ export function AddMuseWizard(props: {
                 type="button"
                 className="btn-ghost btn-sm"
                 onClick={() => {
-                  downloadInstructionsFile(
-                    result?.name ?? name,
+                  downloadMarkdownFile(
+                    `muse-relay-instruct-${slugifyMuseName(result?.name ?? name)}.md`,
                     result?.instructions ?? "",
                   );
                   toast(t("wiz.downloadedContract"));
@@ -503,18 +352,59 @@ export function AddMuseWizard(props: {
             )}
           </div>
           <div className="actions">
-            {isReopen && (
+            <button type="button" className="btn" onClick={() => setStep(3)}>
+              {t("wiz.nextVerify")}
+            </button>
+            <button type="button" className="btn-ghost" onClick={props.onClose}>
+              {t("wiz.doneClose")}
+            </button>
+          </div>
+        </>
+      )}
+
+      {step === 3 && (
+        <>
+          <p className="lead">{t("wiz.leadVerify")}</p>
+          <div className="wiz-contract-head">
+            <label htmlFor="w-verify">{t("wiz.verifyLabel")}</label>
+            <div className="wiz-contract-actions">
               <button
                 type="button"
-                className="btn-ghost"
+                className="btn btn-sm"
+                onClick={() =>
+                  void copyText(result?.verificationPrompt ?? "", t("wiz.copiedVerify"))
+                }
+              >
+                <CopyIcon size={13} />
+                <span>{t("wiz.copyVerify")}</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
                 onClick={() => {
-                  setError("");
-                  setStep(2);
+                  downloadMarkdownFile(
+                    `muse-relay-verify-${slugifyMuseName(result?.name ?? name)}.md`,
+                    result?.verificationPrompt ?? "",
+                  );
+                  toast(t("wiz.downloadedVerify"));
                 }}
               >
-                {t("wiz.backBtn")}
+                <DownloadIcon size={13} />
+                <span>{t("wiz.downloadVerify")}</span>
               </button>
-            )}
+            </div>
+          </div>
+          <textarea
+            id="w-verify"
+            className="contract"
+            readOnly
+            rows={18}
+            value={result?.verificationPrompt ?? ""}
+          />
+          <div className="actions">
+            <button type="button" className="btn-ghost" onClick={() => setStep(2)}>
+              {t("wiz.backStep")}
+            </button>
             <button type="button" className="btn" onClick={props.onClose}>
               {t("wiz.doneClose")}
             </button>

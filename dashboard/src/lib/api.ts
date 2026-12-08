@@ -1,6 +1,12 @@
 import { sha256HexPure } from "./sha256";
 import type {
   AgentKind,
+  ImageAgentConfig,
+  ImageJob,
+  CinemaFlowAssetKind,
+  CinemaFlowAssetPlan,
+  CinemaFlowEdge,
+  CinemaFlowMediaRef,
   CinemaFlowProjectState,
   CinemaFlowScenePlan,
   CinemaFlowSceneRole,
@@ -11,29 +17,37 @@ import type {
   FleetActivityItem,
   GroupBubble,
   GroupPost,
+  Koc,
+  KocImage,
   MessageParams,
   MigrationOverview,
   MigrationSyncSummary,
   Muse,
+  OfficeMember,
+  OfficeRoomSnapshot,
+  OfficeTask,
+  OfficeZone,
   OpenAIAgent,
   OpenAIMessage,
+  OpenAIWireApi,
   PatchDirection,
   Project,
   ProjectAgent,
-  RelayMessage,
   RelayMessageAction,
   RelayMigration,
   RelayResult,
   ReplyToMeta,
+  RuntimeSettingMeta,
   SpeakerContext,
   ThreadItem,
   ToolGenerationJob,
   ToolProject,
+  ToolProjectDeskOperator,
+  ToolProjectStatus,
 } from "../types";
-import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./dropbox";
+import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./resources";
 import { ownerState, type OwnerState } from "./format";
 import { tNow } from "./i18n";
-import { db } from "./supabase";
 
 // ---- crypto helpers (wizard + token rotation) -----------------------------
 
@@ -58,49 +72,227 @@ export async function sha256Hex(text: string): Promise<string> {
   return sha256HexPure(text);
 }
 
-async function requireUserId(): Promise<{ userId?: string; error: string | null }> {
-  const {
-    data: { user },
-  } = await db.auth.getUser();
-  if (!user) return { error: tNow("api.sessionExpired") };
-  return { userId: user.id, error: null };
+// ---- local owner auth & shared request helpers -----------------------------
+
+const AUTH_TOKEN_KEY = "mr_auth_token";
+let memoryAuthToken: string | null = null;
+
+export interface OwnerUser {
+  id: string;
+  email: string;
+  displayName: string;
+  role: "admin" | "user";
+  workspaceOwnerId: string;
 }
 
-async function getOwnerJwt(): Promise<string | null> {
-  return (await db.auth.getSession()).data.session?.access_token ?? null;
+export function setAuthToken(token: string | null): void {
+  memoryAuthToken = token;
+  try {
+    if (token) sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+    else sessionStorage.removeItem(AUTH_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getAuthToken(): string | null {
+  if (memoryAuthToken) return memoryAuthToken;
+  try {
+    const stored = sessionStorage.getItem(AUTH_TOKEN_KEY);
+    if (stored) {
+      memoryAuthToken = stored;
+      return stored;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {
+    "X-Requested-With": "fetch",
+    ...(extra ?? {}),
+  };
+  const token = getAuthToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+export async function fetchMessageVerbose(conversationId: string, messageId: string): Promise<string> {
+  const res = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/verbose`, {
+    headers: buildAuthHeaders(), credentials: "same-origin",
+  });
+  if (!res.ok) throw new Error(`Verbose: HTTP ${res.status}`);
+  const payload = await res.json() as { content: string };
+  return payload.content;
+}
+
+function parseOwnerUser(raw: unknown): OwnerUser | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const u = raw as Record<string, unknown>;
+  if (typeof u.id !== "string" || typeof u.email !== "string") return null;
+  return {
+    id: u.id,
+    email: u.email,
+    displayName: typeof u.displayName === "string" && u.displayName ? u.displayName : u.email,
+    role: u.role === "admin" ? "admin" : "user",
+    workspaceOwnerId: typeof u.workspaceOwnerId === "string" ? u.workspaceOwnerId : u.id,
+  };
+}
+
+export async function loginOwner(
+  email: string,
+  password: string,
+): Promise<{ user: OwnerUser | null; error: string | null }> {
+  try {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "fetch",
+      },
+      body: JSON.stringify({ email, password }),
+    });
+    const payload = await readJsonPayload(res);
+    if (!res.ok) {
+      const errCode =
+        typeof payload?.error === "string" && payload.error.trim()
+          ? payload.error.trim()
+          : `HTTP ${res.status}`;
+      return { user: null, error: errCode };
+    }
+    const token = typeof payload?.token === "string" && payload.token ? payload.token : null;
+    const user = parseOwnerUser(payload?.user);
+    if (!user) {
+      return { user: null, error: tNow("api.invalidJson") };
+    }
+    if (token) setAuthToken(token);
+    return { user, error: null };
+  } catch (err) {
+    return { user: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function fetchMe(): Promise<{ user: OwnerUser | null; error: string | null }> {
+  try {
+    const res = await fetch("/api/auth/me", {
+      method: "GET",
+      cache: "no-store",
+      credentials: "same-origin",
+      headers: buildAuthHeaders(),
+    });
+    if (res.status === 401) {
+      setAuthToken(null);
+      return { user: null, error: null };
+    }
+    const payload = await readJsonPayload(res);
+    if (!res.ok) {
+      const errCode =
+        typeof payload?.error === "string" && payload.error.trim()
+          ? payload.error.trim()
+          : `HTTP ${res.status}`;
+      return { user: null, error: errCode };
+    }
+    return { user: parseOwnerUser(payload?.user), error: null };
+  } catch (err) {
+    return { user: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function logoutOwner(): Promise<void> {
+  try {
+    await fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: buildAuthHeaders(),
+    });
+  } catch {
+    // ignore network errors during logout; always clear client token
+  } finally {
+    setAuthToken(null);
+  }
+}
+
+export async function changeOwnerPassword(
+  currentPassword: string,
+  newPassword: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest("/api/auth/password", {
+    method: "POST",
+    body: JSON.stringify({ currentPassword, newPassword }),
+  });
+  return { ok: !error, error };
+}
+
+export interface DashboardUser extends Omit<OwnerUser, "workspaceOwnerId"> {
+  disabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DashboardUserInput {
+  email: string;
+  displayName: string;
+  password: string;
+  role: "admin" | "user";
+}
+
+export async function listDashboardUsers(): Promise<{ users: DashboardUser[]; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/admin/users");
+  return { users: Array.isArray(payload?.users) ? payload.users as DashboardUser[] : [], error };
+}
+
+export async function createDashboardUser(input: DashboardUserInput): Promise<string | null> {
+  const { error } = await gatewayRequest("/api/admin/users", {
+    method: "POST", body: JSON.stringify(input),
+  });
+  return error;
+}
+
+export async function updateDashboardUser(
+  id: string,
+  input: Partial<Omit<DashboardUserInput, "email">> & { disabled?: boolean },
+): Promise<string | null> {
+  const { error } = await gatewayRequest(`/api/admin/users/${encodeURIComponent(id)}`, {
+    method: "PATCH", body: JSON.stringify(input),
+  });
+  return error;
+}
+
+export async function deleteDashboardUser(id: string): Promise<string | null> {
+  const { error } = await gatewayRequest(`/api/admin/users/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return error;
 }
 
 // ---- muse registry ---------------------------------------------------------
-// relay_muses is RLS owner-only: every call below runs as the signed-in owner,
-// so the server independently scopes reads/writes to their own rows.
 
 export async function listMuses(): Promise<{ data: Muse[]; error: string | null }> {
-  const { data, error } = await db
-    .from("relay_muses")
-    .select(
-      "recipient,name,dropbox_root,email_owner,cap_chat,cap_image,cap_video,setup_done,first_connected_at,last_claim_at,last_result_at,token_rotated_at,relay_version,patch_seq,relay_features,relay_code_sha256,version_checked_at,created_at",
-    )
-    .order("created_at", { ascending: true });
-  return { data: (data ?? []) as Muse[], error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/muses");
+  if (error) return { data: [], error };
+  const rows = Array.isArray(payload?.data) ? (payload.data as Muse[]) : [];
+  return { data: rows, error: null };
 }
 
 export async function createMuse(row: {
-  owner_id: string;
+  owner_id?: string;
   recipient: string;
   name: string;
   token_hash: string;
-  dropbox_root: string;
   email_owner?: string;
   cap_chat?: boolean;
   cap_image?: boolean;
   cap_video?: boolean;
 }): Promise<string | null> {
-  const { error } = await db.from("relay_muses").insert(row);
-  // Any truthy error is a failure — an empty error object (no `message`,
-  // e.g. a non-PostgREST response shape) must NOT read as success, or the
-  // wizard would mint a one-time token for a row that was never inserted.
-  if (error) return error?.message || "relay_muses insert failed";
-  return null;
+  const { owner_id: _ignoredOwnerId, ...body } = row;
+  const { error } = await gatewayRequest("/api/muses", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return error;
 }
 
 export async function updateMuse(
@@ -108,84 +300,39 @@ export async function updateMuse(
   patch: {
     name?: string;
     email_owner?: string | null;
-    dropbox_root?: string;
     cap_chat?: boolean;
     cap_image?: boolean;
     cap_video?: boolean;
   },
 ): Promise<string | null> {
   if (Object.keys(patch).length === 0) return null;
-  const { error } = await db
-    .from("relay_muses")
-    .update(patch)
-    .eq("recipient", recipient);
-  if (error) return error.message;
-  // Best-effort sync of cached display name in relay_project_agents
-  if (patch.name) {
-    await db
-      .from("relay_project_agents")
-      .update({ agent_name: patch.name })
-      .eq("agent_kind", "muse")
-      .eq("agent_ref", recipient);
-  }
-  return null;
+  const { error } = await gatewayRequest(`/api/muses/${encodeURIComponent(recipient)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+  return error;
 }
 
 export async function rotateMuseToken(
   recipient: string,
   tokenHash: string,
 ): Promise<string | null> {
-  const { error } = await db
-    .from("relay_muses")
-    .update({
-      token_hash: tokenHash,
-      token_rotated_at: new Date().toISOString(),
-    })
-    .eq("recipient", recipient);
-  return error?.message ?? null;
-}
-
-async function deleteProjectAgentByRef(
-  agentKind: AgentKind,
-  agentRef: string,
-): Promise<string | null> {
-  const { error } = await db
-    .from("relay_project_agents")
-    .delete()
-    .eq("agent_kind", agentKind)
-    .eq("agent_ref", agentRef);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(
+    `/api/muses/${encodeURIComponent(recipient)}/rotate-token`,
+    {
+      method: "POST",
+      body: JSON.stringify({ token_hash: tokenHash }),
+    },
+  );
+  return error;
 }
 
 export async function deleteMuse(recipient: string): Promise<string | null> {
-  const { error: apiErr } = await gatewayRequest(
+  const { error } = await gatewayRequest(
     `/api/agents/muses/${encodeURIComponent(recipient)}`,
     { method: "DELETE" },
   );
-  if (!apiErr) return null;
-  if (apiErr !== "not_found" && apiErr !== "service_role_missing") {
-    return apiErr;
-  }
-
-  // Fallback for static dashboard without backend service role: clean up
-  // relational Supabase rows directly under the owner RLS policies.
-  const { error: me } = await db
-    .from("relay_group_members")
-    .delete()
-    .eq("muse_recipient", recipient);
-  if (me) return me.message;
-
-  const paErr = await deleteProjectAgentByRef("muse", recipient);
-  if (paErr) return paErr;
-
-  await db.from("relay_messages").delete().eq("recipient", recipient);
-  await db.from("relay_patches").delete().eq("recipient", recipient);
-
-  const { error } = await db
-    .from("relay_muses")
-    .delete()
-    .eq("recipient", recipient);
-  return error?.message ?? null;
+  return error;
 }
 
 // ---- groups ----------------------------------------------------------------
@@ -195,33 +342,27 @@ export async function createGroup(
   members: { muse_recipient: string; name: string }[],
   rules?: string,
 ): Promise<{ id?: string; error: string | null }> {
-  const auth = await requireUserId();
-  if (!auth.userId) return { error: auth.error };
   const trimmedRules = rules?.trim() ?? "";
-  // RLS requires owner_id = auth.uid() on the row itself.
-  const { data: g, error: ge } = await db
-    .from("relay_groups")
-    .insert({
+  const { payload, error } = await gatewayRequest("/api/groups", {
+    method: "POST",
+    body: JSON.stringify({
       name,
-      owner_id: auth.userId,
-      rules: trimmedRules.length > 0 ? trimmedRules : null,
-    })
-    .select("id")
-    .single();
-  if (ge) return { error: ge.message };
-  const { error: me } = await db
-    .from("relay_group_members")
-    .insert(members.map((m) => ({ ...m, group_id: g.id })));
-  if (me) {
-    await db.from("relay_groups").delete().eq("id", g.id);
-    return { error: me.message };
+      members,
+      ...(trimmedRules.length > 0 ? { rules: trimmedRules } : {}),
+    }),
+  });
+  if (error) return { error };
+  if (typeof payload?.id !== "string" || !payload.id) {
+    return { error: tNow("api.invalidJson") };
   }
-  return { id: g.id, error: null };
+  return { id: payload.id, error: null };
 }
 
 export async function deleteGroup(id: string): Promise<string | null> {
-  const { error } = await db.from("relay_groups").delete().eq("id", id);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(`/api/groups/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  return error;
 }
 
 export async function updateGroupRules(
@@ -229,114 +370,68 @@ export async function updateGroupRules(
   rules: string | null,
 ): Promise<string | null> {
   const trimmed = rules?.trim() ?? "";
-  const { error } = await db
-    .from("relay_groups")
-    .update({ rules: trimmed.length > 0 ? trimmed : null })
-    .eq("id", groupId);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(`/api/groups/${encodeURIComponent(groupId)}/rules`, {
+    method: "PATCH",
+    body: JSON.stringify({ rules: trimmed.length > 0 ? trimmed : null }),
+  });
+  return error;
 }
 
 export async function clearMuseThread(
   recipient: string,
   threadId?: string,
 ): Promise<string | null> {
-  if (threadId) {
-    const { error } = await db
-      .from("relay_messages")
-      .delete()
-      .eq("recipient", recipient)
-      .eq("params->>thread_id", threadId);
-    return error?.message ?? null;
-  }
-
-  // Clear direct-channel history without deleting messages scoped to Project
-  // Conversations or Relay groups (group fan-out rows carry thread_id = group_id).
-  const [
-    { data: convs, error: convErr },
-    { data: groups, error: groupErr },
-    { data: msgs, error: msgErr },
-  ] = await Promise.all([
-    db.from("relay_conversations").select("id"),
-    db.from("relay_groups").select("id"),
-    db.from("relay_messages").select("id,params").eq("recipient", recipient),
-  ]);
-  if (convErr) return convErr.message;
-  if (groupErr) return groupErr.message;
-  if (msgErr) return msgErr.message;
-
-  const scopedIds = new Set([
-    ...(convs ?? []).map((c) => String(c.id)),
-    ...(groups ?? []).map((g) => String(g.id)),
-  ]);
-  const directIds = (msgs ?? [])
-    .filter((m) => {
-      const tid = (m.params as { thread_id?: unknown } | null)?.thread_id;
-      return typeof tid !== "string" || !scopedIds.has(tid);
-    })
-    .map((m) => String(m.id));
-  if (directIds.length === 0) return null;
-
-  const { error } = await db.from("relay_messages").delete().in("id", directIds);
-  return error?.message ?? null;
+  const qs = threadId ? `?thread_id=${encodeURIComponent(threadId)}` : "";
+  const { error } = await gatewayRequest(
+    `/api/muses/${encodeURIComponent(recipient)}/thread${qs}`,
+    { method: "DELETE" },
+  );
+  return error;
 }
 
 // ---- sending ---------------------------------------------------------------
-
-async function extractFunctionError(
-  error: unknown,
-): Promise<{ code: string; message: string }> {
-  if (error && typeof error === "object" && "context" in error) {
-    const ctx = (error as { context?: unknown }).context;
-    if (ctx instanceof Response) {
-      try {
-        const body = (await ctx.clone().json()) as { error?: unknown } | null;
-        if (body && typeof body.error === "string" && body.error.trim()) {
-          const msg = body.error.trim();
-          return { code: msg, message: msg };
-        }
-      } catch {
-        // ignore JSON parse failure on error body
-      }
-    }
-  }
-  const msg =
-    error && typeof error === "object" && "message" in error
-      ? String((error as { message?: unknown }).message ?? "").trim()
-      : String(error ?? "").trim();
-  return { code: msg, message: msg || tNow("api.failed") };
-}
 
 export async function sendMessage(input: {
   recipient: string;
   action: RelayMessageAction;
   params: MessageParams;
 }): Promise<{ data: { message_id: string; expires_at: string } | null; error: string | null }> {
-  const { data, error } = await db.functions.invoke("submit_message", {
-    body: { recipient: input.recipient, action: input.action, params: input.params },
+  const { payload, error } = await gatewayRequest("/api/messages/submit", {
+    method: "POST",
+    body: JSON.stringify({
+      recipient: input.recipient,
+      action: input.action,
+      params: input.params,
+    }),
   });
-  if (error) {
-    const parsed = await extractFunctionError(error);
-    return { data: null, error: parsed.message };
-  }
-  return { data: (data as never) ?? null, error: null };
+  if (error) return { data: null, error };
+  return {
+    data: (payload as { message_id: string; expires_at: string } | null) ?? null,
+    error: null,
+  };
 }
 
 export async function sendGroupMessage(input: {
   groupId: string;
   prompt: string;
   ownerName: string;
-  referenceDropboxPaths?: string[];
-  referenceDropboxPathsByRecipient?: Record<string, string[]>;
+  referenceFilePaths?: string[];
+  referenceFilePathsByRecipient?: Record<string, string[]>;
   replyTo?: ReplyToMeta;
   /** v10 cross-tag: set when an OpenAI collaborator (not the owner) is the
-   * speaker of this utterance — the edge validates the agent against the
+   * speaker of this utterance — the server validates the agent against the
    * owner registry + conversation participants and enforces the 1-tag chain
    * discipline on its behalf. */
   speaker?: SpeakerContext;
+  ownerApprove?: boolean;
+  structuredMessages?: {
+    chat_type: "single" | "multiple";
+    messages: Array<{ recipient: string | null; content: string }>;
+  };
 }): Promise<{ error: string | null }> {
   const params: Record<string, unknown> = { prompt: input.prompt };
-  if (input.referenceDropboxPaths && input.referenceDropboxPaths.length > 0) {
-    params.reference_dropbox_paths = input.referenceDropboxPaths;
+  if (input.referenceFilePaths && input.referenceFilePaths.length > 0) {
+    params.reference_file_paths = input.referenceFilePaths;
   }
   if (input.replyTo) {
     params.reply_to = input.replyTo;
@@ -350,23 +445,28 @@ export async function sendGroupMessage(input: {
   if (input.speaker) {
     body.speaker = input.speaker;
   }
+  if (input.ownerApprove) {
+    body.owner_approve = true;
+  }
+  if (input.structuredMessages) {
+    body.structured_messages = input.structuredMessages;
+  }
   if (
-    input.referenceDropboxPathsByRecipient &&
-    Object.keys(input.referenceDropboxPathsByRecipient).length > 0
+    input.referenceFilePathsByRecipient &&
+    Object.keys(input.referenceFilePathsByRecipient).length > 0
   ) {
-    body.reference_dropbox_paths_by_recipient = input.referenceDropboxPathsByRecipient;
+    body.reference_file_paths_by_recipient = input.referenceFilePathsByRecipient;
   }
-  const { error } = await db.functions.invoke("submit_message", { body });
-  if (error) {
-    const parsed = await extractFunctionError(error);
-    return { error: parsed.message };
-  }
-  return { error: null };
+  const { error } = await gatewayRequest("/api/messages/submit", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return { error };
 }
 
-// ---- dropbox_proxy (temp_link cache + upload) ------------------------------
+// ---- gateway resources (temp-link cache + upload + distribute) -------------
 
-export interface DropboxTempLinkResult {
+export interface ResourceTempLinkResult {
   link: string | null;
   name?: string;
   size?: number | null;
@@ -378,43 +478,62 @@ export interface DropboxTempLinkResult {
 const TEMP_LINK_TTL_MS = 30 * 60 * 1000;
 const NOT_CONFIGURED_TTL_MS = 30 * 1000;
 
-const tempLinkCache = new Map<string, { res: DropboxTempLinkResult; expiresAt: number }>();
-const inflightTempLinks = new Map<string, Promise<DropboxTempLinkResult>>();
+const tempLinkCache = new Map<string, { res: ResourceTempLinkResult; expiresAt: number }>();
+const inflightTempLinks = new Map<string, Promise<ResourceTempLinkResult>>();
 
-// ---- dropbox thumbs (blur-up placeholders) ---------------------------------
+// ---- resource thumbs (cached JPEG variants) --------------------------------
+
+export type ResourceThumbVariant = "card" | "preview";
 
 const thumbCache = new Map<string, { url: string | null; expiresAt: number }>();
+const inflightThumbs = new Map<string, Promise<string | null>>();
 const THUMB_TTL_MS = 60 * 60 * 1000;
 const THUMB_MISS_TTL_MS = 5 * 60 * 1000;
 
-/** Tiny JPEG preview (server-cached, immutable paths). Null = no thumbnail
- * exists for this path (docs/audio) — cached briefly so cards stop retrying. */
-export async function getDropboxThumb(path: string): Promise<string | null> {
+/** Cached thumbnail preview (`card` for grids/cards, `preview` for modals/lightbox).
+ * Null = no thumbnail exists for this path (docs/audio) — cached briefly so cards stop retrying. */
+export async function getResourceThumbUrl(
+  path: string,
+  variant: ResourceThumbVariant = "card",
+  opts?: { force?: boolean },
+): Promise<string | null> {
   const key = path.trim();
-  const cached = thumbCache.get(key);
-  if (cached && Date.now() < cached.expiresAt) return cached.url;
-  try {
-    const jwt = await getOwnerJwt();
-    if (!jwt) return null;
-    const response = await fetch("/api/dropbox/thumb", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${jwt}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ path: key }),
-    });
-    if (!response.ok) {
-      thumbCache.set(key, { url: null, expiresAt: Date.now() + THUMB_MISS_TTL_MS });
-      return null;
-    }
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    thumbCache.set(key, { url, expiresAt: Date.now() + THUMB_TTL_MS });
-    return url;
-  } catch {
-    return null;
+  if (!key) return null;
+  const cacheKey = `${variant}:${key}`;
+  if (!opts?.force) {
+    const cached = thumbCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) return cached.url;
+    const existing = inflightThumbs.get(cacheKey);
+    if (existing) return existing;
   }
+
+  const task = (async (): Promise<string | null> => {
+    try {
+      const response = await fetch("/api/resources/thumb", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: buildAuthHeaders({
+          "Content-Type": "application/json",
+        }),
+        body: JSON.stringify({ path: key, variant }),
+      });
+      if (!response.ok) {
+        thumbCache.set(cacheKey, { url: null, expiresAt: Date.now() + THUMB_MISS_TTL_MS });
+        return null;
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      thumbCache.set(cacheKey, { url, expiresAt: Date.now() + THUMB_TTL_MS });
+      return url;
+    } catch {
+      return null;
+    } finally {
+      inflightThumbs.delete(cacheKey);
+    }
+  })();
+
+  inflightThumbs.set(cacheKey, task);
+  return task;
 }
 
 async function readJsonPayload(res: Response): Promise<Record<string, unknown> | null> {
@@ -426,7 +545,7 @@ async function readJsonPayload(res: Response): Promise<Record<string, unknown> |
   }
 }
 
-export function getDropboxTempLink(path: string): Promise<DropboxTempLinkResult> {
+export function getResourceTempLink(path: string): Promise<ResourceTempLinkResult> {
   const key = path.trim();
   const cached = tempLinkCache.get(key);
   if (cached && Date.now() < cached.expiresAt) {
@@ -435,27 +554,26 @@ export function getDropboxTempLink(path: string): Promise<DropboxTempLinkResult>
   const existing = inflightTempLinks.get(key);
   if (existing) return existing;
 
-  const task = (async (): Promise<DropboxTempLinkResult> => {
+  const task = (async (): Promise<ResourceTempLinkResult> => {
     try {
-      const jwt = await getOwnerJwt();
-      if (!jwt) {
-        return { link: null, error: tNow("api.sessionExpired") };
-      }
-
-      const response = await fetch("/api/dropbox/temp-link", {
+      const response = await fetch("/api/resources/temp-link", {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${jwt}`,
+        credentials: "same-origin",
+        headers: buildAuthHeaders({
           "Content-Type": "application/json",
-        },
+        }),
         body: JSON.stringify({ path: key }),
       });
 
       const payload = await readJsonPayload(response);
       const errCode = typeof payload?.error === "string" ? payload.error : "";
 
-      if (response.status === 503 || errCode === "dropbox_not_configured") {
-        const res: DropboxTempLinkResult = { link: null, notConfigured: true };
+      if (response.status === 401) {
+        return { link: null, error: tNow("api.sessionExpired") };
+      }
+
+      if (response.status === 503 || errCode === "storage_not_configured") {
+        const res: ResourceTempLinkResult = { link: null, notConfigured: true };
         tempLinkCache.set(key, { res, expiresAt: Date.now() + NOT_CONFIGURED_TTL_MS });
         return res;
       }
@@ -471,15 +589,13 @@ export function getDropboxTempLink(path: string): Promise<DropboxTempLinkResult>
         };
       }
 
-      // Prefer the server-proxied URL when provided: direct Dropbox cd links
-      // fail to load in the browser the owner previews with (sandboxed IAB
-      // returns a local stub instead of Dropbox bytes); the proxy also dodges
-      // CORS for pdf/text fetch. Same-origin, HMAC-signed, 4h TTL.
+      // Prefer the same-origin signed proxy URL (/api/resources/raw) when
+      // provided so embedded previews and CORS fetches work consistently.
       const proxied =
         typeof payload.proxy === "string" && payload.proxy
           ? payload.proxy
           : null;
-      const res: DropboxTempLinkResult = {
+      const res: ResourceTempLinkResult = {
         link: proxied ?? payload.link,
         name: typeof payload.name === "string" ? payload.name : undefined,
         size: typeof payload.size === "number" ? payload.size : null,
@@ -498,36 +614,38 @@ export function getDropboxTempLink(path: string): Promise<DropboxTempLinkResult>
   return task;
 }
 
-export async function uploadFileToMuseDropbox(input: {
+export async function uploadGatewayFile(input: {
   recipient: string;
   threadId?: string | null;
   file: File;
-}): Promise<{ dropbox_path: string | null; name?: string; size?: number; error: string | null }> {
+}): Promise<{
+  file_path: string | null;
+  path?: string;
+  name?: string;
+  size?: number;
+  mime_type?: string;
+  error: string | null;
+}> {
   if (input.file.size <= 0 || input.file.size > MAX_UPLOAD_BYTES) {
     return {
-      dropbox_path: null,
+      file_path: null,
       error: tNow("composer.fileSizeErr", { name: input.file.name }),
     };
   }
   try {
-    const jwt = await getOwnerJwt();
-    if (!jwt) {
-      return { dropbox_path: null, error: tNow("api.sessionExpired") };
-    }
-
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${jwt}`,
+    const headers: Record<string, string> = buildAuthHeaders({
       "Content-Type": "application/octet-stream",
       "x-recipient": input.recipient,
       "x-file-name": encodeURIComponent(input.file.name),
-    };
+    });
     const trimmedThread = input.threadId?.trim();
     if (trimmedThread) {
       headers["x-thread-id"] = trimmedThread;
     }
 
-    const response = await fetch("/api/dropbox/upload", {
+    const response = await fetch("/api/resources/upload", {
       method: "POST",
+      credentials: "same-origin",
       headers,
       body: input.file,
     });
@@ -535,54 +653,60 @@ export async function uploadFileToMuseDropbox(input: {
     const payload = await readJsonPayload(response);
     const errCode = typeof payload?.error === "string" ? payload.error : "";
 
-    if (response.status === 503 || errCode === "dropbox_not_configured") {
-      return { dropbox_path: null, error: tNow("dropbox.notConfiguredErr") };
+    if (response.status === 401) {
+      return { file_path: null, error: tNow("api.sessionExpired") };
+    }
+
+    if (response.status === 503 || errCode === "storage_not_configured") {
+      return { file_path: null, error: tNow("res.notConfiguredErr") };
     }
 
     if (!response.ok) {
-      return { dropbox_path: null, error: errCode || `HTTP ${response.status}` };
+      return { file_path: null, error: errCode || `HTTP ${response.status}` };
     }
 
-    if (!payload || typeof payload.dropbox_path !== "string" || !payload.dropbox_path) {
+    const filePath =
+      typeof payload?.file_path === "string" && payload.file_path
+        ? payload.file_path
+        : typeof payload?.path === "string" && payload.path
+          ? payload.path
+          : "";
+    if (!filePath) {
       return {
-        dropbox_path: null,
+        file_path: null,
         error: errCode || tNow("api.failed"),
       };
     }
 
     return {
-      dropbox_path: payload.dropbox_path,
-      name: typeof payload.name === "string" ? payload.name : input.file.name,
-      size: typeof payload.size === "number" ? payload.size : input.file.size,
+      file_path: filePath,
+      path: typeof payload?.path === "string" ? payload.path : filePath,
+      name: typeof payload?.name === "string" ? payload.name : input.file.name,
+      size: typeof payload?.size === "number" ? payload.size : input.file.size,
+      mime_type: typeof payload?.mime_type === "string" ? payload.mime_type : undefined,
       error: null,
     };
   } catch (err) {
     return {
-      dropbox_path: null,
+      file_path: null,
       error: err instanceof Error ? err.message : String(err),
     };
   }
 }
 
-export const uploadFileToDropbox = uploadFileToMuseDropbox;
-
-export async function distributeDropboxFiles(input: {
+export async function distributeGatewayFiles(input: {
   threadId?: string | null;
   sourcePaths: string[];
   targetRecipients: string[];
 }): Promise<{ paths_by_recipient: Record<string, string[]>; error: string | null }> {
   try {
-    const jwt = await getOwnerJwt();
-    if (!jwt) {
-      return { paths_by_recipient: {}, error: tNow("api.sessionExpired") };
-    }
     const trimmedThread = input.threadId?.trim();
-    const response = await fetch("/api/dropbox/distribute", {
+    const response = await fetch("/api/resources/distribute", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${jwt}`,
+      credentials: "same-origin",
+      headers: buildAuthHeaders({
         "Content-Type": "application/json",
-      },
+      }),
       body: JSON.stringify({
         ...(trimmedThread ? { thread_id: trimmedThread } : {}),
         source_paths: input.sourcePaths,
@@ -592,8 +716,11 @@ export async function distributeDropboxFiles(input: {
     const payload = await readJsonPayload(response);
     const errCode = typeof payload?.error === "string" ? payload.error : "";
 
-    if (response.status === 503 || errCode === "dropbox_not_configured") {
-      return { paths_by_recipient: {}, error: tNow("dropbox.notConfiguredErr") };
+    if (response.status === 401) {
+      return { paths_by_recipient: {}, error: tNow("api.sessionExpired") };
+    }
+    if (response.status === 503 || errCode === "storage_not_configured") {
+      return { paths_by_recipient: {}, error: tNow("res.notConfiguredErr") };
     }
     if (!response.ok) {
       return { paths_by_recipient: {}, error: errCode || `HTTP ${response.status}` };
@@ -621,46 +748,75 @@ export async function distributeDropboxFiles(input: {
 
 // ---- muse thread (1:1 chat) ------------------------------------------------
 
+export const CHAT_PAGE_SIZE = 40;
+
+export interface ThreadPageCursor {
+  before: string;
+  before_id?: string | null;
+}
+
+function buildThreadPageQuery(
+  opts?: { limit?: number; cursor?: ThreadPageCursor | null },
+  extra?: Record<string, string | undefined>,
+): string {
+  const qs = new URLSearchParams();
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      if (v) qs.set(k, v);
+    }
+  }
+  qs.set("limit", String(opts?.limit ?? CHAT_PAGE_SIZE));
+  if (opts?.cursor?.before) {
+    qs.set("before", opts.cursor.before);
+    if (opts.cursor.before_id) qs.set("before_id", opts.cursor.before_id);
+  }
+  const encoded = qs.toString();
+  return encoded ? `?${encoded}` : "";
+}
+
+function parseThreadPageMeta(payload: Record<string, unknown> | null | undefined): {
+  hasMore: boolean;
+  nextCursor: ThreadPageCursor | null;
+} {
+  const hasMore = payload?.has_more === true;
+  const rawCursor = payload?.next_cursor;
+  if (
+    hasMore &&
+    rawCursor &&
+    typeof rawCursor === "object" &&
+    !Array.isArray(rawCursor) &&
+    typeof (rawCursor as Record<string, unknown>).before === "string"
+  ) {
+    const c = rawCursor as Record<string, unknown>;
+    return {
+      hasMore: true,
+      nextCursor: {
+        before: c.before as string,
+        before_id: typeof c.before_id === "string" ? c.before_id : null,
+      },
+    };
+  }
+  return { hasMore: false, nextCursor: null };
+}
+
 export async function fetchMuseThread(
   recipient: string,
   threadId?: string,
+  opts?: { limit?: number; cursor?: ThreadPageCursor | null },
 ): Promise<{
   items: ThreadItem[];
+  hasMore: boolean;
+  nextCursor: ThreadPageCursor | null;
   error: string | null;
 }> {
-  let query = db
-    .from("relay_messages")
-    .select("id,recipient,action,params,status,attempts,created_at,expires_at,claim_expires_at")
-    .eq("recipient", recipient)
-    .neq("action", "command");
-
-  if (threadId) {
-    query = query.eq("params->>thread_id", threadId);
-  } else {
-    // Direct channel: only true direct messages. Group fan-out rows carry
-    // thread_id = group_id (stamped server-side) and project conversation
-    // rows carry their conversation id — both must stay out of this view.
-    query = query.is("params->>thread_id", null);
-  }
-
-  const msgs = await query.order("created_at", { ascending: false }).limit(50);
-  if (msgs.error) return { items: [], error: msgs.error.message };
-  const rows = (msgs.data ?? []) as RelayMessage[];
-  const items: ThreadItem[] = [];
-  if (rows.length > 0) {
-    const ids = rows.map((r) => r.id);
-    const res = await db
-      .from("relay_results")
-      .select("message_id,status,output,error,created_at")
-      .in("message_id", ids);
-    if (res.error) return { items: [], error: res.error.message };
-    const byMessage = new Map<string, RelayResult>();
-    for (const r of res.data ?? []) byMessage.set(r.message_id, r as RelayResult);
-    for (const m of [...rows].reverse()) {
-      items.push({ message: m, result: byMessage.get(m.id) ?? null });
-    }
-  }
-  return { items, error: null };
+  const qs = buildThreadPageQuery(opts, { thread_id: threadId });
+  const { payload, error } = await gatewayRequest(
+    `/api/muses/${encodeURIComponent(recipient)}/thread${qs}`,
+  );
+  if (error) return { items: [], hasMore: false, nextCursor: null, error };
+  const items = Array.isArray(payload?.items) ? (payload.items as ThreadItem[]) : [];
+  const { hasMore, nextCursor } = parseThreadPageMeta(payload);
+  return { items, hasMore, nextCursor, error: null };
 }
 
 /** Page size for the Overview "Recent activity" infinite scroll feed. */
@@ -673,49 +829,21 @@ export async function fetchFleetActivity(
   items: FleetActivityItem[];
   error: string | null;
 }> {
-  const msgs = await db
-    .from("relay_messages")
-    .select("id,recipient,action,params,status,attempts,created_at,expires_at,claim_expires_at")
-    .order("created_at", { ascending: false })
-    .range(offset, offset + limit - 1);
-  if (msgs.error) return { items: [], error: msgs.error.message };
-  const rows = (msgs.data ?? []) as (RelayMessage & { recipient: string })[];
-  if (rows.length === 0) return { items: [], error: null };
-
-  const ids = rows.map((r) => r.id);
-  const res = await db
-    .from("relay_results")
-    .select("message_id,status,output,error,created_at")
-    .in("message_id", ids);
-  if (res.error) return { items: [], error: res.error.message };
-
-  const byMessage = new Map<string, RelayResult>();
-  for (const r of res.data ?? []) byMessage.set(r.message_id, r as RelayResult);
-
-  return {
-    items: rows.map((m) => ({
-      recipient: m.recipient,
-      // params->>thread_id: group fan-out rows are stamped with the group_id,
-      // conversation sends carry the conversation id, direct channel is null.
-      threadId: readThreadParam(m.params),
-      message: m,
-      result: byMessage.get(m.id) ?? null,
-    })),
-    error: null,
-  };
-}
-
-/** Extracts params.thread_id as string | null from the params JSON column. */
-function readThreadParam(params: unknown): string | null {
-  const tid = (params as { thread_id?: unknown } | null)?.thread_id;
-  return typeof tid === "string" && tid.length > 0 ? tid : null;
+  const qs = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  const { payload, error } = await gatewayRequest(`/api/fleet/activity?${qs.toString()}`);
+  if (error) return { items: [], error };
+  const items = Array.isArray(payload?.items) ? (payload.items as FleetActivityItem[]) : [];
+  return { items, error: null };
 }
 
 // ---- v9: AI usage quota reports ---------------------------------------------
 // Owner asks a muse for its AI account quota via params.command = "usage"
 // (prompt "/usage"). The muse answers with a human summary in output.text and
 // a machine JSON in output.notes (submit_result only allows
-// dropbox_paths/notes/text, so the JSON rides in notes, ≤ 2000 chars).
+// file_paths/notes/text, so the JSON rides in notes, ≤ 2000 chars).
 
 export interface UsageReport {
   plan: string;
@@ -812,39 +940,28 @@ export async function fetchUsageReports(): Promise<{
 }> {
   const reports = new Map<string, UsageReport>();
   try {
-    const msgs = await db
-      .from("relay_messages")
-      .select("id,recipient,params,created_at")
-      .eq("params->>command", "usage")
-      .order("created_at", { ascending: false })
-      .limit(100);
-    if (msgs.error) return { reports, error: msgs.error.message };
-    const rows = (msgs.data ?? []) as {
-      id: string;
-      recipient: string;
-      created_at: string;
-    }[];
-    if (rows.length === 0) return { reports, error: null };
-
-    const ids = rows.map((r) => r.id);
-    const res = await db
-      .from("relay_results")
-      .select("message_id,status,output,created_at")
-      .in("message_id", ids)
-      .eq("status", "done");
-    if (res.error) return { reports, error: res.error.message };
-
-    const messageById = new Map(rows.map((r) => [r.id, r]));
-    // Latest report per recipient: .in() results are unordered, so compare
-    // result timestamps explicitly instead of relying on row order.
-    for (const r of res.data ?? []) {
-      if (r.status !== "done") continue;
-      const msg = messageById.get(r.message_id);
-      if (!msg || !msg.recipient) continue;
-      const result = r as RelayResult;
-      const resultAt = result.created_at || msg.created_at;
-      const notesRaw = result.output?.notes ?? "";
-      const textRaw = result.output?.text ?? "";
+    const { payload, error } = await gatewayRequest("/api/fleet/usage-reports");
+    if (error) return { reports, error };
+    const rows = Array.isArray(payload?.rows)
+      ? (payload.rows as Array<{
+          recipient?: unknown;
+          created_at?: unknown;
+          result_created_at?: unknown;
+          output?: { notes?: string | null; text?: string | null } | null;
+        }>)
+      : [];
+    for (const r of rows) {
+      if (!r || typeof r !== "object") continue;
+      const recipient = typeof r.recipient === "string" ? r.recipient : "";
+      if (!recipient) continue;
+      const resultAt =
+        typeof r.result_created_at === "string" && r.result_created_at
+          ? r.result_created_at
+          : typeof r.created_at === "string"
+            ? r.created_at
+            : "";
+      const notesRaw = r.output?.notes ?? "";
+      const textRaw = r.output?.text ?? "";
       const parsed =
         parseNotesJson(notesRaw) ??
         parseTextJsonBlock(notesRaw) ??
@@ -854,11 +971,11 @@ export async function fetchUsageReports(): Promise<{
       const report = toUsageReport(parsed, resultAt);
       if (!report) continue;
 
-      const key = msg.recipient.toLowerCase();
+      const key = recipient.toLowerCase();
       const prev = reports.get(key);
       const thisMs = new Date(resultAt).getTime();
       const prevMs = prev ? new Date(prev.resultAt).getTime() : NaN;
-      if (!prev || (Number.isFinite(thisMs) && thisMs > prevMs)) {
+      if (!prev || (Number.isFinite(thisMs) && (!Number.isFinite(prevMs) || thisMs > prevMs))) {
         reports.set(key, report);
       }
     }
@@ -888,17 +1005,23 @@ export async function fetchCommandStates(): Promise<{
 }> {
   const states = new Map<string, Partial<Record<RelayCommandKind, RelayCommandState>>>();
   try {
-    const msgs = await db
-      .from("relay_messages")
-      .select("id,recipient,status,params,created_at,expires_at,claim_expires_at")
-      .eq("action", "command")
-      .order("created_at", { ascending: false })
-      .limit(300);
-    if (msgs.error) return { states, error: msgs.error.message };
-    for (const row of msgs.data ?? []) {
+    const { payload, error } = await gatewayRequest("/api/fleet/command-states");
+    if (error) return { states, error };
+    const rows = Array.isArray(payload?.rows)
+      ? (payload.rows as Array<{
+          id?: unknown;
+          recipient?: unknown;
+          status?: unknown;
+          params?: { command?: unknown } | null;
+          created_at?: unknown;
+          expires_at?: unknown;
+          claim_expires_at?: unknown;
+        }>)
+      : [];
+    for (const row of rows) {
       const recipient = typeof row.recipient === "string" ? row.recipient.toLowerCase() : "";
       if (!recipient) continue;
-      const cmdRaw = (row.params as { command?: unknown } | null)?.command;
+      const cmdRaw = row.params?.command;
       if (cmdRaw !== "usage" && cmdRaw !== "version") continue;
       let entry = states.get(recipient);
       if (!entry) {
@@ -982,54 +1105,51 @@ function batchState(
 // nobody (no fan-out rows are created for it).
 // v9: also returns the group regulation text (system prompt) for the
 // collapsed prepended block; null while the group has no rules yet.
-export async function fetchGroupThread(groupId: string): Promise<{
+export async function fetchGroupThread(
+  groupId: string,
+  opts?: { limit?: number; cursor?: ThreadPageCursor | null },
+): Promise<{
   bubbles: GroupBubble[];
   rules: string | null;
+  hasMore: boolean;
+  nextCursor: ThreadPageCursor | null;
   error: string | null;
 }> {
-  const [{ data: posts, error: pe }, { data: memberRows, error: gme }, { data: groupRows, error: ge }] =
-    await Promise.all([
-      db
-        .from("relay_group_posts")
-        .select("message_id,from_kind,from_name,turn,batch_id,created_at")
-        .eq("group_id", groupId)
-        .order("created_at", { ascending: true })
-        .limit(400),
-      db
-        .from("relay_group_members")
-        .select("muse_recipient,name")
-        .eq("group_id", groupId),
-      db
-        .from("relay_groups")
-        .select("rules")
-        .eq("id", groupId)
-        .maybeSingle(),
-    ]);
-  if (pe) return { bubbles: [], rules: null, error: pe.message };
-  if (gme) return { bubbles: [], rules: null, error: gme.message };
-  if (ge) return { bubbles: [], rules: null, error: ge.message };
-  const rules = typeof groupRows?.rules === "string" && groupRows.rules.length > 0 ? groupRows.rules : null;
-  const postRows = (posts ?? []) as GroupPost[];
+  const qs = buildThreadPageQuery(opts);
+  const { payload, error } = await gatewayRequest(
+    `/api/groups/${encodeURIComponent(groupId)}/thread${qs}`,
+  );
+  if (error) return { bubbles: [], rules: null, hasMore: false, nextCursor: null, error };
+  if (!payload) {
+    return {
+      bubbles: [],
+      rules: null,
+      hasMore: false,
+      nextCursor: null,
+      error: tNow("api.invalidJson"),
+    };
+  }
+
+  const { hasMore, nextCursor } = parseThreadPageMeta(payload);
+  const rules = typeof payload.rules === "string" && payload.rules.length > 0 ? payload.rules : null;
+  const postRows = (Array.isArray(payload.posts) ? payload.posts : []) as GroupPost[];
+  const memberRows = Array.isArray(payload.members)
+    ? (payload.members as Array<{ muse_recipient: string; name: string }>)
+    : [];
+  const msgs = Array.isArray(payload.messages) ? payload.messages : [];
+  const results = Array.isArray(payload.results) ? payload.results : [];
+  const museRows = Array.isArray(payload.muses)
+    ? (payload.muses as Array<{ recipient: string; name: string }>)
+    : [];
+
   const nameByRecipient = new Map<string, string>();
-  for (const m of memberRows ?? []) {
+  for (const m of memberRows) {
     nameByRecipient.set(String(m.muse_recipient).toLowerCase(), String(m.name));
   }
-  if (postRows.length === 0) return { bubbles: [], rules, error: null };
+  if (postRows.length === 0) return { bubbles: [], rules, hasMore, nextCursor, error: null };
 
-  const ids = [...new Set(postRows.map((p) => p.message_id))];
-  const [
-    { data: msgs, error: me },
-    { data: results, error: re },
-    { data: museRows },
-  ] = await Promise.all([
-    db.from("relay_messages").select("id,recipient,action,status,params,created_at").in("id", ids),
-    db.from("relay_results").select("message_id,status,output,error,created_at").in("message_id", ids),
-    db.from("relay_muses").select("recipient,name"),
-  ]);
-  if (me) return { bubbles: [], rules, error: me.message };
-  if (re) return { bubbles: [], rules, error: re.message };
   // Registry names fill gaps for members removed after they replied.
-  for (const m of museRows ?? []) {
+  for (const m of museRows) {
     const key = String(m.recipient).toLowerCase();
     if (!nameByRecipient.has(key)) nameByRecipient.set(key, String(m.name));
   }
@@ -1040,21 +1160,23 @@ export async function fetchGroupThread(groupId: string): Promise<{
     recipient: string;
     action?: string;
     status: string;
-    params: { prompt?: string; reference_dropbox_paths?: unknown; reply_to?: unknown };
+    params: { prompt?: string; reference_file_paths?: unknown; reply_to?: unknown };
   };
   const msgMap = new Map<string, MsgRow>(
-    (msgs ?? [])
-      .filter((m) => (m as MsgRow).action !== "command")
-      .map((m) => [m.id, m as MsgRow]),
+    (msgs as MsgRow[])
+      .filter((m) => m.action !== "command")
+      .map((m) => [m.id, m]),
   );
-  const resMap = new Map<string, RelayResult>((results ?? []).map((r) => [r.message_id, r as RelayResult]));
+  const resMap = new Map<string, RelayResult>(
+    (results as RelayResult[]).map((r) => [r.message_id, r]),
+  );
 
   const bubbles: GroupBubble[] = [];
 
   // Bridge hand-off refs ride in fan-out row params — keep string entries only
-  // (the edge already caps at 4 and validates prefix, this is just type guard).
+  // (the server already caps at 4 and validates prefix, this is just type guard).
   const readRefPaths = (params: MsgRow["params"] | undefined): string[] => {
-    const raw = params?.reference_dropbox_paths;
+    const raw = params?.reference_file_paths;
     if (!Array.isArray(raw)) return [];
     return raw.filter((p): p is string => typeof p === "string" && p.length > 0);
   };
@@ -1115,15 +1237,17 @@ export async function fetchGroupThread(groupId: string): Promise<{
       time: result?.created_at ?? p.created_at,
       state,
       text: result?.output?.text ?? "",
-      paths: result?.output?.dropbox_paths ?? [],
+      paths: result?.output?.file_paths ?? [],
       refPaths: readRefPaths(msg.params),
       notes: result?.output?.notes ?? null,
+      workerChatId: result?.worker_chat_id ?? null,
+      runnerId: result?.runner_id ?? null,
       error: state === "failed" ? result?.error ?? tNow("api.failed") : null,
     });
   }
 
   bubbles.sort((a, b) => a.time.localeCompare(b.time));
-  return { bubbles, rules, error: null };
+  return { bubbles, rules, hasMore, nextCursor, error: null };
 }
 
 // ---- v7: OpenAI Compatible Agents ------------------------------------------
@@ -1132,11 +1256,10 @@ export async function listOpenAIAgents(): Promise<{
   data: OpenAIAgent[];
   error: string | null;
 }> {
-  const { data, error } = await db
-    .from("relay_agents_openai")
-    .select("id,name,base_url,model,api_key,system_prompt,created_at")
-    .order("created_at", { ascending: true });
-  return { data: (data ?? []) as OpenAIAgent[], error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/openai-agents");
+  if (error) return { data: [], error };
+  const data = Array.isArray(payload?.data) ? (payload.data as OpenAIAgent[]) : [];
+  return { data, error: null };
 }
 
 export async function createOpenAIAgent(input: {
@@ -1144,24 +1267,17 @@ export async function createOpenAIAgent(input: {
   base_url: string;
   model: string;
   api_key: string;
+  wire_api?: OpenAIWireApi;
   system_prompt: string;
+  modality?: "chat" | "image";
+  image_config?: ImageAgentConfig;
 }): Promise<{ data?: OpenAIAgent; error: string | null }> {
-  const auth = await requireUserId();
-  if (!auth.userId) return { error: auth.error };
-
-  const { data, error } = await db
-    .from("relay_agents_openai")
-    .insert({
-      owner_id: auth.userId,
-      name: input.name,
-      base_url: input.base_url,
-      model: input.model,
-      api_key: input.api_key,
-      system_prompt: input.system_prompt,
-    })
-    .select("id,name,base_url,model,api_key,system_prompt,created_at")
-    .single();
-  return { data: data as OpenAIAgent | undefined, error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/openai-agents", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { error };
+  return { data: payload?.data as OpenAIAgent | undefined, error: null };
 }
 
 export async function updateOpenAIAgent(
@@ -1171,55 +1287,50 @@ export async function updateOpenAIAgent(
     base_url: string;
     model: string;
     api_key: string;
+    wire_api?: OpenAIWireApi;
     system_prompt: string;
+    modality?: "chat" | "image";
+    image_config?: ImageAgentConfig;
+    archived_at?: string | null;
   },
 ): Promise<string | null> {
-  const { error } = await db
-    .from("relay_agents_openai")
-    .update({
-      name: input.name,
-      base_url: input.base_url,
-      model: input.model,
-      api_key: input.api_key,
-      system_prompt: input.system_prompt,
-    })
-    .eq("id", id);
-  if (error) return error.message;
-
-  await db
-    .from("relay_project_agents")
-    .update({ agent_name: input.name })
-    .eq("agent_kind", "openai")
-    .eq("agent_ref", id);
-  return null;
+  const { error } = await gatewayRequest(`/api/openai-agents/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+  return error;
 }
 
 export async function deleteOpenAIAgent(id: string): Promise<string | null> {
-  const { error: apiErr } = await gatewayRequest(
+  const { error } = await gatewayRequest(
     `/api/agents/openai/${encodeURIComponent(id)}`,
     { method: "DELETE" },
   );
-  if (!apiErr) return null;
-  if (apiErr !== "not_found" && apiErr !== "service_role_missing") {
-    return apiErr;
-  }
-
-  const paErr = await deleteProjectAgentByRef("openai", id);
-  if (paErr) return paErr;
-
-  await db.from("relay_openai_messages").delete().eq("agent_ref", id);
-
-  const { error } = await db
-    .from("relay_agents_openai")
-    .delete()
-    .eq("id", id);
-  return error?.message ?? null;
+  return error;
 }
 
-export function buildChatCompletionsUrl(baseUrl: string): string {
+export function buildOpenAITargetUrl(
+  baseUrl: string,
+  wireApi: OpenAIWireApi = "chat_completions",
+): string {
   const clean = baseUrl.trim().replace(/\/+$/, "");
-  if (clean.toLowerCase().endsWith("/chat/completions")) return clean;
+  const lower = clean.toLowerCase();
+  if (wireApi === "responses") {
+    return lower.endsWith("/responses") ? clean : `${clean}/responses`;
+  }
+  if (wireApi === "anthropic") {
+    if (lower.endsWith("/messages")) return clean;
+    return lower.endsWith("/v1") ? `${clean}/messages` : `${clean}/v1/messages`;
+  }
+  if (lower.endsWith("/chat/completions")) return clean;
   return `${clean}/chat/completions`;
+}
+
+export function buildChatCompletionsUrl(
+  baseUrl: string,
+  wireApi: OpenAIWireApi = "chat_completions",
+): string {
+  return buildOpenAITargetUrl(baseUrl, wireApi);
 }
 
 function isAbortError(err: unknown): boolean {
@@ -1233,6 +1344,7 @@ function mapOpenAIProxyError(codeOrMsg: string): string {
     case "timeout_45s":
     case "timeout_20s":
       return tNow("api.timeoutTest");
+    case "timeout_300s":
     case "timeout_180s":
     case "timeout_60s":
       return tNow("api.timeoutChat");
@@ -1248,13 +1360,11 @@ function mapOpenAIProxyError(codeOrMsg: string): string {
 }
 
 export async function testOpenAIAgentConnection(
-  agent: Pick<OpenAIAgent, "base_url" | "model" | "api_key"> & { id?: string },
+  agent: Pick<OpenAIAgent, "base_url" | "model" | "api_key"> & {
+    id?: string;
+    wire_api?: OpenAIWireApi;
+  },
 ): Promise<{ ok: boolean; latencyMs: number; reply?: string; error?: string }> {
-  const jwt = await getOwnerJwt();
-  if (!jwt) {
-    return { ok: false, latencyMs: 0, error: tNow("api.sessionExpired") };
-  }
-
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 50000);
   const started = performance.now();
@@ -1262,15 +1372,16 @@ export async function testOpenAIAgentConnection(
   try {
     const res = await fetch("/api/openai/test", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${jwt}`,
+      credentials: "same-origin",
+      headers: buildAuthHeaders({
         "Content-Type": "application/json",
-      },
+      }),
       body: JSON.stringify({
         ...(agent.id ? { agent_id: agent.id } : {}),
         base_url: agent.base_url,
         model: agent.model,
         api_key: agent.api_key,
+        ...(agent.wire_api ? { wire_api: agent.wire_api } : {}),
       }),
       signal: controller.signal,
     });
@@ -1278,6 +1389,10 @@ export async function testOpenAIAgentConnection(
     const payload = await readJsonPayload(res);
     const latencyMs =
       typeof payload?.latencyMs === "number" ? payload.latencyMs : fallbackLatency;
+
+    if (res.status === 401) {
+      return { ok: false, latencyMs, error: tNow("api.sessionExpired") };
+    }
 
     if (!payload) {
       return {
@@ -1321,7 +1436,16 @@ export interface OpenAIChatHistoryTurn {
 export interface OpenAIChatOptions {
   signal?: AbortSignal;
   conversationId?: string;
-  attachmentDropboxPaths?: string[];
+  attachmentFilePaths?: string[];
+  messageId?: string;
+  onDelta?: (text: string) => void;
+}
+
+export interface OpenAIStructuredMessageItem {
+  recipient: string | null;
+  recipient_kind?: "muse" | "openai" | null;
+  recipient_ref?: string | null;
+  content: string;
 }
 
 export async function callOpenAIChatCompletion(
@@ -1329,18 +1453,24 @@ export async function callOpenAIChatCompletion(
   history: OpenAIChatHistoryTurn[],
   prompt: string,
   options?: AbortSignal | OpenAIChatOptions,
-): Promise<{ content?: string; error?: string }> {
+): Promise<{
+  content?: string;
+  chatType?: "single" | "multiple";
+  messages?: OpenAIStructuredMessageItem[];
+  error?: string;
+  verboseExchangeId?: string;
+}> {
   const opts: OpenAIChatOptions =
     options && options instanceof AbortSignal ? { signal: options } : (options ?? {});
   const signal = opts.signal;
 
-  const jwt = await getOwnerJwt();
-  if (!jwt) {
-    return { error: tNow("api.sessionExpired") };
-  }
-
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 190000);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const resetTimeout = () => {
+    clearTimeout(timeout);
+    timeout = setTimeout(() => controller.abort(), 310_000);
+  };
+  resetTimeout();
   const onExternalAbort = () => controller.abort();
   signal?.addEventListener("abort", onExternalAbort);
 
@@ -1360,36 +1490,90 @@ export async function callOpenAIChatCompletion(
   try {
     const res = await fetch("/api/openai/chat", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${jwt}`,
+      credentials: "same-origin",
+      headers: buildAuthHeaders({
         "Content-Type": "application/json",
-      },
+      }),
       body: JSON.stringify({
         agent_id: agent.id,
+        ...(opts.onDelta ? { stream: true } : {}),
         messages,
         ...(opts.conversationId ? { conversation_id: opts.conversationId } : {}),
-        ...(opts.attachmentDropboxPaths && opts.attachmentDropboxPaths.length > 0
-          ? { attachment_dropbox_paths: opts.attachmentDropboxPaths }
+        ...(opts.messageId ? { message_id: opts.messageId } : {}),
+        ...(opts.attachmentFilePaths && opts.attachmentFilePaths.length > 0
+          ? { attachment_file_paths: opts.attachmentFilePaths }
           : {}),
       }),
       signal: controller.signal,
     });
 
-    const payload = await readJsonPayload(res);
+    if (res.status === 401) {
+      return { error: tNow("api.sessionExpired") };
+    }
+
+    let payload: Record<string, unknown> | null = null;
+    if (res.ok && res.body && res.headers.get("content-type")?.includes("text/event-stream")) {
+      await readSseJsonStream(res.body, (event, parsed) => {
+        if (!parsed || typeof parsed !== "object") return;
+        resetTimeout();
+        const frame = parsed as Record<string, unknown>;
+        if (event === "delta" && typeof frame.text === "string") opts.onDelta?.(frame.text);
+        if (event === "done") payload = frame;
+      });
+    } else {
+      payload = await readJsonPayload(res);
+    }
     if (!payload) {
       return { error: res.ok ? tNow("api.invalidJson") : `HTTP ${res.status}` };
     }
 
     const rawErr = typeof payload.error === "string" && payload.error ? payload.error : "";
+    const verboseExchangeId = typeof payload.verbose_exchange_id === "string" ? payload.verbose_exchange_id : undefined;
     if (!res.ok || rawErr) {
-      return { error: mapOpenAIProxyError(rawErr || `HTTP ${res.status}`) };
+      return { error: mapOpenAIProxyError(rawErr || `HTTP ${res.status}`), verboseExchangeId };
     }
 
-    const content = typeof payload.content === "string" ? payload.content : "";
+    const chatType =
+      payload.chat_type === "single" || payload.chat_type === "multiple"
+        ? payload.chat_type
+        : undefined;
+    const parsedMessages = Array.isArray(payload.messages)
+      ? payload.messages
+          .filter((m): m is Record<string, unknown> => Boolean(m) && typeof m === "object")
+          .map((m) => ({
+            recipient: typeof m.recipient === "string" && m.recipient.trim() ? m.recipient.trim() : null,
+            recipient_kind:
+              m.recipient_kind === "muse" || m.recipient_kind === "openai"
+                ? (m.recipient_kind as "muse" | "openai")
+                : m.recipient_kind === null
+                  ? null
+                  : undefined,
+            recipient_ref:
+              typeof m.recipient_ref === "string"
+                ? m.recipient_ref
+                : m.recipient_ref === null
+                  ? null
+                  : undefined,
+            content: typeof m.content === "string" ? m.content : "",
+          }))
+          .filter((m) => m.content.trim().length > 0)
+      : undefined;
+
+    const rawContent = typeof payload.content === "string" ? payload.content : "";
+    const content = rawContent.trim()
+      ? rawContent
+      : parsedMessages && parsedMessages.length > 0
+        ? parsedMessages.map((m) => m.content).join("\n\n")
+        : "";
     if (!content.trim()) {
-      return { error: tNow("api.emptyReply") };
+      return { error: tNow("api.emptyReply"), verboseExchangeId };
     }
-    return { content };
+    return {
+      content,
+      ...(chatType ? { chatType } : {}),
+      ...(parsedMessages && parsedMessages.length > 0 ? { messages: parsedMessages } : {}),
+      verboseExchangeId,
+    };
   } catch (err) {
     if (isAbortError(err)) {
       return { error: tNow("api.timeoutChat") };
@@ -1407,139 +1591,64 @@ export async function listProjects(): Promise<{
   data: Project[];
   error: string | null;
 }> {
-  const { data, error } = await db
-    .from("relay_projects")
-    .select("id,name,description,created_at")
-    .order("created_at", { ascending: true });
-  return { data: (data ?? []) as Project[], error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/projects");
+  if (error) return { data: [], error };
+  const data = Array.isArray(payload?.data) ? (payload.data as Project[]) : [];
+  return { data, error: null };
 }
 
 export async function createProject(input: {
   name: string;
   description: string;
 }): Promise<{ data?: Project; error: string | null }> {
-  const auth = await requireUserId();
-  if (!auth.userId) return { error: auth.error };
-
-  const { data, error } = await db
-    .from("relay_projects")
-    .insert({
-      owner_id: auth.userId,
-      name: input.name,
-      description: input.description,
-    })
-    .select("id,name,description,created_at")
-    .single();
-  return { data: data as Project | undefined, error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/projects", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { error };
+  return { data: payload?.data as Project | undefined, error: null };
 }
 
 export async function updateProject(
   id: string,
   input: { name: string; description: string },
 ): Promise<string | null> {
-  const { error } = await db
-    .from("relay_projects")
-    .update({ name: input.name, description: input.description })
-    .eq("id", id);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(`/api/projects/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+  return error;
 }
 
 export async function deleteProject(id: string): Promise<string | null> {
-  // Clean up any relay_groups linked by this project's conversations
-  const { data: convs } = await db
-    .from("relay_conversations")
-    .select("group_id")
-    .eq("project_id", id)
-    .not("group_id", "is", null);
-
-  const { error } = await db.from("relay_projects").delete().eq("id", id);
-  if (error) return error.message;
-
-  const groupIds = (convs ?? [])
-    .map((c) => (c as { group_id: string | null }).group_id)
-    .filter((gid): gid is string => Boolean(gid));
-  if (groupIds.length > 0) {
-    await db.from("relay_groups").delete().in("id", groupIds);
-  }
-  return null;
+  const { error } = await gatewayRequest(`/api/projects/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  return error;
 }
 
 export async function listProjectAgents(): Promise<{
   data: ProjectAgent[];
   error: string | null;
 }> {
-  const { data, error } = await db
-    .from("relay_project_agents")
-    .select("id,project_id,agent_kind,agent_ref,agent_name,created_at")
-    .order("created_at", { ascending: true });
-  return { data: (data ?? []) as ProjectAgent[], error: error?.message ?? null };
+  const { payload, error } = await gatewayRequest("/api/project-agents");
+  if (error) return { data: [], error };
+  const data = Array.isArray(payload?.data) ? (payload.data as ProjectAgent[]) : [];
+  return { data, error: null };
 }
 
 export async function syncProjectAgents(
   projectId: string,
   desired: { agent_kind: AgentKind; agent_ref: string; agent_name: string }[],
 ): Promise<string | null> {
-  const auth = await requireUserId();
-  if (!auth.userId) return auth.error;
-
-  const { data: existingRows, error: fetchErr } = await db
-    .from("relay_project_agents")
-    .select("id,agent_kind,agent_ref,agent_name")
-    .eq("project_id", projectId);
-  if (fetchErr) return fetchErr.message;
-
-  const existing = (existingRows ?? []) as {
-    id: string;
-    agent_kind: AgentKind;
-    agent_ref: string;
-    agent_name: string;
-  }[];
-
-  const keyOf = (k: AgentKind, ref: string) => `${k}:${ref}`;
-  const desiredMap = new Map(desired.map((d) => [keyOf(d.agent_kind, d.agent_ref), d]));
-  const existingMap = new Map(existing.map((e) => [keyOf(e.agent_kind, e.agent_ref), e]));
-
-  const toDeleteIds = existing
-    .filter((e) => !desiredMap.has(keyOf(e.agent_kind, e.agent_ref)))
-    .map((e) => e.id);
-
-  if (toDeleteIds.length > 0) {
-    const { error: delErr } = await db
-      .from("relay_project_agents")
-      .delete()
-      .in("id", toDeleteIds);
-    if (delErr) return delErr.message;
-  }
-
-  const toInsert = desired
-    .filter((d) => !existingMap.has(keyOf(d.agent_kind, d.agent_ref)))
-    .map((d) => ({
-      project_id: projectId,
-      owner_id: auth.userId,
-      agent_kind: d.agent_kind,
-      agent_ref: d.agent_ref,
-      agent_name: d.agent_name,
-    }));
-
-  if (toInsert.length > 0) {
-    const { error: insErr } = await db.from("relay_project_agents").insert(toInsert);
-    if (insErr) return insErr.message;
-  }
-
-  const toRename = existing.filter((e) => {
-    const target = desiredMap.get(keyOf(e.agent_kind, e.agent_ref));
-    return target && target.agent_name !== e.agent_name;
-  });
-  for (const e of toRename) {
-    const target = desiredMap.get(keyOf(e.agent_kind, e.agent_ref));
-    if (!target) continue;
-    await db
-      .from("relay_project_agents")
-      .update({ agent_name: target.agent_name })
-      .eq("id", e.id);
-  }
-
-  return null;
+  const { error } = await gatewayRequest(
+    `/api/projects/${encodeURIComponent(projectId)}/agents`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ desired }),
+    },
+  );
+  return error;
 }
 
 export async function removeProjectAgent(
@@ -1547,13 +1656,11 @@ export async function removeProjectAgent(
   agentKind: AgentKind,
   agentRef: string,
 ): Promise<string | null> {
-  const { error } = await db
-    .from("relay_project_agents")
-    .delete()
-    .eq("project_id", projectId)
-    .eq("agent_kind", agentKind)
-    .eq("agent_ref", agentRef);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(
+    `/api/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(agentKind)}/${encodeURIComponent(agentRef)}`,
+    { method: "DELETE" },
+  );
+  return error;
 }
 
 // ---- v7: Conversations & OpenAI Messages -----------------------------------
@@ -1588,41 +1695,35 @@ function normalizeConversation(row: Record<string, unknown>): Conversation {
       typeof row.system_prompt === "string" && row.system_prompt.length > 0
         ? row.system_prompt
         : null,
+    is_production: Boolean(row.is_production),
+    production_project_id:
+      typeof row.production_project_id === "string" && row.production_project_id.trim().length > 0
+        ? row.production_project_id.trim()
+        : null,
+    production_tool_id:
+      typeof row.production_tool_id === "string" && row.production_tool_id.trim().length > 0
+        ? row.production_tool_id.trim()
+        : null,
+    production_manager_enabled: Boolean(row.production_manager_enabled),
+    production_manager_status:
+      typeof row.production_manager_status === "string" &&
+      row.production_manager_status.trim().length > 0
+        ? row.production_manager_status.trim()
+        : null,
     created_at: String(row.created_at),
   };
-}
-
-function isMissingSchemaColumnError(err: { code?: string; message?: string } | null): boolean {
-  if (!err) return false;
-  const code = err.code ?? "";
-  const msg = (err.message ?? "").toLowerCase();
-  return (
-    code === "42703" ||
-    code === "PGRST204" ||
-    msg.includes("does not exist") ||
-    msg.includes("schema cache")
-  );
 }
 
 export async function listConversations(): Promise<{
   data: Conversation[];
   error: string | null;
 }> {
-  let { data, error } = await db
-    .from("relay_conversations")
-    .select("id,project_id,title,mode,group_id,participants,system_prompt,created_at")
-    .order("created_at", { ascending: true });
-  if (isMissingSchemaColumnError(error)) {
-    const legacy = await db
-      .from("relay_conversations")
-      .select("id,project_id,title,mode,group_id,participants,created_at")
-      .order("created_at", { ascending: true });
-    data = legacy.data as typeof data;
-    error = legacy.error;
-  }
+  const { payload, error } = await gatewayRequest("/api/conversations");
+  if (error) return { data: [], error };
+  const rawList = Array.isArray(payload?.data) ? payload.data : [];
   return {
-    data: (data ?? []).map((r) => normalizeConversation(r as Record<string, unknown>)),
-    error: error?.message ?? null,
+    data: rawList.map((r) => normalizeConversation(r as Record<string, unknown>)),
+    error: null,
   };
 }
 
@@ -1633,33 +1734,31 @@ export async function createConversation(input: {
   group_id: string | null;
   participants: ConversationParticipant[];
 }): Promise<{ data?: Conversation; error: string | null }> {
-  const auth = await requireUserId();
-  if (!auth.userId) return { error: auth.error };
+  const { payload, error } = await gatewayRequest("/api/conversations", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { error };
+  const row = payload?.data;
+  if (!row || typeof row !== "object") return { error: tNow("api.createConvFailed") };
+  return { data: normalizeConversation(row as Record<string, unknown>), error: null };
+}
 
-  const payload = {
-    project_id: input.project_id,
-    owner_id: auth.userId,
-    title: input.title,
-    mode: input.mode,
-    group_id: input.group_id,
-    participants: input.participants,
-  };
-  let { data, error } = await db
-    .from("relay_conversations")
-    .insert(payload)
-    .select("id,project_id,title,mode,group_id,participants,system_prompt,created_at")
-    .single();
-  if (isMissingSchemaColumnError(error)) {
-    const legacy = await db
-      .from("relay_conversations")
-      .insert(payload)
-      .select("id,project_id,title,mode,group_id,participants,created_at")
-      .single();
-    data = legacy.data as typeof data;
-    error = legacy.error;
+export async function renameConversation(id: string, title: string): Promise<Conversation> {
+  const trimmed = title.trim();
+  const { payload, error } = await gatewayRequest(
+    `/api/conversations/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ title: trimmed }),
+    },
+  );
+  if (error) throw new Error(error);
+  const row = payload?.data;
+  if (!row || typeof row !== "object") {
+    throw new Error(tNow("api.failed"));
   }
-  if (error || !data) return { error: error?.message ?? tNow("api.createConvFailed") };
-  return { data: normalizeConversation(data as Record<string, unknown>), error: null };
+  return normalizeConversation(row as Record<string, unknown>);
 }
 
 export async function updateConversationSystemPrompt(
@@ -1667,29 +1766,29 @@ export async function updateConversationSystemPrompt(
   systemPrompt: string | null,
 ): Promise<string | null> {
   const trimmed = systemPrompt?.trim() ?? "";
-  const { error } = await db
-    .from("relay_conversations")
-    .update({ system_prompt: trimmed.length > 0 ? trimmed : null })
-    .eq("id", conversationId);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(
+    `/api/conversations/${encodeURIComponent(conversationId)}/system-prompt`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ system_prompt: trimmed.length > 0 ? trimmed : null }),
+    },
+  );
+  return error;
 }
 
 export async function deleteConversation(
   id: string,
-  groupId?: string | null,
+  _groupId?: string | null,
 ): Promise<string | null> {
-  const { error } = await db.from("relay_conversations").delete().eq("id", id);
-  if (error) return error.message;
-  if (groupId) {
-    await db.from("relay_groups").delete().eq("id", groupId);
-  }
-  await db.from("relay_messages").delete().eq("params->>thread_id", id);
-  return null;
+  const { error } = await gatewayRequest(`/api/conversations/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  return error;
 }
 
 function normalizeOpenAIMessage(row: Record<string, unknown>): OpenAIMessage {
-  const rawPaths = row.dropbox_paths;
-  const dropbox_paths = Array.isArray(rawPaths)
+  const rawPaths = row.file_paths;
+  const file_paths = Array.isArray(rawPaths)
     ? rawPaths.filter((p): p is string => typeof p === "string" && p.length > 0)
     : [];
   return {
@@ -1699,7 +1798,7 @@ function normalizeOpenAIMessage(row: Record<string, unknown>): OpenAIMessage {
     agent_ref: row.agent_ref ? String(row.agent_ref) : null,
     agent_name: String(row.agent_name ?? ""),
     content: String(row.content ?? ""),
-    dropbox_paths,
+    file_paths,
     reply_to: parseReplyTo(row.reply_to),
     // v10 cross-tag: "pending" rows are dispatch requests and must survive
     // normalization untouched (they render as typing bubbles, never text).
@@ -1710,32 +1809,27 @@ function normalizeOpenAIMessage(row: Record<string, unknown>): OpenAIMessage {
   };
 }
 
-export async function fetchOpenAIMessages(conversationId: string): Promise<{
+export async function fetchOpenAIMessages(
+  conversationId: string,
+  opts?: { limit?: number; cursor?: ThreadPageCursor | null },
+): Promise<{
   data: OpenAIMessage[];
+  hasMore: boolean;
+  nextCursor: ThreadPageCursor | null;
   error: string | null;
 }> {
-  let { data, error } = await db
-    .from("relay_openai_messages")
-    .select(
-      "id,conversation_id,role,agent_ref,agent_name,content,dropbox_paths,reply_to,status,error,turn,created_at",
-    )
-    .eq("conversation_id", conversationId)
-    .order("created_at", { ascending: true })
-    .limit(300);
-  if (isMissingSchemaColumnError(error)) {
-    // Pre-v10 schema (no turn / dropbox_paths / reply_to columns yet).
-    const legacy = await db
-      .from("relay_openai_messages")
-      .select("id,conversation_id,role,agent_ref,agent_name,content,status,error,created_at")
-      .eq("conversation_id", conversationId)
-      .order("created_at", { ascending: true })
-      .limit(300);
-    data = legacy.data as typeof data;
-    error = legacy.error;
-  }
+  const qs = buildThreadPageQuery(opts);
+  const { payload, error } = await gatewayRequest(
+    `/api/conversations/${encodeURIComponent(conversationId)}/openai-messages${qs}`,
+  );
+  if (error) return { data: [], hasMore: false, nextCursor: null, error };
+  const rawList = Array.isArray(payload?.data) ? payload.data : [];
+  const { hasMore, nextCursor } = parseThreadPageMeta(payload);
   return {
-    data: (data ?? []).map((r) => normalizeOpenAIMessage(r as Record<string, unknown>)),
-    error: error?.message ?? null,
+    data: rawList.map((r) => normalizeOpenAIMessage(r as Record<string, unknown>)),
+    hasMore,
+    nextCursor,
+    error: null,
   };
 }
 
@@ -1745,88 +1839,68 @@ export async function insertOpenAIMessage(input: {
   agent_ref: string | null;
   agent_name: string;
   content: string;
-  dropbox_paths?: string[];
+  file_paths?: string[];
   reply_to?: ReplyToMeta | null;
   status?: "done" | "failed";
   error?: string | null;
+  verbose_exchange_id?: string;
 }): Promise<{ data?: OpenAIMessage; error: string | null }> {
-  const auth = await requireUserId();
-  if (!auth.userId) return { error: auth.error };
-
-  const baseRow = {
-    conversation_id: input.conversation_id,
-    owner_id: auth.userId,
-    role: input.role,
-    agent_ref: input.agent_ref,
-    agent_name: input.agent_name,
-    content: input.content,
-    status: input.status ?? "done",
-    error: input.error ?? null,
-  };
-
-  let { data, error } = await db
-    .from("relay_openai_messages")
-    .insert({
-      ...baseRow,
-      ...(input.dropbox_paths !== undefined ? { dropbox_paths: input.dropbox_paths } : {}),
-      ...(input.reply_to !== undefined ? { reply_to: input.reply_to } : {}),
-    })
-    .select(
-      "id,conversation_id,role,agent_ref,agent_name,content,dropbox_paths,reply_to,status,error,created_at",
-    )
-    .single();
-  if (isMissingSchemaColumnError(error)) {
-    const legacy = await db
-      .from("relay_openai_messages")
-      .insert(baseRow)
-      .select("id,conversation_id,role,agent_ref,agent_name,content,status,error,created_at")
-      .single();
-    data = legacy.data as typeof data;
-    error = legacy.error;
-  }
+  const { payload, error } = await gatewayRequest(
+    `/api/conversations/${encodeURIComponent(input.conversation_id)}/openai-messages`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        role: input.role,
+        agent_ref: input.agent_ref,
+        agent_name: input.agent_name,
+        content: input.content,
+        ...(input.file_paths !== undefined ? { file_paths: input.file_paths } : {}),
+        ...(input.reply_to !== undefined ? { reply_to: input.reply_to } : {}),
+        status: input.status ?? "done",
+        error: input.error ?? null,
+        verbose_exchange_id: input.verbose_exchange_id,
+      }),
+    },
+  );
+  if (error) return { error };
+  const row = payload?.data;
   return {
-    data: data ? normalizeOpenAIMessage(data as Record<string, unknown>) : undefined,
-    error: error?.message ?? null,
+    data: row && typeof row === "object"
+      ? normalizeOpenAIMessage(row as Record<string, unknown>)
+      : undefined,
+    error: null,
   };
 }
 
 /** v10 cross-tag: flips a pending dispatch-request row to done/failed after
- * the dashboard dispatched the tagged collaborator. Owner RLS scopes the
- * update to this owner's own rows. */
+ * the dashboard dispatched the tagged collaborator. */
 export async function updateOpenAIMessage(
   id: string,
-  patch: { status: "done" | "failed" | "pending"; content?: string; error?: string | null },
+  patch: { status: "done" | "failed" | "pending"; content?: string; error?: string | null; verbose_exchange_id?: string },
 ): Promise<string | null> {
   if (Object.keys(patch).length === 0) return null;
-  const { error } = await db
-    .from("relay_openai_messages")
-    .update(patch)
-    .eq("id", id);
-  return error?.message ?? null;
+  const { error } = await gatewayRequest(`/api/openai-messages/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+  return error;
 }
 
-/** Atomic dispatch claim for a pending row. PostgREST re-evaluates the WHERE
- * under the row lock, so with two tabs polling the same conversation exactly
- * one `update().select()` returns a row — the loser sees 0 and skips. The
- * 5-minute stale window reclaims claims from a tab that died mid-dispatch
- * (upstream timeout ceiling is 180s + latency). */
+/** Atomic dispatch claim for a pending row. */
 export async function claimPendingOpenAIMessage(id: string): Promise<boolean> {
-  const staleBefore = new Date(Date.now() - 5 * 60_000).toISOString();
-  const { data, error } = await db
-    .from("relay_openai_messages")
-    .update({ claimed_at: new Date().toISOString() })
-    .eq("id", id)
-    .eq("status", "pending")
-    // The ISO value carries colons — double-quote it so PostgREST's or=
-    // parser treats it as one literal, not field:op fragments.
-    .or(`claimed_at.is.null,claimed_at.lt."${staleBefore}"`)
-    .select("id");
-  return !error && (data?.length ?? 0) === 1;
+  const { payload, error } = await gatewayRequest(
+    `/api/openai-messages/${encodeURIComponent(id)}/claim`,
+    { method: "POST" },
+  );
+  return !error && payload?.claimed === true;
 }
 
 // ---- v1 gateway: API keys & usage analytics (server /api/*, owner JWT) ------
 
+export type ApiKeyKind = "openai" | "desk";
+
 export interface ApiKeyRow {
+  kind?: ApiKeyKind;
   id: string;
   name: string;
   prefix: string;
@@ -1838,10 +1912,11 @@ export interface ApiKeyRow {
 }
 
 export interface CreatedApiKey {
+  kind?: ApiKeyKind;
   id: string;
   name: string;
   prefix: string;
-  /** Full secret — returned once at creation, never again. */
+  /** Full secret returned by the credential creation endpoint. */
   key: string;
   created_at: string;
   expires_at: string | null;
@@ -1886,26 +1961,31 @@ export interface RelayUsageSummary {
   days: RelayUsageDay[];
 }
 
-/** Shared JSON call to the v1 gateway with the owner's Supabase JWT. */
+/** Shared JSON call to the local owner API (`mr_session` cookie + optional Bearer token). */
 async function gatewayRequest(
   url: string,
   init?: RequestInit,
 ): Promise<{ payload: Record<string, unknown> | null; error: string | null }> {
-  const jwt = await getOwnerJwt();
-  if (!jwt) {
-    return { payload: null, error: tNow("api.sessionExpired") };
-  }
   try {
+    const extraHeaders =
+      init?.headers && !Array.isArray(init.headers) && !(init.headers instanceof Headers)
+        ? (init.headers as Record<string, string>)
+        : {};
     const res = await fetch(url, {
       ...init,
-      headers: {
-        Authorization: `Bearer ${jwt}`,
+      credentials: "same-origin",
+      headers: buildAuthHeaders({
         ...(init?.body ? { "Content-Type": "application/json" } : {}),
-        ...(init?.headers ?? {}),
-      },
+        ...extraHeaders,
+      }),
     });
     const payload = await readJsonPayload(res);
     if (!res.ok) {
+      if (res.status === 401) {
+        setAuthToken(null);
+        window.dispatchEvent(new Event("mr:session-expired"));
+        return { payload, error: tNow("api.sessionExpired") };
+      }
       const errMsg =
         typeof payload?.message === "string" && payload.message.trim()
           ? payload.message.trim()
@@ -1952,6 +2032,44 @@ export async function fetchApiKeys(): Promise<{ keys: ApiKeyRow[]; error: string
   return { keys, error: null };
 }
 
+export async function fetchManagedApiKeys(): Promise<{ keys: ApiKeyRow[]; error: string | null }> {
+  const [openai, desk] = await Promise.all([
+    fetchApiKeys(),
+    gatewayRequest("/api/desk/credentials"),
+  ]);
+  const error = openai.error ?? desk.error;
+  if (error) return { keys: [], error };
+  const rows = desk.payload?.credentials;
+  if (!Array.isArray(rows)) return { keys: [], error: tNow("api.invalidJson") };
+  const desktopKeys = rows.flatMap((item: unknown) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    const { token, ...metadata } = item as Record<string, unknown>;
+    const row = apiKeyFromRow({ ...metadata, prefix: "sk-desk-", key: token });
+    return row ? [{ ...row, kind: "desk" as const }] : [];
+  });
+  return { keys: [...openai.keys, ...desktopKeys], error: null };
+}
+
+export async function createDesktopApiKey(
+  name: string,
+  canCreateProjects: boolean,
+): Promise<{ key: CreatedApiKey | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/desk/credentials", {
+    method: "POST",
+    body: JSON.stringify({ name, can_create_projects: canCreateProjects }),
+  });
+  if (error) return { key: null, error };
+  if (typeof payload?.id !== "string" || typeof payload.name !== "string" ||
+      typeof payload.token !== "string" || typeof payload.created_at !== "string") {
+    return { key: null, error: tNow("api.invalidJson") };
+  }
+  return {
+    key: { kind: "desk", id: payload.id, name: payload.name, key: payload.token,
+      prefix: "sk-desk-", created_at: payload.created_at, expires_at: null },
+    error: null,
+  };
+}
+
 export async function createApiKey(
   name: string,
   expiresAt?: string,
@@ -1988,8 +2106,10 @@ export async function createApiKey(
 
 export async function revokeApiKey(
   id: string,
+  kind: ApiKeyKind = "openai",
 ): Promise<{ ok: boolean; error: string | null }> {
-  const { payload, error } = await gatewayRequest(`/api/keys/${encodeURIComponent(id)}/revoke`, {
+  const endpoint = kind === "desk" ? "/api/desk/credentials" : "/api/keys";
+  const { payload, error } = await gatewayRequest(`${endpoint}/${encodeURIComponent(id)}/revoke`, {
     method: "POST",
   });
   if (error) return { ok: false, error };
@@ -1998,8 +2118,10 @@ export async function revokeApiKey(
 
 export async function deleteApiKey(
   id: string,
+  kind: ApiKeyKind = "openai",
 ): Promise<{ ok: boolean; error: string | null }> {
-  const { payload, error } = await gatewayRequest(`/api/keys/${encodeURIComponent(id)}`, {
+  const endpoint = kind === "desk" ? "/api/desk/credentials" : "/api/keys";
+  const { payload, error } = await gatewayRequest(`${endpoint}/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
   if (error) return { ok: false, error };
@@ -2216,8 +2338,8 @@ function parseToolGenerationJob(raw: unknown): ToolGenerationJob | null {
             typeof item.index === "number" && Number.isFinite(item.index) ? item.index : idx,
           recipient: typeof item.recipient === "string" ? item.recipient : "",
           muse_name: typeof item.muse_name === "string" ? item.muse_name : "",
-          dropbox_paths: Array.isArray(item.dropbox_paths)
-            ? item.dropbox_paths.filter(
+          file_paths: Array.isArray(item.file_paths)
+            ? item.file_paths.filter(
                 (p): p is string => typeof p === "string" && p.trim().length > 0,
               )
             : [],
@@ -2254,6 +2376,61 @@ function parseToolGenerationJobs(raw: unknown): ToolGenerationJob[] {
     .filter((j): j is ToolGenerationJob => j !== null);
 }
 
+function parseToolProjectManager(raw: unknown): ToolProject["manager"] | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const m = raw as Record<string, unknown>;
+  return {
+    enabled: Number(m.enabled ?? 0),
+    status: typeof m.status === "string" ? m.status : "idle",
+    conversation_id: typeof m.conversation_id === "string" ? m.conversation_id : "",
+    group_id: typeof m.group_id === "string" ? m.group_id : "",
+    chat_project_id: typeof m.chat_project_id === "string" ? m.chat_project_id : "",
+    ...(typeof m.controller_recipient === "string"
+      ? { controller_recipient: m.controller_recipient }
+      : m.controller_recipient === null
+        ? { controller_recipient: null }
+        : {}),
+    ...(typeof m.secondary_openai_agent_id === "string"
+      ? { secondary_openai_agent_id: m.secondary_openai_agent_id }
+      : m.secondary_openai_agent_id === null
+        ? { secondary_openai_agent_id: null }
+        : {}),
+    ...(typeof m.secondary_controller_recipient === "string"
+      ? { secondary_controller_recipient: m.secondary_controller_recipient }
+      : m.secondary_controller_recipient === null
+        ? { secondary_controller_recipient: null }
+        : {}),
+    ...(m.active_controller_slot === 1 || m.active_controller_slot === 2
+      ? { active_controller_slot: m.active_controller_slot }
+      : {}),
+    ...(typeof m.secondary_turns_remaining === "number" &&
+    Number.isFinite(m.secondary_turns_remaining)
+      ? { secondary_turns_remaining: m.secondary_turns_remaining }
+      : {}),
+    ...(Array.isArray(m.active_targets)
+      ? {
+          active_targets: m.active_targets.filter(
+            (item): item is string => typeof item === "string" && item.trim().length > 0,
+          ),
+        }
+      : {}),
+  };
+}
+
+function parseToolProjectDeskOperator(raw: unknown): ToolProjectDeskOperator | null | undefined {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  const readNullableStr = (val: unknown): string | null =>
+    typeof val === "string" && val.trim() ? val.trim() : null;
+  return {
+    credential_id: readNullableStr(o.credential_id),
+    credential_name: readNullableStr(o.credential_name),
+    agent_name: readNullableStr(o.agent_name),
+    model: readNullableStr(o.model),
+  };
+}
+
 function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -2267,13 +2444,25 @@ function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | 
     : Array.isArray(r.active_jobs)
       ? r.active_jobs
       : undefined;
+  const manager = parseToolProjectManager(r.manager);
+  const orchestrator =
+    r.orchestrator === "desk"
+      ? "desk"
+      : r.orchestrator === "cinema_manager"
+        ? "cinema_manager"
+        : undefined;
+  const deskOperator = parseToolProjectDeskOperator(r.desk_operator);
   return {
     id: r.id,
     tool_id: typeof r.tool_id === "string" ? r.tool_id : "cinemaflow",
     name: r.name,
     description: typeof r.description === "string" ? r.description : "",
     openai_agent_id: typeof r.openai_agent_id === "string" ? r.openai_agent_id : "",
+    ...(orchestrator ? { orchestrator } : {}),
+    ...(deskOperator !== undefined ? { desk_operator: deskOperator } : {}),
+    ...(manager ? { manager } : {}),
     muse_recipients: museRecipients,
+    status: r.status === "done" ? "done" : "active",
     state: parseToolProjectState(r.state ?? r.state_json),
     topic: typeof r.topic === "string" ? r.topic : undefined,
     scene_count:
@@ -2294,15 +2483,119 @@ function normalizeSceneRole(raw: unknown, idx: number, total: number): CinemaFlo
     return raw;
   }
   if (idx === 0) return "hook";
+  if (idx === total - 1 && total > 1) return "reward";
   if (idx === 1) return "setup";
-  if (idx === total - 1) return "reward";
   return "body";
+}
+
+function normalizeAssetKind(raw: unknown): CinemaFlowAssetKind {
+  if (raw === "product" || raw === "prop" || raw === "setting" || raw === "other") {
+    return raw;
+  }
+  return "other";
+}
+
+function parseStoryboardImageEdges(
+  raw: unknown,
+  numScenes: number,
+  numAssets: number,
+  assetIdAliases: Map<string, string>,
+): CinemaFlowEdge[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parseFrameKey = (key: string): number | null => {
+    const m = /^(?:start|end)_(\d+)$/.exec(key);
+    if (!m) return null;
+    const idx = Number(m[1]);
+    return idx >= 0 && idx < numScenes ? idx : null;
+  };
+  const parseAssetKey = (key: string): number | null => {
+    const m = /^asset_(\d+)$/.exec(key);
+    if (!m) return null;
+    const idx = Number(m[1]);
+    return idx >= 0 && idx < numAssets ? idx : null;
+  };
+  const isValidFrom = (key: string): boolean =>
+    parseFrameKey(key) !== null || parseAssetKey(key) !== null;
+  const isValidTo = (key: string): boolean => parseFrameKey(key) !== null;
+
+  const seen = new Set<string>();
+  const adj = new Map<string, string[]>();
+  const out: CinemaFlowEdge[] = [];
+
+  const canReach = (start: string, target: string): boolean => {
+    if (start === target) return true;
+    const visited = new Set<string>([start]);
+    const queue = [start];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const next of adj.get(cur) ?? []) {
+        if (next === target) return true;
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  };
+
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const rawFrom = typeof obj.from === "string" ? obj.from.trim() : "";
+    const rawTo = typeof obj.to === "string" ? obj.to.trim() : "";
+    const from = assetIdAliases.get(rawFrom) ?? rawFrom;
+    const to = rawTo;
+    if (!from || !to || from === to) continue;
+    if (!isValidFrom(from) || !isValidTo(to)) continue;
+    const pairKey = `${from}->${to}`;
+    if (seen.has(pairKey)) continue;
+    if (canReach(to, from)) continue;
+    seen.add(pairKey);
+    const list = adj.get(from);
+    if (list) list.push(to);
+    else adj.set(from, [to]);
+    const id =
+      typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : `sb_${out.length}_${from}_${to}`;
+    out.push({ id, from, to });
+  }
+  return out;
 }
 
 function parseCinemaFlowStoryboard(raw: unknown, fallbackTopic = ""): CinemaFlowStoryboard | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   if (!Array.isArray(r.scenes) || r.scenes.length === 0) return null;
+
+  const assets: CinemaFlowAssetPlan[] = [];
+  const assetIdAliases = new Map<string, string>();
+  if (Array.isArray(r.assets)) {
+    for (const item of r.assets) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const a = item as Record<string, unknown>;
+      const normalizedId = `asset_${assets.length}`;
+      assetIdAliases.set(normalizedId, normalizedId);
+      if (typeof a.id === "string" && a.id.trim()) {
+        const rawId = a.id.trim();
+        if (!assetIdAliases.has(rawId) && !/^(start|end|video)_\d+$/.test(rawId)) {
+          assetIdAliases.set(rawId, normalizedId);
+        }
+      }
+      assets.push({
+        id: normalizedId,
+        nameVi:
+          typeof a.nameVi === "string" && a.nameVi.trim()
+            ? a.nameVi.trim()
+            : `Tài sản ${assets.length + 1}`,
+        kind: normalizeAssetKind(a.kind),
+        prompt: typeof a.prompt === "string" ? a.prompt : "",
+        ...(typeof a.usesCharacterRef === "boolean"
+          ? { usesCharacterRef: a.usesCharacterRef }
+          : {}),
+      });
+    }
+  }
+
   const total = r.scenes.length;
   const scenes: CinemaFlowScenePlan[] = [];
   for (let idx = 0; idx < total; idx++) {
@@ -2311,7 +2604,7 @@ function parseCinemaFlowStoryboard(raw: unknown, fallbackTopic = ""): CinemaFlow
     const s = item as Record<string, unknown>;
     const dur =
       typeof s.durationSeconds === "number" && Number.isFinite(s.durationSeconds)
-        ? Math.max(5, Math.min(10, Math.round(s.durationSeconds)))
+        ? Math.max(4, Math.min(10, Math.round(s.durationSeconds)))
         : idx === 0
           ? 5
           : 8;
@@ -2333,6 +2626,12 @@ function parseCinemaFlowStoryboard(raw: unknown, fallbackTopic = ""): CinemaFlow
     });
   }
   if (scenes.length === 0) return null;
+  const imageEdges = parseStoryboardImageEdges(
+    r.imageEdges,
+    scenes.length,
+    assets.length,
+    assetIdAliases,
+  );
   const totalDurationSeconds =
     typeof r.totalDurationSeconds === "number" && Number.isFinite(r.totalDurationSeconds)
       ? r.totalDurationSeconds
@@ -2341,7 +2640,9 @@ function parseCinemaFlowStoryboard(raw: unknown, fallbackTopic = ""): CinemaFlow
     topic: typeof r.topic === "string" && r.topic.trim() ? r.topic : fallbackTopic,
     category: typeof r.category === "string" && r.category.trim() ? r.category : "creative",
     totalDurationSeconds,
+    ...(Array.isArray(r.assets) ? { assets } : {}),
     scenes,
+    ...(imageEdges !== undefined ? { imageEdges } : {}),
     dependencyExplanation:
       typeof r.dependencyExplanation === "string" ? r.dependencyExplanation : "",
   };
@@ -2367,6 +2668,11 @@ export async function listToolProjects(
 }
 
 export async function createToolProject(input: {
+  production_settings?: Record<string, unknown>;
+  llm_managed?: boolean;
+  controller_recipient?: string | null;
+  secondary_openai_agent_id?: string | null;
+  secondary_controller_recipient?: string | null;
   tool_id: string;
   name: string;
   description: string;
@@ -2395,14 +2701,53 @@ export async function getToolProject(
   return { project, error: null };
 }
 
+export async function getToolMediaObjective(projectId: string, mediaKey: string, signal: AbortSignal) {
+  const query = new URLSearchParams({ media_key: mediaKey });
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/media-objective?${query}`,
+    { signal },
+  );
+  return { description: typeof payload?.description === "string" ? payload.description : null, error };
+}
+
+export async function describeToolMediaObjective(
+  projectId: string,
+  input: {
+    media_key: string;
+    prompt: string;
+    kind: "image" | "video";
+    language: "vi" | "en";
+    has_character_reference: boolean;
+    force?: boolean;
+  },
+  signal: AbortSignal,
+) {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/media-objective`,
+    { method: "POST", body: JSON.stringify(input), signal },
+  );
+  const description = typeof payload?.description === "string" ? payload.description : null;
+  const objectiveError = payload?.error === "media_objective_failed"
+    ? tNow("cf.objectiveFailed")
+    : error;
+  return { description, error: objectiveError ?? (description ? null : tNow("api.invalidJson")) };
+}
+
 export async function updateToolProject(
   id: string,
   patch: {
+    production_settings?: Record<string, unknown>;
     name?: string;
     description?: string;
     openai_agent_id?: string;
     muse_recipients?: string[];
+    llm_managed?: boolean;
+    controller_recipient?: string | null;
+    secondary_openai_agent_id?: string | null;
+    secondary_controller_recipient?: string | null;
+    status?: ToolProjectStatus;
     state?: CinemaFlowProjectState | Record<string, unknown>;
+    deleted_candidate_paths?: string[];
     base_updated_at?: string;
     base_state_revision?: number;
   },
@@ -2431,25 +2776,313 @@ export async function deleteToolProject(
   return { ok: payload?.ok !== false, error: null };
 }
 
-export async function generateToolStoryboard(
+export async function controlCinemaManager(
   projectId: string,
-  input: { topic: string; scene_count: number; aspect_ratio?: string },
-): Promise<{ storyboard: CinemaFlowStoryboard | null; error: string | null }> {
+  action: "start" | "stop",
+  opts?: {
+    timeout_seconds?: number;
+    controller_recipient?: string | null;
+    secondary_openai_agent_id?: string | null;
+    secondary_controller_recipient?: string | null;
+  },
+): Promise<{ manager?: ToolProject["manager"]; error: string | null }> {
+  const body: Record<string, unknown> = { action };
+  if (opts?.timeout_seconds !== undefined) {
+    body.timeout_seconds = opts.timeout_seconds;
+  }
+  if (opts?.controller_recipient !== undefined) {
+    body.controller_recipient = opts.controller_recipient;
+  }
+  if (opts?.secondary_openai_agent_id !== undefined) {
+    body.secondary_openai_agent_id = opts.secondary_openai_agent_id;
+  }
+  if (opts?.secondary_controller_recipient !== undefined) {
+    body.secondary_controller_recipient = opts.secondary_controller_recipient;
+  }
   const { payload, error } = await gatewayRequest(
-    `/api/tools/projects/${encodeURIComponent(projectId)}/storyboard`,
+    `/api/tools/projects/${encodeURIComponent(projectId)}/manager`,
     {
       method: "POST",
-      body: JSON.stringify(input),
+      body: JSON.stringify(body),
     },
   );
-  if (error) return { storyboard: null, error };
-  const storyboard = parseCinemaFlowStoryboard(payload?.storyboard ?? payload, input.topic);
-  if (!storyboard) return { storyboard: null, error: tNow("api.invalidJson") };
-  return { storyboard, error: null };
+  return { manager: parseToolProjectManager(payload?.manager), error };
+}
+
+export async function approveCinemaMessage(
+  projectId: string,
+  messageId: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/manager/approve`,
+    {
+      method: "POST",
+      body: JSON.stringify({ message_id: messageId }),
+    },
+  );
+  if (error) return { ok: false, error };
+  return { ok: payload?.ok !== false, error: null };
+}
+
+export interface ToolStoryboardProgress {
+  chars: number;
+  phase?: string;
+}
+
+export interface GenerateToolStoryboardCallbacks {
+  onProgress?: (info: ToolStoryboardProgress) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Reads an SSE ReadableStream, parses JSON data frames, and invokes `onEvent`
+ * with the event name and parsed JSON payload.
+ */
+async function readSseJsonStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (eventName: string, parsed: unknown) => void,
+): Promise<void> {
+  const processSseFrame = (rawFrame: string) => {
+    const trimmed = rawFrame.trim();
+    if (!trimmed) return;
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of rawFrame.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        const val = line.slice(5);
+        dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
+      }
+    }
+    if (dataLines.length === 0) return;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(dataLines.join("\n"));
+    } catch {
+      return;
+    }
+
+    onEvent(eventName, parsed);
+  };
+
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() ?? "";
+        for (const frame of frames) {
+          processSseFrame(frame);
+        }
+      }
+      if (done) break;
+    }
+
+    buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
+    if (buffer.trim()) {
+      for (const frame of buffer.split("\n\n")) {
+        processSseFrame(frame);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export interface ToolProjectUpdateEvent {
+  project_id: string;
+  state_revision?: number;
+  updated_at?: string;
+}
+
+/**
+ * Subscribes to realtime project state/manager update events via authenticated
+ * fetch SSE (`GET /api/tools/projects/:id/events`) with exponential reconnect
+ * backoff. Returns an unsubscribe function that aborts the active stream.
+ */
+export function subscribeToolProjectEvents(
+  projectId: string,
+  callbacks: {
+    onUpdate: (event: ToolProjectUpdateEvent) => void;
+    onError?: (err: unknown) => void;
+  },
+): () => void {
+  const controller = new AbortController();
+  let stopped = false;
+  let retryTimer: number | null = null;
+  let backoffMs = 1000;
+
+  const connect = async () => {
+    if (stopped || controller.signal.aborted) return;
+    try {
+      const res = await fetch(
+        `/api/tools/projects/${encodeURIComponent(projectId)}/events`,
+        {
+          method: "GET",
+          credentials: "same-origin",
+          headers: buildAuthHeaders({
+            Accept: "text/event-stream",
+          }),
+          signal: controller.signal,
+        },
+      );
+      if (stopped || controller.signal.aborted) return;
+      if (res.status === 401 || res.status === 403 || res.status === 404) {
+        callbacks.onError?.(new Error(`HTTP ${res.status}`));
+        return;
+      }
+      const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+      if (!res.ok || !res.body || !contentType.includes("text/event-stream")) {
+        throw new Error(`Unexpected SSE response (${res.status})`);
+      }
+
+      backoffMs = 1500;
+      await readSseJsonStream(res.body, (eventName, parsed) => {
+        if (stopped || controller.signal.aborted) return;
+        if (eventName !== "update") return;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+        const obj = parsed as Record<string, unknown>;
+        callbacks.onUpdate({
+          project_id: typeof obj.project_id === "string" ? obj.project_id : projectId,
+          ...(typeof obj.state_revision === "number" && Number.isFinite(obj.state_revision)
+            ? { state_revision: obj.state_revision }
+            : {}),
+          ...(typeof obj.updated_at === "string" ? { updated_at: obj.updated_at } : {}),
+        });
+      });
+    } catch (err) {
+      if (stopped || controller.signal.aborted) return;
+      callbacks.onError?.(err);
+    }
+
+    if (stopped || controller.signal.aborted) return;
+    const waitMs = Math.max(1500, backoffMs);
+    backoffMs = Math.min(15000, Math.round(backoffMs * 1.8));
+    retryTimer = window.setTimeout(() => {
+      void connect();
+    }, waitMs);
+  };
+
+  void connect();
+
+  return () => {
+    stopped = true;
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    controller.abort();
+  };
+}
+
+/** Plans a CinemaFlow storyboard via SSE streaming with synchronous JSON fallback. */
+export async function generateToolStoryboard(
+  projectId: string,
+  input: {
+    topic: string;
+    scene_count: number;
+    aspect_ratio?: string;
+    character_images?: string[];
+  },
+  callbacks?: GenerateToolStoryboardCallbacks,
+): Promise<{ storyboard: CinemaFlowStoryboard | null; error: string | null }> {
+  try {
+    const res = await fetch(
+      `/api/tools/projects/${encodeURIComponent(projectId)}/storyboard`,
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: buildAuthHeaders({
+          "Content-Type": "application/json",
+        }),
+        body: JSON.stringify({ ...input, stream: true }),
+        signal: callbacks?.signal,
+      },
+    );
+
+    const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+    if (!res.ok || !contentType.includes("text/event-stream")) {
+      if (res.status === 401) {
+        return { storyboard: null, error: tNow("api.sessionExpired") };
+      }
+      const payload = await readJsonPayload(res);
+      if (!res.ok) {
+        return { storyboard: null, error: extractGatewayError(payload, res.status) };
+      }
+      const storyboard = parseCinemaFlowStoryboard(payload?.storyboard ?? payload, input.topic);
+      if (!storyboard) return { storyboard: null, error: tNow("api.invalidJson") };
+      return { storyboard, error: null };
+    }
+
+    if (!res.body) {
+      return { storyboard: null, error: tNow("api.invalidJson") };
+    }
+
+    let storyboard: CinemaFlowStoryboard | null = null;
+    let streamError: string | null = null;
+    let sawDoneEvent = false;
+    let sawErrorEvent = false;
+
+    await readSseJsonStream(res.body, (eventName, parsed) => {
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const obj = parsed as Record<string, unknown>;
+
+      if (eventName === "progress") {
+        const chars =
+          typeof obj.chars === "number" && Number.isFinite(obj.chars) ? obj.chars : 0;
+        const phase =
+          typeof obj.phase === "string" && obj.phase.trim() ? obj.phase.trim() : undefined;
+        callbacks?.onProgress?.({ chars, ...(phase ? { phase } : {}) });
+        return;
+      }
+
+      if (eventName === "done") {
+        sawDoneEvent = true;
+        storyboard = parseCinemaFlowStoryboard(obj.storyboard ?? obj, input.topic);
+        return;
+      }
+
+      if (eventName === "error") {
+        sawErrorEvent = true;
+        const errMsg =
+          typeof obj.message === "string" && obj.message.trim() ? obj.message.trim() : "";
+        const errCode =
+          typeof obj.error === "string" && obj.error.trim() ? obj.error.trim() : "";
+        streamError = errMsg || errCode || null;
+      }
+    });
+
+    if (sawErrorEvent) {
+      return { storyboard: null, error: streamError || tNow("api.failed") };
+    }
+    if (callbacks?.signal?.aborted) {
+      return { storyboard: null, error: "Aborted" };
+    }
+    if (!sawDoneEvent) {
+      return { storyboard: null, error: tNow("api.failed") };
+    }
+    if (!storyboard) {
+      return { storyboard: null, error: tNow("api.invalidJson") };
+    }
+    return { storyboard, error: null };
+  } catch (err) {
+    if (callbacks?.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      return { storyboard: null, error: "Aborted" };
+    }
+    return { storyboard: null, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export interface ToolGeneratedMediaItem {
-  dropbox_path: string;
+  file_path: string;
   muse_recipient?: string;
   muse_name?: string;
 }
@@ -2460,7 +3093,7 @@ export interface ToolGenerateMediaInput {
   aspect_ratio?: string;
   count?: number;
   duration_seconds?: number;
-  reference_dropbox_paths?: string[];
+  reference_file_paths?: string[];
   target?: { scene_index: number; node_type: "start" | "end" | "video" };
 }
 
@@ -2470,7 +3103,7 @@ export interface ToolGenerateMediaResult {
   state_revision?: number;
   stream_incomplete?: boolean;
   items: ToolGeneratedMediaItem[];
-  dropbox_paths: string[];
+  file_paths: string[];
   muse_recipient?: string;
   muse_name?: string;
   notes?: string | null;
@@ -2487,7 +3120,7 @@ export interface ToolStreamResultItem {
   index: number;
   recipient: string;
   muse_name: string;
-  dropbox_paths: string[];
+  file_paths: string[];
   error: string | null;
   updated_at?: string;
   state_revision?: number;
@@ -2500,6 +3133,7 @@ export interface ToolStreamDoneMeta {
 }
 
 export interface GenerateToolMediaStreamCallbacks {
+  waitForQuota?: boolean;
   onStarted?: (jobs: ToolStreamStartedJob[], jobId?: string) => void;
   onResult?: (item: ToolStreamResultItem) => void;
   onDone?: (meta: ToolStreamDoneMeta) => void;
@@ -2519,7 +3153,7 @@ function extractGatewayError(payload: Record<string, unknown> | null, status: nu
 function appendGenerateResultEntry(
   rawEntry: unknown,
   items: ToolGeneratedMediaItem[],
-  dropboxPaths: string[],
+  filePaths: string[],
   jobErrors: string[],
 ): ToolStreamResultItem | null {
   if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return null;
@@ -2528,19 +3162,19 @@ function appendGenerateResultEntry(
     typeof entry.recipient === "string" && entry.recipient.trim() ? entry.recipient.trim() : "";
   const museName =
     typeof entry.muse_name === "string" && entry.muse_name.trim() ? entry.muse_name.trim() : "";
-  const paths = Array.isArray(entry.dropbox_paths)
-    ? entry.dropbox_paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+  const paths = Array.isArray(entry.file_paths)
+    ? entry.file_paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
     : [];
   const itemErr =
     typeof entry.error === "string" && entry.error.trim() ? entry.error.trim() : null;
 
   for (const p of paths) {
     items.push({
-      dropbox_path: p,
+      file_path: p,
       muse_recipient: recipient || undefined,
       muse_name: museName || undefined,
     });
-    dropboxPaths.push(p);
+    filePaths.push(p);
   }
   if (itemErr) {
     jobErrors.push(museName ? `${museName}: ${itemErr}` : itemErr);
@@ -2559,7 +3193,7 @@ function appendGenerateResultEntry(
     index: typeof entry.index === "number" && Number.isFinite(entry.index) ? entry.index : 0,
     recipient,
     muse_name: museName,
-    dropbox_paths: paths,
+    file_paths: paths,
     error: itemErr,
     ...(updatedAt ? { updated_at: updatedAt } : {}),
     ...(stateRevision !== undefined ? { state_revision: stateRevision } : {}),
@@ -2568,15 +3202,15 @@ function appendGenerateResultEntry(
 
 function parseToolGeneratePayload(payload: Record<string, unknown> | null): ToolGenerateMediaResult {
   const items: ToolGeneratedMediaItem[] = [];
-  const dropbox_paths: string[] = [];
+  const file_paths: string[] = [];
   const jobErrors: string[] = [];
 
   if (Array.isArray(payload?.results)) {
     for (const rawItem of payload.results as unknown[]) {
-      appendGenerateResultEntry(rawItem, items, dropbox_paths, jobErrors);
+      appendGenerateResultEntry(rawItem, items, file_paths, jobErrors);
     }
   } else {
-    const rawPaths = payload?.dropbox_paths ?? payload?.paths;
+    const rawPaths = payload?.file_paths ?? payload?.paths;
     const flatPaths = Array.isArray(rawPaths)
       ? rawPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
       : [];
@@ -2586,11 +3220,11 @@ function parseToolGeneratePayload(payload: Record<string, unknown> | null): Tool
       typeof payload?.muse_name === "string" ? payload.muse_name : undefined;
     for (const p of flatPaths) {
       items.push({
-        dropbox_path: p,
+        file_path: p,
         muse_recipient: fallbackRecipient,
         muse_name: fallbackName,
       });
-      dropbox_paths.push(p);
+      file_paths.push(p);
     }
   }
 
@@ -2619,7 +3253,7 @@ function parseToolGeneratePayload(payload: Record<string, unknown> | null): Tool
     ...(updatedAt ? { updated_at: updatedAt } : {}),
     ...(stateRevision !== undefined ? { state_revision: stateRevision } : {}),
     items,
-    dropbox_paths,
+    file_paths,
     muse_recipient: items[0]?.muse_recipient,
     muse_name: items[0]?.muse_name,
     notes,
@@ -2638,7 +3272,7 @@ export async function generateToolMedia(
       body: JSON.stringify(input),
     },
   );
-  if (error) return { items: [], dropbox_paths: [], error };
+  if (error) return { items: [], file_paths: [], error };
   return parseToolGeneratePayload(payload);
 }
 
@@ -2648,45 +3282,54 @@ export async function generateToolMediaStream(
   input: ToolGenerateMediaInput,
   callbacks?: GenerateToolMediaStreamCallbacks,
 ): Promise<ToolGenerateMediaResult> {
-  const jwt = await getOwnerJwt();
-  if (!jwt) {
-    return { items: [], dropbox_paths: [], error: tNow("api.sessionExpired") };
-  }
-
   let jobId: string | undefined;
   try {
-    const res = await fetch(
-      `/api/tools/projects/${encodeURIComponent(projectId)}/generate`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${jwt}`,
-          "Content-Type": "application/json",
+    const quotaDeadline = Date.now() + 5 * 60_000;
+    let res: Response;
+    while (true) {
+      callbacks?.signal?.throwIfAborted();
+      res = await fetch(
+        `/api/tools/projects/${encodeURIComponent(projectId)}/generate`,
+        {
+          method: "POST",
+          credentials: "same-origin",
+          headers: buildAuthHeaders({
+            "Content-Type": "application/json",
+          }),
+          body: JSON.stringify({ ...input, stream: true }),
+          signal: callbacks?.signal,
         },
-        body: JSON.stringify({ ...input, stream: true }),
-        signal: callbacks?.signal,
-      },
-    );
+      );
 
-    const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
-    if (!res.ok || !contentType.includes("text/event-stream")) {
-      const payload = await readJsonPayload(res);
-      if (!res.ok) {
-        return {
-          items: [],
-          dropbox_paths: [],
-          error: extractGatewayError(payload, res.status),
-        };
+      const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+      if (res.ok && contentType.includes("text/event-stream")) break;
+      if (res.status === 401) {
+        return { items: [], file_paths: [], error: tNow("api.sessionExpired") };
       }
-      return parseToolGeneratePayload(payload);
+      const payload = await readJsonPayload(res);
+      if (res.ok) return parseToolGeneratePayload(payload);
+      if (callbacks?.waitForQuota && res.status === 409 && payload?.error === "quota_check_pending") {
+        const remaining = quotaDeadline - Date.now();
+        if (remaining <= 0) {
+          return { items: [], file_paths: [], error: tNow("cf.quotaCheckTimeout") };
+        }
+        // This response is sent before a generation job is created.
+        await new Promise<void>(resolve => setTimeout(resolve, Math.min(3_000, remaining)));
+        continue;
+      }
+      return {
+        items: [],
+        file_paths: [],
+        error: extractGatewayError(payload, res.status),
+      };
     }
 
     if (!res.body) {
-      return { items: [], dropbox_paths: [], error: tNow("api.invalidJson") };
+      return { items: [], file_paths: [], error: tNow("api.invalidJson") };
     }
 
     const items: ToolGeneratedMediaItem[] = [];
-    const dropbox_paths: string[] = [];
+    const file_paths: string[] = [];
     const jobErrors: string[] = [];
     let latestUpdatedAt: string | undefined;
     let latestStateRevision: number | undefined;
@@ -2713,29 +3356,7 @@ export async function generateToolMediaStream(
       }
     };
 
-    const processSseFrame = (rawFrame: string) => {
-      const trimmed = rawFrame.trim();
-      if (!trimmed) return;
-      let eventName = "message";
-      const dataLines: string[] = [];
-      for (const line of rawFrame.split("\n")) {
-        if (!line || line.startsWith(":")) continue;
-        if (line.startsWith("event:")) {
-          eventName = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          const val = line.slice(5);
-          dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
-        }
-      }
-      if (dataLines.length === 0) return;
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(dataLines.join("\n"));
-      } catch {
-        return;
-      }
-
+    await readSseJsonStream(res.body, (eventName, parsed) => {
       if (eventName === "started") {
         const startedObj =
           parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -2762,7 +3383,7 @@ export async function generateToolMediaStream(
 
       if (eventName === "result") {
         sawResultEvent = true;
-        const item = appendGenerateResultEntry(parsed, items, dropbox_paths, jobErrors);
+        const item = appendGenerateResultEntry(parsed, items, file_paths, jobErrors);
         if (item) {
           recordMeta(item);
           callbacks?.onResult?.(item);
@@ -2785,7 +3406,7 @@ export async function generateToolMediaStream(
         }
         if (!sawResultEvent && Array.isArray(obj.results)) {
           for (const entry of obj.results) {
-            const item = appendGenerateResultEntry(entry, items, dropbox_paths, jobErrors);
+            const item = appendGenerateResultEntry(entry, items, file_paths, jobErrors);
             if (item) {
               recordMeta(item);
               callbacks?.onResult?.(item);
@@ -2806,31 +3427,7 @@ export async function generateToolMediaStream(
         const msg = extractGatewayError(obj, res.status);
         if (msg) streamError = msg;
       }
-    };
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (value) {
-        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
-        const frames = buffer.split("\n\n");
-        buffer = frames.pop() ?? "";
-        for (const frame of frames) {
-          processSseFrame(frame);
-        }
-      }
-      if (done) break;
-    }
-
-    buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
-    if (buffer.trim()) {
-      for (const frame of buffer.split("\n\n")) {
-        processSseFrame(frame);
-      }
-    }
+    });
 
     const streamIncomplete =
       !sawDoneEvent && !sawErrorEvent && !callbacks?.signal?.aborted;
@@ -2849,7 +3446,7 @@ export async function generateToolMediaStream(
       ...(latestStateRevision !== undefined ? { state_revision: latestStateRevision } : {}),
       ...(streamIncomplete ? { stream_incomplete: true } : {}),
       items,
-      dropbox_paths,
+      file_paths,
       muse_recipient: items[0]?.muse_recipient,
       muse_name: items[0]?.muse_name,
       notes,
@@ -2861,7 +3458,7 @@ export async function generateToolMediaStream(
       ...(jobId ? { job_id: jobId } : {}),
       ...(!callbacks?.signal?.aborted && jobId ? { stream_incomplete: true } : {}),
       items: [],
-      dropbox_paths: [],
+      file_paths: [],
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -2870,11 +3467,13 @@ export async function generateToolMediaStream(
 export async function fetchToolProjectJobs(
   projectId: string,
   ids?: string[],
+  includeHistory = false,
 ): Promise<{ jobs: ToolGenerationJob[]; project: ToolProject | null; error: string | null }> {
-  const query =
-    ids && ids.length > 0 ? `?ids=${encodeURIComponent(ids.join(","))}` : "";
+  const query = new URLSearchParams();
+  if (ids?.length) query.set("ids", ids.join(","));
+  if (includeHistory) query.set("include_history", "1");
   const { payload, error } = await gatewayRequest(
-    `/api/tools/projects/${encodeURIComponent(projectId)}/jobs${query}`,
+    `/api/tools/projects/${encodeURIComponent(projectId)}/jobs?${query}`,
   );
   if (error) return { jobs: [], project: null, error };
   const jobs = parseToolGenerationJobs(
@@ -2884,6 +3483,71 @@ export async function fetchToolProjectJobs(
     ? parseToolProject(payload.project, payload?.active_jobs)
     : null;
   return { jobs, project, error: null };
+}
+
+export interface StudioAsset {
+  id: string;
+  filename: string;
+  scene_id: string | null;
+  kind: "reference" | "output" | "export";
+}
+
+export interface StudioGroup {
+  id: string;
+  name: string;
+  rules: string | null;
+  members: Array<{ muse_recipient: string; name: string }>;
+}
+
+export interface StudioGroupPost {
+  id: string;
+  batch_id: string;
+  from_name: string;
+  from_kind: string;
+  text: string;
+  status: string;
+}
+
+function studioResourcesUrl(projectId: string): string {
+  return `/api/tools/projects/${encodeURIComponent(projectId)}`;
+}
+
+export async function listStudioProjectResources(projectId: string, signal?: AbortSignal) {
+  const url = studioResourcesUrl(projectId);
+  const [assets, groups] = await Promise.all([
+    gatewayRequest(`${url}/assets`, { signal }),
+    gatewayRequest(`${url}/groups`, { signal }),
+  ]);
+  return {
+    assets: Array.isArray(assets.payload?.items) ? assets.payload.items as StudioAsset[] : [],
+    groups: Array.isArray(groups.payload?.items) ? groups.payload.items as StudioGroup[] : [],
+    error: assets.error || groups.error,
+  };
+}
+
+export async function listStudioGroupPosts(projectId: string, groupId: string, signal?: AbortSignal) {
+  const { payload, error } = await gatewayRequest(
+    `${studioResourcesUrl(projectId)}/groups/${encodeURIComponent(groupId)}/messages`,
+    { signal },
+  );
+  return {
+    items: Array.isArray(payload?.items) ? payload.items as StudioGroupPost[] : [],
+    error,
+  };
+}
+
+export async function downloadStudioProjectAsset(projectId: string, asset: StudioAsset): Promise<void> {
+  const res = await fetch(`${studioResourcesUrl(projectId)}/assets/${encodeURIComponent(asset.id)}`, {
+    credentials: "same-origin",
+    headers: buildAuthHeaders(),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const url = URL.createObjectURL(await res.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = asset.filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export async function cancelToolProjectJob(
@@ -3007,4 +3671,551 @@ export async function clearAllMigrations(): Promise<{ error: string | null }> {
     method: "DELETE",
   });
   return { error };
+}
+
+
+// ---- Agent Office 3D API ---------------------------------------------------
+
+export async function getOfficeFleet(): Promise<{
+  snapshot: OfficeRoomSnapshot | null;
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest("/api/office/fleet");
+  if (error || !payload) {
+    return { snapshot: null, error: error ?? "Failed to load fleet office" };
+  }
+  return { snapshot: payload as unknown as OfficeRoomSnapshot, error: null };
+}
+
+export async function getOfficeRoom(projectId: string): Promise<{
+  snapshot: OfficeRoomSnapshot | null;
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest(
+    `/api/office/rooms/${encodeURIComponent(projectId)}`,
+  );
+  if (error || !payload) {
+    return { snapshot: null, error: error ?? "Failed to load office room" };
+  }
+  return { snapshot: payload as unknown as OfficeRoomSnapshot, error: null };
+}
+
+export async function updateOfficeRoom(
+  projectId: string,
+  patch: {
+    room_title?: string;
+    conversation_id?: string | null;
+    briefing_active?: boolean;
+    sound_enabled?: boolean;
+    zones?: OfficeZone[];
+  },
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest(
+    `/api/office/rooms/${encodeURIComponent(projectId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+  return { ok: !error, error };
+}
+
+export async function addOfficeMember(
+  projectId: string,
+  body: {
+    member_kind: "muse" | "openai" | "human";
+    member_ref: string;
+    display_name: string;
+    login_handle?: string;
+    role_label?: string;
+    zone_id?: string;
+    avatar_color?: string;
+    desk_slot?: number;
+    bunk_slot?: number;
+  },
+): Promise<{ member: OfficeMember | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/office/rooms/${encodeURIComponent(projectId)}/members`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+  if (error || !payload) {
+    return { member: null, error: error ?? "Failed to add member" };
+  }
+  return { member: (payload.member ?? payload) as unknown as OfficeMember, error: null };
+}
+
+export async function updateOfficeMember(
+  memberId: string,
+  patch: Partial<{
+    display_name: string;
+    login_handle: string;
+    role_label: string;
+    zone_id: string;
+    avatar_color: string;
+    desk_slot: number;
+    bunk_slot: number;
+    mood_state: "neutral" | "happy" | "sad";
+    is_active: boolean;
+  }>,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest(
+    `/api/office/members/${encodeURIComponent(memberId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+  return { ok: !error, error };
+}
+
+export async function deleteOfficeMember(
+  memberId: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest(
+    `/api/office/members/${encodeURIComponent(memberId)}`,
+    {
+      method: "DELETE",
+    },
+  );
+  return { ok: !error, error };
+}
+
+export async function createOfficeTask(
+  projectId: string,
+  body: {
+    title: string;
+    task_type?: string;
+    urgent?: boolean;
+    assigner_name?: string;
+    assignee_member_id: string;
+    total_count?: number;
+    source_ref?: string;
+    dest_ref?: string;
+    deadline_at?: string | null;
+    completion_rule?: string;
+    dispatch_to_muse?: boolean;
+    action?: "chat" | "image" | "video";
+  },
+): Promise<{ task: OfficeTask | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/office/rooms/${encodeURIComponent(projectId)}/tasks`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+  if (error || !payload) {
+    return { task: null, error: error ?? "Failed to create task" };
+  }
+  return { task: (payload.task ?? payload) as unknown as OfficeTask, error: null };
+}
+
+export async function reviewOfficeTask(
+  taskId: string,
+  body: {
+    decision: "approve" | "reject";
+    review_note?: string;
+  },
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest(
+    `/api/office/tasks/${encodeURIComponent(taskId)}/review`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+  return { ok: !error, error };
+}
+
+export async function llmReviewOfficeTask(
+  taskId: string,
+): Promise<{ ok: boolean; suggestion?: string; decision?: "approve" | "reject"; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/office/tasks/${encodeURIComponent(taskId)}/llm-review`,
+    {
+      method: "POST",
+    },
+  );
+  if (error) return { ok: false, error };
+  return {
+    ok: true,
+    suggestion: typeof payload?.suggestion === "string" ? payload.suggestion : undefined,
+    decision: payload?.decision === "approve" || payload?.decision === "reject" ? payload.decision : undefined,
+    error: null,
+  };
+}
+
+export async function remindOfficeTask(
+  taskId: string,
+): Promise<{ ok: boolean; error: string | null }> {
+  const { error } = await gatewayRequest(
+    `/api/office/tasks/${encodeURIComponent(taskId)}/remind`,
+    {
+      method: "POST",
+    },
+  );
+  return { ok: !error, error };
+}
+
+function extractRuntimeSettingsList(payload: unknown): RuntimeSettingMeta[] {
+  if (!payload || typeof payload !== "object") return [];
+  const obj = payload as { data?: unknown; settings?: unknown };
+  if (Array.isArray(obj.data)) return obj.data as RuntimeSettingMeta[];
+  if (Array.isArray(obj.settings)) return obj.settings as RuntimeSettingMeta[];
+  return [];
+}
+
+export async function fetchRuntimeSettings(): Promise<{
+  settings: RuntimeSettingMeta[];
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest("/api/settings/runtime");
+  if (error) return { settings: [], error };
+  return { settings: extractRuntimeSettingsList(payload), error: null };
+}
+
+export async function updateRuntimeSettings(
+  patch: Record<string, number>,
+): Promise<{ settings: RuntimeSettingMeta[]; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/settings/runtime", {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+  if (error) return { settings: [], error };
+  return { settings: extractRuntimeSettingsList(payload), error: null };
+}
+
+export async function resetRuntimeSettings(): Promise<{
+  settings: RuntimeSettingMeta[];
+  error: string | null;
+}> {
+  const { payload, error } = await gatewayRequest("/api/settings/runtime/reset", {
+    method: "POST",
+  });
+  if (error) return { settings: [], error };
+  return { settings: extractRuntimeSettingsList(payload), error: null };
+}
+
+
+// Server-owned image jobs; credentials and provider requests never enter the browser.
+export interface CreateImageJobInput {
+  agent_id: string; client_request_id: string; prompt: string; operation?: "auto" | "generate" | "edit";
+  reference_file_paths?: string[]; options?: Record<string, string | number>; reply_to_message_id?: string;
+}
+export async function listImageJobs(conversationId: string, cursor?: string): Promise<{jobs: ImageJob[]; nextCursor: string | null; error: string | null}> {
+  const {payload,error} = await gatewayRequest(`/api/conversations/${encodeURIComponent(conversationId)}/image-jobs${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+  return {jobs: Array.isArray(payload?.jobs) ? payload.jobs as ImageJob[] : [], nextCursor: typeof payload?.next_cursor === "string" ? payload.next_cursor : null, error};
+}
+export async function createImageJob(conversationId: string, input: CreateImageJobInput): Promise<{job: ImageJob | null; error: string | null}> {
+  const {payload,error} = await gatewayRequest(`/api/conversations/${encodeURIComponent(conversationId)}/image-jobs`, {method:"POST",body:JSON.stringify(input)});
+  return {job: payload?.job as ImageJob ?? null,error};
+}
+export async function cancelImageJob(id: string): Promise<string | null> {
+  const {error}=await gatewayRequest(`/api/image-jobs/${encodeURIComponent(id)}/cancel`,{method:"POST"});return error;
+}
+export async function testImageAgent(input: CreateImageJobInput): Promise<{job: ImageJob | null;error:string|null}> {
+  const {payload,error}=await gatewayRequest("/api/admin/image-agent-tests",{method:"POST",body:JSON.stringify(input)});return {job:payload?.job as ImageJob ?? null,error};
+}
+export async function fetchImageJob(id: string): Promise<{job: ImageJob | null;error:string|null}> {
+  const {payload,error}=await gatewayRequest(`/api/image-jobs/${encodeURIComponent(id)}`);return {job:payload?.job as ImageJob ?? null,error};
+}
+export async function updateImageMembers(conversationId: string, add: string[], remove: string[], expected_revision: number) {
+  const {payload,error}=await gatewayRequest(`/api/conversations/${encodeURIComponent(conversationId)}/image-agents`,{method:"PATCH",body:JSON.stringify({add,remove,expected_revision})});
+  return {participants:payload?.participants as import("../types").ConversationParticipant[]|undefined,revision:payload?.image_membership_revision as number|undefined,error};
+}
+
+export async function retrySaveImageJob(id: string): Promise<string | null> {
+  const {error} = await gatewayRequest(`/api/image-jobs/${encodeURIComponent(id)}/retry-save`, {method: "POST"});
+  return error;
+}
+
+export async function approveCinemaResource(
+  projectId: string,
+  targetKey: string,
+  filePath: string,
+  manualUpload = false,
+): Promise<{ error: string | null }> {
+  const { error } = await gatewayRequest(`/api/tools/projects/${encodeURIComponent(projectId)}/manager/approve`, {
+    method: "POST",
+    body: JSON.stringify({ target_key: targetKey, file_path: filePath, manual_upload: manualUpload }),
+  });
+  return { error };
+}
+
+export interface GenerateNodeLlmImageInput {
+  node_key: string;
+  agent_id: string;
+  prompt?: string;
+}
+
+export interface GenerateNodeLlmImageResult {
+  project: ToolProject | null;
+  candidate: CinemaFlowMediaRef | null;
+  candidates?: CinemaFlowMediaRef[];
+  state_revision?: number;
+  updated_at?: string;
+  error: string | null;
+}
+
+function parseMediaRefPayload(raw: unknown): CinemaFlowMediaRef | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const filePath = typeof r.file_path === "string" ? r.file_path.trim() : "";
+  if (!filePath) return null;
+  const id = typeof r.id === "string" && r.id.trim() ? r.id.trim() : `llm-${Date.now()}`;
+  return {
+    id,
+    file_path: filePath,
+    ...(typeof r.muse_recipient === "string" ? { muse_recipient: r.muse_recipient } : {}),
+    ...(typeof r.muse_name === "string" ? { muse_name: r.muse_name } : {}),
+    ...(typeof r.created_at === "string" ? { created_at: r.created_at } : {}),
+  };
+}
+
+export async function generateNodeLlmImage(
+  projectId: string,
+  input: GenerateNodeLlmImageInput,
+): Promise<GenerateNodeLlmImageResult> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/nodes/generate-llm-image`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+  if (error) {
+    return { project: null, candidate: null, error };
+  }
+  const project = parseToolProject(
+    payload?.project ?? (payload?.id && payload?.state ? payload : null),
+    payload?.active_jobs,
+  );
+  const candidate =
+    parseMediaRefPayload(payload?.candidate ?? payload?.media_ref) ??
+    (typeof payload?.file_path === "string" && payload.file_path.trim()
+      ? {
+          id: typeof payload.id === "string" && payload.id ? payload.id : `llm-${Date.now()}`,
+          file_path: payload.file_path.trim(),
+          ...(typeof payload.agent_name === "string" ? { muse_name: payload.agent_name } : {}),
+          created_at: new Date().toISOString(),
+        }
+      : null);
+  const candidates = Array.isArray(payload?.candidates)
+    ? payload.candidates
+        .map(parseMediaRefPayload)
+        .filter((item): item is CinemaFlowMediaRef => Boolean(item))
+    : undefined;
+  return {
+    project,
+    candidate,
+    ...(candidates ? { candidates } : {}),
+    state_revision:
+      typeof payload?.state_revision === "number"
+        ? payload.state_revision
+        : project?.state_revision,
+    updated_at:
+      typeof payload?.updated_at === "string" ? payload.updated_at : project?.updated_at,
+    error: null,
+  };
+}
+
+// ---- KOC management & character library materialization --------------------
+
+function parseKocImage(raw: unknown): KocImage | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const id = typeof r.id === "string" ? r.id.trim() : "";
+  const thumbUrl =
+    typeof r.thumb_url === "string" && r.thumb_url.trim()
+      ? r.thumb_url.trim()
+      : typeof r.url === "string" && r.url.trim()
+        ? r.url.trim()
+        : "";
+  if (!id || !thumbUrl) return null;
+  const rawFilename =
+    r.filename === null || typeof r.filename === "string"
+      ? r.filename
+      : r.original_name === null || typeof r.original_name === "string"
+        ? r.original_name
+        : undefined;
+  return {
+    id,
+    thumb_url: thumbUrl,
+    ...(typeof r.file_url === "string" && r.file_url.trim()
+      ? { file_url: r.file_url.trim() }
+      : {}),
+    ...(typeof r.koc_id === "string" ? { koc_id: r.koc_id } : {}),
+    ...(typeof r.file_path === "string" ? { file_path: r.file_path } : {}),
+    ...(rawFilename !== undefined ? { filename: rawFilename } : {}),
+    ...(r.mime_type === null || typeof r.mime_type === "string"
+      ? { mime_type: r.mime_type }
+      : {}),
+    ...(r.size_bytes === null || typeof r.size_bytes === "number"
+      ? { size_bytes: r.size_bytes }
+      : {}),
+    ...(typeof r.created_at === "string" ? { created_at: r.created_at } : {}),
+  };
+}
+
+function parseKoc(raw: unknown): Koc | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const id = typeof r.id === "string" ? r.id.trim() : "";
+  const name = typeof r.name === "string" ? r.name : "";
+  if (!id || !name) return null;
+  const images = Array.isArray(r.images)
+    ? r.images.map(parseKocImage).filter((img): img is KocImage => Boolean(img))
+    : [];
+  return {
+    id,
+    name,
+    persona: typeof r.persona === "string" ? r.persona : "",
+    avatar_image_id:
+      typeof r.avatar_image_id === "string" && r.avatar_image_id.trim()
+        ? r.avatar_image_id.trim()
+        : null,
+    images,
+    created_at: typeof r.created_at === "string" ? r.created_at : "",
+    updated_at: typeof r.updated_at === "string" ? r.updated_at : "",
+  };
+}
+
+export async function listKocs(): Promise<{ kocs: Koc[]; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/kocs");
+  if (error) return { kocs: [], error };
+  const rawList = Array.isArray(payload?.kocs)
+    ? payload.kocs
+    : Array.isArray(payload?.data)
+      ? payload.data
+      : Array.isArray(payload)
+        ? (payload as unknown[])
+        : null;
+  if (!rawList) return { kocs: [], error: tNow("api.invalidJson") };
+  return {
+    kocs: rawList.map(parseKoc).filter((item): item is Koc => Boolean(item)),
+    error: null,
+  };
+}
+
+export async function createKoc(input: {
+  name: string;
+  persona: string;
+}): Promise<{ koc: Koc | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/kocs", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (error) return { koc: null, error };
+  const koc = parseKoc(payload?.koc ?? payload?.data ?? payload);
+  if (!koc) return { koc: null, error: tNow("api.invalidJson") };
+  return { koc, error: null };
+}
+
+export async function updateKoc(
+  id: string,
+  patch: {
+    name?: string;
+    persona?: string;
+    avatar_image_id?: string | null;
+  },
+): Promise<{ koc: Koc | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(`/api/kocs/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+  if (error) return { koc: null, error };
+  const koc = parseKoc(payload?.koc ?? payload?.data ?? payload);
+  if (!koc) return { koc: null, error: tNow("api.invalidJson") };
+  return { koc, error: null };
+}
+
+export async function deleteKoc(id: string): Promise<string | null> {
+  const { error } = await gatewayRequest(`/api/kocs/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  return error;
+}
+
+export async function uploadKocImage(
+  kocId: string,
+  file: File,
+): Promise<{ image: KocImage | null; error: string | null }> {
+  if (file.size <= 0 || file.size > MAX_UPLOAD_BYTES) {
+    return {
+      image: null,
+      error: tNow("composer.fileSizeErr", { name: file.name }),
+    };
+  }
+  try {
+    const res = await fetch(`/api/kocs/${encodeURIComponent(kocId)}/images`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: buildAuthHeaders({
+        "Content-Type": "application/octet-stream",
+        "x-file-name": encodeURIComponent(file.name),
+      }),
+      body: file,
+    });
+    const payload = await readJsonPayload(res);
+    if (res.status === 401) {
+      setAuthToken(null);
+      window.dispatchEvent(new Event("mr:session-expired"));
+      return { image: null, error: tNow("api.sessionExpired") };
+    }
+    if (!res.ok) {
+      const errMsg =
+        typeof payload?.message === "string" && payload.message.trim()
+          ? payload.message.trim()
+          : "";
+      const errCode =
+        typeof payload?.error === "string" && payload.error.trim()
+          ? payload.error.trim()
+          : "";
+      return { image: null, error: errMsg || errCode || `HTTP ${res.status}` };
+    }
+    const image = parseKocImage(payload?.image ?? payload?.data ?? payload);
+    if (!image) return { image: null, error: tNow("api.invalidJson") };
+    return { image, error: null };
+  } catch (err) {
+    return { image: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function deleteKocImage(kocId: string, imageId: string): Promise<string | null> {
+  const { error } = await gatewayRequest(
+    `/api/kocs/${encodeURIComponent(kocId)}/images/${encodeURIComponent(imageId)}`,
+    { method: "DELETE" },
+  );
+  return error;
+}
+
+export async function materializeKocRefs(
+  kocId: string,
+  imageIds: string[],
+): Promise<{ refs: CinemaFlowMediaRef[]; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/kocs/${encodeURIComponent(kocId)}/materialize`,
+    {
+      method: "POST",
+      body: JSON.stringify({ image_ids: imageIds }),
+    },
+  );
+  if (error) return { refs: [], error };
+  const rawList = Array.isArray(payload?.refs)
+    ? payload.refs
+    : Array.isArray(payload?.media_refs)
+      ? payload.media_refs
+      : Array.isArray(payload?.data)
+        ? payload.data
+        : null;
+  if (!rawList) return { refs: [], error: tNow("api.invalidJson") };
+  return {
+    refs: rawList
+      .map(parseMediaRefPayload)
+      .filter((item): item is CinemaFlowMediaRef => Boolean(item)),
+    error: null,
+  };
 }

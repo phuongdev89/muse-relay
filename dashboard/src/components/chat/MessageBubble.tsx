@@ -1,3 +1,5 @@
+import { fmtChatTime } from "../../lib/format";
+import { useDashboardClock } from "../../lib/useDashboardClock";
 import {
   lazy,
   Suspense,
@@ -10,18 +12,17 @@ import {
   type SyntheticEvent,
 } from "react";
 import {
-  getDropboxTempLink,
-  getDropboxThumb,
-  type DropboxTempLinkResult,
+  getResourceTempLink,
+  getResourceThumbUrl,
+  type ResourceTempLinkResult,
 } from "../../lib/api";
 import {
-  dropboxWebUrl,
   extractUrls,
   fileName,
   isImageUrl,
   resourceKind,
   resourceLabel,
-} from "../../lib/dropbox";
+} from "../../lib/resources";
 import { fmtFileSize } from "../../lib/format";
 import { useLang } from "../../lib/i18n";
 import type { ReplyToMeta } from "../../types";
@@ -31,7 +32,7 @@ import {
   ChevronRightIcon,
   CopyIcon,
   DownloadIcon,
-  ExternalLinkIcon,
+  EyeIcon,
   FileTextIcon,
   LinkIcon,
   PlayIcon,
@@ -60,41 +61,54 @@ function PreviewSuspenseFallback() {
   );
 }
 
-// ---- status ticks (owner-side message states) ------------------------------
+// ---- status ticks (message states) ----------------------------------------
 
 export function Ticks({ state }: { state: string }) {
   const { t } = useLang();
   const stroke = "currentColor";
   if (state === "done") {
+    const label = t("ticks.done");
     return (
-      <svg className="ticks ticks-done" width="17" height="12" viewBox="0 0 20 12" fill="none" aria-label={t("ticks.done")}>
-        <path d="M1 6.5l3.5 3.5L11 2.5" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
-        <path d="M8.5 6.5L12 10l6.5-7.5" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" opacity="0.55" />
-      </svg>
+      <span className="ticks ticks-done" role="img" aria-label={label} title={label}>
+        <svg width="17" height="12" viewBox="0 0 20 12" fill="none" aria-hidden="true">
+          <path d="M1 6.5l3.5 3.5L11 2.5" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M8.5 6.5L12 10l6.5-7.5" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" opacity="0.55" />
+        </svg>
+      </span>
     );
   }
   if (state === "failed") {
+    const label = t("ticks.failed");
     return (
-      <svg className="ticks ticks-failed" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-label={t("ticks.failed")}>
-        <path d="M2 2l8 8M10 2l-8 8" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" />
-      </svg>
+      <span className="ticks ticks-failed" role="img" aria-label={label} title={label}>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+          <path d="M2 2l8 8M10 2l-8 8" stroke={stroke} strokeWidth="1.75" strokeLinecap="round" />
+        </svg>
+      </span>
     );
   }
-  if (state === "processing") {
-    return <span className="ticks tick-spin" role="status" aria-label={t("ticks.processing")} />;
+  if (state === "pending" || state === "sending") {
+    const label = t("ticks.pending");
+    return <span className="ticks tick-spin" role="status" aria-label={label} title={label} />;
   }
   if (state === "expired") {
+    const label = t("ticks.expired");
     return (
-      <svg className="ticks ticks-expired" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-label={t("ticks.expired")}>
-        <circle cx="6" cy="6" r="4.6" stroke={stroke} strokeWidth="1.5" />
-        <path d="M6 3.6V6l1.8 1.2" stroke={stroke} strokeWidth="1.5" strokeLinecap="round" />
-      </svg>
+      <span className="ticks ticks-expired" role="img" aria-label={label} title={label}>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+          <circle cx="6" cy="6" r="4.6" stroke={stroke} strokeWidth="1.5" />
+          <path d="M6 3.6V6l1.8 1.2" stroke={stroke} strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+      </span>
     );
   }
+  const label = t("ticks.pending");
   return (
-    <svg className="ticks ticks-pending" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-label={t("ticks.pending")}>
-      <circle cx="6" cy="6" r="4.6" stroke={stroke} strokeWidth="1.5" strokeDasharray="2.2 1.8" />
-    </svg>
+    <span className="ticks ticks-pending" role="img" aria-label={label} title={label}>
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <circle cx="6" cy="6" r="4.6" stroke={stroke} strokeWidth="1.5" strokeDasharray="2.2 1.8" />
+      </svg>
+    </span>
   );
 }
 
@@ -106,7 +120,10 @@ export interface BubbleProps {
   dotColor?: string;
   who?: string;
   timeLabel?: string;
-  /** owner 1:1 → OwnerState · group → BatchState; renders ticks or chip */
+  /** full date + seconds + timezone shown on `.when` hover */
+  timeTitle?: string;
+  timeIso?: string;
+  /** owner 1:1 → OwnerState · group → BatchState; renders ticks */
   state?: string;
   /** extra status sentence under the footer */
   statusText?: string | null;
@@ -115,10 +132,13 @@ export interface BubbleProps {
   copyValue?: string;
   /** verbose notes hidden behind a toggle button in the footer */
   notes?: string | null;
+  loadVerbose?: () => Promise<string>;
   /** quoted parent message rendered above the bubble body */
   replyTo?: ReplyToMeta | null;
   /** click handler for the Reply button in the footer */
   onReply?: () => void;
+  /** click handler for the Owner approve ("Chủ duyệt") button in production group chats */
+  onOwnerApprove?: () => void;
   onRetry?: () => void;
   children?: ReactNode;
   /** muted params line under owner bubbles */
@@ -127,9 +147,18 @@ export interface BubbleProps {
   after?: ReactNode;
 }
 
+function BubbleTime({ title, iso }: { title?: string; iso: string }) {
+  const { lang } = useLang();
+  const now = useDashboardClock();
+  return <time className="when" title={title} dateTime={iso}>{fmtChatTime(iso, lang, now)}</time>;
+}
+
 export function MessageBubble(p: BubbleProps) {
   const [copied, setCopied] = useState(false);
   const [verboseOpen, setVerboseOpen] = useState(false);
+  const [remoteVerbose, setRemoteVerbose] = useState<string | null>(null);
+  const [verboseLoading, setVerboseLoading] = useState(false);
+  const [verboseError, setVerboseError] = useState<string | null>(null);
   const { t } = useLang();
 
   async function handleCopy() {
@@ -141,7 +170,17 @@ export function MessageBubble(p: BubbleProps) {
     }
   }
 
-  const hasNotes = Boolean(p.notes && p.notes.trim().length > 0);
+  const hasNotes = Boolean(p.loadVerbose || (p.notes && p.notes.trim().length > 0));
+  async function toggleVerbose() {
+    const next = !verboseOpen;
+    setVerboseOpen(next);
+    if (!next || !p.loadVerbose || remoteVerbose !== null || verboseLoading) return;
+    setVerboseLoading(true);
+    setVerboseError(null);
+    try { setRemoteVerbose(await p.loadVerbose()); }
+    catch (error) { setVerboseError(String(error)); }
+    finally { setVerboseLoading(false); }
+  }
 
   const copyBtn = p.copyValue ? (
     <button
@@ -169,6 +208,19 @@ export function MessageBubble(p: BubbleProps) {
     </button>
   ) : null;
 
+  const ownerApproveBtn = p.onOwnerApprove ? (
+    <button
+      type="button"
+      className="bubble-foot-btn bubble-owner-approve-btn"
+      onClick={p.onOwnerApprove}
+      title={t("msg.ownerApproveAria")}
+      aria-label={t("msg.ownerApproveAria")}
+    >
+      <CheckIcon size={12} />
+      <span>{t("msg.ownerApprove")}</span>
+    </button>
+  ) : null;
+
   const retryBtn = p.onRetry ? (
     <button
       type="button"
@@ -186,7 +238,7 @@ export function MessageBubble(p: BubbleProps) {
     <button
       type="button"
       className={`bubble-foot-btn bubble-verbose-btn${verboseOpen ? " active" : ""}`}
-      onClick={() => setVerboseOpen((v) => !v)}
+      onClick={() => void toggleVerbose()}
       aria-expanded={verboseOpen}
       title={t("msg.verboseAria")}
       aria-label={t("msg.verboseAria")}
@@ -196,7 +248,10 @@ export function MessageBubble(p: BubbleProps) {
     </button>
   ) : null;
 
-  const hasFoot = Boolean(p.state || p.timeLabel || copyBtn || replyBtn || retryBtn || verboseBtn);
+  const tickState = p.state === "processing" || (p.side === "muse" && (p.state === "pending" || p.state === "sending"))
+    ? undefined
+    : p.state;
+  const hasFoot = Boolean(tickState || p.timeLabel || copyBtn || replyBtn || ownerApproveBtn || retryBtn || verboseBtn);
 
   return (
     <div className={`bubble ${p.side}${p.failed ? " failed" : ""}`}>
@@ -228,19 +283,26 @@ export function MessageBubble(p: BubbleProps) {
         <div className={`bubble-foot${p.side === "muse" ? " muse-flow" : ""}`}>
           {/* Owner bubbles (right side): actions (copy · reply · verbose)
            * cluster on the LEFT, timestamp + ticks pushed to the RIGHT.
-           * Muse bubbles (left side): single flow — status chip → timestamp
+           * Muse bubbles (left side): single flow — status ticks → timestamp
            * → actions, per owner layout rule. Clusters wrap internally when
            * the bubble gets too narrow. */}
           {p.side === "muse" ? (
             <>
               <div className="bubble-foot-status">
-                {p.state ? <ChipOf state={p.state} /> : null}
-                {p.timeLabel && <span className="when">{p.timeLabel}</span>}
+                {tickState ? <Ticks state={tickState} /> : null}
+                {p.timeLabel && (p.timeIso ? (
+                  <BubbleTime title={p.timeTitle} iso={p.timeIso} />
+                ) : (
+                  <span className="when" title={p.timeTitle || undefined}>
+                    {p.timeLabel}
+                  </span>
+                ))}
               </div>
               <div className="bubble-foot-actions">
                 {verboseBtn}
                 {copyBtn}
                 {retryBtn ?? replyBtn}
+                {ownerApproveBtn}
               </div>
             </>
           ) : (
@@ -248,11 +310,18 @@ export function MessageBubble(p: BubbleProps) {
               <div className="bubble-foot-actions">
                 {copyBtn}
                 {retryBtn ?? replyBtn}
+                {ownerApproveBtn}
                 {verboseBtn}
               </div>
               <div className="bubble-foot-status">
-                {p.timeLabel && <span className="when">{p.timeLabel}</span>}
-                {p.state ? <Ticks state={p.state} /> : null}
+                {p.timeLabel && (p.timeIso ? (
+                  <BubbleTime title={p.timeTitle} iso={p.timeIso} />
+                ) : (
+                  <span className="when" title={p.timeTitle || undefined}>
+                    {p.timeLabel}
+                  </span>
+                ))}
+                {tickState ? <Ticks state={tickState} /> : null}
               </div>
             </>
           )}
@@ -260,7 +329,12 @@ export function MessageBubble(p: BubbleProps) {
       )}
 
       {verboseOpen && hasNotes && (
-        <div className="bubble-verbose-notes">{p.notes}</div>
+        <div className="bubble-verbose-notes" aria-busy={verboseLoading}>
+          {p.notes}
+          {verboseLoading && <span role="status">{t("ov.loading")}</span>}
+          {verboseError && <span role="alert">{verboseError}</span>}
+          {remoteVerbose && <pre>{remoteVerbose}</pre>}
+        </div>
       )}
 
       {p.footer && <div className="paramsline">{p.footer}</div>}
@@ -270,22 +344,7 @@ export function MessageBubble(p: BubbleProps) {
   );
 }
 
-function ChipOf({ state }: { state: string }) {
-  const { t } = useLang();
-  const label =
-    state === "pending"
-      ? t("chip.shortPending")
-      : state === "processing"
-        ? t("chip.shortWriting")
-        : state === "failed"
-          ? t("chip.failed")
-          : state === "expired"
-            ? t("chip.expired")
-            : t("chip.done");
-  return <span className={`chip ${state}`}>{label}</span>;
-}
-
-// ---- dropbox resource cards + gallery ---------------------------------------
+// ---- gateway / resource cards + gallery -------------------------------------
 
 async function triggerFileDownload(url: string, name: string) {
   try {
@@ -324,13 +383,13 @@ function useResourceDownload(path: string, name: string) {
     if (downloading) return;
     setDownloading(true);
     try {
-      const res = await getDropboxTempLink(path);
+      const res = await getResourceTempLink(path);
       if (res?.link) {
         await triggerFileDownload(res.link, name);
       } else if (res?.notConfigured) {
-        toast(t("dropbox.notConfiguredErr"));
+        toast(t("res.notConfiguredErr"));
       } else {
-        toast(t("dropbox.downloadErr", { err: res?.error ?? t("api.failed") }));
+        toast(t("res.downloadErr", { err: res?.error ?? t("api.failed") }));
       }
     } finally {
       setDownloading(false);
@@ -384,8 +443,16 @@ function rememberDims(path: string, d: { w: number; h: number }): void {
 
 function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
   const { lang, t } = useLang();
-  const [temp, setTemp] = useState<DropboxTempLinkResult | null>(null);
-  const [thumbUrl, setThumbUrl] = useState<string | null>(null);
+  const kind = resourceKind(path);
+  const previewKind = previewKindOf(path);
+  const isDocPreviewable =
+    previewKind === "md" ||
+    previewKind === "text" ||
+    previewKind === "json" ||
+    previewKind === "pdf" ||
+    previewKind === "binary";
+  const [temp, setTemp] = useState<ResourceTempLinkResult | null>(null);
+  const [thumbUrl, setThumbUrl] = useState<string | null | undefined>(undefined);
   const [fullReady, setFullReady] = useState(false);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(
     () => dimsByPath.get(path) ?? null,
@@ -396,19 +463,23 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
   useEffect(() => {
     let cancelled = false;
     setTemp(null);
-    setThumbUrl(null);
+    setThumbUrl(undefined);
     setFullReady(false);
     setDims(dimsByPath.get(path) ?? null);
-    void getDropboxTempLink(path).then((res) => {
-      if (!cancelled) setTemp(res);
-    });
-    void getDropboxThumb(path).then((url) => {
-      if (!cancelled) setThumbUrl(url);
-    });
+    if (kind !== "image") {
+      void getResourceTempLink(path).then((res) => {
+        if (!cancelled) setTemp(res);
+      });
+    }
+    if (kind === "image" || kind === "video") {
+      void getResourceThumbUrl(path, "card").then((url) => {
+        if (!cancelled) setThumbUrl(url);
+      });
+    }
     return () => {
       cancelled = true;
     };
-  }, [path]);
+  }, [path, kind]);
 
   const onFullImageLoad = (e: SyntheticEvent<HTMLImageElement>) => {
     const img = e.currentTarget;
@@ -421,7 +492,6 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
     setFullReady(true);
   };
 
-  const kind = resourceKind(path);
   const name = fileName(path);
   const link = temp?.link ?? null;
 
@@ -462,12 +532,12 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
           style={frameStyle}
           onClick={onOpen}
           title={name}
-          aria-label={t("dropbox.previewModalTitle", { name })}
+          aria-label={t("res.previewModalTitle", { name })}
         >
           {/* Frame always mounts so the card keeps its height while the
-           * temp link / thumb / full media are still loading. */}
+           * thumb / video temp link is still loading. */}
           <span className="res-media-frame" style={frameStyle}>
-            {thumbUrl && (
+            {kind === "video" && thumbUrl && (
               <img
                 className="res-media-lqip"
                 src={thumbUrl}
@@ -476,9 +546,9 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
                 draggable={false}
               />
             )}
-            {kind === "image" && link && (
+            {kind === "image" && thumbUrl && (
               <img
-                src={link}
+                src={thumbUrl}
                 alt={name}
                 loading="lazy"
                 draggable={false}
@@ -503,7 +573,15 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
                 </span>
               </>
             )}
-            {!link && <span className="res-media-skeleton" aria-hidden="true" />}
+            {kind === "image" && thumbUrl === null && (
+              <span className="res-media-fallback" aria-label={name}>
+                <ResourceKindIcon path={path} size={24} />
+                <span>{name}</span>
+              </span>
+            )}
+            {((kind === "image" && thumbUrl === undefined) || (kind === "video" && !link)) && (
+              <span className="res-media-skeleton" aria-hidden="true" />
+            )}
           </span>
         </button>
       )}
@@ -512,26 +590,48 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
         <audio className="res-media-audio" controls preload="metadata" src={link} />
       )}
 
-      <div className="res-card-info">
-        <span className="res-name" title={name}>{name}</span>
-        <span className="res-kind">
-          {resourceLabel(path, lang)}
-          {temp?.size != null ? ` · ${fmtFileSize(temp.size, lang)}` : ""}
-        </span>
-      </div>
+      {isDocPreviewable ? (
+        <button
+          type="button"
+          className="res-card-info res-card-preview-trigger"
+          onClick={onOpen}
+          title={t("res.previewModalTitle", { name })}
+          aria-label={t("res.previewModalTitle", { name })}
+        >
+          <span className="res-doc-badge" aria-hidden="true">
+            <ResourceKindIcon path={path} size={16} />
+          </span>
+          <span className="res-card-info-meta">
+            <span className="res-name" title={name}>{name}</span>
+            <span className="res-kind">
+              {resourceLabel(path, lang)}
+              {temp?.size != null ? ` · ${fmtFileSize(temp.size, lang)}` : ""}
+            </span>
+          </span>
+        </button>
+      ) : (
+        <div className="res-card-info">
+          <span className="res-name" title={name}>{name}</span>
+          <span className="res-kind">
+            {resourceLabel(path, lang)}
+            {temp?.size != null ? ` · ${fmtFileSize(temp.size, lang)}` : ""}
+          </span>
+        </div>
+      )}
 
       <div className="res-actions">
-        <a
-          href={dropboxWebUrl(path)}
-          target="_blank"
-          rel="noreferrer noopener"
-          className="btn-quiet res-action-pill"
-          title={t("res.openDropbox")}
-          aria-label={`${t("res.openDropbox")}: ${name}`}
-        >
-          <ExternalLinkIcon size={13} />
-          <span className="hide-xs">{t("res.openDropbox")}</span>
-        </a>
+        {isDocPreviewable && (
+          <button
+            type="button"
+            className="btn-quiet res-action-pill res-preview-btn"
+            title={t("res.previewModalTitle", { name })}
+            aria-label={`${t("res.openPreview")} ${name}`}
+            onClick={onOpen}
+          >
+            <EyeIcon size={13} />
+            <span>{t("res.openPreview")}</span>
+          </button>
+        )}
         <button
           type="button"
           className="btn-quiet res-action-pill"
@@ -546,17 +646,17 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
           type="button"
           className="btn-quiet res-action-pill"
           disabled={downloading}
-          title={t("dropbox.download")}
-          aria-label={`${t("dropbox.download")} ${name}`}
+          title={t("res.download")}
+          aria-label={`${t("res.download")} ${name}`}
           onClick={() => void download()}
         >
           <DownloadIcon size={13} />
-          <span className="hide-xs">{downloading ? t("dropbox.downloading") : t("dropbox.download")}</span>
+          <span className="hide-xs">{downloading ? t("res.downloading") : t("res.download")}</span>
         </button>
       </div>
 
       {temp?.notConfigured && (
-        <div className="res-config-hint">{t("dropbox.notConfiguredHint")}</div>
+        <div className="res-config-hint">{t("res.notConfiguredHint")}</div>
       )}
     </div>
   );
@@ -568,7 +668,7 @@ const CHROME_HIDE_MS = 2500;
 const HINT_HIDE_MS = 4500;
 
 function linkPhaseOf(
-  temp: DropboxTempLinkResult | null,
+  temp: ResourceTempLinkResult | null,
 ): "loading" | "ready" | "error" | "not-configured" {
   if (!temp) return "loading";
   if (temp.notConfigured) return "not-configured";
@@ -587,7 +687,9 @@ export function ResourceGallery({
   onClose: () => void;
 }) {
   const { lang, t } = useLang();
-  const [thumbs, setThumbs] = useState<Map<string, DropboxTempLinkResult>>(new Map());
+  const [thumbs, setThumbs] = useState<Map<string, ResourceTempLinkResult>>(new Map());
+  const [imagePreviewUrls, setImagePreviewUrls] = useState<Map<string, string | null>>(new Map());
+  const [imageCardUrls, setImageCardUrls] = useState<Map<string, string | null>>(new Map());
   const [attempt, setAttempt] = useState(0);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [hintVisible, setHintVisible] = useState(true);
@@ -605,18 +707,28 @@ export function ResourceGallery({
   const path = paths[clamped];
   const name = fileName(path);
   const previewKind = previewKindOf(path);
-  const temp = thumbs.get(path) ?? null;
+  const temp = previewKind === "image" ? null : (thumbs.get(path) ?? null);
   const { downloading, download } = useResourceDownload(path, name);
 
-  // Prefetch temp links for every sibling (cached upstream, 30 min TTL) —
-  // feeds the filmstrip, the stage, and the header size info. Nav is instant.
+  // Prefetch cached preview/card thumbs for images, and temp links ONLY for
+  // non-image resources (video/audio/pdf/text). Nav is instant.
   const pathsKey = paths.join("\n");
   useEffect(() => {
     let cancelled = false;
+    const force = attempt > 0;
     for (const p of pathsKey.split("\n")) {
-      void getDropboxTempLink(p).then((res) => {
-        if (!cancelled) setThumbs((prev) => new Map(prev).set(p, res));
-      });
+      if (previewKindOf(p) === "image") {
+        void getResourceThumbUrl(p, "preview", { force }).then((url) => {
+          if (!cancelled) setImagePreviewUrls((prev) => new Map(prev).set(p, url));
+        });
+        void getResourceThumbUrl(p, "card", { force }).then((url) => {
+          if (!cancelled) setImageCardUrls((prev) => new Map(prev).set(p, url));
+        });
+      } else {
+        void getResourceTempLink(p).then((res) => {
+          if (!cancelled) setThumbs((prev) => new Map(prev).set(p, res));
+        });
+      }
     }
     return () => {
       cancelled = true;
@@ -624,7 +736,7 @@ export function ResourceGallery({
   }, [pathsKey, attempt]);
 
   // Keep the previous media mounted (dimmed) until the new one is displayed —
-  // no blank flash while the next temp link / content is fetching.
+  // no blank flash while the next thumb / temp link / content is fetching.
   const prevPathRef = useRef(path);
   useEffect(() => {
     if (prevPathRef.current !== path) {
@@ -686,22 +798,39 @@ export function ResourceGallery({
   useEffect(() => {
     const active = stripRef.current?.querySelector<HTMLElement>(".res-thumb.active");
     active?.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
-  }, [clamped, thumbs]);
+  }, [clamped, thumbs, imageCardUrls]);
 
   const downloadSlot = (
     <button
       type="button"
       className="btn"
-      aria-label={downloading ? t("dropbox.downloading") : t("dropbox.download")}
+      aria-label={downloading ? t("res.downloading") : t("res.download")}
       disabled={downloading}
       onClick={() => void download()}
     >
       <DownloadIcon size={14} />
-      <span>{downloading ? t("dropbox.downloading") : t("dropbox.download")}</span>
+      <span>{downloading ? t("res.downloading") : t("res.download")}</span>
     </button>
   );
 
   const renderBody = (bodyPath: string, stale: boolean) => {
+    if (previewKindOf(bodyPath) === "image") {
+      const previewUrl = imagePreviewUrls.get(bodyPath);
+      const imgPhase = previewUrl === undefined ? "loading" : previewUrl ? "ready" : "error";
+      return (
+        <ResourcePreviewBody
+          key={bodyPath}
+          path={bodyPath}
+          link={previewUrl ?? null}
+          linkPhase={imgPhase}
+          onRetryTempLink={() => setAttempt((a) => a + 1)}
+          downloadSlot={downloadSlot}
+          pdfActionsRef={stale ? staleActionsRef : printRef}
+          sizeHint={null}
+          onReady={stale ? undefined : markReady}
+        />
+      );
+    }
     const tt = thumbs.get(bodyPath) ?? null;
     return (
       <ResourcePreviewBody
@@ -768,7 +897,7 @@ export function ResourceGallery({
           type="button"
           className="btn-quiet"
           onClick={onClose}
-          aria-label={t("dropbox.closePreview")}
+          aria-label={t("res.closePreview")}
         >
           <XIcon size={16} />
         </button>
@@ -811,16 +940,6 @@ export function ResourceGallery({
 
       <aside className={chromeClass("res-chrome-actions")}>
         {downloadSlot}
-        <a
-          href={dropboxWebUrl(path)}
-          target="_blank"
-          rel="noreferrer noopener"
-          className="btn-ghost"
-          aria-label={t("res.openDropbox")}
-        >
-          <ExternalLinkIcon size={14} />
-          <span>{t("res.openDropbox")}</span>
-        </a>
         {previewKind === "pdf" && (
           <>
             <button
@@ -836,9 +955,9 @@ export function ResourceGallery({
               type="button"
               className="btn-ghost"
               onClick={() => printRef.current?.openInNewTab()}
-              title={t("dropbox.openPreview")}
+              title={t("res.openPreview")}
             >
-              {t("dropbox.openPreview")}
+              {t("res.openPreview")}
             </button>
           </>
         )}
@@ -850,6 +969,7 @@ export function ResourceGallery({
             const tt = thumbs.get(p) ?? null;
             const k = previewKindOf(p);
             const thumbLink = tt?.link ?? null;
+            const imgThumb = k === "image" ? (imageCardUrls.get(p) ?? imagePreviewUrls.get(p) ?? null) : null;
             return (
               <button
                 key={p}
@@ -860,8 +980,8 @@ export function ResourceGallery({
                 aria-current={i === clamped ? "true" : undefined}
                 title={fileName(p)}
               >
-                {thumbLink && k === "image" ? (
-                  <img src={thumbLink} alt="" loading="lazy" draggable={false} />
+                {k === "image" && imgThumb ? (
+                  <img src={imgThumb} alt="" loading="lazy" draggable={false} />
                 ) : thumbLink && k === "video" ? (
                   <video src={thumbLink} preload="metadata" muted playsInline tabIndex={-1} />
                 ) : (
@@ -883,6 +1003,23 @@ export function ResourceGallery({
       </div>
     </div>
   );
+}
+
+const GW_PATH_RE = /gw:\/\/[^\s<>"')\]}`/]+\/[^\s<>"')\]}`]+/gi;
+
+/** Extracts deduplicated `gw://<id>/<filename>` paths embedded directly in message text. */
+export function extractGatewayPathsFromText(text: string): string[] {
+  if (!text || !text.includes("gw://")) return [];
+  const matches = text.match(GW_PATH_RE) ?? [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, "");
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
 }
 
 export function ResourceCards({ paths }: { paths: string[] }) {

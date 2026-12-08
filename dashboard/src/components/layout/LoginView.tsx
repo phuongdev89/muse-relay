@@ -1,11 +1,11 @@
 import { useState } from "react";
+import { loginOwner, type OwnerUser } from "../../lib/api";
 import { useLang } from "../../lib/i18n";
-import { db } from "../../lib/supabase";
 import { useTheme } from "../../lib/theme";
 import { MoonIcon, StarIcon, SunIcon } from "../common/Icons";
 import { ErrorMsg, LangToggle, setButtonBusy } from "../common/ui";
 
-export function LoginView({ onSignedIn }: { onSignedIn: (email: string) => void }) {
+export function LoginView({ onSignedIn }: { onSignedIn: (user: OwnerUser) => void }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -16,16 +16,13 @@ export function LoginView({ onSignedIn }: { onSignedIn: (email: string) => void 
     setError("");
     const btn = document.getElementById("login-btn") as HTMLButtonElement | null;
     const undo = setButtonBusy(btn, t("login.signingIn"));
-    const { data, error } = await db.auth.signInWithPassword({
-      email: email.trim(),
-      password,
-    });
+    const { user, error } = await loginOwner(email.trim(), password);
     undo();
-    if (error) {
-      setError(t("common.errorPrefix", { err: error.message }));
+    if (error || !user) {
+      setError(t("common.errorPrefix", { err: error ?? t("api.failed") }));
       return;
     }
-    onSignedIn(data.user.email ?? "");
+    onSignedIn(user);
   }
 
   return (

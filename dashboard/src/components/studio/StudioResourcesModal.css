@@ -1,0 +1,30 @@
+.studio-resources {
+  display: grid;
+  gap: 1rem;
+  max-height: 65vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.studio-resources h3,
+.studio-resources p {
+  margin: 0 0 .5rem;
+}
+
+.studio-resources ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.studio-resources li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .5rem;
+  padding-block: .35rem;
+}
+
+.studio-resources-rules {
+  white-space: pre-wrap;
+}

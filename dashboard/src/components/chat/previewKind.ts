@@ -1,4 +1,4 @@
-import { resourceKind } from "../../lib/dropbox";
+import { resourceKind } from "../../lib/resources";
 
 // Synchronous, dependency-free classification shared by the resource cards,
 // the gallery shell, and the (lazily loaded) preview renderers.

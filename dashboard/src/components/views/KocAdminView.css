@@ -1,0 +1,215 @@
+.koc-admin {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.koc-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+  padding: var(--space-xl) var(--space-md);
+  border: 1px dashed var(--color-rule-strong);
+  border-radius: var(--radius-card);
+  background: var(--color-paper-2);
+  text-align: center;
+}
+
+.koc-empty h3 {
+  margin: 0;
+  font-size: var(--text-md);
+}
+
+.koc-empty p {
+  margin: 0;
+  max-width: 52ch;
+}
+
+.koc-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: var(--space-sm);
+  align-items: start;
+}
+
+.koc-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  padding: var(--space-sm);
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-card);
+  background: var(--color-paper-2);
+}
+
+.koc-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-sm);
+}
+
+.koc-avatar {
+  width: 54px;
+  height: 54px;
+  flex: none;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--color-rule-strong);
+  background: var(--color-paper-3);
+  display: grid;
+  place-items: center;
+  color: var(--color-ink-3);
+}
+
+.koc-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.koc-head-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.koc-head-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  flex-wrap: wrap;
+}
+
+.koc-head-title-row strong {
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+
+.koc-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-wrap: wrap;
+}
+
+.koc-persona {
+  margin: 0;
+  padding: 0.5rem 0.65rem;
+  border-radius: 8px;
+  background: var(--color-paper);
+  border: 1px solid var(--color-rule);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--color-ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 6.5rem;
+  overflow-y: auto;
+}
+
+.koc-persona.muted {
+  color: var(--color-ink-3);
+  font-style: italic;
+}
+
+.koc-lib-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+}
+
+.koc-lib-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+  gap: 0.45rem;
+}
+
+.koc-lib-tile {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--color-rule-strong);
+  background: var(--color-paper-3);
+}
+
+.koc-lib-tile.is-avatar {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 1px var(--color-accent-border);
+}
+
+.koc-lib-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.koc-lib-badge {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 0.08rem 0.32rem;
+  border-radius: 5px;
+  background: var(--color-accent);
+  color: var(--color-accent-ink);
+  font: 600 0.62rem/1.2 var(--font-body);
+}
+
+.koc-lib-tile-actions {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: flex;
+  gap: 3px;
+}
+
+.koc-lib-tile-actions button {
+  width: 1.45rem;
+  height: 1.45rem;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+}
+
+.koc-lib-tile-actions button.active {
+  background: var(--color-accent);
+  color: var(--color-accent-ink);
+}
+
+.koc-lib-tile-actions button.danger:hover:not(:disabled) {
+  background: var(--color-bad-solid);
+}
+
+.koc-lib-empty {
+  margin: 0;
+  padding: 0.65rem;
+  border-radius: 8px;
+  border: 1px dashed var(--color-rule);
+  text-align: center;
+  font-size: var(--text-xs);
+  color: var(--color-ink-3);
+}
+
+.koc-hidden-input {
+  display: none;
+}
+
+@media (max-width: 650px) {
+  .koc-grid {
+    grid-template-columns: 1fr;
+  }
+  .koc-card-head {
+    flex-wrap: wrap;
+  }
+}

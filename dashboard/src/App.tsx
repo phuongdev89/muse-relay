@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRailPreference } from "./lib/useRailPreference";
+import { PwaInstallPrompt } from "./components/layout/PwaInstallPrompt";
 import {
   fetchFleetActivity,
+  fetchMe,
   fetchUsageReports,
   FLEET_ACTIVITY_PAGE_SIZE,
   listConversations,
@@ -8,12 +11,15 @@ import {
   listOpenAIAgents,
   listProjectAgents,
   listProjects,
+  logoutOwner,
   type UsageReport,
+  type OwnerUser,
 } from "./lib/api";
 import { getConfig } from "./lib/config";
 import { summarizeMuseFleet } from "./lib/format";
 import { MC_TAB_LABEL_KEY, tNow, useLang } from "./lib/i18n";
-import { DEFAULT_STUDIO_TOOL_ID, findStudioTool } from "./lib/studioTools";
+import { accessibleRoom, locationToRoom, roomToPath } from "./lib/routes";
+import { findStudioTool } from "./lib/studioTools";
 import {
   computeUnreadConvIds,
   getReadCursor,
@@ -22,7 +28,6 @@ import {
   ownerPromptPrefix,
   seedBaseline,
 } from "./lib/reads";
-import { db } from "./lib/supabase";
 import type {
   ActiveRoom,
   Conversation,
@@ -32,7 +37,6 @@ import type {
   Project,
   ProjectAgent,
 } from "./types";
-import { parseConsoleTab } from "./types";
 import { AddMuseWizard } from "./components/modals/AddMuseWizard";
 import { ConsoleView } from "./components/views/ConsoleView";
 import { ConversationRoom } from "./components/views/ConversationRoom";
@@ -47,7 +51,9 @@ import {
 } from "./components/modals/MuseManage";
 import { MuseRoom } from "./components/views/MuseRoom";
 import { NewConversationModal } from "./components/modals/NewConversationModal";
+import { Office3DView } from "./components/office/Office3DView";
 import { OverviewView } from "./components/views/OverviewView";
+import { RuntimeSettingsView } from "./components/views/RuntimeSettingsView";
 import { ProjectView } from "./components/views/ProjectView";
 import { ProjectWizard } from "./components/modals/ProjectWizard";
 import { Sidebar } from "./components/layout/Sidebar";
@@ -55,7 +61,6 @@ import { StudioView } from "./components/views/StudioView";
 import { ToastHost, toast } from "./components/common/ui";
 
 const INSPECTOR_KEY = "muse_relay_inspector";
-const RAIL_COLLAPSED_KEY = "mr_rail_collapsed";
 const FLEET_POLL_MS = 10000;
 const USAGE_REPORTS_POLL_MS = 60000;
 
@@ -67,76 +72,12 @@ function readDesktopInspectorPref(): boolean {
   }
 }
 
-function readRailCollapsedPref(): boolean {
-  try {
-    return localStorage.getItem(RAIL_COLLAPSED_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-// ---- hash routing -----------------------------------------------------------
-// The active room is mirrored into the URL hash so F5 (and back/forward, or
-// pasting a link) restores the exact room instead of dropping to the overview.
-// pushState in switchRoom keeps the history stack; a popstate/hashchange
-// listener applies user-driven navigation. Unknown ids degrade gracefully:
-// App's render guards fall back to the overview for unresolved rooms.
-
-function roomToHash(room: ActiveRoom): string {
-  if (!room || room.kind === "overview") return "#/overview";
-  if (room.kind === "studio") {
-    const tool = room.toolId || DEFAULT_STUDIO_TOOL_ID;
-    return room.projectId
-      ? `#/studio/${tool}/${encodeURIComponent(room.projectId)}`
-      : `#/studio/${tool}`;
-  }
-  if (room.kind === "agents") {
-    // dashboard keeps the legacy bare fragment so old "#/agents" links stay
-    // alive; every other tab appends its slug ("#/agents/keys", …).
-    return room.tab === "dashboard" ? "#/agents" : `#/agents/${room.tab}`;
-  }
-  if (room.kind === "conversation") {
-    return `#/project/${room.projectId}/conv/${room.conversationId}`;
-  }
-  if (room.kind === "project") return `#/project/${room.projectId}`;
-  return `#/muse/${room.recipient}`;
-}
-
-function hashToRoom(hash: string): ActiveRoom {
-  const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-  if (parts[0] === "studio") {
-    const toolId = findStudioTool(parts[1]).id;
-    let projectId: string | undefined;
-    if (parts[2]) {
-      try {
-        projectId = decodeURIComponent(parts[2]);
-      } catch {
-        projectId = parts[2];
-      }
-    }
-    return projectId ? { kind: "studio", toolId, projectId } : { kind: "studio", toolId };
-  }
-  if (parts[0] === "agents") return { kind: "agents", tab: parseConsoleTab(parts[1]) };
-  if (parts[0] === "muse" && parts[1]) {
-    return { kind: "muse", recipient: parts[1] };
-  }
-  if (parts[0] === "project" && parts[1]) {
-    if (parts[2] === "conv" && parts[3]) {
-      return {
-        kind: "conversation",
-        projectId: parts[1],
-        conversationId: parts[3],
-      };
-    }
-    return { kind: "project", projectId: parts[1] };
-  }
-  return { kind: "overview" };
-}
-
 export default function App() {
   const { t } = useLang();
   const [booted, setBooted] = useState(false);
   const [ownerEmail, setOwnerEmail] = useState("");
+  const [currentUser, setCurrentUser] = useState<OwnerUser | null>(null);
+  const isAdmin = currentUser?.role === "admin";
   const [muses, setMuses] = useState<Muse[]>([]);
   const [openaiAgents, setOpenaiAgents] = useState<OpenAIAgent[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -172,7 +113,7 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   // Initialized straight from localStorage so the rail never flashes wide on
   // first paint for users who collapsed it in a previous session.
-  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => readRailCollapsedPref());
+  const [railCollapsed, toggleRailCollapse] = useRailPreference();
   const [desktopInspectorOpen, setDesktopInspectorOpen] = useState<boolean>(() =>
     readDesktopInspectorPref(),
   );
@@ -258,8 +199,9 @@ export default function App() {
   }, []);
 
   const enterApp = useCallback(
-    async (email: string) => {
-      setOwnerEmail(email);
+    async (user: OwnerUser) => {
+      setCurrentUser(user);
+      setOwnerEmail(user.email);
       setFleetLoading(true);
       await Promise.all([
         loadMuses(),
@@ -270,13 +212,13 @@ export default function App() {
         loadFleet(),
         loadUsageReports(),
       ]);
-      // Restore the room encoded in the URL hash (F5 / pasted link). Invalid
-      // ids fall back to the overview via App's render guards.
-      const restored = hashToRoom(window.location.hash);
-      if (restored?.kind === "studio") {
-        setRailCollapsed(true);
+      // Restore the room encoded in the URL pathname (or legacy #/... hash).
+      const requested = locationToRoom(window.location);
+      const restored = accessibleRoom(requested, user.role);
+      if (window.location.hash.startsWith("#/") || window.location.pathname === "/" || restored !== requested) {
+        history.replaceState(null, "", roomToPath(restored));
       }
-      setActive((cur) => cur ?? restored);
+      setActive(restored);
     },
     [
       loadMuses,
@@ -289,50 +231,80 @@ export default function App() {
     ],
   );
 
-  // Back/forward + manual hash edits drive the active room (switchRoom's
-  // pushState does not fire these events, so no echo loop).
+  // Back/forward drives the active room (switchRoom's pushState does not fire
+  // popstate, so no echo loop).
   useEffect(() => {
     const apply = () => {
-      const next = hashToRoom(window.location.hash);
-      setActive(next);
-      if (next?.kind === "studio") {
-        setRailCollapsed(true);
+      const requested = locationToRoom(window.location);
+      const next = accessibleRoom(requested, currentUser?.role);
+      if (next !== requested) history.replaceState(null, "", roomToPath(next));
+      if (next?.kind === "conversation") {
+        void Promise.all([loadProjects(), loadProjectAgents(), loadConversations()]).then(() => setActive(next));
+        return;
       }
+      setActive(next);
     };
-    window.addEventListener("hashchange", apply);
     window.addEventListener("popstate", apply);
     return () => {
-      window.removeEventListener("hashchange", apply);
       window.removeEventListener("popstate", apply);
     };
-  }, []);
+  }, [loadProjects, loadProjectAgents, loadConversations, currentUser?.role]);
+
+  useEffect(() => {
+    const refresh = () => { void loadProjects(); void loadProjectAgents(); void loadConversations(); };
+    window.addEventListener("cinemaflow:conversation-updated", refresh);
+    return () => window.removeEventListener("cinemaflow:conversation-updated", refresh);
+  }, [loadProjects, loadProjectAgents, loadConversations]);
 
   useEffect(() => {
     (async () => {
-      const {
-        data: { session },
-      } = await db.auth.getSession();
-      if (session?.user?.email) await enterApp(session.user.email);
+      const { user } = await fetchMe();
+      if (user?.email) await enterApp(user);
       setBooted(true);
     })();
   }, [enterApp]);
 
-  // Poll fleet activity & muse live telemetry while signed in
+  useEffect(() => {
+    const expire = () => {
+      setOwnerEmail("");
+      setCurrentUser(null);
+      setActive(null);
+      setMuseDialog(null);
+      setMuseWizard({ open: false, muse: null });
+      setMobileNavOpen(false);
+      setMobileInspectorOpen(false);
+    };
+    window.addEventListener("mr:session-expired", expire);
+    return () => window.removeEventListener("mr:session-expired", expire);
+  }, []);
+
+  // Poll fleet activity, muse telemetry, and quota reports while signed in.
+  // Paused when the tab is hidden; refreshes immediately when visible again.
   useEffect(() => {
     if (!ownerEmail) return;
-    const t = setInterval(() => {
+    const fleetTimer = setInterval(() => {
+      if (document.hidden) return;
       void loadFleet();
       void loadMuses();
     }, FLEET_POLL_MS);
-    return () => clearInterval(t);
-  }, [ownerEmail, loadFleet, loadMuses]);
-
-  // Quota reports change slowly — refresh on a slower cadence for the sidebar rings
-  useEffect(() => {
-    if (!ownerEmail) return;
-    const t = setInterval(() => void loadUsageReports(), USAGE_REPORTS_POLL_MS);
-    return () => clearInterval(t);
-  }, [ownerEmail, loadUsageReports]);
+    const usageTimer = setInterval(() => {
+      if (document.hidden) return;
+      void loadUsageReports();
+    }, USAGE_REPORTS_POLL_MS);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void loadFleet();
+        void loadMuses();
+        void loadUsageReports();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(fleetTimer);
+      clearInterval(usageTimer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [ownerEmail, loadFleet, loadMuses, loadUsageReports]);
 
   // ---- sidebar unread read-state (client-side, lib/reads.ts) ----------------
 
@@ -352,33 +324,47 @@ export default function App() {
 
   const activeConvId = active?.kind === "conversation" ? active.conversationId : null;
 
-  // While a conversation is open, keep advancing its cursor: on every fleet
-  // refresh, mark it read up to its latest counted activity (or "now" when
-  // the feed page carries nothing for it). Bumping readsVersion only when the
-  // cursor really moved keeps this effect loop-free.
+  const [tabVisible, setTabVisible] = useState(() => !document.hidden);
   useEffect(() => {
-    if (!activeConvId) return;
+    const updateVisibility = () => setTabVisible(!document.hidden);
+    document.addEventListener("visibilitychange", updateVisibility);
+    return () => document.removeEventListener("visibilitychange", updateVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (!activeConvId || !tabVisible || document.hidden) return;
     const conv = conversations.find((c) => c.id === activeConvId);
     if (!conv) return;
     const latest = latestConversationActivity(fleetItems, conv, ownerPrefix);
     if (markRead(activeConvId, latest ?? new Date().toISOString())) {
       setReadsVersion((v) => v + 1);
     }
-  }, [activeConvId, conversations, fleetItems, ownerPrefix]);
+  }, [activeConvId, conversations, fleetItems, ownerPrefix, tabVisible]);
 
-  // Unread set handed to the Sidebar. The open conversation is cleared at
-  // render time too — belt & braces against the 10s poll window before the
-  // markRead effect above runs.
   const unreadConvIds = useMemo(() => {
     void readsVersion; // recompute whenever a cursor advances
     const unread = computeUnreadConvIds(conversations, fleetItems, ownerPrefix, getReadCursor);
-    if (activeConvId) unread.delete(activeConvId);
+    if (activeConvId && tabVisible) unread.delete(activeConvId);
     return unread;
-  }, [conversations, fleetItems, ownerPrefix, readsVersion, activeConvId]);
+  }, [conversations, fleetItems, ownerPrefix, readsVersion, activeConvId, tabVisible]);
+
+  const unreadCount = ownerEmail ? unreadConvIds.size : 0;
+  const [canvasTitle, setCanvasTitle] = useState<string | null>(null);
+  const activeCanvasTitle = active?.kind === "studio" && canvasTitle?.trim() ? canvasTitle.trim() : null;
+  useEffect(() => {
+    const baseTitle = activeCanvasTitle
+      ? `${activeCanvasTitle} — Muse Relay`
+      : "Muse Relay — Command Center";
+    document.title = unreadCount > 0 ? `(${unreadCount}) ${baseTitle}` : baseTitle;
+    return () => {
+      document.title = "Muse Relay — Command Center";
+    };
+  }, [unreadCount, activeCanvasTitle]);
 
   async function logout() {
-    await db.auth.signOut();
+    await logoutOwner();
     setOwnerEmail("");
+    setCurrentUser(null);
     setMuses([]);
     setOpenaiAgents([]);
     setProjects([]);
@@ -395,18 +381,16 @@ export default function App() {
   }
 
   function switchRoom(room: ActiveRoom, opts?: { replace?: boolean }) {
+    room = accessibleRoom(room, currentUser?.role);
     setActive(room);
     setMuseDialog(null);
     setThreadPaths([]);
-    if (room?.kind === "studio") {
-      setRailCollapsed(true);
-    }
-    const hash = roomToHash(room);
-    if (window.location.hash !== hash) {
+    const path = roomToPath(room);
+    if (window.location.pathname !== path || Boolean(window.location.hash)) {
       if (opts?.replace) {
-        history.replaceState(null, "", hash);
+        history.replaceState(null, "", path);
       } else {
-        history.pushState(null, "", hash);
+        history.pushState(null, "", path);
       }
     }
   }
@@ -427,18 +411,6 @@ export default function App() {
     }
   }
 
-  function toggleRailCollapse() {
-    setRailCollapsed((cur) => {
-      const next = !cur;
-      try {
-        localStorage.setItem(RAIL_COLLAPSED_KEY, next ? "1" : "0");
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  }
-
   // ---- muse & openai mutations ---------------------------------------------
 
   function onMuseCreated(muse: Muse) {
@@ -457,7 +429,6 @@ export default function App() {
     patch: {
       name?: string;
       email_owner?: string | null;
-      dropbox_root?: string;
       cap_chat?: boolean;
       cap_image?: boolean;
       cap_video?: boolean;
@@ -538,7 +509,7 @@ export default function App() {
   if (!ownerEmail) {
     return (
       <>
-        <LoginView onSignedIn={(email) => enterApp(email)} />
+        <LoginView onSignedIn={enterApp} />
         <ToastHost />
       </>
     );
@@ -568,23 +539,29 @@ export default function App() {
       : null;
 
   const mobileTitle =
-    active?.kind === "studio"
-      ? findStudioTool(active.toolId).name
-      : active?.kind === "agents"
-        ? t(MC_TAB_LABEL_KEY[active.tab])
-        : activeConversation
-          ? activeConversation.title
-          : activeProject
-            ? activeProject.name
-            : activeMuse
-              ? activeMuse.name
-              : t("app.navOverview");
+    active?.kind === "settings"
+      ? t("app.navSettings")
+      : active?.kind === "office"
+        ? t("office3d.title")
+        : active?.kind === "studio"
+          ? findStudioTool(active.toolId).name
+          : active?.kind === "agents"
+            ? t(MC_TAB_LABEL_KEY[active.tab])
+            : activeConversation
+              ? activeConversation.title
+              : activeProject
+                ? activeProject.name
+                : activeMuse
+                  ? activeMuse.name
+                  : t("app.navOverview");
 
   const effectiveInspectorOpen = isDesktop ? desktopInspectorOpen : mobileInspectorOpen;
 
   return (
     <div id="app-view" className={`fade${railCollapsed ? " rail-collapsed" : ""}`}>
+      <PwaInstallPrompt />
       <Sidebar
+        isAdmin={isAdmin}
         muses={muses}
         projects={projects}
         projectAgents={projectAgents}
@@ -593,7 +570,6 @@ export default function App() {
         fleetSummary={fleetSummary}
         usageReports={usageReports}
         active={active}
-        ownerEmail={ownerEmail}
         mobileOpen={mobileNavOpen}
         collapsed={railCollapsed}
         onToggleCollapse={toggleRailCollapse}
@@ -631,7 +607,15 @@ export default function App() {
 
         <div className="workspace-body">
           <main className="main">
-            {active?.kind === "studio" ? (
+            {active?.kind === "settings" && isAdmin ? (
+              <RuntimeSettingsView />
+            ) : active?.kind === "office" ? (
+              <Office3DView
+                muses={muses}
+                usageReports={usageReports}
+                onOpenMuse={(recipient) => switchRoom({ kind: "muse", recipient })}
+              />
+            ) : active?.kind === "studio" ? (
               <StudioView
                 toolId={active.toolId}
                 projectId={active.projectId ?? null}
@@ -649,11 +633,13 @@ export default function App() {
                     opts,
                   )
                 }
-                onOpenAgentsTab={() => switchRoom({ kind: "agents", tab: "agents" })}
+                onOpenAgentsTab={isAdmin ? () => switchRoom({ kind: "agents", tab: "agents" }) : undefined}
+                onCanvasTitleChange={setCanvasTitle}
               />
-            ) : active?.kind === "agents" ? (
+            ) : active?.kind === "agents" && isAdmin ? (
               <ConsoleView
                 tab={active.tab}
+                currentUser={currentUser!}
                 muses={muses}
                 openaiAgents={openaiAgents}
                 projectAgents={projectAgents}
@@ -717,8 +703,11 @@ export default function App() {
               <MuseRoom
                 key={activeMuse.recipient}
                 muse={activeMuse}
+                usageReports={usageReports}
+                onRefreshUsage={() => void loadUsageReports()}
                 inspectorOpen={effectiveInspectorOpen}
                 onToggleInspector={toggleInspector}
+                canManage={isAdmin}
                 onOpenAction={setMuseDialog}
                 onPathsChange={setThreadPaths}
                 onMessageSent={() => void loadFleet()}
@@ -748,14 +737,14 @@ export default function App() {
                   switchRoom({ kind: "conversation", projectId, conversationId })
                 }
                 conversations={conversations}
-                onAddMuse={() => setMuseWizard({ open: true, muse: null })}
+                onAddMuse={isAdmin ? () => setMuseWizard({ open: true, muse: null }) : undefined}
               />
             )}
           </main>
 
           <InspectorPanel
-            desktopOpen={desktopInspectorOpen}
-            mobileOpen={mobileInspectorOpen}
+            desktopOpen={desktopInspectorOpen && active?.kind !== "office"}
+            mobileOpen={mobileInspectorOpen && active?.kind !== "office"}
             onCloseMobile={() => setMobileInspectorOpen(false)}
             active={active}
             muse={activeMuse}
@@ -769,6 +758,7 @@ export default function App() {
             muses={muses}
             openaiAgents={openaiAgents}
             threadPaths={threadPaths}
+            canManageMuses={isAdmin}
             onMuseAction={(action) => {
               setMobileInspectorOpen(false);
               setMuseDialog(action);
@@ -781,32 +771,33 @@ export default function App() {
             onNewConversation={
               activeProject ? () => setNewConvProject(activeProject) : undefined
             }
+            onConversationUpdated={() => void loadConversations()}
           />
         </div>
       </div>
 
-      {activeMuse && museDialog === "edit" && (
+      {isAdmin && activeMuse && museDialog === "edit" && (
         <EditDialog
           muse={activeMuse}
           onClose={() => setMuseDialog(null)}
           onUpdated={onMuseUpdated}
         />
       )}
-      {activeMuse && museDialog === "rotate" && (
+      {isAdmin && activeMuse && museDialog === "rotate" && (
         <RotateDialog
           muse={activeMuse}
           onClose={() => setMuseDialog(null)}
           onRotated={() => void loadMuses()}
         />
       )}
-      {activeMuse && museDialog === "delete" && (
+      {isAdmin && activeMuse && museDialog === "delete" && (
         <DeleteDialog
           muse={activeMuse}
           onClose={() => setMuseDialog(null)}
           onDeleted={onMuseDeleted}
         />
       )}
-      {activeMuse && museDialog === "clear" && (
+      {isAdmin && activeMuse && museDialog === "clear" && (
         <ClearMuseHistoryDialog
           muse={activeMuse}
           onClose={() => setMuseDialog(null)}
@@ -818,7 +809,7 @@ export default function App() {
         />
       )}
 
-      {museWizard.open && (
+      {isAdmin && museWizard.open && (
         <AddMuseWizard
           ownerEmail={ownerEmail}
           initialMuse={museWizard.muse}

@@ -1,6 +1,6 @@
 // Fixture data for the dev-only QA mock harness (see MockApp.tsx). Plain
 // objects shaped like the domain/API types so QA can exercise every view
-// without a Supabase project or a server. Never imported by production code.
+// without a running backend. Never imported by production code.
 import type { ApiKeyRow, UsageReport, UsageSummary, RelayUsageSummary } from "../lib/api";
 import type {
   Conversation,
@@ -13,7 +13,7 @@ import type {
   RelayResult,
 } from "../types";
 
-export const MOCK_SUPABASE_URL = "https://mock-relay.supabase.co";
+export const MOCK_PUBLIC_BASE_URL = "https://mock-relay.local";
 export const MOCK_OWNER_EMAIL = "qa@muse.local";
 
 const NOW = Date.now();
@@ -25,7 +25,6 @@ export const mockMuses: Muse[] = [
   {
     recipient: "11111111-1111-4111-8111-111111111111",
     name: "Muse Ngọc",
-    dropbox_root: "/muse-ngoc/",
     email_owner: "ngoc@muse.local",
     cap_chat: true,
     cap_image: true,
@@ -40,7 +39,6 @@ export const mockMuses: Muse[] = [
   {
     recipient: "22222222-2222-4222-8222-222222222222",
     name: "Muse Bình",
-    dropbox_root: "/muse-binh/",
     email_owner: "binh@muse.local",
     cap_chat: true,
     cap_image: true,
@@ -170,7 +168,7 @@ function fixtureResult(input: {
 export const mockFleetItems: FleetActivityItem[] = [
   // ---- unread-indicator QA fixtures (sidebar dots) ---------------------------
   // m-g2: muse reply fanned out to grp-1 (conv-1 & conv-3). Prompt carries the
-  // "[<sender>]: " prefix produced by supabase/functions/_shared/relay.ts
+  // "[<sender>]: " prefix produced by server/src/relay/groups.ts
   // fanoutGroupMessage. This row lands AFTER the 5-minute read baseline the
   // MockApp seeds, so it lights the unread dot on both conversations.
   {
@@ -235,7 +233,7 @@ export const mockFleetItems: FleetActivityItem[] = [
       messageId: "m-2",
       ok: true,
       createdMsAgo: 50 * MIN,
-      text: "Đã xuất 2 ảnh lên Dropbox.",
+      text: "Đã xuất 2 ảnh lên Gateway.",
     }),
   },
   {

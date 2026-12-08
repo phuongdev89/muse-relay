@@ -1,19 +1,23 @@
 export interface RuntimeConfig {
-  supabaseUrl: string;
-  supabasePublishableKey: string;
+  publicBaseUrl: string;
   ownerDisplayName: string;
-  dropboxConfigured: boolean;
+  fileStorage: "gateway";
   patchPublicKey: string | null;
+  authConfigured: boolean;
 }
 
 let runtimeConfig: RuntimeConfig | null = null;
 
 /**
  * Fetches runtime configuration from `/api/config` (`no-store`) and validates
- * required Supabase connection fields before booting the client.
+ * required gateway connection fields before booting the client.
  */
 export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
-  const res = await fetch("/api/config", { cache: "no-store" });
+  const res = await fetch("/api/config", {
+    cache: "no-store",
+    credentials: "same-origin",
+    headers: { "X-Requested-With": "fetch" },
+  });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
@@ -30,15 +34,19 @@ export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
   }
 
   const data = raw as Record<string, unknown>;
-  const supabaseUrl =
-    typeof data.supabaseUrl === "string" ? data.supabaseUrl.trim() : "";
-  const supabasePublishableKey =
-    typeof data.supabasePublishableKey === "string"
-      ? data.supabasePublishableKey.trim()
-      : "";
+  const rawBaseUrl =
+    typeof data.publicBaseUrl === "string" ? data.publicBaseUrl.trim() : "";
+  const candidateBaseUrl = rawBaseUrl || window.location.origin;
 
-  if (!supabaseUrl || !supabasePublishableKey) {
-    throw new Error("Missing supabaseUrl or supabasePublishableKey in /api/config");
+  let publicBaseUrl = "";
+  try {
+    const parsed = new URL(candidateBaseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("Invalid URL protocol");
+    }
+    publicBaseUrl = candidateBaseUrl.replace(/\/+$/, "");
+  } catch {
+    throw new Error("Invalid publicBaseUrl in /api/config");
   }
 
   const ownerDisplayName =
@@ -52,11 +60,11 @@ export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
       : null;
 
   runtimeConfig = {
-    supabaseUrl,
-    supabasePublishableKey,
+    publicBaseUrl,
     ownerDisplayName,
-    dropboxConfigured: Boolean(data.dropboxConfigured),
+    fileStorage: "gateway",
     patchPublicKey,
+    authConfigured: data.authConfigured === undefined ? true : Boolean(data.authConfigured),
   };
 
   return runtimeConfig;

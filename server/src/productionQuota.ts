@@ -1,0 +1,213 @@
+import { db } from "./db.js";
+import { insertMuseJobSync, pollMuseResult, type MuseRow } from "./gateway.js";
+
+type Obj = Record<string, any>;
+
+export const PRODUCTION_QUOTA_MAX_AGE_MS = 5 * 60_000;
+export interface AgentUsageMetrics {
+  freePercent: number | null;
+  additionalTokens: number | null;
+  checkedAt?: number;
+}
+
+function parseFiniteNum(val: unknown): number | null {
+  if (typeof val === "number") return Number.isFinite(val) ? val : null;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function parseJsonObjectFromText(raw: string): Obj | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const direct = JSON.parse(trimmed);
+    if (direct && typeof direct === "object" && !Array.isArray(direct)) return direct as Obj;
+  } catch {
+    // Fallback to fenced or embedded JSON extraction below.
+  }
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  if (fenced?.[1]) {
+    try {
+      const inner = JSON.parse(fenced[1].trim());
+      if (inner && typeof inner === "object" && !Array.isArray(inner)) return inner as Obj;
+    } catch {
+      // Ignore malformed fenced JSON.
+    }
+  }
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const sliced = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+      if (sliced && typeof sliced === "object" && !Array.isArray(sliced)) return sliced as Obj;
+    } catch {
+      // Ignore malformed slice.
+    }
+  }
+  return null;
+}
+
+/** Parses human-readable token counts such as "31B", "500M tokens left", or "120K". */
+export function parseTokenMagnitude(val: unknown): number | null {
+  if (typeof val === "number") return Number.isFinite(val) ? Math.max(0, val) : null;
+  if (typeof val !== "string") return null;
+  const cleaned = val.trim().replace(/,/g, "");
+  if (!cleaned) return null;
+  if (/^(?:none|n\/a|null|hết|-)$/i.test(cleaned)) return 0;
+  const match = /^~?\s*([0-9]+(?:\.[0-9]+)?)\s*(trillion|t|billion|b|million|m|thousand|k)?(?:\b|[^a-z]|$)/i.exec(
+    cleaned,
+  );
+  if (!match) return null;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num)) return null;
+  const suffix = (match[2] ?? "").toLowerCase();
+  const multipliers: Record<string, number> = {
+    k: 1e3,
+    thousand: 1e3,
+    m: 1e6,
+    million: 1e6,
+    b: 1e9,
+    billion: 1e9,
+    t: 1e12,
+    trillion: 1e12,
+  };
+  return num * (multipliers[suffix] ?? 1);
+}
+
+/** Returns true only when emailOwner is present and its domain does not end with gmail.com. */
+export function isNonGmailEmail(emailOwner: string | null | undefined): boolean {
+  const email = typeof emailOwner === "string" ? emailOwner.trim() : "";
+  if (!email) return false;
+  return !/(?:^|[@.])gmail\.com$/i.test(email);
+}
+
+function parseUsageMetricsFromOutput(rawOutput: string): AgentUsageMetrics | null {
+  let outer: Obj | null = null;
+  try {
+    const parsed = JSON.parse(rawOutput);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      outer = parsed as Obj;
+    }
+  } catch {
+    return null;
+  }
+  if (!outer) return null;
+
+  let payload: Obj | null = null;
+  if (outer.notes && typeof outer.notes === "object" && !Array.isArray(outer.notes)) {
+    payload = outer.notes as Obj;
+  } else if (typeof outer.notes === "string") {
+    payload = parseJsonObjectFromText(outer.notes);
+  }
+  if (!payload && typeof outer.text === "string") {
+    payload = parseJsonObjectFromText(outer.text);
+  }
+  if (
+    !payload &&
+    ("weekly_remaining_percent" in outer ||
+      "weekly_used_percent" in outer ||
+      "additional_tokens_remaining" in outer)
+  ) {
+    payload = outer;
+  }
+  if (!payload) return null;
+
+  const rawRemaining = parseFiniteNum(payload.weekly_remaining_percent);
+  const rawUsed = parseFiniteNum(payload.weekly_used_percent);
+  const freePercent =
+    rawRemaining !== null
+      ? Math.max(0, Math.min(100, rawRemaining))
+      : rawUsed !== null
+        ? Math.max(0, Math.min(100, 100 - rawUsed))
+        : null;
+  const additionalTokens = parseTokenMagnitude(payload.additional_tokens_remaining);
+  if (freePercent === null && additionalTokens === null) return null;
+  return { freePercent, additionalTokens };
+}
+
+export function getAgentUsageMetricsMap(ownerId: string): Map<string, AgentUsageMetrics> {
+  const rows = db
+    .prepare(
+      `SELECT LOWER(m.recipient) AS recipient, r.output AS output, r.created_at AS checked_at
+       FROM relay_messages m
+       JOIN relay_results r ON r.message_id = m.id
+       WHERE m.owner_id = ?
+         AND m.action = 'command'
+         AND json_extract(m.params, '$.command') = 'usage'
+         AND r.status = 'done'
+       ORDER BY julianday(r.created_at) DESC, julianday(m.created_at) DESC, r.rowid DESC
+       LIMIT 500`,
+    )
+    .all(ownerId) as Array<{ recipient: string; output: string; checked_at: string }>;
+
+  const map = new Map<string, AgentUsageMetrics>();
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const rec = row.recipient.toLowerCase();
+    if (seen.has(rec)) continue;
+    seen.add(rec);
+    const metrics = parseUsageMetricsFromOutput(row.output);
+    if (metrics) map.set(rec, {...metrics, checkedAt: Date.parse(row.checked_at.endsWith("Z") ? row.checked_at : row.checked_at.replace(" ", "T") + "Z")});
+  }
+  return map;
+}
+
+
+export function hasProductionQuota(usage: AgentUsageMetrics | undefined): boolean {
+  return Boolean(usage && ((usage.freePercent ?? 0) > 0 || (usage.additionalTokens ?? 0) > 0));
+}
+
+/** Missing/stale reports never authorize dispatch. Read-only checks are deduplicated. */
+export function checkProductionQuotas(ownerId: string, agents: MuseRow[], nowMs = Date.now()): Map<string, AgentUsageMetrics> {
+  const reports = getAgentUsageMetricsMap(ownerId);
+  const fresh = new Map<string, AgentUsageMetrics>();
+  for (const agent of agents) {
+    const recipient = agent.recipient.toLowerCase();
+    const report = reports.get(recipient);
+    const work = db.prepare(`SELECT MAX(julianday(COALESCE(completed_at, created_at))) AS last_work
+      FROM relay_messages WHERE owner_id = ? AND LOWER(recipient) = ? AND action IN ('image','video','chat')`).get(ownerId, recipient) as {last_work: number | null};
+    const usedSinceReport = report?.checkedAt !== undefined && work.last_work !== null && (work.last_work - 2440587.5) * 86400000 > report.checkedAt + 1;
+    const age = report?.checkedAt === undefined || usedSinceReport ? Infinity : nowMs - report.checkedAt;
+    if (age >= 0 && age <= PRODUCTION_QUOTA_MAX_AGE_MS && report) fresh.set(recipient, report);
+    if (fresh.has(recipient) && (hasProductionQuota(report) || age < 60_000)) continue;
+    const previous = db.prepare(`SELECT status, expires_at_unix, created_at FROM relay_messages
+      WHERE owner_id = ? AND LOWER(recipient) = ? AND action = 'command' AND json_extract(params, '$.command') = 'usage'
+      ORDER BY rowid DESC LIMIT 1`).get(ownerId, recipient) as {status: string; expires_at_unix: number; created_at: string} | undefined;
+    if (previous && ((['pending','processing'].includes(previous.status) && previous.expires_at_unix * 1000 > nowMs)
+      || (previous.status !== "done" && nowMs - Date.parse(previous.created_at.endsWith('Z') ? previous.created_at : previous.created_at.replace(' ', 'T')+'Z') < 60_000))) continue;
+    insertMuseJobSync({ownerId, recipient: agent.recipient, action: "command", params: {command: "usage", prompt: "/usage"}});
+  }
+  return fresh;
+}
+
+export function selectNonExhaustedAgents(
+  ownerId: string,
+  agents: MuseRow[],
+): { eligible: MuseRow[]; exhausted: MuseRow[] } {
+  const latestQuotas = getAgentUsageMetricsMap(ownerId);
+  const eligible: MuseRow[] = [];
+  const exhausted: MuseRow[] = [];
+  for (const agent of agents) {
+    const latest = latestQuotas.get(agent.recipient.toLowerCase());
+    if (latest && !hasProductionQuota(latest)) {
+      exhausted.push(agent);
+    } else {
+      eligible.push(agent);
+    }
+  }
+  return { eligible, exhausted };
+}
+
+export async function requireProductionQuota(ownerId: string, agent: MuseRow, signal?: AbortSignal): Promise<void> {
+  if (hasProductionQuota(checkProductionQuotas(ownerId, [agent]).get(agent.recipient.toLowerCase()))) return;
+  const check = db.prepare(`SELECT id FROM relay_messages WHERE owner_id = ? AND LOWER(recipient) = ? AND action = 'command'
+    AND json_extract(params, '$.command') = 'usage' AND status IN ('pending','processing') ORDER BY rowid DESC LIMIT 1`)
+    .get(ownerId, agent.recipient.toLowerCase()) as {id: string} | undefined;
+  if (check) await pollMuseResult(check.id, 60_000, signal);
+  if (!hasProductionQuota(checkProductionQuotas(ownerId, [agent]).get(agent.recipient.toLowerCase()))) throw new Error("agent_quota_unavailable");
+}

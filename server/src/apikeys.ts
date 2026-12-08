@@ -1,8 +1,7 @@
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
+import { getOwnerAuth, requireAdminAuth, requireOwnerAuth } from "./auth.js";
 import { db, touchKeyLastUsed } from "./db.js";
-import { serviceRest, serviceRestAllRows } from "./supabase.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -86,9 +85,8 @@ interface ApiKeyLookupRow {
 /**
  * Authenticates the `/v1` surface with a relay API key (`Authorization: Bearer
  * sk-relay-...`). Looks the presented secret up by SHA-256 in the local SQLite
- * store (lô 1 DB local — Supabase copy is frozen, snapshot-imported at boot),
- * stamps last_used_at locally (throttled to one write per key per minute), and
- * attaches `req.apiKey`.
+ * store, stamps last_used_at locally (throttled to one write per key per
+ * minute), and attaches `req.apiKey`.
  */
 export function requireApiKey(
   req: Request,
@@ -267,10 +265,9 @@ async function handleDeleteKey(req: Request, res: Response): Promise<void> {
     res.status(400).json({ error: "invalid_id" });
     return;
   }
-  // Usage rows keep their history with key_id nulled — mirrors the Supabase
-  // FK's on-delete-set-null the dashboard was built around. Single local
-  // writer, so a 0-change delete simply means the key is not (or no longer)
-  // there.
+  // Usage rows keep their history with key_id nulled so historical usage
+  // summaries remain intact after a key is deleted. Single local writer, so a
+  // 0-change delete simply means the key is not (or no longer) there.
   const deleted = db.transaction((keyId: string, ownerId: string) => {
     db.prepare("UPDATE relay_api_usage SET key_id = NULL WHERE key_id = ?").run(keyId);
     return db
@@ -285,10 +282,8 @@ async function handleDeleteKey(req: Request, res: Response): Promise<void> {
 }
 
 // ---- /api/usage summaries ---------------------------------------------------
-// relay_api_usage lives in the local SQLite store (lô 1 DB local): the window's
-// rows are selected with bound params and aggregated in Node — no RPC needed.
-// Exception: /api/usage/relay-summary still reads the FROZEN relay_messages
-// queue on Supabase (Muse-facing, never migrates).
+// relay_api_usage and relay_messages live in the local SQLite store: the
+// window's rows are selected with bound params and aggregated in Node.
 
 interface UsageRow {
   key_id: string | null;
@@ -423,13 +418,11 @@ async function handleRelayUsageSummary(
   }
 
   const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
-  const rows = await serviceRestAllRows<RelayMessageLite>(
-    `relay_messages?select=action,status,created_at&owner_id=eq.${auth.userId}&created_at=gte.${encodeURIComponent(sinceIso)}&order=created_at.asc`,
-  );
-  if (!rows) {
-    res.status(502).json({ error: "supabase_lookup_failed" });
-    return;
-  }
+  const rows = db
+    .prepare(
+      "SELECT action, status, created_at FROM relay_messages WHERE owner_id = ? AND created_at >= ? ORDER BY created_at ASC",
+    )
+    .all(auth.userId, sinceIso) as RelayMessageLite[];
 
   interface RelayDayAgg {
     chat: number;
@@ -582,11 +575,11 @@ async function handleUsageLogs(req: Request, res: Response): Promise<void> {
 /** Mounts the API-key management + usage endpoints (owner JWT auth). */
 export function mountApiKeys(app: Express): void {
   const jsonParser = express.json({ limit: "2mb" });
-  app.post("/api/keys", requireOwnerAuth, jsonParser, handleCreateKey);
-  app.get("/api/keys", requireOwnerAuth, handleListKeys);
-  app.post("/api/keys/:id/revoke", requireOwnerAuth, handleRevokeKey);
-  app.delete("/api/keys/:id", requireOwnerAuth, handleDeleteKey);
+  app.post("/api/keys", requireAdminAuth, jsonParser, handleCreateKey);
+  app.get("/api/keys", requireAdminAuth, handleListKeys);
+  app.post("/api/keys/:id/revoke", requireAdminAuth, handleRevokeKey);
+  app.delete("/api/keys/:id", requireAdminAuth, handleDeleteKey);
   app.get("/api/usage/summary", requireOwnerAuth, handleUsageSummary);
   app.get("/api/usage/relay-summary", requireOwnerAuth, handleRelayUsageSummary);
-  app.get("/api/usage/logs", requireOwnerAuth, handleUsageLogs);
+  app.get("/api/usage/logs", requireAdminAuth, handleUsageLogs);
 }

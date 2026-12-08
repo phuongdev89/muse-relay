@@ -1,3 +1,5 @@
+import { useDashboardClock } from "../../lib/useDashboardClock";
+import { useHideMuseEmail } from "../../lib/useMuseEmailPreference";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type UsageReport } from "../../lib/api";
 import { museConnectionInfo, museEmailOf, type MuseFleetSummary } from "../../lib/format";
@@ -35,6 +37,7 @@ import {
 import { usageTone } from "../chat/UsageBar";
 import { MarqueeText } from "../common/MarqueeText";
 import { LangToggle } from "../common/ui";
+import { NavigationLink } from "../common/NavigationLink";
 
 const CONV_MODE_SHORT_KEY: Record<ConversationMode, I18nKey> = {
   muse_single: "convModeShort.muse_single",
@@ -113,6 +116,7 @@ function QuotaRing(props: { report: UsageReport; museName: string }) {
 }
 
 export function Sidebar(props: {
+  isAdmin?: boolean;
   muses: Muse[];
   projects: Project[];
   projectAgents: ProjectAgent[];
@@ -124,7 +128,6 @@ export function Sidebar(props: {
   /** latest AI-quota report per lowercase recipient (UsageBar source data) */
   usageReports: Map<string, UsageReport>;
   active: ActiveRoom;
-  ownerEmail: string;
   mobileOpen: boolean;
   /** desktop rail collapse (persisted in App via mr_rail_collapsed) */
   collapsed: boolean;
@@ -145,12 +148,23 @@ export function Sidebar(props: {
     fleetSummary,
     usageReports,
     active,
-    ownerEmail,
     mobileOpen,
     onCloseMobile,
   } = props;
 
   const [query, setQuery] = useState("");
+  const [directExpanded, setDirectExpanded] = useState(() => {
+    try { return localStorage.getItem("mr_direct_expanded") !== "0"; }
+    catch { return true; }
+  });
+  const showDirectChannels = directExpanded || Boolean(query.trim());
+
+  function toggleDirectExpanded() {
+    const next = !directExpanded;
+    setDirectExpanded(next);
+    try { localStorage.setItem("mr_direct_expanded", next ? "1" : "0"); } catch { /* Storage may be unavailable. */ }
+  }
+
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set());
   const [mcExpanded, setMcExpanded] = useState<boolean>(() => readMcExpandedPref());
   const [mcFlyoutOpen, setMcFlyoutOpen] = useState(false);
@@ -159,6 +173,8 @@ export function Sidebar(props: {
   const [studioExpanded, setStudioExpanded] = useState<boolean>(() => readStudioExpandedPref());
   const { theme, setTheme } = useTheme();
   const { lang, t } = useLang();
+  const now = useDashboardClock();
+  const hideMuseEmail = useHideMuseEmail();
 
   const activeMcTab: ConsoleTab | null = active?.kind === "agents" ? active.tab : null;
   const activeStudioToolId: string | null = active?.kind === "studio" ? active.toolId : null;
@@ -286,14 +302,14 @@ export function Sidebar(props: {
   const filteredMuses = useMemo(() => {
     if (!q) return muses;
     return muses.filter((m) => {
-      const email = museEmailOf(m)?.toLowerCase() ?? "";
+      const email = museEmailOf(m, hideMuseEmail)?.toLowerCase() ?? "";
       return (
         m.name.toLowerCase().includes(q) ||
-        m.dropbox_root.toLowerCase().includes(q) ||
+        m.recipient.toLowerCase().includes(q) ||
         email.includes(q)
       );
     });
-  }, [muses, q]);
+  }, [muses, q, hideMuseEmail]);
 
   function selectRoom(room: ActiveRoom) {
     props.onSwitchRoom(room);
@@ -359,8 +375,8 @@ export function Sidebar(props: {
         </div>
 
         <nav className="rail-top-nav" aria-label={t("sidebar.topNavAria")}>
-          <button
-            type="button"
+          <NavigationLink
+            room={{ kind: "overview" }}
             className={`rail-nav-item${active?.kind === "overview" ? " active" : ""}`}
             onClick={() => selectRoom({ kind: "overview" })}
             title={t("sidebar.overview")}
@@ -375,12 +391,14 @@ export function Sidebar(props: {
                 {totalActiveJobs}
               </span>
             )}
-          </button>
+          </NavigationLink>
+
+
 
           {/* Mission Control — expandable node (same chevron pattern as the
            * project tree) with one sub-item per section; the in-page tab bar
            * is gone, the sidebar drives the room entirely. */}
-          <div
+          {props.isAdmin && <div
             className="proj-node mc-node"
             ref={mcNode}
             onPointerLeave={() => {
@@ -407,18 +425,18 @@ export function Sidebar(props: {
               >
                 {mcExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
               </button>
-              <button
-                type="button"
+              <NavigationLink
+                room={{ kind: "agents", tab: activeMcTab ?? "agents" }}
                 className="proj-link mc-inline-trigger"
                 onClick={() => {
                   expandMc();
-                  selectRoom({ kind: "agents", tab: activeMcTab ?? "dashboard" });
+                  selectRoom({ kind: "agents", tab: activeMcTab ?? "agents" });
                 }}
                 title={t("sidebar.agents")}
               >
                 <SlidersIcon size={14} className="proj-icon" />
                 <span className="nm">{t("sidebar.agents")}</span>
-              </button>
+              </NavigationLink>
               <button
                 type="button"
                 ref={mcFlyoutTrigger}
@@ -446,9 +464,9 @@ export function Sidebar(props: {
                     (tab === "agents" && activeMcTab === "migrations") ||
                     (tab === "keys" && activeMcTab === "docs");
                   return (
-                    <button
+                    <NavigationLink
                       key={tab}
-                      type="button"
+                      room={{ kind: "agents", tab }}
                       className={`conv-nav-item${isTabActive ? " active" : ""}`}
                       onClick={() => {
                         if (mcFlyoutOpen) mcFlyoutTrigger.current?.focus();
@@ -458,15 +476,27 @@ export function Sidebar(props: {
                       title={t(MC_TAB_LABEL_KEY[tab])}
                     >
                       <span className="nm">{t(MC_TAB_LABEL_KEY[tab])}</span>
-                    </button>
+                    </NavigationLink>
                   );
                 })}
+                <NavigationLink
+                  room={{ kind: "settings" }}
+                  className={`conv-nav-item${active?.kind === "settings" ? " active" : ""}`}
+                  onClick={() => {
+                    if (mcFlyoutOpen) mcFlyoutTrigger.current?.focus();
+                    setMcFlyoutOpen(false);
+                    selectRoom({ kind: "settings" });
+                  }}
+                  title={t("sidebar.settings")}
+                >
+                  <span className="nm">{t("sidebar.settings")}</span>
+                </NavigationLink>
               </div>
             )}
-          </div>
+          </div>}
 
           <div className="proj-node">
-            <div className={`proj-head${activeStudioToolId ? " active" : ""}`}>
+            <div className={`proj-head${activeStudioToolId || active?.kind === "office" ? " active" : ""}`}>
               <button
                 type="button"
                 className="proj-chevron"
@@ -477,35 +507,51 @@ export function Sidebar(props: {
               >
                 {studioExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
               </button>
-              <button
-                type="button"
+              <NavigationLink
+                room={
+                  active?.kind === "office"
+                    ? { kind: "office" }
+                    : { kind: "studio", toolId: activeStudioToolId ?? DEFAULT_STUDIO_TOOL_ID }
+                }
                 className="proj-link"
                 onClick={() => {
                   expandStudio();
-                  selectRoom({
-                    kind: "studio",
-                    toolId: activeStudioToolId ?? DEFAULT_STUDIO_TOOL_ID,
-                  });
+                  selectRoom(
+                    active?.kind === "office"
+                      ? { kind: "office" }
+                      : {
+                          kind: "studio",
+                          toolId: activeStudioToolId ?? DEFAULT_STUDIO_TOOL_ID,
+                        },
+                  );
                 }}
                 title={t("sidebar.studio")}
               >
                 <WandIcon size={14} className="proj-icon" />
                 <span className="nm">{t("sidebar.studio")}</span>
-              </button>
+              </NavigationLink>
             </div>
             {studioExpanded && (
               <div className="proj-convs" role="group" aria-label={t("studio.aria")}>
+                <NavigationLink
+                  room={{ kind: "office" }}
+                  className={`conv-nav-item${active?.kind === "office" ? " active" : ""}`}
+                  onClick={() => selectRoom({ kind: "office" })}
+                  title={t("office3d.title")}
+                >
+                  <span className="nm">{t("office3d.title")}</span>
+                </NavigationLink>
                 {STUDIO_TOOLS.map((tool) => (
-                  <button
+                  <NavigationLink
                     key={tool.id}
-                    type="button"
+                    room={{ kind: "studio", toolId: tool.id }}
                     className={`conv-nav-item${activeStudioToolId === tool.id ? " active" : ""}`}
                     onClick={() => selectRoom({ kind: "studio", toolId: tool.id })}
                     title={tool.name}
                   >
                     <span className="nm">{tool.name}</span>
                     <span className="conv-nav-hint">{tool.versionBadge}</span>
-                  </button>
+                  </NavigationLink>
                 ))}
               </div>
             )}
@@ -581,8 +627,8 @@ export function Sidebar(props: {
                         {isExpanded ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
                       </button>
 
-                      <button
-                        type="button"
+                      <NavigationLink
+                        room={{ kind: "project", projectId: project.id }}
                         className="proj-link"
                         onClick={() => {
                           expandProject(project.id);
@@ -600,7 +646,7 @@ export function Sidebar(props: {
                         >
                           {agentCount}
                         </span>
-                      </button>
+                      </NavigationLink>
 
                       <div className="proj-quick-actions">
                         <button
@@ -647,9 +693,9 @@ export function Sidebar(props: {
                             // (App markRead clears its id from the set).
                             const isConvUnread = unreadConvIds.has(c.id);
                             return (
-                              <button
+                              <NavigationLink
                                 key={c.id}
-                                type="button"
+                                room={{ kind: "conversation", projectId: project.id, conversationId: c.id }}
                                 className={`conv-nav-item${isConvActive ? " active" : ""}${
                                   isConvUnread ? " unread" : ""
                                 }`}
@@ -681,7 +727,7 @@ export function Sidebar(props: {
                                 <span className="conv-nav-hint">
                                   {t(CONV_MODE_SHORT_KEY[c.mode])} · {c.participants.length}
                                 </span>
-                              </button>
+                              </NavigationLink>
                             );
                           })
                         )}
@@ -704,32 +750,38 @@ export function Sidebar(props: {
           {/* Direct 1:1 Muse Channels */}
           <nav className="rail-section" aria-label={t("sidebar.directAria")}>
             <div className="rail-label-row">
-              <span className="rail-label">
-                {t("sidebar.directLabel", { count: muses.length })}
-              </span>
+              <button
+                type="button"
+                className="rail-direct-toggle"
+                aria-expanded={showDirectChannels}
+                aria-controls="sidebar-direct-channels"
+                onClick={toggleDirectExpanded}
+              >
+                {showDirectChannels ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+                <span className="rail-label">{t("sidebar.directLabel", { count: muses.length })}</span>
+              </button>
             </div>
 
-            <div className="rail-rooms">
+            <div id="sidebar-direct-channels" className="rail-rooms" hidden={!showDirectChannels}>
               {filteredMuses.map((m) => {
                 const isMuseActive =
                   active?.kind === "muse" && active.recipient === m.recipient;
-                const conn = museConnectionInfo(m, lang);
-                const isStandby = conn.state === "standby";
+                const conn = museConnectionInfo(m, lang, now);
                 const summary = fleetSummary.get(m.recipient);
                 const activeJobs = summary?.activeCount ?? 0;
-                const email = museEmailOf(m);
+                const email = museEmailOf(m, hideMuseEmail);
                 const report = usageReports.get(m.recipient.toLowerCase()) ?? null;
 
                 return (
-                  <button
+                  <NavigationLink
                     key={m.recipient}
-                    type="button"
+                    room={{ kind: "muse", recipient: m.recipient }}
                     className={`room${isMuseActive ? " active" : ""}`}
                     onClick={() => selectRoom({ kind: "muse", recipient: m.recipient })}
                     title={`${m.name}${email ? ` (${email})` : ""} · ${conn.label} (${conn.detail})`}
                   >
-                    {(report || activeJobs > 0 || isStandby) && (
-                      <span className={`room-quota${report ? "" : " room-quota-no-report"}${isStandby ? " state-standby" : ""}`}>
+                    {(report || activeJobs > 0) && (
+                      <span className={`room-quota${report ? "" : " room-quota-no-report"}`}>
                         {report && <QuotaRing report={report} museName={m.name} />}
                         {activeJobs > 0 && (
                           <span
@@ -765,7 +817,7 @@ export function Sidebar(props: {
                         {conn.shortLabel}
                       </span>
                     )}
-                  </button>
+                  </NavigationLink>
                 );
               })}
 
@@ -788,9 +840,9 @@ export function Sidebar(props: {
                 className={`theme-opt${theme === "dark" ? " on" : ""}`}
                 onClick={() => setTheme("dark")}
                 title={t("login.dark")}
+                aria-label={t("login.dark")}
               >
                 <MoonIcon size={13} />
-                <span>{t("login.dark")}</span>
               </button>
               <button
                 type="button"
@@ -799,18 +851,12 @@ export function Sidebar(props: {
                 className={`theme-opt${theme === "light" ? " on" : ""}`}
                 onClick={() => setTheme("light")}
                 title={t("login.light")}
+                aria-label={t("login.light")}
               >
                 <SunIcon size={13} />
-                <span>{t("login.light")}</span>
               </button>
             </div>
             <LangToggle compact />
-          </div>
-
-          <div className="owner-chip">
-            <span className="em" title={ownerEmail}>
-              <MarqueeText text={ownerEmail} />
-            </span>
             <button
               type="button"
               className="btn-quiet btn-logout"
@@ -819,7 +865,6 @@ export function Sidebar(props: {
               aria-label={t("sidebar.logout")}
             >
               <LogOutIcon size={14} />
-              <span>{t("sidebar.logoutShort")}</span>
             </button>
           </div>
         </div>

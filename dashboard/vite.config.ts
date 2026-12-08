@@ -6,6 +6,11 @@ import { defineConfig } from "vite";
 export default defineConfig({
   plugins: [react()],
   server: {
+    watch: {
+      usePolling: true,
+      interval: 1000,
+      ignored: ["**/node_modules/**", "**/dist/**"],
+    },
     proxy: {
       // /v1 (and the /api family) live on the Express server — without the
       // /v1 proxy a dev-mode request like /v1/models falls through to the
@@ -16,7 +21,13 @@ export default defineConfig({
       },
       "/api": {
         target: process.env.VITE_API_ORIGIN || "http://127.0.0.1:3000",
+        // Keep the browser-facing Host so the backend can validate Origin.
+        changeOrigin: false,
+      },
+      "/functions": {
+        target: process.env.VITE_API_ORIGIN || "http://127.0.0.1:3000",
         changeOrigin: true,
+        ws: true,
       },
     },
   },
