@@ -50,7 +50,7 @@ export function failStaleToolRuns(): number {
 export function failStaleGenerationJobs(): number {
   const res = db
     .prepare(
-      "UPDATE relay_tool_generation_jobs SET status = 'failed', error = 'server_restarted', updated_at = ? WHERE status = 'running'",
+      "UPDATE relay_tool_generation_jobs SET status = 'failed', error = 'server_restarted', updated_at = ? WHERE status IN ('queued', 'running') AND desk_launch_json IS NULL",
     )
     .run(new Date().toISOString());
   return Number(res.changes);

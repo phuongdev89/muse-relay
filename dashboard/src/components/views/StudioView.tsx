@@ -7,7 +7,12 @@ import {
 } from "../../lib/api";
 import { fmtRelativeAge, fmtTime } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
-import { findStudioTool, studioToolDescription } from "../../lib/studioTools";
+import {
+  findStudioTool,
+  formatDeskOperator,
+  isDeskOrchestrated,
+  studioToolDescription,
+} from "../../lib/studioTools";
 import { useDashboardClock } from "../../lib/useDashboardClock";
 import type {
   CinemaFlowProjectState,
@@ -33,6 +38,7 @@ import {
 import { NavigationLink } from "../common/NavigationLink";
 import { ErrorMsg, Modal, toast } from "../common/ui";
 import { ToolProjectModal } from "../modals/ToolProjectModal";
+import { StudioResourcesModal } from "../studio/StudioResourcesModal";
 import { ProjectDoneButton } from "../studio/ProjectDoneButton";
 import { CinemaFlowCanvas } from "./CinemaFlowCanvas";
 import { CinemaFlowLlmCanvas } from "./CinemaFlowLlmCanvas";
@@ -72,6 +78,9 @@ function resolveManagerStatus(
   proj: ToolProject,
   t: ReturnType<typeof useLang>["t"],
 ): { label: string; tone: ManagerTone } {
+  if (isDeskOrchestrated(proj)) {
+    return { label: t("studio.statusAutoDesk"), tone: "ready" };
+  }
   if (!proj.manager?.enabled) {
     return { label: t("studio.statusManual"), tone: "manual" };
   }
@@ -123,6 +132,7 @@ export function StudioView(props: {
   const [projects, setProjects] = useState<ToolProject[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [resourcesOpen, setResourcesOpen] = useState(false);
   const [activeProject, setActiveProject] = useState<ToolProject | null>(null);
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [deepLinkLoading, setDeepLinkLoading] = useState<boolean>(() => Boolean(projectId));
@@ -426,12 +436,13 @@ export function StudioView(props: {
   }
 
   if (canRenderActiveCanvas && activeProject) {
-    const isLlmManaged = Boolean(activeProject.manager?.enabled);
-    const CanvasComponent = isLlmManaged ? CinemaFlowLlmCanvas : CinemaFlowCanvas;
+    const isDeskManaged = isDeskOrchestrated(activeProject);
+    const isAutoCanvas = Boolean(activeProject.manager?.enabled) || isDeskManaged;
+    const CanvasComponent = isAutoCanvas ? CinemaFlowLlmCanvas : CinemaFlowCanvas;
     return (
       <section className="studio-pane studio-canvas-mode" aria-label={tool.name}>
         <CanvasComponent
-          key={`${activeProject.id}:${isLlmManaged ? "llm" : "manual"}`}
+          key={`${activeProject.id}:${isAutoCanvas ? "llm" : "manual"}`}
           project={activeProject}
           muses={muses}
           openaiAgents={openaiAgents}
@@ -441,10 +452,17 @@ export function StudioView(props: {
             openRequestIdRef.current = null;
             activeProjectRef.current = null;
             setActiveProject(null);
+            setResourcesOpen(false);
             onSelectProjectRef.current?.(null);
             void loadProjects();
           }}
           onEditAgents={() => setModalState({ open: true, project: activeProject })}
+          projectResourcesButton={
+            <button type="button" className="btn-ghost btn-sm" onClick={() => setResourcesOpen(true)}>
+              <LayersIcon size={12} />
+              <span>{lang === "vi" ? "Tài nguyên" : "Resources"}</span>
+            </button>
+          }
           onProjectUpdated={(updated) => {
             if (activeProjectRef.current?.id !== updated.id) return;
             if (projectIdRef.current && projectIdRef.current !== updated.id) return;
@@ -452,6 +470,13 @@ export function StudioView(props: {
           }}
         />
         {modalNode}
+        {resourcesOpen && (
+          <StudioResourcesModal
+            key={activeProject.id}
+            projectId={activeProject.id}
+            onClose={() => setResourcesOpen(false)}
+          />
+        )}
       </section>
     );
   }
@@ -659,6 +684,7 @@ export function StudioView(props: {
               const oai = openaiMap.get(proj.openai_agent_id);
               const stamp = proj.updated_at || proj.created_at;
               const isDone = proj.status === "done";
+              const isDesk = isDeskOrchestrated(proj);
               const managerEnabled = Boolean(proj.manager?.enabled);
               const managerStatus = resolveManagerStatus(proj, t);
               const isRunning = proj.manager?.status === "running";
@@ -668,11 +694,13 @@ export function StudioView(props: {
               const primaryControllerMuse = proj.manager?.controller_recipient
                 ? museMap.get(proj.manager.controller_recipient.toLowerCase())
                 : undefined;
-              const primaryLabel = proj.manager?.controller_recipient
-                ? primaryControllerMuse?.name ?? t("studio.missingAgent")
-                : oai
-                  ? `${oai.name} · ${oai.model}`
-                  : t("studio.missingAgent");
+              const primaryLabel = isDesk
+                ? formatDeskOperator(proj)
+                : proj.manager?.controller_recipient
+                  ? primaryControllerMuse?.name ?? t("studio.missingAgent")
+                  : oai
+                    ? `${oai.name} · ${oai.model}`
+                    : t("studio.missingAgent");
 
               const secMuseRec = proj.manager?.secondary_controller_recipient;
               const secOpenaiId = proj.manager?.secondary_openai_agent_id;
@@ -774,7 +802,7 @@ export function StudioView(props: {
                         <span>{primaryLabel}</span>
                       </span>
 
-                      {hasSecondary && secondaryLabel && (
+                      {!isDesk && hasSecondary && secondaryLabel && (
                         <span
                           className={`studio-agent-pill secondary${
                             failoverSlot2Active ? " is-failover-active" : ""
@@ -845,7 +873,7 @@ export function StudioView(props: {
                           <span>{t("studio.openCanvas")}</span>
                         </NavigationLink>
 
-                        {managerEnabled && (
+                        {!isDesk && managerEnabled && (
                           <button
                             type="button"
                             className={`btn-sm studio-manager-btn ${

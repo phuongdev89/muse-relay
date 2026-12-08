@@ -48,6 +48,15 @@ import { fileName } from "../../lib/resources";
 import { museConnectionInfo } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
 import { isImageAgent } from "../../lib/imageAgents";
+import {
+  dedupeMediaRefs,
+  findStudioTool,
+  formatDeskOperator,
+  isDeskOrchestrated,
+  isIngredientsTool,
+  MAX_INGREDIENTS_IMAGES,
+  resolveIngredientImages,
+} from "../../lib/studioTools";
 import { newUuid } from "../../lib/uuid";
 import type {
   CinemaFlowEdge,
@@ -197,7 +206,8 @@ function isVideoNodeKey(key: string): boolean {
   return parseVideoNodeKey(key) !== null;
 }
 
-function buildDefaultImageEdges(numScenes: number): CinemaFlowEdge[] {
+function buildDefaultImageEdges(numScenes: number, isIngredients = false): CinemaFlowEdge[] {
+  if (isIngredients) return [];
   const edges: CinemaFlowEdge[] = [];
   for (let i = 0; i < numScenes; i++) {
     edges.push({ id: `img-se-${i}`, from: `start_${i}`, to: `end_${i}` });
@@ -271,12 +281,19 @@ function canReach(startKey: string, targetKey: string, edges: CinemaFlowEdge[]):
   return false;
 }
 
-function formatNodeLabel(nodeKey: string, sceneList: CinemaFlowSceneState[]): string {
+function formatNodeLabel(
+  nodeKey: string,
+  sceneList: CinemaFlowSceneState[],
+  isIngredients = false,
+): string {
   const frameParsed = parseFrameNodeKey(nodeKey);
   if (frameParsed) {
     const id =
       sceneList[frameParsed.index]?.plan.id ||
       `S${String(frameParsed.index + 1).padStart(2, "0")}`;
+    if (isIngredients && frameParsed.type === "start") {
+      return `${id}_IMAGES`;
+    }
     return `${id}_${frameParsed.type.toUpperCase()}`;
   }
   const vidParsed = parseVideoNodeKey(nodeKey);
@@ -289,7 +306,7 @@ function formatNodeLabel(nodeKey: string, sceneList: CinemaFlowSceneState[]): st
   return nodeKey;
 }
 
-function computeLayoutAnchors(numScenes: number) {
+function computeLayoutAnchors(numScenes: number, isIngredients = false) {
   const safeCount = Math.max(1, numScenes);
   const configImgX = 60;
   const startX = configImgX + CARD_WIDTH + COL_GAP;
@@ -302,7 +319,9 @@ function computeLayoutAnchors(numScenes: number) {
   const tierBranchY = rootY + ROOT_HEIGHT + 110;
   const tierStartY = tierBranchY + BRANCH_HEIGHT + 75;
   const tierEndY = tierStartY + FRAME_HEIGHT + 130;
-  const tierVideoY = tierEndY + FRAME_HEIGHT + 100;
+  const tierVideoY = isIngredients
+    ? tierStartY + FRAME_HEIGHT + 110
+    : tierEndY + FRAME_HEIGHT + 100;
   return {
     safeCount,
     leftConfigX,
@@ -318,8 +337,11 @@ function computeLayoutAnchors(numScenes: number) {
   };
 }
 
-function computeInitialLayout(numScenes: number): Record<string, CinemaFlowNodePosition> {
-  const a = computeLayoutAnchors(numScenes);
+function computeInitialLayout(
+  numScenes: number,
+  isIngredients = false,
+): Record<string, CinemaFlowNodePosition> {
+  const a = computeLayoutAnchors(numScenes, isIngredients);
   const positions: Record<string, CinemaFlowNodePosition> = {
     config: { x: a.leftConfigX, y: a.rootY },
     character: { x: a.charX, y: a.charY },
@@ -331,7 +353,9 @@ function computeInitialLayout(numScenes: number): Record<string, CinemaFlowNodeP
     const colX = a.startX + i * (CARD_WIDTH + COL_GAP);
     positions[`branch_${i}`] = { x: colX, y: a.tierBranchY };
     positions[`start_${i}`] = { x: colX, y: a.tierStartY };
-    positions[`end_${i}`] = { x: colX, y: a.tierEndY };
+    if (!isIngredients) {
+      positions[`end_${i}`] = { x: colX, y: a.tierEndY };
+    }
     positions[`video_${i}`] = { x: colX, y: a.tierVideoY };
   }
   return positions;
@@ -383,7 +407,10 @@ function resolveVideoSelectedPath(
   return null;
 }
 
-function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
+function hydrateState(
+  rawState: ToolProject["state"],
+  isIngredients = false,
+): CinemaFlowProjectState {
   const r =
     rawState && typeof rawState === "object" && !Array.isArray(rawState)
       ? (rawState as Record<string, unknown>)
@@ -467,6 +494,19 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
         ? (sObj.video as Record<string, unknown>)
         : {};
 
+    const rawSelectedImages = Array.isArray(rawStart.selectedImages)
+      ? rawStart.selectedImages
+          .map(sanitizeMediaRef)
+          .filter((c): c is CinemaFlowMediaRef => c !== null)
+      : [];
+    const selectedStartSingle = sanitizeMediaRef(rawStart.selected);
+    const hydratedSelectedImages =
+      rawSelectedImages.length > 0
+        ? dedupeMediaRefs(rawSelectedImages)
+        : selectedStartSingle
+          ? [selectedStartSingle]
+          : [];
+
     scenes.push({
       plan,
       startFrame: {
@@ -476,7 +516,13 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
               .map(sanitizeMediaRef)
               .filter((c): c is CinemaFlowMediaRef => c !== null)
           : [],
-        selected: sanitizeMediaRef(rawStart.selected),
+        selected:
+          Array.isArray(rawStart.selectedImages) || isIngredients
+            ? (hydratedSelectedImages[0] ?? null)
+            : selectedStartSingle,
+        ...(Array.isArray(rawStart.selectedImages) || isIngredients
+          ? { selectedImages: hydratedSelectedImages }
+          : {}),
         isExactVisualReuse: Boolean(rawStart.isExactVisualReuse),
         isGenerating: false,
         isUploading: false,
@@ -547,13 +593,14 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
     };
   }
 
-  const baseLayout = computeInitialLayout(scenes.length || sceneCount);
+  const baseLayout = computeInitialLayout(scenes.length || sceneCount, isIngredients);
   const savedPositions =
     r.nodePositions && typeof r.nodePositions === "object" && !Array.isArray(r.nodePositions)
       ? (r.nodePositions as Record<string, unknown>)
       : {};
   const nodePositions: Record<string, CinemaFlowNodePosition> = { ...baseLayout };
   for (const [key, val] of Object.entries(savedPositions)) {
+    if (isIngredients && /^end_\d+$/.test(key)) continue;
     if (
       val &&
       typeof val === "object" &&
@@ -588,9 +635,11 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
     };
   }
 
+  const frameEdgeValidator = (key: string): boolean =>
+    isIngredients ? parseFrameNodeKey(key)?.type === "start" : isFrameNodeKey(key);
   const hydratedImageEdges =
-    sanitizeEdges(r.imageEdges, isFrameNodeKey, scenes.length) ??
-    (scenes.length > 0 ? buildDefaultImageEdges(scenes.length) : []);
+    sanitizeEdges(r.imageEdges, frameEdgeValidator, scenes.length) ??
+    (scenes.length > 0 ? buildDefaultImageEdges(scenes.length, isIngredients) : []);
   const hydratedVideoEdges = sanitizeEdges(r.videoEdges, isVideoNodeKey, scenes.length) ?? [];
   const imageAgentId =
     typeof r.imageAgentId === "string"
@@ -657,7 +706,13 @@ function buildPersistableSnapshot(params: {
       startFrame: {
         prompt: s.startFrame.prompt,
         candidates: s.startFrame.candidates,
-        selected: s.startFrame.selected,
+        selected:
+          s.startFrame.selectedImages !== undefined
+            ? (s.startFrame.selectedImages[0] ?? null)
+            : s.startFrame.selected,
+        ...(s.startFrame.selectedImages !== undefined
+          ? { selectedImages: s.startFrame.selectedImages }
+          : {}),
         isExactVisualReuse: Boolean(s.startFrame.isExactVisualReuse),
       },
       endFrame: {
@@ -757,7 +812,11 @@ function toPersistedFrame(frame: CinemaFlowFrameState): CinemaFlowFrameState {
   return {
     prompt: frame.prompt,
     candidates: frame.candidates,
-    selected: frame.selected,
+    selected:
+      frame.selectedImages !== undefined
+        ? (frame.selectedImages[0] ?? null)
+        : frame.selected,
+    ...(frame.selectedImages !== undefined ? { selectedImages: frame.selectedImages } : {}),
     ...(frame.isExactVisualReuse !== undefined
       ? { isExactVisualReuse: Boolean(frame.isExactVisualReuse) }
       : {}),
@@ -786,6 +845,7 @@ function applyJobsToScenesAndSnapshot(params: {
   serverState: CinemaFlowProjectState | null;
   imageEdges: CinemaFlowEdge[];
   autoReuse: boolean;
+  isIngredients?: boolean;
   deletedPaths: ReadonlySet<string>;
   lastSavedSnapshotObj: CinemaFlowProjectState;
   nowIso: string;
@@ -801,6 +861,7 @@ function applyJobsToScenesAndSnapshot(params: {
     serverState,
     imageEdges,
     autoReuse,
+    isIngredients = false,
     deletedPaths,
     lastSavedSnapshotObj,
     nowIso,
@@ -869,7 +930,74 @@ function applyJobsToScenesAndSnapshot(params: {
       const srvFrame = srvScene ? (isStart ? srvScene.startFrame : srvScene.endFrame) : undefined;
       let nextFrame = frame;
 
-      if (frame.selected) {
+      if (isIngredients && isStart) {
+        const existingImgs = resolveIngredientImages(frame);
+        const existingPaths = new Set(existingImgs.map((img) => img.file_path));
+        let mergedCands = mergeUniqueMediaRefs(
+          frame.candidates,
+          srvFrame?.candidates ?? [],
+          deletedPaths,
+        );
+        mergedCands = mergeUniqueMediaRefs(mergedCands, arrivedRefs, deletedPaths).filter(
+          (c) => !existingPaths.has(c.file_path),
+        );
+        if (srvFrame?.candidates.length) {
+          mergedCands = alignMediaRefsWithServer(mergedCands, srvFrame.candidates);
+        }
+        const totalJobFiles = job.results.reduce(
+          (sum, r) => sum + r.file_paths.filter((p) => p.trim().length > 0).length,
+          0,
+        );
+        if (job.status === "running") {
+          nextFrame = {
+            ...frame,
+            candidates: mergedCands,
+            isGenerating: true,
+            error: null,
+          };
+        } else if (job.status === "done") {
+          if (
+            mergedCands.length === 1 &&
+            (job.expected_count <= 1 || totalJobFiles <= 1) &&
+            existingImgs.length < MAX_INGREDIENTS_IMAGES
+          ) {
+            const nextImgs = dedupeMediaRefs([...existingImgs, mergedCands[0]!]).slice(
+              0,
+              MAX_INGREDIENTS_IMAGES,
+            );
+            nextFrame = {
+              ...frame,
+              selectedImages: nextImgs,
+              selected: nextImgs[0] ?? null,
+              candidates: [],
+              isGenerating: false,
+              isExactVisualReuse: false,
+              error: null,
+            };
+          } else {
+            nextFrame = {
+              ...frame,
+              candidates: mergedCands,
+              isGenerating: false,
+              error: mergedCands.length === 0 ? job.error || null : null,
+            };
+          }
+        } else if (job.status === "failed") {
+          nextFrame = {
+            ...frame,
+            candidates: mergedCands,
+            isGenerating: false,
+            error:
+              mergedCands.length === 0 ? job.error || tNow("api.failed") : frame.error ?? null,
+          };
+        } else {
+          nextFrame = {
+            ...frame,
+            candidates: mergedCands,
+            isGenerating: false,
+          };
+        }
+      } else if (frame.selected) {
         if (job.status !== "running" && (frame.isGenerating || frame.error)) {
           nextFrame = { ...frame, isGenerating: false, error: null };
         }
@@ -1285,17 +1413,21 @@ export function CinemaFlowCanvas(props: {
   onToggleInspector: () => void;
   onBack: () => void;
   onEditAgents: () => void;
+  projectResourcesButton?: React.ReactNode;
   onProjectUpdated: (updated: ToolProject) => void;
 }) {
   const { project, muses, openaiAgents, inspectorOpen, onToggleInspector, onBack, onEditAgents } =
     props;
   const { t, lang } = useLang();
+  const isIngredients = isIngredientsTool(project.tool_id);
+  const isDesk = isDeskOrchestrated(project);
+  const toolMeta = findStudioTool(project.tool_id);
   const [manager, setManager] = useState(project.manager);
   const [managerBusy, setManagerBusy] = useState(false);
   const managerRunning = manager?.status === "running";
   useEffect(() => { setManager(project.manager); }, [project.manager]);
 
-  const initialHydrated = useMemo(() => hydrateState(project.state), [project.id]);
+  const initialHydrated = useMemo(() => hydrateState(project.state, isIngredients), [project.id, isIngredients]);
 
   const [topicInput, setTopicInput] = useState<string>(initialHydrated.topicInput);
   const [sceneCount, setSceneCount] = useState<number>(initialHydrated.sceneCount);
@@ -1616,7 +1748,7 @@ export function CinemaFlowCanvas(props: {
       if (!containerRef.current) return;
       const nextTransform = computeRootViewportTransform(
         nodePositions,
-        computeInitialLayout(scenesRef.current.length || sceneCount),
+        computeInitialLayout(scenesRef.current.length || sceneCount, isIngredients),
         containerRef.current,
         { cardWidth: CARD_WIDTH, rootWidth: ROOT_WIDTH, rootHeight: ROOT_HEIGHT },
       );
@@ -1661,9 +1793,15 @@ export function CinemaFlowCanvas(props: {
   const [showSampleModal, setShowSampleModal] = useState(false);
   const [copiedSample, setCopiedSample] = useState(false);
   const [previewMedia, setPreviewMedia] = useState<CanvasPreviewMedia | null>(null);
-  const previewImages = useMemo(() => canvasPreviewImages(characterImages, scenes), [characterImages, scenes]);
+  const previewImages = useMemo(
+    () => canvasPreviewImages(characterImages, scenes, [], { isIngredients }),
+    [characterImages, scenes, isIngredients],
+  );
   const previewVideos = useMemo(() => canvasPreviewVideos(scenes), [scenes]);
-  const candidatePreviewImages = useMemo(() => canvasFrameCandidatePreviews(scenes), [scenes]);
+  const candidatePreviewImages = useMemo(
+    () => canvasFrameCandidatePreviews(scenes, { isIngredients }),
+    [scenes, isIngredients],
+  );
   const candidatePreviewVideos = useMemo(() => canvasVideoCandidatePreviews(scenes), [scenes]);
   const [candidateModal, setCandidateModal] = useState<
     | {
@@ -1703,8 +1841,8 @@ export function CinemaFlowCanvas(props: {
   const activeGallery = imageGallery ?? videoGallery;
   const unapprovedImageNodeKey = getUnapprovedImageNodeKey(activePreview, scenes);
   const previousFramePreview = useMemo(
-    () => getPreviousFrameNodePreview(activePreview, scenes, imageEdges),
-    [activePreview, scenes, imageEdges],
+    () => getPreviousFrameNodePreview(activePreview, scenes, imageEdges, { isIngredients }),
+    [activePreview, scenes, imageEdges, isIngredients],
   );
   const [previousNodeOpen, setPreviousNodeOpen] = useState(false);
   const isPreviewModalOpen = Boolean(activePreview);
@@ -1774,7 +1912,7 @@ export function CinemaFlowCanvas(props: {
       } else {
         let newCandidate: CinemaFlowMediaRef | null = res.candidate;
         if (!newCandidate && res.project?.state) {
-          const serverState = hydrateState(res.project.state);
+          const serverState = hydrateState(res.project.state, isIngredients);
           const serverCandidates = serverState.scenes[sceneIndex]?.[frameKey]?.candidates ?? [];
           const added = serverCandidates.filter(
             (sc) => !currentCandidates.some((cc) => cc.id === sc.id),
@@ -1885,7 +2023,7 @@ export function CinemaFlowCanvas(props: {
     const { project: fresh } = await getToolProject(projectId);
     if (!fresh || hydratedProjectIdRef.current !== projectId) return;
     if ((fresh.state_revision ?? 0) < (stateRevisionRef.current ?? 0)) return;
-    const next = hydrateState(fresh.state);
+    const next = hydrateState(fresh.state, isIngredients);
     const snapshot = buildPersistableSnapshot({ ...persistableSnapshotRef.current, scenes: next.scenes });
     lastSavedSnapshotRef.current = JSON.stringify(snapshot);
     lastSavedSnapshotObjRef.current = snapshot;
@@ -1982,7 +2120,7 @@ export function CinemaFlowCanvas(props: {
     setFrameCompletedMap({});
     setVideoTotalMap({});
     setVideoCompletedMap({});
-    const next = hydrateState(project.state);
+    const next = hydrateState(project.state, isIngredients);
     setTopicInput(next.topicInput);
     setSceneCount(next.sceneCount);
     setAspectRatio(next.aspectRatio);
@@ -2149,7 +2287,7 @@ export function CinemaFlowCanvas(props: {
         let nextSavedObj = snapshotObj;
         let nextSavedJson = jsonStr;
         if (res.project.state) {
-          const serverState = hydrateState(res.project.state);
+          const serverState = hydrateState(res.project.state, isIngredients);
           const merged = mergeServerAddedResources({
             prevScenes: scenesRef.current,
             snapshotSent: snapshotObj,
@@ -2187,7 +2325,7 @@ export function CinemaFlowCanvas(props: {
     (jobs: ToolGenerationJob[], serverProject: ToolProject | null) => {
       if (jobs.length === 0) return;
       const nowIso = new Date().toISOString();
-      const serverState = serverProject?.state ? hydrateState(serverProject.state) : null;
+      const serverState = serverProject?.state ? hydrateState(serverProject.state, isIngredients) : null;
 
       let trackedMutated = false;
       const nextFrameTotals: Record<string, number> = {};
@@ -2279,6 +2417,7 @@ export function CinemaFlowCanvas(props: {
         serverState,
         imageEdges: imageEdgesRef.current,
         autoReuse: autoReuseRef.current,
+        isIngredients,
         deletedPaths: deletedCandidatePathsRef.current,
         lastSavedSnapshotObj: lastSavedSnapshotObjRef.current,
         nowIso,
@@ -2383,7 +2522,7 @@ export function CinemaFlowCanvas(props: {
       const fresh = result.project;
       if ((fresh.state_revision ?? 0) < (stateRevisionRef.current ?? 0)) return;
       if (managerRunning || fresh.manager?.status === "running") {
-        const next = hydrateState(fresh.state);
+        const next = hydrateState(fresh.state, isIngredients);
         const snapshot = buildPersistableSnapshot({ ...persistableSnapshotRef.current, scenes: next.scenes });
         lastSavedSnapshotRef.current = JSON.stringify(snapshot);
         lastSavedSnapshotObjRef.current = snapshot;
@@ -2416,7 +2555,8 @@ export function CinemaFlowCanvas(props: {
     const numCols = Math.max(scenesRef.current.length, 3);
     const totalContentWidth =
       CARD_WIDTH * 2 + COL_GAP * 2 + numCols * CARD_WIDTH + (numCols - 1) * COL_GAP + 140;
-    const totalContentHeight = scenesRef.current.length > 0 ? 2860 : 1080;
+    const totalContentHeight =
+      scenesRef.current.length > 0 ? (isIngredients ? 2320 : 2860) : 1080;
     const padding = 40;
     const scaleX = (containerWidth - padding * 2) / totalContentWidth;
     const scaleY = (containerHeight - padding * 2) / totalContentHeight;
@@ -2424,7 +2564,7 @@ export function CinemaFlowCanvas(props: {
     const x = Math.max(20, (containerWidth - totalContentWidth * zoom) / 2);
     const y = 24;
     setTransform({ x, y, zoom });
-  }, []);
+  }, [isIngredients]);
 
   const handleZoom = (delta: number) => {
     setTransform((prev) => ({
@@ -2484,12 +2624,26 @@ export function CinemaFlowCanvas(props: {
       for (const edge of incoming) {
         const parsed = parseFrameNodeKey(edge.from);
         if (!parsed) continue;
+        if (isIngredients && parsed.type !== "start") continue;
         const srcScene = sceneList[parsed.index];
         if (!srcScene) continue;
         const srcFrame = parsed.type === "start" ? srcScene.startFrame : srcScene.endFrame;
-        const srcSel = resolveFrameSelected(srcFrame);
-        const srcLabel = formatNodeLabel(edge.from, sceneList);
+        const srcLabel = formatNodeLabel(edge.from, sceneList, isIngredients);
         allLabels.push(srcLabel);
+        if (isIngredients) {
+          const srcImgs = resolveIngredientImages(srcFrame);
+          if (srcImgs.length === 0) {
+            missingLabels.push(srcLabel);
+          } else {
+            for (const img of srcImgs) {
+              if (!refPaths.includes(img.file_path)) {
+                refPaths.push(img.file_path);
+              }
+            }
+          }
+          continue;
+        }
+        const srcSel = resolveFrameSelected(srcFrame);
         if (
           frameType === "start" &&
           sceneIdx >= 2 &&
@@ -2522,7 +2676,7 @@ export function CinemaFlowCanvas(props: {
         canAutoReuse: hasPrevEndEdge,
       };
     },
-    [],
+    [isIngredients],
   );
 
   // Dynamic edge-based dependency status for Video nodes
@@ -2535,6 +2689,8 @@ export function CinemaFlowCanvas(props: {
     ): {
       startSel: CinemaFlowMediaRef | null;
       endSel: CinemaFlowMediaRef | null;
+      ingredientImages: CinemaFlowMediaRef[];
+      ingredientCount: number;
       hasBothFrames: boolean;
       refLabels: string[];
       missingRefLabels: string[];
@@ -2548,6 +2704,8 @@ export function CinemaFlowCanvas(props: {
         return {
           startSel: null,
           endSel: null,
+          ingredientImages: [],
+          ingredientCount: 0,
           hasBothFrames: false,
           refLabels: [],
           missingRefLabels: [],
@@ -2559,7 +2717,10 @@ export function CinemaFlowCanvas(props: {
       }
       const startSel = resolveFrameSelected(scene.startFrame);
       const endSel = resolveFrameSelected(scene.endFrame);
-      const hasBothFrames = Boolean(startSel && endSel);
+      const ingredientImages = isIngredients ? resolveIngredientImages(scene.startFrame) : [];
+      const ingredientCount = ingredientImages.length;
+      const hasValidIngredients = ingredientCount > 0 && ingredientCount <= MAX_INGREDIENTS_IMAGES;
+      const hasBothFrames = isIngredients ? hasValidIngredients : Boolean(startSel && endSel);
       const nodeKey = `video_${sceneIdx}`;
       const incoming = edges.filter((e) => {
         if (e.to !== nodeKey) return false;
@@ -2592,11 +2753,15 @@ export function CinemaFlowCanvas(props: {
       const missingRefsReason =
         missingRefLabels.length > 0
           ? tNow("cf.lockedNeedRefVideos", { refs: missingRefLabels.join(", ") })
-          : null;
+          : isIngredients && ingredientCount > MAX_INGREDIENTS_IMAGES
+            ? tNow("cf.ingredientsTooManyHint", { count: ingredientCount })
+            : null;
 
       return {
         startSel,
         endSel,
+        ingredientImages,
+        ingredientCount,
         hasBothFrames,
         refLabels,
         missingRefLabels,
@@ -2606,7 +2771,7 @@ export function CinemaFlowCanvas(props: {
         missingRefsReason,
       };
     },
-    [],
+    [isIngredients],
   );
 
   // Build scene states from plans
@@ -2635,6 +2800,7 @@ export function CinemaFlowCanvas(props: {
           prompt: plan.startPrompt || "",
           candidates: [],
           selected: null,
+          ...(isIngredients ? { selectedImages: [] } : {}),
           isGenerating: false,
           isUploading: false,
           error: null,
@@ -2663,14 +2829,14 @@ export function CinemaFlowCanvas(props: {
       });
       scenesRef.current = nextScenes;
       setScenes(nextScenes);
-      setNodePositions(computeInitialLayout(nextScenes.length));
-      setImageEdges(buildDefaultImageEdges(nextScenes.length));
+      setNodePositions(computeInitialLayout(nextScenes.length, isIngredients));
+      setImageEdges(buildDefaultImageEdges(nextScenes.length, isIngredients));
       setVideoEdges([]);
       setPendingConnectFrom(null);
       setConnecting(null);
       window.setTimeout(() => fitView(), 120);
     },
-    [cleanupLocalListeners, defaultVideoDuration, fitView],
+    [cleanupLocalListeners, defaultVideoDuration, fitView, isIngredients],
   );
 
   // Plan storyboard via OpenAI Agent
@@ -2865,7 +3031,8 @@ export function CinemaFlowCanvas(props: {
       const runToken = (genTokenRef.current[frameKey] ?? 0) + 1;
       genTokenRef.current[frameKey] = runToken;
 
-      if (targetFrame.selected) {
+      const isIngStart = isIngredients && frameType === "start";
+      if (!isIngStart && targetFrame.selected) {
         deletedCandidateIdsRef.current.add(targetFrame.selected.id);
         if (targetFrame.selected.file_path) {
           deletedCandidatePathsRef.current.add(targetFrame.selected.file_path);
@@ -2882,14 +3049,22 @@ export function CinemaFlowCanvas(props: {
 
       const nextScenesForFlush = scenesRef.current.map((s, idx) => {
         if (idx !== sceneIdx) return s;
-        const nextFrame = {
-          ...(frameType === "start" ? s.startFrame : s.endFrame),
-          isGenerating: true,
-          error: null,
-          selected: null,
-          candidates: [],
-          isExactVisualReuse: false,
-        };
+        const baseFrame = frameType === "start" ? s.startFrame : s.endFrame;
+        const nextFrame = isIngStart
+          ? {
+              ...baseFrame,
+              isGenerating: true,
+              error: null,
+              candidates: [],
+            }
+          : {
+              ...baseFrame,
+              isGenerating: true,
+              error: null,
+              selected: null,
+              candidates: [],
+              isExactVisualReuse: false,
+            };
         return frameType === "start"
           ? { ...s, startFrame: nextFrame }
           : { ...s, endFrame: nextFrame };
@@ -3029,6 +3204,36 @@ export function CinemaFlowCanvas(props: {
               prev.map((s, idx) => {
                 if (idx !== sceneIdx) return s;
                 const baseFrame = frameType === "start" ? s.startFrame : s.endFrame;
+                if (isIngStart) {
+                  const existingImgs = resolveIngredientImages(baseFrame);
+                  const existingPaths = new Set(existingImgs.map((img) => img.file_path));
+                  const freshCands = newlyArrived.filter((c) => !existingPaths.has(c.file_path));
+                  if (count === 1 && existingImgs.length < MAX_INGREDIENTS_IMAGES && freshCands[0]) {
+                    const nextImgs = dedupeMediaRefs([...existingImgs, freshCands[0]]).slice(
+                      0,
+                      MAX_INGREDIENTS_IMAGES,
+                    );
+                    return {
+                      ...s,
+                      startFrame: {
+                        ...baseFrame,
+                        selectedImages: nextImgs,
+                        selected: nextImgs[0] ?? null,
+                        candidates: [],
+                        isExactVisualReuse: false,
+                        error: null,
+                      },
+                    };
+                  }
+                  return {
+                    ...s,
+                    startFrame: {
+                      ...baseFrame,
+                      candidates: [...baseFrame.candidates, ...freshCands],
+                      error: null,
+                    },
+                  };
+                }
                 // User already committed a milestone early — never overwrite selected
                 if (baseFrame.selected) return s;
 
@@ -3112,7 +3317,7 @@ export function CinemaFlowCanvas(props: {
 
       const curScene = scenesRef.current[sceneIdx];
       const curFrame = frameType === "start" ? curScene?.startFrame : curScene?.endFrame;
-      if (curFrame?.selected) {
+      if (!isIngStart && curFrame?.selected) {
         setScenes((prev) =>
           prev.map((s, idx) => {
             if (idx !== sceneIdx) return s;
@@ -3158,7 +3363,7 @@ export function CinemaFlowCanvas(props: {
               ...baseFrame,
               isGenerating: false,
               candidates: [],
-              error: baseFrame.selected ? null : errMsg,
+              error: isIngStart ? errMsg : baseFrame.selected ? null : errMsg,
             };
             return frameType === "start"
               ? { ...s, startFrame: nextFrame }
@@ -3172,6 +3377,51 @@ export function CinemaFlowCanvas(props: {
         prev.map((s, idx) => {
           if (idx !== sceneIdx) return s;
           const baseFrame = frameType === "start" ? s.startFrame : s.endFrame;
+          if (isIngStart) {
+            const existingImgs = resolveIngredientImages(baseFrame);
+            const existingPaths = new Set(existingImgs.map((img) => img.file_path));
+            const combined = (
+              survivingFallback.length > 0
+                ? [...baseFrame.candidates, ...survivingFallback]
+                : baseFrame.candidates
+            ).filter(
+              (c) =>
+                !existingPaths.has(c.file_path) &&
+                !deletedCandidateIdsRef.current.has(c.id) &&
+                !deletedCandidatePathsRef.current.has(c.file_path),
+            );
+            if (
+              combined.length === 1 &&
+              (count === 1 || streamedRefs.length <= 1) &&
+              existingImgs.length < MAX_INGREDIENTS_IMAGES
+            ) {
+              const nextImgs = dedupeMediaRefs([...existingImgs, combined[0]!]).slice(
+                0,
+                MAX_INGREDIENTS_IMAGES,
+              );
+              return {
+                ...s,
+                startFrame: {
+                  ...baseFrame,
+                  selectedImages: nextImgs,
+                  selected: nextImgs[0] ?? null,
+                  candidates: [],
+                  isGenerating: false,
+                  isExactVisualReuse: false,
+                  error: null,
+                },
+              };
+            }
+            return {
+              ...s,
+              startFrame: {
+                ...baseFrame,
+                isGenerating: false,
+                error: combined.length === 0 && streamedRefs.length === 0 ? res.error || res.notes || null : null,
+                candidates: combined,
+              },
+            };
+          }
           if (baseFrame.selected) {
             return frameType === "start"
               ? { ...s, startFrame: { ...baseFrame, isGenerating: false, error: null } }
@@ -3247,6 +3497,7 @@ export function CinemaFlowCanvas(props: {
     [
       cancelNodeJob,
       getFrameDependencyStatus,
+      isIngredients,
       project.id,
       saveSnapshotNow,
       syncProjectCursor,
@@ -3276,7 +3527,13 @@ export function CinemaFlowCanvas(props: {
           if (!scene) break;
           const frame = currentType === "start" ? scene.startFrame : scene.endFrame;
 
-          if (resolveFrameSelected(frame)) {
+          if (isIngredients) {
+            if (resolveIngredientImages(scene.startFrame).length > 0) {
+              currentIdx += 1;
+              currentType = "start";
+              continue;
+            }
+          } else if (resolveFrameSelected(frame)) {
             if (currentType === "start") {
               currentType = "end";
             } else {
@@ -3286,7 +3543,7 @@ export function CinemaFlowCanvas(props: {
             continue;
           }
 
-          if (autoReuseRef.current && currentType === "start" && currentIdx >= 2) {
+          if (!isIngredients && autoReuseRef.current && currentType === "start" && currentIdx >= 2) {
             const hasReuseEdge = imageEdgesRef.current.some(
               (e) => e.from === `end_${currentIdx - 1}` && e.to === `start_${currentIdx}`,
             );
@@ -3337,7 +3594,10 @@ export function CinemaFlowCanvas(props: {
           }
 
           if (cands.length === 1) {
-            if (currentType === "start") {
+            if (isIngredients) {
+              currentIdx += 1;
+              currentType = "start";
+            } else if (currentType === "start") {
               currentType = "end";
             } else {
               currentIdx += 1;
@@ -3363,6 +3623,18 @@ export function CinemaFlowCanvas(props: {
     frameType: "start" | "end",
     candidate: CinemaFlowMediaRef,
   ) => {
+    const isIngStart = isIngredients && frameType === "start";
+    if (isIngStart) {
+      const existingImgs = resolveIngredientImages(scenesRef.current[sceneIdx]?.startFrame);
+      if (
+        !existingImgs.some((img) => img.file_path === candidate.file_path) &&
+        existingImgs.length >= MAX_INGREDIENTS_IMAGES
+      ) {
+        toast(t("cf.ingredientsMaxWarn"));
+        return;
+      }
+    }
+
     const frameKey = `${sceneIdx}_${frameType}`;
     const wasGenerating = Boolean(
       scenesRef.current[sceneIdx]?.[frameType === "start" ? "startFrame" : "endFrame"]
@@ -3376,6 +3648,7 @@ export function CinemaFlowCanvas(props: {
     const cancelled = cancelNodeJob("frame", frameKey);
 
     const canReuseNext =
+      !isIngredients &&
       autoReuseRef.current &&
       frameType === "end" &&
       sceneIdx + 1 >= 2 &&
@@ -3387,6 +3660,28 @@ export function CinemaFlowCanvas(props: {
       prev.map((s, idx) => {
         if (idx === sceneIdx) {
           const base = frameType === "start" ? s.startFrame : s.endFrame;
+          if (isIngStart) {
+            const existingImgs = resolveIngredientImages(base);
+            const nextImgs = dedupeMediaRefs([...existingImgs, candidate]).slice(
+              0,
+              MAX_INGREDIENTS_IMAGES,
+            );
+            const remainingCands = base.candidates.filter(
+              (c) => c.id !== candidate.id && c.file_path !== candidate.file_path,
+            );
+            return {
+              ...s,
+              startFrame: {
+                ...base,
+                selectedImages: nextImgs,
+                selected: nextImgs[0] ?? null,
+                candidates: remainingCands,
+                isGenerating: false,
+                error: null,
+                isExactVisualReuse: false,
+              },
+            };
+          }
           const nextFrame = {
             ...base,
             selected: candidate,
@@ -3420,7 +3715,12 @@ export function CinemaFlowCanvas(props: {
 
     if (autoSequentialRef.current) {
       const total = scenesRef.current.length;
-      if (frameType === "start") {
+      if (isIngStart) {
+        const nextIdx = sceneIdx + 1;
+        if (nextIdx < total) {
+          window.setTimeout(() => void runSequentialPipeline(nextIdx, "start"), 120);
+        }
+      } else if (frameType === "start") {
         window.setTimeout(() => void runSequentialPipeline(sceneIdx, "end"), 120);
       } else {
         const nextIdx = sceneIdx + 1;
@@ -3437,7 +3737,7 @@ export function CinemaFlowCanvas(props: {
     const {sceneIndex, frameType, candidate} = target;
     const frameKey = frameType === "start" ? "startFrame" : "endFrame";
     const targetFrame = scenesRef.current[sceneIndex]?.[frameKey];
-    if (!targetFrame || targetFrame.selected) return;
+    if (!targetFrame || (!(isIngredients && frameType === "start") && targetFrame.selected)) return;
     const deletedIndex = targetFrame.candidates.findIndex(item =>
       item.id === candidate.id && item.file_path === candidate.file_path);
     if (deletedIndex < 0) return;
@@ -3501,6 +3801,7 @@ export function CinemaFlowCanvas(props: {
               startFrame: {
                 ...s.startFrame,
                 selected: null,
+                ...(isIngredients ? { selectedImages: [] } : {}),
                 candidates: [],
                 isGenerating: false,
                 isExactVisualReuse: false,
@@ -3511,6 +3812,35 @@ export function CinemaFlowCanvas(props: {
               endFrame: { ...s.endFrame, selected: null, candidates: [], isGenerating: false },
             };
       }),
+    );
+  };
+
+  const handleRemoveIngredientImage = (sceneIdx: number, imgIdx: number) => {
+    const targetFrame = scenesRef.current[sceneIdx]?.startFrame;
+    if (!targetFrame) return;
+    const current = resolveIngredientImages(targetFrame);
+    const removed = current[imgIdx];
+    if (removed) {
+      deletedCandidateIdsRef.current.add(removed.id);
+      if (removed.file_path) {
+        deletedCandidatePathsRef.current.add(removed.file_path);
+      }
+    }
+    const nextImgs = current.filter((_, i) => i !== imgIdx);
+    setScenes((prev) =>
+      prev.map((s, idx) =>
+        idx === sceneIdx
+          ? {
+              ...s,
+              startFrame: {
+                ...s.startFrame,
+                selectedImages: nextImgs,
+                selected: nextImgs[0] ?? null,
+                isExactVisualReuse: false,
+              },
+            }
+          : s,
+      ),
     );
   };
 
@@ -3545,11 +3875,12 @@ export function CinemaFlowCanvas(props: {
   };
 
   const handleFrameFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const pickedFiles = Array.from(e.target.files ?? []);
     const target = frameUploadTargetRef.current;
     e.target.value = "";
-    if (!file || !target) return;
+    if (pickedFiles.length === 0 || !target) return;
     const { sceneIndex, frameType } = target;
+    const file = pickedFiles[0]!;
 
     const targetProjectId = project.id;
     const frameKey = `${sceneIndex}_${frameType}`;
@@ -3576,6 +3907,70 @@ export function CinemaFlowCanvas(props: {
       }
       return;
     }
+
+    if (isIngredients && frameType === "start") {
+      const existingImgs = resolveIngredientImages(scenesRef.current[sceneIndex]?.startFrame);
+      const remaining = Math.max(0, MAX_INGREDIENTS_IMAGES - existingImgs.length);
+      if (remaining <= 0) {
+        toast(t("cf.ingredientsMaxWarn"));
+        return;
+      }
+      if (pickedFiles.length > remaining) {
+        toast(t("cf.ingredientsMaxWarn"));
+      }
+      const filesToUpload = pickedFiles.slice(0, remaining);
+      setScenes((prev) =>
+        prev.map((s, idx) =>
+          idx === sceneIndex
+            ? { ...s, startFrame: { ...s.startFrame, isUploading: true, error: null } }
+            : s,
+        ),
+      );
+      const uploadedRefs: CinemaFlowMediaRef[] = [];
+      let lastUploadErr: string | null = null;
+      for (const f of filesToUpload) {
+        const res = await uploadGatewayFile({
+          recipient: "owner",
+          threadId: targetProjectId,
+          file: f,
+        });
+        if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+        if (res.error || !res.file_path) {
+          lastUploadErr = res.error || tNow("api.failed");
+          toast(lastUploadErr);
+          continue;
+        }
+        uploadedRefs.push({
+          id: newUuid(),
+          file_path: res.file_path,
+          muse_name: "Upload",
+          created_at: new Date().toISOString(),
+        });
+      }
+      setScenes((prev) =>
+        prev.map((s, idx) => {
+          if (idx !== sceneIndex) return s;
+          const base = s.startFrame;
+          const nextImgs = dedupeMediaRefs([
+            ...resolveIngredientImages(base),
+            ...uploadedRefs,
+          ]).slice(0, MAX_INGREDIENTS_IMAGES);
+          return {
+            ...s,
+            startFrame: {
+              ...base,
+              isUploading: false,
+              error: uploadedRefs.length === 0 ? lastUploadErr : null,
+              selectedImages: nextImgs,
+              selected: nextImgs[0] ?? null,
+              isExactVisualReuse: false,
+            },
+          };
+        }),
+      );
+      return;
+    }
+
     genTokenRef.current[frameKey] = (genTokenRef.current[frameKey] ?? 0) + 1;
     genAbortRef.current[frameKey]?.abort();
     delete genAbortRef.current[frameKey];
@@ -3657,7 +4052,13 @@ export function CinemaFlowCanvas(props: {
         videoEdgesRef.current,
         completedVideoOverrides,
       );
-      if (!vidStatus.canRender || !vidStatus.startSel || !vidStatus.endSel) {
+      if (
+        !vidStatus.canRender ||
+        (isIngredients
+          ? vidStatus.ingredientImages.length === 0 ||
+            vidStatus.ingredientImages.length > MAX_INGREDIENTS_IMAGES
+          : !vidStatus.startSel || !vidStatus.endSel)
+      ) {
         if (vidStatus.missingRefsReason) toast(vidStatus.missingRefsReason);
         return null;
       }
@@ -3670,11 +4071,10 @@ export function CinemaFlowCanvas(props: {
       }
 
       const refPaths: string[] = [];
-      for (const p of [
-        vidStatus.startSel.file_path,
-        vidStatus.endSel.file_path,
-        ...vidStatus.refVideoPaths,
-      ]) {
+      const sourceFramePaths = isIngredients
+        ? vidStatus.ingredientImages.map((img) => img.file_path)
+        : [vidStatus.startSel!.file_path, vidStatus.endSel!.file_path];
+      for (const p of [...sourceFramePaths, ...vidStatus.refVideoPaths]) {
         if (p && !refPaths.includes(p)) {
           refPaths.push(p);
         }
@@ -4250,12 +4650,12 @@ export function CinemaFlowCanvas(props: {
               (scene: unknown) => scene && typeof scene === "object" && "plan" in scene && "startFrame" in scene && "endFrame" in scene && "video" in scene,
             )) throw new Error("Invalid CinemaFlow canvas backup");
             if (!isMountedRef.current || activeProjectIdRef.current !== importProjectId || managerRunning || isAutoGenerating || isBatchRendering) throw new Error("Stop production before importing a canvas backup");
-            const next = hydrateState(state);
+            const next = hydrateState(state, isIngredients);
             const snapshot = buildPersistableSnapshot(next);
             const saved = await saveSnapshotNow(snapshot, JSON.stringify(snapshot));
             if (!isMountedRef.current || activeProjectIdRef.current !== importProjectId) return;
             if (!saved.project) throw new Error(saved.error || tNow("api.failed"));
-            const restored = hydrateState(saved.project.state);
+            const restored = hydrateState(saved.project.state, isIngredients);
             setTopicInput(restored.topicInput);
             setSceneCount(restored.sceneCount);
             setAspectRatio(restored.aspectRatio);
@@ -4395,7 +4795,7 @@ export function CinemaFlowCanvas(props: {
   };
 
   const getFallbackNodePos = useCallback((nodeKey: string): CinemaFlowNodePosition => {
-    const a = computeLayoutAnchors(scenesRef.current.length || 1);
+    const a = computeLayoutAnchors(scenesRef.current.length || 1, isIngredients);
     if (nodeKey === "config") return { x: a.leftConfigX, y: a.rootY };
     if (nodeKey === "character") return { x: a.charX, y: a.charY };
     if (nodeKey === "root") return { x: a.rootX, y: a.rootY };
@@ -4425,7 +4825,7 @@ export function CinemaFlowCanvas(props: {
       };
     }
     return { x: 0, y: 0 };
-  }, []);
+  }, [isIngredients]);
 
   const getNodePos = useCallback(
     (nodeKey: string): CinemaFlowNodePosition =>
@@ -4537,7 +4937,8 @@ export function CinemaFlowCanvas(props: {
       manager?.enabled &&
       (candidateModal.kind === "video"
         ? scenes[candidateModal.sceneIndex]?.video.file_path
-        : scenes[candidateModal.sceneIndex]?.[
+        : !(isIngredients && candidateModal.frameType === "start") &&
+          scenes[candidateModal.sceneIndex]?.[
             candidateModal.frameType === "start" ? "startFrame" : "endFrame"
           ].selected),
   );
@@ -4829,7 +5230,9 @@ export function CinemaFlowCanvas(props: {
         .filter((edge) => {
           const f = parseFrameNodeKey(edge.from);
           const tNode = parseFrameNodeKey(edge.to);
-          return Boolean(f && tNode && scenes[f.index] && scenes[tNode.index]);
+          if (!f || !tNode) return false;
+          if (isIngredients && (f.type !== "start" || tNode.type !== "start")) return false;
+          return Boolean(scenes[f.index] && scenes[tNode.index]);
         })
         .map((edge) => {
           const fromPos = getNodePos(edge.from);
@@ -4868,11 +5271,11 @@ export function CinemaFlowCanvas(props: {
             p2,
             color: isSameColStartEnd ? "#a855f7" : "var(--color-ok)",
             arrowId: isSameColStartEnd ? "purple" : "ok",
-            fromLabel: formatNodeLabel(edge.from, scenes),
-            toLabel: formatNodeLabel(edge.to, scenes),
+            fromLabel: formatNodeLabel(edge.from, scenes, isIngredients),
+            toLabel: formatNodeLabel(edge.to, scenes, isIngredients),
           };
         }),
-    [getNodePos, getPortWorldPos, imageEdges, scenes],
+    [getNodePos, getPortWorldPos, imageEdges, isIngredients, scenes],
   );
 
   const editableVideoEdgeGeoms = useMemo(
@@ -4894,11 +5297,11 @@ export function CinemaFlowCanvas(props: {
             p2,
             color: "#a855f7",
             arrowId: "purple",
-            fromLabel: formatNodeLabel(edge.from, scenes),
-            toLabel: formatNodeLabel(edge.to, scenes),
+            fromLabel: formatNodeLabel(edge.from, scenes, isIngredients),
+            toLabel: formatNodeLabel(edge.to, scenes, isIngredients),
           };
         }),
-    [getPortWorldPos, scenes, videoEdges],
+    [getPortWorldPos, isIngredients, scenes, videoEdges],
   );
 
   const canBatchRenderAnyVideo = useMemo(
@@ -4936,6 +5339,7 @@ export function CinemaFlowCanvas(props: {
         ref={frameUploadInputRef}
         type="file"
         accept="image/*"
+        multiple={isIngredients}
         className="cf-hidden-input"
         onChange={handleFrameFileChange}
       />
@@ -4960,10 +5364,12 @@ export function CinemaFlowCanvas(props: {
           </button>
 
           <div className="cf-brand-meta">
-            <span className="cf-brand-badge">CF</span>
+            <span className="cf-brand-badge">{toolMeta.shortBadge}</span>
             <div className="cf-project-title-wrap">
               <strong className="cf-project-title">{project.name}</strong>
-              <span className="cf-version-pill">CinemaFlow 2026-11-26</span>
+              <span className="cf-version-pill">
+                {toolMeta.name} {toolMeta.versionBadge}
+              </span>
             </div>
           </div>
 
@@ -4971,13 +5377,21 @@ export function CinemaFlowCanvas(props: {
             <span className="cf-agent-pill openai">
               <BotIcon size={12} />
               <span>
-                {selectedController
-                  ? selectedController.name
-                  : assignedOpenai
-                    ? `${assignedOpenai.name} (${assignedOpenai.model})`
-                    : t("studio.missingAgent")}
+                {isDesk
+                  ? formatDeskOperator(project)
+                  : selectedController
+                    ? selectedController.name
+                    : assignedOpenai
+                      ? `${assignedOpenai.name} (${assignedOpenai.model})`
+                      : t("studio.missingAgent")}
               </span>
             </span>
+            {isDesk && (
+              <span className="cf-agent-pill desk-locked">
+                <LockIcon size={11} />
+                <span>{t("cf.deskLockedBadge")}</span>
+              </span>
+            )}
             <span className="cf-agent-pill muse">
               <ImageIcon size={12} />
               <span>{t("cf.rotatingImgMuses", { count: imageMuses.length })}</span>
@@ -4990,6 +5404,7 @@ export function CinemaFlowCanvas(props: {
               <EditIcon size={12} />
               <span>{t("cf.editAgents")}</span>
             </button>
+            {props.projectResourcesButton}
           </div>
         </div>
 
@@ -5170,7 +5585,7 @@ export function CinemaFlowCanvas(props: {
               );
             })()}
 
-            {/* Scene Structural Column Edges (Root -> Branch -> Start; End -> Video) */}
+            {/* Scene Structural Column Edges (Root -> Branch -> Start; End/Start -> Video) */}
             {scenes.map((scene, idx) => {
               const branchPos = getNodePos(`branch_${idx}`);
               const startPos = getNodePos(`start_${idx}`);
@@ -5202,7 +5617,7 @@ export function CinemaFlowCanvas(props: {
                   )}
                   {renderVerticalEdge(
                     `ev-${idx}`,
-                    endPos,
+                    isIngredients ? startPos : endPos,
                     videoPos,
                     CARD_WIDTH,
                     FRAME_HEIGHT,
@@ -5368,17 +5783,19 @@ export function CinemaFlowCanvas(props: {
                 />
               </label>
 
-              <label className="cf-toggle-row">
-                <div>
-                  <strong>{t("cf.autoReuseLabel")}</strong>
-                  <span>{t("cf.autoReuseSub")}</span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={autoReuseImages}
-                  onChange={(e) => setAutoReuseImages(e.target.checked)}
-                />
-              </label>
+              {!isIngredients && (
+                <label className="cf-toggle-row">
+                  <div>
+                    <strong>{t("cf.autoReuseLabel")}</strong>
+                    <span>{t("cf.autoReuseSub")}</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={autoReuseImages}
+                    onChange={(e) => setAutoReuseImages(e.target.checked)}
+                  />
+                </label>
+              )}
 
               {scenes.length > 0 && (
                 <div className="cf-node-actions">
@@ -5718,7 +6135,7 @@ export function CinemaFlowCanvas(props: {
                 <LayersIcon size={26} />
               </div>
               <h3>{t("cf.emptyTreeTitle")}</h3>
-              <p>{t("cf.emptyTreeBody")}</p>
+              <p>{t(isIngredients ? "cf.ingredientsEmptyTreeBody" : "cf.emptyTreeBody")}</p>
             </div>
           )}
 
@@ -5780,10 +6197,15 @@ export function CinemaFlowCanvas(props: {
             ) => {
               const frame = frameType === "start" ? scene.startFrame : scene.endFrame;
               const nodeKey = `${frameType}_${idx}`;
+              const isIngNode = isIngredients && frameType === "start";
+              const ingredientImages = isIngNode ? resolveIngredientImages(frame) : [];
+              const ingredientCount = ingredientImages.length;
               const isManagedUploading = managedFrameUpload?.projectId === project.id;
               const isUploading = frame.isUploading
                 || (isManagedUploading && managedFrameUpload.frameKey === `${idx}_${frameType}`);
-              const label = `${scene.plan.id}_${frameType.toUpperCase()}`;
+              const label = isIngNode
+                ? `${scene.plan.id}_IMAGES`
+                : `${scene.plan.id}_${frameType.toUpperCase()}`;
               const frameProgress = computeNodeCandidateProgress({
                 readyCount: frame.candidates.length,
                 expectedTotal: frameTotalMap[nodeKey] ?? imageCount,
@@ -5801,7 +6223,29 @@ export function CinemaFlowCanvas(props: {
                       <ImageIcon size={13} />
                       <span>{label}</span>
                     </span>
-                    {frame.selected ? (
+                    {isIngNode ? (
+                      <div className="cf-row-actions">
+                        {frame.isGenerating && (
+                          <span className="cf-node-badge cyan">
+                            {t("cf.generatingStreamingBadge", {
+                              ready: frame.candidates.length,
+                              total: totalExpected,
+                            })}
+                          </span>
+                        )}
+                        <span
+                          className={`cf-node-badge ${
+                            ingredientCount > MAX_INGREDIENTS_IMAGES
+                              ? "err"
+                              : ingredientCount >= 1
+                                ? "ok"
+                                : ""
+                          }`}
+                        >
+                          {ingredientCount}/{MAX_INGREDIENTS_IMAGES}
+                        </span>
+                      </div>
+                    ) : frame.selected ? (
                       <span className="cf-node-badge ok">
                         <CheckIcon size={11} />
                         <span>
@@ -5827,18 +6271,219 @@ export function CinemaFlowCanvas(props: {
                   </div>
 
                   <div className="cf-node-body nodrag">
-                    <CanvasImageUploadButton
-                      busy={Boolean(isUploading)}
-                      disabled={isManagedUploading}
-                      onClick={() => handleTriggerFrameUpload(idx, frameType)}
-                    />
+                    {isIngNode ? (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm cf-full-btn"
+                        disabled={
+                          Boolean(isUploading) ||
+                          isManagedUploading ||
+                          ingredientCount >= MAX_INGREDIENTS_IMAGES
+                        }
+                        onClick={() => handleTriggerFrameUpload(idx, frameType)}
+                      >
+                        {isUploading ? (
+                          <span className="cf-spinner sm" aria-hidden="true" />
+                        ) : (
+                          <UploadIcon size={12} />
+                        )}
+                        <span>
+                          {isUploading ? t("cf.uploadingFrame") : t("cf.ingredientsAddBtn")}
+                        </span>
+                      </button>
+                    ) : (
+                      <CanvasImageUploadButton
+                        busy={Boolean(isUploading)}
+                        disabled={isManagedUploading}
+                        onClick={() => handleTriggerFrameUpload(idx, frameType)}
+                      />
+                    )}
                     <div className="cf-dep-bar" title={status.predecessorLabel}>
                       <span>{t("cf.dependsOn")}</span>
                       <strong>{status.predecessorLabel}</strong>
                     </div>
 
                     <div className="cf-frame-stage">
-                      {frame.selected ? (
+                      {isIngNode ? (
+                        ingredientCount > 0 || frame.candidates.length > 0 ? (
+                          <div className="cf-ingredients-stage">
+                            {ingredientCount > 0 && (
+                              <div
+                                className={`cf-ingredients-grid count-${Math.min(3, ingredientCount)}`}
+                              >
+                                {ingredientImages.map((img, imgIdx) => (
+                                  <div
+                                    key={`${img.id}-${imgIdx}`}
+                                    className="cf-ingredient-tile"
+                                    onClick={() =>
+                                      setPreviewMedia({
+                                        file_path: img.file_path,
+                                        type: "image",
+                                        nodeKey: `start_${idx}`,
+                                        title:
+                                          ingredientCount > 1
+                                            ? `${label} #${imgIdx + 1}`
+                                            : label,
+                                        museName: img.muse_name,
+                                      })
+                                    }
+                                  >
+                                    <ResourceThumbImage
+                                      path={img.file_path}
+                                      alt={`${label} #${imgIdx + 1}`}
+                                    />
+                                    <span className="cf-cand-idx">#{imgIdx + 1}</span>
+                                    <div className="cf-ingredient-tile-actions">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setPreviewMedia({
+                                            file_path: img.file_path,
+                                            type: "image",
+                                            nodeKey: `start_${idx}`,
+                                            title:
+                                              ingredientCount > 1
+                                                ? `${label} #${imgIdx + 1}`
+                                                : label,
+                                            museName: img.muse_name,
+                                          });
+                                        }}
+                                        title="Zoom"
+                                        aria-label="Zoom"
+                                      >
+                                        <EyeIcon size={11} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void downloadGatewayFile(
+                                            img.file_path,
+                                            `${label}_${imgIdx + 1}.png`,
+                                          );
+                                        }}
+                                        title={t("res.download")}
+                                        aria-label={t("res.download")}
+                                      >
+                                        <DownloadIcon size={11} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="danger"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleRemoveIngredientImage(idx, imgIdx);
+                                        }}
+                                        title={t("common.delete")}
+                                        aria-label={t("common.delete")}
+                                      >
+                                        <XIcon size={11} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {frame.candidates.length > 0 && (
+                              <div className={ingredientCount > 0 ? "cf-ingredients-cand-strip" : "cf-flex-1"}>
+                                <CanvasCandidateGrid
+                                  items={frame.candidates}
+                                  renderItem={(cand, cIdx) => {
+                                    const openCand = () =>
+                                      setCandidateModal({
+                                        kind: "frame",
+                                        sceneIndex: idx,
+                                        frameType,
+                                        candidateIndex: cIdx,
+                                        candidate: cand,
+                                      });
+                                    return (
+                                      <div
+                                        key={cand.id}
+                                        role="button"
+                                        tabIndex={0}
+                                        className="cf-cand-tile"
+                                        onClick={openCand}
+                                        onKeyDown={(e) => {
+                                          if (e.key === "Enter" || e.key === " ") {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            openCand();
+                                          }
+                                        }}
+                                      >
+                                        <ResourceThumbImage
+                                          path={cand.file_path}
+                                          alt={`${label} #${cIdx + 1}`}
+                                        />
+                                        {cand.muse_name && (
+                                          <span className="cf-muse-pill sm">{cand.muse_name}</span>
+                                        )}
+                                        <span className="cf-cand-idx">#{cIdx + 1}</span>
+                                        {!managerRunning && (
+                                          <button
+                                            type="button"
+                                            className="cf-cand-del"
+                                            disabled={candidateApprovalBusy || llmImageBusy}
+                                            aria-label={t("cf.candidateDeleteBtn")}
+                                            title={t("cf.candidateDeleteBtn")}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              handleDeleteCandidate({
+                                                kind: "frame",
+                                                sceneIndex: idx,
+                                                frameType,
+                                                candidateIndex: cIdx,
+                                                candidate: cand,
+                                              });
+                                            }}
+                                          >
+                                            <XIcon size={11} />
+                                          </button>
+                                        )}
+                                      </div>
+                                    );
+                                  }}
+                                  progress={
+                                    frame.isGenerating && (
+                                      <>
+                                        <span className="cf-spinner sm" aria-hidden="true" />
+                                        <span>
+                                          {t("cf.generatingProgress", {
+                                            ready: frameProgress.ready,
+                                            total: totalExpected,
+                                          })}
+                                        </span>
+                                      </>
+                                    )
+                                  }
+                                />
+                              </div>
+                            )}
+                          </div>
+                        ) : frame.isGenerating ? (
+                          <div className="cf-media-placeholder">
+                            <span className="cf-spinner" aria-hidden="true" />
+                            <span>
+                              {t("cf.generatingProgress", { ready: 0, total: totalExpected })}
+                            </span>
+                          </div>
+                        ) : isUploading ? (
+                          <div className="cf-media-placeholder">
+                            <span className="cf-spinner" aria-hidden="true" />
+                            <span>{t("cf.uploadingFrame")}</span>
+                          </div>
+                        ) : (
+                          <div className="cf-media-placeholder">
+                            {!status.canGenerate && status.reason ? (
+                              <span className="cf-lock-msg">{status.reason}</span>
+                            ) : (
+                              <span>{t("cf.ingredientsEmptyHint")}</span>
+                            )}
+                          </div>
+                        )
+                      ) : frame.selected ? (
                         <div className="cf-selected-media">
                           <ResourceThumbImage
                             path={frame.selected.file_path}
@@ -6056,11 +6701,11 @@ export function CinemaFlowCanvas(props: {
                   </div>
                 </div>
 
-                {/* Tier 2: START Frame */}
+                {/* Tier 2: START / INGREDIENTS Frame */}
                 {renderFrameNode("start", startPos, startStatus)}
 
-                {/* Tier 3: END Frame */}
-                {renderFrameNode("end", endPos, endStatus)}
+                {/* Tier 3: END Frame (Start-End Frames only) */}
+                {!isIngredients && renderFrameNode("end", endPos, endStatus)}
 
                 {/* Tier 4: VIDEO */}
                 {(() => {
@@ -6238,24 +6883,49 @@ export function CinemaFlowCanvas(props: {
                             <div className="cf-media-placeholder ok">
                               <CheckIcon size={18} />
                               <span>
-                                {vidStatus.refLabels.length > 0
-                                  ? t("cf.videoRefReady")
-                                  : t("cf.videoReadyHint")}
+                                {isIngredients
+                                  ? t("cf.ingredientsReadyHint", { count: vidStatus.ingredientCount })
+                                  : vidStatus.refLabels.length > 0
+                                    ? t("cf.videoRefReady")
+                                    : t("cf.videoReadyHint")}
                               </span>
                             </div>
                           ) : (
                             <div className="cf-media-placeholder">
                               <LockIcon size={16} />
                               <span>
-                                {vidStatus.missingRefsReason ?? t("cf.videoLockedHint")}
+                                {vidStatus.missingRefsReason ??
+                                  (isIngredients
+                                    ? t("cf.ingredientsLockedHint", { id: scene.plan.id })
+                                    : t("cf.videoLockedHint"))}
                               </span>
                               <div className="cf-check-dots">
-                                <span className={hasStart ? "ok" : ""}>
-                                  {hasStart ? "✓ START" : "○ START"}
-                                </span>
-                                <span className={hasEnd ? "ok" : ""}>
-                                  {hasEnd ? "✓ END" : "○ END"}
-                                </span>
+                                {isIngredients ? (
+                                  <span
+                                    className={
+                                      vidStatus.ingredientCount > MAX_INGREDIENTS_IMAGES
+                                        ? "err"
+                                        : vidStatus.ingredientCount > 0
+                                          ? "ok"
+                                          : ""
+                                    }
+                                  >
+                                    {vidStatus.ingredientCount > MAX_INGREDIENTS_IMAGES
+                                      ? `! IMAGES (${vidStatus.ingredientCount}/${MAX_INGREDIENTS_IMAGES} · ${lang === "vi" ? "tối đa 5" : "max 5"})`
+                                      : vidStatus.ingredientCount > 0
+                                        ? `✓ IMAGES (${vidStatus.ingredientCount}/${MAX_INGREDIENTS_IMAGES})`
+                                        : `○ IMAGES (0/${MAX_INGREDIENTS_IMAGES})`}
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span className={hasStart ? "ok" : ""}>
+                                      {hasStart ? "✓ START" : "○ START"}
+                                    </span>
+                                    <span className={hasEnd ? "ok" : ""}>
+                                      {hasEnd ? "✓ END" : "○ END"}
+                                    </span>
+                                  </>
+                                )}
                               </div>
                             </div>
                           )}
@@ -6412,7 +7082,15 @@ export function CinemaFlowCanvas(props: {
                     onClick={handleApproveCurrentCandidate}
                   >
                     <CheckIcon size={14} />
-                    <span>{manager?.enabled && candidateModal.kind === "video" ? (lang === "vi" ? "Duyệt tài nguyên" : "Approve resource") : t("cf.candidateCommitBtn")}</span>
+                    <span>
+                      {manager?.enabled && candidateModal.kind === "video"
+                        ? lang === "vi"
+                          ? "Duyệt tài nguyên"
+                          : "Approve resource"
+                        : isIngredients && candidateModal.kind === "frame"
+                          ? t("cf.ingredientsAddToNode")
+                          : t("cf.candidateCommitBtn")}
+                    </span>
                   </button>
                   <button
                     type="button"

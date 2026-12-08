@@ -4,8 +4,10 @@ import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   createApiKey,
+  createDesktopApiKey,
   deleteApiKey,
-  fetchApiKeys,
+  fetchManagedApiKeys,
+  type ApiKeyKind,
   revokeApiKey,
   type ApiKeyRow,
   type CreatedApiKey,
@@ -30,6 +32,7 @@ import { Chip, ErrorMsg, Modal, copyText, toast } from "../common/ui";
 import { OpenAIAgentModal } from "../modals/OpenAIAgentModal";
 import { AgentsAdminView } from "./AgentsAdminView";
 import { ApiDocsTab } from "./ApiDocsView";
+import { DesktopAgentDocsTab } from "./DesktopAgentDocsView";
 import { ApiLogsTab } from "./ApiLogsView";
 import { KocAdminView } from "./KocAdminView";
 import { MigrationsView } from "./MigrationsView";
@@ -85,19 +88,25 @@ export function ConsoleView(props: {
   const [oaiCreateOpen, setOaiCreateOpen] = useState(false);
   const [keysCreateOpen, setKeysCreateOpen] = useState(false);
   const [keysRefreshTick, setKeysRefreshTick] = useState(0);
+  const [docsKey, setDocsKey] = useState<{ id: string; kind?: ApiKeyKind } | null>(null);
   const [kocCreateOpen, setKocCreateOpen] = useState(false);
   const [kocRefreshTick, setKocRefreshTick] = useState(0);
   const head = TAB_HEAD[tab];
+  const desktopDocs = tab === "docs" && docsKey?.kind === "desk";
+
+  useEffect(() => {
+    if (tab !== "docs") setDocsKey(null);
+  }, [tab]);
 
   return (
     <section className="console-pane fade" aria-label={t("console.aria")}>
       <div className="pane-head">
         <div className="pane-title-group">
-          <h2>{t(head.titleKey)}</h2>
+          <h2>{t(desktopDocs ? "keys.deskDocsTitle" : head.titleKey)}</h2>
           <span className="sub">
             {tab === "agents"
               ? t("agents.sub", { muses: props.muses.length, openai: props.openaiAgents.length })
-              : t(head.subKey)}
+              : t(desktopDocs ? "keys.deskDocsSubtitle" : head.subKey)}
           </span>
         </div>
         <span className="grow" />
@@ -247,6 +256,10 @@ export function ConsoleView(props: {
             onOpenCreate={() => setKeysCreateOpen(true)}
             onCloseCreate={() => setKeysCreateOpen(false)}
             refreshTick={keysRefreshTick}
+            onUse={(key) => {
+              setDocsKey({ id: key.id, kind: key.kind });
+              onSwitchTab("docs");
+            }}
           />
         </div>
       )}
@@ -257,7 +270,7 @@ export function ConsoleView(props: {
       )}
       {tab === "docs" && (
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabDocs")}>
-          <ApiDocsTab />
+          {desktopDocs ? <DesktopAgentDocsTab /> : <ApiDocsTab keyId={docsKey?.id} />}
         </div>
       )}
 
@@ -294,6 +307,7 @@ function ApiKeysTab(props: {
   onOpenCreate: () => void;
   onCloseCreate: () => void;
   refreshTick: number;
+  onUse: (key: ApiKeyRow) => void;
 }) {
   const { lang, t } = useLang();
   const now = useDashboardClock();
@@ -307,7 +321,7 @@ function ApiKeysTab(props: {
 
   const load = useCallback(async () => {
     setLoading(true);
-    const res = await fetchApiKeys();
+    const res = await fetchManagedApiKeys();
     setLoading(false);
     if (res.error) {
       setError(res.error);
@@ -325,7 +339,7 @@ function ApiKeysTab(props: {
   async function confirmRevoke(row: ApiKeyRow) {
     if (busy) return;
     setBusy(true);
-    const res = await revokeApiKey(row.id);
+    const res = await revokeApiKey(row.id, row.kind);
     setBusy(false);
     setRevokingId(null);
     if (res.error) {
@@ -370,6 +384,7 @@ function ApiKeysTab(props: {
             <div className="keys-table" role="table" aria-label={t("keys.aria")}>
               <div className="keys-head" role="row">
                 <span role="columnheader">{t("keys.colName")}</span>
+                <span role="columnheader">{t("keys.typeLabel")}</span>
                 <span role="columnheader">{t("keys.colKey")}</span>
                 <span role="columnheader">{t("keys.colCreated")}</span>
                 <span role="columnheader">{t("keys.colLastUsed")}</span>
@@ -387,6 +402,7 @@ function ApiKeysTab(props: {
                     <span role="cell" className="keys-name" title={row.name}>
                       {row.name}
                     </span>
+                    <span role="cell">{row.kind === "desk" ? "Desktop Agent" : "API Rest OpenAI Compatible"}</span>
                     <span role="cell" className="keys-keycell">
                       <code className="keys-prefix" title={secret ?? row.prefix}>
                         {secret ?? `${row.prefix}••••••••`}
@@ -435,6 +451,9 @@ function ApiKeysTab(props: {
                         </>
                       ) : (
                         <>
+                          <button type="button" className="btn-ghost btn-sm" onClick={() => props.onUse(row)}>
+                            {t("keys.useBtn")}
+                          </button>
                           {status === "active" && (
                             <button
                               type="button"
@@ -480,14 +499,13 @@ function ApiKeysTab(props: {
       {createdKey && (
         <Modal open onClose={() => setCreatedKey(null)} labelledBy="nk-done-title">
           <h2 id="nk-done-title">{t("keys.createdTitle")}</h2>
-          <p className="lead">{t("keys.createdLead")}</p>
+          <p className="lead">{t(createdKey.kind === "desk" ? "keys.deskCreatedLead" : "keys.createdLead")}</p>
           <div className="token-panel">
             <div className="tp-head">
               <KeyIcon size={15} />
               <span>{createdKey.name}</span>
             </div>
             <KeySecretRow token={createdKey.key} />
-            <p className="token-note">{t("keys.createdLead")}</p>
           </div>
           <div className="actions">
             <button type="button" className="btn" onClick={() => setCreatedKey(null)}>
@@ -573,6 +591,8 @@ function CreateKeyModal(props: {
   const { t } = useLang();
   const [name, setName] = useState("");
   const [expiry, setExpiry] = useState("");
+  const [kind, setKind] = useState<ApiKeyKind>("openai");
+  const [canCreateProjects, setCanCreateProjects] = useState(true);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -596,7 +616,9 @@ function CreateKeyModal(props: {
       const parsed = new Date(`${expiry}T23:59:59`);
       expiresAt = Number.isFinite(parsed.getTime()) ? parsed.toISOString() : undefined;
     }
-    const res = await createApiKey(trimmed, expiresAt);
+    const res = kind === "desk"
+      ? await createDesktopApiKey(trimmed, canCreateProjects)
+      : await createApiKey(trimmed, expiresAt);
     setSaving(false);
     if (res.error || !res.key) {
       setError(t("keys.createErr", { err: res.error ?? "" }));
@@ -618,14 +640,28 @@ function CreateKeyModal(props: {
         autoComplete="off"
         onChange={(e) => setName(e.target.value)}
       />
-      <label htmlFor="nk-expiry">{t("keys.expiryLabel")}</label>
-      <input
-        id="nk-expiry"
-        type="date"
-        min={todayIso}
-        value={expiry}
-        onChange={(e) => setExpiry(e.target.value)}
-      />
+      <label htmlFor="nk-kind">{t("keys.typeLabel")}</label>
+      <select id="nk-kind" value={kind} onChange={(e) => setKind(e.target.value === "desk" ? "desk" : "openai")}>
+        <option value="openai">API Rest OpenAI Compatible</option>
+        <option value="desk">Desktop Agent</option>
+      </select>
+      {kind === "desk" ? (
+        <label>
+          <input type="checkbox" checked={canCreateProjects} onChange={(e) => setCanCreateProjects(e.target.checked)} />
+          {" "}{t("keys.deskCreateProjects")}
+        </label>
+      ) : (
+        <>
+          <label htmlFor="nk-expiry">{t("keys.expiryLabel")}</label>
+          <input
+            id="nk-expiry"
+            type="date"
+            min={todayIso}
+            value={expiry}
+            onChange={(e) => setExpiry(e.target.value)}
+          />
+        </>
+      )}
       <ErrorMsg text={error} />
       <div className="actions">
         <button
@@ -657,7 +693,7 @@ function DeleteKeyModal(props: {
     if (deleting) return;
     setDeleting(true);
     setError("");
-    const res = await deleteApiKey(props.row.id);
+    const res = await deleteApiKey(props.row.id, props.row.kind);
     setDeleting(false);
     if (res.error) {
       setError(t("keys.deleteErr", { err: res.error }));

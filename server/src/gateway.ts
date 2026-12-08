@@ -400,6 +400,7 @@ export function insertMuseJobSync(opts: {
   recipient: string;
   action: "chat" | "image" | "video" | "command";
   params: Record<string, unknown>;
+  notify?: boolean;
 }): { id: string; created_at: string } | null {
   if (!relayConfigured() || isSubmitFrozen()) return null;
   const id = randomUUID();
@@ -444,7 +445,7 @@ export function insertMuseJobSync(opts: {
     } catch {
       // best-effort conversation file linking
     }
-    relayEvents.emitMessageQueued(recipient, id);
+    if (opts.notify !== false) relayEvents.emitMessageQueued(recipient, id);
     return { id, created_at: createdAt };
   } catch (err) {
     console.error("relay_messages insert failed:", err);
@@ -696,6 +697,10 @@ export async function resolveMuseModel(
   ownerId: string,
   recipient: string,
 ): Promise<MuseRow | null> {
+  return resolveMuseModelSync(ownerId, recipient);
+}
+
+export function resolveMuseModelSync(ownerId: string, recipient: string): MuseRow | null {
   const row = db
     .prepare(
       `SELECT id, recipient, name, cap_chat, cap_image, cap_video,

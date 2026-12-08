@@ -10,24 +10,73 @@ export interface CanvasPreviewMedia {
   isCandidate?: boolean;
 }
 
-export function canvasPreviewImages(characters: CinemaFlowMediaRef[], scenes: CinemaFlowSceneState[], assets: CinemaFlowAssetState[] = []): CanvasPreviewMedia[] {
+export function canvasPreviewImages(
+  characters: CinemaFlowMediaRef[],
+  scenes: CinemaFlowSceneState[],
+  assets: CinemaFlowAssetState[] = [],
+  opts?: { isIngredients?: boolean },
+): CanvasPreviewMedia[] {
   const images: CanvasPreviewMedia[] = [];
-  const add = (nodeKey: string, nodeLabel: string, media: (CinemaFlowMediaRef | null | undefined)[], getTitle: (index: number) => string, includesCandidates = false) => {
+  const add = (
+    nodeKey: string,
+    nodeLabel: string,
+    selectedMedia: (CinemaFlowMediaRef | null | undefined)[],
+    candidateMedia: (CinemaFlowMediaRef | null | undefined)[],
+    getTitle: (index: number, isCand: boolean) => string,
+  ) => {
     const seen = new Set<string>();
-    media.forEach((item, index) => {
+    let count = 0;
+    const pushItem = (item: CinemaFlowMediaRef | null | undefined, isCandidate: boolean) => {
       if (!item?.file_path?.trim() || seen.has(item.file_path)) return;
       seen.add(item.file_path);
-      images.push({file_path: item.file_path, type: "image", title: getTitle(index), museName: item.muse_name, nodeKey, nodeLabel, isCandidate: includesCandidates && index > 0});
-    });
+      images.push({
+        file_path: item.file_path,
+        type: "image",
+        title: getTitle(count, isCandidate),
+        museName: item.muse_name,
+        nodeKey,
+        nodeLabel,
+        isCandidate,
+      });
+      count += 1;
+    };
+    selectedMedia.forEach((item) => pushItem(item, false));
+    candidateMedia.forEach((item) => pushItem(item, true));
   };
-  add("characters", "Characters", characters, index => `Character #${index + 1}`);
-  assets.forEach((asset, index) => add(`asset_${index}`, asset.nameVi, [asset.selected, ...asset.candidates],
-    n => n === 0 ? asset.nameVi : `${asset.nameVi} #${n}`, true));
+  add("characters", "Characters", characters, [], (index) => `Character #${index + 1}`);
+  assets.forEach((asset, index) =>
+    add(
+      `asset_${index}`,
+      asset.nameVi,
+      [asset.selected],
+      asset.candidates,
+      (n, isCand) => (!isCand && n === 0 ? asset.nameVi : `${asset.nameVi} #${n}`),
+    ),
+  );
+  const frameTypes = opts?.isIngredients ? (["start"] as const) : (["start", "end"] as const);
   scenes.forEach((scene, index) => {
-    for (const frameType of ["start", "end"] as const) {
+    for (const frameType of frameTypes) {
       const frame = frameType === "start" ? scene.startFrame : scene.endFrame;
-      const label = `${scene.plan.id}_${frameType.toUpperCase()}`;
-      add(`${frameType}_${index}`, label, [frame.selected, ...frame.candidates], n => n === 0 ? label : `${label} #${n}`, true);
+      const label =
+        opts?.isIngredients && frameType === "start"
+          ? `${scene.plan.id}_IMAGES`
+          : `${scene.plan.id}_${frameType.toUpperCase()}`;
+      const selectedMedia =
+        frameType === "start" && Array.isArray(frame.selectedImages) && frame.selectedImages.length > 0
+          ? frame.selectedImages
+          : [frame.selected];
+      add(
+        `${frameType}_${index}`,
+        label,
+        selectedMedia,
+        frame.candidates,
+        (n, isCand) => {
+          if (!isCand) {
+            return selectedMedia.length > 1 ? `${label} #${n + 1}` : label;
+          }
+          return `${label} #${n === 0 ? 1 : n}`;
+        },
+      );
     }
   });
   return images;
@@ -124,13 +173,21 @@ export function candidateImageTitle(target: ImageCandidateTarget): string {
   return `${label} #${target.candidateIndex + 1}`;
 }
 
-export function canvasFrameCandidatePreviews(scenes: CinemaFlowSceneState[]) {
-  return scenes.flatMap((scene, sceneIndex) => (["start", "end"] as const).flatMap(frameType =>
-    scene[frameType === "start" ? "startFrame" : "endFrame"].candidates.map((candidate, candidateIndex) => {
+export function canvasFrameCandidatePreviews(
+  scenes: CinemaFlowSceneState[],
+  opts?: { isIngredients?: boolean },
+) {
+  const frameTypes = opts?.isIngredients ? (["start"] as const) : (["start", "end"] as const);
+  return scenes.flatMap((scene, sceneIndex) => frameTypes.flatMap(frameType => {
+    const nodeLabel =
+      opts?.isIngredients && frameType === "start"
+        ? `${scene.plan.id}_IMAGES`
+        : `${scene.plan.id}_${frameType.toUpperCase()}`;
+    return scene[frameType === "start" ? "startFrame" : "endFrame"].candidates.map((candidate, candidateIndex) => {
       const target = {kind: "frame" as const, sceneIndex, frameType, candidateIndex, candidate};
-      return {...target, file_path: candidate.file_path, type: "image" as const, title: candidateImageTitle(target), museName: candidate.muse_name, nodeKey: `${frameType}_${sceneIndex}`, nodeLabel: `${scene.plan.id}_${frameType.toUpperCase()}`};
-    }).filter(item => item.file_path?.trim()),
-  ));
+      return {...target, file_path: candidate.file_path, type: "image" as const, title: candidateImageTitle(target), museName: candidate.muse_name, nodeKey: `${frameType}_${sceneIndex}`, nodeLabel};
+    }).filter(item => item.file_path?.trim());
+  }));
 }
 
 export function canvasVideoCandidatePreviews(scenes: CinemaFlowSceneState[]) {
@@ -234,6 +291,7 @@ export function getPreviousFrameNodePreview(
   media: CanvasPreviewMedia | null | undefined,
   scenes: CinemaFlowSceneState[],
   imageEdges: CinemaFlowEdge[] = [],
+  opts?: { isIngredients?: boolean },
 ): PreviousFrameNodePreview | null {
   if (!media || media.type !== "image" || !media.nodeKey) return null;
   const match = /^(start|end)_(\d+)$/.exec(media.nodeKey);
@@ -241,6 +299,35 @@ export function getPreviousFrameNodePreview(
   const frameType = match[1] as "start" | "end";
   const sceneIndex = Number(match[2]);
   if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || !scenes[sceneIndex]) return null;
+  if (opts?.isIngredients) {
+    if (frameType === "end") return null;
+    const incomingStartKeys = imageEdges
+      .filter((edge) => edge.to === media.nodeKey && edge.from !== media.nodeKey)
+      .map((edge) => edge.from)
+      .filter((fromKey) => {
+        const m = /^start_(\d+)$/.exec(fromKey);
+        return Boolean(m && scenes[Number(m[1])]);
+      });
+    const prevKey = incomingStartKeys[0];
+    if (!prevKey) return null;
+    const prevMatch = /^start_(\d+)$/.exec(prevKey);
+    if (!prevMatch) return null;
+    const prevScene = scenes[Number(prevMatch[1])];
+    if (!prevScene) return null;
+    const prevFrame = prevScene.startFrame;
+    const selected =
+      (Array.isArray(prevFrame.selectedImages) && prevFrame.selectedImages.find((c) => c.file_path?.trim())) ||
+      (prevFrame.selected?.file_path?.trim() ? prevFrame.selected : null);
+    const fallbackCandidate = selected ? null : (prevFrame.candidates.find((c) => c.file_path?.trim()) ?? null);
+    const resolved = selected ?? fallbackCandidate;
+    return {
+      nodeKey: prevKey,
+      nodeLabel: `${prevScene.plan.id}_IMAGES`,
+      file_path: resolved?.file_path ?? null,
+      museName: resolved?.muse_name,
+      isApproved: Boolean(selected),
+    };
+  }
   if (sceneIndex === 0 && frameType === "start") return null;
 
   const fallbackKey = frameType === "end" ? `start_${sceneIndex}` : `end_${sceneIndex - 1}`;

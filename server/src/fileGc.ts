@@ -440,6 +440,13 @@ export function gcUnreferencedOwnerFiles(
       if (stillReferenced.size === candidateSet.size) return [];
     }
 
+    const projectAssetRefs = db.prepare(`
+      SELECT DISTINCT a.file_id FROM relay_desk_assets a
+      JOIN relay_tool_projects p ON p.id = a.project_id
+      WHERE p.owner_id = ?
+    `).all(cleanOwner) as Array<{ file_id: string }>;
+    for (const { file_id } of projectAssetRefs) stillReferenced.add(file_id);
+
     // 4. Remaining owner rows across live domain tables
     // (intentionally EXCLUDING relay_verbose_details and relay_production_verbose)
     const tableQueries: Array<{ sql: string; cols: string[] }> = [

@@ -1172,6 +1172,12 @@ function buildFleetDirector(
   };
 }
 
+export interface OfficeFleetGuest {
+  id: string;
+  name: string;
+  project_id: string | null;
+}
+
 interface FleetProjectContextRow {
   id: string;
   name: string;
@@ -1181,6 +1187,46 @@ interface FleetProjectContextRow {
   manager_enabled: number;
   manager_status: string;
   primary_llm_name: string | null;
+}
+
+interface GroupGuestQueryRow {
+  id: string;
+  name: string;
+  project_id: string | null;
+}
+
+function loadOwnerGroupGuests(ownerId: string): OfficeFleetGuest[] {
+  const rows = db
+    .prepare(
+      `SELECT
+         g.id,
+         g.name,
+         COALESCE(
+           (SELECT cm.project_id
+            FROM relay_cinema_managers cm
+            WHERE cm.group_id = g.id AND cm.owner_id = g.owner_id
+            LIMIT 1),
+           (SELECT dpg.project_id
+            FROM relay_desk_project_groups dpg
+            WHERE dpg.group_id = g.id
+            LIMIT 1),
+           (SELECT c.project_id
+            FROM relay_conversations c
+            WHERE c.group_id = g.id AND c.owner_id = g.owner_id
+            ORDER BY c.created_at ASC
+            LIMIT 1)
+         ) AS project_id
+       FROM relay_groups g
+       WHERE g.owner_id = ?
+       ORDER BY g.created_at ASC, g.id ASC`,
+    )
+    .all(ownerId) as GroupGuestQueryRow[];
+
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    project_id: row.project_id ?? null,
+  }));
 }
 
 function resolveFleetControlContext(ownerId: string): {
@@ -1428,6 +1474,7 @@ export function registerOfficeRoutes(app: Express): void {
 
     const fleetControl = resolveFleetControlContext(auth.userId);
     const projects = fleetControl.projects;
+    const guests = loadOwnerGroupGuests(auth.userId);
     const director = buildFleetDirector(
       auth.userId,
       receivingTargets,
@@ -1479,6 +1526,7 @@ export function registerOfficeRoutes(app: Express): void {
         updated_at: new Date(nowMs).toISOString(),
       },
       projects,
+      guests,
       recentApprovals,
       control_mode: fleetControl.controlMode,
       boss_name: fleetControl.bossName,

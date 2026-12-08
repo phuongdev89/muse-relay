@@ -121,6 +121,9 @@ export function initSchema(db: Database.Database): void {
       state_revision INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'active',
       rr_cursors_json TEXT NOT NULL DEFAULT '{"image":0,"video":0,"chat":0}',
+      desk_agent_name TEXT,
+      desk_agent_model TEXT,
+      desk_credential_id TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -190,6 +193,46 @@ export function initSchema(db: Database.Database): void {
       ON owner_sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_owner_sessions_expires
       ON owner_sessions(expires_at);
+
+    CREATE TABLE IF NOT EXISTS relay_desk_credentials (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      issued_by TEXT NOT NULL REFERENCES owner_users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      can_create_projects INTEGER NOT NULL CHECK (can_create_projects IN (0, 1)),
+      created_at TEXT NOT NULL,
+      revoked_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_desk_credentials_owner ON relay_desk_credentials(owner_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS relay_desk_project_grants (
+      credential_id TEXT NOT NULL REFERENCES relay_desk_credentials(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
+      scope TEXT NOT NULL CHECK (scope IN ('read', 'write')),
+      PRIMARY KEY (credential_id, project_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS relay_desk_idempotency (
+      credential_id TEXT NOT NULL REFERENCES relay_desk_credentials(id) ON DELETE CASCADE,
+      operation TEXT NOT NULL,
+      project_key TEXT NOT NULL,
+      request_key TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      status INTEGER NOT NULL,
+      response_json TEXT NOT NULL,
+      PRIMARY KEY (credential_id, operation, project_key, request_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS relay_desk_audit (
+      id INTEGER PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      principal_id TEXT NOT NULL,
+      operation TEXT NOT NULL,
+      project_id TEXT,
+      resource_id TEXT,
+      created_at TEXT NOT NULL
+    );
 
     -- ---- Core Relay tables (14) -------------------------------------------
 
@@ -507,6 +550,26 @@ export function initSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_relay_files_recipient
       ON relay_files(recipient, created_at DESC);
 
+    CREATE TABLE IF NOT EXISTS relay_desk_assets (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
+      file_id TEXT NOT NULL REFERENCES relay_files(id) ON DELETE CASCADE,
+      scene_id TEXT,
+      kind TEXT NOT NULL CHECK (kind IN ('reference', 'export', 'output')),
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_desk_assets_project ON relay_desk_assets(project_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_relay_desk_assets_file ON relay_desk_assets(file_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_desk_output
+      ON relay_desk_assets(project_id, file_id, scene_id) WHERE kind = 'output';
+
+    CREATE TABLE IF NOT EXISTS relay_desk_project_groups (
+      project_id TEXT NOT NULL REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
+      group_id TEXT PRIMARY KEY REFERENCES relay_groups(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_desk_project_groups_project
+      ON relay_desk_project_groups(project_id);
+
     CREATE TABLE IF NOT EXISTS relay_file_claims (
       owner_id TEXT NOT NULL,
       recipient TEXT NOT NULL,
@@ -551,6 +614,16 @@ export function initSchema(db: Database.Database): void {
   `);
   db.exec("CREATE INDEX IF NOT EXISTS idx_owner_users_workspace ON owner_users(workspace_owner_id)");
 
+  ensureColumn(db, "relay_tool_projects", "desk_storyboard_revision", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "relay_tool_projects", "desk_agent_name", "TEXT");
+  ensureColumn(db, "relay_tool_projects", "desk_agent_model", "TEXT");
+  ensureColumn(db, "relay_tool_projects", "desk_credential_id", "TEXT");
+  ensureColumn(db, "relay_desk_credentials", "token_secret", "TEXT");
+  ensureColumn(db, "relay_tool_projects", "orchestrator", "TEXT NOT NULL DEFAULT 'cinema_manager' CHECK (orchestrator IN ('cinema_manager', 'desk'))");
+  ensureColumn(db, "relay_tool_generation_jobs", "desk_launch_json", "TEXT");
+  ensureColumn(db, "relay_tool_generation_jobs", "scene_id", "TEXT");
+  ensureColumn(db, "relay_tool_generation_jobs", "result_asset_ids_json", "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, "relay_tool_generation_jobs", "cancel_requested_at", "TEXT");
   ensureColumn(db, "relay_tool_projects", "state_revision", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "relay_cinema_managers", "controller_recipient", "TEXT");
   ensureColumn(db, "relay_cinema_managers", "secondary_openai_agent_id", "TEXT");

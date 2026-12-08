@@ -1,0 +1,117 @@
+import type { Request, Response, Router } from "express";
+import { db } from "./db.js";
+import { deskAudit, deskCreate, DeskError, deskPrincipal } from "./deskAuth.js";
+import { relayEvents } from "./events.js";
+import { ensureStudioWorkspace } from "./studioWorkspace.js";
+import {
+  createStudioProject,
+  enqueueDeskStudioJob,
+  getDeskStudioJob,
+  getStudioProject,
+  listDeskStudioJobs,
+  parseStudioOrchestrator,
+  patchDeskStudioProject,
+  saveDeskStudioStoryboard,
+  StudioError,
+  type ToolProjectRecord,
+} from "./tools.js";
+
+export { startDeskStudioJobs } from "./tools.js";
+
+function sendStudioUpdate(project: ToolProjectRecord): void {
+  relayEvents.emitToolProjectUpdated(project.id, {
+    state_revision: project.state_revision,
+    updated_at: project.updated_at,
+  });
+}
+
+function handleStudioRoute(handler: (req: Request, res: Response) => void) {
+  return (req: Request, res: Response): void => {
+    try {
+      handler(req, res);
+    } catch (error) {
+      if (error instanceof StudioError) throw new DeskError(error.status, error.code);
+      throw error;
+    }
+  };
+}
+
+export function mountDeskStudio(router: Router): void {
+  router.post("/projects", handleStudioRoute((req, res) => {
+    const { ownerId } = deskPrincipal(req);
+    let createdProject: ToolProjectRecord | undefined;
+    const created = deskCreate(req, res, "project.create", req.body, () => {
+      const body: unknown = req.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new StudioError(400, "invalid_body");
+      const input = body as Record<string, unknown>;
+      const toolId = input.tool_id === undefined || input.tool_id === null ? "cinemaflow" : input.tool_id;
+      if (input.orchestrator !== undefined && input.orchestrator !== "desk") {
+        throw new StudioError(400, "invalid_orchestrator");
+      }
+      createdProject = createStudioProject(ownerId, { ...input, tool_id: toolId }, "desk");
+      return { status: 201, body: { project: createdProject }, resourceId: createdProject.id };
+    });
+    if (created && createdProject) {
+      sendStudioUpdate(createdProject);
+      void ensureStudioWorkspace(createdProject.id, ownerId).catch(() => {
+        console.error("[desk] Studio workspace initialization failed");
+      });
+    }
+  }));
+
+  router.get("/projects/:id", handleStudioRoute((req, res) => {
+    const project = getStudioProject(String(req.params.id), deskPrincipal(req).ownerId);
+    deskAudit(req, "project.read", project.id);
+    res.json({ project });
+  }));
+
+  router.patch("/projects/:id", handleStudioRoute((req, res) => {
+    const project = db.transaction(() => {
+      const updated = patchDeskStudioProject(String(req.params.id), deskPrincipal(req).ownerId, req.body);
+      deskAudit(req, "project.update", updated.id);
+      return updated;
+    }).immediate();
+    sendStudioUpdate(project);
+    res.json({ project });
+  }));
+
+  router.put("/projects/:id/storyboard", handleStudioRoute((req, res) => {
+    const project = db.transaction(() => {
+      const updated = saveDeskStudioStoryboard(String(req.params.id), deskPrincipal(req).ownerId, req.body);
+      deskAudit(req, "storyboard.save", updated.id);
+      return updated;
+    }).immediate();
+    sendStudioUpdate(project);
+    res.json({ project });
+  }));
+
+  router.post("/projects/:id/jobs", handleStudioRoute((req, res) => {
+    const { ownerId } = deskPrincipal(req);
+    let launch: (() => void) | undefined;
+    const created = deskCreate(req, res, "job.create", req.body, () => {
+      const job = enqueueDeskStudioJob(String(req.params.id), ownerId, req.body);
+      launch = job.launch;
+      return { status: 202, body: { job_id: job.jobId }, resourceId: job.jobId };
+    });
+    if (created) launch?.();
+  }));
+
+  router.get("/projects/:id/jobs", handleStudioRoute((req, res) => {
+    const projectId = String(req.params.id);
+    const jobs = listDeskStudioJobs(projectId, deskPrincipal(req).ownerId);
+    deskAudit(req, "job.list", projectId);
+    res.json({ jobs });
+  }));
+
+  router.get("/projects/:id/jobs/:jobId", handleStudioRoute((req, res) => {
+    const job = getDeskStudioJob(String(req.params.id), deskPrincipal(req).ownerId, String(req.params.jobId));
+    deskAudit(req, "job.read", job.id);
+    res.json({ job });
+  }));
+
+  router.post("/projects/:id/jobs/:jobId/cancel", handleStudioRoute((req, res) => {
+    const job = getDeskStudioJob(String(req.params.id), deskPrincipal(req).ownerId, String(req.params.jobId), true);
+    deskAudit(req, "job.cancel", job.id);
+    res.json({ job });
+  }));
+}

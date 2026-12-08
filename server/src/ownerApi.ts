@@ -20,7 +20,7 @@ import {
   syncConversationFilesFromDb,
 } from "./fileGc.js";
 import { submitRelayMessage } from "./relay/index.js";
-import { CINEMAFLOW_BAN_RE } from "./relay/groups.js";
+import { CINEMAFLOW_BAN_RE, createRelayGroup } from "./relay/groups.js";
 import {
   analyzeAndMergeOwnerMessageToRules,
   findCinemaProjectByGroup,
@@ -1126,21 +1126,7 @@ export function mountOwnerApi(app: Express): void {
         rules = trimmed.length > 0 ? trimmed : null;
       }
 
-      const groupId = randomUUID();
-      const nowIso = new Date().toISOString();
-      db.transaction(() => {
-        db.prepare(
-          "INSERT INTO relay_groups (id, owner_id, name, rules, created_at) VALUES (?, ?, ?, ?, ?)",
-        ).run(groupId, auth.userId, name, rules, nowIso);
-
-        const insMember = db.prepare(
-          "INSERT INTO relay_group_members (group_id, muse_recipient, name, joined_at) VALUES (?, ?, ?, ?)",
-        );
-        for (const m of members) {
-          insMember.run(groupId, m.muse_recipient, m.name, nowIso);
-        }
-      })();
-
+      const groupId = createRelayGroup(auth.userId, name, rules, members);
       res.status(201).json({ id: groupId });
     },
   );

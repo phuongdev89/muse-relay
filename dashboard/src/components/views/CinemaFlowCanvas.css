@@ -120,6 +120,37 @@
   border-color: var(--color-accent-border);
 }
 
+.cf-agent-pill.desk-locked {
+  background: var(--color-ok-bg);
+  color: var(--color-ok);
+  border-color: rgba(52, 211, 153, 0.35);
+}
+
+.cf-desk-readonly-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: 8px;
+  background: var(--color-paper-3);
+  border: 1px solid var(--color-rule);
+  font-size: 0.72rem;
+  color: var(--color-ink-2);
+}
+
+.cf-desk-readonly-row {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+.cf-desk-readonly-hint {
+  font-size: 0.68rem;
+  color: var(--color-ink-3);
+}
+
 .cf-controller-failover-note {
   display: flex;
   align-items: center;
@@ -511,6 +542,12 @@
   background: var(--color-wait-bg);
   color: var(--color-wait);
   border-color: var(--color-accent-border);
+}
+
+.cf-node-badge.err {
+  background: var(--color-bad-bg);
+  color: var(--color-bad);
+  border-color: rgba(251, 113, 133, 0.35);
 }
 
 .cf-node-body {
@@ -1149,6 +1186,91 @@
 
 .cf-check-dots .ok {
   color: var(--color-ok);
+}
+
+.cf-check-dots .err {
+  color: var(--color-bad);
+}
+
+/* ---- Ingredients Multi-Image Stage (1-5 images) ---- */
+.cf-ingredients-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  width: 100%;
+  height: 100%;
+  padding: 0.35rem;
+  overflow-y: auto;
+}
+
+.cf-ingredients-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.35rem;
+}
+
+.cf-ingredients-grid.count-1 {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.cf-ingredients-grid.count-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.cf-ingredient-tile {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  max-height: 8.8rem;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid var(--color-rule-strong);
+  background: var(--color-code-bg);
+  cursor: pointer;
+}
+
+.cf-ingredients-grid.count-1 .cf-ingredient-tile {
+  aspect-ratio: auto;
+  height: 9.6rem;
+  max-height: 9.6rem;
+}
+
+.cf-ingredient-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.cf-ingredients-grid.count-1 .cf-ingredient-tile img {
+  object-fit: contain;
+}
+
+.cf-ingredient-tile-actions {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: flex;
+  gap: 3px;
+}
+
+.cf-ingredient-tile-actions button {
+  width: 1.4rem;
+  height: 1.4rem;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  background: rgba(15, 23, 42, 0.84);
+  color: #fff;
+}
+
+.cf-ingredient-tile-actions button.danger {
+  background: rgba(190, 18, 60, 0.9);
+}
+
+.cf-ingredients-cand-strip {
+  border-top: 1px dashed var(--color-rule-strong);
+  padding-top: 0.3rem;
+  min-height: 4.8rem;
 }
 
 .cf-spinner {

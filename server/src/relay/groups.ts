@@ -64,6 +64,7 @@ export interface FanoutGroupMessageOpts {
   referenceFilePaths?: string[];
   referenceFilePathsByRecipient?: Record<string, string[]>;
   replyTo?: ReplyToMeta;
+  onMessageQueued?: (recipient: string, id: string) => void;
   /**
    * Conversation bound to this group. Required for `openai` targets — their
    * dispatch request is a `relay_openai_messages` row scoped to the
@@ -206,6 +207,25 @@ class DuplicateFanoutError extends Error {
   constructor() {
     super("duplicate_fanout");
   }
+}
+
+export function createRelayGroup(
+  ownerId: string,
+  name: string,
+  rules: string | null,
+  members: GroupMemberLike[],
+): string {
+  const id = randomUUID();
+  const now = new Date().toISOString();
+  db.transaction(() => {
+    db.prepare("INSERT INTO relay_groups (id, owner_id, name, rules, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(id, ownerId, name, rules, now);
+    const insert = db.prepare(`
+      INSERT INTO relay_group_members (group_id, muse_recipient, name, joined_at) VALUES (?, ?, ?, ?)
+    `);
+    for (const member of members) insert.run(id, member.muse_recipient, member.name, now);
+  }).immediate();
+  return id;
 }
 
 /**
@@ -652,7 +672,8 @@ export function fanoutGroupMessage(opts: FanoutGroupMessageOpts): {
   }
 
   for (const item of outcome.inserted) {
-    relayEvents.emitMessageQueued(item.recipient, item.messageId);
+    if (opts.onMessageQueued) opts.onMessageQueued(item.recipient, item.messageId);
+    else relayEvents.emitMessageQueued(item.recipient, item.messageId);
   }
   return {
     batchId,

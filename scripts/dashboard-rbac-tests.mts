@@ -150,6 +150,7 @@ try {
       ["GET", "/api/admin/users"], ["POST", "/api/admin/users"],
       ["PATCH", `/api/admin/users/${userId}`], ["DELETE", `/api/admin/users/${ownerId}`],
       ["GET", "/api/keys"], ["POST", "/api/keys"], ["DELETE", `/api/keys/${randomUUID()}`],
+      ["GET", "/api/desk/credentials"], ["DELETE", `/api/desk/credentials/${randomUUID()}`],
       ["POST", `/api/keys/${randomUUID()}/revoke`], ["GET", "/api/usage/logs"],
       ["GET", "/api/patches/migrations"], ["POST", "/api/patches/migrations"],
       ["POST", "/api/patches/sync"], ["POST", "/api/patches/retry"],

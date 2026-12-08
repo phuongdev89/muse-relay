@@ -394,6 +394,7 @@ export interface CinemaFlowFrameState {
   prompt: string;
   candidates: CinemaFlowMediaRef[];
   selected: CinemaFlowMediaRef | null;
+  selectedImages?: CinemaFlowMediaRef[];
   isGenerating?: boolean;
   isUploading?: boolean;
   error?: string | null;
@@ -475,8 +476,18 @@ export interface ToolGenerationJob {
 }
 
 export type ToolProjectStatus = "active" | "done";
+export type ToolProjectOrchestrator = "desk" | "cinema_manager";
+
+export interface ToolProjectDeskOperator {
+  credential_id: string | null;
+  credential_name: string | null;
+  agent_name: string | null;
+  model: string | null;
+}
 
 export interface ToolProject {
+  orchestrator?: ToolProjectOrchestrator;
+  desk_operator?: ToolProjectDeskOperator | null;
   manager?: {
     enabled: number;
     status: string;
@@ -672,6 +683,12 @@ export interface OfficeFleetProject {
   name: string;
 }
 
+export interface OfficeFleetGuest {
+  id: string;
+  name: string;
+  project_id?: string | null;
+}
+
 export interface OfficeApprovalEvent {
   event_id: string;
   project_id: string;
@@ -692,6 +709,7 @@ export interface OfficeRoomSnapshot {
   pendingApprovals: OfficeTask[];
   approvedDocsCount: number;
   projects?: OfficeFleetProject[];
+  guests?: OfficeFleetGuest[];
   recentApprovals?: OfficeApprovalEvent[];
   conversation?: Conversation | null;
   chatProject?: Project | null;

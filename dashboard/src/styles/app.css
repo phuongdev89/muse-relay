@@ -5750,7 +5750,7 @@ html.mobile-pwa select {
   min-height: 0;
 }
 .keys-table {
-  min-width: 640px;
+  min-width: 850px;
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-card);
@@ -5763,8 +5763,8 @@ html.mobile-pwa select {
 .keys-row {
   display: grid;
   grid-template-columns:
-    minmax(7rem, 1.3fr) minmax(9rem, 1.4fr) minmax(4.6rem, 0.8fr)
-    minmax(4.6rem, 0.8fr) auto minmax(8rem, auto);
+    minmax(7rem, 1.3fr) minmax(10rem, 1fr) minmax(9rem, 1.4fr) minmax(4.6rem, 0.8fr)
+    minmax(4.6rem, 0.8fr) auto minmax(11rem, auto);
   gap: 0.5rem;
   align-items: center;
   padding: 0.5rem 0.75rem;

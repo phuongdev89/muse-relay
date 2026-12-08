@@ -48,6 +48,15 @@ import {
 import { museConnectionInfo } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
 import { isImageAgent } from "../../lib/imageAgents";
+import {
+  dedupeMediaRefs,
+  findStudioTool,
+  formatDeskOperator,
+  isDeskOrchestrated,
+  isIngredientsTool,
+  MAX_INGREDIENTS_IMAGES,
+  resolveIngredientImages,
+} from "../../lib/studioTools";
 import { fileName } from "../../lib/resources";
 import { newUuid } from "../../lib/uuid";
 import type {
@@ -260,7 +269,8 @@ function normalizeAssetKind(raw: unknown): CinemaFlowAssetKind {
   return "other";
 }
 
-function buildDefaultImageEdges(numScenes: number): CinemaFlowEdge[] {
+function buildDefaultImageEdges(numScenes: number, isIngredients = false): CinemaFlowEdge[] {
+  if (isIngredients) return [];
   const edges: CinemaFlowEdge[] = [];
   for (let i = 0; i < numScenes; i++) {
     edges.push({ id: `def_se_${i}`, from: `start_${i}`, to: `end_${i}` });
@@ -333,6 +343,7 @@ function formatNodeLabel(
   nodeKey: string,
   sceneList: CinemaFlowSceneState[],
   assetList: CinemaFlowAssetState[] = [],
+  isIngredients = false,
 ): string {
   const assetParsed = parseAssetNodeKey(nodeKey);
   if (assetParsed) {
@@ -344,6 +355,9 @@ function formatNodeLabel(
     const id =
       sceneList[frameParsed.index]?.plan.id ??
       `S${String(frameParsed.index + 1).padStart(2, "0")}`;
+    if (isIngredients && frameParsed.type === "start") {
+      return `${id}_IMAGES`;
+    }
     return `${id}_${frameParsed.type.toUpperCase()}`;
   }
   const vidParsed = parseVideoNodeKey(nodeKey);
@@ -355,7 +369,7 @@ function formatNodeLabel(
   return nodeKey;
 }
 
-function computeLayoutAnchors(numScenes: number, numAssets = 0) {
+function computeLayoutAnchors(numScenes: number, numAssets = 0, isIngredients = false) {
   const safeCount = Math.max(1, numScenes);
   const configImgX = 60;
   const startX = configImgX + CARD_WIDTH + COL_GAP;
@@ -374,7 +388,9 @@ function computeLayoutAnchors(numScenes: number, numAssets = 0) {
     numAssets > 0 ? tierAssetY + ASSET_HEIGHT + 100 : rootY + ROOT_HEIGHT + 110;
   const tierStartY = tierBranchY + BRANCH_HEIGHT + 75;
   const tierEndY = tierStartY + FRAME_HEIGHT + 130;
-  const tierVideoY = tierEndY + FRAME_HEIGHT + 100;
+  const tierVideoY = isIngredients
+    ? tierStartY + FRAME_HEIGHT + 110
+    : tierEndY + FRAME_HEIGHT + 100;
   return {
     leftConfigX,
     startX,
@@ -394,8 +410,9 @@ function computeLayoutAnchors(numScenes: number, numAssets = 0) {
 function computeInitialLayout(
   numScenes: number,
   numAssets = 0,
+  isIngredients = false,
 ): Record<string, CinemaFlowNodePosition> {
-  const a = computeLayoutAnchors(numScenes, numAssets);
+  const a = computeLayoutAnchors(numScenes, numAssets, isIngredients);
   const positions: Record<string, CinemaFlowNodePosition> = {
     config: { x: a.leftConfigX, y: a.rootY },
     character: { x: a.charX, y: a.charY },
@@ -412,7 +429,9 @@ function computeInitialLayout(
     const x = a.startX + i * (CARD_WIDTH + COL_GAP);
     positions[`branch_${i}`] = { x, y: a.tierBranchY };
     positions[`start_${i}`] = { x, y: a.tierStartY };
-    positions[`end_${i}`] = { x, y: a.tierEndY };
+    if (!isIngredients) {
+      positions[`end_${i}`] = { x, y: a.tierEndY };
+    }
     positions[`video_${i}`] = { x, y: a.tierVideoY };
   }
   return positions;
@@ -476,7 +495,10 @@ function resolveVideoSelectedPath(
 }
 
 /** Hydrates persisted CinemaFlow state while enforcing LLM-mode defaults. */
-function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
+function hydrateState(
+  rawState: ToolProject["state"],
+  isIngredients = false,
+): CinemaFlowProjectState {
   const r =
     rawState && typeof rawState === "object" && !Array.isArray(rawState)
       ? (rawState as Record<string, unknown>)
@@ -603,6 +625,19 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
         ? (sObj.video as Record<string, unknown>)
         : {};
 
+    const rawSelectedImages = Array.isArray(rawStart.selectedImages)
+      ? rawStart.selectedImages
+          .map(sanitizeMediaRef)
+          .filter((c): c is CinemaFlowMediaRef => c !== null)
+      : [];
+    const selectedStartSingle = sanitizeMediaRef(rawStart.selected);
+    const hydratedSelectedImages =
+      rawSelectedImages.length > 0
+        ? dedupeMediaRefs(rawSelectedImages)
+        : selectedStartSingle
+          ? [selectedStartSingle]
+          : [];
+
     scenes.push({
       plan,
       startFrame: {
@@ -612,7 +647,13 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
               .map(sanitizeMediaRef)
               .filter((c): c is CinemaFlowMediaRef => c !== null)
           : [],
-        selected: sanitizeMediaRef(rawStart.selected),
+        selected:
+          Array.isArray(rawStart.selectedImages) || isIngredients
+            ? (hydratedSelectedImages[0] ?? null)
+            : selectedStartSingle,
+        ...(Array.isArray(rawStart.selectedImages) || isIngredients
+          ? { selectedImages: hydratedSelectedImages }
+          : {}),
         isExactVisualReuse: Boolean(rawStart.isExactVisualReuse),
         isGenerating: false,
         isUploading: false,
@@ -667,18 +708,23 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
     ...(a.usesCharacterRef !== undefined ? { usesCharacterRef: a.usesCharacterRef } : {}),
   }));
 
+  const isToFrameKey = (key: string): boolean =>
+    isIngredients ? parseFrameNodeKey(key)?.type === "start" : isFrameNodeKey(key);
+  const isFromKey = (key: string): boolean =>
+    isAssetNodeKey(key) || isToFrameKey(key);
+
   const hydratedImageEdges =
-    sanitizeEdges(r.imageEdges, isImageEdgeSourceKey, isFrameNodeKey, scenes.length, assets.length) ??
+    sanitizeEdges(r.imageEdges, isFromKey, isToFrameKey, scenes.length, assets.length) ??
     (sbRecord
       ? sanitizeEdges(
           sbRecord.imageEdges,
-          isImageEdgeSourceKey,
-          isFrameNodeKey,
+          isFromKey,
+          isToFrameKey,
           scenes.length,
           assets.length,
         )
       : undefined) ??
-    (scenes.length > 0 ? buildDefaultImageEdges(scenes.length) : []);
+    (scenes.length > 0 ? buildDefaultImageEdges(scenes.length, isIngredients) : []);
   const hydratedVideoEdges =
     sanitizeEdges(r.videoEdges, isVideoNodeKey, isVideoNodeKey, scenes.length, assets.length) ?? [];
 
@@ -711,13 +757,14 @@ function hydrateState(rawState: ToolProject["state"]): CinemaFlowProjectState {
     };
   }
 
-  const baseLayout = computeInitialLayout(scenes.length || sceneCount, assets.length);
+  const baseLayout = computeInitialLayout(scenes.length || sceneCount, assets.length, isIngredients);
   const savedPositions =
     r.nodePositions && typeof r.nodePositions === "object" && !Array.isArray(r.nodePositions)
       ? (r.nodePositions as Record<string, unknown>)
       : {};
   const nodePositions: Record<string, CinemaFlowNodePosition> = { ...baseLayout };
   for (const [key, val] of Object.entries(savedPositions)) {
+    if (isIngredients && /^end_\d+$/.test(key)) continue;
     if (
       val &&
       typeof val === "object" &&
@@ -829,7 +876,13 @@ function buildPersistableSnapshot(params: {
       startFrame: {
         prompt: s.startFrame.prompt,
         candidates: s.startFrame.candidates,
-        selected: s.startFrame.selected,
+        selected:
+          s.startFrame.selectedImages !== undefined
+            ? (s.startFrame.selectedImages[0] ?? null)
+            : s.startFrame.selected,
+        ...(s.startFrame.selectedImages !== undefined
+          ? { selectedImages: s.startFrame.selectedImages }
+          : {}),
         isExactVisualReuse: Boolean(s.startFrame.isExactVisualReuse),
       },
       endFrame: {
@@ -925,7 +978,11 @@ function toPersistedFrame(frame: CinemaFlowFrameState): CinemaFlowFrameState {
   return {
     prompt: frame.prompt,
     candidates: frame.candidates,
-    selected: frame.selected,
+    selected:
+      frame.selectedImages !== undefined
+        ? (frame.selectedImages[0] ?? null)
+        : frame.selected,
+    ...(frame.selectedImages !== undefined ? { selectedImages: frame.selectedImages } : {}),
     ...(frame.isExactVisualReuse !== undefined
       ? { isExactVisualReuse: Boolean(frame.isExactVisualReuse) }
       : {}),
@@ -952,6 +1009,7 @@ function applyJobsToScenesAndSnapshot(params: {
   prevScenes: CinemaFlowSceneState[];
   jobs: ToolGenerationJob[];
   serverState: CinemaFlowProjectState | null;
+  isIngredients?: boolean;
   deletedPaths: ReadonlySet<string>;
   lastSavedSnapshotObj: CinemaFlowProjectState;
   nowIso: string;
@@ -961,7 +1019,7 @@ function applyJobsToScenesAndSnapshot(params: {
   nextSavedSnapshotObj: CinemaFlowProjectState;
   savedSnapshotChanged: boolean;
 } {
-  const { prevScenes, jobs, serverState, deletedPaths, lastSavedSnapshotObj, nowIso } = params;
+  const { prevScenes, jobs, serverState, isIngredients = false, deletedPaths, lastSavedSnapshotObj, nowIso } = params;
 
   const nextScenes = prevScenes.map((s) => ({ ...s }));
   const nextSavedScenes = lastSavedSnapshotObj.scenes.map((s) => ({ ...s }));
@@ -1024,7 +1082,60 @@ function applyJobsToScenesAndSnapshot(params: {
       const srvFrame = srvScene ? (isStart ? srvScene.startFrame : srvScene.endFrame) : undefined;
       let nextFrame = frame;
 
-      if (frame.selected) {
+      if (isIngredients && isStart) {
+        const existingImgs = resolveIngredientImages(frame);
+        const existingPaths = new Set(existingImgs.map((img) => img.file_path));
+        let mergedCands = mergeUniqueMediaRefs(frame.candidates, srvFrame?.candidates ?? [], deletedPaths);
+        mergedCands = mergeUniqueMediaRefs(mergedCands, arrivedRefs, deletedPaths).filter(
+          (c) => !existingPaths.has(c.file_path),
+        );
+        if (srvFrame?.candidates.length) {
+          mergedCands = alignMediaRefsWithServer(mergedCands, srvFrame.candidates);
+        }
+        const totalJobFiles = job.results.reduce(
+          (sum, r) => sum + r.file_paths.filter((p) => p.trim().length > 0).length,
+          0,
+        );
+        if (job.status === "running") {
+          nextFrame = { ...frame, candidates: mergedCands, isGenerating: true, error: null };
+        } else if (job.status === "done") {
+          if (
+            mergedCands.length === 1 &&
+            (job.expected_count <= 1 || totalJobFiles <= 1) &&
+            existingImgs.length < MAX_INGREDIENTS_IMAGES
+          ) {
+            const nextImgs = dedupeMediaRefs([...existingImgs, mergedCands[0]!]).slice(
+              0,
+              MAX_INGREDIENTS_IMAGES,
+            );
+            nextFrame = {
+              ...frame,
+              selectedImages: nextImgs,
+              selected: nextImgs[0] ?? null,
+              candidates: [],
+              isGenerating: false,
+              isExactVisualReuse: false,
+              error: null,
+            };
+          } else {
+            nextFrame = {
+              ...frame,
+              candidates: mergedCands,
+              isGenerating: false,
+              error: mergedCands.length === 0 ? job.error || null : null,
+            };
+          }
+        } else if (job.status === "failed") {
+          nextFrame = {
+            ...frame,
+            candidates: mergedCands,
+            isGenerating: false,
+            error: mergedCands.length === 0 ? job.error || tNow("api.failed") : frame.error ?? null,
+          };
+        } else {
+          nextFrame = { ...frame, candidates: mergedCands, isGenerating: false };
+        }
+      } else if (frame.selected) {
         if (frame.isGenerating || frame.error) {
           nextFrame = { ...frame, isGenerating: false, error: null };
         }
@@ -1616,11 +1727,15 @@ export function CinemaFlowLlmCanvas(props: {
   onToggleInspector: () => void;
   onBack: () => void;
   onEditAgents: () => void;
+  projectResourcesButton?: React.ReactNode;
   onProjectUpdated: (updated: ToolProject) => void;
 }) {
   const { project, muses, openaiAgents, inspectorOpen, onToggleInspector, onBack, onEditAgents } =
     props;
   const { t, lang } = useLang();
+  const isIngredients = isIngredientsTool(project.tool_id);
+  const isDesk = isDeskOrchestrated(project);
+  const toolMeta = findStudioTool(project.tool_id);
 
   const [manager, setManager] = useState(project.manager);
   const [controllerRecipient, setControllerRecipient] = useState(project.manager?.controller_recipient ?? "");
@@ -1635,7 +1750,7 @@ export function CinemaFlowLlmCanvas(props: {
     setManager(project.manager);
   }, [project.manager]);
 
-  const initialHydrated = useMemo(() => hydrateState(project.state), [project.id]);
+  const initialHydrated = useMemo(() => hydrateState(project.state, isIngredients), [project.id, isIngredients]);
   const initialTimeout = initialHydrated.managerTimeoutSeconds ?? DEFAULT_MANAGER_TIMEOUT_SECONDS;
   const initialQaPassScore = initialHydrated.qaPassScore ?? DEFAULT_QA_PASS_SCORE;
 
@@ -1794,7 +1909,11 @@ export function CinemaFlowLlmCanvas(props: {
       if (!containerRef.current) return;
       const nextTransform = computeRootViewportTransform(
         nodePositions,
-        computeInitialLayout(scenesRef.current.length || sceneCount, assetsRef.current.length),
+        computeInitialLayout(
+          scenesRef.current.length || sceneCount,
+          assetsRef.current.length,
+          isIngredients,
+        ),
         containerRef.current,
         { cardWidth: CARD_WIDTH, rootWidth: ROOT_WIDTH, rootHeight: ROOT_HEIGHT },
       );
@@ -1824,9 +1943,18 @@ export function CinemaFlowLlmCanvas(props: {
   const [showSampleModal, setShowSampleModal] = useState(false);
   const [copiedSample, setCopiedSample] = useState(false);
   const [previewMedia, setPreviewMedia] = useState<CanvasPreviewMedia | null>(null);
-  const previewImages = useMemo(() => canvasPreviewImages(characterImages, scenes, assets), [characterImages, scenes, assets]);
+  const previewImages = useMemo(
+    () => canvasPreviewImages(characterImages, scenes, assets, { isIngredients }),
+    [characterImages, scenes, assets, isIngredients],
+  );
   const previewVideos = useMemo(() => canvasPreviewVideos(scenes), [scenes]);
-  const candidatePreviewImages = useMemo(() => [...canvasAssetCandidatePreviews(assets), ...canvasFrameCandidatePreviews(scenes)], [scenes, assets]);
+  const candidatePreviewImages = useMemo(
+    () => [
+      ...canvasAssetCandidatePreviews(assets),
+      ...canvasFrameCandidatePreviews(scenes, { isIngredients }),
+    ],
+    [scenes, assets, isIngredients],
+  );
   const candidatePreviewVideos = useMemo(() => canvasVideoCandidatePreviews(scenes), [scenes]);
   const uploadNodeInput = useRef<HTMLInputElement>(null);
   const uploadNodeTarget = useRef<string | null>(null);
@@ -1875,8 +2003,8 @@ export function CinemaFlowLlmCanvas(props: {
   const activeGallery = imageGallery ?? videoGallery;
   const unapprovedImageNodeKey = getUnapprovedImageNodeKey(activePreview, scenes, assets);
   const previousFramePreview = useMemo(
-    () => getPreviousFrameNodePreview(activePreview, scenes, imageEdges),
-    [activePreview, scenes, imageEdges],
+    () => getPreviousFrameNodePreview(activePreview, scenes, imageEdges, { isIngredients }),
+    [activePreview, scenes, imageEdges, isIngredients],
   );
   const [previousNodeOpen, setPreviousNodeOpen] = useState(false);
   const isPreviewModalOpen = Boolean(activePreview);
@@ -1952,7 +2080,7 @@ export function CinemaFlowLlmCanvas(props: {
       } else {
         let newCandidate: CinemaFlowMediaRef | null = res.candidate;
         if (!newCandidate && res.project?.state) {
-          const serverState = hydrateState(res.project.state);
+          const serverState = hydrateState(res.project.state, isIngredients);
           const serverCandidates =
             nodeKind === "asset"
               ? (serverState.assets?.[index]?.candidates ?? [])
@@ -2119,7 +2247,7 @@ export function CinemaFlowLlmCanvas(props: {
     setJsonStatus(null);
     setShowSampleModal(false);
     setCopiedSample(false);
-    const next = hydrateState(project.state);
+    const next = hydrateState(project.state, isIngredients);
     const nextTimeout = next.managerTimeoutSeconds ?? DEFAULT_MANAGER_TIMEOUT_SECONDS;
     setTopicInput(next.topicInput);
     setSceneCount(next.sceneCount);
@@ -2352,7 +2480,7 @@ export function CinemaFlowLlmCanvas(props: {
         let nextSavedObj = snapshotObj;
         let nextSavedJson = jsonStr;
         if (res.project.state) {
-          const serverState = hydrateState(res.project.state);
+          const serverState = hydrateState(res.project.state, isIngredients);
           const merged = mergeServerAddedResources({
             prevScenes: scenesRef.current,
             snapshotSent: snapshotObj,
@@ -2390,7 +2518,7 @@ export function CinemaFlowLlmCanvas(props: {
     (jobs: ToolGenerationJob[], serverProject: ToolProject | null) => {
       if (jobs.length === 0) return;
       const nowIso = new Date().toISOString();
-      const serverState = serverProject?.state ? hydrateState(serverProject.state) : null;
+      const serverState = serverProject?.state ? hydrateState(serverProject.state, isIngredients) : null;
 
       let trackedMutated = false;
       const nextFrameTotals: Record<string, number> = {};
@@ -2459,6 +2587,7 @@ export function CinemaFlowLlmCanvas(props: {
         prevScenes: scenesRef.current,
         jobs: applicableJobs,
         serverState,
+        isIngredients,
         deletedPaths: deletedCandidatePathsRef.current,
         lastSavedSnapshotObj: lastSavedSnapshotObjRef.current,
         nowIso,
@@ -2555,7 +2684,7 @@ export function CinemaFlowLlmCanvas(props: {
       ) {
         return;
       }
-      const next = hydrateState(fresh.state);
+      const next = hydrateState(fresh.state, isIngredients);
       const activeTargets = new Set(
         fresh.manager?.status === "running" ? fresh.manager.active_targets ?? [] : [],
       );
@@ -2617,6 +2746,7 @@ export function CinemaFlowLlmCanvas(props: {
       const fallbackLayout = computeInitialLayout(
         nextScenes.length || next.sceneCount,
         nextAssets.length,
+        isIngredients,
       );
       const prevPositions = nodePositionsRef.current;
       let mergedPositions = prevPositions;
@@ -2654,6 +2784,10 @@ export function CinemaFlowLlmCanvas(props: {
       setAssets(nextAssets);
       scenesRef.current = nextScenes;
       setScenes(nextScenes);
+      if (isDesk) {
+        setTopicInput(next.topicInput);
+        setSceneCount(next.sceneCount);
+      }
       if (next.storyboard) setStoryboard(next.storyboard);
       if (next.imageEdges) setImageEdges(next.imageEdges);
       if (next.videoEdges) setVideoEdges(next.videoEdges);
@@ -2753,8 +2887,15 @@ export function CinemaFlowLlmCanvas(props: {
     const totalContentWidth =
       CARD_WIDTH * 2 + COL_GAP * 2 + numCols * CARD_WIDTH + (numCols - 1) * COL_GAP + 140;
     const hasAssets = assetsRef.current.length > 0;
+    const baseHeight = isIngredients ? 2320 : 2860;
     const totalContentHeight =
-      scenesRef.current.length > 0 ? (hasAssets ? 3240 : 2860) : hasAssets ? 1460 : 1080;
+      scenesRef.current.length > 0
+        ? hasAssets
+          ? baseHeight + 380
+          : baseHeight
+        : hasAssets
+          ? 1460
+          : 1080;
     const padding = 40;
     const scaleX = (containerWidth - padding * 2) / totalContentWidth;
     const scaleY = (containerHeight - padding * 2) / totalContentHeight;
@@ -2762,7 +2903,7 @@ export function CinemaFlowLlmCanvas(props: {
     const x = Math.max(20, (containerWidth - totalContentWidth * zoom) / 2);
     const y = 24;
     setTransform({ x, y, zoom });
-  }, []);
+  }, [isIngredients]);
 
   const handleZoom = (delta: number) => {
     setTransform((prev) => ({
@@ -4081,10 +4222,10 @@ export function CinemaFlowLlmCanvas(props: {
           </button>
 
           <div className="cf-brand-meta">
-            <span className="cf-brand-badge">CF</span>
+            <span className="cf-brand-badge">{toolMeta.shortBadge}</span>
             <div className="cf-project-title-wrap">
               <strong className="cf-project-title">{project.name}</strong>
-              <span className="cf-version-pill">CinemaFlow LLM</span>
+              <span className="cf-version-pill">{toolMeta.name}</span>
             </div>
           </div>
 
@@ -4092,9 +4233,13 @@ export function CinemaFlowLlmCanvas(props: {
             <span className="cf-agent-pill openai">
               <BotIcon size={12} />
               <span>
-                {selectedController ? selectedController.name : assignedOpenai
-                  ? `${assignedOpenai.name} (${assignedOpenai.model})`
-                  : t("studio.missingAgent")}
+                {isDesk
+                  ? formatDeskOperator(project)
+                  : selectedController
+                    ? selectedController.name
+                    : assignedOpenai
+                      ? `${assignedOpenai.name} (${assignedOpenai.model})`
+                      : t("studio.missingAgent")}
               </span>
             </span>
             {(secondaryControllerLabel || manager?.active_controller_slot === 2) && (
@@ -4128,6 +4273,7 @@ export function CinemaFlowLlmCanvas(props: {
               <EditIcon size={12} />
               <span>{t("cf.editAgents")}</span>
             </button>
+            {props.projectResourcesButton}
           </div>
         </div>
 

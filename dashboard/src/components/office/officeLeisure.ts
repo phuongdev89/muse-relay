@@ -103,3 +103,67 @@ export const GUEST_APPROVAL_OK_REPLIES = [
   "Ok, tiếp tục cảnh tiếp theo nhé!",
 ] as const;
 
+export type GuestSocialKind = "askSecretary" | "greetGuard" | "askBarista";
+
+export const GUEST_SOCIAL_COPY: Record<
+  GuestSocialKind,
+  {
+    intent: string;
+    ask: readonly string[];
+    reply: readonly string[];
+    busyOrAway: readonly string[];
+  }
+> = {
+  askSecretary: {
+    intent: "Ra hỏi tiến độ thư ký",
+    ask: [
+      "Em ơi, tiến độ dự án tới đâu rồi?",
+      "Cho anh hỏi tình hình xử lý hiện tại nhé.",
+      "Đội ngũ làm tới phần nào rồi em?",
+    ],
+    reply: [
+      "Dạ anh yên tâm, mọi người đang làm đúng tiến độ ạ.",
+      "Các bạn đang hoàn thiện nốt, có kết quả em báo ngay nhé!",
+      "Tiến độ vẫn ổn ạ, lát có bản mới em mang sang mời anh xem.",
+    ],
+    busyOrAway: [
+      "Thư ký đang bận hoặc đi vắng, lát mình hỏi lại sau.",
+      "Thư ký chưa ngồi ở bàn, mình quay lại ghế chờ vậy.",
+    ],
+  },
+  greetGuard: {
+    intent: "Ra hỏi thăm bác bảo vệ",
+    ask: [
+      "Bác bảo vệ hôm nay trực có vất vả không ạ?",
+      "Chào bác, ngoài cửa hôm nay yên ắng chứ bác?",
+    ],
+    reply: [
+      "Cảm ơn cháu hỏi thăm, mọi thứ vẫn ổn cả!",
+      "Bác vẫn khỏe, cháu cứ ngồi trong kia nghỉ ngơi thoải mái nhé.",
+      "Ngoài này bác trông cẩn thận rồi, yên tâm nhé!",
+    ],
+    busyOrAway: [
+      "Bác bảo vệ đang bận hoặc ra ngoài rồi, mình về ghế đây.",
+      "Chưa thấy bác ở chốt, lát mình ra chào sau vậy.",
+    ],
+  },
+  askBarista: {
+    intent: "Ra quầy xin đồ lễ tân",
+    ask: [
+      "Em ơi, cho anh xin thêm ly trà nhé!",
+      "Cho anh xin phần bánh và nước được không em?",
+      "Em pha giúp anh ly cà phê sữa đá nhé.",
+    ],
+    reply: [
+      "Dạ có ngay ạ, mời anh dùng nhé!",
+      "Em gửi anh đồ uống mới pha đây ạ!",
+      "Chúc anh dùng ngon miệng, cần gì cứ gọi em nhé.",
+    ],
+    busyOrAway: [
+      "Quầy lễ tân đang bận hoặc vắng người, lát mình xin sau vậy.",
+      "Lễ tân đang đi vắng rồi, mình quay lại sofa trước.",
+    ],
+  },
+};
+
+

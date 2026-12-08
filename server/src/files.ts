@@ -894,6 +894,7 @@ export function streamGatewayFileToResponse(
   req: Request,
   res: Response,
   record: GatewayFileRecord,
+  opts?: { cacheControl?: string },
 ): void {
   const abs = resolveSafeDiskPath(record.disk_path);
   if (!abs || !fs.existsSync(abs)) {
@@ -905,7 +906,7 @@ export function streamGatewayFileToResponse(
   const totalSize = stat.size;
   res.setHeader("Content-Type", record.mime_type || "application/octet-stream");
   res.setHeader("Accept-Ranges", "bytes");
-  res.setHeader("Cache-Control", "private, max-age=300");
+  res.setHeader("Cache-Control", opts?.cacheControl ?? "private, max-age=300");
   res.setHeader("ETag", `"${record.sha256}"`);
 
   if (req.query.download === "1") {

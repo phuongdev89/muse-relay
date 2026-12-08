@@ -524,8 +524,30 @@ export function installMockHarness(): void {
       return respond({ ok: true });
     }
 
+    if (path === "/api/desk/credentials") {
+      if (method === "GET") {
+        return respond({ credentials: keys.filter((key) => key.kind === "desk").map(({ key, ...row }) => ({ ...row, token: key })) });
+      }
+      if (method === "POST") {
+        const { name } = JSON.parse(String(init?.body ?? "{}"));
+        const created: ApiKeyRow = {
+          id: newUuid(),
+          kind: "desk",
+          name,
+          prefix: "sk-desk-",
+          key: `sk-desk-${mockHex(21)}A`,
+          created_at: new Date().toISOString(),
+          last_used_at: null,
+          revoked_at: null,
+          expires_at: null,
+        };
+        keys = [created, ...keys];
+        return respond({ ...created, token: created.key }, 201);
+      }
+    }
+
     if (path === "/api/keys") {
-      if (method === "GET") return respond({ keys });
+      if (method === "GET") return respond({ keys: keys.filter((key) => key.kind !== "desk") });
       if (method === "POST") {
         let name = "Mock key";
         let expiresAt: string | null = null;
@@ -557,7 +579,7 @@ export function installMockHarness(): void {
       }
     }
 
-    const revokeMatch = path.match(/^\/api\/keys\/([^/]+)\/revoke$/);
+    const revokeMatch = path.match(/^\/api\/(?:keys|desk\/credentials)\/([^/]+)\/revoke$/);
     if (revokeMatch && method === "POST") {
       keys = keys.map((k) =>
         k.id === revokeMatch[1] ? { ...k, revoked_at: new Date().toISOString() } : k,
@@ -565,7 +587,7 @@ export function installMockHarness(): void {
       return respond({ ok: true });
     }
 
-    const deleteMatch = path.match(/^\/api\/keys\/([^/]+)$/);
+    const deleteMatch = path.match(/^\/api\/(?:keys|desk\/credentials)\/([^/]+)$/);
     if (deleteMatch && method === "DELETE") {
       keys = keys.filter((k) => k.id !== deleteMatch[1]);
       return respond({ ok: true });
@@ -1217,6 +1239,20 @@ export function installMockHarness(): void {
         projects: mockToolProjects
           .filter((p) => p.status !== "done")
           .map((p) => ({ id: p.id, name: p.name })),
+        guests: Array.from(
+          new Map(
+            mockConversations
+              .filter((c) => c.group_id || c.mode === "muse_group")
+              .map((c) => [
+                c.group_id ?? c.id,
+                {
+                  id: c.group_id ?? c.id,
+                  name: c.title,
+                  project_id: c.project_id ?? null,
+                },
+              ]),
+          ).values(),
+        ),
         recentApprovals: [],
       });
     }

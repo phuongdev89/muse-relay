@@ -23,7 +23,7 @@ interface EndpointDoc {
   curl: string;
 }
 
-export function ApiDocsTab() {
+export function ApiDocsTab({ keyId }: { keyId?: string }) {
   const { t } = useLang();
   const origin = useMemo(() => window.location.origin, []);
   const baseUrl = `${origin}/v1`;
@@ -38,6 +38,7 @@ export function ApiDocsTab() {
       const now = Date.now();
       const active = res.keys.find(
         (k) =>
+          (keyId === undefined || k.id === keyId) &&
           k.key !== null &&
           !k.revoked_at &&
           (!k.expires_at || Date.parse(k.expires_at) > now),
@@ -47,7 +48,7 @@ export function ApiDocsTab() {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [keyId]);
   const auth = `Authorization: Bearer ${secret ?? KEY_PLACEHOLDER}`;
 
   const endpoints: EndpointDoc[] = useMemo(

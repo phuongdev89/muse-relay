@@ -12,13 +12,15 @@ process.env.OWNER_DISPLAY_NAME = "Boss Env Name";
 const owner = randomUUID();
 process.env.RELAY_OWNER_ID = owner;
 const { db } = await import("../server/src/db.js");
-const { configureCinemaManager, cinemaManagerInfo, stopCinemaManagers } = await import("../server/src/cinemaManager.js");
+const { configureCinemaManager, cinemaManagerInfo, ensureCinemaManagerConversation, stopCinemaManagers } = await import("../server/src/cinemaManager.js");
 const { registerOfficeRoutes, recordOfficeApprovalsFromStateDiff } = await import("../server/src/office.js");
+const { mountOwnerApi } = await import("../server/src/ownerApi.js");
 const { mountTools } = await import("../server/src/tools.js");
 const require = createRequire(path.resolve(import.meta.dirname, "../server/package.json"));
 const express = require("express");
 const app = express();
 registerOfficeRoutes(app);
+mountOwnerApi(app);
 mountTools(app);
 const server = app.listen(0, "127.0.0.1");
 await new Promise<void>((resolve) => server.once("listening", resolve));
@@ -585,6 +587,222 @@ try {
     ["/tmp/cand-2.png", "/tmp/cand-3.png"],
     "deleted_candidate_paths stays deleted while newer server result cand-3 is preserved",
   );
+
+  // ---- Office Fleet Lounge Guests driven by groupchats (unattached, shared project, rename, delete) ----
+  db.prepare("DELETE FROM relay_cinema_managers WHERE owner_id = ?").run(owner);
+  db.prepare("DELETE FROM relay_groups WHERE owner_id = ?").run(owner);
+  const foreignGroupId = randomUUID();
+  db.prepare("INSERT INTO relay_groups (id, owner_id, name, rules, created_at) VALUES (?, ?, 'Foreign Groupchat', NULL, ?)")
+    .run(foreignGroupId, otherOwner, now);
+
+  fleet = await getFleet();
+  assert.deepEqual(fleet.guests, [], "owner with 0 groupchats gets empty guests list and ignores foreign groupchats");
+
+  const apiJson = async (method: string, route: string, body?: unknown) => {
+    const response = await fetch(`http://127.0.0.1:${address.port}${route}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: response.status, body: (await response.json()) as any };
+  };
+
+  // 1) Groupchat NOT attached to any project
+  const secondMuseRec = randomUUID();
+  db.prepare("INSERT INTO relay_muses (id, owner_id, recipient, name, setup_done, last_claim_at, cap_chat) VALUES (?, ?, ?, 'Helper', 1, ?, 1)")
+    .run(randomUUID(), owner, secondMuseRec, now);
+  db.prepare("UPDATE relay_muses SET cap_chat = 1 WHERE owner_id = ? AND recipient = ?").run(owner, recipient);
+
+  const standaloneGroupRes = await apiJson("POST", "/api/groups", {
+    name: "Standalone Group",
+    members: [{ muse_recipient: recipient, name: "Worker" }],
+  });
+  assert.equal(standaloneGroupRes.status, 201);
+  const standaloneGroupId = standaloneGroupRes.body.id as string;
+
+  fleet = await getFleet();
+  assert.deepEqual(
+    fleet.guests,
+    [{ id: standaloneGroupId, name: "Standalone Group", project_id: null }],
+    "unattached groupchat appears as an office guest with its groupchat name",
+  );
+
+  // 2) Multiple groupchats sharing the same chat project (must NOT be merged)
+  const sharedChatProjRes = await apiJson("POST", "/api/projects", {
+    name: "Shared Chat Project",
+    description: "",
+  });
+  assert.equal(sharedChatProjRes.status, 201);
+  const sharedChatProjId = sharedChatProjRes.body.data.id as string;
+
+  const grpARes = await apiJson("POST", "/api/groups", {
+    name: "Nhóm Kịch Bản",
+    members: [
+      { muse_recipient: recipient, name: "Worker" },
+      { muse_recipient: secondMuseRec, name: "Helper" },
+    ],
+  });
+  assert.equal(grpARes.status, 201);
+  const grpAId = grpARes.body.id as string;
+  const convARes = await apiJson("POST", "/api/conversations", {
+    project_id: sharedChatProjId,
+    title: "Nhóm Kịch Bản",
+    mode: "muse_group",
+    group_id: grpAId,
+    participants: [
+      { kind: "muse", ref: recipient, name: "Worker" },
+      { kind: "muse", ref: secondMuseRec, name: "Helper" },
+    ],
+  });
+  assert.equal(convARes.status, 201);
+  const convAId = convARes.body.data.id as string;
+
+  const grpBRes = await apiJson("POST", "/api/groups", {
+    name: "Nhóm Hậu Kỳ",
+    members: [
+      { muse_recipient: recipient, name: "Worker" },
+      { muse_recipient: secondMuseRec, name: "Helper" },
+    ],
+  });
+  assert.equal(grpBRes.status, 201);
+  const grpBId = grpBRes.body.id as string;
+  const convBRes = await apiJson("POST", "/api/conversations", {
+    project_id: sharedChatProjId,
+    title: "Nhóm Hậu Kỳ",
+    mode: "muse_group",
+    group_id: grpBId,
+    participants: [
+      { kind: "muse", ref: recipient, name: "Worker" },
+      { kind: "muse", ref: secondMuseRec, name: "Helper" },
+    ],
+  });
+  assert.equal(convBRes.status, 201);
+
+  // Also test two groupchats linked to the same Studio tool project (proj2)
+  const deskGrpRes = await apiJson("POST", "/api/groups", {
+    name: "Studio Desk Subteam",
+    members: [{ muse_recipient: recipient, name: "Worker" }],
+  });
+  assert.equal(deskGrpRes.status, 201);
+  const deskGrpId = deskGrpRes.body.id as string;
+  db.prepare("INSERT INTO relay_desk_project_groups (project_id, group_id) VALUES (?, ?)").run(proj2, deskGrpId);
+  const proj2Manager = ensureCinemaManagerConversation(proj2, owner, false);
+
+  fleet = await getFleet();
+  assert.equal(fleet.guests.length, 5, "all 5 groupchats appear separately without merging shared projects");
+  assert.deepEqual(
+    fleet.guests.map((g: any) => ({ id: g.id, name: g.name, project_id: g.project_id })),
+    [
+      { id: standaloneGroupId, name: "Standalone Group", project_id: null },
+      { id: grpAId, name: "Nhóm Kịch Bản", project_id: sharedChatProjId },
+      { id: grpBId, name: "Nhóm Hậu Kỳ", project_id: sharedChatProjId },
+      { id: deskGrpId, name: "Studio Desk Subteam", project_id: proj2 },
+      { id: proj2Manager.group_id, name: "Beta Film", project_id: proj2 },
+    ],
+  );
+
+  // 3) Renaming a groupchat updates display name while keeping groupchat ID stable
+  const renameRes = await apiJson("PATCH", `/api/conversations/${convAId}`, {
+    title: "Nhóm Kịch Bản v2",
+  });
+  assert.equal(renameRes.status, 200);
+  fleet = await getFleet();
+  const renamedGuest = fleet.guests.find((g: any) => g.id === grpAId);
+  assert.deepEqual(
+    renamedGuest,
+    { id: grpAId, name: "Nhóm Kịch Bản v2", project_id: sharedChatProjId },
+    "renaming groupchat updates guest name with identical stable groupchat ID",
+  );
+  assert.equal(fleet.guests.length, 5);
+
+  // 4) Deleting groupchats removes only the deleted guest(s)
+  const delConvRes = await apiJson("DELETE", `/api/conversations/${convAId}`);
+  assert.equal(delConvRes.status, 200);
+  fleet = await getFleet();
+  assert.ok(!fleet.guests.some((g: any) => g.id === grpAId), "deleted conversation groupchat leaves guests");
+  assert.ok(fleet.guests.some((g: any) => g.id === grpBId), "sibling groupchat on same project stays in guests");
+
+  const delStandaloneRes = await apiJson("DELETE", `/api/groups/${standaloneGroupId}`);
+  assert.equal(delStandaloneRes.status, 200);
+  fleet = await getFleet();
+  assert.deepEqual(
+    fleet.guests.map((g: any) => g.id),
+    [grpBId, deskGrpId, proj2Manager.group_id],
+    "deleting standalone groupchat removes it cleanly",
+  );
+
+  // 5) Marking attached project "done" must NOT hide its groupchats from guests; only deletion or owner scope change removes a guest
+  const doneProj2Res = await patchProject(proj2, { status: "done" });
+  assert.equal(doneProj2Res.status, 200);
+  fleet = await getFleet();
+  assert.deepEqual(
+    fleet.guests.map((g: any) => g.id),
+    [grpBId, deskGrpId, proj2Manager.group_id],
+    "groupchats attached to a done project still remain as office guests",
+  );
+
+  // Out-of-scope owner_id removes groupchat from owner's fleet.guests
+  db.prepare("UPDATE relay_groups SET owner_id = ? WHERE id = ?").run(otherOwner, deskGrpId);
+  fleet = await getFleet();
+  assert.deepEqual(
+    fleet.guests.map((g: any) => g.id),
+    [grpBId, proj2Manager.group_id],
+    "groupchat outside owner scope is excluded from guests",
+  );
+
+  // 6) Regression: "Phòng Muse" 3 mixed groupchats + unattached groupchat + workspace_owner_id user session
+  const phongMuseProjId = randomUUID();
+  db.prepare("INSERT INTO relay_projects (id, owner_id, name, description, created_at) VALUES (?, ?, 'Phòng Muse', '', ?)")
+    .run(phongMuseProjId, owner, now);
+  const phongMuseTitles = ["Video bandit", "Karma", "Wild Karma 3"];
+  const phongMuseGroupIds: string[] = [];
+  for (const title of phongMuseTitles) {
+    const gRes = await apiJson("POST", "/api/groups", {
+      name: title,
+      members: [
+        { muse_recipient: recipient, name: "Worker" },
+        { muse_recipient: secondMuseRec, name: "Helper" },
+      ],
+    });
+    assert.equal(gRes.status, 201);
+    const gid = gRes.body.id as string;
+    phongMuseGroupIds.push(gid);
+    const cRes = await apiJson("POST", "/api/conversations", {
+      project_id: phongMuseProjId,
+      title,
+      mode: "mixed",
+      group_id: gid,
+      participants: [
+        { kind: "muse", ref: recipient, name: "Worker" },
+        { kind: "muse", ref: secondMuseRec, name: "Helper" },
+        { kind: "openai", ref: manualLeadAgent, name: "Manual Lead LLM" },
+      ],
+    });
+    assert.equal(cRes.status, 201);
+  }
+  const delegateUserId = randomUUID();
+  const delegateToken = randomUUID();
+  db.prepare("INSERT INTO owner_users (id, email, password_hash, display_name, role, workspace_owner_id) VALUES (?, 'delegate@test.local', 'hash', 'Delegate', 'user', ?)")
+    .run(delegateUserId, owner);
+  db.prepare("INSERT INTO owner_sessions (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)")
+    .run(randomUUID(), delegateUserId, createHash("sha256").update(delegateToken).digest("hex"), new Date(Date.now() + 3600_000).toISOString());
+
+  const delegateFleetResp = await fetch(`http://127.0.0.1:${address.port}/api/office/fleet`, {
+    headers: { Authorization: `Bearer ${delegateToken}` },
+  });
+  assert.equal(delegateFleetResp.status, 200);
+  const delegateFleet = (await delegateFleetResp.json()) as any;
+  for (let i = 0; i < phongMuseTitles.length; i++) {
+    const match = delegateFleet.guests.find((g: any) => g.id === phongMuseGroupIds[i]);
+    assert.deepEqual(
+      match,
+      { id: phongMuseGroupIds[i], name: phongMuseTitles[i], project_id: phongMuseProjId },
+      `workspace delegate sees Phòng Muse groupchat guest "${phongMuseTitles[i]}"`,
+    );
+  }
 
   console.log("PASS office presence: heartbeat, idle sleep, standby, recent work, active claims, paused and expired jobs, plus fleet endpoint");
 } finally {

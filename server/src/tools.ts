@@ -4,11 +4,16 @@ import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
+import { isSubmitFrozen } from "./env.js";
+import { getDeskAsset, registerDeskOutputAsset, resolveDeskAssetPath } from "./deskAssetStore.js";
+import type { DeskOperatorRequestInfo } from "./deskAuth.js";
 import { relayEvents } from "./events.js";
 import {
   abortCinemaManager,
+  buildCinemaManagerGroupRules,
   cancelProjectWaiters,
   cinemaManagerInfo,
+  cinemaManagerHoldsProduction,
   configureCinemaManager,
   ensureCinemaManagerConversation,
   logCinemaProjectMessage,
@@ -16,6 +21,7 @@ import {
   stopCinemaManager,
   askRelayController,
 } from "./cinemaManager.js";
+import { buildGroupRules, type GroupMemberLike } from "./relay/groups.js";
 import { captureProductionConversation } from "./productionVerbose.js";
 import {
   buildStudioLlmPrefix,
@@ -53,17 +59,18 @@ import {
   tableExists,
 } from "./fileGc.js";
 import {
-  insertMuseJob,
   insertMuseJobSync,
   isMuseLive,
   pollMuseResult,
   readResultOutput,
   resolveMuseModel,
+  resolveMuseModelSync,
   type MuseRow,
 } from "./gateway.js";
 import {
   extractCompletionContent,
   fetchOpenAIAgentById,
+  fetchOpenAIAgentByIdSync,
   fetchOpenAIChatStreamed,
   formatOpenAIHttpError,
   normalizeChatCompletionsUrl,
@@ -75,7 +82,7 @@ import {
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const FIXED_TOOL_IDS = new Set(["cinemaflow"]);
+export const FIXED_TOOL_IDS = new Set(["cinemaflow", "ingredients"]);
 const SUPPORTED_ASPECT_RATIOS = new Set(["9:16", "16:9", "1:1", "4:5", "3:4"]);
 const SCENE_ROLES = new Set(["hook", "setup", "body", "reward"]);
 const ASSET_KINDS = new Set(["product", "prop", "setting", "other"]);
@@ -105,6 +112,13 @@ export interface RrCursors {
 
 export type ToolProjectStatus = "active" | "done";
 
+export interface DeskOperatorSummary {
+  credential_id: string | null;
+  credential_name: string | null;
+  agent_name: string | null;
+  model: string | null;
+}
+
 export interface ToolProjectSummary {
   manager?: ReturnType<typeof cinemaManagerInfo>;
   state: Record<string, unknown>;
@@ -113,6 +127,8 @@ export interface ToolProjectSummary {
   name: string;
   description: string;
   openai_agent_id: string;
+  orchestrator: StudioOrchestrator;
+  desk_operator: DeskOperatorSummary | null;
   muse_recipients: string[];
   topic: string;
   scene_count: number;
@@ -129,6 +145,8 @@ export interface ToolProjectRecord {
   name: string;
   description: string;
   openai_agent_id: string;
+  orchestrator: StudioOrchestrator;
+  desk_operator: DeskOperatorSummary | null;
   muse_recipients: string[];
   state: Record<string, unknown>;
   state_revision: number;
@@ -139,7 +157,7 @@ export interface ToolProjectRecord {
 }
 
 export type GenerationNodeType = "start" | "end" | "video";
-export type GenerationJobStatus = "running" | "done" | "failed" | "cancelled";
+export type GenerationJobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
 export interface GenerationTarget {
   scene_index: number;
@@ -183,6 +201,10 @@ interface ToolGenerationJobDbRow {
   project_id: string;
   owner_id: string;
   scene_index: number;
+  scene_id: string | null;
+  result_asset_ids_json: string;
+  cancel_requested_at: string | null;
+  desk_launch_json?: string | null;
   node_type: string;
   kind: string;
   status: string;
@@ -247,6 +269,11 @@ interface ToolProjectDbRow {
   state_json: string;
   state_revision: number;
   status?: string;
+  orchestrator: StudioOrchestrator;
+  desk_agent_name?: string | null;
+  desk_agent_model?: string | null;
+  desk_credential_id?: string | null;
+  desk_credential_name?: string | null;
   rr_cursors_json: string;
   created_at: string;
   updated_at: string;
@@ -412,6 +439,18 @@ function extractSummaryFromState(state: Record<string, unknown>): {
   return { topic, scene_count: sceneCount };
 }
 
+function rowToDeskOperator(row: ToolProjectDbRow): DeskOperatorSummary | null {
+  if (!row.desk_credential_id && !row.desk_agent_name && !row.desk_agent_model) {
+    return null;
+  }
+  return {
+    credential_id: row.desk_credential_id ?? null,
+    credential_name: row.desk_credential_name ?? null,
+    agent_name: row.desk_agent_name ?? null,
+    model: row.desk_agent_model ?? null,
+  };
+}
+
 function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
   return {
     manager: cinemaManagerInfo(row.id),
@@ -420,6 +459,8 @@ function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
     name: row.name,
     description: row.description,
     openai_agent_id: row.openai_agent_id,
+    orchestrator: row.orchestrator,
+    desk_operator: rowToDeskOperator(row),
     muse_recipients: parseMuseRecipients(row.muse_recipients_json),
     state: parseJsonObject(row.state_json),
     state_revision:
@@ -444,6 +485,8 @@ function rowToProjectSummary(row: ToolProjectDbRow): ToolProjectSummary {
     name: row.name,
     description: row.description,
     openai_agent_id: row.openai_agent_id,
+    orchestrator: row.orchestrator,
+    desk_operator: rowToDeskOperator(row),
     muse_recipients: parseMuseRecipients(row.muse_recipients_json),
     topic,
     scene_count,
@@ -460,29 +503,38 @@ function rowToProjectSummary(row: ToolProjectDbRow): ToolProjectSummary {
 // ---- SQLite prepared statements ---------------------------------------------
 
 const selectProjectsByOwnerStmt = db.prepare(`
-  SELECT id, owner_id, tool_id, name, description, openai_agent_id,
-         muse_recipients_json, state_json, state_revision, status, rr_cursors_json,
-         created_at, updated_at
-  FROM relay_tool_projects
-  WHERE owner_id = ?
-  ORDER BY updated_at DESC, created_at DESC
+  SELECT p.id, p.owner_id, p.tool_id, p.name, p.description, p.openai_agent_id,
+         p.muse_recipients_json, p.state_json, p.state_revision, p.status, p.rr_cursors_json, p.orchestrator,
+         p.desk_agent_name, p.desk_agent_model, p.desk_credential_id,
+         dc.name AS desk_credential_name,
+         p.created_at, p.updated_at
+  FROM relay_tool_projects p
+  LEFT JOIN relay_desk_credentials dc ON dc.id = p.desk_credential_id
+  WHERE p.owner_id = ?
+  ORDER BY p.updated_at DESC, p.created_at DESC
 `);
 
 const selectProjectsByOwnerToolStmt = db.prepare(`
-  SELECT id, owner_id, tool_id, name, description, openai_agent_id,
-         muse_recipients_json, state_json, state_revision, status, rr_cursors_json,
-         created_at, updated_at
-  FROM relay_tool_projects
-  WHERE owner_id = ? AND tool_id = ?
-  ORDER BY updated_at DESC, created_at DESC
+  SELECT p.id, p.owner_id, p.tool_id, p.name, p.description, p.openai_agent_id,
+         p.muse_recipients_json, p.state_json, p.state_revision, p.status, p.rr_cursors_json, p.orchestrator,
+         p.desk_agent_name, p.desk_agent_model, p.desk_credential_id,
+         dc.name AS desk_credential_name,
+         p.created_at, p.updated_at
+  FROM relay_tool_projects p
+  LEFT JOIN relay_desk_credentials dc ON dc.id = p.desk_credential_id
+  WHERE p.owner_id = ? AND p.tool_id = ?
+  ORDER BY p.updated_at DESC, p.created_at DESC
 `);
 
 const selectProjectByIdOwnerStmt = db.prepare(`
-  SELECT id, owner_id, tool_id, name, description, openai_agent_id,
-         muse_recipients_json, state_json, state_revision, status, rr_cursors_json,
-         created_at, updated_at
-  FROM relay_tool_projects
-  WHERE id = ? AND owner_id = ?
+  SELECT p.id, p.owner_id, p.tool_id, p.name, p.description, p.openai_agent_id,
+         p.muse_recipients_json, p.state_json, p.state_revision, p.status, p.rr_cursors_json, p.orchestrator,
+         p.desk_agent_name, p.desk_agent_model, p.desk_credential_id,
+         dc.name AS desk_credential_name,
+         p.created_at, p.updated_at
+  FROM relay_tool_projects p
+  LEFT JOIN relay_desk_credentials dc ON dc.id = p.desk_credential_id
+  WHERE p.id = ? AND p.owner_id = ?
   LIMIT 1
 `);
 
@@ -496,15 +548,16 @@ const selectProjectRevisionStmt = db.prepare(`
 const insertProjectStmt = db.prepare(`
   INSERT INTO relay_tool_projects
     (id, owner_id, tool_id, name, description, openai_agent_id,
-     muse_recipients_json, state_json, state_revision, status, rr_cursors_json,
+     muse_recipients_json, state_json, state_revision, status, rr_cursors_json, orchestrator,
+     desk_agent_name, desk_agent_model, desk_credential_id,
      created_at, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?, ?, ?, ?, ?)
 `);
 
 const updateProjectStmt = db.prepare(`
   UPDATE relay_tool_projects
   SET name = ?, description = ?, openai_agent_id = ?, muse_recipients_json = ?,
-      state_json = ?, state_revision = ?, status = ?, updated_at = ?
+      state_json = ?, state_revision = ?, status = ?, orchestrator = ?, updated_at = ?
   WHERE id = ? AND owner_id = ?
 `);
 
@@ -533,28 +586,28 @@ const updateProjectStateStmt = db.prepare(`
 `);
 
 const selectRunningGenJobsByProjectStmt = db.prepare(`
-  SELECT id, project_id, owner_id, scene_index, node_type, kind, status,
+  SELECT id, project_id, owner_id, scene_index, scene_id, result_asset_ids_json, cancel_requested_at, node_type, kind, status,
          expected_count, results_json, jobs_meta_json, last_state_revision,
          error, created_at, updated_at
   FROM relay_tool_generation_jobs
-  WHERE project_id = ? AND owner_id = ? AND status = 'running'
+  WHERE project_id = ? AND owner_id = ? AND status IN ('queued', 'running')
   ORDER BY created_at DESC
 `);
 
 const selectRunningGenJobsForTargetStmt = db.prepare(`
   SELECT id
   FROM relay_tool_generation_jobs
-  WHERE project_id = ? AND owner_id = ? AND scene_index = ? AND node_type = ? AND status = 'running'
+  WHERE project_id = ? AND owner_id = ? AND scene_index = ? AND node_type = ? AND status IN ('queued', 'running')
 `);
 
 const selectRunningGenJobIdsByProjectStmt = db.prepare(`
   SELECT id
   FROM relay_tool_generation_jobs
-  WHERE project_id = ? AND owner_id = ? AND status = 'running'
+  WHERE project_id = ? AND owner_id = ? AND status IN ('queued', 'running')
 `);
 
 const selectGenJobByIdStmt = db.prepare(`
-  SELECT id, project_id, owner_id, scene_index, node_type, kind, status,
+  SELECT id, project_id, owner_id, scene_index, scene_id, result_asset_ids_json, cancel_requested_at, node_type, kind, status,
          expected_count, results_json, jobs_meta_json, last_state_revision,
          error, created_at, updated_at
   FROM relay_tool_generation_jobs
@@ -564,34 +617,34 @@ const selectGenJobByIdStmt = db.prepare(`
 
 const insertGenJobStmt = db.prepare(`
   INSERT INTO relay_tool_generation_jobs
-    (id, project_id, owner_id, scene_index, node_type, kind, status,
+    (id, project_id, owner_id, scene_index, scene_id, node_type, kind, status,
      expected_count, results_json, jobs_meta_json, last_state_revision,
      error, created_at, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?, 'running', ?, '[]', ?, 0, NULL, ?, ?)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, 0, NULL, ?, ?)
 `);
 
 const updateGenJobCancelledForTargetStmt = db.prepare(`
   UPDATE relay_tool_generation_jobs
-  SET status = 'cancelled', updated_at = ?
-  WHERE project_id = ? AND owner_id = ? AND scene_index = ? AND node_type = ? AND status = 'running'
+  SET status = 'cancelled', updated_at = ?, cancel_requested_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE project_id = ? AND owner_id = ? AND scene_index = ? AND node_type = ? AND status IN ('queued', 'running')
 `);
 
 const updateGenJobCancelledByIdStmt = db.prepare(`
   UPDATE relay_tool_generation_jobs
-  SET status = 'cancelled', updated_at = ?
-  WHERE id = ? AND project_id = ? AND owner_id = ? AND status = 'running'
+  SET status = 'cancelled', updated_at = ?, cancel_requested_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE id = ? AND project_id = ? AND owner_id = ? AND status IN ('queued', 'running')
 `);
 
 const updateGenJobCancelledAllStmt = db.prepare(`
   UPDATE relay_tool_generation_jobs
-  SET status = 'cancelled', updated_at = ?
-  WHERE project_id = ? AND owner_id = ? AND status = 'running'
+  SET status = 'cancelled', updated_at = ?, cancel_requested_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  WHERE project_id = ? AND owner_id = ? AND status IN ('queued', 'running')
 `);
 
 const updateGenJobResultsStmt = db.prepare(`
   UPDATE relay_tool_generation_jobs
   SET results_json = ?, updated_at = ?
-  WHERE id = ? AND project_id = ? AND owner_id = ? AND status = 'running'
+  WHERE id = ? AND project_id = ? AND owner_id = ? AND status IN ('queued', 'running')
 `);
 
 const updateGenJobMetaStmt = db.prepare(`
@@ -609,25 +662,25 @@ const updateGenJobLastRevisionStmt = db.prepare(`
 const finalizeGenJobRowStmt = db.prepare(`
   UPDATE relay_tool_generation_jobs
   SET status = ?, results_json = ?, error = ?, updated_at = ?
-  WHERE id = ? AND project_id = ? AND owner_id = ? AND status = 'running'
+  WHERE id = ? AND project_id = ? AND owner_id = ? AND status IN ('queued', 'running')
 `);
 
 const selectChangedOrRunningJobsByRevForPatchStmt = db.prepare(`
   SELECT scene_index, node_type, status, last_state_revision, updated_at
   FROM relay_tool_generation_jobs
-  WHERE project_id = ? AND owner_id = ? AND (status = 'running' OR last_state_revision > ?)
+  WHERE project_id = ? AND owner_id = ? AND (status IN ('queued', 'running') OR last_state_revision > ?)
 `);
 
 const selectChangedOrRunningJobsByTimeForPatchStmt = db.prepare(`
   SELECT scene_index, node_type, status, last_state_revision, updated_at
   FROM relay_tool_generation_jobs
-  WHERE project_id = ? AND owner_id = ? AND (status = 'running' OR updated_at > ?)
+  WHERE project_id = ? AND owner_id = ? AND (status IN ('queued', 'running') OR updated_at > ?)
 `);
 
 const selectRunningJobTargetsForPatchStmt = db.prepare(`
   SELECT scene_index, node_type, status, last_state_revision, updated_at
   FROM relay_tool_generation_jobs
-  WHERE project_id = ? AND owner_id = ? AND status = 'running'
+  WHERE project_id = ? AND owner_id = ? AND status IN ('queued', 'running')
 `);
 
 const deleteGenJobsByProjectStmt = db.prepare(`
@@ -710,6 +763,8 @@ const startDetachedGenerationJobTx = db.transaction(
     kind: "image" | "video";
     expectedCount: number;
     jobsMeta: GenerationJobMeta[];
+    sceneId?: string;
+    queued?: boolean;
     now: string;
   }): string[] => {
     const priorRows = selectRunningGenJobsForTargetStmt.all(
@@ -732,8 +787,10 @@ const startDetachedGenerationJobTx = db.transaction(
       opts.projectId,
       opts.ownerId,
       opts.target.scene_index,
+      opts.sceneId ?? null,
       opts.target.node_type,
       opts.kind,
+      opts.queued ? "queued" : "running",
       opts.expectedCount,
       JSON.stringify(opts.jobsMeta),
       opts.now,
@@ -894,12 +951,25 @@ const mergeGenerationResultTx = db.transaction(
       };
     }
 
+    if (jobRow.scene_id) {
+      const resultAssetIds = new Set(parseStringArray(jobRow.result_asset_ids_json));
+      for (const path of validPaths) {
+        const assetId = registerDeskOutputAsset(projectId, ownerId, jobRow.scene_id, path);
+        if (assetId) resultAssetIds.add(assetId);
+      }
+      db.prepare("UPDATE relay_tool_generation_jobs SET result_asset_ids_json = ? WHERE id = ?")
+        .run(JSON.stringify([...resultAssetIds]), jobId);
+    }
+
     const state = parseJsonObject(projRow.state_json);
     if (!Array.isArray(state.scenes)) {
       return {
         updated_at: projRow.updated_at,
         state_revision: projRow.state_revision,
       };
+    }
+    if (jobRow.scene_id) {
+      target = { ...target, scene_index: findStudioScene(state, jobRow.scene_id) };
     }
     const rawScene = state.scenes[target.scene_index];
     if (!isRecord(rawScene)) {
@@ -921,7 +991,9 @@ const mergeGenerationResultTx = db.transaction(
     if (target.node_type === "start" || target.node_type === "end") {
       const frameKey = target.node_type === "start" ? "startFrame" : "endFrame";
       const existingFrame = isRecord(scene[frameKey]) ? scene[frameKey] : {};
-      if (hasValidSelectedMedia(existingFrame)) {
+      const allowAppendIngredients =
+        projRow.tool_id === "ingredients" && target.node_type === "start";
+      if (!allowAppendIngredients && hasValidSelectedMedia(existingFrame)) {
         return {
           updated_at: projRow.updated_at,
           state_revision: projRow.state_revision,
@@ -1019,6 +1091,9 @@ const finalizeGenerationJobTx = db.transaction(
         state_revision: projRow.state_revision,
       };
     }
+    if (jobRow.scene_id) {
+      target = { ...target, scene_index: findStudioScene(state, jobRow.scene_id) };
+    }
     const rawScene = state.scenes[target.scene_index];
     if (!isRecord(rawScene)) {
       return {
@@ -1043,9 +1118,15 @@ const finalizeGenerationJobTx = db.transaction(
 
       if (!hasSelected && candidates.length === 1 && (jobRow.expected_count <= 1 || totalProducedFiles <= 1)) {
         const promoted = candidates[0]!;
+        const existingSelectedImages = extractMediaRefObjects(existingFrame.selectedImages);
+        const populateSelectedImages =
+          projRow.tool_id === "ingredients" &&
+          target.node_type === "start" &&
+          existingSelectedImages.length === 0;
         scene[frameKey] = {
           ...existingFrame,
           selected: promoted,
+          ...(populateSelectedImages ? { selectedImages: [promoted] } : {}),
           candidates: [],
           error: null,
         };
@@ -1191,6 +1272,9 @@ const deleteProjectTx = db.transaction(
     const candidates = new Set<string>();
     extractGatewayFileIds(project.state_json, candidates);
     extractGatewayFileIds(project.description, candidates);
+    const projectAssets = db.prepare("SELECT file_id FROM relay_desk_assets WHERE project_id = ?")
+      .all(projectId) as Array<{ file_id: string }>;
+    for (const asset of projectAssets) candidates.add(asset.file_id);
 
     const genJobs = db
       .prepare(
@@ -1340,13 +1424,13 @@ const reserveMuseRoundRobinTx = db.transaction(
 
 // ---- Shared input validators ------------------------------------------------
 
-async function validateOpenAIAgentForOwner(
+function validateOpenAIAgentForOwner(
   rawAgentId: unknown,
   ownerId: string,
-): Promise<
+):
   | { ok: true; agentId: string; row: OpenAIAgentRow }
   | { ok: false; status: number; error: string; message?: string }
-> {
+{
   const agentId = nonEmptyString(rawAgentId)?.toLowerCase();
   if (!agentId || !UUID_RE.test(agentId)) {
     return {
@@ -1356,7 +1440,7 @@ async function validateOpenAIAgentForOwner(
       message: "openai_agent_id must be a valid UUID",
     };
   }
-  const lookup = await fetchOpenAIAgentById(agentId, ownerId);
+  const lookup = fetchOpenAIAgentByIdSync(agentId, ownerId);
   if (lookup.error) {
     return {
       ok: false,
@@ -1376,20 +1460,20 @@ async function validateOpenAIAgentForOwner(
   return { ok: true, agentId, row: lookup.row };
 }
 
-async function validateControllerForOwner(
+function validateControllerForOwner(
   raw: unknown,
   ownerId: string,
   recipients: string[],
-): Promise<
+):
   | { ok: true; recipient: string | null }
   | { ok: false; error: string }
-> {
+{
   if (raw === undefined || raw === null) return { ok: true, recipient: null };
   if (typeof raw !== "string" || !UUID_RE.test(raw.trim())) {
     return { ok: false, error: "invalid_controller_recipient" };
   }
   const recipient = raw.trim().toLowerCase();
-  const controller = await resolveMuseModel(ownerId, recipient);
+  const controller = resolveMuseModelSync(ownerId, recipient);
   if (!controller?.cap_chat || controller.recipient !== recipient) {
     return { ok: false, error: "controller_unavailable" };
   }
@@ -1411,21 +1495,21 @@ function parseOptionalUuidField(
   return { ok: true, value: trimmed.toLowerCase() };
 }
 
-async function validateSecondaryControllerForOwner(opts: {
+function validateSecondaryControllerForOwner(opts: {
   rawSecondaryOpenaiAgentId: unknown;
   rawSecondaryControllerRecipient: unknown;
   primaryOpenaiAgentId: string;
   primaryControllerRecipient: string | null;
   ownerId: string;
   recipients: string[];
-}): Promise<
+}):
   | {
       ok: true;
       secondaryOpenaiAgentId: string | null;
       secondaryControllerRecipient: string | null;
     }
   | { ok: false; status: number; error: string; message?: string }
-> {
+{
   const secOpenaiParsed = parseOptionalUuidField(
     opts.rawSecondaryOpenaiAgentId,
     "invalid_secondary_openai_agent_id",
@@ -1451,7 +1535,7 @@ async function validateSecondaryControllerForOwner(opts: {
   }
 
   if (secondaryOpenaiAgentId) {
-    const agentCheck = await validateOpenAIAgentForOwner(secondaryOpenaiAgentId, opts.ownerId);
+    const agentCheck = validateOpenAIAgentForOwner(secondaryOpenaiAgentId, opts.ownerId);
     if (!agentCheck.ok) return agentCheck;
     if (
       !opts.primaryControllerRecipient &&
@@ -1468,7 +1552,7 @@ async function validateSecondaryControllerForOwner(opts: {
   }
 
   if (secondaryControllerRecipient) {
-    const controller = await resolveMuseModel(opts.ownerId, secondaryControllerRecipient);
+    const controller = resolveMuseModelSync(opts.ownerId, secondaryControllerRecipient);
     if (!controller?.cap_chat || controller.recipient !== secondaryControllerRecipient) {
       return { ok: false, status: 400, error: "secondary_controller_unavailable" };
     }
@@ -1499,13 +1583,13 @@ async function validateSecondaryControllerForOwner(opts: {
   return { ok: true, secondaryOpenaiAgentId, secondaryControllerRecipient };
 }
 
-async function validateMuseRecipientsForOwner(
+function validateMuseRecipientsForOwner(
   rawRecipients: unknown,
   ownerId: string,
-): Promise<
+):
   | { ok: true; recipients: string[] }
   | { ok: false; status: number; error: string; message?: string }
-> {
+{
   if (
     !Array.isArray(rawRecipients) ||
     rawRecipients.length < 1 ||
@@ -1543,9 +1627,7 @@ async function validateMuseRecipientsForOwner(
     recipients.push(normalized);
   }
 
-  const resolved = await Promise.all(
-    recipients.map((rec) => resolveMuseModel(ownerId, rec)),
-  );
+  const resolved = recipients.map((rec) => resolveMuseModelSync(ownerId, rec));
   const missingIndex = resolved.findIndex((m) => m === null);
   if (missingIndex !== -1) {
     return {
@@ -2184,118 +2266,129 @@ function validateProductionSettings(raw: unknown, ownerId: string): Record<strin
   return result;
 }
 
-async function handleCreateProject(req: Request, res: Response): Promise<void> {
-  const auth = getOwnerAuth(req);
-  if (!isRecord(req.body)) {
-    res.status(400).json({ error: "invalid_body" });
-    return;
+export class StudioError extends Error {
+  constructor(public status: number, public code: string, message?: string) {
+    super(message ?? code);
+  }
+}
+
+export type StudioOrchestrator = "desk" | "cinema_manager";
+
+export function createStudioProject(
+  ownerId: string,
+  body: unknown,
+  orchestrator: StudioOrchestrator = "cinema_manager",
+  deskOperator?: DeskOperatorRequestInfo,
+): ToolProjectRecord {
+  if (!isRecord(body)) {
+    throw new StudioError(400, "invalid_body");
   }
 
   const toolId =
-    typeof req.body.tool_id === "string" ? req.body.tool_id.trim() : "";
+    typeof body.tool_id === "string" ? body.tool_id.trim() : "";
   if (!FIXED_TOOL_IDS.has(toolId)) {
-    res.status(400).json({ error: "invalid_tool_id" });
-    return;
+    throw new StudioError(400, "invalid_tool_id");
   }
 
-  const name = typeof req.body.name === "string" ? req.body.name.trim() : "";
+  const name = typeof body.name === "string" ? body.name.trim() : "";
   if (name.length < 1 || name.length > 80) {
-    res.status(400).json({
-      error: "invalid_name",
-      message: "Project name must be 1-80 characters",
-    });
-    return;
+    throw new StudioError(400, "invalid_name", "Project name must be 1-80 characters");
   }
 
   let description = "";
-  if (req.body.description !== undefined && req.body.description !== null) {
-    if (typeof req.body.description !== "string") {
-      res.status(400).json({ error: "invalid_description" });
-      return;
+  if (body.description !== undefined && body.description !== null) {
+    if (typeof body.description !== "string") {
+      throw new StudioError(400, "invalid_description");
     }
-    description = req.body.description.trim();
+    description = body.description.trim();
     if (description.length > 500) {
-      res.status(400).json({
-        error: "invalid_description",
-        message: "Project description must be at most 500 characters",
-      });
-      return;
+      throw new StudioError(400, "invalid_description", "Project description must be at most 500 characters");
     }
   }
 
-  const agentCheck = req.body.controller_recipient && !nonEmptyString(req.body.openai_agent_id)
+  const agentCheck = (body.controller_recipient || orchestrator === "desk") && !nonEmptyString(body.openai_agent_id)
     ? { ok: true as const, agentId: "" }
-    : await validateOpenAIAgentForOwner(req.body.openai_agent_id, auth.userId);
+    : validateOpenAIAgentForOwner(body.openai_agent_id, ownerId);
   if (!agentCheck.ok) {
-    res
-      .status(agentCheck.status)
-      .json({ error: agentCheck.error, message: agentCheck.message });
-    return;
+    throw new StudioError(agentCheck.status, agentCheck.error, agentCheck.message);
   }
 
-  const museCheck = await validateMuseRecipientsForOwner(
-    req.body.muse_recipients,
-    auth.userId,
-  );
+  const museCheck = orchestrator === "desk" && (body.muse_recipients === undefined || body.muse_recipients === null)
+    ? {
+        ok: true as const,
+        recipients: (db.prepare(`
+          SELECT LOWER(recipient) AS recipient FROM relay_muses
+          WHERE owner_id = ? AND (setup_done = 1 OR last_claim_at IS NOT NULL) AND token_hash IS NOT NULL
+          ORDER BY created_at, recipient
+        `).all(ownerId) as { recipient: string }[]).map(({ recipient }) => recipient),
+      }
+    : validateMuseRecipientsForOwner(body.muse_recipients, ownerId);
   if (!museCheck.ok) {
-    res
-      .status(museCheck.status)
-      .json({ error: museCheck.error, message: museCheck.message });
-    return;
+    throw new StudioError(museCheck.status, museCheck.error, museCheck.message);
   }
 
   let productionSettings: Record<string, unknown> = {};
-  try { if (req.body.production_settings !== undefined) productionSettings = validateProductionSettings(req.body.production_settings, auth.userId); }
-  catch (error) { res.status(400).json({ error: (error as Error).message }); return; }
+  try { if (body.production_settings !== undefined) productionSettings = validateProductionSettings(body.production_settings, ownerId); }
+  catch (error) { throw new StudioError(400, (error as Error).message); }
+  if (orchestrator === "desk" && productionSettings.imageAgentId === undefined) {
+    const fallback = db.prepare(`
+      SELECT id FROM relay_agents_openai
+      WHERE owner_id = ? AND modality = 'image' AND archived_at IS NULL
+      ORDER BY created_at, id LIMIT 1
+    `).get(ownerId) as { id: string } | undefined;
+    if (fallback) productionSettings.imageAgentId = fallback.id;
+  }
   const id = randomUUID();
   const now = new Date().toISOString();
   const initialRrCursors: RrCursors = { image: 0, video: 0, chat: 0 };
 
-  if (req.body.llm_managed !== undefined && typeof req.body.llm_managed !== "boolean") {
-    res.status(400).json({ error: "invalid_llm_managed" }); return;
+  if (body.llm_managed !== undefined && typeof body.llm_managed !== "boolean") {
+    throw new StudioError(400, "invalid_llm_managed");
   }
-  const controller = await validateControllerForOwner(req.body.controller_recipient, auth.userId, museCheck.recipients);
+  const controller = validateControllerForOwner(body.controller_recipient, ownerId, museCheck.recipients);
   if (!controller.ok) {
-    res.status(400).json({ error: controller.error });
-    return;
+    throw new StudioError(400, controller.error);
   }
-  const secondaryController = await validateSecondaryControllerForOwner({
-    rawSecondaryOpenaiAgentId: req.body.secondary_openai_agent_id,
-    rawSecondaryControllerRecipient: req.body.secondary_controller_recipient,
+  const secondaryController = validateSecondaryControllerForOwner({
+    rawSecondaryOpenaiAgentId: body.secondary_openai_agent_id,
+    rawSecondaryControllerRecipient: body.secondary_controller_recipient,
     primaryOpenaiAgentId: agentCheck.agentId,
     primaryControllerRecipient: controller.recipient,
-    ownerId: auth.userId,
+    ownerId,
     recipients: museCheck.recipients,
   });
   if (!secondaryController.ok) {
-    res.status(secondaryController.status).json({
-      error: secondaryController.error,
-      message: secondaryController.message,
-    });
-    return;
+    throw new StudioError(secondaryController.status, secondaryController.error, secondaryController.message);
   }
   const productionRecipients = museCheck.recipients.filter(
     (recipient) =>
       recipient !== controller.recipient &&
       recipient !== secondaryController.secondaryControllerRecipient,
   );
-  db.transaction(() => { insertProjectStmt.run(
-    id,
-    auth.userId,
-    toolId,
-    name,
-    description,
-    agentCheck.agentId,
-    JSON.stringify(productionRecipients),
-    JSON.stringify(productionSettings),
-    JSON.stringify(initialRrCursors),
-    now,
-    now,
-  );
-  const llmManaged = req.body.llm_managed ?? (controller.recipient !== null);
-  {
-    ensureCinemaManagerConversation(id, auth.userId, llmManaged);
-    configureCinemaManager(id, auth.userId, llmManaged);
+  const llmManaged = orchestrator === "cinema_manager" && (body.llm_managed ?? Boolean(controller.recipient)) === true;
+  const deskAgentName = deskOperator ? (deskOperator.agentName ?? deskOperator.credentialName) : null;
+  const deskAgentModel = deskOperator ? deskOperator.model : null;
+  const deskCredentialId = deskOperator ? deskOperator.credentialId : null;
+  db.transaction(() => {
+    insertProjectStmt.run(
+      id,
+      ownerId,
+      toolId,
+      name,
+      description,
+      agentCheck.agentId,
+      JSON.stringify(productionRecipients),
+      JSON.stringify(productionSettings),
+      JSON.stringify(initialRrCursors),
+      orchestrator,
+      deskAgentName,
+      deskAgentModel,
+      deskCredentialId,
+      now,
+      now,
+    );
+    ensureCinemaManagerConversation(id, ownerId, llmManaged);
+    configureCinemaManager(id, ownerId, llmManaged);
     if (
       controller.recipient ||
       secondaryController.secondaryOpenaiAgentId ||
@@ -2308,31 +2401,23 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
         secondaryController.secondaryOpenaiAgentId,
         secondaryController.secondaryControllerRecipient,
         id,
-        auth.userId,
+        ownerId,
       );
     }
-  }
   }).immediate();
+  return getStudioProject(id, ownerId);
+}
 
-  await ensureStudioWorkspace(id, auth.userId);
-
-  res.status(201).json({
-    project: {
-      id,
-      manager: cinemaManagerInfo(id),
-      tool_id: toolId,
-      name,
-      description,
-      openai_agent_id: agentCheck.agentId,
-      muse_recipients: productionRecipients,
-      state: productionSettings,
-      state_revision: 0,
-      status: "active",
-      rr_cursors: initialRrCursors,
-      created_at: now,
-      updated_at: now,
-    } satisfies ToolProjectRecord,
-  });
+async function handleCreateProject(req: Request, res: Response): Promise<void> {
+  const { userId } = getOwnerAuth(req);
+  try {
+    const project = createStudioProject(userId, req.body);
+    await ensureStudioWorkspace(project.id, userId);
+    res.status(201).json({ project });
+  } catch (error) {
+    if (!(error instanceof StudioError)) throw error;
+    res.status(error.status).json({ error: error.code, ...(error.message !== error.code ? { message: error.message } : {}) });
+  }
 }
 
 function handleGetProject(req: Request, res: Response): void {
@@ -2380,7 +2465,9 @@ function handleGetProjectJobs(req: Request, res: Response): void {
   }
 
   let rows: ToolGenerationJobDbRow[];
-  if (requestedIds.length === 0) {
+  if (req.query.include_history === "1") {
+    rows = listStudioJobRows(project.id, auth.userId);
+  } else if (requestedIds.length === 0) {
     rows = selectRunningGenJobsByProjectStmt.all(
       project.id,
       auth.userId,
@@ -2389,12 +2476,12 @@ function handleGetProjectJobs(req: Request, res: Response): void {
     const placeholders = requestedIds.map(() => "?").join(", ");
     rows = db
       .prepare(
-        `SELECT id, project_id, owner_id, scene_index, node_type, kind, status,
+        `SELECT id, project_id, owner_id, scene_index, scene_id, result_asset_ids_json, cancel_requested_at, node_type, kind, status,
                 expected_count, results_json, jobs_meta_json, last_state_revision,
                 error, created_at, updated_at
          FROM relay_tool_generation_jobs
          WHERE project_id = ? AND owner_id = ?
-           AND (status = 'running' OR id IN (${placeholders}))
+           AND (status IN ('queued', 'running') OR id IN (${placeholders}))
          ORDER BY created_at DESC`,
       )
       .all(project.id, auth.userId, ...requestedIds) as ToolGenerationJobDbRow[];
@@ -2417,39 +2504,12 @@ function handleCancelProjectJob(req: Request, res: Response): void {
     return;
   }
 
-  const existing = selectGenJobByIdStmt.get(jobId, project.id, auth.userId) as
-    | ToolGenerationJobDbRow
-    | undefined;
-  if (!existing) {
+  const job = cancelStudioJob(project.id, auth.userId, jobId);
+  if (!job) {
     res.status(404).json({ error: "job_not_found" });
     return;
   }
-
-  if (existing.status === "running") {
-    updateGenJobCancelledByIdStmt.run(
-      new Date().toISOString(),
-      jobId,
-      project.id,
-      auth.userId,
-    );
-    const freshRow = selectGenJobByIdStmt.get(jobId, project.id, auth.userId) as
-      | ToolGenerationJobDbRow
-      | undefined;
-    stopPendingAgentsForGenerationJobs(
-      project.id,
-      auth.userId,
-      freshRow ? [freshRow] : [existing],
-    );
-    abortJobControllers([jobId]);
-  }
-
-  const updated = selectGenJobByIdStmt.get(jobId, project.id, auth.userId) as
-    | ToolGenerationJobDbRow
-    | undefined;
-  res.json({
-    ok: true,
-    job: rowToGenerationJob(updated ?? existing),
-  });
+  res.json({ ok: true, job: rowToGenerationJob(job) });
 }
 
 function handleCancelAllProjectJobs(req: Request, res: Response): void {
@@ -2461,6 +2521,7 @@ function handleCancelAllProjectJobs(req: Request, res: Response): void {
   const cancelledIds = cancelledRows.map((r) => r.id);
   stopPendingAgentsForGenerationJobs(project.id, auth.userId, cancelledRows);
   abortJobControllers(cancelledIds);
+  if (cancelledIds.length > 0) relayEvents.emitToolProjectUpdated(project.id);
 
   res.json({
     ok: true,
@@ -2575,11 +2636,24 @@ function mergeIncomingProjectState(
       const srvCandidates = extractMediaRefObjects(srvFrame.candidates).filter(
         (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
       );
+      const cliSelectedImages = extractMediaRefObjects(cliFrame.selectedImages).filter(
+        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+      );
+      const srvSelectedImages = extractMediaRefObjects(srvFrame.selectedImages).filter(
+        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+      );
 
       if (!cliHasSelected && srvHasSelected && !deletedCandidatePaths.has(String((srvFrame.selected as Record<string, unknown>)?.file_path ?? ""))) {
         nextFrame.selected = srvFrame.selected;
         if (srvFrame.isExactVisualReuse === true) {
           nextFrame.isExactVisualReuse = true;
+        }
+      }
+      if (nodeType === "start") {
+        if (cliSelectedImages.length === 0 && srvSelectedImages.length > 0) {
+          nextFrame.selectedImages = srvSelectedImages;
+        } else if (deletedCandidatePaths.size > 0 && Array.isArray(cliFrame.selectedImages)) {
+          nextFrame.selectedImages = cliSelectedImages;
         }
       }
 
@@ -2706,6 +2780,17 @@ function extractSelectedFilePath(nodeObj: unknown): string {
     : "";
 }
 
+function extractSelectedImagesPaths(nodeObj: unknown): string[] {
+  if (!isRecord(nodeObj) || !Array.isArray(nodeObj.selectedImages)) return [];
+  return nodeObj.selectedImages
+    .map((item) =>
+      isRecord(item) && typeof item.file_path === "string"
+        ? item.file_path.trim()
+        : "",
+    )
+    .filter(Boolean);
+}
+
 function storyboardContentSignature(state: Record<string, unknown>): string {
   const assets = Array.isArray(state.assets)
     ? state.assets.map((rawAsset) => {
@@ -2738,6 +2823,7 @@ function storyboardContentSignature(state: Record<string, unknown>): string {
           plan: canonicalJson(isRecord(s.plan) ? s.plan : null),
           startPrompt: typeof startFrame.prompt === "string" ? startFrame.prompt : "",
           startSelected: extractSelectedFilePath(startFrame),
+          startSelectedImages: extractSelectedImagesPaths(startFrame),
           endPrompt: typeof endFrame.prompt === "string" ? endFrame.prompt : "",
           endSelected: extractSelectedFilePath(endFrame),
           videoFilePath: typeof video.file_path === "string" ? video.file_path.trim() : "",
@@ -2782,6 +2868,7 @@ const updateProjectTx = db.transaction(
     baseStateRevision?: number;
     baseUpdatedAt?: string;
     status?: ToolProjectStatus;
+    orchestrator?: StudioOrchestrator;
     controllerRecipient?: string | null;
     secondaryOpenaiAgentId?: string | null;
     secondaryControllerRecipient?: string | null;
@@ -2845,6 +2932,7 @@ const updateProjectTx = db.transaction(
       nextStateJson,
       nextStateRevision,
       nextStatus,
+      opts.orchestrator ?? latest.orchestrator,
       opts.now,
       opts.projectId,
       opts.ownerId,
@@ -3181,6 +3269,15 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
   }
 
   const now = new Date().toISOString();
+  if (incomingState && baseStateRevision !== undefined) {
+    const latest = db.prepare(
+      "SELECT desk_storyboard_revision FROM relay_tool_projects WHERE id = ? AND owner_id = ?",
+    ).get(existing.id, auth.userId) as { desk_storyboard_revision: number } | undefined;
+    if (latest && baseStateRevision < latest.desk_storyboard_revision) {
+      res.status(409).json({ error: "revision_conflict" });
+      return;
+    }
+  }
   const updated = updateProjectTx.immediate({
     projectId: existing.id,
     ownerId: auth.userId,
@@ -3549,6 +3646,11 @@ async function handleProjectStoryboard(
   const auth = getOwnerAuth(req);
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
+  if (project.orchestrator === "desk") {
+    res.status(409).json({ error: "desk_controls_production" });
+    return;
+  }
+
   if (cinemaManagerInfo(project.id)?.status === "running") {
     res.status(409).json({ error: "Stop LLM production before changing storyboard" }); return;
   }
@@ -3937,6 +4039,7 @@ async function runSingleMuseGenerationJob(opts: {
   targetMuse: MuseRow;
   detachedJobId?: string | null;
   signal?: AbortSignal;
+  resumeMessageId?: string;
 }): Promise<GenerateJobResult> {
   const {
     ownerId,
@@ -3953,114 +4056,118 @@ async function runSingleMuseGenerationJob(opts: {
     targetMuse,
     detachedJobId,
     signal,
+    resumeMessageId,
   } = opts;
 
   let dispatchedJobId: string | undefined;
 
   try {
-    const resolvedRefs = await resolveRefsForTargetMuse(
-      refPaths,
-      targetMuse,
-      projectId,
-      jobIndex,
-      ownerId,
-    );
-
-    if (signal?.aborted) {
-      return {
-        index: jobIndex,
-        recipient: targetMuse.recipient,
-        muse_name: targetMuse.name,
-        file_paths: [],
-        error: "client_disconnected",
-      };
-    }
-
-    const jobPrompt =
-      kind === "image" && jobCount > 1
-        ? injectShotVariation(prompt, ` (shot angle variation ${jobIndex + 1})`)
-        : prompt;
-
-    const jobParams: Record<string, unknown> =
-      kind === "image"
-        ? {
-            prompt: jobPrompt,
-            aspect_ratio: aspectRatio,
-            count: 1,
-            thread_id: conversationId,
-            ...(resolvedRefs.length > 0
-              ? { reference_file_paths: resolvedRefs }
-              : {}),
-          }
-        : {
-            prompt: jobPrompt,
-            aspect_ratio: aspectRatio,
-            duration_seconds: Math.max(5, durationSeconds),
-            thread_id: conversationId,
-            ...(resolvedRefs.length > 0
-              ? { reference_file_paths: resolvedRefs }
-              : {}),
-          };
-
-    const job = await insertMuseJob({
-      ownerId,
-      recipient: targetMuse.recipient,
-      action: kind,
-      params: jobParams,
-    });
-    if (!job) {
-      safeLogManualProduction({
+    if (resumeMessageId) {
+      dispatchedJobId = resumeMessageId;
+    } else {
+      const resolvedRefs = await resolveRefsForTargetMuse(
+        refPaths,
+        targetMuse,
         projectId,
-        ownerId,
-        content: `Kết quả ${targetLabel} (${targetMuse.name}): THẤT BẠI — muse_job_insert_failed`,
-        paths: [],
-        role: "agent",
-        name: targetMuse.name,
-        agentRef: targetMuse.recipient,
-      });
-      return {
-        index: jobIndex,
-        recipient: targetMuse.recipient,
-        muse_name: targetMuse.name,
-        file_paths: [],
-        error: "muse_job_insert_failed",
-      };
-    }
-
-    dispatchedJobId = job.id;
-    if (detachedJobId) {
-      attachGenerationJobRefTx.immediate({
-        detachedJobId,
-        projectId,
-        ownerId,
         jobIndex,
-        messageId: job.id,
-      });
+        ownerId,
+      );
+
       if (signal?.aborted) {
-        const cancelledRow = selectGenJobByIdStmt.get(
-          detachedJobId,
+        return {
+          index: jobIndex,
+          recipient: targetMuse.recipient,
+          muse_name: targetMuse.name,
+          file_paths: [],
+          error: "client_disconnected",
+        };
+      }
+
+      const jobPrompt =
+        kind === "image" && jobCount > 1
+          ? injectShotVariation(prompt, ` (shot angle variation ${jobIndex + 1})`)
+          : prompt;
+
+      const jobParams: Record<string, unknown> =
+        kind === "image"
+          ? {
+              prompt: jobPrompt,
+              aspect_ratio: aspectRatio,
+              count: 1,
+              thread_id: conversationId,
+              ...(resolvedRefs.length > 0
+                ? { reference_file_paths: resolvedRefs }
+                : {}),
+            }
+          : {
+              prompt: jobPrompt,
+              aspect_ratio: aspectRatio,
+              duration_seconds: Math.max(5, durationSeconds),
+              thread_id: conversationId,
+              ...(resolvedRefs.length > 0
+                ? { reference_file_paths: resolvedRefs }
+                : {}),
+            };
+
+      const submit = () => insertMuseJobSync({
+        ownerId,
+        recipient: targetMuse.recipient,
+        action: kind,
+        params: jobParams,
+        notify: !detachedJobId,
+      });
+      const job = detachedJobId ? db.transaction(() => {
+        const current = getStudioJobRow(projectId, ownerId, detachedJobId);
+        if (current?.status !== "running") return null;
+        const linked = parseJobsMetaJson(current.jobs_meta_json).find((item) => item.index === jobIndex)?.message_id;
+        if (linked) return { id: linked, reused: true };
+        const inserted = submit();
+        if (!inserted) return null;
+        attachGenerationJobRefTx.immediate({
+          detachedJobId, projectId, ownerId, jobIndex, messageId: inserted.id,
+        });
+        return { id: inserted.id, reused: false };
+      }).immediate() : submit();
+      if (job && "reused" in job && !job.reused) relayEvents.emitMessageQueued(targetMuse.recipient, job.id);
+      if (!job) {
+        safeLogManualProduction({
           projectId,
           ownerId,
-        ) as ToolGenerationJobDbRow | undefined;
-        if (cancelledRow) {
-          stopPendingAgentsForGenerationJobs(projectId, ownerId, [cancelledRow]);
-        }
+          content: `Kết quả ${targetLabel} (${targetMuse.name}): THẤT BẠI — muse_job_insert_failed`,
+          paths: [],
+          role: "agent",
+          name: targetMuse.name,
+          agentRef: targetMuse.recipient,
+        });
+        return {
+          index: jobIndex,
+          recipient: targetMuse.recipient,
+          muse_name: targetMuse.name,
+          file_paths: [],
+          error: "muse_job_insert_failed",
+        };
+      }
+
+      dispatchedJobId = job.id;
+      if (!("reused" in job && job.reused)) {
+        safeLogManualProduction({
+          projectId,
+          ownerId,
+          content: `Giao việc ${targetLabel} → ${targetMuse.name}`,
+          paths: [],
+          role: "owner",
+          name: "Owner",
+          agentRef: null,
+          jobId: job.id,
+        });
       }
     }
-
-    safeLogManualProduction({
-      projectId,
-      ownerId,
-      content: `Giao việc ${targetLabel} → ${targetMuse.name}`,
-      paths: [],
-      role: "owner",
-      name: "Owner",
-      agentRef: null,
-      jobId: job.id,
-    });
-
-    const outcome = await pollMuseResult(job.id, MUSE_JOB_TIMEOUT_MS, signal);
+    const outcome = await pollMuseResult(dispatchedJobId, MUSE_JOB_TIMEOUT_MS, signal);
     if (outcome.kind === "timeout") {
+      if (detachedJobId) {
+        db.prepare("UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status = 'pending'")
+          .run(new Date().toISOString(), dispatchedJobId, ownerId);
+      }
       safeLogManualProduction({
         projectId,
         ownerId,
@@ -4069,7 +4176,7 @@ async function runSingleMuseGenerationJob(opts: {
         role: "agent",
         name: targetMuse.name,
         agentRef: targetMuse.recipient,
-        jobId: job.id,
+        jobId: dispatchedJobId,
       });
       return {
         index: jobIndex,
@@ -4090,7 +4197,7 @@ async function runSingleMuseGenerationJob(opts: {
         role: "agent",
         name: targetMuse.name,
         agentRef: targetMuse.recipient,
-        jobId: job.id,
+        jobId: dispatchedJobId,
       });
       return {
         index: jobIndex,
@@ -4116,7 +4223,7 @@ async function runSingleMuseGenerationJob(opts: {
       role: "agent",
       name: targetMuse.name,
       agentRef: targetMuse.recipient,
-      jobId: job.id,
+      jobId: dispatchedJobId,
     });
     return {
       index: jobIndex,
@@ -4198,6 +4305,67 @@ function parseGenerationTarget(
   };
 }
 
+function assignGenerationMuses(
+  project: ToolProjectDbRow,
+  kind: "image" | "video",
+  count: number,
+  refreshQuota: boolean,
+): MuseRow[] {
+  const managerInfo = cinemaManagerInfo(project.id);
+  const controller = managerInfo?.controller_recipient;
+  const secondaryController = managerInfo?.secondary_controller_recipient;
+  const configuredRecipients = [...new Set(parseMuseRecipients(project.muse_recipients_json)
+    .map(recipient => recipient.toLowerCase()))]
+    .filter(recipient =>
+      recipient !== controller?.toLowerCase() &&
+      recipient !== secondaryController?.toLowerCase()
+    );
+  const resolvedMuses = configuredRecipients.map((recipient) => resolveMuseModelSync(project.owner_id, recipient));
+  const capable = resolvedMuses.filter((muse): muse is MuseRow => {
+    if (!muse) return false;
+    return kind === "image" ? muse.cap_image === true : muse.cap_video === true;
+  });
+
+  if (capable.length === 0) {
+    throw new StudioError(400, "no_capable_muse", `No configured Muse in this project supports ${kind} generation`);
+  }
+
+  if (count > capable.length) {
+    throw new StudioError(400, "invalid_count", `count exceeds the ${capable.length} configured ${kind} workers`);
+  }
+
+  const liveCapable = capable.filter((muse) => isMuseLive(muse));
+  if (liveCapable.length === 0) {
+    throw new StudioError(503, "no_live_muse", `No Live Muse available for ${kind} generation (${capable.length} capable Muse(s) are standby or offline)`);
+  }
+
+  const { eligible: eligibleCapable, exhausted: exhaustedCapable } =
+    selectNonExhaustedAgents(project.owner_id, liveCapable);
+  if (refreshQuota && exhaustedCapable.length > 0) {
+    checkProductionQuotas(project.owner_id, exhaustedCapable);
+  }
+  if (!eligibleCapable.length) {
+    throw new StudioError(409, "agent_quota_exhausted", "Các agent khả dụng đã hết hạn mức.");
+  }
+  const jobCount = count;
+  const assignedMuses = reserveMuseRoundRobinTx.immediate(
+    project.id,
+    project.owner_id,
+    kind,
+    eligibleCapable,
+    jobCount,
+  );
+  if (!assignedMuses) {
+    throw new StudioError(404, "project_not_found");
+  }
+  return assignedMuses;
+}
+
+function refreshGenerationQuota(ownerId: string, assignedMuses: MuseRow[]): void {
+  const unique = [...new Map(assignedMuses.map((m) => [m.recipient.toLowerCase(), m])).values()];
+  checkProductionQuotas(ownerId, unique);
+}
+
 async function handleProjectGenerate(
   req: Request,
   res: Response,
@@ -4205,6 +4373,10 @@ async function handleProjectGenerate(
   const auth = getOwnerAuth(req);
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
+  if (project.orchestrator === "desk") {
+    res.status(409).json({ error: "desk_controls_production" });
+    return;
+  }
   if (cinemaManagerInfo(project.id)?.status === "running") {
     res.status(409).json({ error: "Stop LLM production before manual generation" }); return;
   }
@@ -4315,77 +4487,16 @@ async function handleProjectGenerate(
     }
   }
 
-  const managerInfo = cinemaManagerInfo(project.id);
-  const controller = managerInfo?.controller_recipient;
-  const secondaryController = managerInfo?.secondary_controller_recipient;
-  const configuredRecipients = [...new Set(parseMuseRecipients(project.muse_recipients_json)
-    .map(recipient => recipient.toLowerCase()))]
-    .filter(recipient =>
-      recipient !== controller?.toLowerCase() &&
-      recipient !== secondaryController?.toLowerCase()
-    );
-  const resolvedMuses = await Promise.all(
-    configuredRecipients.map((rec) => resolveMuseModel(auth.userId, rec)),
-  );
-  const capable = resolvedMuses.filter((muse): muse is MuseRow => {
-    if (!muse) return false;
-    return kind === "image" ? muse.cap_image === true : muse.cap_video === true;
-  });
-
-  if (capable.length === 0) {
-    res.status(400).json({
-      error: "no_capable_muse",
-      message: `No configured Muse in this project supports ${kind} generation`,
-    });
-    return;
-  }
-
-  if (count > capable.length) {
-    res.status(400).json({
-      error: "invalid_count",
-      message: `count exceeds the ${capable.length} configured ${kind} workers`,
-    });
-    return;
-  }
-
-  const liveCapable = capable.filter((muse) => isMuseLive(muse));
-  if (liveCapable.length === 0) {
-    res.status(503).json({
-      error: "no_live_muse",
-      message: `No Live Muse available for ${kind} generation (${capable.length} capable Muse(s) are standby or offline)`,
-    });
-    return;
-  }
-
-  const { eligible: eligibleCapable, exhausted: exhaustedCapable } =
-    selectNonExhaustedAgents(auth.userId, liveCapable);
-  if (exhaustedCapable.length > 0) {
-    checkProductionQuotas(auth.userId, exhaustedCapable);
-  }
-  if (!eligibleCapable.length) {
-    res.status(409).json({
-      error: "agent_quota_exhausted",
-      message: "Các agent khả dụng đã hết hạn mức.",
-    });
+  let assignedMuses: MuseRow[];
+  try {
+    assignedMuses = assignGenerationMuses(project, kind, count, true);
+  } catch (error) {
+    if (!(error instanceof StudioError)) throw error;
+    res.status(error.status).json({ error: error.code, message: error.message });
     return;
   }
   const jobCount = count;
-  const assignedMuses = reserveMuseRoundRobinTx.immediate(
-    project.id,
-    auth.userId,
-    kind,
-    eligibleCapable,
-    jobCount,
-  );
-  if (!assignedMuses) {
-    res.status(404).json({ error: "project_not_found" });
-    return;
-  }
-  // Background quota telemetry refresh for assigned Muses; never blocks user dispatch.
-  const uniqueAssignedMuses = [
-    ...new Map(assignedMuses.map((m) => [m.recipient.toLowerCase(), m])).values(),
-  ];
-  checkProductionQuotas(auth.userId, uniqueAssignedMuses);
+  refreshGenerationQuota(auth.userId, assignedMuses);
 
   const jobsMeta: GenerationJobMeta[] = assignedMuses.map((m, idx) => ({
     index: idx,
@@ -4408,6 +4519,7 @@ async function handleProjectGenerate(
       kind,
       expectedCount: jobCount,
       jobsMeta,
+      sceneId: studioSceneIdAt(parseJsonObject(project.state_json), target.scene_index) ?? undefined,
       now: new Date().toISOString(),
     });
     abortJobControllers(priorIds);
@@ -4543,58 +4655,17 @@ async function handleProjectGenerate(
   }
 
   if (target && detachedJobId && detachedController) {
-    try {
-      const results: GenerateJobResult[] = new Array(assignedMuses.length);
-      const jobPromises = assignedMuses.map((targetMuse, jobIndex) =>
-        startJob(targetMuse, jobIndex, detachedController.signal)
-          .catch((err: unknown) => toGenerateErrorResult(jobIndex, targetMuse, err))
-          .then((result) => {
-            results[jobIndex] = result;
-            const mergeMeta = mergeGenerationResultTx.immediate(
-              detachedJobId,
-              project.id,
-              auth.userId,
-              target,
-              result,
-            );
-            if (mergeMeta) {
-              relayEvents.emitToolProjectUpdated(project.id, {
-                state_revision: mergeMeta.state_revision,
-                updated_at: mergeMeta.updated_at,
-              });
-            }
-          }),
-      );
-
-      await Promise.all(jobPromises);
-      captureSnapshot();
-      const finalizeMeta = finalizeGenerationJobTx.immediate(
-        detachedJobId,
-        project.id,
-        auth.userId,
-        target,
-        results,
-      );
-      if (finalizeMeta) {
-        relayEvents.emitToolProjectUpdated(project.id, {
-          state_revision: finalizeMeta.state_revision,
-          updated_at: finalizeMeta.updated_at,
-        });
-      }
-      if (!res.writableEnded && !res.destroyed) {
-        res.json({
-          job_id: detachedJobId,
-          results,
-          ...(finalizeMeta
-            ? {
-                updated_at: finalizeMeta.updated_at,
-                state_revision: finalizeMeta.state_revision,
-              }
-            : {}),
-        });
-      }
-    } finally {
-      activeJobControllers.delete(detachedJobId);
+    const { results, finalize } = await runDetachedGeneration({
+      ownerId: auth.userId,
+      projectId: project.id,
+      target,
+      jobId: detachedJobId,
+      assignedMuses,
+      startJob: (agent, index) => startJob(agent, index, detachedController.signal),
+      snapshotConversationId: companion.conversation_id,
+    });
+    if (!res.writableEnded && !res.destroyed) {
+      res.json({ job_id: detachedJobId, results, ...finalize });
     }
     return;
   }
@@ -4613,6 +4684,440 @@ async function handleProjectGenerate(
   });
 
   res.json({ results });
+}
+
+function getStudioProjectRow(projectId: string, ownerId: string): ToolProjectDbRow {
+  const row = selectProjectByIdOwnerStmt.get(projectId, ownerId) as ToolProjectDbRow | undefined;
+  if (!row || row.tool_id !== "cinemaflow") throw new StudioError(404, "project_not_found");
+  return row;
+}
+
+export function getStudioProject(projectId: string, ownerId: string): ToolProjectRecord {
+  return rowToProjectRecord(getStudioProjectRow(projectId, ownerId));
+}
+
+function studioSceneIdAt(state: Record<string, unknown>, index: number): string | null {
+  const scene: unknown = Array.isArray(state.scenes) ? state.scenes[index] : null;
+  const storyboard = isRecord(state.storyboard) ? state.storyboard : null;
+  const plan: unknown = isRecord(scene) && isRecord(scene.plan)
+    ? scene.plan
+    : Array.isArray(storyboard?.scenes) ? storyboard.scenes[index] : null;
+  return isRecord(plan) ? nonEmptyString(plan.id) ?? null : null;
+}
+
+function findStudioScene(state: Record<string, unknown>, sceneId: string): number {
+  return Array.isArray(state.scenes)
+    ? state.scenes.findIndex((_scene, index) => studioSceneIdAt(state, index) === sceneId)
+    : -1;
+}
+
+export function parseStudioOrchestrator(value: unknown, fallback: StudioOrchestrator): StudioOrchestrator {
+  if (value === undefined) return fallback;
+  if (value === "desk" || value === "cinema_manager") return value;
+  throw new StudioError(400, "invalid_orchestrator");
+}
+
+const outstandingStudioRelayWork = db.prepare(
+  `SELECT 1
+   FROM relay_tool_generation_jobs j
+   JOIN json_each(j.jobs_meta_json) item
+   JOIN relay_messages m ON m.id = json_extract(item.value, '$.message_id') AND m.owner_id = j.owner_id
+   WHERE j.project_id = @projectId AND j.owner_id = @ownerId
+     AND (@jobId IS NULL OR j.id = @jobId)
+     AND (@sceneId IS NULL OR (j.scene_id = @sceneId AND j.node_type = @nodeType))
+     AND m.status IN ('pending', 'processing') AND m.expires_at_unix > unixepoch()
+   LIMIT 1`,
+);
+
+function studioRelayWorkPending(
+  projectId: string,
+  ownerId: string,
+  filter: { jobId?: string; sceneId?: string; nodeType?: GenerationNodeType } = {},
+): boolean {
+  return Boolean(outstandingStudioRelayWork.get({
+    projectId, ownerId, jobId: filter.jobId ?? null, sceneId: filter.sceneId ?? null, nodeType: filter.nodeType ?? null,
+  }));
+}
+
+const activeStudioImageRequests = new Map<string, number>();
+
+function ensureStudioProductionIdle(projectId: string, ownerId: string): void {
+  if (
+    cinemaManagerHoldsProduction(projectId) ||
+    activeStudioImageRequests.has(projectId) ||
+    selectRunningGenJobIdsByProjectStmt.get(projectId, ownerId) ||
+    studioRelayWorkPending(projectId, ownerId)
+  ) {
+    throw new StudioError(409, "production_busy");
+  }
+}
+
+export const patchDeskStudioProject = db.transaction(
+  (projectId: string, ownerId: string, raw: unknown): ToolProjectRecord => {
+    if (!isRecord(raw)) throw new StudioError(400, "invalid_body");
+    const current = getStudioProjectRow(projectId, ownerId);
+    const orchestrator = parseStudioOrchestrator(raw.orchestrator, current.orchestrator);
+    const name = raw.name === undefined ? current.name : nonEmptyString(raw.name);
+    if (!name || name.length > 80) throw new StudioError(400, "invalid_name");
+    const description = raw.description === undefined ? current.description : raw.description;
+    if (typeof description !== "string" || description.length > 500) {
+      throw new StudioError(400, "invalid_description");
+    }
+    let agentId = current.openai_agent_id;
+    if (raw.openai_agent_id !== undefined) {
+      const check = validateOpenAIAgentForOwner(raw.openai_agent_id, ownerId);
+      if (!check.ok) throw new StudioError(check.status, check.error);
+      agentId = check.agentId;
+    }
+    let recipients = current.muse_recipients_json;
+    if (raw.muse_recipients !== undefined) {
+      ensureStudioProductionIdle(projectId, ownerId);
+      const check = validateMuseRecipientsForOwner(raw.muse_recipients, ownerId);
+      if (!check.ok) throw new StudioError(check.status, check.error);
+      const manager = cinemaManagerInfo(projectId);
+      const controllers = new Set([manager?.controller_recipient, manager?.secondary_controller_recipient]);
+      recipients = JSON.stringify(check.recipients.filter((recipient) => !controllers.has(recipient)));
+    }
+    if (orchestrator !== current.orchestrator || agentId !== current.openai_agent_id) {
+      ensureStudioProductionIdle(projectId, ownerId);
+    }
+    updateProjectTx.immediate({
+      projectId,
+      ownerId,
+      name: raw.name === undefined ? undefined : name,
+      description: description.trim(),
+      openaiAgentId: agentId,
+      museRecipientsJson: recipients,
+      orchestrator,
+      now: new Date().toISOString(),
+    });
+    return getStudioProject(projectId, ownerId);
+  },
+);
+
+const deskScenePlan = (raw: unknown, index: number, total: number): CinemaFlowScenePlan => {
+  if (!isRecord(raw) || typeof raw.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(raw.id)) {
+    throw new StudioError(400, "invalid_scene_id");
+  }
+  const readText = (key: string): string => {
+    if (raw[key] === undefined) return "";
+    const value = raw[key];
+    if (typeof value !== "string" || value.length > MAX_PROMPT_CHARS) {
+      throw new StudioError(400, "invalid_scene_text");
+    }
+    return value.trim();
+  };
+  const duration = raw.durationSeconds ?? 8;
+  if (typeof duration !== "number" || !Number.isInteger(duration) || duration < 4 || duration > 10) {
+    throw new StudioError(400, "invalid_duration_seconds");
+  }
+  const role = readText("role");
+  return {
+    id: raw.id,
+    nameVi: readText("nameVi") || `Cảnh ${index + 1}`,
+    role: SCENE_ROLES.has(role) ? role as CinemaFlowScenePlan["role"] : index === 0 ? "hook" : index === total - 1 ? "reward" : "body",
+    durationSeconds: duration,
+    editorialTrimNotes: readText("editorialTrimNotes"),
+    startPrompt: readText("startPrompt"),
+    endPrompt: readText("endPrompt"),
+    videoPrompt: readText("videoPrompt"),
+    scaleAnchorDesc: readText("scaleAnchorDesc"),
+    stateChange: readText("stateChange"),
+  };
+};
+
+export const saveDeskStudioStoryboard = db.transaction(
+  (projectId: string, ownerId: string, raw: unknown): ToolProjectRecord => {
+    if (!isRecord(raw) || !Array.isArray(raw.scenes) || raw.scenes.length < 1 || raw.scenes.length > MAX_SCENE_COUNT) {
+      throw new StudioError(400, "invalid_scenes");
+    }
+    if (typeof raw.expected_revision !== "number" || !Number.isSafeInteger(raw.expected_revision) || raw.expected_revision < 0) {
+      throw new StudioError(400, "invalid_expected_revision");
+    }
+    if (raw.topic !== undefined && (typeof raw.topic !== "string" || raw.topic.length > MAX_PROMPT_CHARS)) {
+      throw new StudioError(400, "invalid_topic");
+    }
+    const project = getStudioProjectRow(projectId, ownerId);
+    if (project.state_revision !== raw.expected_revision) throw new StudioError(409, "revision_conflict");
+    ensureStudioProductionIdle(projectId, ownerId);
+    const count = raw.scenes.length;
+    const plans = raw.scenes.map((value, index) => deskScenePlan(value, index, count));
+    if (new Set(plans.map((plan) => plan.id)).size !== count) throw new StudioError(400, "duplicate_scene_id");
+
+    const previous = parseJsonObject(project.state_json);
+    const previousStoryboard = isRecord(previous.storyboard) ? previous.storyboard : {};
+    const previousScenes = Array.isArray(previous.scenes) ? previous.scenes : [];
+    const topologyChanged = previousScenes.length !== count ||
+      plans.some((plan, index) => studioSceneIdAt(previous, index) !== plan.id);
+    const scenes = plans.map((plan) => {
+      const existing: unknown = previousScenes[findStudioScene(previous, plan.id)];
+      const current = isRecord(existing) ? existing : {};
+      return {
+        ...current,
+        plan,
+        startFrame: { ...(isRecord(current.startFrame) ? current.startFrame : {}), prompt: plan.startPrompt },
+        endFrame: { ...(isRecord(current.endFrame) ? current.endFrame : {}), prompt: plan.endPrompt },
+        video: { ...(isRecord(current.video) ? current.video : {}), customVideoPrompt: plan.videoPrompt },
+      };
+    });
+    const topic = typeof raw.topic === "string" ? raw.topic.trim() : extractSummaryFromState(previous).topic;
+    const state = {
+      ...previous,
+      topic,
+      topicInput: topic,
+      sceneCount: count,
+      scenes,
+      ...(topologyChanged ? { imageEdges: [], videoEdges: [], nodePositions: {} } : {}),
+      storyboard: {
+        ...previousStoryboard,
+        topic,
+        category: nonEmptyString(previousStoryboard.category) ?? "creative",
+        totalDurationSeconds: plans.reduce((seconds, plan) => seconds + plan.durationSeconds, 0),
+        scenes: plans,
+        ...(topologyChanged ? { imageEdges: [] } : {}),
+      },
+    };
+    updateProjectStateStmt.run(JSON.stringify(state), project.state_revision + 1, new Date().toISOString(), projectId, ownerId);
+    db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
+      .run(project.state_revision + 1, projectId, ownerId);
+    resetCinemaManagerProgress(projectId);
+    return getStudioProject(projectId, ownerId);
+  },
+);
+
+function parseStringArray(raw: string): string[] {
+  const result: unknown = JSON.parse(raw);
+  return Array.isArray(result) ? result.filter((value): value is string => typeof value === "string") : [];
+}
+
+function listStudioJobRows(projectId: string, ownerId: string): ToolGenerationJobDbRow[] {
+  return db.prepare(
+    "SELECT * FROM relay_tool_generation_jobs WHERE project_id = ? AND owner_id = ? ORDER BY created_at DESC, id DESC",
+  ).all(projectId, ownerId) as ToolGenerationJobDbRow[];
+}
+
+function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unknown>) {
+  const retryableCodes = [
+    "server_restarted", "generation_worker_failed", "muse_job_insert_failed",
+    "job_timeout_300s", "client_disconnected", "agent_quota_unavailable", "agent_unavailable",
+  ];
+  const publicCodes = [...retryableCodes, "asset_not_found", "safety_check_failed", "out_of_scope", "muse_job_failed"];
+  const code = row.error && publicCodes.includes(row.error) ? row.error : "generation_failed";
+  const retryable = row.status === "failed" && retryableCodes.includes(code)
+    && !studioRelayWorkPending(row.project_id, row.owner_id, { jobId: row.id });
+  return {
+    id: row.id,
+    project_id: row.project_id,
+    scene_id: row.scene_id ?? studioSceneIdAt(state, row.scene_index),
+    kind: row.kind,
+    node_type: row.node_type,
+    status: row.status === "done" ? "succeeded" : row.status,
+    result_asset_ids: parseStringArray(row.result_asset_ids_json),
+    error: row.status === "failed" ? { code, retryable } : null,
+    cancellation_requested: Boolean(row.cancel_requested_at),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+export function listDeskStudioJobs(projectId: string, ownerId: string) {
+  const state = getStudioProject(projectId, ownerId).state;
+  return listStudioJobRows(projectId, ownerId).map((row) => deskStudioJobDto(row, state));
+}
+
+function getStudioJobRow(projectId: string, ownerId: string, jobId: string): ToolGenerationJobDbRow | undefined {
+  return selectGenJobByIdStmt.get(jobId, projectId, ownerId) as ToolGenerationJobDbRow | undefined;
+}
+
+function cancelStudioJob(projectId: string, ownerId: string, jobId: string): ToolGenerationJobDbRow | undefined {
+  const existing = getStudioJobRow(projectId, ownerId, jobId);
+  if (!existing) return undefined;
+  if (existing.status !== "running" && existing.status !== "queued") return existing;
+  updateGenJobCancelledByIdStmt.run(new Date().toISOString(), jobId, projectId, ownerId);
+  stopPendingAgentsForGenerationJobs(projectId, ownerId, [existing]);
+  abortJobControllers([jobId]);
+  relayEvents.emitToolProjectUpdated(projectId);
+  return getStudioJobRow(projectId, ownerId, jobId);
+}
+
+export function getDeskStudioJob(projectId: string, ownerId: string, jobId: string, cancel = false) {
+  const state = getStudioProject(projectId, ownerId).state;
+  if (!UUID_RE.test(jobId)) throw new StudioError(400, "invalid_job_id");
+  const row = cancel ? cancelStudioJob(projectId, ownerId, jobId) : getStudioJobRow(projectId, ownerId, jobId);
+  if (!row) throw new StudioError(404, "job_not_found");
+  return deskStudioJobDto(row, state);
+}
+
+export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: unknown) {
+  if (!isRecord(raw)) throw new StudioError(400, "invalid_body");
+  const project = getStudioProjectRow(projectId, ownerId);
+  if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
+  if (project.status === "done") throw new StudioError(409, "project_done");
+  if (cinemaManagerHoldsProduction(projectId)) throw new StudioError(409, "production_busy");
+  if (deskStudioDraining || isSubmitFrozen()) throw new StudioError(503, "submit_frozen");
+  const state = parseJsonObject(project.state_json);
+  const sceneId = nonEmptyString(raw.scene_id);
+  const sceneIndex = sceneId ? findStudioScene(state, sceneId) : -1;
+  const scene: unknown = Array.isArray(state.scenes) && sceneIndex >= 0 ? state.scenes[sceneIndex] : null;
+  if (!sceneId || !isRecord(scene) || !isRecord(scene.plan)) throw new StudioError(404, "scene_not_found");
+
+  const kind = raw.kind;
+  if (kind !== "image" && kind !== "video") throw new StudioError(400, "invalid_kind");
+  const nodeType = raw.node_type ?? (kind === "video" ? "video" : "start");
+  if (kind === "video" ? nodeType !== "video" : (nodeType !== "start" && nodeType !== "end")) {
+    throw new StudioError(400, "invalid_node_type");
+  }
+  const target: GenerationTarget = { scene_index: sceneIndex, node_type: nodeType as GenerationNodeType };
+  if (
+    selectRunningGenJobsForTargetStmt.get(projectId, ownerId, sceneIndex, nodeType) ||
+    studioRelayWorkPending(projectId, ownerId, { sceneId, nodeType: target.node_type })
+  ) {
+    throw new StudioError(409, "scene_job_active");
+  }
+  const node = nodeType === "start" ? scene.startFrame : nodeType === "end" ? scene.endFrame : scene.video;
+  const planPrompt = nodeType === "start" ? scene.plan.startPrompt : nodeType === "end" ? scene.plan.endPrompt : scene.plan.videoPrompt;
+  const nodePrompt = isRecord(node) ? nonEmptyString(nodeType === "video" ? node.customVideoPrompt : node.prompt) : undefined;
+  const prompt = nodePrompt ?? nonEmptyString(planPrompt);
+  if (!prompt || prompt.length > MAX_PROMPT_CHARS) throw new StudioError(400, "invalid_prompt");
+  const aspectRatio = raw.aspect_ratio ?? "9:16";
+  if (typeof aspectRatio !== "string" || !SUPPORTED_ASPECT_RATIOS.has(aspectRatio)) throw new StudioError(400, "invalid_aspect_ratio");
+  const count = raw.count ?? 1;
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 1) throw new StudioError(400, "invalid_count");
+  const durationSeconds = typeof scene.plan.durationSeconds === "number" && Number.isInteger(scene.plan.durationSeconds)
+    ? Math.max(4, Math.min(10, scene.plan.durationSeconds))
+    : 8;
+  const assetIds = raw.reference_asset_ids ?? [];
+  if (!Array.isArray(assetIds) || assetIds.length > (kind === "image" ? 4 : 6)) {
+    throw new StudioError(400, "invalid_reference_asset_ids");
+  }
+  for (const id of new Set<unknown>(assetIds)) {
+    if (typeof id !== "string" || !UUID_RE.test(id)) throw new StudioError(400, "invalid_asset_id");
+    const path = resolveDeskAssetPath(projectId, ownerId, id);
+    if (!path) throw new StudioError(404, "asset_not_found");
+  }
+  const assigned = assignGenerationMuses(project, kind, count, false);
+  const jobsMeta = assigned.map((agent, index): GenerationJobMeta => ({
+    index, recipient: agent.recipient, muse_name: agent.name,
+  }));
+  const jobId = randomUUID();
+  const companion = ensureCinemaManagerConversation(projectId, ownerId, false);
+  startDetachedGenerationJobTx.immediate({
+    projectId, ownerId, jobId, sceneId, target, kind,
+    expectedCount: count, jobsMeta, queued: true, now: new Date().toISOString(),
+  });
+  const spec: DeskLaunch = {
+    prompt, aspectRatio, durationSeconds,
+    referenceAssetIds: [...new Set<string>(assetIds)],
+    conversationId: companion.conversation_id,
+  };
+  db.prepare("UPDATE relay_tool_generation_jobs SET desk_launch_json = ? WHERE id = ?")
+    .run(JSON.stringify(spec), jobId);
+  return { jobId, launch: () => scheduleDeskStudioJob(jobId) };
+}
+
+interface DeskLaunch {
+  prompt: string;
+  aspectRatio: string;
+  durationSeconds: number;
+  referenceAssetIds: string[];
+  conversationId: string;
+}
+
+let deskStudioDraining = false;
+relayEvents.onRelayShutdown(() => {
+  deskStudioDraining = true;
+});
+
+function scheduleDeskStudioJob(jobId: string): void {
+  setImmediate(() => {
+    if (deskStudioDraining || activeJobControllers.has(jobId)) return;
+    const row = db.prepare(
+      "SELECT * FROM relay_tool_generation_jobs WHERE id = ? AND status IN ('queued', 'running') AND desk_launch_json IS NOT NULL",
+    ).get(jobId) as ToolGenerationJobDbRow | undefined;
+    if (!row?.desk_launch_json) return;
+
+    const projectId = row.project_id;
+    const ownerId = row.owner_id;
+    const spec = JSON.parse(row.desk_launch_json) as DeskLaunch;
+    const existingResults = new Map(parseResultsJson(row.results_json).map((result) => [result.index, result]));
+    const agents = parseJobsMetaJson(row.jobs_meta_json);
+    const assigned = agents.map((agent) => ({
+      recipient: agent.recipient,
+      name: agent.muse_name,
+    } as MuseRow));
+    const target: GenerationTarget = { scene_index: row.scene_index, node_type: row.node_type as GenerationNodeType };
+    const kind = row.kind === "video" ? "video" : "image";
+    const refPaths = spec.referenceAssetIds.map((id) => resolveDeskAssetPath(projectId, ownerId, id));
+    const controller = new AbortController();
+    activeJobControllers.set(jobId, controller);
+    db.prepare("UPDATE relay_tool_generation_jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'")
+      .run(new Date().toISOString(), jobId);
+    relayEvents.emitToolProjectUpdated(projectId);
+
+    const startJob = async (agent: MuseRow, index: number): Promise<GenerateJobResult> => {
+      const completed = existingResults.get(index);
+      if (completed) return completed;
+      const messageId = agents[index]?.message_id;
+      const live = resolveMuseModelSync(ownerId, agent.recipient);
+      if (!messageId && (!live || refPaths.some((path) => !path))) {
+        return toGenerateErrorResult(index, agent, new Error(!live ? "agent_unavailable" : "asset_not_found"));
+      }
+      return runSingleMuseGenerationJob({
+        ownerId, projectId, targetLabel: formatManualTargetLabel(target, kind),
+        conversationId: spec.conversationId, jobIndex: index, jobCount: row.expected_count,
+        kind, prompt: spec.prompt, aspectRatio: spec.aspectRatio, durationSeconds: spec.durationSeconds,
+        refPaths: refPaths.filter((path): path is string => Boolean(path)),
+        targetMuse: live ?? agent, detachedJobId: jobId, signal: controller.signal, resumeMessageId: messageId,
+      });
+    };
+    void runDetachedGeneration({
+      ownerId, projectId, target, jobId, assignedMuses: assigned, startJob,
+      snapshotConversationId: spec.conversationId,
+      completedIndices: new Set(existingResults.keys()),
+    }).catch(() => {
+      finalizeGenJobRowStmt.run("failed", "[]", "generation_worker_failed", new Date().toISOString(), jobId, projectId, ownerId);
+      relayEvents.emitToolProjectUpdated(projectId);
+    });
+  });
+}
+
+/** A server restart resumes linked messages and dispatches only slots without a relay message. */
+export function startDeskStudioJobs(): void {
+  const rows = db.prepare(
+    "SELECT id FROM relay_tool_generation_jobs WHERE status IN ('queued', 'running') AND desk_launch_json IS NOT NULL",
+  ).all() as Array<{ id: string }>;
+  for (const row of rows) scheduleDeskStudioJob(row.id);
+}
+
+async function runDetachedGeneration(opts: {
+  ownerId: string;
+  projectId: string;
+  target: GenerationTarget;
+  jobId: string;
+  assignedMuses: MuseRow[];
+  startJob: (agent: MuseRow, index: number) => Promise<GenerateJobResult>;
+  snapshotConversationId: string;
+  completedIndices?: ReadonlySet<number>;
+}) {
+  const { ownerId, projectId, target, jobId } = opts;
+  try {
+    const results = await Promise.all(opts.assignedMuses.map(async (agent, index) => {
+      const result = await opts.startJob(agent, index).catch((error: unknown) => toGenerateErrorResult(index, agent, error));
+      const merge = opts.completedIndices?.has(index) ? null : mergeGenerationResultTx.immediate(jobId, projectId, ownerId, target, result);
+      if (merge) relayEvents.emitToolProjectUpdated(projectId, merge);
+      return result;
+    }));
+    try {
+      captureProductionConversation(opts.snapshotConversationId, ownerId);
+    } catch {
+      // Best-effort verbose snapshot capture.
+    }
+    const finalize = finalizeGenerationJobTx.immediate(jobId, projectId, ownerId, target, results);
+    if (finalize) relayEvents.emitToolProjectUpdated(projectId, finalize);
+    return { results, finalize };
+  } finally {
+    activeJobControllers.delete(jobId);
+  }
 }
 
 interface ImageAgentDbRow {
@@ -4859,6 +5364,23 @@ async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<
   const auth = getOwnerAuth(req);
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
+  if (project.orchestrator === "desk") {
+    res.status(409).json({ error: "desk_controls_production" });
+    return;
+  }
+  activeStudioImageRequests.set(project.id, (activeStudioImageRequests.get(project.id) ?? 0) + 1);
+  try {
+    await generateWebLlmNodeImage(req, res, project, auth.userId);
+  } finally {
+    const remaining = (activeStudioImageRequests.get(project.id) ?? 1) - 1;
+    if (remaining > 0) activeStudioImageRequests.set(project.id, remaining);
+    else activeStudioImageRequests.delete(project.id);
+  }
+}
+
+async function generateWebLlmNodeImage(
+  req: Request, res: Response, project: ToolProjectDbRow, ownerId: string,
+): Promise<void> {
 
   if (!isRecord(req.body)) {
     res.status(400).json({ error: "invalid_body" });
@@ -4884,7 +5406,7 @@ async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<
   }
 
   const agentRes = resolveImageAgentForNode(
-    auth.userId,
+    ownerId,
     req.body.agent_id,
     state.imageAgentId,
   );
@@ -4920,7 +5442,7 @@ async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<
       if (refs.length >= config.max_input_images) break;
       const validPath = validateResourcePath(rawRefPath);
       if (!validPath) continue;
-      const fileRec = getGatewayFileForOwner(validPath, auth.userId);
+      const fileRec = getGatewayFileForOwner(validPath, ownerId);
       if (!fileRec || !fileRec.size_bytes || fileRec.size_bytes > config.max_input_bytes) {
         continue;
       }
@@ -5011,7 +5533,7 @@ async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<
     }
 
     const saved = saveGatewayFile({
-      ownerId: auth.userId,
+      ownerId: ownerId,
       uploaderKind: "api",
       threadId: null,
       filename: `llm-${target.nodeKey}-${randomUUID().slice(0, 8)}.${validated.raster.extension}`,
@@ -5029,7 +5551,7 @@ async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<
 
     const commitRes = appendLlmCandidateTx.immediate(
       project.id,
-      auth.userId,
+      ownerId,
       target,
       candidate,
     );

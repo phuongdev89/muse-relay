@@ -127,6 +127,7 @@ export function Office3DView({
   );
   const tasks = snapshot?.tasks ?? [];
   const projects = snapshot?.projects ?? [];
+  const guests = snapshot?.guests ?? projects;
   const recentApprovals = snapshot?.recentApprovals ?? [];
   const briefingActive = Boolean(room?.briefing_active);
   let configOwnerName = "";
@@ -197,7 +198,7 @@ export function Office3DView({
   if (presentingCount > 0) statParts.push(t("office3d.stat.presenting", { count: presentingCount }));
   statParts.push(t("office3d.stat.idle", { count: idleCount }));
   statParts.push(t("office3d.stat.sleeping", { count: sleepingCount }));
-  if (projects.length > 0) statParts.push(t("office3d.stat.guests", { count: projects.length }));
+  if (guests.length > 0) statParts.push(t("office3d.stat.guests", { count: guests.length }));
 
   return (
     <div className="office3d-root" style={{position: "relative"}}>
@@ -206,7 +207,7 @@ export function Office3DView({
         <div className="office3d-topbar-left">
           <h2 className="office3d-title">{t("office3d.title")}</h2>
           <span className="office3d-stats">
-            {snapshot && staffMembers.length === 0 && projects.length === 0
+            {snapshot && staffMembers.length === 0 && guests.length === 0
               ? t("office3d.emptyFleet")
               : statParts.join(" · ")}
           </span>
@@ -259,6 +260,7 @@ export function Office3DView({
             briefingActive={briefingActive}
             approvedDocsCount={snapshot?.approvedDocsCount ?? 0}
             projects={projects}
+            guests={guests}
             recentApprovals={recentApprovals}
             usageReports={usageReports}
             selectedMemberId={selectedMemberId}

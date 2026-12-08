@@ -581,6 +581,13 @@ export async function fetchOpenAIAgentById(
   agentId: string,
   ownerId: string,
 ): Promise<{ row: OpenAIAgentRow | null; status: number; error?: string }> {
+  return fetchOpenAIAgentByIdSync(agentId, ownerId);
+}
+
+export function fetchOpenAIAgentByIdSync(
+  agentId: string,
+  ownerId: string,
+): { row: OpenAIAgentRow | null; status: number; error?: string } {
   const row = db
     .prepare(
       "SELECT name, base_url, model, api_key, wire_api, system_prompt FROM relay_agents_openai WHERE LOWER(id) = ? AND owner_id = ? AND modality = 'chat' AND archived_at IS NULL LIMIT 1",

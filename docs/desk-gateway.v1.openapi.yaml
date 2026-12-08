@@ -1,0 +1,1365 @@
+openapi: 3.1.0
+info:
+  title: Muse Relay Desk Gateway
+  version: 1.0.0
+  description: API quản trị project Studio dùng bởi Desk.
+servers:
+- url: /api/desk/v1
+security:
+- DeskCredential: []
+paths:
+  /capabilities:
+    get:
+      operationId: getCapabilities
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Capabilities'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+  /projects:
+    post:
+      operationId: createProject
+      responses:
+        '201':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectResponse'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '409':
+          $ref: '#/components/responses/409'
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateProject'}
+  /projects/{project_id}:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      operationId: getProject
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectResponse'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+    patch:
+      operationId: patchProject
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectResponse'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PatchProject'}
+  /projects/{project_id}/storyboard:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    put:
+      operationId: putStoryboard
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectResponse'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+      description: Gửi revision hiện tại. Sau 409, đọc lại project và hòa giải thay đổi trước khi gửi lại.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PutStoryboard'}
+  /projects/{project_id}/jobs:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      operationId: createJob
+      responses:
+        '202':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JobAccepted'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+        '503':
+          description: Hàng đợi tạm dừng hoặc agent thích hợp đang ngoại tuyến
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+      description: Lưu job bền vững trước khi trả 202. Poll theo job_id. Prompt và thời lượng lấy từ cảnh trong Studio.
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateJob'}
+    get:
+      operationId: listJobs
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs:
+                    type: array
+                    items: {$ref: '#/components/schemas/Job'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+  /projects/{project_id}/jobs/{job_id}:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: job_id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      operationId: getJob
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JobResponse'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+      description: Sau khi Relay khởi động lại, poll cùng ID. Relay tiếp tục job đang chờ hoặc đang chạy từ dữ liệu đã
+        lưu.
+  /projects/{project_id}/jobs/{job_id}/cancel:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: job_id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      operationId: cancelJob
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JobResponse'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+  /projects/{project_id}/assets:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      operationId: uploadAsset
+      responses:
+        '201':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Asset'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+        '413':
+          description: Tệp vượt giới hạn kích thước
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+      description: Gửi byte tệp trực tiếp. Giới hạn 100 MiB.
+      parameters:
+      - name: X-File-Name
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          description: Tên tệp mã hóa phần trăm theo UTF-8.
+      - name: X-Mime-Type
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: X-Scene-Id
+        in: header
+        required: false
+        schema:
+          type: string
+      - name: X-Asset-Kind
+        in: header
+        required: false
+        schema:
+          type: string
+          enum:
+          - reference
+          - export
+          default: reference
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+    get:
+      operationId: listAssets
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: '#/components/schemas/Asset'}
+                required:
+                - items
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+  /projects/{project_id}/assets/{asset_id}:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: asset_id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      operationId: downloadAsset
+      responses:
+        '200':
+          description: Thành công
+          content:
+            '*/*':
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+        '206':
+          description: Phạm vi byte được yêu cầu
+          content:
+            '*/*':
+              schema:
+                type: string
+                format: binary
+        '416':
+          description: Phạm vi byte ngoài kích thước tệp
+      parameters:
+      - name: Range
+        in: header
+        required: false
+        schema:
+          type: string
+  /projects/{project_id}/groups:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      operationId: createGroup
+      responses:
+        '201':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Group'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GroupCreate'}
+    get:
+      operationId: listGroups
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: '#/components/schemas/Group'}
+                required:
+                - items
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+  /projects/{project_id}/groups/{group_id}:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: group_id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      operationId: getGroup
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Group'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+    patch:
+      operationId: patchGroup
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Group'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+      description: Trả 409 manager_group_locked nếu Cinema Manager quản lý group.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GroupPatch'}
+  /projects/{project_id}/groups/{group_id}/messages:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: group_id
+      in: path
+      required: true
+      schema:
+        type: string
+    get:
+      operationId: listMessages
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessagePage'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+      description: Để đọc trang trước, gửi cả before và before_id từ next_cursor.
+      parameters:
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 50
+      - name: before
+        in: query
+        schema:
+          type: string
+          format: date-time
+      - name: before_id
+        in: query
+        schema:
+          type: string
+          format: uuid
+    post:
+      operationId: sendMessage
+      responses:
+        '201':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MessageAccepted'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+      description: Tin không có mention được thêm vào lịch sử mà không tạo lượt chạy.
+      parameters:
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SendMessage'}
+  /api/desk/credentials:
+    post:
+      operationId: createCredential
+      responses:
+        '201':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IssuedCredential'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateCredential'}
+      security:
+      - OwnerSession: []
+    get:
+      operationId: listCredentials
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  credentials:
+                    type: array
+                    items: {$ref: '#/components/schemas/Credential'}
+                required:
+                - credentials
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+      security:
+      - OwnerSession: []
+    servers:
+    - url: /
+  /api/desk/credentials/{credential_id}/projects/{project_id}:
+    parameters:
+    - name: credential_id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    put:
+      operationId: grantProject
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectGrant'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateGrant'}
+      security:
+      - OwnerSession: []
+    servers:
+    - url: /
+  /api/desk/credentials/{credential_id}:
+    parameters:
+    - name: credential_id
+      in: path
+      required: true
+      schema:
+        type: string
+    delete:
+      operationId: deleteCredential
+      responses:
+        '200':
+          description: Đã xóa credential
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {const: true}
+                required: [ok]
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+      security:
+      - OwnerSession: []
+    servers:
+    - url: /
+  /api/desk/credentials/{credential_id}/revoke:
+    parameters:
+    - name: credential_id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      operationId: revokeCredential
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                required:
+                - ok
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+      security:
+      - OwnerSession: []
+    servers:
+    - url: /
+components:
+  securitySchemes:
+    DeskCredential:
+      type: http
+      scheme: bearer
+    OwnerSession:
+      type: http
+      scheme: bearer
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: ^[\x21-\x2b\x2d-\x7e]+$
+      description: Giữ nguyên khóa và payload khi gửi lại cùng một thao tác.
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+        message:
+          type: string
+      required:
+      - error
+    Orchestrator:
+      type: string
+      enum:
+      - desk
+      - cinema_manager
+    Project:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        tool_id:
+          type: string
+          enum:
+          - cinemaflow
+        name:
+          type: string
+        description:
+          type: string
+        openai_agent_id:
+          type: string
+        state_revision:
+          type: integer
+          minimum: 0
+        orchestrator: {$ref: '#/components/schemas/Orchestrator'}
+        state: {$ref: '#/components/schemas/ProjectState'}
+        status:
+          type: string
+          enum:
+          - active
+          - done
+        muse_recipients:
+          type: array
+          items:
+            type: string
+            format: uuid
+        manager:
+          type: object
+          additionalProperties: true
+        rr_cursors:
+          type: object
+          properties:
+            image:
+              type: integer
+              minimum: 0
+            video:
+              type: integer
+              minimum: 0
+            chat:
+              type: integer
+              minimum: 0
+          required:
+          - image
+          - video
+          - chat
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - tool_id
+      - name
+      - description
+      - openai_agent_id
+      - orchestrator
+      - muse_recipients
+      - state
+      - state_revision
+      - status
+      - rr_cursors
+      - created_at
+      - updated_at
+    ProjectState:
+      type: object
+      properties:
+        storyboard: {$ref: '#/components/schemas/Storyboard'}
+        scenes:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+    Storyboard:
+      type: object
+      properties:
+        topic:
+          type: string
+        category:
+          type: string
+        totalDurationSeconds:
+          type: integer
+          minimum: 4
+        scenes:
+          type: array
+          items: {$ref: '#/components/schemas/Scene'}
+      required:
+      - topic
+      - category
+      - totalDurationSeconds
+      - scenes
+    CreateProject:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        description:
+          type:
+          - string
+          - 'null'
+          maxLength: 500
+        orchestrator: {$ref: '#/components/schemas/Orchestrator'}
+        openai_agent_id:
+          type: string
+          format: uuid
+        muse_recipients:
+          type: array
+          items:
+            type: string
+            format: uuid
+      required:
+      - name
+    ProjectResponse:
+      type: object
+      properties:
+        project: {$ref: '#/components/schemas/Project'}
+      required:
+      - project
+    PatchProject:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        description:
+          type: string
+          maxLength: 500
+        orchestrator: {$ref: '#/components/schemas/Orchestrator'}
+        openai_agent_id:
+          type: string
+          format: uuid
+        muse_recipients:
+          type: array
+          items:
+            type: string
+            format: uuid
+    Scene:
+      type: object
+      properties:
+        id:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$
+        nameVi:
+          type: string
+          maxLength: 4000
+        role:
+          type: string
+          enum:
+          - hook
+          - setup
+          - body
+          - reward
+        durationSeconds:
+          type: integer
+          minimum: 4
+          maximum: 10
+          default: 8
+        editorialTrimNotes:
+          type: string
+          maxLength: 4000
+        startPrompt:
+          type: string
+          maxLength: 4000
+        endPrompt:
+          type: string
+          maxLength: 4000
+        videoPrompt:
+          type: string
+          maxLength: 4000
+        scaleAnchorDesc:
+          type: string
+          maxLength: 4000
+        stateChange:
+          type: string
+          maxLength: 4000
+      required:
+      - id
+    PutStoryboard:
+      type: object
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+        scenes:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items: {$ref: '#/components/schemas/Scene'}
+        topic:
+          type: string
+          maxLength: 4000
+      required:
+      - expected_revision
+      - scenes
+    CreateJob:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum:
+          - image
+          - video
+        scene_id:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$
+        node_type:
+          type: string
+          enum:
+          - start
+          - end
+          - video
+        reference_asset_ids:
+          type: array
+          maxItems: 6
+          items:
+            type: string
+            format: uuid
+          description: Tối đa 4 với image và 6 với video.
+        aspect_ratio:
+          type: string
+          enum:
+          - '9:16'
+          - '16:9'
+          - '1:1'
+          - '4:5'
+          - '3:4'
+          default: '9:16'
+        count:
+          type: integer
+          minimum: 1
+          default: 1
+      required:
+      - kind
+      - scene_id
+    JobAccepted:
+      type: object
+      properties:
+        job_id:
+          type: string
+          format: uuid
+      required:
+      - job_id
+    Job:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        scene_id:
+          type:
+          - string
+          - 'null'
+        kind:
+          type: string
+          enum:
+          - image
+          - video
+        node_type:
+          type: string
+          enum:
+          - start
+          - end
+          - video
+        status:
+          type: string
+          enum:
+          - queued
+          - running
+          - succeeded
+          - failed
+          - cancelled
+        cancellation_requested:
+          type: boolean
+        result_asset_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        error:
+          oneOf:
+          - type: object
+            properties:
+              code:
+                type: string
+              retryable:
+                type: boolean
+            required:
+            - code
+            - retryable
+          - type: 'null'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - project_id
+      - scene_id
+      - kind
+      - node_type
+      - status
+      - cancellation_requested
+      - result_asset_ids
+      - error
+      - created_at
+      - updated_at
+    JobResponse:
+      type: object
+      properties:
+        job: {$ref: '#/components/schemas/Job'}
+      required:
+      - job
+    Asset:
+      type: object
+      properties:
+        id:
+          type: string
+        filename:
+          type: string
+        mime_type:
+          type: string
+        scene_id:
+          type:
+          - string
+          - 'null'
+        kind:
+          type: string
+          enum:
+          - reference
+          - output
+          - export
+        created_at:
+          type: string
+          format: date-time
+        size_bytes:
+          type: integer
+          minimum: 0
+        sha256:
+          type:
+          - string
+          - 'null'
+      required:
+      - id
+      - scene_id
+      - kind
+      - filename
+      - mime_type
+      - size_bytes
+      - sha256
+      - created_at
+    GroupMember:
+      type: object
+      properties:
+        muse_recipient:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+      required:
+      - muse_recipient
+      - name
+    GroupCreate:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        members:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items: {$ref: '#/components/schemas/GroupMember'}
+        rules:
+          type:
+          - string
+          - 'null'
+          maxLength: 12000
+      required:
+      - name
+      - members
+    GroupPatch:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        members:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items: {$ref: '#/components/schemas/GroupMember'}
+        rules:
+          type:
+          - string
+          - 'null'
+          maxLength: 12000
+    Group:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        members:
+          type: array
+          items: {$ref: '#/components/schemas/GroupMember'}
+        rules:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - name
+      - members
+      - rules
+      - created_at
+    SendMessage:
+      type: object
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        reference_asset_ids:
+          type: array
+          maxItems: 4
+          items:
+            type: string
+            format: uuid
+      required:
+      - text
+    Message:
+      type: object
+      properties:
+        id:
+          type: string
+        text:
+          type: string
+        from_kind:
+          type: string
+        from_name:
+          type: string
+        turn:
+          type: integer
+          minimum: 0
+        batch_id:
+          type:
+          - string
+          - 'null'
+        created_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+      required:
+      - id
+      - text
+      - from_kind
+      - from_name
+      - turn
+      - batch_id
+      - created_at
+      - status
+    MessageAccepted:
+      type: object
+      properties:
+        group_id:
+          type: string
+        message_ids:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          enum:
+          - recorded
+          - pending
+          - done
+        expires_at:
+          type: string
+          format: date-time
+      required:
+      - group_id
+      - message_ids
+      - status
+    MessagePage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Message'}
+        has_more:
+          type: boolean
+        next_cursor:
+          oneOf:
+          - type: object
+            properties:
+              before:
+                type: string
+                format: date-time
+              before_id:
+                type: string
+          - type: 'null'
+      required:
+      - items
+      - has_more
+      - next_cursor
+    Credential:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        can_create_projects:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        token:
+          type: [string, 'null']
+          description: Khóa dùng để kết nối Desk. Credential cũ chỉ lưu mã băm có giá trị null.
+        revoked_at:
+          type:
+          - string
+          - 'null'
+      required:
+      - id
+      - name
+      - can_create_projects
+      - created_at
+      - revoked_at
+      - token
+    CreateCredential:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        can_create_projects:
+          type: boolean
+      required:
+      - name
+    IssuedCredential:
+      allOf:
+      - $ref: '#/components/schemas/Credential'
+      - type: object
+        properties:
+          token:
+            type: string
+        required:
+        - token
+    UpdateGrant:
+      type: object
+      properties:
+        scope:
+          type: string
+          enum:
+          - read
+          - write
+      required:
+      - scope
+    ProjectGrant:
+      type: object
+      properties:
+        project_id:
+          type: string
+        scope:
+          type: string
+          enum:
+          - read
+          - write
+      required:
+      - project_id
+      - scope
+    Capabilities:
+      type: object
+      properties:
+        can_create_projects:
+          type: boolean
+        projects:
+          type: array
+          items: {$ref: '#/components/schemas/ProjectGrant'}
+        media:
+          type: array
+          items:
+            type: string
+            enum:
+            - image
+            - video
+      required:
+      - can_create_projects
+      - projects
+      - media
+  responses:
+    '401':
+      description: Credential thiếu, không hợp lệ hoặc đã thu hồi
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    '403':
+      description: Credential thiếu quyền thao tác
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    '400':
+      description: Dữ liệu yêu cầu không hợp lệ
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    '409':
+      description: Xung đột khóa idempotency, revision hoặc quyền điều phối
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    '404':
+      description: Tài nguyên không tồn tại hoặc ngoài project được cấp
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}

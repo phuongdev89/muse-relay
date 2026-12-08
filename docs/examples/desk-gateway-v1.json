@@ -1,0 +1,298 @@
+{
+  "base_path": "/api/desk/v1",
+  "project": {
+    "create_request": {
+      "name": "Clip nghiệm thu Desk",
+      "orchestrator": "desk",
+      "muse_recipients": [
+        "86e587fd-0b96-4b4e-98d7-d88c10eeb41e"
+      ]
+    },
+    "create_response": {
+      "project": {
+        "id": "6e48bb7a-6756-4d65-861c-879b74904f4c",
+        "name": "Clip nghiệm thu Desk",
+        "orchestrator": "desk",
+        "state_revision": 0,
+        "state": {},
+        "tool_id": "cinemaflow",
+        "description": "",
+        "openai_agent_id": "",
+        "muse_recipients": [
+          "86e587fd-0b96-4b4e-98d7-d88c10eeb41e"
+        ],
+        "rr_cursors": {
+          "image": 0,
+          "video": 0,
+          "chat": 0
+        },
+        "status": "active",
+        "created_at": "2026-12-08T08:59:00.000Z",
+        "updated_at": "2026-12-08T08:59:00.000Z"
+      }
+    },
+    "storyboard_request": {
+      "expected_revision": 0,
+      "topic": "Vật thể hoạt hình trên bàn",
+      "scenes": [
+        {
+          "id": "scene-01",
+          "nameVi": "Mở cảnh",
+          "role": "hook",
+          "durationSeconds": 8,
+          "startPrompt": "Khối gỗ đặt giữa bàn.",
+          "endPrompt": "Khối gỗ dừng sát mép bàn.",
+          "videoPrompt": "Khối gỗ trượt về mép bàn rồi dừng lại."
+        }
+      ]
+    },
+    "create_request_headers": {
+      "Idempotency-Key": "fixture-project-01"
+    },
+    "storyboard_response": {
+      "project": {
+        "id": "6e48bb7a-6756-4d65-861c-879b74904f4c",
+        "name": "Clip nghiệm thu Desk",
+        "orchestrator": "desk",
+        "state_revision": 1,
+        "state": {
+          "topic": "Vật thể hoạt hình trên bàn",
+          "topicInput": "Vật thể hoạt hình trên bàn",
+          "sceneCount": 1,
+          "scenes": [
+            {
+              "plan": {
+                "id": "scene-01",
+                "nameVi": "Mở cảnh",
+                "role": "hook",
+                "durationSeconds": 8,
+                "startPrompt": "Khối gỗ đặt giữa bàn.",
+                "endPrompt": "Khối gỗ dừng sát mép bàn.",
+                "videoPrompt": "Khối gỗ trượt về mép bàn rồi dừng lại.",
+                "editorialTrimNotes": "",
+                "scaleAnchorDesc": "",
+                "stateChange": ""
+              },
+              "startFrame": {
+                "prompt": "Khối gỗ đặt giữa bàn."
+              },
+              "endFrame": {
+                "prompt": "Khối gỗ dừng sát mép bàn."
+              },
+              "video": {
+                "customVideoPrompt": "Khối gỗ trượt về mép bàn rồi dừng lại."
+              }
+            }
+          ],
+          "imageEdges": [],
+          "videoEdges": [],
+          "nodePositions": {},
+          "storyboard": {
+            "topic": "Vật thể hoạt hình trên bàn",
+            "category": "creative",
+            "totalDurationSeconds": 8,
+            "scenes": [
+              {
+                "id": "scene-01",
+                "nameVi": "Mở cảnh",
+                "role": "hook",
+                "durationSeconds": 8,
+                "startPrompt": "Khối gỗ đặt giữa bàn.",
+                "endPrompt": "Khối gỗ dừng sát mép bàn.",
+                "videoPrompt": "Khối gỗ trượt về mép bàn rồi dừng lại.",
+                "editorialTrimNotes": "",
+                "scaleAnchorDesc": "",
+                "stateChange": ""
+              }
+            ],
+            "imageEdges": []
+          }
+        },
+        "tool_id": "cinemaflow",
+        "description": "",
+        "openai_agent_id": "",
+        "muse_recipients": [
+          "86e587fd-0b96-4b4e-98d7-d88c10eeb41e"
+        ],
+        "rr_cursors": {
+          "image": 0,
+          "video": 0,
+          "chat": 0
+        },
+        "status": "active",
+        "created_at": "2026-12-08T08:59:00.000Z",
+        "updated_at": "2026-12-08T08:59:30.000Z"
+      }
+    }
+  },
+  "create_job": {
+    "request": {
+      "scene_id": "scene-01",
+      "kind": "video",
+      "node_type": "video",
+      "reference_asset_ids": []
+    },
+    "response": {
+      "job_id": "05172a17-1fe9-465a-bc4d-26adda30a98f"
+    },
+    "request_headers": {
+      "Idempotency-Key": "fixture-job-01"
+    }
+  },
+  "jobs": {
+    "queued": {
+      "job": {
+        "id": "05172a17-1fe9-465a-bc4d-26adda30a98f",
+        "project_id": "6e48bb7a-6756-4d65-861c-879b74904f4c",
+        "scene_id": "scene-01",
+        "kind": "video",
+        "node_type": "video",
+        "cancellation_requested": false,
+        "result_asset_ids": [],
+        "error": null,
+        "created_at": "2026-12-08T09:00:00.000Z",
+        "status": "queued",
+        "updated_at": "2026-12-08T09:00:00.000Z"
+      }
+    },
+    "running": {
+      "job": {
+        "id": "05172a17-1fe9-465a-bc4d-26adda30a98f",
+        "project_id": "6e48bb7a-6756-4d65-861c-879b74904f4c",
+        "scene_id": "scene-01",
+        "kind": "video",
+        "node_type": "video",
+        "cancellation_requested": false,
+        "result_asset_ids": [],
+        "error": null,
+        "created_at": "2026-12-08T09:00:00.000Z",
+        "status": "running",
+        "updated_at": "2026-12-08T09:00:01.000Z"
+      }
+    },
+    "succeeded": {
+      "job": {
+        "id": "05172a17-1fe9-465a-bc4d-26adda30a98f",
+        "project_id": "6e48bb7a-6756-4d65-861c-879b74904f4c",
+        "scene_id": "scene-01",
+        "kind": "video",
+        "node_type": "video",
+        "cancellation_requested": false,
+        "result_asset_ids": [
+          "bd422d1d-951d-489f-bde9-75e7bc560c1e"
+        ],
+        "error": null,
+        "created_at": "2026-12-08T09:00:00.000Z",
+        "status": "succeeded",
+        "updated_at": "2026-12-08T09:00:02.000Z"
+      }
+    },
+    "failed": {
+      "job": {
+        "id": "05172a17-1fe9-465a-bc4d-26adda30a98f",
+        "project_id": "6e48bb7a-6756-4d65-861c-879b74904f4c",
+        "scene_id": "scene-01",
+        "kind": "video",
+        "node_type": "video",
+        "cancellation_requested": false,
+        "result_asset_ids": [],
+        "error": {
+          "code": "job_timeout_300s",
+          "retryable": true
+        },
+        "created_at": "2026-12-08T09:00:00.000Z",
+        "status": "failed",
+        "updated_at": "2026-12-08T09:00:03.000Z"
+      }
+    },
+    "cancelled": {
+      "job": {
+        "id": "05172a17-1fe9-465a-bc4d-26adda30a98f",
+        "project_id": "6e48bb7a-6756-4d65-861c-879b74904f4c",
+        "scene_id": "scene-01",
+        "kind": "video",
+        "node_type": "video",
+        "cancellation_requested": true,
+        "result_asset_ids": [],
+        "error": null,
+        "created_at": "2026-12-08T09:00:00.000Z",
+        "status": "cancelled",
+        "updated_at": "2026-12-08T09:00:04.000Z"
+      }
+    }
+  },
+  "export": {
+    "request_headers": {
+      "Content-Type": "application/octet-stream",
+      "Idempotency-Key": "fixture-export-01",
+      "X-File-Name": "final.mp4",
+      "X-Mime-Type": "video/mp4",
+      "X-Asset-Kind": "export"
+    },
+    "response": {
+      "id": "bf240cec-e2d4-4ebc-82f4-2e5b146aaec3",
+      "scene_id": null,
+      "kind": "export",
+      "filename": "final.mp4",
+      "mime_type": "video/mp4",
+      "size_bytes": 2400,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "created_at": "2026-12-08T09:00:08.000Z"
+    }
+  },
+  "capabilities": {
+    "can_create_projects": true,
+    "projects": [
+      {
+        "project_id": "6e48bb7a-6756-4d65-861c-879b74904f4c",
+        "scope": "write"
+      }
+    ],
+    "media": [
+      "image",
+      "video"
+    ]
+  },
+  "generated_asset": {
+    "id": "bd422d1d-951d-489f-bde9-75e7bc560c1e",
+    "scene_id": "scene-01",
+    "kind": "output",
+    "filename": "scene-01.mp4",
+    "mime_type": "video/mp4",
+    "size_bytes": 1200,
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "created_at": "2026-12-08T09:00:02.000Z"
+  },
+  "group_message": {
+    "request_headers": {
+      "Idempotency-Key": "fixture-group-post-01"
+    },
+    "request": {
+      "text": "Đã duyệt cảnh mở."
+    },
+    "response": {
+      "group_id": "a73cde46-43ef-4a7b-950e-d8137fa5d0d6",
+      "message_ids": [
+        "f695b80c-8782-4656-b568-2f394291c6f1"
+      ],
+      "status": "done",
+      "expires_at": "2026-12-08T09:30:09.000Z"
+    },
+    "history_response": {
+      "items": [
+        {
+          "id": "f695b80c-8782-4656-b568-2f394291c6f1",
+          "from_kind": "owner",
+          "from_name": "Owner",
+          "turn": 0,
+          "batch_id": "f695b80c-8782-4656-b568-2f394291c6f1",
+          "created_at": "2026-12-08T09:00:09.000Z",
+          "text": "Đã duyệt cảnh mở.",
+          "status": "done"
+        }
+      ],
+      "has_more": false,
+      "next_cursor": null
+    }
+  }
+}

@@ -42,6 +42,7 @@ import type {
   ThreadItem,
   ToolGenerationJob,
   ToolProject,
+  ToolProjectDeskOperator,
   ToolProjectStatus,
 } from "../types";
 import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./resources";
@@ -1896,7 +1897,10 @@ export async function claimPendingOpenAIMessage(id: string): Promise<boolean> {
 
 // ---- v1 gateway: API keys & usage analytics (server /api/*, owner JWT) ------
 
+export type ApiKeyKind = "openai" | "desk";
+
 export interface ApiKeyRow {
+  kind?: ApiKeyKind;
   id: string;
   name: string;
   prefix: string;
@@ -1908,10 +1912,11 @@ export interface ApiKeyRow {
 }
 
 export interface CreatedApiKey {
+  kind?: ApiKeyKind;
   id: string;
   name: string;
   prefix: string;
-  /** Full secret — returned once at creation, never again. */
+  /** Full secret returned by the credential creation endpoint. */
   key: string;
   created_at: string;
   expires_at: string | null;
@@ -2027,6 +2032,44 @@ export async function fetchApiKeys(): Promise<{ keys: ApiKeyRow[]; error: string
   return { keys, error: null };
 }
 
+export async function fetchManagedApiKeys(): Promise<{ keys: ApiKeyRow[]; error: string | null }> {
+  const [openai, desk] = await Promise.all([
+    fetchApiKeys(),
+    gatewayRequest("/api/desk/credentials"),
+  ]);
+  const error = openai.error ?? desk.error;
+  if (error) return { keys: [], error };
+  const rows = desk.payload?.credentials;
+  if (!Array.isArray(rows)) return { keys: [], error: tNow("api.invalidJson") };
+  const desktopKeys = rows.flatMap((item: unknown) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    const { token, ...metadata } = item as Record<string, unknown>;
+    const row = apiKeyFromRow({ ...metadata, prefix: "sk-desk-", key: token });
+    return row ? [{ ...row, kind: "desk" as const }] : [];
+  });
+  return { keys: [...openai.keys, ...desktopKeys], error: null };
+}
+
+export async function createDesktopApiKey(
+  name: string,
+  canCreateProjects: boolean,
+): Promise<{ key: CreatedApiKey | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest("/api/desk/credentials", {
+    method: "POST",
+    body: JSON.stringify({ name, can_create_projects: canCreateProjects }),
+  });
+  if (error) return { key: null, error };
+  if (typeof payload?.id !== "string" || typeof payload.name !== "string" ||
+      typeof payload.token !== "string" || typeof payload.created_at !== "string") {
+    return { key: null, error: tNow("api.invalidJson") };
+  }
+  return {
+    key: { kind: "desk", id: payload.id, name: payload.name, key: payload.token,
+      prefix: "sk-desk-", created_at: payload.created_at, expires_at: null },
+    error: null,
+  };
+}
+
 export async function createApiKey(
   name: string,
   expiresAt?: string,
@@ -2063,8 +2106,10 @@ export async function createApiKey(
 
 export async function revokeApiKey(
   id: string,
+  kind: ApiKeyKind = "openai",
 ): Promise<{ ok: boolean; error: string | null }> {
-  const { payload, error } = await gatewayRequest(`/api/keys/${encodeURIComponent(id)}/revoke`, {
+  const endpoint = kind === "desk" ? "/api/desk/credentials" : "/api/keys";
+  const { payload, error } = await gatewayRequest(`${endpoint}/${encodeURIComponent(id)}/revoke`, {
     method: "POST",
   });
   if (error) return { ok: false, error };
@@ -2073,8 +2118,10 @@ export async function revokeApiKey(
 
 export async function deleteApiKey(
   id: string,
+  kind: ApiKeyKind = "openai",
 ): Promise<{ ok: boolean; error: string | null }> {
-  const { payload, error } = await gatewayRequest(`/api/keys/${encodeURIComponent(id)}`, {
+  const endpoint = kind === "desk" ? "/api/desk/credentials" : "/api/keys";
+  const { payload, error } = await gatewayRequest(`${endpoint}/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
   if (error) return { ok: false, error };
@@ -2370,6 +2417,20 @@ function parseToolProjectManager(raw: unknown): ToolProject["manager"] | undefin
   };
 }
 
+function parseToolProjectDeskOperator(raw: unknown): ToolProjectDeskOperator | null | undefined {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  const readNullableStr = (val: unknown): string | null =>
+    typeof val === "string" && val.trim() ? val.trim() : null;
+  return {
+    credential_id: readNullableStr(o.credential_id),
+    credential_name: readNullableStr(o.credential_name),
+    agent_name: readNullableStr(o.agent_name),
+    model: readNullableStr(o.model),
+  };
+}
+
 function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -2384,12 +2445,21 @@ function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | 
       ? r.active_jobs
       : undefined;
   const manager = parseToolProjectManager(r.manager);
+  const orchestrator =
+    r.orchestrator === "desk"
+      ? "desk"
+      : r.orchestrator === "cinema_manager"
+        ? "cinema_manager"
+        : undefined;
+  const deskOperator = parseToolProjectDeskOperator(r.desk_operator);
   return {
     id: r.id,
     tool_id: typeof r.tool_id === "string" ? r.tool_id : "cinemaflow",
     name: r.name,
     description: typeof r.description === "string" ? r.description : "",
     openai_agent_id: typeof r.openai_agent_id === "string" ? r.openai_agent_id : "",
+    ...(orchestrator ? { orchestrator } : {}),
+    ...(deskOperator !== undefined ? { desk_operator: deskOperator } : {}),
     ...(manager ? { manager } : {}),
     muse_recipients: museRecipients,
     status: r.status === "done" ? "done" : "active",
@@ -3397,11 +3467,13 @@ export async function generateToolMediaStream(
 export async function fetchToolProjectJobs(
   projectId: string,
   ids?: string[],
+  includeHistory = false,
 ): Promise<{ jobs: ToolGenerationJob[]; project: ToolProject | null; error: string | null }> {
-  const query =
-    ids && ids.length > 0 ? `?ids=${encodeURIComponent(ids.join(","))}` : "";
+  const query = new URLSearchParams();
+  if (ids?.length) query.set("ids", ids.join(","));
+  if (includeHistory) query.set("include_history", "1");
   const { payload, error } = await gatewayRequest(
-    `/api/tools/projects/${encodeURIComponent(projectId)}/jobs${query}`,
+    `/api/tools/projects/${encodeURIComponent(projectId)}/jobs?${query}`,
   );
   if (error) return { jobs: [], project: null, error };
   const jobs = parseToolGenerationJobs(
@@ -3411,6 +3483,71 @@ export async function fetchToolProjectJobs(
     ? parseToolProject(payload.project, payload?.active_jobs)
     : null;
   return { jobs, project, error: null };
+}
+
+export interface StudioAsset {
+  id: string;
+  filename: string;
+  scene_id: string | null;
+  kind: "reference" | "output" | "export";
+}
+
+export interface StudioGroup {
+  id: string;
+  name: string;
+  rules: string | null;
+  members: Array<{ muse_recipient: string; name: string }>;
+}
+
+export interface StudioGroupPost {
+  id: string;
+  batch_id: string;
+  from_name: string;
+  from_kind: string;
+  text: string;
+  status: string;
+}
+
+function studioResourcesUrl(projectId: string): string {
+  return `/api/tools/projects/${encodeURIComponent(projectId)}`;
+}
+
+export async function listStudioProjectResources(projectId: string, signal?: AbortSignal) {
+  const url = studioResourcesUrl(projectId);
+  const [assets, groups] = await Promise.all([
+    gatewayRequest(`${url}/assets`, { signal }),
+    gatewayRequest(`${url}/groups`, { signal }),
+  ]);
+  return {
+    assets: Array.isArray(assets.payload?.items) ? assets.payload.items as StudioAsset[] : [],
+    groups: Array.isArray(groups.payload?.items) ? groups.payload.items as StudioGroup[] : [],
+    error: assets.error || groups.error,
+  };
+}
+
+export async function listStudioGroupPosts(projectId: string, groupId: string, signal?: AbortSignal) {
+  const { payload, error } = await gatewayRequest(
+    `${studioResourcesUrl(projectId)}/groups/${encodeURIComponent(groupId)}/messages`,
+    { signal },
+  );
+  return {
+    items: Array.isArray(payload?.items) ? payload.items as StudioGroupPost[] : [],
+    error,
+  };
+}
+
+export async function downloadStudioProjectAsset(projectId: string, asset: StudioAsset): Promise<void> {
+  const res = await fetch(`${studioResourcesUrl(projectId)}/assets/${encodeURIComponent(asset.id)}`, {
+    credentials: "same-origin",
+    headers: buildAuthHeaders(),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const url = URL.createObjectURL(await res.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = asset.filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export async function cancelToolProjectJob(

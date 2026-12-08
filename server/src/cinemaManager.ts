@@ -462,10 +462,36 @@ function getAssetSelectedFilePath(asset: Obj | undefined): string {
   return typeof fp === "string" ? fp.trim() : "";
 }
 
-function isNodeSelected(scene: Obj | undefined, node: SceneNodeType): boolean {
+function isIngredientsTool(tool: Obj | null | undefined): boolean {
+  return tool?.tool_id === "ingredients";
+}
+
+function getIngredientImagePaths(scene: Obj | undefined): string[] {
+  const startFrame = scene?.startFrame;
+  if (!startFrame || typeof startFrame !== "object") return [];
+  const out: string[] = [];
+  if (Array.isArray(startFrame.selectedImages)) {
+    for (const item of startFrame.selectedImages) {
+      const fp = item && typeof item === "object" && typeof (item as Obj).file_path === "string"
+        ? (item as Obj).file_path.trim()
+        : "";
+      if (fp && !out.includes(fp)) out.push(fp);
+    }
+  }
+  if (out.length === 0) {
+    const single = getSelectedFilePath(scene, "startFrame");
+    if (single) out.push(single);
+  }
+  return out;
+}
+
+function isNodeSelected(scene: Obj | undefined, node: SceneNodeType, isIngredients = false): boolean {
   if (!scene) return false;
   if (node === "video") {
     return typeof scene.video?.file_path === "string" && scene.video.file_path.trim().length > 0;
+  }
+  if (isIngredients && node === "startFrame" && getIngredientImagePaths(scene).length > 0) {
+    return true;
   }
   const selected = scene[node]?.selected;
   return Boolean(
@@ -474,12 +500,12 @@ function isNodeSelected(scene: Obj | undefined, node: SceneNodeType): boolean {
   );
 }
 
-function isJobTargetSelected(state: Obj, job: ActiveJob): boolean {
+function isJobTargetSelected(state: Obj, job: ActiveJob, isIngredients = false): boolean {
   if (job.node === "asset") {
     const idx = job.assetIndex ?? -1;
     return isAssetSelected(Array.isArray(state.assets) ? state.assets[idx] : undefined);
   }
-  return isNodeSelected(state.scenes?.[job.scene], job.node);
+  return isNodeSelected(state.scenes?.[job.scene], job.node, isIngredients);
 }
 
 function cancelJobWaiter(jobId: string): void {
@@ -1686,6 +1712,7 @@ function applyTargetWinner(
   target: { targetType: "asset"; assetIndex: number } | { targetType: "scene"; scene: number; node: SceneNodeType },
   winner: NodeCandidate,
   candidates: NodeCandidate[],
+  isIngredients = false,
 ): boolean {
   const mediaRefs = candidates.map(toMediaRef);
   if (target.targetType === "asset") {
@@ -1710,9 +1737,19 @@ function applyTargetWinner(
       error: null,
     };
   } else {
+    const winnerRef = toMediaRef(winner);
+    const existingImgs = isIngredients && target.node === "startFrame" && Array.isArray(scene.startFrame?.selectedImages)
+      ? scene.startFrame.selectedImages.filter(
+          (item: unknown) =>
+            Boolean(item && typeof item === "object" && typeof (item as Obj).file_path === "string" && (item as Obj).file_path.trim()),
+        )
+      : [];
     scene[target.node] = {
       ...(scene[target.node] ?? {}),
-      selected: toMediaRef(winner),
+      selected: winnerRef,
+      ...(isIngredients && target.node === "startFrame" && existingImgs.length === 0
+        ? { selectedImages: [winnerRef] }
+        : {}),
       candidates: mediaRefs,
       isGenerating: false,
       error: null,
@@ -1996,7 +2033,7 @@ async function processQaJob(
     const state = JSON.parse(tool.state_json) as Obj;
     targetLabel = formatJobTargetLabel(state, job);
 
-    if (isJobTargetSelected(state, job)) {
+    if (isJobTargetSelected(state, job, isIngredientsTool(tool))) {
       db.transaction(() => {
         const freshMgr = cinemaManagerInfo(projectId);
         if (!freshMgr || freshMgr.status !== "running") return;
@@ -2052,9 +2089,9 @@ async function processQaJob(
         scenesSummary: scenesList.map((s: Obj, idx: number) => ({
           id: formatSceneLabel(idx),
           sceneIndex: idx,
-          startSelected: isNodeSelected(s, "startFrame"),
-          endSelected: isNodeSelected(s, "endFrame"),
-          videoSelected: isNodeSelected(s, "video"),
+          startSelected: isNodeSelected(s, "startFrame", isIngredientsTool(tool)),
+          ...(isIngredientsTool(tool) ? {} : { endSelected: isNodeSelected(s, "endFrame") }),
+          videoSelected: isNodeSelected(s, "video", isIngredientsTool(tool)),
         })),
       },
       images,
@@ -2086,10 +2123,11 @@ async function processQaJob(
       const freshMgr = cinemaManagerInfo(projectId);
       if (!freshMgr || freshMgr.status !== "running") return;
       const freshTool = db
-        .prepare("SELECT name, state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
-        .get(projectId, ownerId) as { name?: string; state_json: string } | undefined;
+        .prepare("SELECT name, tool_id, state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+        .get(projectId, ownerId) as { name?: string; tool_id?: string; state_json: string } | undefined;
       if (!freshTool) return;
 
+      const freshIsIngredients = isIngredientsTool(freshTool);
       prevStateJsonForApproval = freshTool.state_json;
       projectNameForApproval = typeof freshTool.name === "string" ? freshTool.name : "";
       const freshState = JSON.parse(freshTool.state_json) as Obj;
@@ -2100,7 +2138,7 @@ async function processQaJob(
 
       const key = jobNodeKey(job);
       const freshTargetLabel = formatJobTargetLabel(freshState, job);
-      const alreadySelected = isJobTargetSelected(freshState, job);
+      const alreadySelected = isJobTargetSelected(freshState, job, freshIsIngredients);
       const nowIso = new Date().toISOString();
 
       db.prepare(
@@ -2162,7 +2200,7 @@ async function processQaJob(
             job.node === "asset"
               ? ({ targetType: "asset", assetIndex: job.assetIndex ?? 0 } as const)
               : ({ targetType: "scene", scene: job.scene, node: job.node } as const);
-          if (applyTargetWinner(freshState, targetSpec, candidate, nextCandidates)) {
+          if (applyTargetWinner(freshState, targetSpec, candidate, nextCandidates, freshIsIngredients)) {
             stateModified = true;
           }
           freshProgress.nodes[key] = { attempts: 0 };
@@ -2301,13 +2339,13 @@ async function processQaJob(
         const freshMgr = cinemaManagerInfo(projectId);
         if (!freshMgr || freshMgr.status !== "running") return;
         const freshTool = db
-          .prepare("SELECT state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+          .prepare("SELECT tool_id, state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
           .get(projectId, ownerId) as Obj | undefined;
         const freshState = freshTool ? (JSON.parse(freshTool.state_json) as Obj) : null;
         const freshProgress = parseProgress(freshMgr.progress_json);
         if (freshProgress.epoch !== expectedEpoch) return;
         delete freshProgress.pendingQa[job.id];
-        if (!freshState || !isJobTargetSelected(freshState, job)) {
+        if (!freshState || !isJobTargetSelected(freshState, job, isIngredientsTool(freshTool))) {
           const key = jobNodeKey(job);
           const prev = freshProgress.nodes[key] ?? { attempts: 0 };
           freshProgress.nodes[key] = {
@@ -2651,6 +2689,7 @@ function getIncomingEdgeRefs(
   state: Obj,
   sceneIndex: number,
   node: "startFrame" | "endFrame",
+  isIngredients = false,
 ): { ready: boolean; sceneRefs: string[]; assetRefs: string[]; refs: string[] } {
   if (!Array.isArray(state.imageEdges) || state.imageEdges.length === 0) {
     return { ready: true, sceneRefs: [], assetRefs: [], refs: [] };
@@ -2675,8 +2714,11 @@ function getIncomingEdgeRefs(
       continue;
     }
 
+    if (isIngredients && src.node === "endFrame") continue;
     if (src.scene >= state.scenes.length) continue;
-    const srcPath = getSelectedFilePath(state.scenes[src.scene], src.node);
+    const srcPath = isIngredients && src.node === "startFrame"
+      ? (getIngredientImagePaths(state.scenes[src.scene])[0] ?? "")
+      : getSelectedFilePath(state.scenes[src.scene], src.node);
     if (!srcPath) {
       return { ready: false, sceneRefs: [], assetRefs: [], refs: [] };
     }
@@ -2691,7 +2733,7 @@ function getIncomingEdgeRefs(
   };
 }
 
-function buildNodeRefs(state: Obj, target: ReadyNode): string[] {
+function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): string[] {
   const charRefs: string[] = Array.isArray(state.characterImages)
     ? state.characterImages
         .map((x: unknown) =>
@@ -2711,13 +2753,16 @@ function buildNodeRefs(state: Obj, target: ReadyNode): string[] {
 
   const scene = state.scenes[target.scene];
   if (target.node === "video") {
+    if (isIngredients) {
+      return getIngredientImagePaths(scene).slice(0, 5);
+    }
     const startPath = getSelectedFilePath(scene, "startFrame");
     const endPath = getSelectedFilePath(scene, "endFrame");
     return Array.from(new Set([startPath, endPath].filter(Boolean)));
   }
 
   const hasExplicitEdges = Array.isArray(state.imageEdges);
-  const incoming = getIncomingEdgeRefs(state, target.scene, target.node);
+  const incoming = getIncomingEdgeRefs(state, target.scene, target.node, isIngredients);
   const directFrameRefs = [...incoming.sceneRefs];
   if (!hasExplicitEdges && target.node === "endFrame") {
     const startPath = getSelectedFilePath(scene, "startFrame");
@@ -2931,7 +2976,7 @@ export function selectNextFreeAgent(opts: {
   return picked.muse;
 }
 
-function collectReadyNodes(state: Obj, progress: ManagerProgress): ReadyNode[] {
+function collectReadyNodes(state: Obj, progress: ManagerProgress, isIngredients = false): ReadyNode[] {
   const assets = Array.isArray(state.assets) ? state.assets : [];
   const unselectedAssets: ReadyNode[] = [];
   let hasFailedUnselectedAsset = false;
@@ -2961,34 +3006,39 @@ function collectReadyNodes(state: Obj, progress: ManagerProgress): ReadyNode[] {
   const ready: ReadyNode[] = [];
   for (let i = 0; i < state.scenes.length; i++) {
     const scene = state.scenes[i];
-    const startSelected = isNodeSelected(scene, "startFrame");
+    const ingredientPaths = isIngredients ? getIngredientImagePaths(scene) : [];
+    const startSelected = isNodeSelected(scene, "startFrame", isIngredients);
     const endSelected = isNodeSelected(scene, "endFrame");
     const videoSelected = isNodeSelected(scene, "video");
-    const hasStartPath = getSelectedFilePath(scene, "startFrame").length > 0;
+    const hasStartPath = isIngredients
+      ? ingredientPaths.length > 0
+      : getSelectedFilePath(scene, "startFrame").length > 0;
     const hasEndPath = getSelectedFilePath(scene, "endFrame").length > 0;
 
     if (
       !startSelected &&
       !progress.nodes[nodeKey(i, "startFrame")]?.failed &&
-      getIncomingEdgeRefs(state, i, "startFrame").ready
+      getIncomingEdgeRefs(state, i, "startFrame", isIngredients).ready
     ) {
       ready.push({ targetType: "scene", scene: i, node: "startFrame", kind: "image" });
     }
-    const endReadyByDeps = hasExplicitEdges
-      ? getIncomingEdgeRefs(state, i, "endFrame").ready
-      : startSelected && hasStartPath;
-    if (
-      !endSelected &&
-      !progress.nodes[nodeKey(i, "endFrame")]?.failed &&
-      endReadyByDeps
-    ) {
-      ready.push({ targetType: "scene", scene: i, node: "endFrame", kind: "image" });
+    if (!isIngredients) {
+      const endReadyByDeps = hasExplicitEdges
+        ? getIncomingEdgeRefs(state, i, "endFrame").ready
+        : startSelected && hasStartPath;
+      if (
+        !endSelected &&
+        !progress.nodes[nodeKey(i, "endFrame")]?.failed &&
+        endReadyByDeps
+      ) {
+        ready.push({ targetType: "scene", scene: i, node: "endFrame", kind: "image" });
+      }
     }
+    const videoInputsReady = isIngredients
+      ? ingredientPaths.length >= 1 && ingredientPaths.length <= 5
+      : startSelected && endSelected && hasStartPath && hasEndPath;
     if (
-      startSelected &&
-      endSelected &&
-      hasStartPath &&
-      hasEndPath &&
+      videoInputsReady &&
       !videoSelected &&
       !progress.nodes[nodeKey(i, "video")]?.failed
     ) {
@@ -3020,10 +3070,11 @@ function dispatchNodeJob(opts: {
   node: ReadyNode;
   chosen: MuseRow;
   busyRecipients: Set<string>;
+  isIngredients?: boolean;
 }): ActiveJob {
-  const { m, state, progress, node, chosen, busyRecipients } = opts;
+  const { m, state, progress, node, chosen, busyRecipients, isIngredients = false } = opts;
   const prompt = buildDispatchPrompt(state, progress, node);
-  const refs = buildNodeRefs(state, node);
+  const refs = buildNodeRefs(state, node, isIngredients);
   for (const ref of refs) {
     if (!getGatewayFileForOwner(ref, m.owner_id)) throw new Error("invalid_reference_file");
   }
@@ -3113,8 +3164,9 @@ function cutoffTimedOutRounds(opts: {
   progress: ManagerProgress;
   nowMs: number;
   roundTimeoutMs: number;
+  isIngredients?: boolean;
 }): void {
-  const { m, state, progress, nowMs, roundTimeoutMs } = opts;
+  const { m, state, progress, nowMs, roundTimeoutMs, isIngredients = false } = opts;
   const nowIso = new Date(nowMs).toISOString();
   const jobsByNode = new Map<string, ActiveJob[]>();
   for (const job of Object.values(progress.jobs)) {
@@ -3127,7 +3179,7 @@ function cutoffTimedOutRounds(opts: {
 
   for (const [key, activeList] of jobsByNode) {
     const first = activeList[0]!;
-    if (isJobTargetSelected(state, first)) continue;
+    if (isJobTargetSelected(state, first, isIngredients)) continue;
     const nodeState = progress.nodes[key];
     if (!nodeState || nodeState.roundStartedAt === undefined) continue;
     const elapsedMs = nowMs - nodeState.roundStartedAt;
@@ -3169,15 +3221,16 @@ function selectWinningCandidate(opts: {
   candidates: NodeCandidate[];
   approved: NodeCandidate[];
   historyEntries?: StudioHistoryEntry[];
+  isIngredients?: boolean;
 }): void {
-  const { m, state, target, targetLabel, key, progress, candidates, approved, historyEntries } = opts;
+  const { m, state, target, targetLabel, key, progress, candidates, approved, historyEntries, isIngredients = false } = opts;
   let winner = approved[0]!;
   for (let i = 1; i < approved.length; i++) {
     if (approved[i]!.score > winner.score) {
       winner = approved[i]!;
     }
   }
-  applyTargetWinner(state, target, winner, candidates);
+  applyTargetWinner(state, target, winner, candidates, isIngredients);
   progress.nodes[key] = { attempts: 0 };
   log(
     m,
@@ -3256,6 +3309,7 @@ function finalizeCompletedRounds(opts: {
   nowMs: number;
   roundTimeoutMs: number;
   historyEntries?: StudioHistoryEntry[];
+  isIngredients?: boolean;
 }): boolean {
   const {
     m,
@@ -3267,6 +3321,7 @@ function finalizeCompletedRounds(opts: {
     nowMs,
     roundTimeoutMs,
     historyEntries,
+    isIngredients = false,
   } = opts;
   let stateUpdated = false;
   const nowIso = new Date(nowMs).toISOString();
@@ -3304,15 +3359,18 @@ function finalizeCompletedRounds(opts: {
     });
   }
 
+  const sceneNodes: readonly SceneNodeType[] = isIngredients
+    ? (["startFrame", "video"] as const)
+    : (["startFrame", "endFrame", "video"] as const);
   for (let sceneIndex = 0; sceneIndex < state.scenes.length; sceneIndex++) {
     const scene = state.scenes[sceneIndex];
-    for (const node of ["startFrame", "endFrame", "video"] as const) {
+    for (const node of sceneNodes) {
       targets.push({
         spec: { targetType: "scene", scene: sceneIndex, node },
         key: nodeKey(sceneIndex, node),
         label: formatSceneNodeLabel(sceneIndex, node),
         kind: node === "video" ? "video" : "image",
-        selected: isNodeSelected(scene, node),
+        selected: isNodeSelected(scene, node, isIngredients),
         defaultPrompt:
           node === "video"
             ? String(scene?.video?.customVideoPrompt || scene?.plan?.videoPrompt || "")
@@ -3378,6 +3436,7 @@ function finalizeCompletedRounds(opts: {
         candidates,
         approved,
         historyEntries,
+        isIngredients,
       });
       stateUpdated = true;
       continue;
@@ -3431,6 +3490,7 @@ function finalizeCompletedRounds(opts: {
           candidates,
           approved,
           historyEntries,
+          isIngredients,
         });
         stateUpdated = true;
       } else {
@@ -3698,6 +3758,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
         .get(m.project_id, m.owner_id) as Obj | undefined;
       if (!tool) return;
 
+      const isIngredients = isIngredientsTool(tool);
       prevStateJsonForApproval = typeof tool.state_json === "string" ? tool.state_json : null;
       if (typeof tool.name === "string") projectNameForApproval = tool.name;
       const state = JSON.parse(tool.state_json) as Obj;
@@ -3720,7 +3781,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
 
       // 2. Recover any pendingQa entries (e.g. after server restart).
       for (const qaJob of Object.values(progress.pendingQa)) {
-        if (isJobTargetSelected(state, qaJob)) {
+        if (isJobTargetSelected(state, qaJob, isIngredients)) {
           delete progress.pendingQa[qaJob.id];
           continue;
         }
@@ -3752,7 +3813,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
           if (image && ["queued", "running", "persisting"].includes(image.status) && nowMs - job.startedAt < jobWaitTimeoutMs) continue;
           delete progress.jobs[job.id];
           if (image?.status === "succeeded") {
-            if (isJobTargetSelected(state, job)) continue;
+            if (isJobTargetSelected(state, job, isIngredients)) continue;
             const paths = (JSON.parse(image.output_json) as Obj[])
               .map((x) => (typeof x.file_path === "string" ? x.file_path.trim() : ""))
               .filter(Boolean);
@@ -3772,7 +3833,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             qaToLaunch.push({job, result: {status: "done", output: JSON.stringify({file_paths: paths}), error: null}});
           } else {
             if (image && ["queued", "running", "persisting"].includes(image.status)) db.prepare("UPDATE relay_image_jobs SET status = 'cancelled', stage = 'cancelled', updated_at = ? WHERE id = ? AND owner_id = ?").run(new Date(nowMs).toISOString(), job.id, freshMgr.owner_id);
-            if (!isJobTargetSelected(state, job)) {
+            if (!isJobTargetSelected(state, job, isIngredients)) {
               const node = progress.nodes[jobNodeKey(job)] ?? {attempts: 0};
               node.failed = true; node.error = image?.error_code || "image_model_job_failed";
               progress.nodes[jobNodeKey(job)] = node;
@@ -3792,7 +3853,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
           delete progress.jobs[job.id];
           cancelJobWaiter(job.id);
 
-          if (isJobTargetSelected(state, job)) {
+          if (isJobTargetSelected(state, job, isIngredients)) {
             continue;
           }
 
@@ -3911,7 +3972,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               },
             });
           }
-          if (!isJobTargetSelected(state, job)) {
+          if (!isJobTargetSelected(state, job, isIngredients)) {
             const key = jobNodeKey(job);
             const prev = progress.nodes[key] ?? { attempts: 0 };
             progress.nodes[key] = {
@@ -3957,6 +4018,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
         progress,
         nowMs,
         roundTimeoutMs,
+        isIngredients,
       });
 
       for (const jobId of Object.keys(progress.jobs)) {
@@ -3985,6 +4047,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
           nowMs,
           roundTimeoutMs,
           historyEntries: historyToAppend,
+          isIngredients,
         })
       ) {
         shouldEmitProjectUpdate = true;
@@ -3996,8 +4059,8 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
       const allAssetsComplete = assetsList.every((a: Obj) => isAssetSelected(a));
       const allScenesComplete = state.scenes.every(
         (s: Obj) =>
-          isNodeSelected(s, "startFrame") &&
-          isNodeSelected(s, "endFrame") &&
+          isNodeSelected(s, "startFrame", isIngredients) &&
+          (isIngredients || isNodeSelected(s, "endFrame")) &&
           isNodeSelected(s, "video"),
       );
       if (allAssetsComplete && allScenesComplete) {
@@ -4036,7 +4099,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
         save(freshMgr, progress);
       } else {
         // 5. Collect ready nodes and check capability & deadlock conditions.
-        const readyNodes = collectReadyNodes(state, progress);
+        const readyNodes = collectReadyNodes(state, progress, isIngredients);
         if (
           readyNodes.length === 0 &&
           Object.keys(progress.jobs).length === 0 &&
@@ -4102,7 +4165,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
           if (decision.useImageAgent) {
             if (countTargetParts(progress, key).activeJobs > 0 || countTargetParts(progress, key).pendingQaCount > 0) continue;
             const prompt = buildDispatchPrompt(state, progress, rn);
-            const refs = buildNodeRefs(state, rn);
+            const refs = buildNodeRefs(state, rn, isIngredients);
             const image = enqueueProductionImage(freshMgr.owner_id, freshMgr.project_id, {
               agent_id: productionPolicy(state).imageAgentId, client_request_id: randomUUID(), prompt,
               reference_file_paths: refs, operation: "auto", options: {},
@@ -4197,6 +4260,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               node: rn,
               chosen,
               busyRecipients,
+              isIngredients,
             });
             jobsToArm.push(dispatched.id);
             dispatchedInRound++;
@@ -4416,6 +4480,27 @@ function parseOptionalManagerUuid(
   return { ok: true, value: trimmed.toLowerCase() };
 }
 
+export function cinemaManagerHoldsProduction(projectId: string): boolean {
+  const manager = cinemaManagerInfo(projectId);
+  if (!manager) return false;
+  if (manager.status === "running" || working.has(projectId)) return true;
+  const progress = parseProgress(manager.progress_json);
+  for (const job of Object.values(progress.jobs)) {
+    if (job.imageModel) {
+      const active = db.prepare(
+        "SELECT 1 FROM relay_image_jobs WHERE id = ? AND owner_id = ? AND status IN ('queued', 'running', 'persisting')",
+      ).get(job.id, manager.owner_id);
+      if (active) return true;
+    } else {
+      const active = db.prepare(
+        "SELECT 1 FROM relay_messages WHERE id = ? AND owner_id = ? AND status IN ('pending', 'processing') AND expires_at_unix > unixepoch()",
+      ).get(job.id, manager.owner_id);
+      if (active) return true;
+    }
+  }
+  return false;
+}
+
 export async function startCinemaManager(
   projectId: string,
   ownerId: string,
@@ -4433,6 +4518,7 @@ export async function startCinemaManager(
     .prepare("SELECT * FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
     .get(projectId, ownerId) as Obj | undefined;
   if (!tool) return { ok: false, status: 404, error: "project_not_found" };
+  if (tool.orchestrator === "desk") return { ok: false, status: 409, error: "desk_controls_production" };
   const m = cinemaManagerInfo(projectId);
   if (!m?.enabled) return { ok: false, status: 400, error: "manager_disabled" };
   if (m.status === "running" || working.has(projectId)) {
@@ -4568,6 +4654,17 @@ export async function startCinemaManager(
   }
   await ensureStudioWorkspace(projectId, ownerId);
   if (!projectExists(projectId)) return { ok: false, status: 404, error: "project_not_found" };
+  const latestTool = db.prepare("SELECT orchestrator, state_revision FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+    .get(projectId, ownerId) as { orchestrator: string; state_revision: number } | undefined;
+  if (!latestTool || latestTool.orchestrator !== "cinema_manager") {
+    return { ok: false, status: 409, error: "desk_controls_production" };
+  }
+  if (latestTool.state_revision !== tool.state_revision) {
+    return { ok: false, status: 409, error: "stale_storyboard" };
+  }
+  if (db.prepare("SELECT 1 FROM relay_tool_generation_jobs WHERE project_id = ? AND owner_id = ? AND status IN ('queued', 'running')").get(projectId, ownerId)) {
+    return { ok: false, status: 409, error: "Wait for manual production to finish" };
+  }
   const latestMgr = cinemaManagerInfo(projectId);
   if (!latestMgr?.enabled || latestMgr.status === "running" || working.has(projectId)) {
     return { ok: false, status: 409, error: "manager_busy" };
@@ -4652,13 +4749,17 @@ export async function startCinemaManager(
     resetTargetProgress(key, isAssetSelected(assets[i]), hasActiveJob);
   }
 
+  const isIngredients = isIngredientsTool(tool);
+  const startSceneNodes: readonly SceneNodeType[] = isIngredients
+    ? (["startFrame", "video"] as const)
+    : (["startFrame", "endFrame", "video"] as const);
   for (let i = 0; i < state.scenes.length; i++) {
-    for (const node of ["startFrame", "endFrame", "video"] as const) {
+    for (const node of startSceneNodes) {
       const key = nodeKey(i, node);
       const hasActiveJob = Object.values(progress.jobs).some(
         (j) => j.scene === i && j.node === node,
       );
-      resetTargetProgress(key, isNodeSelected(state.scenes[i], node), hasActiveJob);
+      resetTargetProgress(key, isNodeSelected(state.scenes[i], node, isIngredients), hasActiveJob);
     }
   }
   log(
@@ -4723,8 +4824,8 @@ export function approveCinemaResource(opts: {
     const manager = cinemaManagerInfo(opts.projectId);
     if (!manager?.enabled || manager.owner_id !== opts.ownerId) return null;
     const project = db.prepare(
-      "SELECT name, state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?",
-    ).get(opts.projectId, opts.ownerId) as { name: string; state_json: string } | undefined;
+      "SELECT name, tool_id, state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?",
+    ).get(opts.projectId, opts.ownerId) as { name: string; tool_id?: string; state_json: string } | undefined;
     if (!project) return null;
 
     let paths = opts.filePath ? [opts.filePath] : [];
@@ -4790,9 +4891,10 @@ export function approveCinemaResource(opts: {
     if (!key) return null;
     const target = parseTargetSpecFromNodeKey(key);
     if (!target) return null;
+    const approveIsIngredients = isIngredientsTool(project);
     const selected = target.targetType === "asset"
       ? isAssetSelected(state.assets?.[target.assetIndex])
-      : isNodeSelected(state.scenes?.[target.scene], target.node);
+      : isNodeSelected(state.scenes?.[target.scene], target.node, approveIsIngredients);
 
     let winner: NodeCandidate;
     const existing = progress.nodes[key]?.candidates ?? [];
@@ -4818,7 +4920,7 @@ export function approveCinemaResource(opts: {
       : existing.some(item => item.id === winner.id || item.filePath === winner.filePath)
         ? existing.map(item => (item.id === winner.id || item.filePath === winner.filePath ? winner : item))
         : [...existing, winner];
-    if (!applyTargetWinner(state, target, winner, candidates)) return null;
+    if (!applyTargetWinner(state, target, winner, candidates, approveIsIngredients)) return null;
     if (opts.manualUpload && target.targetType === "scene") {
       state.scenes[target.scene][target.node].isExactVisualReuse = false;
     }

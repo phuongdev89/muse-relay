@@ -956,6 +956,14 @@ export async function submitRelayMessage(
   ownerId: string,
   body: unknown,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
+  return submitRelayMessageSync(ownerId, body);
+}
+
+export function submitRelayMessageSync(
+  ownerId: string,
+  body: unknown,
+  deferQueuedEvent?: (recipient: string, id: string) => void,
+): { status: number; body: Record<string, unknown> } {
   if (isSubmitFrozen()) {
     return { status: 503, body: { error: "submit_frozen" } };
   }
@@ -1468,6 +1476,7 @@ export async function submitRelayMessage(
             ? { referenceFilePathsByRecipient: resolvedByRecipient }
             : {}),
           ...(replyTo ? { replyTo } : {}),
+          onMessageQueued: deferQueuedEvent,
         });
         return {
           status: 201,

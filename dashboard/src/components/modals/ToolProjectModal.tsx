@@ -3,8 +3,9 @@ import { createToolProject, updateToolProject } from "../../lib/api";
 import { museConnectionInfo } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
 import { isChatAgent, isImageAgent } from "../../lib/imageAgents";
+import { formatDeskOperator, isDeskOrchestrated } from "../../lib/studioTools";
 import type { Muse, OpenAIAgent, ToolProject } from "../../types";
-import { CheckIcon, ImageIcon, MessageIcon, VideoIcon, XIcon } from "../common/Icons";
+import { CheckIcon, ImageIcon, LockIcon, MessageIcon, VideoIcon, XIcon } from "../common/Icons";
 import { ErrorMsg, Modal, toast } from "../common/ui";
 import "./ToolProjectModal.css";
 
@@ -42,6 +43,7 @@ export function ToolProjectModal(props: {
   const chatMuses = useMemo(() => muses.filter((muse) => muse.cap_chat), [muses]);
   const { lang, t } = useLang();
   const isEdit = Boolean(project);
+  const isDesk = isDeskOrchestrated(project);
 
   const [name, setName] = useState(project?.name ?? "");
   const [description, setDescription] = useState(project?.description ?? "");
@@ -222,6 +224,7 @@ export function ToolProjectModal(props: {
       return;
     }
     if (
+      !isDesk &&
       !controllerRecipient &&
       (!openaiAgentId || !openaiAgents.some((a) => a.id === openaiAgentId))
     ) {
@@ -238,17 +241,24 @@ export function ToolProjectModal(props: {
       .map((muse) => muse.recipient);
     setSaving(true);
     const res = project
-      ? await updateToolProject(project.id, {
-          production_settings: productionSettings,
-          name: trimmedName,
-          description: trimmedDesc,
-          openai_agent_id: controllerRecipient ? "" : openaiAgentId,
-          muse_recipients: recipients,
-          llm_managed: llmManaged,
-          controller_recipient: controllerRecipient || null,
-          secondary_openai_agent_id: secondaryOpenaiAgentId || null,
-          secondary_controller_recipient: secondaryControllerRecipient || null,
-        })
+      ? isDesk
+        ? await updateToolProject(project.id, {
+            production_settings: productionSettings,
+            name: trimmedName,
+            description: trimmedDesc,
+            muse_recipients: recipients,
+          })
+        : await updateToolProject(project.id, {
+            production_settings: productionSettings,
+            name: trimmedName,
+            description: trimmedDesc,
+            openai_agent_id: controllerRecipient ? "" : openaiAgentId,
+            muse_recipients: recipients,
+            llm_managed: llmManaged,
+            controller_recipient: controllerRecipient || null,
+            secondary_openai_agent_id: secondaryOpenaiAgentId || null,
+            secondary_controller_recipient: secondaryControllerRecipient || null,
+          })
       : await createToolProject({
           tool_id: toolId,
           production_settings: productionSettings,
@@ -334,7 +344,21 @@ export function ToolProjectModal(props: {
         <div className="cinema-project-controller-box">
           <div className="cinema-project-model">
             <div className="cinema-project-model-field">
-              {!hasControllerChoices ? (
+              {isDesk ? (
+                <label htmlFor="tp-desk-agent">
+                  {t("studio.deskOperatorLabel")}
+                  <div className="cinema-desk-locked-field">
+                    <LockIcon size={13} />
+                    <input
+                      id="tp-desk-agent"
+                      type="text"
+                      readOnly
+                      disabled
+                      value={formatDeskOperator(project)}
+                    />
+                  </div>
+                </label>
+              ) : !hasControllerChoices ? (
                 <div className="studio-callout-warn">
                   <span>{t("studio.modalOpenaiEmpty")}</span>
                   {onOpenAgentsTab && (
@@ -403,13 +427,15 @@ export function ToolProjectModal(props: {
                 </label>
               )}
             </div>
-            <label className="cinema-manager-toggle">
+            <label className={`cinema-manager-toggle${isDesk ? " is-locked" : ""}`}>
               <span>{t("studio.autoProduction")}</span>
               <input
                 type="checkbox"
                 role="switch"
-                checked={llmManaged}
+                checked={isDesk ? true : llmManaged}
+                disabled={isDesk}
                 onChange={(e) => {
+                  if (isDesk) return;
                   setLlmManaged(e.target.checked);
                 }}
               />
@@ -417,7 +443,14 @@ export function ToolProjectModal(props: {
             </label>
           </div>
 
-          {hasControllerChoices && (
+          {isDesk && (
+            <p className="hint cinema-desk-lock-hint">
+              <LockIcon size={12} />
+              <span>{t("studio.deskLockedAutoHint")}</span>
+            </p>
+          )}
+
+          {!isDesk && hasControllerChoices && (
             <div className="cinema-secondary-controller">
               <label htmlFor="tp-secondary-agent">
                 {t("studio.modalSecondaryControllerLabel")}
@@ -648,7 +681,7 @@ export function ToolProjectModal(props: {
           <button
             type="submit"
             className={`btn${saving ? " is-loading" : ""}`}
-            disabled={saving || (!controllerRecipient && !openaiAgentId) || muses.length === 0}
+            disabled={saving || (!isDesk && !controllerRecipient && !openaiAgentId) || muses.length === 0}
           >
             {saving
               ? t("common.saving")

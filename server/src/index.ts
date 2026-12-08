@@ -23,6 +23,16 @@ import { env } from "./env.js";
 import { mountFiles } from "./files.js";
 import { mountKocs } from "./kocLibrary.js";
 import { mountGateway } from "./gateway.js";
+import {
+  deskCapabilities,
+  handleDeskError,
+  mountDeskCredentials,
+  requireDeskCredential,
+  requireDeskProject,
+  requireDeskProjectCreate,
+} from "./deskAuth.js";
+import { mountDeskStudio, startDeskStudioJobs } from "./deskStudio.js";
+import { mountDeskResources, mountStudioResources } from "./deskResources.js";
 import { handleOpenAIChat, handleOpenAITest } from "./openai.js";
 import { mountOwnerApi } from "./ownerApi.js";
 import {
@@ -128,6 +138,19 @@ mountKocs(app);
 // before the static dashboard fallback.
 mountApiKeys(app);
 mountGateway(app);
+mountDeskCredentials(app);
+mountStudioResources(app);
+
+const desk = express.Router();
+desk.use(requireDeskCredential);
+desk.get("/capabilities", deskCapabilities);
+desk.post("/projects", requireDeskProjectCreate);
+desk.use("/projects/:id", requireDeskProject);
+desk.use(express.json({ limit: "2mb" }));
+mountDeskStudio(desk);
+mountDeskResources(desk);
+desk.use(handleDeskError);
+app.use("/api/desk/v1", desk);
 
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "not_found" });
@@ -175,6 +198,7 @@ startLeaseSweeper();
 startUsageScheduler();
 startCinemaManagers();
 startImageJobs();
+startDeskStudioJobs();
 const stopProductionVerbose = startProductionVerbose();
 
 const server = app.listen(env.port, () => {

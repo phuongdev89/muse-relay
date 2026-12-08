@@ -4,7 +4,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import type { UsageReport } from "../../lib/api";
-import type { OfficeApprovalEvent, OfficeFleetProject } from "../../types";
+import type { OfficeApprovalEvent, OfficeFleetGuest, OfficeFleetProject } from "../../types";
 import {
   buildOfficeEnvironment,
   disposeObject3D,
@@ -22,12 +22,26 @@ import {
   BARISTA_REACTIONS,
   BARISTA_SERVE_LINES,
   GUEST_APPROVAL_OK_REPLIES,
+  GUEST_SOCIAL_COPY,
   GUEST_THANKS_LINES,
   HOST_REPLIES,
   LEISURE_LABELS,
   NPC_RESTROOM_LINES,
+  type GuestSocialKind,
   type LeisureKind,
 } from "./officeLeisure";
+import {
+  canManagerDepartForBoss,
+  completeManagerBossDelivery,
+  createManagerBatchState,
+  nextGuestSocialDelay,
+  pickDueGuestSocialAction,
+  requeueManagerInTransit,
+  stepStaffHandover,
+  tryStartManagerBossDelivery,
+  type ManagerBatchState,
+  type ManagerPresenceSnapshot,
+} from "./officeHandover";
 
 export type OfficeCameraPreset = "overview" | "workroom" | "executive" | "canteen";
 
@@ -155,6 +169,7 @@ export interface OfficeCanvas3DProps {
   briefingActive?: boolean;
   approvedDocsCount: number;
   projects?: OfficeFleetProject[];
+  guests?: OfficeFleetGuest[];
   recentApprovals?: OfficeApprovalEvent[];
   usageReports?: Map<string, UsageReport>;
   selectedMemberId: string | null;
@@ -259,9 +274,38 @@ interface LeisurePlan {
 interface ResultDelivery {
   route: SecretaryWaypoint[];
   waypoint: number;
-  phase: "outbound" | "handover" | "return";
+  phase: "outbound" | "waiting" | "handover" | "return";
   holdUntil: number;
   home: OfficeWaypoint;
+  handoverKey: string;
+  label: string;
+  handedOver?: boolean;
+}
+
+interface ManagerDeliveryState {
+  phase: "to_boss" | "handover" | "returning";
+  route: OfficeWaypoint[];
+  wpIndex: number;
+  holdUntil: number;
+  batchCount: number;
+}
+
+interface GuestSocialVisit {
+  startedAt: number;
+  kind: GuestSocialKind;
+  phase: "outbound" | "interact" | "return";
+  route: OfficeWaypoint[];
+  returnRoute: OfficeWaypoint[];
+  wpIndex: number;
+  until: number;
+  targetRot: number;
+  homePos: OfficeWaypoint;
+  homeRot: number;
+  askLine: string;
+  replyLine: string;
+  busyLine: string;
+  hostAvailable?: boolean;
+  served?: boolean;
 }
 
 interface SleepTransition {
@@ -325,18 +369,30 @@ function buildSecretaryPath(
   return [...route.slice(0, -1), target];
 }
 
+function buildGuestPath(
+  home: OfficeWaypoint,
+  target: OfficeWaypoint,
+  pos: OfficePositions,
+): { outbound: OfficeWaypoint[]; returnRoute: OfficeWaypoint[] } {
+  const guestFront = { x: home.x - 0.46, z: home.z };
+  const guestExit = { x: guestFront.x, z: home.z + 1.7 };
+  const guestAisle = { x: home.x - 1.75, z: guestExit.z };
+  const outbound = [guestFront, guestExit, guestAisle, ...officeRoute(pos.floorPlan, guestAisle, target)];
+  return { outbound, returnRoute: [...outbound].reverse().slice(1).concat(home) };
+}
+
 function buildNpcRestroomRoute(
-  role: "director" | "secretary" | "guest",
+  role: "director" | "secretary" | "manager" | "barista" | "guard" | "guest",
   home: OfficeWaypoint,
   target: OfficeFacingPoint,
   pos: OfficePositions,
 ): { outbound: OfficeWaypoint[]; returnRoute: OfficeWaypoint[] } {
-  const guestFront = { x: home.x, z: home.z + 0.58 };
-  const guestExit = { x: home.x + 1.35, z: guestFront.z };
-  const guestAisle = { x: guestExit.x, z: home.z + 1.85 };
-  const outbound = role === "guest"
-    ? [guestFront, guestExit, guestAisle, ...officeRoute(pos.floorPlan, guestAisle, target)]
-    : officeRoute(pos.floorPlan, home, target);
+  if (role === "guest") return buildGuestPath(home, target, pos);
+  if (role === "barista") {
+    const outbound = [pos.baristaPickup, ...officeRoute(pos.floorPlan, pos.baristaPickup, target)];
+    return { outbound, returnRoute: [...outbound].reverse().slice(1).concat(home) };
+  }
+  const outbound = officeRoute(pos.floorPlan, home, target);
   return { outbound, returnRoute: [...outbound].reverse().slice(1).concat(home) };
 }
 
@@ -347,6 +403,7 @@ export function OfficeCanvas3D({
   members,
   tasks,
   projects = [],
+  guests,
   recentApprovals = [],
   usageReports,
   selectedMemberId,
@@ -417,6 +474,11 @@ export function OfficeCanvas3D({
   const jobBubbleTimersRef = useRef(new Map<string, { key: string; expiresAt: number }>());
   const npcRestroomVisitsRef = useRef(new Map<string, NpcRestroomVisit>());
   const nextNpcRestroomRef = useRef(new Map<string, number>());
+  const guestSocialVisitsRef = useRef(new Map<string, GuestSocialVisit>());
+  const nextGuestSocialRef = useRef(new Map<string, number>());
+  const managerBatchRef = useRef<ManagerBatchState>(createManagerBatchState());
+  const managerDeliveryRef = useRef<ManagerDeliveryState | null>(null);
+  const handoverSeqRef = useRef(0);
   const workingDeskIndicesRef = useRef(new Set<number>());
   const paintingDeskIndicesRef = useRef(new Set<number>());
   const shadowDirtyRef = useRef(true);
@@ -433,7 +495,14 @@ export function OfficeCanvas3D({
     [members],
   );
   const museCount = staffMembers.length;
-  const projectsSig = projects.map((p) => `${p.id}:${p.name}`).join("|");
+  const activeGuests: OfficeFleetGuest[] = useMemo(
+    () => guests ?? projects,
+    [guests, projects],
+  );
+  const guestsLayoutSig = activeGuests.map((g) => g.id).join("|");
+  const guestsSig = activeGuests
+    .map((g) => `${g.id}:${g.name}:${g.project_id ?? ""}`)
+    .join("|");
 
   // Initialize Three.js Scene once
   useEffect(() => {
@@ -563,10 +632,10 @@ export function OfficeCanvas3D({
     scene.add(dirLight);
     dirLightRef.current = dirLight;
 
-    const initialEnv = buildOfficeEnvironment(scene, { museCount, projects });
+    const initialEnv = buildOfficeEnvironment(scene, { museCount, guests: activeGuests });
     envGroupRef.current = initialEnv.group;
     positionsRef.current = initialEnv.positions;
-    envSigRef.current = `${museCount}::${projectsSig}`;
+    envSigRef.current = `${museCount}::${guestsLayoutSig}`;
 
     const { bounds } = initialEnv.positions;
     controls.maxDistance = bounds.maxCameraDist;
@@ -681,22 +750,62 @@ export function OfficeCanvas3D({
       actor.tx = (target ?? destination).x;
       actor.tz = (target ?? destination).z;
     };
+    const getManagerPresenceSnapshot = (now: number, pos: OfficePositions): ManagerPresenceSnapshot => {
+      const manager = actorsRef.current.get("__manager__");
+      let activeHandovers = 0;
+      for (const d of resultDeliveriesRef.current.values()) {
+        if (d.phase === "handover") activeHandovers += 1;
+      }
+      return {
+        atDesk: Boolean(
+          manager &&
+            Math.hypot(
+              pos.managerHome.x - manager.root.position.x,
+              pos.managerHome.z - manager.root.position.z,
+            ) <= 0.35,
+        ),
+        inRestroom: npcRestroomVisitsRef.current.has("__manager__"),
+        deliveringToBoss: Boolean(managerDeliveryRef.current),
+        handlingIncident:
+          Boolean(manager?.tag.dataset.intervention) || now < scoldUntil.__manager__,
+        activeHandovers,
+      };
+    };
+    const hasPendingStaffHandover = (): boolean => {
+      for (const d of resultDeliveriesRef.current.values()) {
+        if (d.phase === "outbound" || d.phase === "waiting" || d.phase === "handover") return true;
+      }
+      return false;
+    };
     const advanceManagerRoutine = (manager: ChibiActor, now: number, pos: OfficePositions) => {
       const home = pos.managerHome;
       const atDesk = Math.hypot(home.x - manager.root.position.x, home.z - manager.root.position.z) < 0.25;
+      const holdingBatch = managerBatchRef.current.holding.length > 0;
+      const expectingStaff = hasPendingStaffHandover();
+      const receivingNow = [...resultDeliveriesRef.current.values()].some((d) => d.phase === "handover");
       if (managerPlan !== pos.floorPlan) {
         managerPlan = pos.floorPlan;
         managerRoutine.phase = "return";
         managerRoutine.nextStop = 0;
+      }
+      if ((holdingBatch || expectingStaff) && managerRoutine.phase === "patrol") {
+        managerRoutine.phase = "return";
       }
       if (managerRoutine.phase === "return" && atDesk) {
         managerRoutine.phase = "desk";
         managerRoutine.until = now + 16;
       }
       if (managerRoutine.phase === "desk" && !managerRoutine.until) managerRoutine.until = now + 16;
-      if (managerRoutine.phase === "desk" && atDesk && now >= managerRoutine.until && pos.managerPatrol.length > 0) {
+      if (
+        !holdingBatch &&
+        !expectingStaff &&
+        managerRoutine.phase === "desk" &&
+        atDesk &&
+        now >= managerRoutine.until &&
+        pos.managerPatrol.length > 0
+      ) {
         managerRoutine.phase = "patrol";
-        managerRoutine.until = now + 16;
+        managerRoutine.until = now + Math.max(28, pos.managerPatrol.length * 1.4);
       }
       if (managerRoutine.phase === "patrol" && now >= managerRoutine.until) managerRoutine.phase = "return";
       if (managerRoutine.phase === "patrol") {
@@ -710,8 +819,9 @@ export function OfficeCanvas3D({
       } else {
         stepResponderToward(manager, home, pos);
         manager.tRot = home.rot;
-        manager.state = atDesk ? "sit" : "idle";
+        manager.state = atDesk ? (receivingNow ? "receive" : "sit") : "idle";
       }
+      manager.docMesh.visible = holdingBatch && atDesk;
     };
     const restroomReserved = (positions: OfficePositions): boolean => {
       if (npcRestroomVisitsRef.current.size > 0) return true;
@@ -1101,14 +1211,183 @@ export function OfficeCanvas3D({
       }
     };
 
+    const advanceStaffResultDeliveries = (now: number, curPos: OfficePositions) => {
+      resultDeliveriesRef.current.forEach((delivery, id) => {
+        const actor = actorsRef.current.get(id);
+        if (!actor) return;
+        actor.tag.dataset.delivery = delivery.phase;
+        actor.ty = 0;
+        actor.docMesh.visible = delivery.phase !== "return";
+
+        const runHandoverStep = (phase: "waiting" | "handover") => {
+          actor.tx = curPos.managerFront.x;
+          actor.tz = curPos.managerFront.z;
+          actor.tRot = -Math.PI / 2;
+          const presence = getManagerPresenceSnapshot(now, curPos);
+          const step = stepStaffHandover(
+            phase,
+            delivery.holdUntil,
+            now,
+            presence,
+            managerBatchRef.current,
+            { key: delivery.handoverKey, memberId: id, label: delivery.label },
+          );
+          if (step.phase === "waiting") {
+            delivery.phase = "waiting";
+            actor.tag.dataset.delivery = "waiting";
+            actor.state = "idle";
+            setActorBubble(actor, "Đợi trưởng phòng về bàn", "chat");
+          } else if (step.phase === "handover") {
+            delivery.phase = "handover";
+            delivery.holdUntil = step.holdUntil;
+            actor.tag.dataset.delivery = "handover";
+            actor.state = "present";
+            setActorBubble(actor, "Bàn giao cho trưởng phòng", "present");
+          } else {
+            delivery.handedOver = true;
+            actor.docMesh.visible = false;
+            delivery.phase = "return";
+            actor.tag.dataset.delivery = "return";
+            delivery.route = officeRoute(curPos.floorPlan, curPos.managerFront, delivery.home);
+            delivery.waypoint = 0;
+            actor.state = "present";
+            setActorBubble(actor, null);
+          }
+        };
+
+        if (delivery.phase === "waiting" || delivery.phase === "handover") {
+          runHandoverStep(delivery.phase);
+          return;
+        }
+
+        actor.state = "present";
+        const target = delivery.route[delivery.waypoint];
+        if (target) {
+          actor.tx = target.x;
+          actor.tz = target.z;
+          if (Math.hypot(actor.root.position.x - target.x, actor.root.position.z - target.z) < 0.18) {
+            delivery.waypoint++;
+          }
+        } else if (delivery.phase === "outbound") {
+          runHandoverStep("waiting");
+        } else {
+          resultDeliveriesRef.current.delete(id);
+          delete actor.tag.dataset.delivery;
+          actor.tx = delivery.home.x;
+          actor.tz = delivery.home.z;
+          actor.tRot = Math.PI;
+          actor.state = "idle";
+          actor.docMesh.visible = false;
+          setActorBubble(actor, null);
+        }
+      });
+    };
+
+    const advanceManagerBossDelivery = (now: number) => {
+      const manager = actorsRef.current.get("__manager__");
+      const curPos = positionsRef.current;
+      if (!manager || !curPos) return;
+
+      let deliv = managerDeliveryRef.current;
+      if (!deliv) {
+        const managerCanLeave = canManagerDepartForBoss(getManagerPresenceSnapshot(now, curPos));
+        const batch = tryStartManagerBossDelivery(managerBatchRef.current, now, managerCanLeave);
+        if (!batch) return;
+        deliv = {
+          phase: "to_boss",
+          route: officeRoute(curPos.floorPlan, manager.root.position, curPos.bossFront),
+          wpIndex: 0,
+          holdUntil: 0,
+          batchCount: batch.length,
+        };
+        managerDeliveryRef.current = deliv;
+        managerRoutine.phase = "desk";
+        responderRoutes.delete("__manager__");
+        manager.docMesh.visible = true;
+        manager.state = "present";
+        setActorBubble(manager, `Gom ${batch.length} tài nguyên mang sang sếp`, "present");
+      }
+
+      if (deliv.phase === "to_boss") {
+        manager.docMesh.visible = true;
+        manager.state = "present";
+        const wp = deliv.route[deliv.wpIndex];
+        if (!wp) {
+          deliv.phase = "handover";
+          deliv.holdUntil = now + 2.2;
+          manager.tRot = Math.PI / 2;
+          setActorBubble(manager, `Bàn giao ${deliv.batchCount} tài nguyên cho sếp`, "present");
+          return;
+        }
+        manager.tx = wp.x;
+        manager.tz = wp.z;
+        if (Math.hypot(wp.x - manager.root.position.x, wp.z - manager.root.position.z) <= 0.18) {
+          deliv.wpIndex += 1;
+          if (deliv.wpIndex >= deliv.route.length) {
+            deliv.phase = "handover";
+            deliv.holdUntil = now + 2.2;
+            manager.tRot = Math.PI / 2;
+            setActorBubble(manager, `Bàn giao ${deliv.batchCount} tài nguyên cho sếp`, "present");
+          }
+        }
+      } else if (deliv.phase === "handover") {
+        manager.docMesh.visible = true;
+        manager.state = "present";
+        manager.tRot = Math.PI / 2;
+        if (now >= deliv.holdUntil) {
+          completeManagerBossDelivery(managerBatchRef.current);
+          deliv.phase = "returning";
+          deliv.route = officeRoute(curPos.floorPlan, curPos.bossFront, curPos.managerHome);
+          deliv.wpIndex = 0;
+          manager.docMesh.visible = managerBatchRef.current.holding.length > 0;
+          manager.state = "idle";
+          setActorBubble(manager, null);
+        }
+      } else {
+        manager.state = "idle";
+        manager.docMesh.visible = managerBatchRef.current.holding.length > 0;
+        const wp = deliv.route[deliv.wpIndex];
+        if (!wp) {
+          managerDeliveryRef.current = null;
+          manager.tx = curPos.managerHome.x;
+          manager.tz = curPos.managerHome.z;
+          manager.tRot = curPos.managerHome.rot;
+          manager.state = "sit";
+          managerRoutine.phase = "desk";
+          managerRoutine.until = now + 16;
+          responderRoutes.delete("__manager__");
+          return;
+        }
+        manager.tx = wp.x;
+        manager.tz = wp.z;
+        if (Math.hypot(wp.x - manager.root.position.x, wp.z - manager.root.position.z) <= 0.18) {
+          deliv.wpIndex += 1;
+          if (deliv.wpIndex >= deliv.route.length) {
+            managerDeliveryRef.current = null;
+            manager.tx = curPos.managerHome.x;
+            manager.tz = curPos.managerHome.z;
+            manager.tRot = curPos.managerHome.rot;
+            manager.state = "sit";
+            managerRoutine.phase = "desk";
+            managerRoutine.until = now + 16;
+            responderRoutes.delete("__manager__");
+          }
+        }
+      }
+    };
+
     const advanceBarista = (now: number) => {
       const barista = actorsRef.current.get("__barista__");
       const curPos = positionsRef.current;
       if (!barista || !curPos) return;
+      if (npcRestroomVisitsRef.current.has("__barista__")) return;
 
       const guests = curPos.loungeGuests;
       const tray = barista.accessories.tray;
       const isReacting = hostReplies.has("__barista__");
+      const servingGuestCounter = [...guestSocialVisitsRef.current.values()].some(
+        (v) => v.kind === "askBarista" && v.phase === "interact" && v.hostAvailable,
+      );
 
       let service = baristaServiceRef.current;
       if (!service) {
@@ -1122,6 +1401,7 @@ export function OfficeCanvas3D({
           setActorBubble(barista, null);
         }
         if (tray) tray.visible = false;
+        if (servingGuestCounter) return;
 
         const order = [...leisurePlansRef.current].find(([, plan]) =>
           plan.phase === "rest" && !plan.cafeServed && isCafeOrder(plan.kind),
@@ -1163,9 +1443,12 @@ export function OfficeCanvas3D({
             ...officeRoute(curPos.floorPlan, curPos.baristaPickup, { x, z }),
           ];
           const candidates: ServeCandidate[] = guests
-            .filter((guestSpot) => !npcRestroomVisitsRef.current.has(`__guest__${guestSpot.projectId}`))
+            .filter((guestSpot) => {
+              const gid = `__guest__${guestSpot.guestId}`;
+              return !npcRestroomVisitsRef.current.has(gid) && !guestSocialVisitsRef.current.has(gid);
+            })
             .map((guestSpot) => ({
-              id: `__guest__${guestSpot.projectId}`,
+              id: `__guest__${guestSpot.guestId}`,
               serveX: guestSpot.serveX,
               serveZ: guestSpot.serveZ,
               serveRot: guestSpot.serveRot,
@@ -1174,8 +1457,8 @@ export function OfficeCanvas3D({
             }));
 
           if (!bossApprovalAnnounceRef.current && !npcRestroomVisitsRef.current.has("__director__")) {
-            const sx = curPos.bossFront.x + 0.7;
-            const sz = curPos.bossFront.z;
+            const sx = curPos.bossFront.x;
+            const sz = curPos.bossFront.z + 0.7;
             candidates.push({
               id: "__director__",
               serveX: sx,
@@ -1349,14 +1632,28 @@ export function OfficeCanvas3D({
         } else {
           actor.state = "idle";
           setActorBubble(actor, null);
-          const wp = visit.returnRoute[visit.wpIndex];
-          if (!wp) {
+          const finishReturn = () => {
             npcRestroomVisitsRef.current.delete(id);
             actor.tx = visit.homePos.x;
             actor.tz = visit.homePos.z;
             actor.tRot = visit.homeRot;
-            actor.state = "sit";
+            actor.state = id === "__barista__"
+              ? (curPos.loungeGuests.length === 0 ? "sleep" : "idle")
+              : id === "__guard__"
+                ? "sleep"
+                : "sit";
+            if (id === "__manager__") {
+              managerRoutine.phase = "desk";
+              managerRoutine.until = now + 16;
+              responderRoutes.delete("__manager__");
+            } else if (id === "__guard__") {
+              responderRoutes.delete("__guard__");
+            }
             nextNpcRestroomRef.current.set(id, now + npcRestroomDelay(id === "__director__" ? 160 : 95, 60, now - visit.startedAt));
+          };
+          const wp = visit.returnRoute[visit.wpIndex];
+          if (!wp) {
+            finishReturn();
             return;
           }
           actor.tx = wp.x;
@@ -1364,12 +1661,7 @@ export function OfficeCanvas3D({
           if (Math.hypot(wp.x - actor.root.position.x, wp.z - actor.root.position.z) <= 0.18) {
             visit.wpIndex += 1;
             if (visit.wpIndex >= visit.returnRoute.length) {
-              npcRestroomVisitsRef.current.delete(id);
-              actor.tx = visit.homePos.x;
-              actor.tz = visit.homePos.z;
-              actor.tRot = visit.homeRot;
-              actor.state = "sit";
-              nextNpcRestroomRef.current.set(id, now + npcRestroomDelay(id === "__director__" ? 160 : 95, 60, now - visit.startedAt));
+              finishReturn();
             }
           }
         }
@@ -1380,7 +1672,7 @@ export function OfficeCanvas3D({
 
       const tryStartVisit = (
         id: string,
-        role: "director" | "secretary" | "guest",
+        role: "director" | "secretary" | "manager" | "barista" | "guard" | "guest",
         homePos: OfficeWaypoint,
         homeRot: number,
         canLeave: boolean,
@@ -1429,10 +1721,14 @@ export function OfficeCanvas3D({
         return;
       }
 
+      const secretaryActiveWithGuest = [...guestSocialVisitsRef.current.values()].some(
+        (v) => v.kind === "askSecretary",
+      );
       const secretaryBusy =
         Boolean(secretaryDeliveryRef.current) ||
         secretaryQueueRef.current.length > 0 ||
-        baristaServiceRef.current?.guestId === "__secretary__";
+        baristaServiceRef.current?.guestId === "__secretary__" ||
+        secretaryActiveWithGuest;
       if (
         tryStartVisit(
           "__secretary__",
@@ -1446,10 +1742,68 @@ export function OfficeCanvas3D({
         return;
       }
 
+      const managerActor = actorsRef.current.get("__manager__");
+      const managerBusy =
+        Boolean(managerDeliveryRef.current) ||
+        managerBatchRef.current.holding.length > 0 ||
+        hasPendingStaffHandover() ||
+        Boolean(managerActor?.tag.dataset.intervention) ||
+        now < scoldUntil.__manager__;
+      if (
+        tryStartVisit(
+          "__manager__",
+          "manager",
+          { x: curPos.managerHome.x, z: curPos.managerHome.z },
+          curPos.managerHome.rot,
+          !managerBusy,
+          34,
+        )
+      ) {
+        return;
+      }
+
+      const baristaBusy =
+        Boolean(baristaServiceRef.current) ||
+        hostReplies.has("__barista__") ||
+        [...leisurePlansRef.current.values()].some((p) => p.kind === "teaseBarista" || isCafeOrder(p.kind)) ||
+        [...guestSocialVisitsRef.current.values()].some((v) => v.kind === "askBarista");
+      if (
+        tryStartVisit(
+          "__barista__",
+          "barista",
+          { x: curPos.baristaHome.x, z: curPos.baristaHome.z },
+          curPos.baristaHome.rot,
+          !baristaBusy,
+          44,
+        )
+      ) {
+        return;
+      }
+
+      const guardActor = actorsRef.current.get("__guard__");
+      const guardBusy =
+        Boolean(guardActor?.tag.dataset.intervention) ||
+        now < scoldUntil.__guard__ ||
+        hostReplies.has("__guard__") ||
+        [...guestSocialVisitsRef.current.values()].some((v) => v.kind === "greetGuard");
+      if (
+        tryStartVisit(
+          "__guard__",
+          "guard",
+          { x: curPos.guardHome.x, z: curPos.guardHome.z },
+          curPos.guardHome.rot,
+          !guardBusy,
+          54,
+        )
+      ) {
+        return;
+      }
+
       for (const guestSpot of curPos.loungeGuests) {
-        const guestId = `__guest__${guestSpot.projectId}`;
+        const guestId = `__guest__${guestSpot.guestId}`;
         const guestBusy =
           guestRepliesRef.current.has(guestId) ||
+          guestSocialVisitsRef.current.has(guestId) ||
           baristaServiceRef.current?.guestId === guestId ||
           secretaryDeliveryRef.current?.guestActorId === guestId;
         if (
@@ -1464,6 +1818,198 @@ export function OfficeCanvas3D({
         ) {
           break;
         }
+      }
+    };
+
+    const advanceGuestSocialActions = (now: number) => {
+      const curPos = positionsRef.current;
+      if (!curPos) return;
+
+      const checkHostAvailable = (kind: GuestSocialKind): boolean => {
+        if (kind === "askSecretary") {
+          const sec = actorsRef.current.get("__secretary__");
+          if (!sec) return false;
+          if (
+            secretaryDeliveryRef.current ||
+            secretaryQueueRef.current.length > 0 ||
+            npcRestroomVisitsRef.current.has("__secretary__") ||
+            baristaServiceRef.current?.guestId === "__secretary__"
+          ) {
+            return false;
+          }
+          return Math.hypot(sec.root.position.x - curPos.secretaryHome.seatX, sec.root.position.z - curPos.secretaryHome.seatZ) <= 0.85;
+        }
+        if (kind === "greetGuard") {
+          const guardActor = actorsRef.current.get("__guard__");
+          if (!guardActor) return false;
+          if (
+            npcRestroomVisitsRef.current.has("__guard__") ||
+            Boolean(guardActor.tag.dataset.intervention) ||
+            now < scoldUntil.__guard__
+          ) {
+            return false;
+          }
+          return Math.hypot(guardActor.root.position.x - curPos.guardHome.x, guardActor.root.position.z - curPos.guardHome.z) <= 0.85;
+        }
+        const barista = actorsRef.current.get("__barista__");
+        if (!barista) return false;
+        const counterOrderWaiting = [...leisurePlansRef.current.values()].some(
+          (p) => p.phase === "rest" && isCafeOrder(p.kind) && !p.cafeServed,
+        );
+        if (
+          npcRestroomVisitsRef.current.has("__barista__") ||
+          Boolean(baristaServiceRef.current) ||
+          hostReplies.has("__barista__") ||
+          counterOrderWaiting
+        ) {
+          return false;
+        }
+        return Math.hypot(barista.root.position.x - curPos.baristaHome.x, barista.root.position.z - curPos.baristaHome.z) <= 0.85;
+      };
+
+      guestSocialVisitsRef.current.forEach((visit, id) => {
+        const actor = actorsRef.current.get(id);
+        if (!actor) {
+          guestSocialVisitsRef.current.delete(id);
+          return;
+        }
+        const copy = GUEST_SOCIAL_COPY[visit.kind];
+        if (visit.phase === "outbound") {
+          actor.state = "idle";
+          setActorBubble(actor, copy.intent, "chat");
+          const enterInteract = () => {
+            visit.phase = "interact";
+            const available = checkHostAvailable(visit.kind);
+            visit.hostAvailable = available;
+            if (available) {
+              visit.until = now + 3.4;
+              const hostId =
+                visit.kind === "askSecretary"
+                  ? "__secretary__"
+                  : visit.kind === "greetGuard"
+                    ? "__guard__"
+                    : "__barista__";
+              hostReplies.set(hostId, { text: visit.replyLine, until: now + 3.2 });
+              if (visit.kind === "askBarista") {
+                visit.served = true;
+                const barista = actorsRef.current.get("__barista__");
+                if (barista) {
+                  barista.tRot = Math.atan2(
+                    actor.root.position.x - barista.root.position.x,
+                    actor.root.position.z - barista.root.position.z,
+                  );
+                }
+              }
+            } else {
+              visit.until = now + 2.4;
+            }
+          };
+          const wp = visit.route[visit.wpIndex];
+          if (!wp) {
+            enterInteract();
+            return;
+          }
+          actor.tx = wp.x;
+          actor.tz = wp.z;
+          if (Math.hypot(wp.x - actor.root.position.x, wp.z - actor.root.position.z) <= 0.18) {
+            visit.wpIndex += 1;
+            if (visit.wpIndex >= visit.route.length) {
+              enterInteract();
+            }
+          }
+        } else if (visit.phase === "interact") {
+          actor.tRot = visit.targetRot;
+          if (visit.hostAvailable) {
+            actor.state = "receive";
+            setActorBubble(actor, visit.askLine, "chat");
+          } else {
+            actor.state = "idle";
+            setActorBubble(actor, visit.busyLine, "chat");
+          }
+          if (now >= visit.until) {
+            visit.phase = "return";
+            visit.wpIndex = 0;
+            setActorBubble(actor, null);
+          }
+        } else {
+          actor.state = "idle";
+          setActorBubble(actor, null);
+          const finishReturn = () => {
+            guestSocialVisitsRef.current.delete(id);
+            actor.tx = visit.homePos.x;
+            actor.tz = visit.homePos.z;
+            actor.tRot = visit.homeRot;
+            actor.state = "sit";
+            nextGuestSocialRef.current.set(
+              `${id}::${visit.kind}`,
+              now + nextGuestSocialDelay(visit.kind, false, now - visit.startedAt),
+            );
+          };
+          const wp = visit.returnRoute[visit.wpIndex];
+          if (!wp) {
+            finishReturn();
+            return;
+          }
+          actor.tx = wp.x;
+          actor.tz = wp.z;
+          if (Math.hypot(wp.x - actor.root.position.x, wp.z - actor.root.position.z) <= 0.18) {
+            visit.wpIndex += 1;
+            if (visit.wpIndex >= visit.returnRoute.length) {
+              finishReturn();
+            }
+          }
+        }
+      });
+
+      const activeKindsByOthers = new Set<GuestSocialKind>();
+      for (const v of guestSocialVisitsRef.current.values()) {
+        activeKindsByOthers.add(v.kind);
+      }
+
+      for (const guestSpot of curPos.loungeGuests) {
+        const guestId = `__guest__${guestSpot.guestId}`;
+        const guestBusy =
+          npcRestroomVisitsRef.current.has(guestId) ||
+          guestSocialVisitsRef.current.has(guestId) ||
+          guestRepliesRef.current.has(guestId) ||
+          baristaServiceRef.current?.guestId === guestId ||
+          secretaryDeliveryRef.current?.guestActorId === guestId;
+        if (guestBusy) continue;
+
+        const kind = pickDueGuestSocialAction(guestId, now, nextGuestSocialRef.current, activeKindsByOthers);
+        if (!kind) continue;
+
+        const homePos = { x: guestSpot.seatX, z: guestSpot.seatZ };
+        const target =
+          kind === "askSecretary"
+            ? { x: curPos.secretaryHome.deskX - 1.15, z: curPos.secretaryHome.deskZ + 0.5 }
+            : kind === "greetGuard"
+              ? { x: curPos.guardHome.x - 1.0, z: curPos.guardHome.z - 0.5 }
+              : { x: curPos.cafeOrder.x, z: curPos.cafeOrder.z };
+        const targetRot =
+          kind === "askSecretary"
+            ? Math.PI / 2
+            : kind === "greetGuard"
+              ? Math.atan2(curPos.guardHome.x - target.x, curPos.guardHome.z - target.z)
+              : curPos.cafeOrder.rot;
+        const { outbound, returnRoute } = buildGuestPath(homePos, target, curPos);
+        const copy = GUEST_SOCIAL_COPY[kind];
+        guestSocialVisitsRef.current.set(guestId, {
+          startedAt: now,
+          kind,
+          phase: "outbound",
+          route: outbound,
+          returnRoute,
+          wpIndex: 0,
+          until: 0,
+          targetRot,
+          homePos,
+          homeRot: guestSpot.seatRot,
+          askLine: copy.ask[Math.floor(Math.random() * copy.ask.length)]!,
+          replyLine: copy.reply[Math.floor(Math.random() * copy.reply.length)]!,
+          busyLine: copy.busyOrAway[Math.floor(Math.random() * copy.busyOrAway.length)]!,
+        });
+        activeKindsByOthers.add(kind);
       }
     };
 
@@ -1512,7 +2058,7 @@ export function OfficeCanvas3D({
         }
         if (announce && now < announce.until) {
           dirActor.state = "assign";
-          dirActor.tRot = Math.PI / 3;
+          dirActor.tRot = positions.bossHome.rot + 0.45;
           setActorBubble(dirActor, announce.text, "assign");
         } else {
           if (announce && now >= announce.until) bossApprovalAnnounceRef.current = null;
@@ -1521,7 +2067,7 @@ export function OfficeCanvas3D({
             dirActor.tz = positions.bossHome.z;
             if (dState.liveStatus === "assigning" || dState.liveStatus === "speaking") {
               dirActor.state = "assign";
-              dirActor.tRot = Math.PI / 3;
+              dirActor.tRot = positions.bossHome.rot + 0.45;
             } else if (dState.liveStatus === "thinking") {
               dirActor.state = "thinking";
               dirActor.tRot = positions.bossHome.rot;
@@ -1536,9 +2082,12 @@ export function OfficeCanvas3D({
         }
       }
 
+      advanceStaffResultDeliveries(now, positions);
       advanceSecretaryDelivery(dt, now);
+      advanceManagerBossDelivery(now);
       advanceBarista(now);
       advanceNpcRestroomVisits(now);
+      advanceGuestSocialActions(now);
 
       const returnFromBreak = (plan: LeisurePlan) => {
         plan.phase = "return";
@@ -1851,6 +2400,7 @@ export function OfficeCanvas3D({
       for (const responderId of ["__manager__", "__guard__"] as const) {
         const responder = actorsRef.current.get(responderId);
         if (!responder) continue;
+        if (responderId === "__manager__" && managerDeliveryRef.current) continue;
         let incident: { visitor: ChibiActor; plan: LeisurePlan; priority: number } | undefined;
         for (const [id, plan] of leisurePlansRef.current) {
           if (plan.phase !== "rest") continue;
@@ -1865,6 +2415,9 @@ export function OfficeCanvas3D({
           incident = { visitor, plan, priority };
         }
         if (incident) {
+          if (npcRestroomVisitsRef.current.delete(responderId)) {
+            responderRoutes.delete(responderId);
+          }
           const { visitor, plan } = incident;
           const origin = visitor.root.position;
           const room = officeZone(origin, positions.floorPlan);
@@ -1900,36 +2453,42 @@ export function OfficeCanvas3D({
           if (responderId === "__manager__") managerRoutine.phase = "return";
         } else {
           delete responder.tag.dataset.intervention;
-          if (responderId === "__manager__") {
-            advanceManagerRoutine(responder, now, positions);
-          } else {
-            const home = positions.guardHome;
-            stepResponderToward(responder, home, positions);
-            responder.tRot = home.rot;
-            responder.state = Math.hypot(home.x - responder.root.position.x, home.z - responder.root.position.z) < 0.25
-              ? "sleep" : "idle";
+          if (!npcRestroomVisitsRef.current.has(responderId)) {
+            if (responderId === "__manager__") {
+              advanceManagerRoutine(responder, now, positions);
+            } else {
+              const home = positions.guardHome;
+              stepResponderToward(responder, home, positions);
+              responder.tRot = home.rot;
+              const atPost = Math.hypot(home.x - responder.root.position.x, home.z - responder.root.position.z) < 0.25;
+              responder.state = atPost ? (hostReplies.has("__guard__") ? "receive" : "sleep") : "idle";
+            }
           }
         }
-        const response = responderId === "__manager__" ? "Giữ trật tự trong phòng nhé." : "Giữ trật tự ở đây nhé.";
-        setActorBubble(responder, now < scoldUntil[responderId] ? response : null, "chat");
+        if (!npcRestroomVisitsRef.current.has(responderId)) {
+          const response = responderId === "__manager__" ? "Giữ trật tự trong phòng nhé." : "Giữ trật tự ở đây nhé.";
+          setActorBubble(responder, now < scoldUntil[responderId] ? response : null, "chat");
+        }
       }
 
       // Host replies (Boss, Secretary, Guard, Barista)
       hostReplies.forEach((reply, id) => {
         const host = actorsRef.current.get(id);
         if (!host) return;
+        const guardInt = guard?.tag.dataset.intervention;
         const interrupted =
-          (id === "__secretary__" && secretaryDeliveryRef.current) ||
-          (id === "__director__" && bossApprovalAnnounceRef.current) ||
-          (id === "__guard__" && guard?.tag.dataset.intervention !== "guard") ||
-          (id === "__barista__" && baristaServiceRef.current);
+          (id === "__secretary__" && (Boolean(secretaryDeliveryRef.current) || npcRestroomVisitsRef.current.has("__secretary__"))) ||
+          (id === "__director__" && (Boolean(bossApprovalAnnounceRef.current) || npcRestroomVisitsRef.current.has("__director__"))) ||
+          (id === "__guard__" && ((Boolean(guardInt) && guardInt !== "guard") || npcRestroomVisitsRef.current.has("__guard__"))) ||
+          (id === "__barista__" && (Boolean(baristaServiceRef.current) || npcRestroomVisitsRef.current.has("__barista__")));
         if (now >= reply.until || interrupted) {
           hostReplies.delete(id);
           if (
             !(id === "__guard__" && now < scoldUntil.__guard__) &&
             !(id === "__secretary__" && secretaryDeliveryRef.current) &&
             !(id === "__director__" && bossApprovalAnnounceRef.current) &&
-            !(id === "__barista__" && baristaServiceRef.current)
+            !(id === "__barista__" && baristaServiceRef.current) &&
+            !npcRestroomVisitsRef.current.has(id)
           ) {
             setActorBubble(host, id === "__director__" ? directorStateRef.current.bubbleText : null);
           }
@@ -1940,10 +2499,10 @@ export function OfficeCanvas3D({
 
       // Guest replies & seated state
       positions.loungeGuests.forEach((guestSpot) => {
-        const guestId = `__guest__${guestSpot.projectId}`;
+        const guestId = `__guest__${guestSpot.guestId}`;
         const guest = actorsRef.current.get(guestId);
         if (!guest) return;
-        if (npcRestroomVisitsRef.current.has(guestId)) return;
+        if (npcRestroomVisitsRef.current.has(guestId) || guestSocialVisitsRef.current.has(guestId)) return;
         const reply = guestRepliesRef.current.get(guestId);
         if (reply && now < reply.until) {
           guest.state = reply.isApprovalOk ? "cheer" : "receive";
@@ -1998,47 +2557,7 @@ export function OfficeCanvas3D({
         });
       }
 
-      // Muse result deliveries to Boss
-      resultDeliveriesRef.current.forEach((delivery, id) => {
-        const actor = actorsRef.current.get(id);
-        if (!actor) return;
-        actor.tag.dataset.delivery = delivery.phase;
-        actor.ty = 0;
-        actor.state = "present";
-        actor.docMesh.visible = delivery.phase !== "return";
-        if (delivery.phase === "handover") {
-          actor.tRot = Math.PI;
-          if (now >= delivery.holdUntil) {
-            actor.docMesh.visible = false;
-            delivery.phase = "return";
-            delivery.route = officeRoute(positions.floorPlan, positions.bossFront, delivery.home);
-            delivery.waypoint = 0;
-            setActorBubble(actor, null);
-          }
-          return;
-        }
-        const target = delivery.route[delivery.waypoint];
-        if (target) {
-          actor.tx = target.x;
-          actor.tz = target.z;
-          if (Math.hypot(actor.root.position.x - target.x, actor.root.position.z - target.z) < 0.18) {
-            delivery.waypoint++;
-          }
-        } else if (delivery.phase === "outbound") {
-          delivery.phase = "handover";
-          delivery.holdUntil = now + 2;
-          setActorBubble(actor, "Bàn giao kết quả", "present");
-        } else {
-          resultDeliveriesRef.current.delete(id);
-          delete actor.tag.dataset.delivery;
-          actor.tx = delivery.home.x;
-          actor.tz = delivery.home.z;
-          actor.tRot = Math.PI;
-          actor.state = "idle";
-          actor.docMesh.visible = false;
-          setActorBubble(actor, null);
-        }
-      });
+      // Staff resource deliveries are handled in advanceStaffResultDeliveries() before Boss departure checks.
 
       // Sleep transitions into the dormitory
       sleepTransitionsRef.current.forEach((transition, id) => {
@@ -2105,18 +2624,19 @@ export function OfficeCanvas3D({
         idx += 1;
         const leisure = leisurePlansRef.current.get(actor.id);
         const npcVisit = npcRestroomVisitsRef.current.get(actor.id);
+        const guestSocial = guestSocialVisitsRef.current.get(actor.id);
         const isDrinkingWater = leisure?.kind === "drink" && leisure.phase === "rest" && leisure.cafeServed === true;
         const isDrinkingCoffee = leisure?.kind === "coffee" && leisure.phase === "rest" && leisure.cafeServed === true;
         const isEatingSnack = leisure?.kind === "snack" && leisure.phase === "rest" && leisure.cafeServed === true;
         const isWashingFace =
           (leisure?.kind === "washFace" && leisure.phase === "rest") ||
           (npcVisit?.kind === "washFace" && npcVisit.phase === "rest");
-        const isSeatedGuest = actor.id.startsWith("__guest__") && !npcVisit;
+        const isSeatedGuest = actor.id.startsWith("__guest__") && !npcVisit && !guestSocial;
 
         if (actor.accessories.waterCup) actor.accessories.waterCup.visible = isDrinkingWater;
         if (actor.accessories.coffee) actor.accessories.coffee.visible = isDrinkingCoffee;
         if (actor.accessories.snack) actor.accessories.snack.visible = isEatingSnack;
-        if (actor.accessories.teacup) actor.accessories.teacup.visible = isSeatedGuest;
+        if (actor.accessories.teacup) actor.accessories.teacup.visible = isSeatedGuest || Boolean(guestSocial?.served);
 
         // Clean per-frame sub-joint reset so poses never leak across states
         actor.bodyGroup.rotation.x = 0;
@@ -2207,7 +2727,10 @@ export function OfficeCanvas3D({
                 actor.id === "__guard__" &&
                 Math.hypot(rx - positions.guardHome.x, rz - positions.guardHome.z) < 0.32;
               const atManagerChair =
-                actor.id === "__manager__" && actor.state === "sit" &&
+                actor.id === "__manager__" &&
+                actor.state === "sit" &&
+                !managerDeliveryRef.current &&
+                !npcVisit &&
                 Math.hypot(rx - positions.managerHome.x, rz - positions.managerHome.z) < 0.32;
               const atToilet =
                 actor.state === "sit" &&
@@ -2670,6 +3193,8 @@ export function OfficeCanvas3D({
       });
       secretaryQueueRef.current = [];
       secretaryDeliveryRef.current = null;
+      managerDeliveryRef.current = null;
+      managerBatchRef.current = createManagerBatchState();
       baristaServiceRef.current = null;
       cameraGlideRef.current = null;
       scene.environment = null;
@@ -2685,6 +3210,10 @@ export function OfficeCanvas3D({
       resultDeliveriesRef.current.clear();
       sleepTransitionsRef.current.clear();
       deskReturnsRef.current.clear();
+      npcRestroomVisitsRef.current.clear();
+      nextNpcRestroomRef.current.clear();
+      guestSocialVisitsRef.current.clear();
+      nextGuestSocialRef.current.clear();
       presentedEventsRef.current.clear();
       jobBubbleTimersRef.current.clear();
       guestRepliesRef.current.clear();
@@ -2693,7 +3222,7 @@ export function OfficeCanvas3D({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Rebuild environment dynamically when museCount or projects changes
+  // Rebuild environment dynamically when museCount or guest list changes
   useEffect(() => {
     const scene = sceneRef.current;
     const controls = controlsRef.current;
@@ -2701,7 +3230,7 @@ export function OfficeCanvas3D({
     const dirLight = dirLightRef.current;
     if (!scene) return;
 
-    const nextSig = `${museCount}::${projectsSig}`;
+    const nextSig = `${museCount}::${guestsLayoutSig}`;
     if (envSigRef.current === nextSig) return;
     envSigRef.current = nextSig;
 
@@ -2711,7 +3240,7 @@ export function OfficeCanvas3D({
       envGroupRef.current = null;
     }
 
-    const { group, positions } = buildOfficeEnvironment(scene, { museCount, projects });
+    const { group, positions } = buildOfficeEnvironment(scene, { museCount, guests: activeGuests });
     envGroupRef.current = group;
     positionsRef.current = positions;
     shadowDirtyRef.current = true;
@@ -2745,6 +3274,9 @@ export function OfficeCanvas3D({
     sleepTransitionsRef.current.clear();
     deskReturnsRef.current.clear();
     npcRestroomVisitsRef.current.clear();
+    guestSocialVisitsRef.current.clear();
+    requeueManagerInTransit(managerBatchRef.current, performance.now() / 1000);
+    managerDeliveryRef.current = null;
     workingDeskIndicesRef.current.clear();
     paintingDeskIndicesRef.current.clear();
     staffDeskMapRef.current.clear();
@@ -2802,7 +3334,7 @@ export function OfficeCanvas3D({
       baristaActor.tRot = positions.baristaHome.rot;
       if (baristaActor.accessories.tray) baristaActor.accessories.tray.visible = false;
     }
-  }, [museCount, projects, projectsSig]);
+  }, [museCount, activeGuests, guestsLayoutSig]);
 
   // Sync members, director, guests & approvals to 3D actors
   useEffect(() => {
@@ -2835,11 +3367,17 @@ export function OfficeCanvas3D({
     const activeIds = new Set(["__director__", "__secretary__", "__manager__", "__guard__", "__barista__"]);
     let actorsChanged = false;
 
-    // Sync Project Lounge Guests
+    // Sync Groupchat Lounge Guests
+    const guestById = new Map(activeGuests.map((g) => [g.id, g]));
     pos.loungeGuests.forEach((guestSpot, gi) => {
-      const guestId = `__guest__${guestSpot.projectId}`;
+      const latestGuest = guestById.get(guestSpot.guestId);
+      if (latestGuest) {
+        guestSpot.guestName = latestGuest.name;
+        guestSpot.projectId = latestGuest.project_id ?? null;
+      }
+      const guestId = `__guest__${guestSpot.guestId}`;
       activeIds.add(guestId);
-      const guestLabel = `Khách: ${guestSpot.projectName}`;
+      const guestLabel = `Khách: ${guestSpot.guestName}`;
       let guestActor = actorsRef.current.get(guestId);
       if (!guestActor) {
         guestActor = createChibi3D(scene, labelsEl, {
@@ -2859,7 +3397,7 @@ export function OfficeCanvas3D({
         actorsRef.current.set(guestId, guestActor);
         actorsChanged = true;
       } else {
-        if (!npcRestroomVisitsRef.current.has(guestId)) {
+        if (!npcRestroomVisitsRef.current.has(guestId) && !guestSocialVisitsRef.current.has(guestId)) {
           guestActor.tx = guestSpot.seatX;
           guestActor.tz = guestSpot.seatZ;
           guestActor.tRot = guestSpot.seatRot;
@@ -2881,27 +3419,31 @@ export function OfficeCanvas3D({
         !seededInitialApprovalsRef.current && (!Number.isFinite(ageMs) || ageMs > 15000);
       if (isStaleOnMount) return;
 
-      const guestSpot = pos.loungeGuests.find((g) => g.projectId === ev.project_id);
+      const matchingGuests = pos.loungeGuests.filter(
+        (g) => g.guestId === ev.project_id || g.projectId === ev.project_id,
+      );
+      const announceName =
+        matchingGuests.length === 1 ? matchingGuests[0]!.guestName : ev.project_name;
       bossApprovalAnnounceRef.current = {
-        text: `📋 Báo khách "${ev.project_name}": ${ev.label} đạt rồi!`,
+        text: `📋 Báo khách "${announceName}": ${ev.label} đạt rồi!`,
         until: performance.now() / 1000 + 4.5,
       };
-      if (guestSpot) {
+      for (const guestSpot of matchingGuests) {
         const reply =
           GUEST_APPROVAL_OK_REPLIES[Math.floor(Math.random() * GUEST_APPROVAL_OK_REPLIES.length)]!;
         secretaryQueueRef.current.push({
           kind: "approval_report",
-          rowAisleZ: guestSpot.serveZ + 0.85,
+          rowAisleZ: guestSpot.serveZ + 0.55,
           targetX: guestSpot.serveX,
           targetZ: guestSpot.serveZ,
           targetRot: guestSpot.serveRot,
           bubbleText: `${ev.label} đạt rồi anh ạ!`,
-          guestActorId: `__guest__${ev.project_id}`,
+          guestActorId: `__guest__${guestSpot.guestId}`,
           guestReplyText: reply,
         });
       }
     });
-    if (recentApprovals.length > 0 || staffMembers.length > 0 || projects.length > 0) {
+    if (recentApprovals.length > 0 || staffMembers.length > 0 || activeGuests.length > 0) {
       seededInitialApprovalsRef.current = true;
     }
 
@@ -3184,14 +3726,18 @@ export function OfficeCanvas3D({
         const deliveryEvent = m.event_id || memberTask?.status || "presenting";
         if (presentedEventsRef.current.get(m.id) !== deliveryEvent && !resultDeliveriesRef.current.has(m.id)) {
           presentedEventsRef.current.set(m.id, deliveryEvent);
+          handoverSeqRef.current += 1;
+          const handoverKey = `${m.id}::${deliveryEvent}::#${handoverSeqRef.current}`;
           resultDeliveriesRef.current.set(m.id, {
             phase: "outbound",
             waypoint: 0,
             holdUntil: 0,
             home: { x: desk.x, z: desk.z },
-            route: officeRoute(pos.floorPlan, actor.root.position, pos.bossFront),
+            route: officeRoute(pos.floorPlan, actor.root.position, pos.managerFront),
+            handoverKey,
+            label: m.bubble_text || memberTask?.task_type || "Tài nguyên",
           });
-          setActorBubble(actor, "Mang kết quả về bàn giao", "present");
+          setActorBubble(actor, "Mang kết quả giao trưởng phòng", "present");
         } else if (!resultDeliveriesRef.current.has(m.id)) {
           actor.tx = desk.x;
           actor.tz = desk.z;
@@ -3310,6 +3856,10 @@ export function OfficeCanvas3D({
         deskReturnsRef.current.delete(id);
         npcRestroomVisitsRef.current.delete(id);
         nextNpcRestroomRef.current.delete(id);
+        guestSocialVisitsRef.current.delete(id);
+        for (const key of nextGuestSocialRef.current.keys()) {
+          if (key.startsWith(`${id}::`)) nextGuestSocialRef.current.delete(key);
+        }
         presentedEventsRef.current.delete(id);
         jobBubbleTimersRef.current.delete(id);
         guestRepliesRef.current.delete(id);
@@ -3319,7 +3869,7 @@ export function OfficeCanvas3D({
     if (actorsChanged) {
       shadowDirtyRef.current = true;
     }
-  }, [director, bossDisplayName, secretaryDisplayName, members, staffMembers, tasks, projects, projectsSig, recentApprovals, usageReports, selectedMemberId]);
+  }, [director, bossDisplayName, secretaryDisplayName, members, staffMembers, tasks, activeGuests, guestsSig, recentApprovals, usageReports, selectedMemberId]);
 
   // Smooth camera glide when user picks a zone preset button in the HUD
   useEffect(() => {
