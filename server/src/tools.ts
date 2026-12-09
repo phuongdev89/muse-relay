@@ -4913,9 +4913,22 @@ export const saveDeskStudioStoryboard = db.transaction(
         position: position + 1,
       })),
     );
-    const defaultImageEdges = topologyChanged && project.tool_id === "cinemaflow"
+    const existingImageEdges = topologyChanged ? [] : (
+      Array.isArray(previous.imageEdges) ? previous.imageEdges :
+        Array.isArray(previousStoryboard.imageEdges) ? previousStoryboard.imageEdges : []
+    );
+    const requiredImageEdges = project.tool_id === "cinemaflow" && (topologyChanged || project.orchestrator === "desk")
       ? normalizeAndValidateImageEdges(undefined, count, 0, new Map())
       : [];
+    const imageEdges = [
+      ...existingImageEdges,
+      ...requiredImageEdges.filter((required) =>
+        !existingImageEdges.some((edge) =>
+          isRecord(edge) && edge.from === required.from && edge.to === required.to,
+        ),
+      ),
+    ];
+    const syncImageEdges = topologyChanged || requiredImageEdges.length > 0;
     const scenes = plans.map((plan) => {
       const existing: unknown = previousScenes[findStudioScene(previous, plan.id)];
       const current = isRecord(existing) ? existing : {};
@@ -4935,14 +4948,15 @@ export const saveDeskStudioStoryboard = db.transaction(
       sceneCount: count,
       scenes,
       deskReferenceEdges,
-      ...(topologyChanged ? { imageEdges: defaultImageEdges, videoEdges: [], nodePositions: {} } : {}),
+      ...(syncImageEdges ? { imageEdges } : {}),
+      ...(topologyChanged ? { videoEdges: [], nodePositions: {} } : {}),
       storyboard: {
         ...previousStoryboard,
         topic,
         category: nonEmptyString(previousStoryboard.category) ?? "creative",
         totalDurationSeconds: plans.reduce((seconds, plan) => seconds + plan.durationSeconds, 0),
         scenes: plans,
-        ...(topologyChanged ? { imageEdges: defaultImageEdges } : {}),
+        ...(syncImageEdges ? { imageEdges } : {}),
       },
     };
     updateProjectStateStmt.run(JSON.stringify(state), project.state_revision + 1, new Date().toISOString(), projectId, ownerId);

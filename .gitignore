@@ -15,6 +15,8 @@ data/
 nohup.out
 muse_cursor.json
 .scratch/
+/:memory:
+/:memory:-*
 
 # ---- machine-local tooling state (never commit) ----
 # .muse/ = muse-chat gateway channel config (contains a gateway api_key)
