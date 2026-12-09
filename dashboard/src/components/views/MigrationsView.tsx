@@ -47,6 +47,7 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
   const [rollbackTargetSeq, setRollbackTargetSeq] = useState<string>("");
   const [targetSemver, setTargetSemver] = useState("");
   const [notes, setNotes] = useState("");
+  const [claimTtlMinutes, setClaimTtlMinutes] = useState("30");
   const [prompt, setPrompt] = useState("");
   const [formError, setFormError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -209,12 +210,19 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
       return;
     }
 
+    const parsedTtl = Number(claimTtlMinutes.trim() || "30");
+    const validTtl =
+      Number.isInteger(parsedTtl) && parsedTtl >= 1 && parsedTtl <= 1440
+        ? parsedTtl
+        : 30;
+
     setSubmitting(true);
     const { migration, sync, error } = await createAndDispatchMigration({
       semver: trimmedSemver,
       direction,
       prompt: trimmedPrompt,
       notes: trimmedNotes || undefined,
+      claim_ttl_minutes: validTtl,
       target_migration_seq: rollbackTargetSeq ? Number(rollbackTargetSeq) : null,
       target_semver: trimmedTargetSemver || null,
     });
@@ -550,6 +558,22 @@ export function MigrationsView(props: { onFleetChanged?: () => void }) {
                 maxLength={500}
                 placeholder={t("mig.notesPlaceholder")}
                 onChange={(e) => setNotes(e.target.value)}
+              />
+            </div>
+
+            <div className="mig-field">
+              <label className="mig-label" htmlFor="mig-claim-ttl">
+                {t("mig.claimTtlLabel")}
+              </label>
+              <input
+                id="mig-claim-ttl"
+                type="number"
+                min={1}
+                max={1440}
+                step={1}
+                value={claimTtlMinutes}
+                title={t("mig.claimTtlHint")}
+                onChange={(e) => setClaimTtlMinutes(e.target.value)}
               />
             </div>
           </div>

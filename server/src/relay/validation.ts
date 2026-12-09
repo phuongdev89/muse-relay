@@ -350,11 +350,21 @@ export function validateParams(
       "prompt",
       "aspect_ratio",
       "duration_seconds",
+      "video_mode",
       "reference_file_paths",
       "thread_id",
       "reply_to",
     ]);
-    const filePaths = readReferenceFilePaths(params, 2);
+    const rawVideoMode = params.video_mode;
+    if (
+      rawVideoMode !== undefined &&
+      rawVideoMode !== "frames" &&
+      rawVideoMode !== "ingredients"
+    ) {
+      throw new Error("video_mode must be 'frames' or 'ingredients'");
+    }
+    const videoMode = rawVideoMode ?? "ingredients";
+    const filePaths = readReferenceFilePaths(params, videoMode === "frames" ? 2 : 5);
     const replyTo = readReplyTo(params);
     return {
       action,
@@ -363,6 +373,7 @@ export function validateParams(
         thread_id: readThreadId(params),
         aspect_ratio: readAspectRatio(params, ["9:16", "16:9"], "9:16"),
         duration_seconds: readIntInRange(params, "duration_seconds", 8, 4, 10),
+        ...(rawVideoMode !== undefined ? { video_mode: rawVideoMode } : {}),
         ...(filePaths ? { reference_file_paths: filePaths } : {}),
         ...(replyTo ? { reply_to: replyTo } : {}),
       },

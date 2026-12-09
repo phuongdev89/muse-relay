@@ -12,6 +12,7 @@ import {
 } from "../../lib/api";
 import {
   mergeMuseThreadItems,
+  useChatThreadPolling,
   useReverseScrollRestore,
   useReplyScroll,
 } from "../../lib/threadPaging";
@@ -68,8 +69,6 @@ interface OptimisticSend {
   error?: string;
   messageId?: string;
 }
-
-const POLL_MS = 10000;
 
 export function MuseRoom(props: {
   muse: Muse;
@@ -227,18 +226,14 @@ export function MuseRoom(props: {
     isNearBottomRef.current = true;
     setIsNearBottom(true);
     void load();
-    const tmr = setInterval(() => {
-      if (!document.hidden) void load();
-    }, POLL_MS);
-    const onVisibilityChange = () => {
-      if (!document.hidden) void load();
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      clearInterval(tmr);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
   }, [load, props.refreshTrigger]);
+
+  const waitingForAgent = pending.some((send) => send.status === "pending") ||
+    items.some(({ message, result }) => {
+      const state = ownerState(message.status, message.expires_at, message.claim_expires_at);
+      return !result && (state === "pending" || state === "processing");
+    });
+  useChatThreadPolling(load, true, waitingForAgent);
 
   const latestReplyAt = items.reduce((latest, item) => (
     item.result ? Math.max(latest, Date.parse(item.result.created_at) || 0) : latest

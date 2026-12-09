@@ -471,6 +471,7 @@ export function initSchema(db: Database.Database): void {
       target_semver TEXT,
       prompt TEXT NOT NULL CHECK (length(prompt) BETWEEN 1 AND 20000),
       notes TEXT,
+      claim_ttl_minutes INTEGER CHECK (claim_ttl_minutes IS NULL OR claim_ttl_minutes BETWEEN 1 AND 1440),
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
       UNIQUE (owner_id, seq)
     );
@@ -855,6 +856,7 @@ function migrateLegacyColumnsAndJson(db: Database.Database): void {
       db.exec("ALTER TABLE relay_muses ADD COLUMN last_qa_at TEXT");
     }
   }
+  ensureColumn(db, "relay_migrations", "claim_ttl_minutes", "INTEGER");
 
   // 2. Rename relay_openai_messages.dropbox_paths -> file_paths.
   const openaiCols = db

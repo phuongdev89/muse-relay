@@ -3610,6 +3610,7 @@ export async function createAndDispatchMigration(input: {
   direction: PatchDirection;
   prompt: string;
   notes?: string;
+  claim_ttl_minutes?: number;
   target_migration_seq?: number | null;
   target_semver?: string | null;
 }): Promise<{

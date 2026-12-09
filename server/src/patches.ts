@@ -42,6 +42,7 @@ interface MigrationRow {
   target_semver: string | null;
   prompt: string;
   notes: string | null;
+  claim_ttl_minutes: number | null;
   created_at: string;
 }
 
@@ -86,6 +87,7 @@ interface PatchRow {
   direction: PatchDirection;
   status: "pending" | "processing" | "applied" | "failed";
   expires_at: string;
+  claim_expires_at: string | null;
   claimed_at: string | null;
   completed_at: string | null;
   attempts: number;
@@ -441,7 +443,7 @@ function loadOwnerFleetPatchState(ownerId: string): {
 } {
   const migrations = db
     .prepare(
-      `SELECT id, owner_id, seq, semver, direction, target_migration_seq, target_semver, prompt, notes, created_at
+      `SELECT id, owner_id, seq, semver, direction, target_migration_seq, target_semver, prompt, notes, claim_ttl_minutes, created_at
        FROM relay_migrations
        WHERE owner_id = ?
        ORDER BY seq ASC`,
@@ -464,7 +466,7 @@ function loadOwnerFleetPatchState(ownerId: string): {
 
   const patches = db
     .prepare(
-      `SELECT id, owner_id, recipient, version_seq, migration_id, migration_seq, semver, direction, status, expires_at, claimed_at, completed_at, attempts, created_at
+      `SELECT id, owner_id, recipient, version_seq, migration_id, migration_seq, semver, direction, status, expires_at, claim_expires_at, claimed_at, completed_at, attempts, created_at
        FROM relay_patches
        WHERE owner_id = ?
        ORDER BY version_seq ASC`,
@@ -837,6 +839,7 @@ async function runSyncMigrationsForOwner(
           direction: row.direction,
           status: row.status,
           expires_at: row.expires_at,
+          claim_expires_at: null,
           claimed_at: null,
           completed_at: null,
           attempts: 0,
@@ -1068,6 +1071,25 @@ export function mountPatches(app: Express): void {
         targetSemver = semverRaw;
       }
 
+      const DEFAULT_CLAIM_TTL_MINUTES = 30;
+      let claimTtlMinutes = DEFAULT_CLAIM_TTL_MINUTES;
+      if (
+        body.claim_ttl_minutes !== undefined &&
+        body.claim_ttl_minutes !== null &&
+        body.claim_ttl_minutes !== ""
+      ) {
+        const parsedTtl = Number(body.claim_ttl_minutes);
+        if (
+          !Number.isInteger(parsedTtl) ||
+          parsedTtl < 1 ||
+          parsedTtl > 1440
+        ) {
+          res.status(400).json({ error: "invalid_claim_ttl_minutes" });
+          return;
+        }
+        claimTtlMinutes = parsedTtl;
+      }
+
       const migration = db.transaction(() => {
         const latest = db
           .prepare(
@@ -1081,8 +1103,8 @@ export function mountPatches(app: Express): void {
 
         db.prepare(
           `INSERT INTO relay_migrations
-             (id, owner_id, seq, semver, direction, target_migration_seq, target_semver, prompt, notes, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (id, owner_id, seq, semver, direction, target_migration_seq, target_semver, prompt, notes, claim_ttl_minutes, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           id,
           ownerId,
@@ -1093,6 +1115,7 @@ export function mountPatches(app: Express): void {
           targetSemver,
           promptRaw,
           notes,
+          claimTtlMinutes,
           createdAt,
         );
 
@@ -1106,6 +1129,7 @@ export function mountPatches(app: Express): void {
           target_semver: targetSemver,
           prompt: promptRaw,
           notes,
+          claim_ttl_minutes: claimTtlMinutes,
           created_at: createdAt,
         } satisfies MigrationRow;
       })();
@@ -1190,6 +1214,35 @@ export function mountPatches(app: Express): void {
         const musePatches = state.patches.filter(
           (p) => p.recipient.toLowerCase() === rec,
         );
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        for (const p of musePatches) {
+          if (p.migration_id !== migration.id || p.status !== "processing") {
+            continue;
+          }
+          const claimExpMs = p.claim_expires_at
+            ? Date.parse(p.claim_expires_at)
+            : Number.NaN;
+          const patchExpMs = Date.parse(p.expires_at);
+          const leaseExpired =
+            !Number.isNaN(claimExpMs) && claimExpMs <= nowMs;
+          const windowExpired =
+            !Number.isNaN(patchExpMs) && patchExpMs <= nowMs;
+          if (!leaseExpired && !windowExpired) continue;
+
+          const upd = db
+            .prepare(
+              `UPDATE relay_patches
+               SET status = 'failed', completed_at = ?, claim_expires_at = NULL
+               WHERE id = ? AND owner_id = ? AND status = 'processing'`,
+            )
+            .run(nowIso, p.id, ownerId);
+          if (upd.changes > 0) {
+            p.status = "failed";
+            p.completed_at = nowIso;
+            p.claim_expires_at = null;
+          }
+        }
         const maxSeq = currentMuseMaxVersionSeq(muse, musePatches);
         const activeOrDone = musePatches.some(
           (p) =>

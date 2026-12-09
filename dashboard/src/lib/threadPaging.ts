@@ -1,5 +1,34 @@
-import { useCallback, useLayoutEffect, useRef, type MutableRefObject, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, type MutableRefObject, type RefObject } from "react";
 import type { GroupBubble, OpenAIMessage, ThreadItem } from "../types";
+
+export function useChatThreadPolling(
+  load: () => Promise<void>,
+  enabled: boolean,
+  waitingForAgent: boolean,
+  idleIntervalMs = 10_000,
+) {
+  useEffect(() => {
+    if (!enabled) return;
+    const intervalMs = waitingForAgent ? 1_500 : idleIntervalMs;
+    let inFlight = false;
+    const refresh = async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      try {
+        await load();
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = setInterval(() => void refresh(), intervalMs);
+    const onVisible = () => void refresh();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [load, enabled, waitingForAgent, idleIntervalMs]);
+}
 
 /**
  * Merges a page of records into an existing chronologically ordered list by

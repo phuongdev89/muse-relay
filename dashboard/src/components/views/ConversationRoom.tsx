@@ -36,6 +36,7 @@ import {
   mergeGroupBubbles,
   mergeMuseThreadItems,
   mergeOpenAIMessages,
+  useChatThreadPolling,
   useReverseScrollRestore,
   useReplyScroll,
 } from "../../lib/threadPaging";
@@ -115,7 +116,6 @@ import { ImageMembersDialog } from "../image/ImageMembersDialog";
 import { ImageJobContent } from "../image/ImageJobContent";
 import "../image/ImageAgents.css";
 
-const POLL_MS = 10000;
 
 const MODE_KEY: Record<ConversationMode, I18nKey> = {
   muse_single: "convMode.muse_single",
@@ -644,11 +644,19 @@ export function ConversationRoom(props: {
     setIsNearBottom(true);
 
     void load();
-    const shouldPoll = usesSingleMuse || usesGroupMuse || embedded;
-    if (!shouldPoll) return;
-    const tmr = setInterval(() => void load(), embedded ? 3000 : POLL_MS);
-    return () => clearInterval(tmr);
-  }, [load, usesSingleMuse, usesGroupMuse, embedded]);
+  }, [load]);
+
+  const waitingForAgent = optimisticSends.some((send) => send.status === "pending") ||
+    museItems.some(({ message, result }) => {
+      const state = ownerState(message.status, message.expires_at, message.claim_expires_at);
+      return !result && (state === "pending" || state === "processing");
+    }) ||
+    groupBubbles.some((bubble) => bubble.state === "pending" || bubble.state === "processing") ||
+    openaiMsgs.some((message) => message.status === "pending");
+  useChatThreadPolling(
+    load, usesSingleMuse || usesGroupMuse || embedded || waitingForAgent,
+    waitingForAgent, embedded ? 3_000 : undefined,
+  );
 
   const paginationMeta = useMemo(() => {
     const oldestMuseMs =
@@ -1292,7 +1300,7 @@ export function ConversationRoom(props: {
 
     if (paginationMeta.watermarkMs !== null) {
       const wm = paginationMeta.watermarkMs;
-      return merged.filter((it) => it.id.startsWith("opt-") || it.sortMs >= wm);
+      return merged.filter((it) => it.isTyping || it.id.startsWith("opt-") || it.sortMs >= wm);
     }
 
     return merged;
@@ -1498,7 +1506,7 @@ export function ConversationRoom(props: {
   // openaiMsgs changes, while still reading fresh history at dispatch time).
   const unifiedRef = useRef<UnifiedItem[]>([]);
   unifiedRef.current = unifiedItems;
-  // Dispatch-once guard per row per session: load() re-runs every POLL_MS and
+  // Dispatch-once guard per row per session: load() re-runs on each poll and
   // re-fetches the same pending rows — without this Set each poll would
   // re-dispatch them (and a row stays pending until its update lands).
   const pendingDispatchedRef = useRef<Set<string>>(new Set());

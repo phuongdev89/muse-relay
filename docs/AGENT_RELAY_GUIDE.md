@@ -1,0 +1,46 @@
+# Hướng dẫn chi tiết kết nối & vận hành Agent Relay
+
+Tài liệu này lưu hướng dẫn chi tiết cho agent khi cài đặt, kết nối và vận hành Muse Relay. Bản tóm tắt gửi qua chat chỉ giữ thông tin kết nối, khóa cấu hình, public key, liên kết repo và đường dẫn tới tài liệu này.
+
+## 1. Liên kết repo & quy ước version/seq từ Release Tag
+
+- **Relay Helper**: `https://github.com/phuongdev89/muse-relay-helper` (branch `main`)
+- **Relay Watcher**: `https://github.com/phuongdev89/muse-webapp-relay-watcher` (branch `main`)
+
+### Xác định `RELAY_VERSION` và `PATCH_SEQ`
+- Lấy từ **release tag** mới nhất của repo tương ứng (ví dụ `git describe --tags --abbrev=0` hoặc mục Releases trên GitHub).
+- Quy ước tag: `v<semver>` (ví dụ `v2.0.3`), kèm `patch_seq` (số nguyên) trong tag annotation / release notes (hoặc dạng `v<semver>-seq.<N>`).
+- Lưu bền `RELAY_VERSION`, `PATCH_SEQ`, `LAST_SEEN_PATCH_SEQ`, `VERSION_SEQ` trong state file của relay. Fix local không tự tăng version/seq.
+
+## 2. Bảo mật & Secure Vault
+
+- **Không** gửi `RELAY_TOKEN`, `RELAY_SIGNING_SECRET` hoặc server secret qua chat.
+- `RELAY_TOKEN` chỉ nhận qua **Secure Vault** (custom connector `api_key`, header `X-Relay-Token`, `api_hosts` chỉ gồm đúng gateway host).
+- `PATCH_PUBLIC_KEY` (Ed25519 raw 32-byte base64) dùng để xác minh manifest bản vá; ghim vào state file bền của relay.
+
+## 3. Giao thức kết nối lai (WS chuông thuần + HTTP claim/submit)
+
+- Mọi request tới gateway host gửi kèm `User-Agent: AgentRelayGateway/<RELAY_VERSION>` và tắt HTTP redirect cho request mang credential.
+- **WebSocket** (`GET wss://<host>/functions/v1/ws`):
+  - Headers: `x-relay-token`, `X-Relay-Version`, `X-Patch-Seq`, `User-Agent`.
+  - Frame `message_available` / `patch_available` chỉ là chuông báo; claim nguyên tử chỉ thực hiện qua HTTP `POST /functions/v1/claim_message` hoặc `/functions/v1/claim_patch`.
+  - Gửi `ping` JSON mỗi 75s kèm `relay_version`, `patch_seq`, `status` (`Live` | `Sleep`); trả native pong cho native ping (30s).
+- **HTTP Claim / Submit**:
+  - `POST /functions/v1/claim_message` (`{}` hoặc `{"wait_seconds": 20}`).
+  - `POST /functions/v1/submit_result` kèm `X-Worker-Chat-Id`, `X-Runner-Id`.
+  - Upload tài nguyên `gw://` qua `POST /functions/v1/upload` (bắt buộc `X-Message-Id`, `X-Claim-Id`, khuyến nghị `X-Content-Sha256`).
+
+## 4. Kênh vá bảo trì Ed25519
+
+- `POST /functions/v1/claim_patch` và `POST /functions/v1/submit_patch_result`.
+- Quy trình fail-closed:
+  1. Kiểm tra manifest đủ 12 trường (`patch_id`, `recipient_id`, `version_seq`, `semver`, `direction`, `target_patch_seq`, `target_semver`, `issued_at`, `expires_at`, `nonce`, `operations`, `artifact_sha256`), `version_seq > LAST_SEEN_PATCH_SEQ`, `nonce` chưa dùng, `expires_at` trong tương lai `<= 7` ngày.
+  2. Xác minh chữ ký Ed25519 trên canonical JSON bằng `PATCH_PUBLIC_KEY` đã ghim.
+  3. Tải artifact (nếu có) và đối chiếu `artifact_sha256`.
+  4. Chờ owner cho phép -> snapshot trạng thái hiện tại -> thực thi từng operation -> chạy test -> cập nhật `RELAY_VERSION`, `PATCH_SEQ`, `LAST_SEEN_PATCH_SEQ`, `nonce` -> `submit_patch_result` (`applied` hoặc rollback + `failed`).
+  5. Submit kết quả trước `claim_expires_at` (mặc định 30 phút hoặc theo cấu hình của bản vá).
+
+## 5. Runner, Watcher, Hooks & Supervisor
+
+- Cài đặt và kiểm tra theo `docs/RELAY_GATEWAY.md`, `docs/GUIDE.md`, `relay.py`, `tests/` trong `muse-relay-helper` và `README.md`, `space.json`, `server/src/privileged.ts` trong `muse-webapp-relay-watcher`.
+- Đảm bảo 5 thư mục inbox (`0_exception`..`4_failed`), 5 hook (`claim`, `stuck-chat`, `watchdog`, `claim-patch`, `watcher`), và 2 scheduled task 5 phút (`gateway-relay-poll`, `giam-sat-relay-refresh`).

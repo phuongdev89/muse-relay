@@ -524,6 +524,7 @@ export type PatchDirection = "upgrade" | "downgrade" | "rollback";
 
 export interface RelayMigration {
   id: string;
+  claim_ttl_minutes?: number | null;
   seq: number;
   semver: string;
   direction: PatchDirection;

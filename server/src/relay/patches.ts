@@ -603,8 +603,27 @@ export function claimPatch(
         };
       }
 
+      let leaseMs = CLAIM_LEASE_MS;
+      if (candidate.migration_id) {
+        const migRow = db
+          .prepare(
+            `SELECT claim_ttl_minutes FROM relay_migrations WHERE id = ? LIMIT 1`,
+          )
+          .get(candidate.migration_id) as
+          | { claim_ttl_minutes: number | null }
+          | undefined;
+        if (
+          migRow &&
+          typeof migRow.claim_ttl_minutes === "number" &&
+          Number.isFinite(migRow.claim_ttl_minutes) &&
+          migRow.claim_ttl_minutes >= 1
+        ) {
+          leaseMs = Math.round(migRow.claim_ttl_minutes) * 60 * 1000;
+        }
+      }
+
       const claimId = randomUUID();
-      const claimExpiresAt = new Date(Date.now() + CLAIM_LEASE_MS).toISOString();
+      const claimExpiresAt = new Date(Date.now() + leaseMs).toISOString();
       const nextAttempts = (Number(candidate.attempts) || 0) + 1;
 
       const upd = db
