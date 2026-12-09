@@ -5,6 +5,9 @@ import { relayEvents } from "./events.js";
 import { ensureStudioWorkspace } from "./studioWorkspace.js";
 import {
   attachDeskCharacterReference,
+  clearDeskCharacterReferences,
+  setDeskCharacterPrompt,
+  updateDeskProjectConfig,
   createStudioProject,
   enqueueDeskStudioJob,
   generateDeskCharacterReference,
@@ -97,11 +100,15 @@ export function mountDeskStudio(router: Router): void {
       const input = body as Record<string, unknown>;
       const projectId = String(req.params.id);
       const { ownerId } = deskPrincipal(req);
-      if (input.asset_id !== undefined && input.prompt === undefined) {
-        const result = attachDeskCharacterReference(projectId, ownerId, input.asset_id);
+      if (input.asset_id !== undefined) {
+        const result = attachDeskCharacterReference(projectId, ownerId, input.asset_id, input.prompt);
         deskAudit(req, "character_reference.attach", result.asset_id);
         res.json(result);
-      } else if (input.asset_id === undefined && typeof input.prompt === "string" && input.prompt.trim()) {
+      } else if (input.prompt_only === true && typeof input.prompt === "string" && input.prompt.trim()) {
+        const result = setDeskCharacterPrompt(projectId, ownerId, input.prompt);
+        deskAudit(req, "character_reference.prompt", projectId);
+        res.json(result);
+      } else if (typeof input.prompt === "string" && input.prompt.trim()) {
         deskAudit(req, "character_reference.generate", projectId);
         await generateDeskCharacterReference(req, res, projectId, ownerId);
       } else {
@@ -111,6 +118,27 @@ export function mountDeskStudio(router: Router): void {
       next(error instanceof StudioError ? new DeskError(error.status, error.code) : error);
     }
   });
+
+  router.delete("/projects/:id/character-reference", handleStudioRoute((req, res) => {
+    const projectId = String(req.params.id);
+    const { ownerId } = deskPrincipal(req);
+    const assetId = typeof req.query.asset_id === "string" ? req.query.asset_id : undefined;
+    const result = clearDeskCharacterReferences(projectId, ownerId, assetId);
+    deskAudit(req, "character_reference.delete", assetId ?? projectId);
+    res.json(result);
+  }));
+
+  router.patch("/projects/:id/config", handleStudioRoute((req, res) => {
+    const body: unknown = req.body;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new DeskError(400, "invalid_body");
+    }
+    const projectId = String(req.params.id);
+    const { ownerId } = deskPrincipal(req);
+    const result = updateDeskProjectConfig(projectId, ownerId, body as Record<string, unknown>);
+    deskAudit(req, "project.config.update", projectId);
+    res.json(result);
+  }));
 
   router.post("/projects/:id/jobs", handleStudioRoute((req, res) => {
     const { ownerId } = deskPrincipal(req);

@@ -248,6 +248,9 @@ export function getUnapprovedImageNodeKey(
   assets: CinemaFlowAssetState[] = [],
 ): string | null {
   if (!media || media.type !== "image" || !media.nodeKey) return null;
+  if (media.nodeKey === "characters" || media.nodeKey === "character") {
+    return "character";
+  }
   const match = /^(asset|start|end)_(\d+)$/.exec(media.nodeKey);
   if (!match) return null;
   const kind = match[1];

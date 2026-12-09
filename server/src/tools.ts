@@ -5637,8 +5637,14 @@ const appendCharacterReference = db.transaction(
   },
 );
 
-export function attachDeskCharacterReference(projectId: string, ownerId: string, assetId: unknown) {
+export function attachDeskCharacterReference(
+  projectId: string,
+  ownerId: string,
+  assetId: unknown,
+  prompt?: unknown,
+) {
   if (typeof assetId !== "string" || !UUID_RE.test(assetId)) throw new StudioError(400, "invalid_asset_id");
+  const normalizedPrompt = typeof prompt === "string" ? prompt.trim() : undefined;
   const project = getStudioProjectRow(projectId, ownerId);
   if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
   const asset = getDeskAsset(projectId, ownerId, assetId);
@@ -5647,11 +5653,117 @@ export function attachDeskCharacterReference(projectId: string, ownerId: string,
     throw new StudioError(400, "invalid_character_image");
   }
   const candidate = { id: assetId, file_path: `gw://${asset.id}/${asset.filename}` };
-  const updated = appendCharacterReference.immediate(projectId, ownerId, candidate);
+  const updated = appendCharacterReference.immediate(projectId, ownerId, candidate, normalizedPrompt);
   if (updated.state_revision !== project.state_revision) {
     relayEvents.emitToolProjectUpdated(projectId, updated);
   }
   return { asset_id: assetId, ...updated };
+}
+
+export function setDeskCharacterPrompt(projectId: string, ownerId: string, prompt: unknown) {
+  if (typeof prompt !== "string" || !prompt.trim()) throw new StudioError(400, "invalid_prompt");
+  const normalizedPrompt = prompt.trim();
+  const updated = db.transaction(() => {
+    const project = getStudioProjectRow(projectId, ownerId);
+    if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
+    const state = parseJsonObject(project.state_json);
+    const candidates = readCharacterImages(state);
+    if (state.characterPrompt === normalizedPrompt) {
+      return { prompt: normalizedPrompt, candidates, state_revision: project.state_revision, updated_at: project.updated_at };
+    }
+    const stateRevision = project.state_revision + 1;
+    const updatedAt = new Date().toISOString();
+    const nextState = { ...state, characterPrompt: normalizedPrompt };
+    updateProjectStateStmt.run(JSON.stringify(nextState), stateRevision, updatedAt, projectId, ownerId);
+    if (project.orchestrator === "desk") {
+      db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
+        .run(stateRevision, projectId, ownerId);
+    }
+    return { prompt: normalizedPrompt, candidates, state_revision: stateRevision, updated_at: updatedAt };
+  }).immediate();
+  relayEvents.emitToolProjectUpdated(projectId, updated);
+  return updated;
+}
+
+export function clearDeskCharacterReferences(projectId: string, ownerId: string, assetId?: unknown) {
+  if (assetId !== undefined && (typeof assetId !== "string" || !UUID_RE.test(assetId))) {
+    throw new StudioError(400, "invalid_asset_id");
+  }
+  const updated = db.transaction(() => {
+    const project = getStudioProjectRow(projectId, ownerId);
+    if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
+    const state = parseJsonObject(project.state_json);
+    const images = readCharacterImages(state);
+    const nextImages = typeof assetId === "string"
+      ? images.filter((image) => (isRecord(image) ? image.id !== assetId : true))
+      : [];
+    if (nextImages.length === images.length) {
+      return { candidates: images, state_revision: project.state_revision, updated_at: project.updated_at };
+    }
+    const stateRevision = project.state_revision + 1;
+    const updatedAt = new Date().toISOString();
+    const nextState = { ...state, characterImages: nextImages };
+    updateProjectStateStmt.run(JSON.stringify(nextState), stateRevision, updatedAt, projectId, ownerId);
+    if (project.orchestrator === "desk") {
+      db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
+        .run(stateRevision, projectId, ownerId);
+    }
+    return { candidates: nextImages, state_revision: stateRevision, updated_at: updatedAt };
+  }).immediate();
+  relayEvents.emitToolProjectUpdated(projectId, updated);
+  return updated;
+}
+
+export function updateDeskProjectConfig(
+  projectId: string,
+  ownerId: string,
+  input: { aspect_ratio?: unknown; image_count?: unknown; video_count?: unknown; video_duration?: unknown },
+) {
+  const updated = db.transaction(() => {
+    const project = getStudioProjectRow(projectId, ownerId);
+    if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
+    const state = parseJsonObject(project.state_json);
+    const nextState: Record<string, unknown> = { ...state };
+    if (input.aspect_ratio !== undefined) {
+      if (typeof input.aspect_ratio !== "string" || !["16:9", "9:16", "1:1"].includes(input.aspect_ratio)) {
+        throw new StudioError(400, "invalid_aspect_ratio");
+      }
+      nextState.aspectRatio = input.aspect_ratio;
+    }
+    if (input.image_count !== undefined) {
+      if (typeof input.image_count !== "number" || !Number.isInteger(input.image_count) || input.image_count < 1 || input.image_count > 10) {
+        throw new StudioError(400, "invalid_image_count");
+      }
+      nextState.genCountPerNode = input.image_count;
+    }
+    if (input.video_count !== undefined) {
+      if (typeof input.video_count !== "number" || !Number.isInteger(input.video_count) || input.video_count < 1 || input.video_count > 10) {
+        throw new StudioError(400, "invalid_video_count");
+      }
+      nextState.videoGenCountPerNode = input.video_count;
+    }
+    if (input.video_duration !== undefined) {
+      if (typeof input.video_duration !== "number" || !Number.isInteger(input.video_duration) || input.video_duration < 1 || input.video_duration > 60) {
+        throw new StudioError(400, "invalid_video_duration");
+      }
+      nextState.videoDuration = input.video_duration;
+    }
+    const stateRevision = project.state_revision + 1;
+    const updatedAt = new Date().toISOString();
+    updateProjectStateStmt.run(JSON.stringify(nextState), stateRevision, updatedAt, projectId, ownerId);
+    db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
+      .run(stateRevision, projectId, ownerId);
+    return {
+      aspect_ratio: nextState.aspectRatio,
+      image_count: nextState.genCountPerNode,
+      video_count: nextState.videoGenCountPerNode,
+      video_duration: nextState.videoDuration,
+      state_revision: stateRevision,
+      updated_at: updatedAt,
+    };
+  }).immediate();
+  relayEvents.emitToolProjectUpdated(projectId, updated);
+  return updated;
 }
 
 function finishGeneratedCharacterReference(
@@ -5687,24 +5799,50 @@ export async function generateDeskCharacterReference(
   }
 
   if (deskStudioDraining || isSubmitFrozen()) throw new StudioError(503, "submit_frozen");
-  const [worker] = assignGenerationMuses(project, "image", 1, false);
-  if (!worker) throw new StudioError(503, "no_live_muse");
+  const rawCount = req.body.count ?? state.genCountPerNode ?? 1;
+  const count = Math.max(1, Math.min(Number.isInteger(Number(rawCount)) ? Number(rawCount) : 1, 10));
+  const workers = assignGenerationMuses(project, "image", count, false);
+  if (workers.length === 0) throw new StudioError(503, "no_live_muse");
   const conversation = ensureCinemaManagerConversation(projectId, ownerId, false);
-  const result = await runSingleMuseGenerationJob({
-    ownerId, projectId, conversationId: conversation.conversation_id,
-    targetLabel: "Character reference", jobIndex: 0, varyShot: false,
-    kind: "image", prompt, aspectRatio: "1:1", durationSeconds: 5,
-    refPaths: [], targetMuse: worker,
+  const aspectRatio = typeof state.aspectRatio === "string" ? state.aspectRatio : "1:1";
+  const jobResults = await Promise.all(
+    workers.map((worker, idx) =>
+      runSingleMuseGenerationJob({
+        ownerId, projectId, conversationId: conversation.conversation_id,
+        targetLabel: "Character reference", jobIndex: idx, varyShot: count > 1,
+        kind: "image", prompt, aspectRatio, durationSeconds: 5,
+        refPaths: [], targetMuse: worker,
+      }).then((result) => ({ worker, result })),
+    ),
+  );
+  const generated: Array<{ imageId: string; candidate: Record<string, unknown> }> = [];
+  for (const { worker, result } of jobResults) {
+    const filePath = result.file_paths[0];
+    if (!filePath) continue;
+    const image = getGatewayFileForOwner(filePath, ownerId);
+    if (!image?.mime_type || !CHARACTER_REFERENCE_MIME_TYPES.has(image.mime_type)) continue;
+    generated.push({
+      imageId: image.id,
+      candidate: {
+        id: randomUUID(), file_path: filePath,
+        muse_recipient: worker.recipient, muse_name: worker.name, created_at: new Date().toISOString(),
+      },
+    });
+  }
+  if (generated.length === 0) {
+    const firstErr = jobResults.find((j) => j.result.error)?.result.error;
+    throw new StudioError(502, firstErr ?? "image_generation_failed");
+  }
+  let lastResult: Record<string, unknown> = {};
+  const existingCount = readCharacterImages(state).length;
+  const toAttach = generated.slice(0, Math.max(0, 2 - existingCount));
+  for (const item of toAttach) {
+    lastResult = finishGeneratedCharacterReference(projectId, ownerId, item.imageId, item.candidate, prompt);
+  }
+  res.json({
+    ...lastResult,
+    generated_candidates: generated.map((g) => ({ asset_id: g.imageId, ...g.candidate })),
   });
-  const filePath = result.file_paths[0];
-  if (!filePath) throw new StudioError(502, result.error ?? "image_generation_failed");
-  const image = getGatewayFileForOwner(filePath, ownerId);
-  if (!image?.mime_type || !CHARACTER_REFERENCE_MIME_TYPES.has(image.mime_type)) throw new StudioError(502, "invalid_character_image");
-  const candidate = {
-    id: randomUUID(), file_path: filePath,
-    muse_recipient: worker.recipient, muse_name: worker.name, created_at: new Date().toISOString(),
-  };
-  res.json(finishGeneratedCharacterReference(projectId, ownerId, image.id, candidate, prompt));
 }
 
 async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<void> {

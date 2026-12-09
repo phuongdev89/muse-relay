@@ -1475,6 +1475,7 @@ export function CinemaFlowCanvas(props: {
   const [planningError, setPlanningError] = useState<string | null>(null);
   const [jsonStatus, setJsonStatus] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [isUploadingChar, setIsUploadingChar] = useState(false);
+  const [charGenerating, setCharGenerating] = useState(false);
   const [kocPickerOpen, setKocPickerOpen] = useState(false);
   const [isAutoGenerating, setIsAutoGenerating] = useState(false);
   const [isBatchRendering, setIsBatchRendering] = useState(false);
@@ -1879,6 +1880,41 @@ export function CinemaFlowCanvas(props: {
     );
   }, [activeImageAgents, defaultImageAgentId]);
   const [llmImageBusy, setLlmImageBusy] = useState(false);
+
+  const handleGenerateCharacterImages = async () => {
+    const prompt = characterPrompt.trim();
+    if (!prompt || characterImages.length >= 2 || charGenerating || isUploadingChar || managerRunning || imageCount <= 0) {
+      return;
+    }
+    const targetProjectId = project.id;
+    setCharGenerating(true);
+    try {
+      const res = await generateToolMediaStream(targetProjectId, {
+        kind: "image",
+        prompt,
+        aspect_ratio: aspectRatio,
+        count: imageCount,
+      });
+      if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+      if (res.error) {
+        toast(t("common.errorPrefix", { err: res.error }));
+        return;
+      }
+      if (Array.isArray(res.items) && res.items.length > 0) {
+        const now = Date.now();
+        const newRefs: CinemaFlowMediaRef[] = res.items.map((item, idx) => ({
+          id: `char_gen_${now}_${idx}`,
+          file_path: item.file_path,
+          muse_name: item.muse_name ?? res.muse_name ?? "Muse",
+          muse_recipient: item.muse_recipient ?? res.muse_recipient,
+          created_at: new Date().toISOString(),
+        }));
+        setCharacterImages((prev) => [...prev, ...newRefs].slice(0, 2));
+      }
+    } finally {
+      if (isMountedRef.current) setCharGenerating(false);
+    }
+  };
 
   const handleGenerateLlmImageForNode = async (nodeKey: string) => {
     if (llmImageBusy) return;
@@ -5949,17 +5985,8 @@ export function CinemaFlowCanvas(props: {
                   rows={2}
                   value={characterPrompt}
                   placeholder={t("cf.charPromptPlaceholder")}
-                  disabled={managerRunning || llmImageBusy}
+                  disabled={managerRunning || llmImageBusy || charGenerating}
                   onChange={(event) => setCharacterPrompt(event.target.value)}
-                />
-                <LlmImageGenerateAction
-                  nodeKey="character"
-                  imageAgents={activeImageAgents}
-                  selectedAgentId={selectedLlmImageAgentId}
-                  onSelectAgentId={setSelectedLlmImageAgentId}
-                  busy={llmImageBusy}
-                  disabled={!characterPrompt.trim() || characterImages.length >= 2 || isUploadingChar || managerRunning}
-                  onGenerate={(key) => void handleGenerateLlmImageForNode(key)}
                 />
               </div>
 
@@ -5967,7 +5994,7 @@ export function CinemaFlowCanvas(props: {
                 <button
                   type="button"
                   className="btn btn-sm cf-flex-1"
-                  disabled={characterImages.length >= 2 || isUploadingChar || llmImageBusy}
+                  disabled={characterImages.length >= 2 || isUploadingChar || llmImageBusy || charGenerating}
                   onClick={() => charFileInputRef.current?.click()}
                 >
                   <UploadIcon size={13} />
@@ -5976,17 +6003,34 @@ export function CinemaFlowCanvas(props: {
                 <button
                   type="button"
                   className="btn-ghost btn-sm cf-flex-1"
-                  disabled={characterImages.length >= 2 || isUploadingChar || llmImageBusy}
+                  disabled={characterImages.length >= 2 || isUploadingChar || llmImageBusy || charGenerating}
                   onClick={() => setKocPickerOpen(true)}
                 >
                   <UsersIcon size={13} />
                   <span>{t("cf.charPickKocBtn")}</span>
                 </button>
+                <button
+                  type="button"
+                  className="btn btn-sm cf-flex-1"
+                  disabled={
+                    !characterPrompt.trim() ||
+                    characterImages.length >= 2 ||
+                    isUploadingChar ||
+                    llmImageBusy ||
+                    charGenerating ||
+                    managerRunning ||
+                    imageCount <= 0
+                  }
+                  onClick={() => void handleGenerateCharacterImages()}
+                >
+                  <WandIcon size={12} />
+                  <span>{charGenerating ? t("cf.generatingImages") : t("cf.genImagesBtn", { count: imageCount })}</span>
+                </button>
                 {characterImages.length > 0 && (
                   <button
                     type="button"
                     className="btn-ghost btn-sm"
-                    disabled={llmImageBusy}
+                    disabled={llmImageBusy || charGenerating}
                     onClick={() => setCharacterImages([])}
                   >
                     {t("cf.charClearAll")}
