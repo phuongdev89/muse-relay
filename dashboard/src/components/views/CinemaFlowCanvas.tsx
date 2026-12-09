@@ -5374,7 +5374,7 @@ export function CinemaFlowCanvas(props: {
           </div>
 
           <div className="cf-agent-pills">
-            <span className="cf-agent-pill openai">
+            <span className={`cf-agent-pill${isDesk ? "" : " openai"}`}>
               <BotIcon size={12} />
               <span>
                 {isDesk

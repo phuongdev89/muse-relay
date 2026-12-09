@@ -3815,6 +3815,29 @@ export function CinemaFlowLlmCanvas(props: {
     };
   }, [nodePositions, scenes.length]);
 
+  const deskReferenceEdgeGeoms = useMemo(() => {
+    const state = project.state as { deskReferenceEdges?: unknown } | null;
+    if (!Array.isArray(state?.deskReferenceEdges)) return [];
+    return state.deskReferenceEdges.flatMap((edge: unknown) => {
+      if (!edge || typeof edge !== "object") return [];
+      const { assetId, from, to, position } = edge as Record<string, unknown>;
+      if (
+        typeof assetId !== "string" ||
+        typeof from !== "string" ||
+        typeof to !== "string" ||
+        typeof position !== "number" ||
+        !/^video_\d+$/.test(to) ||
+        !scenes[Number(to.slice(6))]
+      ) return [];
+      const frame = parseFrameNodeKey(from);
+      if (from !== "root" && (!frame || !scenes[frame.index])) return [];
+      const source = isIngredients && frame?.type === "end" ? `start_${frame.index}` : from;
+      const start = getPortWorldPos(source, "out");
+      const end = getPortWorldPos(to, "in");
+      return [{ assetId, to, position, d: computeBezierWithMidpoint(start.x, start.y, end.x, end.y).d }];
+    });
+  }, [getPortWorldPos, isIngredients, project.state, scenes]);
+
   const editableImageEdgeGeoms = useMemo(
     () =>
       imageEdges
@@ -4230,7 +4253,7 @@ export function CinemaFlowLlmCanvas(props: {
           </div>
 
           <div className="cf-agent-pills">
-            <span className="cf-agent-pill openai">
+            <span className={`cf-agent-pill${isDesk ? "" : " openai"}`}>
               <BotIcon size={12} />
               <span>
                 {isDesk
@@ -4242,7 +4265,7 @@ export function CinemaFlowLlmCanvas(props: {
                       : t("studio.missingAgent")}
               </span>
             </span>
-            {(secondaryControllerLabel || manager?.active_controller_slot === 2) && (
+            {!isDesk && (secondaryControllerLabel || manager?.active_controller_slot === 2) && (
               <span
                 className={`cf-agent-pill ${
                   manager?.active_controller_slot === 2 ? "failover-active" : "backup"
@@ -4556,6 +4579,20 @@ export function CinemaFlowLlmCanvas(props: {
               );
             })}
 
+            {deskReferenceEdgeGeoms.map(({ assetId, to, position, d }) => (
+              <path
+                key={`desk-reference-${to}-${assetId}`}
+                d={d}
+                className="cf-flow-edge"
+                fill="none"
+                stroke="#a855f7"
+                strokeWidth={2.4}
+                strokeDasharray="5 4"
+                markerEnd="url(#cf-arrow-purple)"
+              >
+                <title>{`Video reference ${position}`}</title>
+              </path>
+            ))}
             {editableImageEdgeGeoms.map(({ edge, d, p1, color, arrowId }) => (
               <g key={`img-edge-${edge.id}`}>
                 <path
@@ -4814,63 +4851,70 @@ export function CinemaFlowLlmCanvas(props: {
               {planningError && <div className="cf-error-banner">{planningError}</div>}
 
 
-              <div className="cf-field">
-                <label htmlFor="cf-controller">{t("cf.controllerLabel")}</label>
-                <select
-                  id="cf-controller"
-                  value={controllerRecipient}
-                  disabled={managerRunning || managerBusy}
-                  onChange={(event) => setControllerRecipient(event.target.value)}
-                >
-                  <option value="" disabled={!assignedOpenai}>{assignedOpenai?.name ?? "OpenAI"}</option>
-                  {muses
-                    .filter(
-                      (muse) =>
-                        muse.cap_chat &&
-                        muse.recipient.toLowerCase() !==
-                          manager?.secondary_controller_recipient?.toLowerCase(),
-                    )
-                    .map((muse) => (
-                      <option key={muse.recipient} value={muse.recipient}>{muse.name}</option>
-                    ))}
-                </select>
-                <button
-                  type="button"
-                  className={`btn cf-full-btn${managerRunning ? " btn-danger" : ""}`}
-                  disabled={managerBusy || (!managerRunning && !storyboard)}
-                  onClick={() => void handleToggleManager()}
-                >
-                  {managerRunning ? <XIcon size={14} /> : <BotIcon size={14} />}
-                  <span>{managerRunning ? t("cf.managerStopBtn") : t("cf.managerStartBtn")}</span>
-                </button>
-                {manager?.chat_project_id && manager?.conversation_id && (
-                  <NavigationLink
-                    room={{
-                      kind: "conversation",
-                      projectId: manager.chat_project_id,
-                      conversationId: manager.conversation_id,
-                    }}
-                    className="btn-ghost btn-sm"
+              {isDesk ? (
+                <div className="cf-field">
+                  <strong>{t("studio.deskOperatorLabel")}</strong>
+                  <span>{formatDeskOperator(project)}</span>
+                </div>
+              ) : (
+                <div className="cf-field">
+                  <label htmlFor="cf-controller">{t("cf.controllerLabel")}</label>
+                  <select
+                    id="cf-controller"
+                    value={controllerRecipient}
+                    disabled={managerRunning || managerBusy}
+                    onChange={(event) => setControllerRecipient(event.target.value)}
                   >
-                    {t("cf.managerHistoryLink")} · {manager.status}
-                  </NavigationLink>
-                )}
-                {(secondaryControllerLabel || manager?.active_controller_slot === 2) && (
-                  <div className="cf-controller-failover-note">
-                    {secondaryControllerLabel && (
-                      <span>{t("cf.secondaryControllerPill", { name: secondaryControllerLabel })}</span>
-                    )}
-                    {manager?.active_controller_slot === 2 && (
-                      <span className="cf-failover-active-tag">
-                        {typeof manager.secondary_turns_remaining === "number" &&
-                        manager.secondary_turns_remaining > 0
-                          ? t("cf.failoverSlotActive", { turns: manager.secondary_turns_remaining })
-                          : t("cf.failoverSlotActiveNoTurns")}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
+                    <option value="" disabled={!assignedOpenai}>{assignedOpenai?.name ?? "OpenAI"}</option>
+                    {muses
+                      .filter(
+                        (muse) =>
+                          muse.cap_chat &&
+                          muse.recipient.toLowerCase() !==
+                            manager?.secondary_controller_recipient?.toLowerCase(),
+                      )
+                      .map((muse) => (
+                        <option key={muse.recipient} value={muse.recipient}>{muse.name}</option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    className={`btn cf-full-btn${managerRunning ? " btn-danger" : ""}`}
+                    disabled={managerBusy || (!managerRunning && !storyboard)}
+                    onClick={() => void handleToggleManager()}
+                  >
+                    {managerRunning ? <XIcon size={14} /> : <BotIcon size={14} />}
+                    <span>{managerRunning ? t("cf.managerStopBtn") : t("cf.managerStartBtn")}</span>
+                  </button>
+                  {manager?.chat_project_id && manager?.conversation_id && (
+                    <NavigationLink
+                      room={{
+                        kind: "conversation",
+                        projectId: manager.chat_project_id,
+                        conversationId: manager.conversation_id,
+                      }}
+                      className="btn-ghost btn-sm"
+                    >
+                      {t("cf.managerHistoryLink")} · {manager.status}
+                    </NavigationLink>
+                  )}
+                  {(secondaryControllerLabel || manager?.active_controller_slot === 2) && (
+                    <div className="cf-controller-failover-note">
+                      {secondaryControllerLabel && (
+                        <span>{t("cf.secondaryControllerPill", { name: secondaryControllerLabel })}</span>
+                      )}
+                      {manager?.active_controller_slot === 2 && (
+                        <span className="cf-failover-active-tag">
+                          {typeof manager.secondary_turns_remaining === "number" &&
+                          manager.secondary_turns_remaining > 0
+                            ? t("cf.failoverSlotActive", { turns: manager.secondary_turns_remaining })
+                            : t("cf.failoverSlotActiveNoTurns")}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="cf-root-io">
                 <div className="cf-row-actions">

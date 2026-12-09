@@ -609,7 +609,7 @@ const selectRunningGenJobIdsByProjectStmt = db.prepare(`
 const selectGenJobByIdStmt = db.prepare(`
   SELECT id, project_id, owner_id, scene_index, scene_id, result_asset_ids_json, cancel_requested_at, node_type, kind, status,
          expected_count, results_json, jobs_meta_json, last_state_revision,
-         error, created_at, updated_at
+         error, created_at, updated_at, desk_launch_json
   FROM relay_tool_generation_jobs
   WHERE id = ? AND project_id = ? AND owner_id = ?
   LIMIT 1
@@ -1116,7 +1116,10 @@ const finalizeGenerationJobTx = db.transaction(
         0,
       );
 
-      if (!hasSelected && candidates.length === 1 && (jobRow.expected_count <= 1 || totalProducedFiles <= 1)) {
+      const reviewCandidates = jobRow.desk_launch_json &&
+        (JSON.parse(jobRow.desk_launch_json) as DeskLaunch).reviewCandidates;
+      if (!reviewCandidates && !hasSelected && candidates.length === 1 &&
+          (jobRow.expected_count <= 1 || totalProducedFiles <= 1)) {
         const promoted = candidates[0]!;
         const existingSelectedImages = extractMediaRefObjects(existingFrame.selectedImages);
         const populateSelectedImages =
@@ -4030,12 +4033,13 @@ async function runSingleMuseGenerationJob(opts: {
   conversationId: string;
   targetLabel: string;
   jobIndex: number;
-  jobCount: number;
+  varyShot: boolean;
   kind: "image" | "video";
   prompt: string;
   aspectRatio: string;
   durationSeconds: number;
   refPaths: string[];
+  videoMode?: "frames" | "ingredients";
   targetMuse: MuseRow;
   detachedJobId?: string | null;
   signal?: AbortSignal;
@@ -4047,7 +4051,7 @@ async function runSingleMuseGenerationJob(opts: {
     conversationId,
     targetLabel,
     jobIndex,
-    jobCount,
+    varyShot,
     kind,
     prompt,
     aspectRatio,
@@ -4084,9 +4088,16 @@ async function runSingleMuseGenerationJob(opts: {
       }
 
       const jobPrompt =
-        kind === "image" && jobCount > 1
+        kind === "image" && varyShot
           ? injectShotVariation(prompt, ` (shot angle variation ${jobIndex + 1})`)
           : prompt;
+
+      const effectiveRefs =
+        kind === "video" && opts.videoMode === "frames"
+          ? resolvedRefs.slice(0, 2)
+          : kind === "video" && opts.videoMode === "ingredients"
+            ? resolvedRefs.slice(0, 5)
+            : resolvedRefs;
 
       const jobParams: Record<string, unknown> =
         kind === "image"
@@ -4095,17 +4106,18 @@ async function runSingleMuseGenerationJob(opts: {
               aspect_ratio: aspectRatio,
               count: 1,
               thread_id: conversationId,
-              ...(resolvedRefs.length > 0
-                ? { reference_file_paths: resolvedRefs }
+              ...(effectiveRefs.length > 0
+                ? { reference_file_paths: effectiveRefs }
                 : {}),
             }
           : {
               prompt: jobPrompt,
               aspect_ratio: aspectRatio,
               duration_seconds: Math.max(5, durationSeconds),
+              ...(opts.videoMode ? { video_mode: opts.videoMode } : {}),
               thread_id: conversationId,
-              ...(resolvedRefs.length > 0
-                ? { reference_file_paths: resolvedRefs }
+              ...(effectiveRefs.length > 0
+                ? { reference_file_paths: effectiveRefs }
                 : {}),
             };
 
@@ -4310,6 +4322,7 @@ function assignGenerationMuses(
   kind: "image" | "video",
   count: number,
   refreshQuota: boolean,
+  allowPartial = false,
 ): MuseRow[] {
   const managerInfo = cinemaManagerInfo(project.id);
   const controller = managerInfo?.controller_recipient;
@@ -4330,7 +4343,7 @@ function assignGenerationMuses(
     throw new StudioError(400, "no_capable_muse", `No configured Muse in this project supports ${kind} generation`);
   }
 
-  if (count > capable.length) {
+  if (!allowPartial && count > capable.length) {
     throw new StudioError(400, "invalid_count", `count exceeds the ${capable.length} configured ${kind} workers`);
   }
 
@@ -4347,7 +4360,7 @@ function assignGenerationMuses(
   if (!eligibleCapable.length) {
     throw new StudioError(409, "agent_quota_exhausted", "Các agent khả dụng đã hết hạn mức.");
   }
-  const jobCount = count;
+  const jobCount = allowPartial ? Math.min(count, eligibleCapable.length) : count;
   const assignedMuses = reserveMuseRoundRobinTx.immediate(
     project.id,
     project.owner_id,
@@ -4546,7 +4559,7 @@ async function handleProjectGenerate(
       conversationId: companion.conversation_id,
       targetLabel,
       jobIndex,
-      jobCount,
+      varyShot: jobCount > 1,
       kind,
       prompt,
       aspectRatio,
@@ -4753,7 +4766,7 @@ function ensureStudioProductionIdle(projectId: string, ownerId: string): void {
 }
 
 export const patchDeskStudioProject = db.transaction(
-  (projectId: string, ownerId: string, raw: unknown): ToolProjectRecord => {
+  (projectId: string, ownerId: string, raw: unknown, deskOperator?: DeskOperatorRequestInfo): ToolProjectRecord => {
     if (!isRecord(raw)) throw new StudioError(400, "invalid_body");
     const current = getStudioProjectRow(projectId, ownerId);
     const orchestrator = parseStudioOrchestrator(raw.orchestrator, current.orchestrator);
@@ -4791,6 +4804,18 @@ export const patchDeskStudioProject = db.transaction(
       orchestrator,
       now: new Date().toISOString(),
     });
+    if (orchestrator === "desk" && deskOperator &&
+        (deskOperator.hasExplicitAgent || deskOperator.hasExplicitModel)) {
+      const agentChanged = deskOperator.hasExplicitAgent && deskOperator.agentName !== current.desk_agent_name;
+      db.prepare(`UPDATE relay_tool_projects
+        SET desk_credential_id = ?, desk_agent_name = ?, desk_agent_model = ?
+        WHERE id = ? AND owner_id = ?`).run(
+        deskOperator.credentialId,
+        deskOperator.agentName ?? current.desk_agent_name ?? deskOperator.credentialName,
+        deskOperator.hasExplicitModel ? deskOperator.model : agentChanged ? null : current.desk_agent_model ?? null,
+        projectId, ownerId,
+      );
+    }
     return getStudioProject(projectId, ownerId);
   },
 );
@@ -4841,7 +4866,25 @@ export const saveDeskStudioStoryboard = db.transaction(
     if (project.state_revision !== raw.expected_revision) throw new StudioError(409, "revision_conflict");
     ensureStudioProductionIdle(projectId, ownerId);
     const count = raw.scenes.length;
-    const plans = raw.scenes.map((value, index) => deskScenePlan(value, index, count));
+    const plans = raw.scenes.map((value, index) => {
+      const plan = deskScenePlan(value, index, count);
+      const rawRefs = isRecord(value)
+        ? (value.referenceAssetIds ?? value.reference_asset_ids)
+        : undefined;
+      if (rawRefs !== undefined) {
+        if (!Array.isArray(rawRefs)) throw new StudioError(400, "invalid_reference_asset_ids");
+        const maxRefs = project.tool_id === "ingredients" ? 5 : 2;
+        if (rawRefs.length > maxRefs) throw new StudioError(400, "invalid_reference_asset_ids");
+        const cleanRefs: string[] = [];
+        for (const id of rawRefs) {
+          if (typeof id !== "string" || !UUID_RE.test(id)) throw new StudioError(400, "invalid_asset_id");
+          if (!resolveDeskAssetPath(projectId, ownerId, id)) throw new StudioError(404, "asset_not_found");
+          cleanRefs.push(id);
+        }
+        return { ...plan, referenceAssetIds: cleanRefs };
+      }
+      return plan;
+    });
     if (new Set(plans.map((plan) => plan.id)).size !== count) throw new StudioError(400, "duplicate_scene_id");
 
     const previous = parseJsonObject(project.state_json);
@@ -4849,6 +4892,27 @@ export const saveDeskStudioStoryboard = db.transaction(
     const previousScenes = Array.isArray(previous.scenes) ? previous.scenes : [];
     const topologyChanged = previousScenes.length !== count ||
       plans.some((plan, index) => studioSceneIdAt(previous, index) !== plan.id);
+    const sceneIndexes = new Map(plans.map((plan, index) => [plan.id, index]));
+    const referenceSources = new Map<string, string>();
+    for (const job of listStudioJobRows(projectId, ownerId)) {
+      if (job.node_type !== "start" && job.node_type !== "end") continue;
+      const sceneId = job.scene_id ?? studioSceneIdAt(previous, job.scene_index);
+      const index = sceneId ? sceneIndexes.get(sceneId) : undefined;
+      if (index === undefined) continue;
+      for (const assetId of parseStringArray(job.result_asset_ids_json)) {
+        if (!referenceSources.has(assetId)) {
+          referenceSources.set(assetId, `${job.node_type}_${index}`);
+        }
+      }
+    }
+    const deskReferenceEdges = plans.flatMap((plan, index) =>
+      ("referenceAssetIds" in plan ? plan.referenceAssetIds : []).map((assetId, position) => ({
+        assetId,
+        from: referenceSources.get(assetId) ?? "root",
+        to: `video_${index}`,
+        position: position + 1,
+      })),
+    );
     const defaultImageEdges = topologyChanged && project.tool_id === "cinemaflow"
       ? normalizeAndValidateImageEdges(undefined, count, 0, new Map())
       : [];
@@ -4870,6 +4934,7 @@ export const saveDeskStudioStoryboard = db.transaction(
       topicInput: topic,
       sceneCount: count,
       scenes,
+      deskReferenceEdges,
       ...(topologyChanged ? { imageEdges: defaultImageEdges, videoEdges: [], nodePositions: {} } : {}),
       storyboard: {
         ...previousStoryboard,
@@ -4904,8 +4969,17 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
     "server_restarted", "generation_worker_failed", "muse_job_insert_failed",
     "job_timeout_300s", "client_disconnected", "agent_quota_unavailable", "agent_unavailable",
   ];
-  const publicCodes = [...retryableCodes, "asset_not_found", "safety_check_failed", "out_of_scope", "muse_job_failed"];
-  const code = row.error && publicCodes.includes(row.error) ? row.error : "generation_failed";
+  const publicCodes = [...retryableCodes, "asset_not_found", "safety_check_failed", "out_of_scope", "muse_job_failed", "invalid_params"];
+  const rawErr = row.error ?? "";
+  const isInvalidParams = rawErr === "invalid_params" || rawErr.startsWith("invalid_params:");
+  const code = isInvalidParams
+    ? "invalid_params"
+    : publicCodes.includes(rawErr)
+      ? rawErr
+      : "generation_failed";
+  const message = isInvalidParams && rawErr.includes(":")
+    ? rawErr.slice(rawErr.indexOf(":") + 1).replace(/[\r\n]+/g, " ").trim().slice(0, 200)
+    : undefined;
   const retryable = row.status === "failed" && retryableCodes.includes(code)
     && !studioRelayWorkPending(row.project_id, row.owner_id, { jobId: row.id });
   return {
@@ -4916,7 +4990,10 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
     node_type: row.node_type,
     status: row.status === "done" ? "succeeded" : row.status,
     result_asset_ids: parseStringArray(row.result_asset_ids_json),
-    error: row.status === "failed" ? { code, retryable } : null,
+    ...(row.desk_launch_json && (JSON.parse(row.desk_launch_json) as DeskLaunch).reviewCandidates
+      ? { review_candidates: true, worker_count: row.expected_count }
+      : {}),
+    error: row.status === "failed" ? { code, ...(message ? { message } : {}), retryable } : null,
     cancellation_requested: Boolean(row.cancel_requested_at),
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -4989,8 +5066,72 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   const durationSeconds = typeof scene.plan.durationSeconds === "number" && Number.isInteger(scene.plan.durationSeconds)
     ? Math.max(4, Math.min(10, scene.plan.durationSeconds))
     : 8;
-  const assetIds = raw.reference_asset_ids ?? [];
-  if (!Array.isArray(assetIds) || assetIds.length > (kind === "image" ? 4 : 6)) {
+  const lockedVideoMode: "frames" | "ingredients" | undefined =
+    kind === "video"
+      ? (project.tool_id === "ingredients" ? "ingredients" : "frames")
+      : undefined;
+  const rawVideoMode = raw.video_mode;
+  if (rawVideoMode !== undefined) {
+    if (kind !== "video") throw new StudioError(400, "invalid_video_mode");
+    if (rawVideoMode !== "frames" && rawVideoMode !== "ingredients") {
+      throw new StudioError(400, "invalid_video_mode");
+    }
+    if (rawVideoMode !== lockedVideoMode) {
+      throw new StudioError(400, "video_mode_mismatch_tool");
+    }
+  }
+  const videoMode = lockedVideoMode;
+
+  const requestedRefs = raw.reference_asset_ids;
+  if (requestedRefs !== undefined && !Array.isArray(requestedRefs)) {
+    throw new StudioError(400, "invalid_reference_asset_ids");
+  }
+  const approvedRefs =
+    videoMode === "ingredients" && Array.isArray(scene.plan.referenceAssetIds)
+      ? scene.plan.referenceAssetIds
+      : undefined;
+  if (
+    approvedRefs && requestedRefs &&
+    (requestedRefs.length !== approvedRefs.length ||
+      requestedRefs.some((id, index) => id !== approvedRefs[index]))
+  ) {
+    throw new StudioError(409, "video_references_changed");
+  }
+  const rawAssetIds = approvedRefs ?? requestedRefs ?? [];
+  const maxRefs = kind === "image" ? 4 : videoMode === "frames" ? 2 : 5;
+  if (!Array.isArray(rawAssetIds)) {
+    throw new StudioError(400, "invalid_reference_asset_ids");
+  }
+  const assetIds = videoMode === "frames" ? rawAssetIds.slice(0, 2) : rawAssetIds;
+  if (videoMode === "frames") {
+    if (assetIds.length !== 2 || assetIds[0] === assetIds[1]) {
+      throw new StudioError(400, "frames_require_start_end");
+    }
+    const startFrame = isRecord(scene.startFrame) ? scene.startFrame : null;
+    const endFrame = isRecord(scene.endFrame) ? scene.endFrame : null;
+    const startSel = startFrame ? (startFrame.selected ?? startFrame.selectedAssetId) : undefined;
+    const endSel = endFrame ? (endFrame.selected ?? endFrame.selectedAssetId) : undefined;
+    if (startSel === undefined || startSel === null || endSel === undefined || endSel === null) {
+      throw new StudioError(400, "frames_require_start_end");
+    }
+    if (typeof startSel === "string") {
+      const expectedStart = UUID_RE.test(startSel)
+        ? startSel
+        : resolveDeskAssetPath(projectId, ownerId, assetIds[0]!);
+      if (UUID_RE.test(startSel) ? assetIds[0] !== expectedStart : expectedStart !== startSel) {
+        throw new StudioError(400, "frames_require_start_end");
+      }
+    }
+    if (typeof endSel === "string") {
+      const expectedEnd = UUID_RE.test(endSel)
+        ? endSel
+        : resolveDeskAssetPath(projectId, ownerId, assetIds[1]!);
+      if (UUID_RE.test(endSel) ? assetIds[1] !== expectedEnd : expectedEnd !== endSel) {
+        throw new StudioError(400, "frames_require_start_end");
+      }
+    }
+  }
+  if (assetIds.length > maxRefs) {
     throw new StudioError(400, "invalid_reference_asset_ids");
   }
   for (const id of new Set<unknown>(assetIds)) {
@@ -4998,7 +5139,15 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     const path = resolveDeskAssetPath(projectId, ownerId, id);
     if (!path) throw new StudioError(404, "asset_not_found");
   }
-  const assigned = assignGenerationMuses(project, kind, count, false);
+  const reviewCandidates = kind === "image" && raw.review_candidates === true;
+  if ((raw.review_candidates !== undefined && typeof raw.review_candidates !== "boolean") ||
+      (raw.review_candidates === true && !reviewCandidates)) {
+    throw new StudioError(400, "invalid_review_candidates");
+  }
+  if (reviewCandidates && (count > 4 || project.tool_id !== "cinemaflow")) {
+    throw new StudioError(400, "invalid_count");
+  }
+  const assigned = assignGenerationMuses(project, kind, count, false, reviewCandidates);
   const jobsMeta = assigned.map((agent, index): GenerationJobMeta => ({
     index, recipient: agent.recipient, muse_name: agent.name,
   }));
@@ -5006,11 +5155,13 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   const companion = ensureCinemaManagerConversation(projectId, ownerId, false);
   startDetachedGenerationJobTx.immediate({
     projectId, ownerId, jobId, sceneId, target, kind,
-    expectedCount: count, jobsMeta, queued: true, now: new Date().toISOString(),
+    expectedCount: assigned.length, jobsMeta, queued: true, now: new Date().toISOString(),
   });
   const spec: DeskLaunch = {
     prompt, aspectRatio, durationSeconds,
+    ...(reviewCandidates ? { reviewCandidates } : {}),
     referenceAssetIds: [...new Set<string>(assetIds)],
+    ...(videoMode ? { videoMode } : {}),
     conversationId: companion.conversation_id,
   };
   db.prepare("UPDATE relay_tool_generation_jobs SET desk_launch_json = ? WHERE id = ?")
@@ -5018,11 +5169,62 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   return { jobId, launch: () => scheduleDeskStudioJob(jobId) };
 }
 
+export const selectDeskStudioFrame = db.transaction(
+  (projectId: string, ownerId: string, jobId: string, raw: unknown): ToolProjectRecord => {
+    const assetId = isRecord(raw) ? raw.asset_id : undefined;
+    if (typeof assetId !== "string" || !UUID_RE.test(assetId)) {
+      throw new StudioError(400, "invalid_asset_id");
+    }
+    const project = getStudioProjectRow(projectId, ownerId);
+    const job = getStudioJobRow(projectId, ownerId, jobId);
+    if (!job || !job.desk_launch_json ||
+        !(JSON.parse(job.desk_launch_json) as DeskLaunch).reviewCandidates ||
+        job.status !== "done" || !job.scene_id ||
+        (job.node_type !== "start" && job.node_type !== "end") ||
+        !parseStringArray(job.result_asset_ids_json).includes(assetId)) {
+      throw new StudioError(404, "frame_candidate_not_found");
+    }
+    const filePath = resolveDeskAssetPath(projectId, ownerId, assetId);
+    const state = parseJsonObject(project.state_json);
+    const index = findStudioScene(state, job.scene_id);
+    const scenes = Array.isArray(state.scenes) ? [...state.scenes] : [];
+    const scene: unknown = scenes[index];
+    const frameKey = job.node_type === "start" ? "startFrame" : "endFrame";
+    const frame = isRecord(scene) ? scene[frameKey] : undefined;
+    if (!filePath || !isRecord(scene) || !isRecord(frame)) {
+      throw new StudioError(404, "frame_candidate_not_found");
+    }
+    if (extractSelectedFilePath(frame) === filePath) return getStudioProject(projectId, ownerId);
+    if (hasValidSelectedMedia(frame)) throw new StudioError(409, "frame_already_selected");
+    const latestJob = listStudioJobRows(projectId, ownerId).find(
+      (row) => row.scene_id === job.scene_id && row.node_type === job.node_type,
+    );
+    if (latestJob?.id !== job.id) throw new StudioError(409, "frame_candidates_changed");
+
+
+    const candidates = extractMediaRefObjects(frame.candidates);
+    const selected = candidates.find((candidate) => candidate.file_path === filePath);
+    if (!selected) throw new StudioError(404, "frame_candidate_not_found");
+
+    scenes[index] = {
+      ...scene,
+      [frameKey]: { ...frame, selected, candidates: [], error: null },
+    };
+    updateProjectStateStmt.run(
+      JSON.stringify({ ...state, scenes }), project.state_revision + 1,
+      new Date().toISOString(), projectId, ownerId,
+    );
+    return getStudioProject(projectId, ownerId);
+  },
+);
+
 interface DeskLaunch {
   prompt: string;
   aspectRatio: string;
   durationSeconds: number;
   referenceAssetIds: string[];
+  reviewCandidates?: boolean;
+  videoMode?: "frames" | "ingredients";
   conversationId: string;
 }
 
@@ -5067,9 +5269,11 @@ function scheduleDeskStudioJob(jobId: string): void {
       }
       return runSingleMuseGenerationJob({
         ownerId, projectId, targetLabel: formatManualTargetLabel(target, kind),
-        conversationId: spec.conversationId, jobIndex: index, jobCount: row.expected_count,
+        conversationId: spec.conversationId, jobIndex: index,
+        varyShot: !spec.reviewCandidates && row.expected_count > 1,
         kind, prompt: spec.prompt, aspectRatio: spec.aspectRatio, durationSeconds: spec.durationSeconds,
         refPaths: refPaths.filter((path): path is string => Boolean(path)),
+        videoMode: spec.videoMode,
         targetMuse: live ?? agent, detachedJobId: jobId, signal: controller.signal, resumeMessageId: messageId,
       });
     };

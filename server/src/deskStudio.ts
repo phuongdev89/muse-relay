@@ -1,6 +1,6 @@
 import type { Request, Response, Router } from "express";
 import { db } from "./db.js";
-import { deskAudit, deskCreate, DeskError, deskPrincipal } from "./deskAuth.js";
+import { deskAudit, deskCreate, DeskError, deskOperatorFromRequest, deskPrincipal } from "./deskAuth.js";
 import { relayEvents } from "./events.js";
 import { ensureStudioWorkspace } from "./studioWorkspace.js";
 import {
@@ -12,6 +12,7 @@ import {
   parseStudioOrchestrator,
   patchDeskStudioProject,
   saveDeskStudioStoryboard,
+  selectDeskStudioFrame,
   StudioError,
   type ToolProjectRecord,
 } from "./tools.js";
@@ -48,7 +49,7 @@ export function mountDeskStudio(router: Router): void {
       if (input.orchestrator !== undefined && input.orchestrator !== "desk") {
         throw new StudioError(400, "invalid_orchestrator");
       }
-      createdProject = createStudioProject(ownerId, { ...input, tool_id: toolId }, "desk");
+      createdProject = createStudioProject(ownerId, { ...input, tool_id: toolId }, "desk", deskOperatorFromRequest(req));
       return { status: 201, body: { project: createdProject }, resourceId: createdProject.id };
     });
     if (created && createdProject) {
@@ -67,7 +68,7 @@ export function mountDeskStudio(router: Router): void {
 
   router.patch("/projects/:id", handleStudioRoute((req, res) => {
     const project = db.transaction(() => {
-      const updated = patchDeskStudioProject(String(req.params.id), deskPrincipal(req).ownerId, req.body);
+      const updated = patchDeskStudioProject(String(req.params.id), deskPrincipal(req).ownerId, req.body, deskOperatorFromRequest(req));
       deskAudit(req, "project.update", updated.id);
       return updated;
     }).immediate();
@@ -107,6 +108,19 @@ export function mountDeskStudio(router: Router): void {
     const job = getDeskStudioJob(String(req.params.id), deskPrincipal(req).ownerId, String(req.params.jobId));
     deskAudit(req, "job.read", job.id);
     res.json({ job });
+  }));
+
+  router.put("/projects/:id/jobs/:jobId/selection", handleStudioRoute((req, res) => {
+    const projectId = String(req.params.id);
+    const project = db.transaction(() => {
+      const updated = selectDeskStudioFrame(
+        projectId, deskPrincipal(req).ownerId, String(req.params.jobId), req.body,
+      );
+      deskAudit(req, "frame.select", projectId);
+      return updated;
+    }).immediate();
+    sendStudioUpdate(project);
+    res.json({ asset_id: req.body.asset_id });
   }));
 
   router.post("/projects/:id/jobs/:jobId/cancel", handleStudioRoute((req, res) => {
