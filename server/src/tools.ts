@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { isSubmitFrozen } from "./env.js";
-import { getDeskAsset, registerDeskOutputAsset, resolveDeskAssetPath } from "./deskAssetStore.js";
+import { attachDeskAsset, getDeskAsset, listDeskAssets, registerDeskOutputAsset, resolveDeskAssetPath } from "./deskAssetStore.js";
 import type { DeskOperatorRequestInfo } from "./deskAuth.js";
 import { relayEvents } from "./events.js";
 import {
@@ -100,6 +100,7 @@ const MAX_SCENE_COUNT = 50;
 const MAX_ASSET_COUNT = 8;
 const MAX_MUSE_RECIPIENTS = 32;
 const MAX_PROMPT_CHARS = 4000;
+const CHARACTER_REFERENCE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 const MAX_MEDIA_OBJECTIVE_KEY_CHARS = 2048;
 const MAX_MEDIA_OBJECTIVE_CHARS = 2000;
 const MEDIA_OBJECTIVE_TIMEOUT_MS = 300_000;
@@ -4865,9 +4866,14 @@ export const saveDeskStudioStoryboard = db.transaction(
     const project = getStudioProjectRow(projectId, ownerId);
     if (project.state_revision !== raw.expected_revision) throw new StudioError(409, "revision_conflict");
     ensureStudioProductionIdle(projectId, ownerId);
+    const previous = parseJsonObject(project.state_json);
+    const previousScenes = Array.isArray(previous.scenes) ? previous.scenes : [];
     const count = raw.scenes.length;
     const plans = raw.scenes.map((value, index) => {
-      const plan = deskScenePlan(value, index, count);
+      const incomingPlan = deskScenePlan(value, index, count);
+      const existing: unknown = previousScenes[findStudioScene(previous, incomingPlan.id)];
+      const previousPlan = isRecord(existing) && isRecord(existing.plan) ? existing.plan : {};
+      const plan = { ...previousPlan, ...incomingPlan };
       const rawRefs = isRecord(value)
         ? (value.referenceAssetIds ?? value.reference_asset_ids)
         : undefined;
@@ -4883,13 +4889,12 @@ export const saveDeskStudioStoryboard = db.transaction(
         }
         return { ...plan, referenceAssetIds: cleanRefs };
       }
-      return plan;
+      if (!Array.isArray(previousPlan.referenceAssetIds)) return plan;
+      return { ...plan, referenceAssetIds: previousPlan.referenceAssetIds.filter((id): id is string => typeof id === "string") };
     });
     if (new Set(plans.map((plan) => plan.id)).size !== count) throw new StudioError(400, "duplicate_scene_id");
 
-    const previous = parseJsonObject(project.state_json);
     const previousStoryboard = isRecord(previous.storyboard) ? previous.storyboard : {};
-    const previousScenes = Array.isArray(previous.scenes) ? previous.scenes : [];
     const topologyChanged = previousScenes.length !== count ||
       plans.some((plan, index) => studioSceneIdAt(previous, index) !== plan.id);
     const sceneIndexes = new Map(plans.map((plan, index) => [plan.id, index]));
@@ -4932,12 +4937,16 @@ export const saveDeskStudioStoryboard = db.transaction(
     const scenes = plans.map((plan) => {
       const existing: unknown = previousScenes[findStudioScene(previous, plan.id)];
       const current = isRecord(existing) ? existing : {};
+      const previousPlan = isRecord(current.plan) ? current.plan : {};
+      const startFrame = isRecord(current.startFrame) ? current.startFrame : {};
+      const endFrame = isRecord(current.endFrame) ? current.endFrame : {};
+      const video = isRecord(current.video) ? current.video : {};
       return {
         ...current,
         plan,
-        startFrame: { ...(isRecord(current.startFrame) ? current.startFrame : {}), prompt: plan.startPrompt },
-        endFrame: { ...(isRecord(current.endFrame) ? current.endFrame : {}), prompt: plan.endPrompt },
-        video: { ...(isRecord(current.video) ? current.video : {}), customVideoPrompt: plan.videoPrompt },
+        startFrame: { ...startFrame, prompt: plan.startPrompt === previousPlan.startPrompt ? startFrame.prompt ?? plan.startPrompt : plan.startPrompt },
+        endFrame: { ...endFrame, prompt: plan.endPrompt === previousPlan.endPrompt ? endFrame.prompt ?? plan.endPrompt : plan.endPrompt },
+        video: { ...video, customVideoPrompt: plan.videoPrompt === previousPlan.videoPrompt ? video.customVideoPrompt ?? plan.videoPrompt : plan.videoPrompt },
       };
     });
     const topic = typeof raw.topic === "string" ? raw.topic.trim() : extractSummaryFromState(previous).topic;
@@ -5175,6 +5184,15 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     prompt, aspectRatio, durationSeconds,
     ...(reviewCandidates ? { reviewCandidates } : {}),
     referenceAssetIds: [...new Set<string>(assetIds)],
+    ...(kind === "image" ? {
+      characterReferencePaths: readCharacterImages(state)
+        .flatMap((image) => {
+          const filePath = isRecord(image) ? image.file_path : image;
+          return typeof filePath === "string" && getGatewayFileForOwner(filePath, ownerId)
+            ? [filePath]
+            : [];
+        }).slice(0, 2),
+    } : {}),
     ...(videoMode ? { videoMode } : {}),
     conversationId: companion.conversation_id,
   };
@@ -5237,6 +5255,7 @@ interface DeskLaunch {
   aspectRatio: string;
   durationSeconds: number;
   referenceAssetIds: string[];
+  characterReferencePaths?: string[];
   reviewCandidates?: boolean;
   videoMode?: "frames" | "ingredients";
   conversationId: string;
@@ -5267,6 +5286,13 @@ function scheduleDeskStudioJob(jobId: string): void {
     const target: GenerationTarget = { scene_index: row.scene_index, node_type: row.node_type as GenerationNodeType };
     const kind = row.kind === "video" ? "video" : "image";
     const refPaths = spec.referenceAssetIds.map((id) => resolveDeskAssetPath(projectId, ownerId, id));
+    const explicitReferencePaths = refPaths.filter((filePath): filePath is string => Boolean(filePath));
+    const launchReferencePaths = kind === "image"
+      ? [...new Set([
+          ...explicitReferencePaths,
+          ...(spec.characterReferencePaths ?? []).filter((filePath) => Boolean(getGatewayFileForOwner(filePath, ownerId))),
+        ])].slice(0, 4)
+      : explicitReferencePaths;
     const controller = new AbortController();
     activeJobControllers.set(jobId, controller);
     db.prepare("UPDATE relay_tool_generation_jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'")
@@ -5286,7 +5312,7 @@ function scheduleDeskStudioJob(jobId: string): void {
         conversationId: spec.conversationId, jobIndex: index,
         varyShot: !spec.reviewCandidates && row.expected_count > 1,
         kind, prompt: spec.prompt, aspectRatio: spec.aspectRatio, durationSeconds: spec.durationSeconds,
-        refPaths: refPaths.filter((path): path is string => Boolean(path)),
+        refPaths: launchReferencePaths,
         videoMode: spec.videoMode,
         targetMuse: live ?? agent, detachedJobId: jobId, signal: controller.signal, resumeMessageId: messageId,
       });
@@ -5581,17 +5607,117 @@ const appendLlmCandidateTx = db.transaction(
   },
 );
 
+function readCharacterImages(state: Record<string, unknown>): unknown[] {
+  return Array.isArray(state.characterImages) ? state.characterImages : [];
+}
+
+const appendCharacterReference = db.transaction(
+  (projectId: string, ownerId: string, candidate: Record<string, unknown>, prompt?: string) => {
+    const project = getStudioProjectRow(projectId, ownerId);
+    const state = parseJsonObject(project.state_json);
+    const images = readCharacterImages(state);
+    const exists = images.some((image) =>
+      (isRecord(image) ? image.file_path : image) === candidate.file_path,
+    );
+    if (exists && (prompt === undefined || state.characterPrompt === prompt)) {
+      return { candidates: images, state_revision: project.state_revision, updated_at: project.updated_at };
+    }
+    if (!exists && images.length >= 2) throw new StudioError(409, "character_reference_limit");
+
+    const candidates = exists ? images : [...images, candidate];
+    const stateRevision = project.state_revision + 1;
+    const updatedAt = new Date().toISOString();
+    const nextState = { ...state, characterImages: candidates, ...(prompt !== undefined ? { characterPrompt: prompt } : {}) };
+    updateProjectStateStmt.run(JSON.stringify(nextState), stateRevision, updatedAt, projectId, ownerId);
+    if (project.orchestrator === "desk") {
+      db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
+        .run(stateRevision, projectId, ownerId);
+    }
+    return { candidates, state_revision: stateRevision, updated_at: updatedAt };
+  },
+);
+
+export function attachDeskCharacterReference(projectId: string, ownerId: string, assetId: unknown) {
+  if (typeof assetId !== "string" || !UUID_RE.test(assetId)) throw new StudioError(400, "invalid_asset_id");
+  const project = getStudioProjectRow(projectId, ownerId);
+  if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
+  const asset = getDeskAsset(projectId, ownerId, assetId);
+  if (!asset) throw new StudioError(404, "asset_not_found");
+  if (!asset.mime_type || !CHARACTER_REFERENCE_MIME_TYPES.has(asset.mime_type) || asset.kind === "export") {
+    throw new StudioError(400, "invalid_character_image");
+  }
+  const candidate = { id: assetId, file_path: `gw://${asset.id}/${asset.filename}` };
+  const updated = appendCharacterReference.immediate(projectId, ownerId, candidate);
+  if (updated.state_revision !== project.state_revision) {
+    relayEvents.emitToolProjectUpdated(projectId, updated);
+  }
+  return { asset_id: assetId, ...updated };
+}
+
+function finishGeneratedCharacterReference(
+  projectId: string,
+  ownerId: string,
+  fileId: string,
+  candidate: Record<string, unknown>,
+  prompt: string,
+) {
+  const updated = db.transaction(() => {
+    const result = appendCharacterReference.immediate(projectId, ownerId, candidate, prompt);
+    const existingAsset = listDeskAssets(projectId, ownerId)
+      .find((asset) => asset.id === fileId && asset.kind === "reference");
+    const assetId = existingAsset?.asset_id ?? attachDeskAsset(projectId, fileId, null, "reference");
+    return { asset_id: assetId, ...result };
+  }).immediate();
+  relayEvents.emitToolProjectUpdated(projectId, updated);
+  return { ok: true, candidate, ...updated };
+}
+
+export async function generateDeskCharacterReference(
+  req: Request, res: Response, projectId: string, ownerId: string,
+): Promise<void> {
+  const project = getStudioProjectRow(projectId, ownerId);
+  if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
+  const prompt = req.body.prompt.trim() as string;
+  if (prompt.length > MAX_PROMPT_CHARS) throw new StudioError(400, "invalid_prompt");
+  const state = parseJsonObject(project.state_json);
+  if (readCharacterImages(state).length >= 2) throw new StudioError(409, "character_reference_limit");
+  if (req.body.agent_id !== undefined || resolveImageAgentForNode(ownerId, undefined, state.imageAgentId).ok) {
+    await generateWebLlmNodeImage({ ...req.body, node_key: "character" }, res, project, ownerId);
+    return;
+  }
+
+  if (deskStudioDraining || isSubmitFrozen()) throw new StudioError(503, "submit_frozen");
+  const [worker] = assignGenerationMuses(project, "image", 1, false);
+  if (!worker) throw new StudioError(503, "no_live_muse");
+  const conversation = ensureCinemaManagerConversation(projectId, ownerId, false);
+  const result = await runSingleMuseGenerationJob({
+    ownerId, projectId, conversationId: conversation.conversation_id,
+    targetLabel: "Character reference", jobIndex: 0, varyShot: false,
+    kind: "image", prompt, aspectRatio: "1:1", durationSeconds: 5,
+    refPaths: [], targetMuse: worker,
+  });
+  const filePath = result.file_paths[0];
+  if (!filePath) throw new StudioError(502, result.error ?? "image_generation_failed");
+  const image = getGatewayFileForOwner(filePath, ownerId);
+  if (!image?.mime_type || !CHARACTER_REFERENCE_MIME_TYPES.has(image.mime_type)) throw new StudioError(502, "invalid_character_image");
+  const candidate = {
+    id: randomUUID(), file_path: filePath,
+    muse_recipient: worker.recipient, muse_name: worker.name, created_at: new Date().toISOString(),
+  };
+  res.json(finishGeneratedCharacterReference(projectId, ownerId, image.id, candidate, prompt));
+}
+
 async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<void> {
   const auth = getOwnerAuth(req);
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
-  if (project.orchestrator === "desk") {
+  if (project.orchestrator === "desk" && req.body?.node_key !== "character") {
     res.status(409).json({ error: "desk_controls_production" });
     return;
   }
   activeStudioImageRequests.set(project.id, (activeStudioImageRequests.get(project.id) ?? 0) + 1);
   try {
-    await generateWebLlmNodeImage(req, res, project, auth.userId);
+    await generateWebLlmNodeImage(req.body, res, project, auth.userId);
   } finally {
     const remaining = (activeStudioImageRequests.get(project.id) ?? 1) - 1;
     if (remaining > 0) activeStudioImageRequests.set(project.id, remaining);
@@ -5600,22 +5726,27 @@ async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<
 }
 
 async function generateWebLlmNodeImage(
-  req: Request, res: Response, project: ToolProjectDbRow, ownerId: string,
+  body: unknown, res: Response, project: ToolProjectDbRow, ownerId: string,
 ): Promise<void> {
 
-  if (!isRecord(req.body)) {
+  if (!isRecord(body)) {
     res.status(400).json({ error: "invalid_body" });
     return;
   }
 
-  const target = parseLlmImageNodeKey(req.body.node_key);
-  if (!target) {
+  const character = body.node_key === "character";
+  const target = parseLlmImageNodeKey(body.node_key);
+  if (!character && !target) {
     res.status(400).json({ error: "invalid_node_key" });
     return;
   }
 
   const state = parseJsonObject(project.state_json);
-  const targetNode = getTargetNodeFromState(state, target);
+  if (character && readCharacterImages(state).length >= 2) {
+    res.status(409).json({ error: "character_reference_limit" });
+    return;
+  }
+  const targetNode = target ? getTargetNodeFromState(state, target) : { prompt: state.characterPrompt };
   if (!targetNode) {
     res.status(404).json({ error: "node_not_found" });
     return;
@@ -5628,7 +5759,7 @@ async function generateWebLlmNodeImage(
 
   const agentRes = resolveImageAgentForNode(
     ownerId,
-    req.body.agent_id,
+    body.agent_id,
     state.imageAgentId,
   );
   if (!agentRes.ok) {
@@ -5637,11 +5768,11 @@ async function generateWebLlmNodeImage(
   }
   const agent = agentRes.agent;
 
-  if (req.body.prompt !== undefined && req.body.prompt !== null && typeof req.body.prompt !== "string") {
+  if (body.prompt !== undefined && body.prompt !== null && typeof body.prompt !== "string") {
     res.status(400).json({ error: "invalid_prompt" });
     return;
   }
-  const bodyPrompt = typeof req.body.prompt === "string" ? req.body.prompt.trim() : "";
+  const bodyPrompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
   const nodePrompt = typeof targetNode.prompt === "string" ? targetNode.prompt.trim() : "";
   const prompt = bodyPrompt || nodePrompt;
   if (!prompt || prompt.length > MAX_PROMPT_CHARS) {
@@ -5653,11 +5784,9 @@ async function generateWebLlmNodeImage(
     const config = parseImageConfig(agent.image_config_json ?? {});
     getImageEndpoints(agent.base_url);
 
-    const candidateRefPaths = collectLlmNodeReferencePaths(
-      state,
-      target,
-      config.max_input_images,
-    );
+    const candidateRefPaths = target
+      ? collectLlmNodeReferencePaths(state, target, config.max_input_images)
+      : [];
     const refs: ImageReference[] = [];
     for (const rawRefPath of candidateRefPaths) {
       if (refs.length >= config.max_input_images) break;
@@ -5757,7 +5886,7 @@ async function generateWebLlmNodeImage(
       ownerId: ownerId,
       uploaderKind: "api",
       threadId: null,
-      filename: `llm-${target.nodeKey}-${randomUUID().slice(0, 8)}.${validated.raster.extension}`,
+      filename: `llm-${target?.nodeKey ?? "character"}-${randomUUID().slice(0, 8)}.${validated.raster.extension}`,
       mimeType: validated.raster.mimeType,
       buffer: validated.bytes,
     });
@@ -5769,6 +5898,11 @@ async function generateWebLlmNodeImage(
       muse_name: agent.name,
       created_at: new Date().toISOString(),
     };
+
+    if (!target) {
+      res.json(finishGeneratedCharacterReference(project.id, ownerId, saved.id, candidate, prompt));
+      return;
+    }
 
     const commitRes = appendLlmCandidateTx.immediate(
       project.id,
@@ -5794,6 +5928,10 @@ async function generateWebLlmNodeImage(
       updated_at: commitRes.updated_at,
     });
   } catch (err) {
+    if (err instanceof StudioError) {
+      res.status(err.status).json({ error: err.code });
+      return;
+    }
     if (err instanceof ImageProviderError) {
       res.status(err.status).json({ error: err.code, message: err.message });
       return;

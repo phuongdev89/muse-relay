@@ -819,6 +819,7 @@ function hydrateState(
     managerTimeoutSeconds,
     qaPassScore,
     ...(imageAgentId !== undefined ? { imageAgentId } : {}),
+    characterPrompt: typeof r.characterPrompt === "string" ? r.characterPrompt : "",
     characterImages,
     assets,
     storyboard,
@@ -840,6 +841,7 @@ function buildPersistableSnapshot(params: {
   managerTimeoutSeconds?: number;
   qaPassScore?: number;
   imageAgentId?: string | null;
+  characterPrompt?: string;
   characterImages: CinemaFlowMediaRef[];
   assets?: CinemaFlowAssetState[];
   storyboard: CinemaFlowStoryboard | null;
@@ -860,6 +862,7 @@ function buildPersistableSnapshot(params: {
     autoSequential: true,
     autoReuseImages: false,
     ...(params.imageAgentId !== undefined ? { imageAgentId: params.imageAgentId } : {}),
+    characterPrompt: params.characterPrompt ?? "",
     characterImages: params.characterImages,
     assets: (params.assets ?? []).map((a) => ({
       id: a.id,
@@ -1774,6 +1777,7 @@ export function CinemaFlowLlmCanvas(props: {
   const [imageAgentId, setImageAgentId] = useState<string | null | undefined>(
     initialHydrated.imageAgentId,
   );
+  const [characterPrompt, setCharacterPrompt] = useState(initialHydrated.characterPrompt ?? "");
   const [characterImages, setCharacterImages] = useState<CinemaFlowMediaRef[]>(
     initialHydrated.characterImages,
   );
@@ -1820,6 +1824,7 @@ export function CinemaFlowLlmCanvas(props: {
         defaultVideoDuration: initialHydrated.defaultVideoDuration,
         managerTimeoutSeconds: initialHydrated.managerTimeoutSeconds,
         imageAgentId: initialHydrated.imageAgentId,
+        characterPrompt: initialHydrated.characterPrompt,
         characterImages: initialHydrated.characterImages,
         assets: initialHydrated.assets ?? [],
         storyboard: initialHydrated.storyboard,
@@ -2044,6 +2049,55 @@ export function CinemaFlowLlmCanvas(props: {
       toast(t("cf.callLlmImageNoAgent"));
       return;
     }
+    if (nodeKey === "character") {
+      const prompt = characterPrompt.trim();
+      if (!prompt || characterImages.length >= 2 || managerRunning || isUploadingChar) return;
+      const targetProjectId = project.id;
+      setLlmImageBusy(true);
+      try {
+        const snapshot = persistableSnapshotRef.current;
+        const snapshotJson = JSON.stringify(snapshot);
+        if (snapshotJson !== lastSavedSnapshotRef.current) {
+          const saved = await saveSnapshotNow(snapshot, snapshotJson);
+          if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+          if (!saved.project) {
+            if (saved.error) toast(t("common.errorPrefix", { err: saved.error }));
+            return;
+          }
+        }
+        const res = await generateNodeLlmImage(targetProjectId, {
+          node_key: nodeKey,
+          agent_id: agentId,
+          prompt,
+        });
+        if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+        if (res.error) {
+          toast(t("common.errorPrefix", { err: res.error }));
+          return;
+        }
+        syncProjectCursor(res.updated_at, res.state_revision);
+        const references = res.candidates ?? (res.project
+          ? hydrateState(res.project.state, isIngredients).characterImages
+          : res.candidate && appendCandidateToNode(snapshot.characterImages, res.candidate).slice(0, 2));
+        if (!references) {
+          toast(t("api.failed"));
+          return;
+        }
+        setCharacterImages(references);
+        const saved = {
+          ...lastSavedSnapshotObjRef.current,
+          characterPrompt: prompt,
+          characterImages: references,
+        };
+        lastSavedSnapshotObjRef.current = saved;
+        lastSavedSnapshotRef.current = JSON.stringify(saved);
+        if (res.project) onProjectUpdatedRef.current(res.project);
+        toast(t("cf.callLlmImageSuccess"));
+      } finally {
+        if (isMountedRef.current) setLlmImageBusy(false);
+      }
+      return;
+    }
     const match = /^(asset|start|end)_(\d+)$/.exec(nodeKey);
     if (!match) return;
     const nodeKind = match[1] as "asset" | "start" | "end";
@@ -2259,6 +2313,7 @@ export function CinemaFlowLlmCanvas(props: {
     setManagerTimeoutSeconds(nextTimeout);
     setTimeoutDraft(String(nextTimeout));
     setImageAgentId(next.imageAgentId);
+    setCharacterPrompt(next.characterPrompt ?? "");
     setCharacterImages(next.characterImages);
     const activeTargets = new Set(
       project.manager?.status === "running" ? project.manager.active_targets ?? [] : [],
@@ -2407,6 +2462,7 @@ export function CinemaFlowLlmCanvas(props: {
         managerTimeoutSeconds,
         qaPassScore,
         imageAgentId,
+        characterPrompt,
         characterImages,
         assets,
         storyboard,
@@ -2426,6 +2482,7 @@ export function CinemaFlowLlmCanvas(props: {
       managerTimeoutSeconds,
       qaPassScore,
       imageAgentId,
+      characterPrompt,
       characterImages,
       assets,
       storyboard,
@@ -2770,6 +2827,8 @@ export function CinemaFlowLlmCanvas(props: {
         : mergedPositions;
       const snapshot = buildPersistableSnapshot({
         ...persistableSnapshotRef.current,
+        characterPrompt: next.characterPrompt,
+        characterImages: next.characterImages,
         assets: nextAssets,
         storyboard: next.storyboard ?? persistableSnapshotRef.current.storyboard,
         scenes: nextScenes,
@@ -2782,6 +2841,8 @@ export function CinemaFlowLlmCanvas(props: {
       lastSavedSnapshotObjRef.current = snapshot;
       assetsRef.current = nextAssets;
       setAssets(nextAssets);
+      setCharacterPrompt(next.characterPrompt ?? "");
+      setCharacterImages(next.characterImages);
       scenesRef.current = nextScenes;
       setScenes(nextScenes);
       if (isDesk) {
@@ -3329,6 +3390,7 @@ export function CinemaFlowLlmCanvas(props: {
             setVideoAspectRatio(restored.videoAspectRatio ?? "9:16");
             setVideoGenCountPerNode(restored.videoGenCountPerNode ?? 1);
             setDefaultVideoDuration(restored.defaultVideoDuration);
+            setCharacterPrompt(restored.characterPrompt ?? "");
             setCharacterImages(restored.characterImages);
             const nextAssets = restored.assets ?? [];
             assetsRef.current = nextAssets;
@@ -4728,6 +4790,7 @@ export function CinemaFlowLlmCanvas(props: {
                               e.stopPropagation();
                               setCharacterImages((prev) => prev.filter((_, i) => i !== idx));
                             }}
+                            disabled={llmImageBusy}
                             title="Remove"
                             aria-label="Remove"
                           >
@@ -4740,12 +4803,35 @@ export function CinemaFlowLlmCanvas(props: {
                 )}
               </div>
 
+              <div className="cf-field nowheel">
+                <label htmlFor="cf-character-prompt" className="cf-field-label">
+                  {t("cf.charPromptLabel")}
+                </label>
+                <textarea
+                  id="cf-character-prompt"
+                  rows={2}
+                  value={characterPrompt}
+                  placeholder={t("cf.charPromptPlaceholder")}
+                  disabled={managerRunning || llmImageBusy}
+                  onChange={(event) => setCharacterPrompt(event.target.value)}
+                />
+                <LlmImageGenerateAction
+                  nodeKey="character"
+                  imageAgents={activeImageAgents}
+                  selectedAgentId={selectedLlmImageAgentId}
+                  onSelectAgentId={setSelectedLlmImageAgentId}
+                  busy={llmImageBusy}
+                  disabled={!characterPrompt.trim() || characterImages.length >= 2 || isUploadingChar || managerRunning}
+                  onGenerate={(key) => void handleGenerateLlmImageForNode(key)}
+                />
+              </div>
+
               {!managerRunning && (
                 <div className="cf-row-actions">
                   <button
                     type="button"
                     className="btn btn-sm cf-flex-1"
-                    disabled={characterImages.length >= 2 || isUploadingChar || managerRunning}
+                    disabled={characterImages.length >= 2 || isUploadingChar || llmImageBusy || managerRunning}
                     onClick={() => charFileInputRef.current?.click()}
                   >
                     <UploadIcon size={13} />
@@ -4754,7 +4840,7 @@ export function CinemaFlowLlmCanvas(props: {
                   <button
                     type="button"
                     className="btn-ghost btn-sm cf-flex-1"
-                    disabled={characterImages.length >= 2 || isUploadingChar || managerRunning}
+                    disabled={characterImages.length >= 2 || isUploadingChar || llmImageBusy || managerRunning}
                     onClick={() => setKocPickerOpen(true)}
                   >
                     <UsersIcon size={13} />
@@ -4764,6 +4850,7 @@ export function CinemaFlowLlmCanvas(props: {
                     <button
                       type="button"
                       className="btn-ghost btn-sm"
+                      disabled={llmImageBusy}
                       onClick={() => setCharacterImages([])}
                     >
                       {t("cf.charClearAll")}

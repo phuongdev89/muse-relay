@@ -56,11 +56,12 @@ child.stdout!.on("data", chunk => { logs += String(chunk); });
 child.stderr!.on("data", chunk => { logs += String(chunk); });
 const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
 let passed = 0;
-async function request(url: string, token?: string, method = "GET", body?: unknown, expected = 200) {
+async function request(url: string, token?: string, method = "GET", body?: unknown, expected = 200, key?: string) {
   const response = await fetch(base + url, {
     method, signal: AbortSignal.timeout(10_000),
     headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      "Content-Type": "application/json", "X-Requested-With": "fetch" },
+      "Content-Type": "application/json", "X-Requested-With": "fetch",
+      ...(key ? { "Idempotency-Key": key } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const text = await response.text();
@@ -119,6 +120,99 @@ try {
     }
     throw new Error("Image job timed out");
   }
+  await test("Studio image agent and Desk attach character references to the canvas", async () => {
+    const { token: deskToken } = await request("/api/desk/credentials", token, "POST", {
+      name: "Desk character fixture", can_create_projects: true,
+    }, 201);
+    const workerRecipient = randomUUID();
+    const workerToken = randomUUID();
+    const fixtures = new Database(databasePath);
+    try {
+      fixtures.prepare(`INSERT INTO relay_muses
+        (id, owner_id, recipient, name, token_hash, setup_done, cap_image, last_claim_at)
+        VALUES (?, ?, ?, ?, ?, 1, 1, ?)`)
+        .run(randomUUID(), ownerId, workerRecipient, "Image worker",
+          createHash("sha256").update(workerToken).digest("hex"), new Date().toISOString());
+    } finally {
+      fixtures.close();
+    }
+    const { project: studio } = await request("/api/desk/v1/projects", deskToken, "POST", {
+      name: "Character references", muse_recipients: [workerRecipient],
+    }, 201, "character-project");
+    const deskPath = `/api/desk/v1/projects/${studio.id}`;
+    const generated = await request(`${deskPath}/character-reference`, deskToken, "POST", {
+      prompt: "A red character reference",
+      agent_id: agent.id,
+    });
+    assert.match(generated.candidate.file_path, /^gw:\/\//);
+    assert.equal(generated.candidates.length, 1);
+    const assets = await request(`${deskPath}/assets`, deskToken);
+    const asset = assets.items.find((item: { id: string }) => item.id === generated.asset_id);
+    assert.equal(asset.kind, "reference");
+    const repeat = await request(`${deskPath}/character-reference`, deskToken, "POST", {
+      asset_id: generated.asset_id,
+    });
+    assert.equal(repeat.state_revision, generated.state_revision);
+    const state = (await request(deskPath, deskToken)).project.state;
+    assert.equal(state.characterPrompt, "A red character reference");
+    assert.equal(state.characterImages[0].file_path, generated.candidate.file_path);
+
+    const webGenerated = await request(`/api/tools/projects/${studio.id}/nodes/generate-llm-image`, token, "POST", {
+      node_key: "character",
+      prompt: "Red character, updated prompt",
+      agent_id: agent.id,
+    });
+    assert.equal(webGenerated.candidates.length, 1, "identical files remain one canvas reference");
+    assert.equal((await request(deskPath, deskToken)).project.state.characterPrompt, "Red character, updated prompt");
+    const blue = await sharp({ create: { width: 2, height: 2, channels: 3, background: "blue" } }).png().toBuffer();
+    const upload = await fetch(base + deskPath + "/assets", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${deskToken}`, "Content-Type": "application/octet-stream",
+        "Idempotency-Key": "uploaded-character", "X-File-Name": "character.png", "X-Mime-Type": "image/png",
+      },
+      body: blue,
+    });
+    assert.equal(upload.status, 201);
+    const uploaded = await upload.json();
+    const attached = await request(`${deskPath}/character-reference`, deskToken, "POST", { asset_id: uploaded.id });
+    assert.equal(attached.candidates.length, 2);
+    const fullState = (await request(deskPath, deskToken)).project.state;
+    assert.equal(fullState.characterImages[1].file_path, attached.candidates[1].file_path);
+    assert.equal((await request(`${deskPath}/character-reference`, deskToken, "POST", { asset_id: uploaded.id })).state_revision, attached.state_revision);
+    await request(`${deskPath}/character-reference`, deskToken, "POST", { prompt: "Too many references" }, 409);
+
+    const scenes = [
+      { id: "one", startPrompt: "Red character walks", durationSeconds: 5 },
+      { id: "two", startPrompt: "Blue character waves", durationSeconds: 5 },
+    ];
+    const { project: planned } = await request(deskPath + "/storyboard", deskToken, "PUT", {
+      expected_revision: attached.state_revision, scenes,
+    });
+    const { project: revised } = await request(deskPath + "/storyboard", deskToken, "PUT", {
+      expected_revision: planned.state_revision,
+      scenes: [{ ...scenes[0], startPrompt: "Red character runs" }, scenes[1]],
+    });
+    assert.equal(revised.id, studio.id);
+    assert.equal(revised.state.scenes[0].startFrame.prompt, "Red character runs");
+    assert.deepEqual(revised.state.scenes[1], planned.state.scenes[1]);
+    assert.deepEqual(revised.state.characterImages, fullState.characterImages);
+
+    await request(deskPath + "/jobs", deskToken, "POST", {
+      scene_id: "one", kind: "image", node_type: "start",
+    }, 202, "character-scene-job");
+    const claim = await fetch(base + "/functions/v1/claim_message", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Relay-Token": workerToken },
+      body: JSON.stringify({ wait_seconds: 5 }),
+    });
+    assert.equal(claim.status, 200);
+    const { message } = await claim.json();
+    assert.equal(message.params.prompt, "Red character runs");
+    assert.deepEqual(message.params.reference_file_paths, fullState.characterImages.map((image: { file_path: string }) => image.file_path));
+    calls.length = 0;
+  });
+
   await test("generate, reuse request ID, and edit saved Gateway image", async () => {
     const {job} = await request(endpoint,token,"POST",body,202);
     const repeated = await request(endpoint,token,"POST",body,202);

@@ -4,8 +4,10 @@ import { deskAudit, deskCreate, DeskError, deskOperatorFromRequest, deskPrincipa
 import { relayEvents } from "./events.js";
 import { ensureStudioWorkspace } from "./studioWorkspace.js";
 import {
+  attachDeskCharacterReference,
   createStudioProject,
   enqueueDeskStudioJob,
+  generateDeskCharacterReference,
   getDeskStudioJob,
   getStudioProject,
   listDeskStudioJobs,
@@ -85,6 +87,30 @@ export function mountDeskStudio(router: Router): void {
     sendStudioUpdate(project);
     res.json({ project });
   }));
+
+  router.post("/projects/:id/character-reference", async (req, res, next) => {
+    try {
+      const body: unknown = req.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw new DeskError(400, "invalid_body");
+      }
+      const input = body as Record<string, unknown>;
+      const projectId = String(req.params.id);
+      const { ownerId } = deskPrincipal(req);
+      if (input.asset_id !== undefined && input.prompt === undefined) {
+        const result = attachDeskCharacterReference(projectId, ownerId, input.asset_id);
+        deskAudit(req, "character_reference.attach", result.asset_id);
+        res.json(result);
+      } else if (input.asset_id === undefined && typeof input.prompt === "string" && input.prompt.trim()) {
+        deskAudit(req, "character_reference.generate", projectId);
+        await generateDeskCharacterReference(req, res, projectId, ownerId);
+      } else {
+        throw new DeskError(400, "invalid_character_reference_request");
+      }
+    } catch (error) {
+      next(error instanceof StudioError ? new DeskError(error.status, error.code) : error);
+    }
+  });
 
   router.post("/projects/:id/jobs", handleStudioRoute((req, res) => {
     const { ownerId } = deskPrincipal(req);

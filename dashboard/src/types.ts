@@ -444,6 +444,7 @@ export interface CinemaFlowProjectState {
   managerTimeoutSeconds?: number;
   qaPassScore?: number;
   imageAgentId?: string | null;
+  characterPrompt?: string;
   characterImages: CinemaFlowMediaRef[];
   assets?: CinemaFlowAssetState[];
   storyboard: CinemaFlowStoryboard | null;

@@ -38,3 +38,42 @@ export function CanvasCandidateGrid<T>({items, renderItem, progress}: {
     </div>
   );
 }
+
+
+export function IngredientsMediaGallery({ approved, candidates }: {
+  approved?: ReactNode;
+  candidates?: ReactNode;
+}) {
+  const { t } = useLang();
+  const [showApproved, setShowApproved] = useState(false);
+  const hasBoth = Boolean(approved && candidates);
+  return (
+    <div className="cf-ingredients-gallery">
+      {hasBoth && (
+        <div className="cf-ingredients-gallery-toolbar">
+          <button
+            type="button"
+            className="cf-seg-btn"
+            aria-pressed={!showApproved}
+            onClick={() => setShowApproved(false)}
+          >
+            {t("cf.ingredientsCandidatesTab")}
+          </button>
+          <button
+            type="button"
+            className="cf-seg-btn"
+            aria-pressed={showApproved}
+            onClick={() => setShowApproved(true)}
+          >
+            {t("cf.ingredientsApprovedTab")}
+          </button>
+        </div>
+      )}
+      {candidates && !(hasBoth && showApproved) ? (
+        <div className="cf-ingredients-gallery-candidates">{candidates}</div>
+      ) : (
+        <div className="cf-ingredients-stage">{approved}</div>
+      )}
+    </div>
+  );
+}

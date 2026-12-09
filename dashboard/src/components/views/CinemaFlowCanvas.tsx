@@ -1,4 +1,4 @@
-import { CanvasCandidateGrid } from "../studio/CanvasCandidateGrid";
+import { CanvasCandidateGrid, IngredientsMediaGallery } from "../studio/CanvasCandidateGrid";
 import {
   type CanvasPreviewMedia,
   appendCandidateToNode,
@@ -660,6 +660,7 @@ function hydrateState(
     autoSequential,
     autoReuseImages,
     ...(imageAgentId !== undefined ? { imageAgentId } : {}),
+    characterPrompt: typeof r.characterPrompt === "string" ? r.characterPrompt : "",
     characterImages,
     storyboard,
     scenes,
@@ -680,6 +681,7 @@ function buildPersistableSnapshot(params: {
   autoSequential: boolean;
   autoReuseImages: boolean;
   imageAgentId?: string | null;
+  characterPrompt?: string;
   characterImages: CinemaFlowMediaRef[];
   storyboard: CinemaFlowStoryboard | null;
   scenes: CinemaFlowSceneState[];
@@ -699,6 +701,7 @@ function buildPersistableSnapshot(params: {
     autoSequential: params.autoSequential,
     autoReuseImages: params.autoReuseImages,
     ...(params.imageAgentId !== undefined ? { imageAgentId: params.imageAgentId } : {}),
+    characterPrompt: params.characterPrompt ?? "",
     characterImages: params.characterImages,
     storyboard: params.storyboard,
     scenes: params.scenes.map((s) => ({
@@ -1447,6 +1450,7 @@ export function CinemaFlowCanvas(props: {
   const [imageAgentId, setImageAgentId] = useState<string | null | undefined>(
     initialHydrated.imageAgentId,
   );
+  const [characterPrompt, setCharacterPrompt] = useState(initialHydrated.characterPrompt ?? "");
   const [characterImages, setCharacterImages] = useState<CinemaFlowMediaRef[]>(
     initialHydrated.characterImages,
   );
@@ -1493,6 +1497,7 @@ export function CinemaFlowCanvas(props: {
         autoSequential: initialHydrated.autoSequential,
         autoReuseImages: initialHydrated.autoReuseImages,
         imageAgentId: initialHydrated.imageAgentId,
+        characterPrompt: initialHydrated.characterPrompt,
         characterImages: initialHydrated.characterImages,
         storyboard: initialHydrated.storyboard,
         scenes: initialHydrated.scenes,
@@ -1882,6 +1887,55 @@ export function CinemaFlowCanvas(props: {
       toast(t("cf.callLlmImageNoAgent"));
       return;
     }
+    if (nodeKey === "character") {
+      const prompt = characterPrompt.trim();
+      if (!prompt || characterImages.length >= 2 || managerRunning || isUploadingChar) return;
+      const targetProjectId = project.id;
+      setLlmImageBusy(true);
+      try {
+        const snapshot = persistableSnapshotRef.current;
+        const snapshotJson = JSON.stringify(snapshot);
+        if (snapshotJson !== lastSavedSnapshotRef.current) {
+          const saved = await saveSnapshotNow(snapshot, snapshotJson);
+          if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+          if (!saved.project) {
+            if (saved.error) toast(t("common.errorPrefix", { err: saved.error }));
+            return;
+          }
+        }
+        const res = await generateNodeLlmImage(targetProjectId, {
+          node_key: nodeKey,
+          agent_id: agentId,
+          prompt,
+        });
+        if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+        if (res.error) {
+          toast(t("common.errorPrefix", { err: res.error }));
+          return;
+        }
+        syncProjectCursor(res.updated_at, res.state_revision);
+        const references = res.candidates ?? (res.project
+          ? hydrateState(res.project.state, isIngredients).characterImages
+          : res.candidate && appendCandidateToNode(snapshot.characterImages, res.candidate).slice(0, 2));
+        if (!references) {
+          toast(t("api.failed"));
+          return;
+        }
+        setCharacterImages(references);
+        const saved = {
+          ...lastSavedSnapshotObjRef.current,
+          characterPrompt: prompt,
+          characterImages: references,
+        };
+        lastSavedSnapshotObjRef.current = saved;
+        lastSavedSnapshotRef.current = JSON.stringify(saved);
+        if (res.project) onProjectUpdatedRef.current(res.project);
+        toast(t("cf.callLlmImageSuccess"));
+      } finally {
+        if (isMountedRef.current) setLlmImageBusy(false);
+      }
+      return;
+    }
     const match = /^(start|end)_(\d+)$/.exec(nodeKey);
     if (!match) return;
     const frameType = match[1] as "start" | "end";
@@ -2131,6 +2185,7 @@ export function CinemaFlowCanvas(props: {
     setAutoSequential(next.autoSequential);
     setAutoReuseImages(next.autoReuseImages);
     setImageAgentId(next.imageAgentId);
+    setCharacterPrompt(next.characterPrompt ?? "");
     setCharacterImages(next.characterImages);
     setStoryboard(next.storyboard);
     scenesRef.current = next.scenes;
@@ -2216,6 +2271,7 @@ export function CinemaFlowCanvas(props: {
         autoSequential,
         autoReuseImages,
         imageAgentId,
+        characterPrompt,
         characterImages,
         storyboard,
         scenes,
@@ -2234,6 +2290,7 @@ export function CinemaFlowCanvas(props: {
       autoSequential,
       autoReuseImages,
       imageAgentId,
+      characterPrompt,
       characterImages,
       storyboard,
       scenes,
@@ -4665,6 +4722,7 @@ export function CinemaFlowCanvas(props: {
             setDefaultVideoDuration(restored.defaultVideoDuration);
             setAutoSequential(restored.autoSequential);
             setAutoReuseImages(restored.autoReuseImages);
+            setCharacterPrompt(restored.characterPrompt ?? "");
             setCharacterImages(restored.characterImages);
             setStoryboard(restored.storyboard);
             scenesRef.current = restored.scenes;
@@ -5871,6 +5929,7 @@ export function CinemaFlowCanvas(props: {
                           onClick={() =>
                             setCharacterImages((prev) => prev.filter((_, i) => i !== idx))
                           }
+                          disabled={llmImageBusy}
                           title="Remove"
                         >
                           <TrashIcon size={12} />
@@ -5881,11 +5940,34 @@ export function CinemaFlowCanvas(props: {
                 )}
               </div>
 
+              <div className="cf-field nowheel">
+                <label htmlFor="cf-character-prompt" className="cf-field-label">
+                  {t("cf.charPromptLabel")}
+                </label>
+                <textarea
+                  id="cf-character-prompt"
+                  rows={2}
+                  value={characterPrompt}
+                  placeholder={t("cf.charPromptPlaceholder")}
+                  disabled={managerRunning || llmImageBusy}
+                  onChange={(event) => setCharacterPrompt(event.target.value)}
+                />
+                <LlmImageGenerateAction
+                  nodeKey="character"
+                  imageAgents={activeImageAgents}
+                  selectedAgentId={selectedLlmImageAgentId}
+                  onSelectAgentId={setSelectedLlmImageAgentId}
+                  busy={llmImageBusy}
+                  disabled={!characterPrompt.trim() || characterImages.length >= 2 || isUploadingChar || managerRunning}
+                  onGenerate={(key) => void handleGenerateLlmImageForNode(key)}
+                />
+              </div>
+
               <div className="cf-row-actions">
                 <button
                   type="button"
                   className="btn btn-sm cf-flex-1"
-                  disabled={characterImages.length >= 2 || isUploadingChar}
+                  disabled={characterImages.length >= 2 || isUploadingChar || llmImageBusy}
                   onClick={() => charFileInputRef.current?.click()}
                 >
                   <UploadIcon size={13} />
@@ -5894,7 +5976,7 @@ export function CinemaFlowCanvas(props: {
                 <button
                   type="button"
                   className="btn-ghost btn-sm cf-flex-1"
-                  disabled={characterImages.length >= 2 || isUploadingChar}
+                  disabled={characterImages.length >= 2 || isUploadingChar || llmImageBusy}
                   onClick={() => setKocPickerOpen(true)}
                 >
                   <UsersIcon size={13} />
@@ -5904,6 +5986,7 @@ export function CinemaFlowCanvas(props: {
                   <button
                     type="button"
                     className="btn-ghost btn-sm"
+                    disabled={llmImageBusy}
                     onClick={() => setCharacterImages([])}
                   >
                     {t("cf.charClearAll")}
@@ -6306,8 +6389,9 @@ export function CinemaFlowCanvas(props: {
                     <div className="cf-frame-stage">
                       {isIngNode ? (
                         ingredientCount > 0 || frame.candidates.length > 0 ? (
-                          <div className="cf-ingredients-stage">
-                            {ingredientCount > 0 && (
+                          <IngredientsMediaGallery
+                            key={frame.candidates.length > 0 ? "review" : "approved"}
+                            approved={ingredientCount > 0 && (
                               <div
                                 className={`cf-ingredients-grid count-${Math.min(3, ingredientCount)}`}
                               >
@@ -6385,83 +6469,81 @@ export function CinemaFlowCanvas(props: {
                                 ))}
                               </div>
                             )}
-                            {frame.candidates.length > 0 && (
-                              <div className={ingredientCount > 0 ? "cf-ingredients-cand-strip" : "cf-flex-1"}>
-                                <CanvasCandidateGrid
-                                  items={frame.candidates}
-                                  renderItem={(cand, cIdx) => {
-                                    const openCand = () =>
-                                      setCandidateModal({
-                                        kind: "frame",
-                                        sceneIndex: idx,
-                                        frameType,
-                                        candidateIndex: cIdx,
-                                        candidate: cand,
-                                      });
-                                    return (
-                                      <div
-                                        key={cand.id}
-                                        role="button"
-                                        tabIndex={0}
-                                        className="cf-cand-tile"
-                                        onClick={openCand}
-                                        onKeyDown={(e) => {
-                                          if (e.key === "Enter" || e.key === " ") {
-                                            e.preventDefault();
+                            candidates={frame.candidates.length > 0 && (
+                              <CanvasCandidateGrid
+                                items={frame.candidates}
+                                renderItem={(cand, cIdx) => {
+                                  const openCand = () =>
+                                    setCandidateModal({
+                                      kind: "frame",
+                                      sceneIndex: idx,
+                                      frameType,
+                                      candidateIndex: cIdx,
+                                      candidate: cand,
+                                    });
+                                  return (
+                                    <div
+                                      key={cand.id}
+                                      role="button"
+                                      tabIndex={0}
+                                      className="cf-cand-tile"
+                                      onClick={openCand}
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Enter" || e.key === " ") {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          openCand();
+                                        }
+                                      }}
+                                    >
+                                      <ResourceThumbImage
+                                        path={cand.file_path}
+                                        alt={`${label} #${cIdx + 1}`}
+                                      />
+                                      {cand.muse_name && (
+                                        <span className="cf-muse-pill sm">{cand.muse_name}</span>
+                                      )}
+                                      <span className="cf-cand-idx">#{cIdx + 1}</span>
+                                      {!managerRunning && (
+                                        <button
+                                          type="button"
+                                          className="cf-cand-del"
+                                          disabled={candidateApprovalBusy || llmImageBusy}
+                                          aria-label={t("cf.candidateDeleteBtn")}
+                                          title={t("cf.candidateDeleteBtn")}
+                                          onClick={(e) => {
                                             e.stopPropagation();
-                                            openCand();
-                                          }
-                                        }}
-                                      >
-                                        <ResourceThumbImage
-                                          path={cand.file_path}
-                                          alt={`${label} #${cIdx + 1}`}
-                                        />
-                                        {cand.muse_name && (
-                                          <span className="cf-muse-pill sm">{cand.muse_name}</span>
-                                        )}
-                                        <span className="cf-cand-idx">#{cIdx + 1}</span>
-                                        {!managerRunning && (
-                                          <button
-                                            type="button"
-                                            className="cf-cand-del"
-                                            disabled={candidateApprovalBusy || llmImageBusy}
-                                            aria-label={t("cf.candidateDeleteBtn")}
-                                            title={t("cf.candidateDeleteBtn")}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              handleDeleteCandidate({
-                                                kind: "frame",
-                                                sceneIndex: idx,
-                                                frameType,
-                                                candidateIndex: cIdx,
-                                                candidate: cand,
-                                              });
-                                            }}
-                                          >
-                                            <XIcon size={11} />
-                                          </button>
-                                        )}
-                                      </div>
-                                    );
-                                  }}
-                                  progress={
-                                    frame.isGenerating && (
-                                      <>
-                                        <span className="cf-spinner sm" aria-hidden="true" />
-                                        <span>
-                                          {t("cf.generatingProgress", {
-                                            ready: frameProgress.ready,
-                                            total: totalExpected,
-                                          })}
-                                        </span>
-                                      </>
-                                    )
-                                  }
-                                />
-                              </div>
+                                            handleDeleteCandidate({
+                                              kind: "frame",
+                                              sceneIndex: idx,
+                                              frameType,
+                                              candidateIndex: cIdx,
+                                              candidate: cand,
+                                            });
+                                          }}
+                                        >
+                                          <XIcon size={11} />
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                }}
+                                progress={
+                                  frame.isGenerating && (
+                                    <>
+                                      <span className="cf-spinner sm" aria-hidden="true" />
+                                      <span>
+                                        {t("cf.generatingProgress", {
+                                          ready: frameProgress.ready,
+                                          total: totalExpected,
+                                        })}
+                                      </span>
+                                    </>
+                                  )
+                                }
+                              />
                             )}
-                          </div>
+                          />
                         ) : frame.isGenerating ? (
                           <div className="cf-media-placeholder">
                             <span className="cf-spinner" aria-hidden="true" />

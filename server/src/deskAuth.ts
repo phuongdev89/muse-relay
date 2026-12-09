@@ -245,6 +245,7 @@ export const deskCapabilities: RequestHandler = (req, res) => {
   res.json({
     can_create_projects: principal.canCreateProjects,
     supports_frame_candidate_review: true,
+    supports_character_reference: true,
     projects,
     media: Object.entries(available).filter(([, enabled]) => enabled === 1).map(([kind]) => kind),
     muses,
