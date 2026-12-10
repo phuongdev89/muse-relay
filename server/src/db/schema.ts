@@ -148,6 +148,20 @@ export function initSchema(db: Database.Database): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS relay_cinema_jobs (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
+      owner_id TEXT NOT NULL,
+      scene_id TEXT,
+      target_key TEXT NOT NULL,
+      metadata_json TEXT NOT NULL,
+      qa_status TEXT,
+      qa_reason TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_cinema_jobs_project
+      ON relay_cinema_jobs(project_id, owner_id, created_at);
+
     CREATE TABLE IF NOT EXISTS relay_tool_generation_jobs (
       id TEXT PRIMARY KEY,
       project_id TEXT NOT NULL,

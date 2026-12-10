@@ -390,9 +390,6 @@ function resolveFrameSelected(
 ): CinemaFlowMediaRef | null {
   if (!frame) return null;
   if (frame.selected) return frame.selected;
-  if (!frame.isGenerating && frame.candidates.length === 1) {
-    return frame.candidates[0]!;
-  }
   return null;
 }
 
@@ -401,9 +398,6 @@ function resolveVideoSelectedPath(
 ): string | null {
   if (!video) return null;
   if (video.file_path) return video.file_path;
-  if (!video.isRendering && video.candidates?.length === 1) {
-    return video.candidates[0]!.file_path;
-  }
   return null;
 }
 
@@ -667,6 +661,9 @@ function hydrateState(
     nodePositions,
     imageEdges: hydratedImageEdges,
     videoEdges: hydratedVideoEdges,
+    ...(r.referenceOrder && typeof r.referenceOrder === "object" && !Array.isArray(r.referenceOrder)
+      ? { referenceOrder: r.referenceOrder as Record<string, string[]> }
+      : {}),
   };
 }
 
@@ -688,6 +685,7 @@ function buildPersistableSnapshot(params: {
   nodePositions: Record<string, CinemaFlowNodePosition>;
   imageEdges?: CinemaFlowEdge[];
   videoEdges?: CinemaFlowEdge[];
+  referenceOrder?: Record<string, string[]>;
 }): CinemaFlowProjectState {
   return {
     version: "2026-11-26",
@@ -737,6 +735,7 @@ function buildPersistableSnapshot(params: {
     nodePositions: params.nodePositions,
     imageEdges: params.imageEdges ?? [],
     videoEdges: params.videoEdges ?? [],
+    ...(params.referenceOrder ? { referenceOrder: params.referenceOrder } : {}),
   };
 }
 

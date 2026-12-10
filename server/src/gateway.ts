@@ -411,12 +411,13 @@ export function insertMuseJobSync(opts: {
   const expiresAtUnix = nowUnix + 30 * 60;
   const expiresAt = new Date(expiresAtUnix * 1000).toISOString();
   const recipient = opts.recipient.toLowerCase();
+  const cleanParams = JSON.parse(JSON.stringify(opts.params ?? {})) as Record<string, unknown>;
   const signature = signMessage({
     id,
     owner_id: opts.ownerId,
     recipient,
     action: opts.action,
-    params: opts.params,
+    params: cleanParams,
     nonce,
     expires_at_unix: expiresAtUnix,
   });
@@ -426,7 +427,7 @@ export function insertMuseJobSync(opts: {
       opts.ownerId,
       recipient,
       opts.action,
-      JSON.stringify(opts.params),
+      JSON.stringify(cleanParams),
       nonce,
       expiresAt,
       expiresAtUnix,
