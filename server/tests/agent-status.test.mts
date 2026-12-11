@@ -40,6 +40,48 @@ test("Live reported_status is live and not awaiting token", () => {
   assert.equal(isAwaitingTokenClaim(muse), false);
 });
 
+test("Sleeping and Sleep reported_status stay sleeping even after 5 min (not offline)", () => {
+  for (const status of ["Sleeping", "sleep"]) {
+    const freshMuse = baseMuse({
+      reported_status: { status, at: new Date(NOW - 30_000).toISOString() },
+    });
+    const freshInfo = museConnectionInfo(freshMuse, "vi", NOW);
+    assert.equal(freshInfo.state, "sleeping");
+    assert.equal(freshInfo.connected, false);
+    assert.equal(freshInfo.shortLabel, status);
+    assert.equal(freshInfo.chipClass, "pending");
+
+    const longSleepMuse = baseMuse({
+      last_claim_at: new Date(NOW - 20 * 60_000).toISOString(),
+      reported_status: { status, at: new Date(NOW - 15 * 60_000).toISOString() },
+    });
+    const longInfo = museConnectionInfo(longSleepMuse, "vi", NOW);
+    assert.equal(longInfo.state, "sleeping");
+    assert.equal(longInfo.connected, false);
+    assert.equal(longInfo.shortLabel, status);
+    assert.equal(longInfo.chipClass, "pending");
+  }
+});
+
+test("Real offline Muses (reported offline or stale claim without sleep) remain offline", () => {
+  const reportedOffline = baseMuse({
+    reported_status: { status: "Offline", at: new Date(NOW - 10_000).toISOString() },
+  });
+  const reportedInfo = museConnectionInfo(reportedOffline, "vi", NOW);
+  assert.equal(reportedInfo.state, "offline");
+  assert.equal(reportedInfo.connected, false);
+  assert.equal(reportedInfo.chipClass, "failed");
+
+  const staleClaim = baseMuse({
+    last_claim_at: new Date(NOW - 10 * 60_000).toISOString(),
+    reported_status: null,
+  });
+  const staleInfo = museConnectionInfo(staleClaim, "vi", NOW);
+  assert.equal(staleInfo.state, "offline");
+  assert.equal(staleInfo.connected, false);
+  assert.equal(staleInfo.chipClass, "failed");
+});
+
 test("Stale reported_status (> 5 min) falls back to offline/Error", () => {
   const muse = baseMuse({
     reported_status: { status: "Waiting", at: new Date(NOW - 6 * 60_000).toISOString() },

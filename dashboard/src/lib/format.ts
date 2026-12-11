@@ -287,7 +287,13 @@ export type MuseConnectionState =
   | "not_setup"
   | "reconnecting"
   | "live"
+  | "sleeping"
   | "offline";
+
+export function isSleepReportedStatus(status?: string | null): boolean {
+  const normalized = status?.trim().toLowerCase() ?? "";
+  return normalized === "sleep" || normalized === "sleeping";
+}
 
 export interface MuseConnectionInfo {
   setupDone: boolean;
@@ -318,15 +324,17 @@ export function museConnectionInfo(
 ): MuseConnectionInfo {
   if (muse.reported_status) {
     const report = muse.reported_status;
+    const rawStatus = report.status.trim();
+    const sleeping = isSleepReportedStatus(rawStatus);
     const fresh = nowMs - Date.parse(report.at) <= 5 * 60_000;
-    const label = fresh ? report.status : "Error";
+    const label = sleeping ? rawStatus : fresh ? rawStatus : "Error";
     const normalized = label.toLowerCase();
     const live = normalized === "live" || normalized === "waiting";
-    const error = normalized === "error" || normalized === "offline";
+    const error = !sleeping && (normalized === "error" || normalized === "offline");
     return {
       setupDone: true,
       connected: live,
-      state: live ? "live" : error ? "offline" : "reconnecting",
+      state: live ? "live" : sleeping ? "sleeping" : error ? "offline" : "reconnecting",
       shortLabel: label,
       label,
       detail: fmtRelativeAge(report.at, lang, nowMs),

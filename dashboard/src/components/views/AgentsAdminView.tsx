@@ -296,6 +296,7 @@ export function AgentsAdminView(props: {
   // Fleet KPI metrics
   const fleetMetrics = useMemo(() => {
     let live = 0;
+    let sleeping = 0;
     let notSetup = 0;
     let reconnecting = 0;
     let offline = 0;
@@ -303,6 +304,7 @@ export function AgentsAdminView(props: {
     for (const m of muses) {
       const c = museConnectionInfo(m, lang, now);
       if (c.state === "live") live++;
+      else if (c.state === "sleeping") sleeping++;
       else if (c.state === "not_setup") notSetup++;
       else if (c.state === "reconnecting") reconnecting++;
       else offline++;
@@ -315,6 +317,8 @@ export function AgentsAdminView(props: {
 
     return {
       live,
+      sleeping,
+      activeTotal: live + sleeping,
       pendingOrOffline: notSetup + reconnecting + offline,
       notSetup: notSetup + reconnecting,
       offline,
@@ -380,9 +384,14 @@ export function AgentsAdminView(props: {
           </div>
           <div className="admin-kpi-card tone-ok">
             <span className="admin-kpi-label">{t("agents.kpiLive")}</span>
-            <strong className="admin-kpi-value">{fleetMetrics.live}</strong>
+            <strong className="admin-kpi-value">{fleetMetrics.activeTotal}</strong>
             <span className="admin-kpi-sub">
-              {t("agents.kpiLiveSub")}
+              {fleetMetrics.sleeping > 0
+                ? t("agents.kpiLiveSubSplit", {
+                    live: fleetMetrics.live,
+                    sleeping: fleetMetrics.sleeping,
+                  })
+                : t("agents.kpiLiveSub")}
             </span>
           </div>
           <div className="admin-kpi-card tone-wait">
@@ -548,8 +557,10 @@ export function AgentsAdminView(props: {
                         {m.last_result_at && <span className="agent-table-secondary" title={fmtFullTime(m.last_result_at, lang)}>{t("agents.metaLastResult")} · {fmtRelativeAge(m.last_result_at, lang, now)}</span>}
                       </td>
                       <td className="agent-table-usage">
-                        <UsageBar report={usageReports.get(m.recipient.toLowerCase()) ?? null} />
-                        <button type="button" className="btn-quiet btn-icon-copy" disabled={Boolean(usageBusy)} aria-busy={Boolean(usageBusy)} aria-label={`${t("usage.send")} — ${m.name}`} title={t(usageBusy === "processing" ? "usage.processing" : usageBusy ? "usage.lockedHint" : "usage.send")} onClick={() => void requestCommand(m.recipient, "usage")}><RefreshIcon size={13} /></button>
+                        <div className="agent-table-usage-inner">
+                          <UsageBar report={usageReports.get(m.recipient.toLowerCase()) ?? null} />
+                          <button type="button" className="btn-quiet btn-icon-copy" disabled={Boolean(usageBusy)} aria-busy={Boolean(usageBusy)} aria-label={`${t("usage.send")} — ${m.name}`} title={t(usageBusy === "processing" ? "usage.processing" : usageBusy ? "usage.lockedHint" : "usage.send")} onClick={() => void requestCommand(m.recipient, "usage")}><RefreshIcon size={13} /></button>
+                        </div>
                       </td>
                       <td>
                         <div className="agent-table-actions">

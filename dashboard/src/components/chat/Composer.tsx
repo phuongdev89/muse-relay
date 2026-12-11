@@ -444,7 +444,10 @@ export function Composer(props: {
     mirrorSegments !== null && mirrorSegments.some((s) => s.type === "mention");
 
   return (
-    <div className="composer-block" hidden={props.hidden}>
+    <div
+      className={`composer-block${props.compact ? " is-compact" : ""}`}
+      hidden={props.hidden}
+    >
       {disabled && disabledBanner}
 
       <div className={`composer-shell${disabled ? " is-disabled" : ""}`}>
