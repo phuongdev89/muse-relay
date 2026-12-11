@@ -14,6 +14,7 @@ import {
   fmtDayLabel,
   fmtRelativeAge,
   initialsOf,
+  isAwaitingTokenClaim,
   museConnectionInfo,
   ownerState,
   summarizeMuseFleet,
@@ -612,7 +613,7 @@ export function OverviewView(props: {
                     <div className="fleet-conn-row">
                       <Chip state={conn.chipClass} label={conn.shortLabel} />
                       <span className="fleet-conn-age">
-                        {conn.state === "reconnecting"
+                        {isAwaitingTokenClaim(m)
                           ? t("ov.awaitingToken")
                           : m.last_claim_at
                             ? t("conn.pollDetail", { age: fmtRelativeAge(m.last_claim_at, lang, now) })

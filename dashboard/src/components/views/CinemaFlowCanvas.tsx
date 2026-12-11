@@ -17,6 +17,16 @@ import {
 } from "../studio/canvasPreview";
 import { downloadGatewayFile, ResourceThumbImage, ResourceVideoPlayer } from "../studio/canvasMedia";
 import { CinemaFlowPreviewModal } from "../studio/CinemaFlowPreviewModal";
+import {
+  MAX_IMAGE_REF_PATHS,
+  MAX_VIDEO_REF_PATHS,
+  isAssetNodeKey,
+  parseAssetNodeKey,
+  remapAssetKeysAfterDelete,
+  resolveAssetImagePath,
+  sanitizeAssetList,
+  validateReferenceLimit,
+} from "../studio/canvasAssets";
 import { LlmImageGenerateAction } from "../studio/LlmImageGenerateAction";
 import { computeRootViewportTransform, useCandidateModalShortcuts } from "../studio/canvasViewport";
 import {
@@ -59,6 +69,7 @@ import {
 } from "../../lib/studioTools";
 import { newUuid } from "../../lib/uuid";
 import type {
+  CinemaFlowAssetState,
   CinemaFlowEdge,
   CinemaFlowFrameState,
   CinemaFlowMediaRef,
@@ -227,6 +238,7 @@ function sanitizeEdges(
   const seen = new Set<string>();
   const out: CinemaFlowEdge[] = [];
   const inBounds = (key: string): boolean => {
+    if (isAssetNodeKey(key)) return true;
     if (maxScenes === undefined) return true;
     const f = parseFrameNodeKey(key);
     if (f) return f.index >= 0 && f.index < maxScenes;
@@ -243,7 +255,7 @@ function sanitizeEdges(
       !from ||
       !to ||
       from === to ||
-      !validator(from) ||
+      (!validator(from) && !isAssetNodeKey(from)) ||
       !validator(to) ||
       !inBounds(from) ||
       !inBounds(to)
@@ -656,6 +668,7 @@ function hydrateState(
     ...(imageAgentId !== undefined ? { imageAgentId } : {}),
     characterPrompt: typeof r.characterPrompt === "string" ? r.characterPrompt : "",
     characterImages,
+    assets: sanitizeAssetList(r.assets, sanitizeMediaRef),
     storyboard,
     scenes,
     nodePositions,
@@ -680,6 +693,7 @@ function buildPersistableSnapshot(params: {
   imageAgentId?: string | null;
   characterPrompt?: string;
   characterImages: CinemaFlowMediaRef[];
+  assets?: CinemaFlowAssetState[];
   storyboard: CinemaFlowStoryboard | null;
   scenes: CinemaFlowSceneState[];
   nodePositions: Record<string, CinemaFlowNodePosition>;
@@ -701,6 +715,7 @@ function buildPersistableSnapshot(params: {
     ...(params.imageAgentId !== undefined ? { imageAgentId: params.imageAgentId } : {}),
     characterPrompt: params.characterPrompt ?? "",
     characterImages: params.characterImages,
+    ...(params.assets && params.assets.length > 0 ? { assets: params.assets } : {}),
     storyboard: params.storyboard,
     scenes: params.scenes.map((s) => ({
       plan: s.plan,
@@ -1453,6 +1468,7 @@ export function CinemaFlowCanvas(props: {
   const [characterImages, setCharacterImages] = useState<CinemaFlowMediaRef[]>(
     initialHydrated.characterImages,
   );
+  const [assets, setAssets] = useState<CinemaFlowAssetState[]>(initialHydrated.assets ?? []);
   const [storyboard, setStoryboard] = useState<CinemaFlowStoryboard | null>(
     initialHydrated.storyboard,
   );
@@ -1499,6 +1515,7 @@ export function CinemaFlowCanvas(props: {
         imageAgentId: initialHydrated.imageAgentId,
         characterPrompt: initialHydrated.characterPrompt,
         characterImages: initialHydrated.characterImages,
+        assets: initialHydrated.assets ?? [],
         storyboard: initialHydrated.storyboard,
         scenes: initialHydrated.scenes,
         nodePositions: initialHydrated.nodePositions,
@@ -1539,6 +1556,8 @@ export function CinemaFlowCanvas(props: {
   videoEdgesRef.current = videoEdges;
   const characterImagesRef = useRef<CinemaFlowMediaRef[]>(characterImages);
   characterImagesRef.current = characterImages;
+  const assetsRef = useRef<CinemaFlowAssetState[]>(assets);
+  assetsRef.current = assets;
   const aspectRatioRef = useRef<string>(aspectRatio);
   aspectRatioRef.current = aspectRatio;
   const genCountRef = useRef<number>(genCountPerNode);
@@ -1799,8 +1818,8 @@ export function CinemaFlowCanvas(props: {
   const [copiedSample, setCopiedSample] = useState(false);
   const [previewMedia, setPreviewMedia] = useState<CanvasPreviewMedia | null>(null);
   const previewImages = useMemo(
-    () => canvasPreviewImages(characterImages, scenes, [], { isIngredients }),
-    [characterImages, scenes, isIngredients],
+    () => canvasPreviewImages(characterImages, scenes, assets, { isIngredients }),
+    [characterImages, scenes, assets, isIngredients],
   );
   const previewVideos = useMemo(() => canvasPreviewVideos(scenes), [scenes]);
   const candidatePreviewImages = useMemo(
@@ -1879,6 +1898,90 @@ export function CinemaFlowCanvas(props: {
     );
   }, [activeImageAgents, defaultImageAgentId]);
   const [llmImageBusy, setLlmImageBusy] = useState(false);
+
+  const handleAddAsset = useCallback(() => {
+    const idx = assetsRef.current.length;
+    const newAsset: CinemaFlowAssetState = {
+      id: `asset_${Date.now().toString(36)}`,
+      nameVi: `Tài sản ${idx + 1}`,
+      kind: "prop",
+      prompt: "",
+      candidates: [],
+      selected: null,
+    };
+    setNodePositions((prev) => {
+      const charPos = prev.character ?? { x: 40, y: 240 };
+      return {
+        ...prev,
+        [`asset_${idx}`]: {
+          x: charPos.x + (idx + 1) * (CARD_WIDTH + 32),
+          y: charPos.y,
+        },
+      };
+    });
+    setAssets((prev) => [...prev, newAsset]);
+  }, []);
+
+  const handleDeleteAsset = useCallback((idx: number) => {
+    setAssets((prev) => prev.filter((_, i) => i !== idx));
+    const remappedImg = remapAssetKeysAfterDelete(idx, imageEdgesRef.current, nodePositions);
+    const remappedVid = remapAssetKeysAfterDelete(idx, videoEdgesRef.current, {});
+    setImageEdges(remappedImg.edges);
+    setVideoEdges(remappedVid.edges);
+    setNodePositions(remappedImg.nodePositions);
+    if (isAssetNodeKey(pendingConnectFrom)) {
+      setPendingConnectFrom(null);
+    }
+  }, [nodePositions, pendingConnectFrom]);
+
+  const handleGenerateAssetImages = async (idx: number) => {
+    const asset = assetsRef.current[idx];
+    const prompt = asset?.prompt.trim() ?? "";
+    if (!asset || !prompt || asset.isGenerating || managerRunning || imageCount <= 0) return;
+    const targetProjectId = project.id;
+    setAssets((prev) => prev.map((a, i) => (i === idx ? { ...a, isGenerating: true, error: null } : a)));
+    try {
+      const res = await generateToolMediaStream(targetProjectId, {
+        kind: "image",
+        prompt,
+        aspect_ratio: aspectRatio,
+        count: imageCount,
+      });
+      if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+      if (res.error) {
+        setAssets((prev) => prev.map((a, i) => (i === idx ? { ...a, isGenerating: false, error: res.error } : a)));
+        toast(t("common.errorPrefix", { err: res.error }));
+        return;
+      }
+      if (Array.isArray(res.items) && res.items.length > 0) {
+        const now = Date.now();
+        const newRefs: CinemaFlowMediaRef[] = res.items.map((item, cIdx) => ({
+          id: `asset_gen_${now}_${cIdx}`,
+          file_path: item.file_path,
+          muse_name: item.muse_name ?? res.muse_name ?? "Muse",
+        }));
+        setAssets((prev) =>
+          prev.map((a, i) =>
+            i === idx
+              ? {
+                  ...a,
+                  isGenerating: false,
+                  candidates: [...a.candidates, ...newRefs],
+                  selected: a.selected ?? newRefs[0],
+                }
+              : a,
+          ),
+        );
+      } else {
+        setAssets((prev) => prev.map((a, i) => (i === idx ? { ...a, isGenerating: false } : a)));
+      }
+    } catch (err) {
+      if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+      const msg = err instanceof Error ? err.message : t("api.failed");
+      setAssets((prev) => prev.map((a, i) => (i === idx ? { ...a, isGenerating: false, error: msg } : a)));
+      toast(t("common.errorPrefix", { err: msg }));
+    }
+  };
 
   const handleGenerateCharacterImages = async () => {
     const prompt = characterPrompt.trim();
@@ -2308,6 +2411,7 @@ export function CinemaFlowCanvas(props: {
         imageAgentId,
         characterPrompt,
         characterImages,
+        assets,
         storyboard,
         scenes,
         nodePositions,
@@ -2327,6 +2431,7 @@ export function CinemaFlowCanvas(props: {
       imageAgentId,
       characterPrompt,
       characterImages,
+      assets,
       storyboard,
       scenes,
       nodePositions,
@@ -2692,6 +2797,8 @@ export function CinemaFlowCanvas(props: {
       const nodeKey = `${frameType}_${sceneIdx}`;
       const incoming = edges.filter((e) => {
         if (e.to !== nodeKey) return false;
+        const assetIdx = parseAssetNodeKey(e.from);
+        if (assetIdx !== null) return Boolean(assetsRef.current[assetIdx]);
         const parsed = parseFrameNodeKey(e.from);
         return parsed !== null && Boolean(sceneList[parsed.index]);
       });
@@ -2714,6 +2821,19 @@ export function CinemaFlowCanvas(props: {
       let hasPrevEndEdge = false;
 
       for (const edge of incoming) {
+        const assetIdx = parseAssetNodeKey(edge.from);
+        if (assetIdx !== null) {
+          const asset = assetsRef.current[assetIdx];
+          if (!asset) continue;
+          allLabels.push(asset.nameVi);
+          const assetPath = resolveAssetImagePath(asset);
+          if (!assetPath) {
+            missingLabels.push(asset.nameVi);
+          } else if (!refPaths.includes(assetPath)) {
+            refPaths.push(assetPath);
+          }
+          continue;
+        }
         const parsed = parseFrameNodeKey(edge.from);
         if (!parsed) continue;
         if (isIngredients && parsed.type !== "start") continue;
@@ -2816,6 +2936,8 @@ export function CinemaFlowCanvas(props: {
       const nodeKey = `video_${sceneIdx}`;
       const incoming = edges.filter((e) => {
         if (e.to !== nodeKey) return false;
+        const assetIdx = parseAssetNodeKey(e.from);
+        if (assetIdx !== null) return Boolean(assetsRef.current[assetIdx]);
         const parsed = parseVideoNodeKey(e.from);
         return parsed !== null && Boolean(sceneList[parsed.index]);
       });
@@ -2825,6 +2947,19 @@ export function CinemaFlowCanvas(props: {
       const refVideoPaths: string[] = [];
 
       for (const edge of incoming) {
+        const assetIdx = parseAssetNodeKey(edge.from);
+        if (assetIdx !== null) {
+          const asset = assetsRef.current[assetIdx];
+          if (!asset) continue;
+          refLabels.push(asset.nameVi);
+          const assetPath = resolveAssetImagePath(asset);
+          if (!assetPath) {
+            missingRefLabels.push(asset.nameVi);
+          } else if (!refVideoPaths.includes(assetPath)) {
+            refVideoPaths.push(assetPath);
+          }
+          continue;
+        }
         const parsed = parseVideoNodeKey(edge.from);
         if (!parsed) continue;
         const srcScene = sceneList[parsed.index];
@@ -3213,8 +3348,18 @@ export function CinemaFlowCanvas(props: {
           refs.push(refPath);
         }
       }
-      if (refs.length > 4) {
-        toast(tNow("cf.edgeMaxRefsWarn", { max: 4 }));
+      const refCheck = validateReferenceLimit(refs, MAX_IMAGE_REF_PATHS);
+      if (!refCheck.ok) {
+        const targetFrameKey = frameType === "start" ? "startFrame" : "endFrame";
+        setScenes((prev) =>
+          prev.map((s, idx) =>
+            idx === sceneIdx
+              ? { ...s, [targetFrameKey]: { ...s[targetFrameKey], isGenerating: false, error: refCheck.message } }
+              : s,
+          ),
+        );
+        toast(refCheck.message);
+        return [];
       }
 
       const streamedRefs: CinemaFlowMediaRef[] = [];
@@ -3230,7 +3375,7 @@ export function CinemaFlowCanvas(props: {
           aspect_ratio: aspectRatioRef.current,
           count,
           target: { scene_index: sceneIdx, node_type: frameType },
-          ...(refs.length > 0 ? { reference_file_paths: refs.slice(0, 4) } : {}),
+          ...(refCheck.refs.length > 0 ? { reference_file_paths: refCheck.refs } : {}),
         },
         {
           signal: ctrl.signal,
@@ -4252,6 +4397,22 @@ export function CinemaFlowCanvas(props: {
         }
       }
 
+      const vidRefCheck = validateReferenceLimit(refPaths, MAX_VIDEO_REF_PATHS);
+      if (!vidRefCheck.ok) {
+        if (vidAbortRef.current[vidKey] === ctrl) {
+          delete vidAbortRef.current[vidKey];
+        }
+        const abortedScenes = scenesRef.current.map((s, idx) =>
+          idx === sceneIdx
+            ? { ...s, video: { ...s.video, isRendering: false, error: vidRefCheck.message } }
+            : s,
+        );
+        scenesRef.current = abortedScenes;
+        setScenes(abortedScenes);
+        toast(vidRefCheck.message);
+        return null;
+      }
+
       const streamedRefs: CinemaFlowMediaRef[] = [];
       const seenPaths = new Set<string>();
       let startedJobId: string | undefined;
@@ -4266,7 +4427,7 @@ export function CinemaFlowCanvas(props: {
             count,
             duration_seconds: duration,
             target: { scene_index: sceneIdx, node_type: "video" },
-            reference_file_paths: refPaths.slice(0, 6),
+            reference_file_paths: vidRefCheck.refs,
           },
           {
             signal: ctrl.signal,
@@ -4942,8 +5103,10 @@ export function CinemaFlowCanvas(props: {
       toast(tNow("cf.edgeIncompatible"));
       return;
     }
-    const bothFrame = isFrameNodeKey(fromKey) && isFrameNodeKey(toKey);
-    const bothVideo = isVideoNodeKey(fromKey) && isVideoNodeKey(toKey);
+    const assetToFrame = isAssetNodeKey(fromKey) && isFrameNodeKey(toKey);
+    const assetToVideo = isAssetNodeKey(fromKey) && isVideoNodeKey(toKey);
+    const bothFrame = (isFrameNodeKey(fromKey) && isFrameNodeKey(toKey)) || assetToFrame;
+    const bothVideo = (isVideoNodeKey(fromKey) && isVideoNodeKey(toKey)) || assetToVideo;
     if (!bothFrame && !bothVideo) {
       toast(tNow("cf.edgeIncompatible"));
       return;
@@ -5502,6 +5665,16 @@ export function CinemaFlowCanvas(props: {
         </div>
 
         <div className="cf-topbar-right">
+          {!managerRunning && (
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={handleAddAsset}
+              title="Thêm node Tài sản"
+            >
+              + Tài sản
+            </button>
+          )}
           {scenes.length > 0 && (
             <div className="cf-stats-pill">
               <span>
@@ -5679,7 +5852,157 @@ export function CinemaFlowCanvas(props: {
             })()}
 
             {/* Scene Structural Column Edges (Root -> Branch -> Start; End/Start -> Video) */}
-            {scenes.map((scene, idx) => {
+            {assets.map((asset, idx) => {
+            const nodeKey = `asset_${idx}`;
+            const pos = getNodePos(nodeKey);
+            const isOutActive = pendingConnectFrom === nodeKey || connecting?.fromKey === nodeKey;
+            return (
+              <div
+                key={`${asset.id}-${idx}`}
+                className="cf-node cf-node-asset"
+                style={{ left: pos.x, top: pos.y, width: CARD_WIDTH }}
+              >
+                <button
+                  type="button"
+                  className={`cf-port cf-port-out cf-port-asset${isOutActive ? " active" : ""}`}
+                  style={{ top: PORT_OUT_Y_OFFSET }}
+                  data-port-out={nodeKey}
+                  onMouseDown={(e) => handleOutputPortMouseDown(e, nodeKey)}
+                  title={t("cf.portOutTitle")}
+                  aria-label={t("cf.portOutTitle")}
+                />
+                <div className="cf-node-head" data-drag-node={nodeKey}>
+                  <span className="cf-node-title" title={asset.nameVi}>
+                    <span className="cf-asset-title-text">{asset.nameVi}</span>
+                  </span>
+                  <div className="cf-row-actions">
+                    {asset.selected ? (
+                      <span className="cf-node-badge ok">
+                        <CheckIcon size={11} />
+                        <span>{t("cf.selectedBadge")}</span>
+                      </span>
+                    ) : asset.isGenerating ? (
+                      <span className="cf-node-badge cyan">{t("cf.generatingImages")}</span>
+                    ) : asset.candidates.length > 0 ? (
+                      <span className="cf-node-badge cyan">
+                        {t("cf.candidatesCount", { count: asset.candidates.length })}
+                      </span>
+                    ) : null}
+                    {!managerRunning && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteAsset(idx);
+                        }}
+                        title="Xóa tài sản"
+                        aria-label="Xóa tài sản"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="cf-node-body nodrag">
+                  {asset.selected ? (
+                    <div
+                      className="cf-selected-media"
+                      onClick={() =>
+                        setPreviewMedia({
+                          file_path: asset.selected!.file_path,
+                          type: "image",
+                          nodeKey,
+                          title: asset.nameVi,
+                          museName: asset.selected?.muse_name,
+                        })
+                      }
+                    >
+                      <ResourceThumbImage path={asset.selected.file_path} alt={asset.nameVi} />
+                    </div>
+                  ) : asset.candidates.length > 0 ? (
+                    <CanvasCandidateGrid
+                      items={asset.candidates}
+                      renderItem={(cand, cIdx) => (
+                        <div
+                          key={cand.id}
+                          role="button"
+                          tabIndex={0}
+                          className="cf-cand-tile"
+                          onClick={() =>
+                            setAssets((prev) =>
+                              prev.map((a, i) => (i === idx ? { ...a, selected: cand } : a)),
+                            )
+                          }
+                        >
+                          <ResourceThumbImage path={cand.file_path} alt={`${asset.nameVi} #${cIdx + 1}`} />
+                        </div>
+                      )}
+                    />
+                  ) : null}
+                  {asset.error && <div className="cf-node-error">{asset.error}</div>}
+                  <textarea
+                    className="cf-textarea"
+                    rows={2}
+                    placeholder="Mô tả tài sản để tạo ảnh..."
+                    value={asset.prompt}
+                    disabled={managerRunning || asset.isGenerating}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAssets((prev) => prev.map((a, i) => (i === idx ? { ...a, prompt: val } : a)));
+                    }}
+                  />
+                  <div className="cf-row-actions">
+                    <label className="btn-ghost btn-sm" style={{ cursor: "pointer" }}>
+                      Tải ảnh lên
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="cf-hidden-input"
+                        disabled={managerRunning}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = "";
+                          if (!file) return;
+                          void (async () => {
+                            try {
+                              const recipient = imageMuses[0]?.recipient ?? "";
+                              const uploaded = await uploadGatewayFile({ recipient, file });
+                              if (!uploaded.file_path) throw new Error(t("api.failed"));
+                              const ref: CinemaFlowMediaRef = {
+                                id: `asset_up_${Date.now()}`,
+                                file_path: uploaded.file_path,
+                                muse_name: "Upload",
+                              };
+                              setAssets((prev) =>
+                                prev.map((a, i) =>
+                                  i === idx
+                                    ? { ...a, candidates: [...a.candidates, ref], selected: ref, error: null }
+                                    : a,
+                                ),
+                              );
+                            } catch (err) {
+                              toast(err instanceof Error ? err.message : t("api.failed"));
+                            }
+                          })();
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={managerRunning || asset.isGenerating || !asset.prompt.trim()}
+                      onClick={() => void handleGenerateAssetImages(idx)}
+                    >
+                      {asset.isGenerating ? "Đang tạo..." : "Tạo ảnh"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+
+          {scenes.map((scene, idx) => {
               const branchPos = getNodePos(`branch_${idx}`);
               const startPos = getNodePos(`start_${idx}`);
               const endPos = getNodePos(`end_${idx}`);
@@ -6266,6 +6589,156 @@ export function CinemaFlowCanvas(props: {
           )}
 
           {/* SCENE COLUMNS (S01..SNN) */}
+          {assets.map((asset, idx) => {
+            const nodeKey = `asset_${idx}`;
+            const pos = getNodePos(nodeKey);
+            const isOutActive = pendingConnectFrom === nodeKey || connecting?.fromKey === nodeKey;
+            return (
+              <div
+                key={`${asset.id}-${idx}`}
+                className="cf-node cf-node-asset"
+                style={{ left: pos.x, top: pos.y, width: CARD_WIDTH }}
+              >
+                <button
+                  type="button"
+                  className={`cf-port cf-port-out cf-port-asset${isOutActive ? " active" : ""}`}
+                  style={{ top: PORT_OUT_Y_OFFSET }}
+                  data-port-out={nodeKey}
+                  onMouseDown={(e) => handleOutputPortMouseDown(e, nodeKey)}
+                  title={t("cf.portOutTitle")}
+                  aria-label={t("cf.portOutTitle")}
+                />
+                <div className="cf-node-head" data-drag-node={nodeKey}>
+                  <span className="cf-node-title" title={asset.nameVi}>
+                    <span className="cf-asset-title-text">{asset.nameVi}</span>
+                  </span>
+                  <div className="cf-row-actions">
+                    {asset.selected ? (
+                      <span className="cf-node-badge ok">
+                        <CheckIcon size={11} />
+                        <span>{t("cf.selectedBadge")}</span>
+                      </span>
+                    ) : asset.isGenerating ? (
+                      <span className="cf-node-badge cyan">{t("cf.generatingImages")}</span>
+                    ) : asset.candidates.length > 0 ? (
+                      <span className="cf-node-badge cyan">
+                        {t("cf.candidatesCount", { count: asset.candidates.length })}
+                      </span>
+                    ) : null}
+                    {!managerRunning && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteAsset(idx);
+                        }}
+                        title="Xóa tài sản"
+                        aria-label="Xóa tài sản"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="cf-node-body nodrag">
+                  {asset.selected ? (
+                    <div
+                      className="cf-selected-media"
+                      onClick={() =>
+                        setPreviewMedia({
+                          file_path: asset.selected!.file_path,
+                          type: "image",
+                          nodeKey,
+                          title: asset.nameVi,
+                          museName: asset.selected?.muse_name,
+                        })
+                      }
+                    >
+                      <ResourceThumbImage path={asset.selected.file_path} alt={asset.nameVi} />
+                    </div>
+                  ) : asset.candidates.length > 0 ? (
+                    <CanvasCandidateGrid
+                      items={asset.candidates}
+                      renderItem={(cand, cIdx) => (
+                        <div
+                          key={cand.id}
+                          role="button"
+                          tabIndex={0}
+                          className="cf-cand-tile"
+                          onClick={() =>
+                            setAssets((prev) =>
+                              prev.map((a, i) => (i === idx ? { ...a, selected: cand } : a)),
+                            )
+                          }
+                        >
+                          <ResourceThumbImage path={cand.file_path} alt={`${asset.nameVi} #${cIdx + 1}`} />
+                        </div>
+                      )}
+                    />
+                  ) : null}
+                  {asset.error && <div className="cf-node-error">{asset.error}</div>}
+                  <textarea
+                    className="cf-textarea"
+                    rows={2}
+                    placeholder="Mô tả tài sản để tạo ảnh..."
+                    value={asset.prompt}
+                    disabled={managerRunning || asset.isGenerating}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAssets((prev) => prev.map((a, i) => (i === idx ? { ...a, prompt: val } : a)));
+                    }}
+                  />
+                  <div className="cf-row-actions">
+                    <label className="btn-ghost btn-sm" style={{ cursor: "pointer" }}>
+                      Tải ảnh lên
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="cf-hidden-input"
+                        disabled={managerRunning}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = "";
+                          if (!file) return;
+                          void (async () => {
+                            try {
+                              const recipient = imageMuses[0]?.recipient ?? "";
+                              const uploaded = await uploadGatewayFile({ recipient, file });
+                              if (!uploaded.file_path) throw new Error(t("api.failed"));
+                              const ref: CinemaFlowMediaRef = {
+                                id: `asset_up_${Date.now()}`,
+                                file_path: uploaded.file_path,
+                                muse_name: "Upload",
+                              };
+                              setAssets((prev) =>
+                                prev.map((a, i) =>
+                                  i === idx
+                                    ? { ...a, candidates: [...a.candidates, ref], selected: ref, error: null }
+                                    : a,
+                                ),
+                              );
+                            } catch (err) {
+                              toast(err instanceof Error ? err.message : t("api.failed"));
+                            }
+                          })();
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={managerRunning || asset.isGenerating || !asset.prompt.trim()}
+                      onClick={() => void handleGenerateAssetImages(idx)}
+                    >
+                      {asset.isGenerating ? "Đang tạo..." : "Tạo ảnh"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+
           {scenes.map((scene, idx) => {
             const branchPos = getNodePos(`branch_${idx}`);
             const startPos = getNodePos(`start_${idx}`);
@@ -6287,9 +6760,10 @@ export function CinemaFlowCanvas(props: {
                   connecting.fromKey !== nodeKey) ||
                 (pendingConnectFrom !== null &&
                   pendingConnectFrom !== nodeKey &&
-                  (portKind === "video"
-                    ? isVideoNodeKey(pendingConnectFrom)
-                    : isFrameNodeKey(pendingConnectFrom)));
+                  (isAssetNodeKey(pendingConnectFrom) ||
+                    (portKind === "video"
+                      ? isVideoNodeKey(pendingConnectFrom)
+                      : isFrameNodeKey(pendingConnectFrom))));
               const isInHovered = hoveredInPort === nodeKey;
               return (
                 <>

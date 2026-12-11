@@ -301,6 +301,16 @@ export interface MuseConnectionInfo {
 }
 
 /** Derives setup, connection, and live heartbeat telemetry for a Muse. */
+export function isAwaitingTokenClaim(muse: Muse): boolean {
+  const rotatedMs = muse.token_rotated_at ? new Date(muse.token_rotated_at).getTime() : NaN;
+  const claimMs = muse.last_claim_at ? new Date(muse.last_claim_at).getTime() : NaN;
+  return Boolean(
+    muse.token_rotated_at &&
+      Number.isFinite(rotatedMs) &&
+      (!muse.last_claim_at || !Number.isFinite(claimMs) || rotatedMs > claimMs),
+  );
+}
+
 export function museConnectionInfo(
   muse: Muse,
   lang: Lang = getStoredLang(),
@@ -311,7 +321,7 @@ export function museConnectionInfo(
     const fresh = nowMs - Date.parse(report.at) <= 5 * 60_000;
     const label = fresh ? report.status : "Error";
     const normalized = label.toLowerCase();
-    const live = normalized === "live";
+    const live = normalized === "live" || normalized === "waiting";
     const error = normalized === "error" || normalized === "offline";
     return {
       setupDone: true,
@@ -338,14 +348,9 @@ export function museConnectionInfo(
     };
   }
 
-  const rotatedMs = muse.token_rotated_at ? new Date(muse.token_rotated_at).getTime() : NaN;
   const claimMs = muse.last_claim_at ? new Date(muse.last_claim_at).getTime() : NaN;
 
-  if (
-    muse.token_rotated_at &&
-    Number.isFinite(rotatedMs) &&
-    (!muse.last_claim_at || !Number.isFinite(claimMs) || rotatedMs > claimMs)
-  ) {
+  if (isAwaitingTokenClaim(muse)) {
     return {
       setupDone: true,
       connected: false,

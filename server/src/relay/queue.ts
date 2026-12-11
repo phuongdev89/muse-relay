@@ -144,6 +144,55 @@ export function isRegisteredRecipient(recipient: string): boolean {
  * message was claimed), `setup_done === 0`, `last_claim_at === null`, or
  * `X-Relay-Version` / `X-Patch-Seq` headers differ from DB.
  */
+import { insertMuseJobSync } from "../gateway.js";
+
+const initialUsageConfirmedMuses = new Set<string>();
+const initialUsageInFlightMuses = new Set<string>();
+
+export function ensureInitialUsageRequest(muse: {
+  ownerId: string;
+  recipient: string;
+}): boolean {
+  const key = `${muse.ownerId}:${muse.recipient.toLowerCase()}`;
+  if (initialUsageConfirmedMuses.has(key) || initialUsageInFlightMuses.has(key)) {
+    return false;
+  }
+  initialUsageInFlightMuses.add(key);
+  try {
+    const existing = db
+      .prepare(
+        `SELECT 1 FROM relay_messages
+         WHERE owner_id = ?
+           AND LOWER(recipient) = ?
+           AND action = 'command'
+           AND json_extract(params, '$.command') = 'usage'
+         LIMIT 1`,
+      )
+      .get(muse.ownerId, muse.recipient.toLowerCase());
+    if (existing) {
+      initialUsageConfirmedMuses.add(key);
+      return false;
+    }
+
+    const inserted = insertMuseJobSync({
+      ownerId: muse.ownerId,
+      recipient: muse.recipient,
+      action: "command",
+      params: { command: "usage", prompt: "/usage" },
+    });
+    if (!inserted || !inserted.id) {
+      return false;
+    }
+    initialUsageConfirmedMuses.add(key);
+    return true;
+  } catch (err) {
+    console.error("[relay] initial /usage request failed:", err);
+    return false;
+  } finally {
+    initialUsageInFlightMuses.delete(key);
+  }
+}
+
 export function recordClaimHeartbeat(
   muse: ResolvedMuse,
   headerVersion: string | null,
@@ -198,6 +247,7 @@ export function recordClaimHeartbeat(
         muse.ownerId,
       );
     }
+    ensureInitialUsageRequest(muse);
   } catch (err) {
     console.error("[relay] heartbeat update failed:", err);
   }

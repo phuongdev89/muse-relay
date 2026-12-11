@@ -19,6 +19,9 @@ import {
 } from "../studio/canvasPreview";
 import { downloadGatewayFile, ResourceThumbImage, ResourceVideoPlayer } from "../studio/canvasMedia";
 import { CinemaFlowPreviewModal } from "../studio/CinemaFlowPreviewModal";
+import {
+  remapAssetKeysAfterDelete,
+} from "../studio/canvasAssets";
 import { LlmImageGenerateAction } from "../studio/LlmImageGenerateAction";
 import { computeRootViewportTransform, useCandidateModalShortcuts } from "../studio/canvasViewport";
 import {
@@ -718,7 +721,13 @@ function hydrateState(
       : undefined) ??
     (scenes.length > 0 ? buildDefaultImageEdges(scenes.length, isIngredients) : []);
   const hydratedVideoEdges =
-    sanitizeEdges(r.videoEdges, isVideoNodeKey, isVideoNodeKey, scenes.length, assets.length) ?? [];
+    sanitizeEdges(
+      r.videoEdges,
+      (k) => isVideoNodeKey(k) || isAssetNodeKey(k),
+      isVideoNodeKey,
+      scenes.length,
+      assets.length,
+    ) ?? [];
 
   let storyboard: CinemaFlowStoryboard | null = null;
   if (sbRecord) {
@@ -4299,6 +4308,65 @@ export function CinemaFlowLlmCanvas(props: {
     [scenes],
   );
 
+  const [pendingConnectFrom, setPendingConnectFrom] = useState<string | null>(null);
+
+  const handleAddAsset = useCallback(() => {
+    const idx = assets.length;
+    const newAsset: CinemaFlowAssetState = {
+      id: `asset_${Date.now().toString(36)}`,
+      nameVi: `Tài sản ${idx + 1}`,
+      kind: "prop",
+      prompt: "",
+      candidates: [],
+      selected: null,
+    };
+    const charPos = getNodePos("character");
+    setNodePositions((prev) => ({
+      ...prev,
+      [`asset_${idx}`]: {
+        x: charPos.x + (idx + 1) * (CARD_WIDTH + 32),
+        y: charPos.y,
+      },
+    }));
+    setAssets((prev) => [...prev, newAsset]);
+  }, [assets.length, getNodePos]);
+
+  const handleDeleteAsset = useCallback(
+    (idx: number) => {
+      setAssets((prev) => prev.filter((_, i) => i !== idx));
+      const remappedImg = remapAssetKeysAfterDelete(idx, imageEdges, nodePositions);
+      const remappedVid = remapAssetKeysAfterDelete(idx, videoEdges, {});
+      setImageEdges(remappedImg.edges);
+      setVideoEdges(remappedVid.edges);
+      setNodePositions(remappedImg.nodePositions);
+      if (pendingConnectFrom && isAssetNodeKey(pendingConnectFrom)) {
+        setPendingConnectFrom(null);
+      }
+    },
+    [imageEdges, nodePositions, pendingConnectFrom, videoEdges],
+  );
+
+  const handleConnectAssetToTarget = useCallback(
+    (targetKey: string) => {
+      if (!pendingConnectFrom) return;
+      if (isVideoNodeKey(targetKey)) {
+        setVideoEdges((prev) =>
+          prev.some((e) => e.from === pendingConnectFrom && e.to === targetKey)
+            ? prev
+            : [...prev, { id: newUuid(), from: pendingConnectFrom, to: targetKey }],
+        );
+      } else if (isFrameNodeKey(targetKey)) {
+        setImageEdges((prev) =>
+          prev.some((e) => e.from === pendingConnectFrom && e.to === targetKey)
+            ? prev
+            : [...prev, { id: newUuid(), from: pendingConnectFrom, to: targetKey }],
+        );
+      }
+      setPendingConnectFrom(null);
+    },
+    [pendingConnectFrom],
+  );
+
   return (
     <div className="cf-shell">
       <input ref={uploadNodeInput} type="file" accept="image/png,image/jpeg,image/webp"
@@ -4396,6 +4464,16 @@ export function CinemaFlowLlmCanvas(props: {
         </div>
 
         <div className="cf-topbar-right">
+          {!managerRunning && (
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={handleAddAsset}
+              title="Thêm node Tài sản"
+            >
+              + Tài sản
+            </button>
+          )}
           {(scenes.length > 0 || assets.length > 0) && (
             <div className="cf-stats-pill">
               {assets.length > 0 && (
@@ -5145,10 +5223,16 @@ export function CinemaFlowLlmCanvas(props: {
                 className="cf-node cf-node-asset"
                 style={{ left: pos.x, top: pos.y, width: CARD_WIDTH, minHeight: ASSET_HEIGHT }}
               >
-                <span
-                  className="cf-port cf-port-out cf-port-asset"
-                  style={{ top: ASSET_OUT_Y_OFFSET, pointerEvents: "none", cursor: "default" }}
-                  aria-hidden="true"
+                <button
+                  type="button"
+                  className={`cf-port cf-port-out cf-port-asset${pendingConnectFrom === nodeKey ? " active" : ""}`}
+                  style={{ top: ASSET_OUT_Y_OFFSET }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPendingConnectFrom((cur) => (cur === nodeKey ? null : nodeKey));
+                  }}
+                  title="Nối tài sản đến node ảnh/video"
+                  aria-label="Nối tài sản đến node ảnh/video"
                 />
                 <div className="cf-node-head" data-drag-node={nodeKey}>
                   <span className="cf-node-title" title={asset.nameVi}>
@@ -5169,6 +5253,20 @@ export function CinemaFlowLlmCanvas(props: {
                         {t("cf.candidatesCount", { count: asset.candidates.length })}
                       </span>
                     ) : null}
+                    {!managerRunning && (
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteAsset(idx);
+                        }}
+                        title="Xóa tài sản"
+                        aria-label="Xóa tài sản"
+                      >
+                        ✕
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -5339,12 +5437,24 @@ export function CinemaFlowLlmCanvas(props: {
             const hasStart = Boolean(vidStatus.startSel);
             const hasEnd = Boolean(vidStatus.endSel);
 
-            const renderPassivePorts = (portKind: "frame" | "video") => (
+            const renderPassivePorts = (portKind: "frame" | "video", targetKey?: string) => (
               <>
                 <span
-                  className={`cf-port cf-port-in cf-port-${portKind}`}
-                  style={{ top: PORT_IN_Y_OFFSET, pointerEvents: "none", cursor: "default" }}
-                  aria-hidden="true"
+                  className={`cf-port cf-port-in cf-port-${portKind}${pendingConnectFrom ? " compatible" : ""}`}
+                  style={{
+                    top: PORT_IN_Y_OFFSET,
+                    pointerEvents: pendingConnectFrom && targetKey ? "auto" : "none",
+                    cursor: pendingConnectFrom && targetKey ? "pointer" : "default",
+                  }}
+                  onClick={
+                    pendingConnectFrom && targetKey
+                      ? (e) => {
+                          e.stopPropagation();
+                          handleConnectAssetToTarget(targetKey);
+                        }
+                      : undefined
+                  }
+                  aria-hidden={!pendingConnectFrom}
                 />
                 <span
                   className={`cf-port cf-port-out cf-port-${portKind}`}
@@ -5373,7 +5483,7 @@ export function CinemaFlowLlmCanvas(props: {
                   className={`cf-node cf-node-frame frame-${frameType}`}
                   style={{ left: pos.x, top: pos.y, width: CARD_WIDTH, minHeight: FRAME_HEIGHT }}
                 >
-                  {renderPassivePorts("frame")}
+                  {renderPassivePorts("frame", nodeKey)}
                   <div className="cf-node-head" data-drag-node={nodeKey}>
                     <span className="cf-node-title">
                       <ImageIcon size={13} />
@@ -5616,7 +5726,7 @@ export function CinemaFlowLlmCanvas(props: {
                         minHeight: VIDEO_HEIGHT,
                       }}
                     >
-                      {renderPassivePorts("video")}
+                      {renderPassivePorts("video", `video_${idx}`)}
                       <div className="cf-node-head" data-drag-node={`video_${idx}`}>
                         <span className="cf-node-title">
                           <VideoIcon size={13} />
