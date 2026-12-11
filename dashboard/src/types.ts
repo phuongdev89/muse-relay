@@ -379,6 +379,7 @@ export interface CinemaFlowStoryboard {
   assets?: CinemaFlowAssetPlan[];
   scenes: CinemaFlowScenePlan[];
   imageEdges?: CinemaFlowEdge[];
+  referenceOrder?: Record<string, string[]>;
   dependencyExplanation: string;
 }
 
@@ -451,6 +452,7 @@ export interface CinemaFlowProjectState {
   scenes: CinemaFlowSceneState[];
   nodePositions: Record<string, CinemaFlowNodePosition>;
   imageEdges?: CinemaFlowEdge[];
+  referenceOrder?: Record<string, string[]>;
   videoEdges?: CinemaFlowEdge[];
 }
 

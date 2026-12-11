@@ -15,6 +15,8 @@ Welcome to the Muse Relay documentation suite. Use the index below to find the g
 
 ## Quick Links
 
+- [Quy tắc phân bổ lệnh sản xuất](production-dispatch-policy.vi.md) — Owner-confirmed priority order for every production dispatch, including round-robin and retries.
+
 - [Project Overview (English)](../README.md)
 - [Tổng quan dự án (Tiếng Việt)](../README.vi.md)
 - [Environment Template](../.env.example)

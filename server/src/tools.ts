@@ -1,4 +1,11 @@
-import { checkProductionQuotas, selectNonExhaustedAgents } from "./productionQuota.js";
+import {
+  checkProductionQuotas,
+  getAgentLatestSpeedMap,
+  getAgentUsageMetricsMap,
+  isNonGmailEmail,
+  selectNonExhaustedAgents,
+  sortByDispatchPolicy,
+} from "./productionQuota.js";
 import { PRODUCTION_SETTING_KEYS } from "./productionSettings.js";
 import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
@@ -8,6 +15,7 @@ import { isSubmitFrozen } from "./env.js";
 import { attachDeskAsset, getDeskAsset, listDeskAssets, registerDeskOutputAsset, resolveDeskAssetPath } from "./deskAssetStore.js";
 import type { DeskOperatorRequestInfo } from "./deskAuth.js";
 import { relayEvents } from "./events.js";
+import { listCinemaJobDtos } from "./cinemaJobs.js";
 import {
   abortCinemaManager,
   buildCinemaManagerGroupRules,
@@ -452,7 +460,34 @@ function rowToDeskOperator(row: ToolProjectDbRow): DeskOperatorSummary | null {
   };
 }
 
+function enrichStateVideoAssetIds(
+  projectId: string,
+  ownerId: string,
+  state: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!Array.isArray(state.scenes) || state.scenes.length === 0) return state;
+  let changed = false;
+  const nextScenes = state.scenes.map((scene, index) => {
+    if (!isRecord(scene) || !isRecord(scene.video)) return scene;
+    const filePath = nonEmptyString(scene.video.file_path);
+    if (!filePath) return scene;
+    const sceneId = studioSceneIdAt(state, index) ?? `scene-${index + 1}`;
+    const assetId = registerDeskOutputAsset(projectId, ownerId, sceneId, filePath);
+    if (!assetId || scene.video.asset_id === assetId) return scene;
+    changed = true;
+    return {
+      ...scene,
+      video: {
+        ...scene.video,
+        asset_id: assetId,
+      },
+    };
+  });
+  return changed ? { ...state, scenes: nextScenes } : state;
+}
+
 function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
+  const state = enrichStateVideoAssetIds(row.id, row.owner_id, parseJsonObject(row.state_json));
   return {
     manager: cinemaManagerInfo(row.id),
     id: row.id,
@@ -463,7 +498,7 @@ function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
     orchestrator: row.orchestrator,
     desk_operator: rowToDeskOperator(row),
     muse_recipients: parseMuseRecipients(row.muse_recipients_json),
-    state: parseJsonObject(row.state_json),
+    state,
     state_revision:
       typeof row.state_revision === "number" && Number.isFinite(row.state_revision)
         ? row.state_revision
@@ -1395,7 +1430,7 @@ const deleteProjectTx = db.transaction(
  * Atomically reads the project's round-robin cursor for `kind`, assigns `count`
  * consecutive capable Muses, and persists the advanced cursor in SQLite.
  */
-const reserveMuseRoundRobinTx = db.transaction(
+export const reserveMuseRoundRobinTx = db.transaction(
   (
     projectId: string,
     ownerId: string,
@@ -1410,9 +1445,31 @@ const reserveMuseRoundRobinTx = db.transaction(
 
     const cursors = parseRrCursors(row.rr_cursors_json);
     const cursor = cursors[kind];
+    const usageMap = getAgentUsageMetricsMap(ownerId);
+    const latestSpeedMap = getAgentLatestSpeedMap(ownerId, kind);
     const assigned: MuseRow[] = [];
     for (let i = 0; i < count; i++) {
-      assigned.push(capable[(cursor + i) % capable.length]!);
+      const turnCursor = (cursor + i) % capable.length;
+      const ranked = sortByDispatchPolicy(
+        capable.map((muse, idx) => {
+          const rec = muse.recipient.toLowerCase();
+          const usage = usageMap.get(rec);
+          return {
+            item: muse,
+            freeQuotaPercent: usage?.freePercent ?? 0,
+            nonGmailEmail: isNonGmailEmail(muse.email_owner),
+            rrOffset: (idx - turnCursor + capable.length) % capable.length,
+            additionalTokens: usage?.additionalTokens ?? 0,
+            latestSpeedMs: latestSpeedMap.get(rec) ?? Number.POSITIVE_INFINITY,
+            latestQaScore:
+              typeof muse.last_qa_score === "number" && Number.isFinite(muse.last_qa_score)
+                ? muse.last_qa_score
+                : -1,
+            randomOrder: Math.random(),
+          };
+        }),
+      );
+      assigned.push(ranked[0]!.item);
     }
     cursors[kind] = (cursor + count) % capable.length;
 
@@ -5025,7 +5082,8 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
 
 export function listDeskStudioJobs(projectId: string, ownerId: string) {
   const state = getStudioProject(projectId, ownerId).state;
-  return listStudioJobRows(projectId, ownerId).map((row) => deskStudioJobDto(row, state));
+  const manualJobs = listStudioJobRows(projectId, ownerId).map((row) => deskStudioJobDto(row, state));
+  return [...manualJobs, ...listCinemaJobDtos(projectId, ownerId, state, cinemaManagerInfo(projectId))];
 }
 
 function getStudioJobRow(projectId: string, ownerId: string, jobId: string): ToolGenerationJobDbRow | undefined {
@@ -5047,7 +5105,13 @@ export function getDeskStudioJob(projectId: string, ownerId: string, jobId: stri
   const state = getStudioProject(projectId, ownerId).state;
   if (!UUID_RE.test(jobId)) throw new StudioError(400, "invalid_job_id");
   const row = cancel ? cancelStudioJob(projectId, ownerId, jobId) : getStudioJobRow(projectId, ownerId, jobId);
-  if (!row) throw new StudioError(404, "job_not_found");
+  if (!row) {
+    const cinemaJob = listCinemaJobDtos(projectId, ownerId, state, cinemaManagerInfo(projectId))
+      .find((job) => job.id === jobId);
+    if (cinemaJob && cancel) throw new StudioError(409, "cinema_manager_controls_production");
+    if (cinemaJob) return cinemaJob;
+    throw new StudioError(404, "job_not_found");
+  }
   return deskStudioJobDto(row, state);
 }
 

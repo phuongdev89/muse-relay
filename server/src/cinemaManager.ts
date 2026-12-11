@@ -13,10 +13,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { type Express } from "express";
+import sharp from "sharp";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { env, isSubmitFrozen } from "./env.js";
 import { relayEvents } from "./events.js";
+import { recordCinemaJob, recordCinemaJobQa, restoreCinemaPendingQa } from "./cinemaJobs.js";
 import { getRuntimeSetting } from "./runtimeSettings.js";
 import { appendProductionVerbose, captureProductionConversation, linkProductionExchange } from "./productionVerbose.js";
 import {
@@ -119,6 +121,7 @@ export interface ControllerFailoverState {
 }
 
 export interface ManagerProgress {
+  stopReason?: string;
   quotaWaitKey?: string;
   title?: string;
   epoch: number;
@@ -131,6 +134,7 @@ export interface ManagerProgress {
 }
 
 export interface Manager {
+  last_error?: string;
   controller_recipient?: string | null;
   secondary_openai_agent_id?: string | null;
   secondary_controller_recipient?: string | null;
@@ -434,6 +438,7 @@ function parseProgress(raw: string | undefined): ManagerProgress {
   }
 
   return {
+    ...(typeof parsed.stopReason === "string" ? { stopReason: parsed.stopReason } : {}),
     ...(typeof parsed.title === "string" && parsed.title ? { title: parsed.title } : {}),
     ...(typeof parsed.quotaWaitKey === "string" ? {quotaWaitKey: parsed.quotaWaitKey} : {}),
     epoch,
@@ -462,8 +467,20 @@ function getAssetSelectedFilePath(asset: Obj | undefined): string {
   return typeof fp === "string" ? fp.trim() : "";
 }
 
-function isIngredientsTool(tool: Obj | null | undefined): boolean {
-  return tool?.tool_id === "ingredients";
+function isIngredientsTool(tool: Obj | null | undefined, state?: Obj | null): boolean {
+  if (tool?.tool_id === "ingredients") return true;
+  const s =
+    state ??
+    (typeof tool?.state_json === "string"
+      ? (() => {
+          try {
+            return JSON.parse(tool.state_json) as Obj;
+          } catch {
+            return null;
+          }
+        })()
+      : null);
+  return s?.mode === "ingredients" || s?.generationMode === "ingredients";
 }
 
 function getIngredientImagePaths(scene: Obj | undefined): string[] {
@@ -472,9 +489,12 @@ function getIngredientImagePaths(scene: Obj | undefined): string[] {
   const out: string[] = [];
   if (Array.isArray(startFrame.selectedImages)) {
     for (const item of startFrame.selectedImages) {
-      const fp = item && typeof item === "object" && typeof (item as Obj).file_path === "string"
-        ? (item as Obj).file_path.trim()
-        : "";
+      const fp =
+        typeof item === "string"
+          ? item.trim()
+          : item && typeof item === "object" && typeof (item as Obj).file_path === "string"
+            ? (item as Obj).file_path.trim()
+            : "";
       if (fp && !out.includes(fp)) out.push(fp);
     }
   }
@@ -797,6 +817,12 @@ export function cinemaManagerInfo(projectId: string): Manager | undefined {
     .get(projectId) as Manager | undefined;
   if (!row) return undefined;
   const progress = parseProgress(row.progress_json);
+  const lastError = row.status === "paused" || row.status === "error"
+    ? progress.stopReason ?? (db.prepare(`SELECT content FROM relay_openai_messages
+        WHERE conversation_id = ? AND owner_id = ?
+          AND (content LIKE 'Tạm dừng sản xuất:%' OR content LIKE 'Dừng sản xuất:%')
+        ORDER BY rowid DESC LIMIT 1`).get(row.conversation_id, row.owner_id) as { content: string } | undefined)?.content
+    : undefined;
   const cf = progress.controllerFailover;
   const activeSlot: ControllerSlot = hasSecondaryController(row) && cf?.activeSlot === 2 ? 2 : 1;
   const secondaryTurnsRemaining = activeSlot === 2 ? (cf?.secondaryTurnsRemaining ?? 0) : 0;
@@ -811,6 +837,7 @@ export function cinemaManagerInfo(projectId: string): Manager | undefined {
       : [];
   return {
     ...row,
+    ...(lastError ? { last_error: lastError } : {}),
     active_controller_slot: activeSlot,
     secondary_turns_remaining: secondaryTurnsRemaining,
     active_targets: activeTargets,
@@ -1271,6 +1298,17 @@ async function ask(
       const fresh = cinemaManagerInfo(m.project_id);
       if (fresh?.status !== "running" || parseProgress(fresh.progress_json).epoch !== epoch) throw error;
 
+      if (/content safety screening|content[_ -]filter|content[_ -]policy|safety[_ -]check/i.test(error.message)) {
+        const reason = `Controller input rejected: ${error.message.slice(0, 500)}`;
+        const progress = parseProgress(fresh.progress_json);
+        progress.stopReason = reason;
+        save(fresh, progress, "paused");
+        log(fresh, `Tạm dừng sản xuất: ${reason}`);
+        abortCinemaManager(m.project_id);
+        relayEvents.emitToolProjectUpdated(m.project_id);
+        throw error;
+      }
+
       const retryDelay = CONTROLLER_RETRY_DELAYS_MS[attempt];
       if (retryDelay !== undefined) {
         log(
@@ -1580,6 +1618,81 @@ export async function askRelayController(
   }
 }
 
+const MAX_UPSTREAM_QA_IMAGES = 8;
+
+function decodeDataUrlBuffer(dataUrl: string): Buffer {
+  const match = /^data:image\/[a-z0-9.+-]+;base64,(.+)$/i.exec(dataUrl);
+  if (!match?.[1]) throw new Error("invalid_qa_media_data_url");
+  return Buffer.from(match[1], "base64");
+}
+
+async function compositeContactSheet(dataUrls: string[]): Promise<string> {
+  const buffers = dataUrls.map(decodeDataUrlBuffer);
+  const metas = await Promise.all(buffers.map((buf) => sharp(buf).metadata()));
+  const cellW = Math.max(...metas.map((m) => m.width || 512), 1);
+  const cellH = Math.max(...metas.map((m) => m.height || 512), 1);
+  const cols = 4;
+  const rows = Math.ceil(buffers.length / cols);
+
+  const normalized = await Promise.all(
+    buffers.map((buf) =>
+      sharp(buf)
+        .resize(cellW, cellH, { fit: "contain", background: { r: 0, g: 0, b: 0 } })
+        .toBuffer(),
+    ),
+  );
+
+  const composites = normalized.map((input, idx) => ({
+    input,
+    left: (idx % cols) * cellW,
+    top: Math.floor(idx / cols) * cellH,
+  }));
+
+  const sheetBuf = await sharp({
+    create: {
+      width: cols * cellW,
+      height: rows * cellH,
+      channels: 3,
+      background: { r: 0, g: 0, b: 0 },
+    },
+  })
+    .composite(composites)
+    .jpeg({ quality: 85 })
+    .toBuffer();
+
+  return `data:image/jpeg;base64,${sheetBuf.toString("base64")}`;
+}
+
+/**
+ * Packs production frames and reference images to stay within the upstream
+ * 8-image limit per request without dropping any QA evidence.
+ */
+export async function packQaMediaImages(
+  productionImages: string[],
+  referenceImages: string[],
+  maxUpstreamImages = MAX_UPSTREAM_QA_IMAGES,
+): Promise<string[]> {
+  if (productionImages.length + referenceImages.length <= maxUpstreamImages) {
+    return [...productionImages, ...referenceImages];
+  }
+
+  const packedProd =
+    productionImages.length > 1
+      ? [await compositeContactSheet(productionImages)]
+      : [...productionImages];
+
+  const packedRefs =
+    packedProd.length + referenceImages.length > maxUpstreamImages && referenceImages.length > 1
+      ? [await compositeContactSheet(referenceImages)]
+      : [...referenceImages];
+
+  const packed = [...packedProd, ...packedRefs];
+  if (packed.length > maxUpstreamImages) {
+    throw new Error(`qa_media_exceeds_upstream_limit:${packed.length}>${maxUpstreamImages}`);
+  }
+  return packed;
+}
+
 async function qaImages(filePath: string, ownerId: string): Promise<string[]> {
   if (!getGatewayFileForOwner(filePath, ownerId)) throw new Error("media_not_owned");
   const file = readGatewayFileBuffer(filePath);
@@ -1707,7 +1820,7 @@ function recordPendingQaCandidate(
   return applyTargetCandidates(state, job, nextCandidates);
 }
 
-function applyTargetWinner(
+export function applyTargetWinner(
   state: Obj,
   target: { targetType: "asset"; assetIndex: number } | { targetType: "scene"; scene: number; node: SceneNodeType },
   winner: NodeCandidate,
@@ -2051,12 +2164,14 @@ async function processQaJob(
     const filePath = job.conformVideoToFourSeconds
       ? await conformGatewayVideoDuration(originalPath, ownerId, 4, ac.signal)
       : originalPath;
-    const images = await qaImages(filePath, ownerId);
+    const productionImages = await qaImages(filePath, ownerId);
     if (ac.signal.aborted || !projectExists(projectId)) return;
+    const refImages: string[] = [];
     for (const ref of job.refs || []) {
-      images.push(...(await qaImages(ref, ownerId)));
+      refImages.push(...(await qaImages(ref, ownerId)));
       if (ac.signal.aborted || !projectExists(projectId)) return;
     }
+    const images = await packQaMediaImages(productionImages, refImages);
 
     const assetsList = Array.isArray(state.assets) ? state.assets : [];
     const scenesList = Array.isArray(state.scenes) ? state.scenes : [];
@@ -2069,7 +2184,7 @@ async function processQaJob(
     const review = await ask(
       tool,
       m,
-      'Review the supplied production image or sampled video frames against the brief, continuity and scene/asset requirements. Production images come first; reference images follow. Score quality, prompt adherence, and reference continuity from 0 to 100. Return {approved: boolean, score: number, reason: string, revised_prompt: string, rewire_edges?: Array<{action: "add"|"remove", from: string, to: string, reason_vi?: string}>, prompt_edits?: Array<{targetType: "scene"|"asset", sceneIndex?: number, node?: "startFrame"|"endFrame"|"video", assetIndex?: number, prompt: string, reason_vi?: string}>}. Write "reason" in concise Vietnamese (1-2 sentences). Keep "revised_prompt" and any "prompt_edits[].prompt" in English without mentioning any agent topology. Optional "rewire_edges": only propose adding/removing edges on unselected idle future frame nodes (start_i/end_i) when you see an opportunity to unblock parallel shots or enforce a missing visual dependency. Optional "prompt_edits": use this to add missing prompts (startFrame, endFrame, video, or asset) or edit/simplify unsuitable prompts on unselected nodes — especially when a node fails QA multiple times (attemptCount >= 2) so agents can achieve it reliably. Do not approve on metadata alone. Video frames cannot verify audio or motion between samples; state these limitations.',
+      'Review the supplied production image or sampled video frames against the brief, continuity and scene/asset requirements. Production images come first (if multiple sampled video frames are packed into a 4-column contact sheet, read frames chronologically left-to-right, top-to-bottom); reference images follow (likewise in 4-column left-to-right, top-to-bottom order if packed into a contact sheet). Score quality, prompt adherence, and reference continuity from 0 to 100. Return {approved: boolean, score: number, reason: string, revised_prompt: string, rewire_edges?: Array<{action: "add"|"remove", from: string, to: string, reason_vi?: string}>, prompt_edits?: Array<{targetType: "scene"|"asset", sceneIndex?: number, node?: "startFrame"|"endFrame"|"video", assetIndex?: number, prompt: string, reason_vi?: string}>}. Write "reason" in concise Vietnamese (1-2 sentences). Keep "revised_prompt" and any "prompt_edits[].prompt" in English without mentioning any agent topology. Optional "rewire_edges": only propose adding/removing edges on unselected idle future frame nodes (start_i/end_i) when you see an opportunity to unblock parallel shots or enforce a missing visual dependency. Optional "prompt_edits": use this to add missing prompts (startFrame, endFrame, video, or asset) or edit/simplify unsuitable prompts on unselected nodes — especially when a node fails QA multiple times (attemptCount >= 2) so agents can achieve it reliably. Do not approve on metadata alone. Video frames cannot verify audio or motion between samples; state these limitations.',
       {
         targetType: job.node === "asset" ? "asset" : "scene",
         node: job.node,
@@ -2127,10 +2242,10 @@ async function processQaJob(
         .get(projectId, ownerId) as { name?: string; tool_id?: string; state_json: string } | undefined;
       if (!freshTool) return;
 
-      const freshIsIngredients = isIngredientsTool(freshTool);
+      const freshState = JSON.parse(freshTool.state_json) as Obj;
+      const freshIsIngredients = isIngredientsTool(freshTool, freshState);
       prevStateJsonForApproval = freshTool.state_json;
       projectNameForApproval = typeof freshTool.name === "string" ? freshTool.name : "";
-      const freshState = JSON.parse(freshTool.state_json) as Obj;
       const freshProgress = parseProgress(freshMgr.progress_json);
       if (freshProgress.epoch !== expectedEpoch) return;
       if (!freshProgress.pendingQa[job.id]) return;
@@ -2165,6 +2280,8 @@ async function processQaJob(
         const nextCandidates = existingEntry
           ? existingCandidates.map((c) => (c.id === candidate.id ? candidate : c))
           : [...existingCandidates, candidate];
+        recordCinemaJob(projectId, ownerId, freshState, job);
+        recordCinemaJobQa(projectId, ownerId, job.id, candidate.approved, candidate.reason);
 
         const isNewQaEvaluation = !existingEntry || existingEntry.qaPending === true;
         if (!candidate.approved && isNewQaEvaluation) {
@@ -2753,12 +2870,37 @@ function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): st
 
   const scene = state.scenes[target.scene];
   if (target.node === "video") {
-    if (isIngredients) {
-      return getIngredientImagePaths(scene).slice(0, 5);
+    const baseRefs = isIngredients
+      ? getIngredientImagePaths(scene)
+      : [getSelectedFilePath(scene, "startFrame"), getSelectedFilePath(scene, "endFrame")].filter(Boolean);
+    const videoAssetRefs: string[] = [];
+    if (Array.isArray(state.videoEdges) && Array.isArray(state.assets)) {
+      const targetKey = `video_${target.scene}`;
+      for (const edge of state.videoEdges as Obj[]) {
+        if (!edge || typeof edge !== "object" || edge.to !== targetKey || typeof edge.from !== "string") continue;
+        const m = /^asset_(\d+)$/.exec(edge.from.trim());
+        if (!m) continue;
+        const assetIdx = Number.parseInt(m[1] ?? "", 10);
+        const asset = state.assets[assetIdx] as Obj | undefined;
+        const assetPath =
+          (asset?.selected && typeof (asset.selected as Obj).file_path === "string"
+            ? String((asset.selected as Obj).file_path).trim()
+            : "") ||
+          (Array.isArray(asset?.candidates) &&
+          asset.candidates[0] &&
+          typeof (asset.candidates[0] as Obj).file_path === "string"
+            ? String((asset.candidates[0] as Obj).file_path).trim()
+            : "");
+        if (assetPath && !videoAssetRefs.includes(assetPath)) {
+          videoAssetRefs.push(assetPath);
+        }
+      }
     }
-    const startPath = getSelectedFilePath(scene, "startFrame");
-    const endPath = getSelectedFilePath(scene, "endFrame");
-    return Array.from(new Set([startPath, endPath].filter(Boolean)));
+    const merged = Array.from(new Set([...baseRefs, ...videoAssetRefs].filter(Boolean)));
+    if (merged.length > 6) {
+      throw new Error(`Vượt giới hạn tham chiếu video (${merged.length}/6). Vui lòng ngắt bớt đường nối tài sản hoặc tham chiếu.`);
+    }
+    return merged;
   }
 
   const hasExplicitEdges = Array.isArray(state.imageEdges);
@@ -2772,16 +2914,34 @@ function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): st
   }
   const linkedAssetRefs = incoming.assetRefs;
 
-  // Priority when exceeding 4 refs: direct scene-frame edges -> linked assets -> character refs.
   const selectedSet = new Set<string>();
   for (const r of [...directFrameRefs, ...linkedAssetRefs, ...charRefs]) {
     if (!r || selectedSet.has(r)) continue;
     selectedSet.add(r);
-    if (selectedSet.size >= 4) break;
+  }
+  if (selectedSet.size > 4) {
+    throw new Error(`Vượt giới hạn tham chiếu ảnh (${selectedSet.size}/4). Vui lòng ngắt bớt đường nối tài sản hoặc tham chiếu.`);
   }
 
-  // Keep character refs first among chosen refs for consistent identity-anchor ordering.
+  // Keep character refs first among chosen refs for consistent identity-anchor ordering,
+  // unless an explicit per-node referenceOrder is persisted in state.
+  const nodeKey = `${target.node === "startFrame" ? "start" : "end"}_${target.scene}`;
+  const explicitOrder =
+    state.referenceOrder &&
+    typeof state.referenceOrder === "object" &&
+    !Array.isArray(state.referenceOrder) &&
+    Array.isArray((state.referenceOrder as Record<string, unknown>)[nodeKey])
+      ? ((state.referenceOrder as Record<string, unknown>)[nodeKey] as string[])
+      : null;
+
   const ordered: string[] = [];
+  if (explicitOrder) {
+    for (const r of explicitOrder) {
+      if (typeof r === "string" && selectedSet.has(r) && !ordered.includes(r)) {
+        ordered.push(r);
+      }
+    }
+  }
   for (const r of [...charRefs, ...directFrameRefs, ...linkedAssetRefs]) {
     if (selectedSet.has(r) && !ordered.includes(r)) ordered.push(r);
   }
@@ -2954,12 +3114,13 @@ export function selectNextFreeAgent(opts: {
   if (!candidates.length) return undefined;
 
   candidates.sort((a, b) => {
-    if (a.unusedInRound !== b.unusedInRound) return a.unusedInRound ? -1 : 1;
-    if (a.rejections !== b.rejections) return a.rejections - b.rejections;
     // 1. Prefer agent with more free quota.
     if (a.freeQuotaPercent !== b.freeQuotaPercent) return b.freeQuotaPercent - a.freeQuotaPercent;
     // 2. Prefer agent whose email does not end with gmail.com.
     if (a.nonGmailEmail !== b.nonGmailEmail) return a.nonGmailEmail ? -1 : 1;
+    // Secondary scheduling mechanisms (only after priorities 1-2, before priority 3).
+    if (a.unusedInRound !== b.unusedInRound) return a.unusedInRound ? -1 : 1;
+    if (a.rejections !== b.rejections) return a.rejections - b.rejections;
     // 3. Prefer agent with more additional quota.
     if (a.additionalTokens !== b.additionalTokens) return b.additionalTokens - a.additionalTokens;
     // 4. Prefer agent with faster completion speed on its most recent task.
@@ -2976,7 +3137,7 @@ export function selectNextFreeAgent(opts: {
   return picked.muse;
 }
 
-function collectReadyNodes(state: Obj, progress: ManagerProgress, isIngredients = false): ReadyNode[] {
+export function collectReadyNodes(state: Obj, progress: ManagerProgress, isIngredients = false): ReadyNode[] {
   const assets = Array.isArray(state.assets) ? state.assets : [];
   const unselectedAssets: ReadyNode[] = [];
   let hasFailedUnselectedAsset = false;
@@ -3016,6 +3177,7 @@ function collectReadyNodes(state: Obj, progress: ManagerProgress, isIngredients 
     const hasEndPath = getSelectedFilePath(scene, "endFrame").length > 0;
 
     if (
+      !isIngredients &&
       !startSelected &&
       !progress.nodes[nodeKey(i, "startFrame")]?.failed &&
       getIncomingEdgeRefs(state, i, "startFrame", isIngredients).ready
@@ -3046,6 +3208,74 @@ function collectReadyNodes(state: Obj, progress: ManagerProgress, isIngredients 
     }
   }
   return ready;
+}
+
+export function explainUnreadyNodes(state: Obj, progress: ManagerProgress, isIngredients = false): string[] {
+  const reasons: string[] = [];
+  const assets = Array.isArray(state.assets) ? state.assets : [];
+  for (let i = 0; i < assets.length; i++) {
+    const asset = assets[i];
+    if (!isAssetSelected(asset)) {
+      const pNode = progress.nodes[assetNodeKey(i)];
+      if (pNode?.failed) {
+        reasons.push(`${assetNodeKey(i)}: failed (${pNode.error || "unknown"})`);
+      }
+    }
+  }
+
+  const hasExplicitEdges = Array.isArray(state.imageEdges);
+  const scenes = Array.isArray(state.scenes) ? state.scenes : [];
+  for (let i = 0; i < scenes.length; i++) {
+    const scene = scenes[i];
+    const ingredientPaths = isIngredients ? getIngredientImagePaths(scene) : [];
+    const startSelected = isNodeSelected(scene, "startFrame", isIngredients);
+    const endSelected = isNodeSelected(scene, "endFrame");
+    const videoSelected = isNodeSelected(scene, "video");
+    const hasStartPath = isIngredients
+      ? ingredientPaths.length > 0
+      : getSelectedFilePath(scene, "startFrame").length > 0;
+    const hasEndPath = getSelectedFilePath(scene, "endFrame").length > 0;
+
+    if (!isIngredients && !startSelected) {
+      const pNode = progress.nodes[nodeKey(i, "startFrame")];
+      if (pNode?.failed) {
+        reasons.push(`${i}:startFrame: failed (${pNode.error || "unknown"})`);
+      } else if (!getIncomingEdgeRefs(state, i, "startFrame", isIngredients).ready) {
+        reasons.push(`${i}:startFrame: waiting on incoming edge refs`);
+      }
+    }
+    if (!isIngredients && !endSelected) {
+      const pNode = progress.nodes[nodeKey(i, "endFrame")];
+      const endReadyByDeps = hasExplicitEdges
+        ? getIncomingEdgeRefs(state, i, "endFrame").ready
+        : startSelected && hasStartPath;
+      if (pNode?.failed) {
+        reasons.push(`${i}:endFrame: failed (${pNode.error || "unknown"})`);
+      } else if (!endReadyByDeps) {
+        reasons.push(
+          hasExplicitEdges
+            ? `${i}:endFrame: waiting on incoming edge refs`
+            : `${i}:endFrame: waiting on startFrame (startSelected=${startSelected}, hasStartPath=${hasStartPath})`,
+        );
+      }
+    }
+    if (!videoSelected) {
+      const pNode = progress.nodes[nodeKey(i, "video")];
+      const videoInputsReady = isIngredients
+        ? ingredientPaths.length >= 1 && ingredientPaths.length <= 5
+        : startSelected && endSelected && hasStartPath && hasEndPath;
+      if (pNode?.failed) {
+        reasons.push(`${i}:video: failed (${pNode.error || "unknown"})`);
+      } else if (!videoInputsReady) {
+        reasons.push(
+          isIngredients
+            ? `${i}:video: ingredientPaths.length=${ingredientPaths.length} (expected 1..5)`
+            : `${i}:video: inputs not ready (startSelected=${startSelected}, hasStartPath=${hasStartPath}, endSelected=${endSelected}, hasEndPath=${hasEndPath})`,
+        );
+      }
+    }
+  }
+  return reasons;
 }
 
 function countTargetParts(
@@ -3135,6 +3365,7 @@ function dispatchNodeJob(opts: {
         startedAt: now,
       };
   progress.jobs[job.id] = activeJob;
+  recordCinemaJob(m.project_id, m.owner_id, state, activeJob);
 
   const key = jobNodeKey(activeJob);
   const prevNode = progress.nodes[key] ?? { attempts: 0 };
@@ -4106,8 +4337,15 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
           Object.keys(progress.pendingQa).length === 0
         ) {
           const failedNode = Object.values(progress.nodes).find((n) => n.failed);
+          const reasons = explainUnreadyNodes(state, progress, isIngredients);
+          if (reasons.length > 0) {
+            log(freshMgr, `Production blocked (no ready nodes): ${reasons.join("; ")}`);
+          }
           save(freshMgr, progress);
-          postTxError = new Error(failedNode?.error || "production_blocked_by_failed_nodes");
+          postTxError = new Error(
+            failedNode?.error ||
+              (reasons.length > 0 ? `production_blocked: ${reasons.join("; ")}` : "production_blocked_by_failed_nodes"),
+          );
           return;
         }
 
@@ -4174,6 +4412,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               ...(rn.targetType === "asset" ? {assetIndex: rn.assetIndex} : {}), node: rn.node, kind: "image",
               recipient: image.agent_id, museName: image.agent_name, prompt, refs, startedAt: nowMs};
             progress.jobs[job.id] = job;
+            recordCinemaJob(freshMgr.project_id, freshMgr.owner_id, state, job);
             progress.nodes[key] = {...nodeState, dispatchedInRound: 1, roundStartedAt: nowMs, roundRecipients: [image.agent_id]};
             log(freshMgr, `Giao việc ${formatJobTargetLabel(state, job)} → ${image.agent_name} (model ảnh)`, [], "agent", undefined, undefined, undefined, job.id);
             continue;
@@ -4699,6 +4938,8 @@ export async function startCinemaManager(
     ).run(JSON.stringify(state), new Date().toISOString(), projectId, ownerId);
   }
   const progress = parseProgress(latestMgr.progress_json);
+  delete progress.stopReason;
+  restoreCinemaPendingQa(projectId, ownerId, latestMgr.conversation_id, state, progress);
   const controllerSettingsChanged =
     (latestMgr.controller_recipient ?? null) !== controllerRecipient ||
     (latestMgr.secondary_openai_agent_id ?? null) !== secondaryOpenaiAgentId ||
@@ -5015,6 +5256,229 @@ export async function handleCinemaOwnerChat(opts: {
   }
 }
 
+export function rejectCinemaResource(opts: {
+  projectId: string;
+  ownerId: string;
+  targetKey: string;
+  filePath?: string;
+}): boolean {
+  const target = parseTargetSpecFromNodeKey(opts.targetKey);
+  if (!target) return false;
+  return db
+    .transaction(() => {
+      const row = db
+        .prepare("SELECT state_json, state_revision FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+        .get(opts.projectId, opts.ownerId) as { state_json?: string; state_revision?: number } | undefined;
+      if (!row?.state_json) return false;
+      const state = JSON.parse(row.state_json) as Obj;
+      let changed = false;
+
+      if (target.targetType === "asset") {
+        const asset = Array.isArray(state.assets) ? state.assets[target.assetIndex] : undefined;
+        if (!asset) return false;
+        if (asset.selected && (!opts.filePath || asset.selected.file_path === opts.filePath)) {
+          asset.selected = null;
+          changed = true;
+        }
+        if (Array.isArray(asset.candidates)) {
+          for (const c of asset.candidates) {
+            if (!opts.filePath || c.file_path === opts.filePath) {
+              if (c.approved !== false) {
+                c.approved = false;
+                changed = true;
+              }
+            }
+          }
+        }
+      } else {
+        const scene = Array.isArray(state.scenes) ? state.scenes[target.scene] : undefined;
+        if (!scene) return false;
+        if (target.node === "video") {
+          if (scene.video?.file_path && (!opts.filePath || scene.video.file_path === opts.filePath)) {
+            scene.video.file_path = null;
+            changed = true;
+          }
+          if (Array.isArray(scene.video?.candidates)) {
+            for (const c of scene.video.candidates) {
+              if (!opts.filePath || c.file_path === opts.filePath) {
+                c.approved = false;
+                changed = true;
+              }
+            }
+          }
+        } else {
+          const frame = scene[target.node];
+          if (frame?.selected && (!opts.filePath || frame.selected.file_path === opts.filePath)) {
+            frame.selected = null;
+            changed = true;
+          }
+          if (Array.isArray(frame?.candidates)) {
+            for (const c of frame.candidates) {
+              if (!opts.filePath || c.file_path === opts.filePath) {
+                if (c.approved !== false) {
+                  c.approved = false;
+                  changed = true;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (!changed) return false;
+      const now = new Date().toISOString();
+      const nextRev = (typeof row.state_revision === "number" ? row.state_revision : 0) + 1;
+      db.prepare(
+        "UPDATE relay_tool_projects SET state_json = ?, state_revision = ?, updated_at = ? WHERE id = ? AND owner_id = ?",
+      ).run(JSON.stringify(state), nextRev, now, opts.projectId, opts.ownerId);
+      relayEvents.emitToolProjectUpdated(opts.projectId, { state_revision: nextRev, updated_at: now });
+      return true;
+    })
+    .immediate();
+}
+
+export async function retryCinemaNode(opts: {
+  projectId: string;
+  ownerId: string;
+  targetKey: string;
+}): Promise<{ ok: boolean; reason?: string; target_key?: string; node_status?: string }> {
+  const target = parseTargetSpecFromNodeKey(opts.targetKey);
+  if (!target) return { ok: false, reason: "invalid_target_key" };
+
+  const updated = db
+    .transaction(() => {
+      const projectRow = db
+        .prepare("SELECT id, state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+        .get(opts.projectId, opts.ownerId) as { id: string; state_json?: string } | undefined;
+      if (!projectRow) return { ok: false, reason: "project_not_found" } as const;
+
+      let state: Obj | null = null;
+      try {
+        state = projectRow.state_json ? (JSON.parse(projectRow.state_json) as Obj) : null;
+      } catch {
+        state = null;
+      }
+      if (!state || typeof state !== "object") {
+        return { ok: false, reason: "invalid_project_state" } as const;
+      }
+
+      if (target.targetType === "asset") {
+        const assets = Array.isArray(state.assets) ? (state.assets as unknown[]) : [];
+        if (target.assetIndex < 0 || target.assetIndex >= assets.length || !assets[target.assetIndex]) {
+          return { ok: false, reason: "target_node_not_found" } as const;
+        }
+      } else {
+        const scenes = Array.isArray(state.scenes) ? (state.scenes as unknown[]) : [];
+        const sceneObj = scenes[target.scene] as Obj | undefined;
+        if (!sceneObj || typeof sceneObj !== "object" || !(target.node in sceneObj) || sceneObj[target.node] == null) {
+          return { ok: false, reason: "target_node_not_found" } as const;
+        }
+      }
+
+      const mgr = db
+        .prepare("SELECT enabled, status, progress_json FROM relay_cinema_managers WHERE project_id = ? AND owner_id = ?")
+        .get(opts.projectId, opts.ownerId) as { enabled?: number; status?: string; progress_json?: string } | undefined;
+      if (!mgr || !mgr.enabled || (mgr.status !== "running" && mgr.status !== "idle")) {
+        return { ok: false, reason: "cinema_manager_not_active" } as const;
+      }
+
+      const beforeJobIds = new Set<string>();
+      if (mgr.progress_json) {
+        const progress = parseProgress(mgr.progress_json);
+        for (const [jobId, job] of Object.entries(progress.jobs ?? {})) {
+          if (jobNodeKey(job) === opts.targetKey) {
+            beforeJobIds.add(jobId);
+            const st = (job as { status?: string }).status;
+            if (st === "completed" || st === "failed") {
+              delete progress.jobs[jobId];
+            } else {
+              return { ok: false, reason: "job_already_active" } as const;
+            }
+          }
+        }
+        if (progress.nodes && opts.targetKey in progress.nodes) {
+          delete progress.nodes[opts.targetKey];
+        }
+        if (progress.pendingQa && opts.targetKey in progress.pendingQa) {
+          delete progress.pendingQa[opts.targetKey];
+        }
+        const now = new Date().toISOString();
+        db.prepare(
+          "UPDATE relay_cinema_managers SET progress_json = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?",
+        ).run(JSON.stringify(progress), now, opts.projectId, opts.ownerId);
+      }
+
+      return { ok: true, target_key: opts.targetKey, node_status: "queued", beforeJobIds, wasIdle: mgr.status === "idle" } as const;
+    })
+    .immediate();
+
+  if (!updated.ok) return updated;
+  if (updated.wasIdle) {
+    const startRes = await startCinemaManager(opts.projectId, opts.ownerId);
+    if (!startRes.ok) {
+      return { ok: false, reason: startRes.error };
+    }
+  }
+  scheduleCinemaManager(opts.projectId);
+  await waitForIdleCinemaManagersForTest(opts.projectId);
+
+  const afterMgr = db
+    .prepare("SELECT status, conversation_id, progress_json FROM relay_cinema_managers WHERE project_id = ? AND owner_id = ?")
+    .get(opts.projectId, opts.ownerId) as { status?: string; conversation_id?: string; progress_json?: string } | undefined;
+  if (!afterMgr || (afterMgr.status !== "running" && afterMgr.status !== "idle")) {
+    if (afterMgr?.status === "paused") {
+      const convId = afterMgr.conversation_id || opts.projectId;
+      const pauseMsg = db
+        .prepare(
+          "SELECT content FROM relay_openai_messages WHERE conversation_id = ? AND content LIKE 'Tạm dừng sản xuất:%' ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(convId) as { content?: string } | undefined;
+      const lastMsg = pauseMsg?.content
+        ? pauseMsg
+        : (db
+            .prepare("SELECT content FROM relay_openai_messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1")
+            .get(convId) as { content?: string } | undefined);
+      return { ok: false, reason: lastMsg?.content || "Tạm dừng sản xuất" };
+    }
+    return { ok: false, reason: "cinema_manager_not_active" };
+  }
+  const afterProgress = parseProgress(afterMgr.progress_json);
+  const newJobIds: string[] = [];
+  for (const [jobId, job] of Object.entries(afterProgress.jobs ?? {})) {
+    if (jobNodeKey(job) === opts.targetKey && !updated.beforeJobIds.has(jobId)) {
+      newJobIds.push(jobId);
+    }
+  }
+  if (newJobIds.length === 0) {
+    return { ok: false, reason: "no_job_queued" };
+  }
+  if (newJobIds.length > 1) {
+    return { ok: false, reason: "duplicate_jobs_queued" };
+  }
+  return { ok: true, target_key: opts.targetKey, node_status: "queued" };
+}
+
+export function evaluateCinemaDependencies(opts: {
+  projectId: string;
+  ownerId: string;
+}): { ready: Array<{ key: string; targetType: string }>; blocked: boolean } | null {
+  const row = db
+    .prepare("SELECT state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+    .get(opts.projectId, opts.ownerId) as { state_json?: string } | undefined;
+  if (!row?.state_json) return null;
+  const state = JSON.parse(row.state_json) as Obj;
+  const progress: ManagerProgress = { epoch: 0, nodes: {}, jobs: {}, pendingQa: {} };
+  const isIngredients = state.mode === "ingredients" || state.generationMode === "ingredients";
+  const ready = collectReadyNodes(state, progress, isIngredients);
+  return {
+    ready: ready.map((n) => ({
+      key: n.targetType === "asset" ? `asset_${n.assetIndex}` : nodeKey(n.scene, n.node),
+      targetType: n.targetType,
+    })),
+    blocked: ready.length === 0,
+  };
+}
+
 export function mountCinemaManagers(app: Express): void {
   app.post(
     "/api/tools/projects/:id/manager/approve",
@@ -5124,6 +5588,64 @@ export function mountCinemaManagers(app: Express): void {
         return;
       }
       res.json({ manager: cinemaManagerInfo(id) });
+    },
+  );
+
+  app.post(
+    "/api/tools/projects/:id/manager/reject",
+    requireOwnerAuth,
+    express.json({ limit: "16kb" }),
+    (req, res) => {
+      const { target_key, file_path } = req.body ?? {};
+      const ownerId = getOwnerAuth(req).userId;
+      if (typeof target_key !== "string" || !parseTargetSpecFromNodeKey(target_key)) {
+        res.status(400).json({ error: "invalid_target_key" });
+        return;
+      }
+      const ok = rejectCinemaResource({
+        projectId: String(req.params.id),
+        ownerId,
+        targetKey: target_key,
+        ...(typeof file_path === "string" && file_path ? { filePath: file_path } : {}),
+      });
+      res.status(ok ? 200 : 409).json(ok ? { ok } : { error: "resource_not_rejectable" });
+    },
+  );
+
+  app.post(
+    "/api/tools/projects/:id/manager/retry",
+    requireOwnerAuth,
+    express.json({ limit: "16kb" }),
+    async (req, res) => {
+      const { target_key } = req.body ?? {};
+      const ownerId = getOwnerAuth(req).userId;
+      if (typeof target_key !== "string") {
+        res.status(400).json({ error: "invalid_target_key" });
+        return;
+      }
+      const result = await retryCinemaNode({
+        projectId: String(req.params.id),
+        ownerId,
+        targetKey: target_key,
+      });
+      res.status(result.ok ? 200 : 409).json(result.ok ? result : { error: result.reason });
+    },
+  );
+
+  app.get(
+    "/api/tools/projects/:id/manager/dependencies",
+    requireOwnerAuth,
+    (req, res) => {
+      const ownerId = getOwnerAuth(req).userId;
+      const result = evaluateCinemaDependencies({
+        projectId: String(req.params.id),
+        ownerId,
+      });
+      if (!result) {
+        res.status(404).json({ error: "project_not_found" });
+        return;
+      }
+      res.json(result);
     },
   );
 }

@@ -4,6 +4,15 @@ import { deskAudit, deskCreate, DeskError, deskOperatorFromRequest, deskPrincipa
 import { relayEvents } from "./events.js";
 import { ensureStudioWorkspace } from "./studioWorkspace.js";
 import {
+  approveCinemaResource,
+  cinemaManagerInfo,
+  configureCinemaManager,
+  evaluateCinemaDependencies,
+  rejectCinemaResource,
+  retryCinemaNode,
+  startCinemaManager,
+} from "./cinemaManager.js";
+import {
   attachDeskCharacterReference,
   clearDeskCharacterReferences,
   setDeskCharacterPrompt,
@@ -23,6 +32,8 @@ import {
 } from "./tools.js";
 
 export { startDeskStudioJobs } from "./tools.js";
+
+const startingCinemaManagers = new Map<string, ReturnType<typeof startCinemaManager>>();
 
 function sendStudioUpdate(project: ToolProjectRecord): void {
   relayEvents.emitToolProjectUpdated(project.id, {
@@ -51,10 +62,12 @@ export function mountDeskStudio(router: Router): void {
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new StudioError(400, "invalid_body");
       const input = body as Record<string, unknown>;
       const toolId = input.tool_id === undefined || input.tool_id === null ? "cinemaflow" : input.tool_id;
-      if (input.orchestrator !== undefined && input.orchestrator !== "desk") {
-        throw new StudioError(400, "invalid_orchestrator");
-      }
-      createdProject = createStudioProject(ownerId, { ...input, tool_id: toolId }, "desk", deskOperatorFromRequest(req));
+      const orchestrator = parseStudioOrchestrator(input.orchestrator, "desk");
+      createdProject = createStudioProject(ownerId, {
+        ...input,
+        tool_id: toolId,
+        ...(orchestrator === "cinema_manager" && input.llm_managed === undefined ? { llm_managed: true } : {}),
+      }, orchestrator, deskOperatorFromRequest(req));
       return { status: 201, body: { project: createdProject }, resourceId: createdProject.id };
     });
     if (created && createdProject) {
@@ -90,6 +103,44 @@ export function mountDeskStudio(router: Router): void {
     sendStudioUpdate(project);
     res.json({ project });
   }));
+
+  router.post("/projects/:id/manager", async (req, res, next) => {
+    try {
+      const projectId = String(req.params.id);
+      const { ownerId } = deskPrincipal(req);
+      const project = getStudioProject(projectId, ownerId);
+      if (project.orchestrator !== "cinema_manager") throw new DeskError(409, "desk_controls_production");
+      if (req.body?.action !== "start") throw new DeskError(400, "invalid_manager_action");
+      const manager = cinemaManagerInfo(projectId);
+      if (manager?.enabled && manager.status === "running") {
+        deskAudit(req, "manager.start", projectId);
+        res.json({ manager });
+        return;
+      }
+      let pending = startingCinemaManagers.get(projectId);
+      if (!pending) {
+        if (!manager?.enabled) configureCinemaManager(projectId, ownerId, true);
+        pending = startCinemaManager(projectId, ownerId);
+        startingCinemaManagers.set(projectId, pending);
+      }
+      let result: Awaited<ReturnType<typeof startCinemaManager>>;
+      try {
+        result = await pending;
+      } finally {
+        if (startingCinemaManagers.get(projectId) === pending) startingCinemaManagers.delete(projectId);
+      }
+      if (!result.ok) {
+        const current = cinemaManagerInfo(projectId);
+        if (result.error !== "manager_busy" || !current?.enabled || current.status !== "running") {
+          throw new DeskError(result.status, result.error);
+        }
+      }
+      deskAudit(req, "manager.start", projectId);
+      res.json({ manager: cinemaManagerInfo(projectId) });
+    } catch (error) {
+      next(error instanceof StudioError ? new DeskError(error.status, error.code) : error);
+    }
+  });
 
   router.post("/projects/:id/character-reference", async (req, res, next) => {
     try {
@@ -181,5 +232,57 @@ export function mountDeskStudio(router: Router): void {
     const job = getDeskStudioJob(String(req.params.id), deskPrincipal(req).ownerId, String(req.params.jobId), true);
     deskAudit(req, "job.cancel", job.id);
     res.json({ job });
+  }));
+
+  router.get("/projects/:id/dependencies", handleStudioRoute((req, res) => {
+    const projectId = String(req.params.id);
+    const { ownerId } = deskPrincipal(req);
+    const result = evaluateCinemaDependencies({ projectId, ownerId });
+    if (!result) throw new DeskError(404, "project_not_found");
+    deskAudit(req, "dependencies.read", projectId);
+    res.json(result);
+  }));
+
+  router.post("/projects/:id/approve", handleStudioRoute((req, res) => {
+    const projectId = String(req.params.id);
+    const { ownerId } = deskPrincipal(req);
+    const { target_key, file_path, message_id } = req.body ?? {};
+    const ok = approveCinemaResource({
+      projectId,
+      ownerId,
+      ...(typeof message_id === "string" ? { messageId: message_id } : {}),
+      ...(typeof target_key === "string" ? { targetKey: target_key } : {}),
+      ...(typeof file_path === "string" ? { filePath: file_path } : {}),
+    });
+    if (!ok) throw new DeskError(409, "resource_no_longer_approvable");
+    deskAudit(req, "resource.approve", projectId);
+    res.json({ ok: true });
+  }));
+
+  router.post("/projects/:id/reject", handleStudioRoute((req, res) => {
+    const projectId = String(req.params.id);
+    const { ownerId } = deskPrincipal(req);
+    const { target_key, file_path } = req.body ?? {};
+    if (typeof target_key !== "string") throw new DeskError(400, "invalid_target_key");
+    const ok = rejectCinemaResource({
+      projectId,
+      ownerId,
+      targetKey: target_key,
+      ...(typeof file_path === "string" ? { filePath: file_path } : {}),
+    });
+    if (!ok) throw new DeskError(409, "resource_not_rejectable");
+    deskAudit(req, "resource.reject", projectId);
+    res.json({ ok: true });
+  }));
+
+  router.post("/projects/:id/retry", handleStudioRoute(async (req, res) => {
+    const projectId = String(req.params.id);
+    const { ownerId } = deskPrincipal(req);
+    const { target_key } = req.body ?? {};
+    if (typeof target_key !== "string") throw new DeskError(400, "invalid_target_key");
+    const result = await retryCinemaNode({ projectId, ownerId, targetKey: target_key });
+    if (!result.ok) throw new DeskError(409, result.reason ?? "retry_failed");
+    deskAudit(req, "node.retry", projectId);
+    res.json(result);
   }));
 }
