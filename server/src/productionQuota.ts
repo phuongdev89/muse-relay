@@ -157,6 +157,41 @@ export function getAgentUsageMetricsMap(ownerId: string): Map<string, AgentUsage
   return map;
 }
 
+export function getAgentLatestSpeedMap(ownerId: string, kind: "image" | "video"): Map<string, number> {
+  const rows = db
+    .prepare(
+      `SELECT LOWER(recipient) AS recipient, claimed_at, created_at, completed_at
+       FROM relay_messages
+       WHERE owner_id = ?
+         AND action = ?
+         AND status = 'done'
+         AND completed_at IS NOT NULL
+       ORDER BY completed_at DESC, rowid DESC
+       LIMIT 500`,
+    )
+    .all(ownerId, kind) as Array<{
+    recipient: string;
+    claimed_at: string | null;
+    created_at: string;
+    completed_at: string;
+  }>;
+
+  const map = new Map<string, number>();
+  for (const row of rows) {
+    const rec = row.recipient.toLowerCase();
+    if (map.has(rec)) continue;
+    const startRaw = row.claimed_at || row.created_at;
+    const startMs = Date.parse(startRaw.endsWith("Z") ? startRaw : startRaw.replace(" ", "T") + "Z");
+    const endMs = Date.parse(
+      row.completed_at.endsWith("Z") ? row.completed_at : row.completed_at.replace(" ", "T") + "Z",
+    );
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+      map.set(rec, endMs - startMs);
+    }
+  }
+  return map;
+}
+
 export interface DispatchPolicyCandidate<T> {
   item: T;
   freeQuotaPercent: number;

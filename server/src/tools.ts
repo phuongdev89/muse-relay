@@ -1,5 +1,6 @@
 import {
   checkProductionQuotas,
+  getAgentLatestSpeedMap,
   getAgentUsageMetricsMap,
   isNonGmailEmail,
   selectNonExhaustedAgents,
@@ -1429,7 +1430,7 @@ const deleteProjectTx = db.transaction(
  * Atomically reads the project's round-robin cursor for `kind`, assigns `count`
  * consecutive capable Muses, and persists the advanced cursor in SQLite.
  */
-const reserveMuseRoundRobinTx = db.transaction(
+export const reserveMuseRoundRobinTx = db.transaction(
   (
     projectId: string,
     ownerId: string,
@@ -1445,28 +1446,30 @@ const reserveMuseRoundRobinTx = db.transaction(
     const cursors = parseRrCursors(row.rr_cursors_json);
     const cursor = cursors[kind];
     const usageMap = getAgentUsageMetricsMap(ownerId);
-    const ranked = sortByDispatchPolicy(
-      capable.map((muse, idx) => {
-        const rec = muse.recipient.toLowerCase();
-        const usage = usageMap.get(rec);
-        return {
-          item: muse,
-          freeQuotaPercent: usage?.freePercent ?? 0,
-          nonGmailEmail: isNonGmailEmail(muse.email_owner),
-          rrOffset: (idx - cursor + capable.length) % capable.length,
-          additionalTokens: usage?.additionalTokens ?? 0,
-          latestSpeedMs: Number.POSITIVE_INFINITY,
-          latestQaScore:
-            typeof muse.last_qa_score === "number" && Number.isFinite(muse.last_qa_score)
-              ? muse.last_qa_score
-              : -1,
-          randomOrder: Math.random(),
-        };
-      }),
-    );
+    const latestSpeedMap = getAgentLatestSpeedMap(ownerId, kind);
     const assigned: MuseRow[] = [];
     for (let i = 0; i < count; i++) {
-      assigned.push(ranked[i % ranked.length]!.item);
+      const turnCursor = (cursor + i) % capable.length;
+      const ranked = sortByDispatchPolicy(
+        capable.map((muse, idx) => {
+          const rec = muse.recipient.toLowerCase();
+          const usage = usageMap.get(rec);
+          return {
+            item: muse,
+            freeQuotaPercent: usage?.freePercent ?? 0,
+            nonGmailEmail: isNonGmailEmail(muse.email_owner),
+            rrOffset: (idx - turnCursor + capable.length) % capable.length,
+            additionalTokens: usage?.additionalTokens ?? 0,
+            latestSpeedMs: latestSpeedMap.get(rec) ?? Number.POSITIVE_INFINITY,
+            latestQaScore:
+              typeof muse.last_qa_score === "number" && Number.isFinite(muse.last_qa_score)
+                ? muse.last_qa_score
+                : -1,
+            randomOrder: Math.random(),
+          };
+        }),
+      );
+      assigned.push(ranked[0]!.item);
     }
     cursors[kind] = (cursor + count) % capable.length;
 

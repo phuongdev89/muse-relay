@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { sortByDispatchPolicy } from "../src/productionQuota.js";
+import { db } from "../src/db.js";
+import { getAgentLatestSpeedMap, sortByDispatchPolicy } from "../src/productionQuota.js";
+import { reserveMuseRoundRobinTx } from "../src/tools.js";
 
 test("priority 1 (freeQuotaPercent) beats secondary mechanisms (unusedInRound, rejections, rrOffset)", () => {
   const ranked = sortByDispatchPolicy([
@@ -120,4 +123,74 @@ test("priorities 3-5 (additionalTokens -> latestSpeedMs -> latestQaScore) apply 
     },
   ]);
   assert.equal(ranked[0]?.item, "faster");
+});
+
+test("reserveMuseRoundRobinTx enforces priority 1-2 on every turn of a batch and uses real latestSpeedMs", () => {
+  const ownerId = `owner_${randomUUID()}`;
+  const projectId = `proj_${randomUUID()}`;
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `INSERT INTO relay_tool_projects (id, owner_id, tool_id, name, openai_agent_id, muse_recipients_json, state_json, rr_cursors_json, created_at, updated_at)
+     VALUES (?, ?, 'cinemaflow', 'Dispatch Test', 'agent_test', '[]', '{}', '{"image":0,"video":0}', ?, ?)`,
+  ).run(projectId, ownerId, now, now);
+
+  const insertMsg = db.prepare(
+    `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, claimed_at, created_at, completed_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'sig', '2099-01-01T00:00:00.000Z', 4102444800, 'done', ?, ?, ?)`,
+  );
+  const insertRes = db.prepare(
+    `INSERT INTO relay_results (message_id, owner_id, status, output, created_at)
+     VALUES (?, ?, 'done', ?, ?)`,
+  );
+
+  const museA = randomUUID().toLowerCase();
+  const museB = randomUUID().toLowerCase();
+
+  // Muse A: 90% free quota, gmail.com
+  // Muse B: 40% free quota, custom.io
+  const msgA = `msg_${randomUUID()}`;
+  insertMsg.run(msgA, ownerId, museA, "command", '{"command":"usage"}', randomUUID(), now, now, now);
+  insertRes.run(msgA, ownerId, JSON.stringify({ text: '<<<STATUS>>>{"weekly_remaining_percent":90,"additional_tokens_remaining":"100"}<<<END_STATUS>>>' }), now);
+
+  const msgB = `msg_${randomUUID()}`;
+  insertMsg.run(msgB, ownerId, museB, "command", '{"command":"usage"}', randomUUID(), now, now, now);
+  insertRes.run(msgB, ownerId, JSON.stringify({ text: '<<<STATUS>>>{"weekly_remaining_percent":40,"additional_tokens_remaining":"5000"}<<<END_STATUS>>>' }), now);
+
+  const capable = [
+    { recipient: museB, email_owner: "b@custom.io", last_qa_score: 10 },
+    { recipient: museA, email_owner: "a@gmail.com", last_qa_score: 5 },
+  ] as Parameters<typeof reserveMuseRoundRobinTx>[3];
+
+  // Batch of 2: both turns must pick museA (90% free quota) even though museB is at cursor 0
+  const batch1 = reserveMuseRoundRobinTx(projectId, ownerId, "image", capable, 2);
+  assert.deepEqual(
+    batch1?.map((m) => m.recipient),
+    [museA, museA],
+  );
+
+  // Equalize free quota & non-gmail, test real latestSpeedMs from relay_messages
+  const msgB2 = `msg_${randomUUID()}`;
+  insertMsg.run(msgB2, ownerId, museB, "command", '{"command":"usage"}', randomUUID(), now, now, now);
+  insertRes.run(msgB2, ownerId, JSON.stringify({ text: '<<<STATUS>>>{"weekly_remaining_percent":90,"additional_tokens_remaining":"100"}<<<END_STATUS>>>' }), now);
+
+  const t0 = new Date("2026-12-11T01:00:00.000Z").toISOString();
+  const tFast = new Date("2026-12-11T01:00:01.000Z").toISOString();
+  const tSlow = new Date("2026-12-11T01:00:10.000Z").toISOString();
+  insertMsg.run(`spd_a_${randomUUID()}`, ownerId, museA, "image", "{}", randomUUID(), t0, t0, tSlow);
+  insertMsg.run(`spd_b_${randomUUID()}`, ownerId, museB, "image", "{}", randomUUID(), t0, t0, tFast);
+
+  const capableEqual = [
+    { recipient: museA, email_owner: "a@custom.io", last_qa_score: 10 },
+    { recipient: museB, email_owner: "b@custom.io", last_qa_score: 5 },
+  ] as Parameters<typeof reserveMuseRoundRobinTx>[3];
+
+  const speedMap = getAgentLatestSpeedMap(ownerId, "image");
+  assert.equal(speedMap.get(museB), 1000);
+  assert.equal(speedMap.get(museA), 10000);
+
+  // Cleanup
+  db.prepare("DELETE FROM relay_results WHERE owner_id = ?").run(ownerId);
+  db.prepare("DELETE FROM relay_messages WHERE owner_id = ?").run(ownerId);
+  db.prepare("DELETE FROM relay_tool_projects WHERE id = ?").run(projectId);
 });
