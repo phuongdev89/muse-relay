@@ -2870,12 +2870,37 @@ function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): st
 
   const scene = state.scenes[target.scene];
   if (target.node === "video") {
-    if (isIngredients) {
-      return getIngredientImagePaths(scene).slice(0, 5);
+    const baseRefs = isIngredients
+      ? getIngredientImagePaths(scene)
+      : [getSelectedFilePath(scene, "startFrame"), getSelectedFilePath(scene, "endFrame")].filter(Boolean);
+    const videoAssetRefs: string[] = [];
+    if (Array.isArray(state.videoEdges) && Array.isArray(state.assets)) {
+      const targetKey = `video_${target.scene}`;
+      for (const edge of state.videoEdges as Obj[]) {
+        if (!edge || typeof edge !== "object" || edge.to !== targetKey || typeof edge.from !== "string") continue;
+        const m = /^asset_(\d+)$/.exec(edge.from.trim());
+        if (!m) continue;
+        const assetIdx = Number.parseInt(m[1] ?? "", 10);
+        const asset = state.assets[assetIdx] as Obj | undefined;
+        const assetPath =
+          (asset?.selected && typeof (asset.selected as Obj).file_path === "string"
+            ? String((asset.selected as Obj).file_path).trim()
+            : "") ||
+          (Array.isArray(asset?.candidates) &&
+          asset.candidates[0] &&
+          typeof (asset.candidates[0] as Obj).file_path === "string"
+            ? String((asset.candidates[0] as Obj).file_path).trim()
+            : "");
+        if (assetPath && !videoAssetRefs.includes(assetPath)) {
+          videoAssetRefs.push(assetPath);
+        }
+      }
     }
-    const startPath = getSelectedFilePath(scene, "startFrame");
-    const endPath = getSelectedFilePath(scene, "endFrame");
-    return Array.from(new Set([startPath, endPath].filter(Boolean)));
+    const merged = Array.from(new Set([...baseRefs, ...videoAssetRefs].filter(Boolean)));
+    if (merged.length > 6) {
+      throw new Error(`Vượt giới hạn tham chiếu video (${merged.length}/6). Vui lòng ngắt bớt đường nối tài sản hoặc tham chiếu.`);
+    }
+    return merged;
   }
 
   const hasExplicitEdges = Array.isArray(state.imageEdges);
@@ -2889,12 +2914,13 @@ function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): st
   }
   const linkedAssetRefs = incoming.assetRefs;
 
-  // Priority when exceeding 4 refs: direct scene-frame edges -> linked assets -> character refs.
   const selectedSet = new Set<string>();
   for (const r of [...directFrameRefs, ...linkedAssetRefs, ...charRefs]) {
     if (!r || selectedSet.has(r)) continue;
     selectedSet.add(r);
-    if (selectedSet.size >= 4) break;
+  }
+  if (selectedSet.size > 4) {
+    throw new Error(`Vượt giới hạn tham chiếu ảnh (${selectedSet.size}/4). Vui lòng ngắt bớt đường nối tài sản hoặc tham chiếu.`);
   }
 
   // Keep character refs first among chosen refs for consistent identity-anchor ordering,
@@ -3088,12 +3114,13 @@ export function selectNextFreeAgent(opts: {
   if (!candidates.length) return undefined;
 
   candidates.sort((a, b) => {
-    if (a.unusedInRound !== b.unusedInRound) return a.unusedInRound ? -1 : 1;
-    if (a.rejections !== b.rejections) return a.rejections - b.rejections;
     // 1. Prefer agent with more free quota.
     if (a.freeQuotaPercent !== b.freeQuotaPercent) return b.freeQuotaPercent - a.freeQuotaPercent;
     // 2. Prefer agent whose email does not end with gmail.com.
     if (a.nonGmailEmail !== b.nonGmailEmail) return a.nonGmailEmail ? -1 : 1;
+    // Secondary scheduling mechanisms (only after priorities 1-2, before priority 3).
+    if (a.unusedInRound !== b.unusedInRound) return a.unusedInRound ? -1 : 1;
+    if (a.rejections !== b.rejections) return a.rejections - b.rejections;
     // 3. Prefer agent with more additional quota.
     if (a.additionalTokens !== b.additionalTokens) return b.additionalTokens - a.additionalTokens;
     // 4. Prefer agent with faster completion speed on its most recent task.

@@ -157,6 +157,43 @@ export function getAgentUsageMetricsMap(ownerId: string): Map<string, AgentUsage
   return map;
 }
 
+export interface DispatchPolicyCandidate<T> {
+  item: T;
+  freeQuotaPercent: number;
+  nonGmailEmail: boolean;
+  unusedInRound?: boolean;
+  rejections?: number;
+  rrOffset?: number;
+  additionalTokens: number;
+  latestSpeedMs: number;
+  latestQaScore: number;
+  randomOrder: number;
+}
+
+export function sortByDispatchPolicy<T>(
+  candidates: DispatchPolicyCandidate<T>[],
+): DispatchPolicyCandidate<T>[] {
+  return candidates.sort((a, b) => {
+    // 1. Prefer agent with more free quota.
+    if (a.freeQuotaPercent !== b.freeQuotaPercent) return b.freeQuotaPercent - a.freeQuotaPercent;
+    // 2. Prefer agent whose email does not end with gmail.com.
+    if (a.nonGmailEmail !== b.nonGmailEmail) return a.nonGmailEmail ? -1 : 1;
+    // Secondary scheduling mechanisms (only after priorities 1-2, before priority 3).
+    if ((a.unusedInRound ?? false) !== (b.unusedInRound ?? false)) return a.unusedInRound ? -1 : 1;
+    if ((a.rejections ?? 0) !== (b.rejections ?? 0)) return (a.rejections ?? 0) - (b.rejections ?? 0);
+    if ((a.rrOffset ?? 0) !== (b.rrOffset ?? 0)) return (a.rrOffset ?? 0) - (b.rrOffset ?? 0);
+    // 3. Prefer agent with more additional quota.
+    if (a.additionalTokens !== b.additionalTokens) return b.additionalTokens - a.additionalTokens;
+    // 4. Prefer agent with faster completion speed on its most recent task.
+    if (a.latestSpeedMs !== b.latestSpeedMs) return a.latestSpeedMs < b.latestSpeedMs ? -1 : 1;
+    // 5. Prefer agent with higher score on its most recent QA-reviewed task.
+    if (a.latestQaScore !== b.latestQaScore) return b.latestQaScore - a.latestQaScore;
+    // 6. Random tie-breaker.
+    if (a.randomOrder !== b.randomOrder) return a.randomOrder < b.randomOrder ? -1 : 1;
+    return 0;
+  });
+}
+
 
 export function hasProductionQuota(usage: AgentUsageMetrics | undefined): boolean {
   return Boolean(usage && ((usage.freePercent ?? 0) > 0 || (usage.additionalTokens ?? 0) > 0));

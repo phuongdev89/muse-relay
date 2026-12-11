@@ -2,6 +2,10 @@
 
 These rules apply to all agents working in `muse-relay`.
 
+## Production dispatch policy
+
+Before designing, modifying, or reviewing any production job allocation, read and follow [the owner-confirmed production dispatch policy](docs/production-dispatch-policy.vi.md). It applies to every production command, including manual, Manager, Desk/API, retry, and round-robin flows. Higher remaining free quota is always priority 1; non-Gmail email is always priority 2. Additional scheduling mechanisms may only be inserted after priority 2 and before priority 3 (additional tokens), followed by latest speed, latest QA score, and random tie-breaking. Do not let round-robin or per-round preferences override priorities 1–2.
+
 ---
 
 ## 1. Workload Assessment & Agency Role Rules

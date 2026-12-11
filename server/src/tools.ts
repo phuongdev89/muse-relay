@@ -1,4 +1,10 @@
-import { checkProductionQuotas, selectNonExhaustedAgents } from "./productionQuota.js";
+import {
+  checkProductionQuotas,
+  getAgentUsageMetricsMap,
+  isNonGmailEmail,
+  selectNonExhaustedAgents,
+  sortByDispatchPolicy,
+} from "./productionQuota.js";
 import { PRODUCTION_SETTING_KEYS } from "./productionSettings.js";
 import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
@@ -1438,9 +1444,29 @@ const reserveMuseRoundRobinTx = db.transaction(
 
     const cursors = parseRrCursors(row.rr_cursors_json);
     const cursor = cursors[kind];
+    const usageMap = getAgentUsageMetricsMap(ownerId);
+    const ranked = sortByDispatchPolicy(
+      capable.map((muse, idx) => {
+        const rec = muse.recipient.toLowerCase();
+        const usage = usageMap.get(rec);
+        return {
+          item: muse,
+          freeQuotaPercent: usage?.freePercent ?? 0,
+          nonGmailEmail: isNonGmailEmail(muse.email_owner),
+          rrOffset: (idx - cursor + capable.length) % capable.length,
+          additionalTokens: usage?.additionalTokens ?? 0,
+          latestSpeedMs: Number.POSITIVE_INFINITY,
+          latestQaScore:
+            typeof muse.last_qa_score === "number" && Number.isFinite(muse.last_qa_score)
+              ? muse.last_qa_score
+              : -1,
+          randomOrder: Math.random(),
+        };
+      }),
+    );
     const assigned: MuseRow[] = [];
     for (let i = 0; i < count; i++) {
-      assigned.push(capable[(cursor + i) % capable.length]!);
+      assigned.push(ranked[i % ranked.length]!.item);
     }
     cursors[kind] = (cursor + count) % capable.length;
 
