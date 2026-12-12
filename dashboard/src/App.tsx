@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRailPreference } from "./lib/useRailPreference";
 import { PwaInstallPrompt } from "./components/layout/PwaInstallPrompt";
 import {
@@ -84,7 +84,11 @@ export default function App() {
   const [projectAgents, setProjectAgents] = useState<ProjectAgent[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [active, setActive] = useState<ActiveRoom>(null);
-  const [activeStudioConvoId, setActiveStudioConvoId] = useState<string | null>(null);
+  const [activeStudioChat, setActiveStudioChat] = useState<{
+    projectId: string;
+    conversationId: string | null;
+  } | null>(null);
+  const syncedStudioConvoIdRef = useRef<string | null>(null);
 
   const [fleetItems, setFleetItems] = useState<FleetActivityItem[]>([]);
   const [fleetLoading, setFleetLoading] = useState(false);
@@ -182,17 +186,32 @@ export default function App() {
     return data;
   }, []);
 
+  const activeStudioConvoId =
+    active?.kind === "studio" &&
+    active.projectId &&
+    activeStudioChat?.projectId === active.projectId
+      ? activeStudioChat.conversationId
+      : null;
+
   useEffect(() => {
-    if (!activeStudioConvoId) return;
-    const conv = conversations.find((c) => c.id === activeStudioConvoId);
-    if (!conv) {
-      void loadConversations();
-      void loadProjects();
+    if (!activeStudioConvoId) {
+      syncedStudioConvoIdRef.current = null;
       return;
     }
-    if (!projects.some((p) => p.id === conv.project_id)) {
-      void loadProjects();
+    const conv = conversations.find((c) => c.id === activeStudioConvoId);
+    const hasProject = conv ? projects.some((p) => p.id === conv.project_id) : false;
+    if (conv && hasProject) {
+      syncedStudioConvoIdRef.current = activeStudioConvoId;
+      return;
     }
+    if (syncedStudioConvoIdRef.current === activeStudioConvoId) {
+      return;
+    }
+    syncedStudioConvoIdRef.current = activeStudioConvoId;
+    if (!conv) {
+      void loadConversations();
+    }
+    void loadProjects();
   }, [activeStudioConvoId, conversations, projects, loadConversations, loadProjects]);
 
   const loadFleet = useCallback(async () => {
@@ -643,7 +662,7 @@ export default function App() {
                 openaiAgents={openaiAgents}
                 inspectorOpen={effectiveInspectorOpen}
                 onToggleInspector={toggleInspector}
-                onManagerConversationId={setActiveStudioConvoId}
+                onManagerConversation={setActiveStudioChat}
                 onSelectProject={(projectId, opts) =>
                   switchRoom(
                     {
@@ -771,14 +790,23 @@ export default function App() {
             studioChatNode={
               active?.kind === "studio" && active.projectId
                 ? (() => {
-                    if (!activeStudioConvoId) {
+                    if (activeStudioChat?.projectId !== active.projectId) {
+                      return (
+                        <div className="empty-inline-box" style={{ margin: "12px" }}>
+                          <span className="hint">{t("studio.chatLoadingState")}</span>
+                        </div>
+                      );
+                    }
+                    if (!activeStudioChat.conversationId) {
                       return (
                         <div className="empty-inline-box" style={{ margin: "12px" }}>
                           <span className="hint">{t("studio.chatEmptyState")}</span>
                         </div>
                       );
                     }
-                    const studioConvo = conversations.find((c) => c.id === activeStudioConvoId);
+                    const studioConvo = conversations.find(
+                      (c) => c.id === activeStudioChat.conversationId,
+                    );
                     const studioConvoProject = studioConvo
                       ? projects.find((p) => p.id === studioConvo.project_id) ?? null
                       : null;

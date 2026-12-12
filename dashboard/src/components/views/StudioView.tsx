@@ -107,7 +107,7 @@ export function StudioView(props: {
   openaiAgents: OpenAIAgent[];
   inspectorOpen: boolean;
   onToggleInspector: () => void;
-  onManagerConversationId?: (conversationId: string | null) => void;
+  onManagerConversation?: (target: { projectId: string; conversationId: string | null } | null) => void;
   onSelectProject?: (
     projectId: string | null,
     opts?: { replace?: boolean },
@@ -122,7 +122,7 @@ export function StudioView(props: {
     openaiAgents,
     inspectorOpen,
     onToggleInspector,
-    onManagerConversationId,
+    onManagerConversation,
     onSelectProject,
     onOpenAgentsTab,
     onCanvasTitleChange,
@@ -422,10 +422,20 @@ export function StudioView(props: {
   ) : null;
 
   useEffect(() => {
-    onManagerConversationId?.(
-      canRenderActiveCanvas ? (activeProject?.manager?.conversation_id ?? null) : null,
-    );
-  }, [canRenderActiveCanvas, activeProject?.manager?.conversation_id, onManagerConversationId]);
+    if (!canRenderActiveCanvas || !activeProject) {
+      onManagerConversation?.(null);
+      return;
+    }
+    onManagerConversation?.({
+      projectId: activeProject.id,
+      conversationId: activeProject.manager?.conversation_id ?? null,
+    });
+  }, [
+    canRenderActiveCanvas,
+    activeProject?.id,
+    activeProject?.manager?.conversation_id,
+    onManagerConversation,
+  ]);
 
   if (
     !canRenderActiveCanvas &&
