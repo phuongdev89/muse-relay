@@ -198,6 +198,7 @@ export interface DispatchPolicyCandidate<T> {
   nonGmailEmail: boolean;
   preferred?: boolean;
   unusedInRound?: boolean;
+  idle?: boolean;
   rejections?: number;
   rrOffset?: number;
   additionalTokens: number;
@@ -217,6 +218,7 @@ export function sortByDispatchPolicy<T>(
     // Secondary scheduling mechanisms (only after priorities 1-2, before priority 3).
     if ((a.preferred ?? false) !== (b.preferred ?? false)) return a.preferred ? -1 : 1;
     if ((a.unusedInRound ?? false) !== (b.unusedInRound ?? false)) return a.unusedInRound ? -1 : 1;
+    if ((a.idle ?? true) !== (b.idle ?? true)) return (a.idle ?? true) ? -1 : 1;
     if ((a.rejections ?? 0) !== (b.rejections ?? 0)) return (a.rejections ?? 0) - (b.rejections ?? 0);
     if ((a.rrOffset ?? 0) !== (b.rrOffset ?? 0)) return (a.rrOffset ?? 0) - (b.rrOffset ?? 0);
     // 3. Prefer agent with more additional quota.

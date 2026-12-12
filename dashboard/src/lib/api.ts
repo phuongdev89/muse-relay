@@ -43,6 +43,7 @@ import type {
   ToolGenerationJob,
   ToolProject,
   ToolProjectDeskOperator,
+  ToolProjectOrchestrator,
   ToolProjectStatus,
 } from "../types";
 import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./resources";
@@ -1606,6 +1607,9 @@ export async function createProject(input: {
     body: JSON.stringify(input),
   });
   if (error) return { error };
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
+  }
   return { data: payload?.data as Project | undefined, error: null };
 }
 
@@ -1617,6 +1621,9 @@ export async function updateProject(
     method: "PATCH",
     body: JSON.stringify(input),
   });
+  if (!error && typeof window !== "undefined") {
+    window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
+  }
   return error;
 }
 
@@ -1624,6 +1631,9 @@ export async function deleteProject(id: string): Promise<string | null> {
   const { error } = await gatewayRequest(`/api/projects/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
+  if (!error && typeof window !== "undefined") {
+    window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
+  }
   return error;
 }
 
@@ -2745,6 +2755,7 @@ export async function updateToolProject(
     openai_agent_id?: string;
     muse_recipients?: string[];
     llm_managed?: boolean;
+    orchestrator?: ToolProjectOrchestrator;
     controller_recipient?: string | null;
     secondary_openai_agent_id?: string | null;
     secondary_controller_recipient?: string | null;

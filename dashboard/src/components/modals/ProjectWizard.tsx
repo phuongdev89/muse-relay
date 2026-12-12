@@ -2,6 +2,8 @@ import { isImageAgent,useImageText } from "../../lib/imageAgents";
 import { useMemo, useState } from "react";
 import { createProject, syncProjectAgents, updateProject } from "../../lib/api";
 import { useLang } from "../../lib/i18n";
+import { CheckIcon } from "../common/Icons";
+import "./ToolProjectModal.css";
 import type { AgentKind, Muse, OpenAIAgent, Project, ProjectAgent } from "../../types";
 import { ErrorMsg, Modal, toast } from "../common/ui";
 
@@ -158,29 +160,34 @@ export function ProjectWizard(props: {
         onChange={(e) => setDescription(e.target.value)}
       />
 
-      <label>{t("pwiz.agentsLabel", { count: picked.size })}</label>
-      <div className="check-list">
-        {allOptions.map((item) => {
-          const key = `${item.agent_kind}:${item.agent_ref}`;
-          return (
-            <label key={key} className="check-item check-item-split">
-              <span className="check-item-left">
+      <div className="cinema-project-muses">
+        <div className="cinema-muses-head">
+          <span className="cinema-muses-title">{t("pwiz.agentsLabel", { count: picked.size })}</span>
+        </div>
+        <div className="cinema-muse-grid">
+          {allOptions.map((item) => {
+            const key = `${item.agent_kind}:${item.agent_ref}`;
+            const checked = picked.has(key);
+            return (
+              <label key={key} className="cinema-muse-card">
                 <input
                   type="checkbox"
-                  checked={picked.has(key)}
+                  checked={checked}
                   onChange={() => toggle(item)}
                 />
-                <span className="check-item-name">{item.agent_name}</span>
-              </span>
-              <span className="check-item-right">
-                <span className={`agent-kind-tag ${item.agent_kind}`}>
-                  {item.agent_kind === "muse" ? "Muse" : "OpenAI"}
+                <span className="cinema-muse-check" aria-hidden="true">
+                  <CheckIcon size={12} />
                 </span>
-                <span className="check-item-sub">{item.sub}</span>
-              </span>
-            </label>
-          );
-        })}
+                <span className="cinema-muse-info">
+                  <strong>{item.agent_name}</strong>
+                  <span className="cinema-muse-status">
+                    {item.agent_kind === "muse" ? "Muse" : "OpenAI"} · {item.sub}
+                  </span>
+                </span>
+              </label>
+            );
+          })}
+        </div>
         {allOptions.length === 0 && (
           <span className="hint">
             {t("pwiz.noAgentsPrefix")} <strong>{t("sidebar.agents")}</strong> {t("pwiz.noAgentsSuffix")}
