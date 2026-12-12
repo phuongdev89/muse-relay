@@ -30,12 +30,12 @@ export function usageTone(usedPercent: number): "ok" | "warn" | "bad" {
   return "ok";
 }
 
-function Track(props: { used: number; tone: "ok" | "warn" | "bad" }) {
+function Track(props: { percent: number; tone: "ok" | "warn" | "bad" | "extra" }) {
   return (
     <span className="usage-bar-track" aria-hidden="true">
       <span
         className={`usage-bar-fill tone-${props.tone}`}
-        style={{ width: `${props.used}%` }}
+        style={{ width: `${props.percent}%` }}
       />
     </span>
   );
@@ -75,8 +75,8 @@ export function UsageBar(props: {
       .join(" · ");
     return (
       <span className="usage-bar compact" title={tooltip}>
-        <Track used={used} tone={tone} />
-        <span className="usage-bar-compact-label">{used}%</span>
+        <Track percent={remaining} tone={tone} />
+        <span className="usage-bar-compact-label">{remaining}%</span>
       </span>
     );
   }
@@ -85,23 +85,17 @@ export function UsageBar(props: {
     report.additionalTokensRemaining.trim() !== "" ||
     report.additionalTokensUsedPercent > 0;
   const additionalUsed = clampPercent(report.additionalTokensUsedPercent);
+  const additionalRemaining = clampPercent(100 - additionalUsed);
   const additionalRemainingText = report.additionalTokensRemaining.trim()
     ? normalizeTokensRemaining(report.additionalTokensRemaining)
     : "—";
-  const additionalTone = usageTone(report.additionalTokensUsedPercent);
 
   return (
     <div className="usage-bar" role="group" aria-label={t("usage.title")}>
-      {/* Row 1 — plan badge gets its own row so any badge length can never
-          squeeze or wrap the numbers below. */}
-      <div className="usage-bar-plan">
-        <span className="usage-plan-chip">{report.plan || "—"}</span>
-        <span className="usage-bar-label">{t("usage.weeklyLabel")}</span>
-      </div>
-      {/* Row 2 — meter: fixed % figure, flexing track, fixed "% left" slot. */}
+      {/* Row 1 — weekly meter: plan chip (Free/Paid) on the left, flexing track, "% left" on the right. */}
       <div className="usage-meter">
-        <span className={`usage-meter-pct tone-${tone}`}>{used}%</span>
-        <Track used={used} tone={tone} />
+        <span className="usage-plan-chip">{report.plan || "—"}</span>
+        <Track percent={remaining} tone={tone} />
         <span className="usage-meter-remaining">
           {t("usage.remainingValue", { remaining })}
         </span>
@@ -110,7 +104,7 @@ export function UsageBar(props: {
       {hasAdditional && (
         <div className="usage-meter usage-meter-extra">
           <span className="usage-extra-label">{t("usage.additionalLabel")}</span>
-          <Track used={additionalUsed} tone={additionalTone} />
+          <Track percent={additionalRemaining} tone="extra" />
           <span className="usage-meter-remaining">
             {t("usage.additionalRemaining", { remaining: additionalRemainingText })}
           </span>
