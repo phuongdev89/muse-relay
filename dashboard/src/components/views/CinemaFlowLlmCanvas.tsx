@@ -541,7 +541,7 @@ function hydrateState(
     Number.isFinite(r.videoGenCountPerNode)
       ? Math.round(r.videoGenCountPerNode)
       : 1;
-  const defaultVideoDuration = clampDuration(r.defaultVideoDuration, 8);
+  const defaultVideoDuration = clampDuration(r.defaultVideoDuration ?? r.videoDuration, 8);
   const managerTimeoutSeconds = clampManagerTimeout(
     r.managerTimeoutSeconds,
     DEFAULT_MANAGER_TIMEOUT_SECONDS,
@@ -1519,7 +1519,7 @@ function mergeServerAddedResources(params: {
 
     if (addedVidPath || addedVidCands.length > 0) {
       let nextVid = localVid;
-      if (!localVid.file_path) {
+      if (!localVid.file_path || localVid.file_path === sentVid?.file_path) {
         if (addedVidPath) {
           nextVid = {
             ...localVid,
@@ -1531,7 +1531,7 @@ function mergeServerAddedResources(params: {
             isRendering: false,
             error: null,
           };
-        } else if (addedVidCands.length > 0) {
+        } else if (!localVid.file_path && addedVidCands.length > 0) {
           nextVid = {
             ...localVid,
             candidates: mergeUniqueMediaRefs(localVid.candidates ?? [], addedVidCands, deletedPaths),

@@ -22,6 +22,7 @@ import {
   generateDeskCharacterReference,
   getDeskStudioJob,
   getStudioProject,
+  readDeskProjectConfig,
   listDeskStudioJobs,
   parseStudioOrchestrator,
   patchDeskStudioProject,
@@ -85,7 +86,7 @@ export function mountDeskStudio(router: Router): void {
   router.get("/projects/:id", handleStudioRoute((req, res) => {
     const project = getStudioProject(String(req.params.id), deskPrincipal(req).ownerId);
     deskAudit(req, "project.read", project.id);
-    res.json({ project });
+    res.json({ project: { ...project, config: readDeskProjectConfig(project.state) } });
   }));
 
   router.patch("/projects/:id", handleStudioRoute((req, res) => {

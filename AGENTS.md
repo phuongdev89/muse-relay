@@ -2,6 +2,13 @@
 
 These rules apply to all agents working in `muse-relay`.
 
+## Quy trình cho mỗi yêu cầu thay đổi dự án
+
+1. **Tạo nhánh mới từ `main` đã đồng bộ.** Dùng một nhánh riêng cho mỗi yêu cầu mới. Các lượt bổ sung cho cùng yêu cầu tiếp tục trên nhánh đó.
+2. **Backup DB trước khi triển khai.** Xác định DB mà yêu cầu tác động, sao lưu bằng quy trình của dự án và kiểm tra bản sao lưu đã tạo thành công. Ghi lại môi trường và mã hoặc vị trí bản sao lưu trong báo cáo. Nếu chưa sao lưu được, dừng các thao tác có thể thay đổi DB và báo chủ dự án. Với yêu cầu không tác động DB, ghi rõ bước này không áp dụng.
+3. **Hoàn thiện migration và changelog trước khi merge.** Nếu có thay đổi schema hoặc cần chuyển đổi dữ liệu, thêm migration vào thư mục migration hiện có và kiểm thử trên môi trường kiểm thử trước khi merge. Với mọi yêu cầu thay đổi dự án, cập nhật changelog bằng mô tả ngắn về thay đổi và ghi chú triển khai nếu có.
+4. **Kiểm tra, merge vào `main` và xác minh.** Chạy các kiểm tra liên quan, đồng bộ với `main` mới nhất, rồi merge theo quy trình của repo. Xác minh thay đổi đã có trên `main` và báo lại kết quả kiểm thử, migration, backup DB và commit sau khi merge.
+
 ## Production dispatch policy
 
 Before designing, modifying, or reviewing any production job allocation, read and follow [the owner-confirmed production dispatch policy](docs/production-dispatch-policy.vi.md). It applies to every production command, including manual, Manager, Desk/API, retry, and round-robin flows. Higher remaining free quota is always priority 1; non-Gmail email is always priority 2. Additional scheduling mechanisms may only be inserted after priority 2 and before priority 3 (additional tokens), followed by latest speed, latest QA score, and random tie-breaking. Do not let round-robin or per-round preferences override priorities 1–2.

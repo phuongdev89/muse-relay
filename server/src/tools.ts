@@ -631,6 +631,15 @@ const selectBusyProductionRecipientsStmt = db.prepare(`
     AND (status = 'processing' OR (status = 'pending' AND expires_at_unix > ?))
 `);
 
+const selectUnlinkedDeskProductionRecipientsStmt = db.prepare(`
+  SELECT json_extract(slot.value, '$.recipient') AS recipient
+  FROM relay_tool_generation_jobs j, json_each(j.jobs_meta_json) slot
+  WHERE j.owner_id = ? AND j.status IN ('queued', 'running')
+    AND j.desk_launch_json IS NOT NULL
+    AND json_extract(slot.value, '$.message_id') IS NULL
+    AND json_type(slot.value, '$.recipient') = 'text'
+`);
+
 const updateProjectStateStmt = db.prepare(`
   UPDATE relay_tool_projects
   SET state_json = ?, state_revision = ?, updated_at = ?
@@ -718,19 +727,19 @@ const finalizeGenJobRowStmt = db.prepare(`
 `);
 
 const selectChangedOrRunningJobsByRevForPatchStmt = db.prepare(`
-  SELECT scene_index, node_type, status, last_state_revision, updated_at
+  SELECT scene_index, node_type, status, last_state_revision, updated_at, desk_launch_json IS NOT NULL AS desk_job
   FROM relay_tool_generation_jobs
   WHERE project_id = ? AND owner_id = ? AND (status IN ('queued', 'running') OR last_state_revision > ?)
 `);
 
 const selectChangedOrRunningJobsByTimeForPatchStmt = db.prepare(`
-  SELECT scene_index, node_type, status, last_state_revision, updated_at
+  SELECT scene_index, node_type, status, last_state_revision, updated_at, desk_launch_json IS NOT NULL AS desk_job
   FROM relay_tool_generation_jobs
   WHERE project_id = ? AND owner_id = ? AND (status IN ('queued', 'running') OR updated_at > ?)
 `);
 
 const selectRunningJobTargetsForPatchStmt = db.prepare(`
-  SELECT scene_index, node_type, status, last_state_revision, updated_at
+  SELECT scene_index, node_type, status, last_state_revision, updated_at, desk_launch_json IS NOT NULL AS desk_job
   FROM relay_tool_generation_jobs
   WHERE project_id = ? AND owner_id = ? AND status IN ('queued', 'running')
 `);
@@ -826,12 +835,12 @@ const startDetachedGenerationJobTx = db.transaction(
     queued?: boolean;
     now: string;
   }): string[] => {
-    const priorRows = selectRunningGenJobsForTargetStmt.all(
+    const priorRows = (opts.queued ? [] : selectRunningGenJobsForTargetStmt.all(
       opts.projectId,
       opts.ownerId,
       opts.target.scene_index,
       opts.target.node_type,
-    ) as Array<{ id: string }>;
+    )) as Array<{ id: string }>;
     if (priorRows.length > 0) {
       updateGenJobCancelledForTargetStmt.run(
         opts.now,
@@ -1065,7 +1074,8 @@ const mergeGenerationResultTx = db.transaction(
       };
     } else {
       const existingVideo = isRecord(scene.video) ? scene.video : {};
-      if (Boolean(nonEmptyString(existingVideo.file_path))) {
+      const launch = jobRow.desk_launch_json ? JSON.parse(jobRow.desk_launch_json) as DeskLaunch : null;
+      if (nonEmptyString(existingVideo.file_path) && !launch) {
         return {
           updated_at: projRow.updated_at,
           state_revision: projRow.state_revision,
@@ -1242,9 +1252,21 @@ const finalizeGenerationJobTx = db.transaction(
         0,
       );
 
-      const reviewCandidates = jobRow.desk_launch_json &&
-        (JSON.parse(jobRow.desk_launch_json) as DeskLaunch).reviewCandidates;
-      if (!reviewCandidates && !hasVideoPath && candidates.length === 1 && (jobRow.expected_count <= 1 || totalProducedFiles <= 1)) {
+      const launch = jobRow.desk_launch_json ? JSON.parse(jobRow.desk_launch_json) as DeskLaunch : null;
+      const output = results.find((result) => result.file_paths.length > 0);
+      if (launch && !launch.reviewCandidates && (!hasVideoPath || !launch.keepExisting) && output) {
+        scene.video = {
+          ...existingVideo,
+          file_path: output.file_paths[0],
+          asset_id: jobRow.scene_id ? registerDeskOutputAsset(projectId, ownerId, jobRow.scene_id, output.file_paths[0]!) : null,
+          muse_recipient: output.recipient,
+          muse_name: output.muse_name,
+          lastRenderDuration: Math.max(5, launch.durationSeconds),
+          candidates: [],
+          error: null,
+        };
+        stateModified = true;
+      } else if (!launch?.reviewCandidates && !hasVideoPath && candidates.length === 1 && (jobRow.expected_count <= 1 || totalProducedFiles <= 1)) {
         const only = candidates[0]!;
         const nextVideo: Record<string, unknown> = {
           ...existingVideo,
@@ -1479,6 +1501,8 @@ export const reserveMuseRoundRobinTx = db.transaction(
       recipient: string;
     }>;
     const busyRecipients = new Set(busyRows.map((r) => r.recipient.toLowerCase()));
+    const queuedSlots = selectUnlinkedDeskProductionRecipientsStmt.all(ownerId) as Array<{ recipient: string }>;
+    for (const slot of queuedSlots) busyRecipients.add(slot.recipient.toLowerCase());
     const preferredLower = preferredRecipient?.toLowerCase();
     const indexedCapable = capable.map((muse, idx) => ({
       muse,
@@ -2675,6 +2699,7 @@ function mergeIncomingProjectState(
     node_type: string;
     status: string;
     last_state_revision: number;
+    desk_job: number;
     updated_at: string;
   }>;
 
@@ -2689,7 +2714,7 @@ function mergeIncomingProjectState(
 
   const targetMap = new Map<
     string,
-    { sceneIndex: number; nodeType: GenerationNodeType; hasRunning: boolean }
+    { sceneIndex: number; nodeType: GenerationNodeType; hasRunning: boolean; deskCompleted: boolean }
   >();
   for (const row of jobTargets) {
     if (
@@ -2713,13 +2738,16 @@ function mergeIncomingProjectState(
 
     const key = `${row.scene_index}:${row.node_type}`;
     const prev = targetMap.get(key);
+    const deskCompleted = Boolean(row.desk_job && row.status === "done" && (matchesRevision || matchesUpdatedAt));
     if (prev) {
+      prev.deskCompleted ||= deskCompleted;
       prev.hasRunning = prev.hasRunning || isRunning;
     } else {
       targetMap.set(key, {
         sceneIndex: row.scene_index,
         nodeType: row.node_type,
         hasRunning: isRunning,
+        deskCompleted,
       });
     }
   }
@@ -2731,7 +2759,7 @@ function mergeIncomingProjectState(
   const nextScenes = [...incomingState.scenes];
   let mutated = false;
 
-  for (const { sceneIndex, nodeType, hasRunning } of targetMap.values()) {
+  for (const { sceneIndex, nodeType, hasRunning, deskCompleted } of targetMap.values()) {
     const srvScene = existingState.scenes[sceneIndex];
     const cliScene = nextScenes[sceneIndex];
     if (!isRecord(srvScene) || !isRecord(cliScene)) continue;
@@ -2844,20 +2872,13 @@ function mergeIncomingProjectState(
         (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
       );
 
-      if (!cliPath && srvPath && !deletedCandidatePaths.has(srvPath)) {
+      if ((!cliPath || deskCompleted) && srvPath && !deletedCandidatePaths.has(srvPath)) {
         nextVideo.file_path = srvPath;
-        if (
-          !nonEmptyString(nextVideo.muse_recipient) &&
-          nonEmptyString(srvVideo.muse_recipient)
-        ) {
-          nextVideo.muse_recipient = srvVideo.muse_recipient;
+        for (const key of ["asset_id", "muse_recipient", "muse_name", "lastRenderDuration"]) {
+          if (srvVideo[key] === undefined) delete nextVideo[key];
+          else nextVideo[key] = srvVideo[key];
         }
-        if (
-          !nonEmptyString(nextVideo.muse_name) &&
-          nonEmptyString(srvVideo.muse_name)
-        ) {
-          nextVideo.muse_name = srvVideo.muse_name;
-        }
+        if (deskCompleted) nextVideo.candidates = srvCandidates;
       }
 
       if (
@@ -4664,7 +4685,7 @@ function assignGenerationMuses(
   kind: "image" | "video",
   count: number,
   refreshQuota: boolean,
-  allowPartial = false,
+  allowWorkerReuse = false,
   options?: {
     preferredAgent?: unknown;
     excludeAgentIds?: unknown;
@@ -4672,7 +4693,7 @@ function assignGenerationMuses(
 ): { assigned: MuseRow[]; preferredRecipient?: string; excludeRecipients: string[] } {
   const { capable, preferredRecipient, excludeRecipients } = validateProjectAgentSelection(project, kind, options);
 
-  if (!allowPartial && count > capable.length) {
+  if (!allowWorkerReuse && count > capable.length) {
     throw new StudioError(400, "invalid_count", `count exceeds the ${capable.length} configured ${kind} workers`);
   }
 
@@ -4694,13 +4715,12 @@ function assignGenerationMuses(
   if (!eligibleCapable.length) {
     throw new StudioError(409, "agent_quota_exhausted", "Các agent khả dụng đã hết hạn mức.");
   }
-  const jobCount = allowPartial ? Math.min(count, eligibleCapable.length) : count;
   const assignedMuses = reserveMuseRoundRobinTx.immediate(
     project.id,
     project.owner_id,
     kind,
     eligibleCapable,
-    jobCount,
+    count,
     preferredRecipient,
   );
   if (!assignedMuses) {
@@ -4875,8 +4895,8 @@ export async function handleProjectGenerate(
     res.status(error.status).json({ error: error.code, message: error.message });
     return;
   }
-  const jobCount = count;
   refreshGenerationQuota(auth.userId, assignedMuses);
+  const jobCount = count;
 
   const jobsMeta: GenerationJobMeta[] = assignedMuses.map((m, idx) => ({
     index: idx,
@@ -5081,6 +5101,18 @@ function getStudioProjectRow(projectId: string, ownerId: string): ToolProjectDbR
   const row = selectProjectByIdOwnerStmt.get(projectId, ownerId) as ToolProjectDbRow | undefined;
   if (!row || !FIXED_TOOL_IDS.has(row.tool_id)) throw new StudioError(404, "project_not_found");
   return row;
+}
+
+export function readDeskProjectConfig(state: Record<string, unknown>) {
+  return {
+    aspect_ratio: typeof state.aspectRatio === "string" && SUPPORTED_ASPECT_RATIOS.has(state.aspectRatio)
+      ? state.aspectRatio : "9:16",
+    image_count: typeof state.genCountPerNode === "number" && state.genCountPerNode >= 1
+      ? Math.round(state.genCountPerNode) : 4,
+    video_count: typeof state.videoGenCountPerNode === "number" && state.videoGenCountPerNode >= 1
+      ? Math.round(state.videoGenCountPerNode) : 1,
+    video_duration: Math.max(4, Math.min(10, Math.round(Number(state.defaultVideoDuration ?? state.videoDuration) || 8))),
+  };
 }
 
 export function getStudioProject(projectId: string, ownerId: string): ToolProjectRecord {
@@ -5575,7 +5607,11 @@ export function classifyDeskJobError(rawError: string | null | undefined): Class
 
 function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unknown>) {
   const agents = parseJobsMetaJson(row.jobs_meta_json);
-  const latestAgent = agents.length > 0 ? agents[agents.length - 1] : undefined;
+  const results = parseResultsJson(row.results_json);
+  const representative = row.status === "failed"
+    ? results.find((result) => result.error === row.error)
+    : results.find((result) => result.file_paths.length > 0);
+  const latestAgent = agents.find((agent) => agent.index === representative?.index) ?? agents.at(-1);
   const assigned_agent =
     latestAgent && typeof latestAgent.recipient === "string" && latestAgent.recipient.trim()
       ? {
@@ -5587,6 +5623,11 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
         }
       : null;
 
+  const assetIds = parseStringArray(row.result_asset_ids_json);
+  const candidates = assetIds.flatMap((asset_id) => {
+    const file_path = resolveDeskAssetPath(row.project_id, row.owner_id, asset_id);
+    return file_path ? [{ asset_id, file_path }] : [];
+  });
   const classified = classifyDeskJobError(row.error);
   const retryable =
     row.status === "failed" &&
@@ -5600,7 +5641,13 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
     node_type: row.node_type,
     status: row.status === "done" ? "succeeded" : row.status,
     assigned_agent,
-    result_asset_ids: parseStringArray(row.result_asset_ids_json),
+    count: row.expected_count,
+    result_asset_ids: assetIds,
+    asset_ids: assetIds,
+    candidates,
+    error_code: row.status === "failed" ? classified.code : null,
+    error_message: row.status === "failed" ? classified.message : null,
+    retryable,
     ...(row.desk_launch_json && (JSON.parse(row.desk_launch_json) as DeskLaunch).reviewCandidates
       ? { review_candidates: true, worker_count: row.expected_count }
       : row.expected_count > 1
@@ -5675,10 +5722,14 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     throw new StudioError(400, "invalid_node_type");
   }
   const topUp = raw.top_up === true;
+  if (raw.keep_existing !== undefined && typeof raw.keep_existing !== "boolean") {
+    throw new StudioError(400, "invalid_keep_existing");
+  }
   const target: GenerationTarget = { scene_index: sceneIndex, node_type: nodeType as GenerationNodeType };
   if (
-    !topUp &&
-    hasActiveNodeJob(projectId, ownerId, sceneIndex, nodeType as GenerationNodeType, sceneId)
+    listStudioJobRows(projectId, ownerId).some((job) =>
+      (job.status === "queued" || job.status === "running") && job.node_type === nodeType &&
+      (job.scene_id ? job.scene_id === sceneId : job.scene_index === sceneIndex))
   ) {
     throw new StudioError(409, "scene_job_active");
   }
@@ -5687,13 +5738,20 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   const nodePrompt = isRecord(node) ? nonEmptyString(nodeType === "video" ? node.customVideoPrompt : node.prompt) : undefined;
   const prompt = nodePrompt ?? nonEmptyString(planPrompt);
   if (!prompt || prompt.length > MAX_PROMPT_CHARS) throw new StudioError(400, "invalid_prompt");
-  const aspectRatio = raw.aspect_ratio ?? "9:16";
+  const config = readDeskProjectConfig(state);
+  const videoAspectRatio = state.videoAspectRatio;
+  const projectAspectRatio = kind === "video" && typeof videoAspectRatio === "string" &&
+    SUPPORTED_ASPECT_RATIOS.has(videoAspectRatio) ? videoAspectRatio : config.aspect_ratio;
+  const aspectRatio = raw.aspect_ratio ?? projectAspectRatio;
   if (typeof aspectRatio !== "string" || !SUPPORTED_ASPECT_RATIOS.has(aspectRatio)) throw new StudioError(400, "invalid_aspect_ratio");
-  const count = raw.count ?? 1;
-  if (typeof count !== "number" || !Number.isInteger(count) || count < 1) throw new StudioError(400, "invalid_count");
+  const count = raw.count ?? (kind === "video" ? config.video_count : config.image_count);
+  const countLimit = Math.max(10, parseMuseRecipients(project.muse_recipients_json).length);
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > countLimit) {
+    throw new StudioError(400, "invalid_count");
+  }
   const durationSeconds = typeof scene.plan.durationSeconds === "number" && Number.isInteger(scene.plan.durationSeconds)
     ? Math.max(4, Math.min(10, scene.plan.durationSeconds))
-    : 8;
+    : Math.max(4, Math.min(10, config.video_duration));
   const lockedVideoMode: "frames" | "ingredients" | undefined =
     kind === "video"
       ? (project.tool_id === "ingredients" ? "ingredients" : "frames")
@@ -5767,9 +5825,6 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
       (raw.review_candidates === true && !reviewCandidates)) {
     throw new StudioError(400, "invalid_review_candidates");
   }
-  if (reviewCandidates && (count > 10 || (kind === "image" && project.tool_id !== "cinemaflow"))) {
-    throw new StudioError(400, "invalid_count");
-  }
   if (topUp) {
     const existingNode = nodeType === "start" ? scene.startFrame : nodeType === "end" ? scene.endFrame : scene.video;
     const alreadySelected = isRecord(existingNode) && (
@@ -5777,7 +5832,7 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     );
     if (alreadySelected) throw new StudioError(409, "frame_already_selected");
   }
-  const assignment = assignGenerationMuses(project, kind, count, false, reviewCandidates, {
+  const assignment = assignGenerationMuses(project, kind, count, false, true, {
     preferredAgent: raw.preferred_agent,
     excludeAgentIds: raw.exclude_agent_ids,
   });
@@ -5793,7 +5848,8 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   });
   const spec: DeskLaunch = {
     prompt, aspectRatio, durationSeconds,
-    ...(reviewCandidates ? { reviewCandidates } : {}),
+    reviewCandidates,
+    keepExisting: raw.keep_existing === true,
     ...(assignment.preferredRecipient ? { preferredAgentRecipient: assignment.preferredRecipient } : {}),
     ...(assignment.excludeRecipients.length > 0 ? { excludeAgentRecipients: assignment.excludeRecipients } : {}),
     referenceAssetIds: [...new Set<string>(assetIds)],
@@ -5894,7 +5950,9 @@ export const selectDeskStudioFrame = db.transaction(
     if (job.node_type === "video") {
       const video = isRecord(scene.video) ? scene.video : {};
       if (nonEmptyString(video.file_path) === filePath) return getStudioProject(projectId, ownerId);
-      if (nonEmptyString(video.file_path)) throw new StudioError(409, "frame_already_selected");
+      if (nonEmptyString(video.file_path) && (JSON.parse(job.desk_launch_json) as DeskLaunch).keepExisting) {
+        throw new StudioError(409, "frame_already_selected");
+      }
       const candidates = extractMediaRefObjects(video.candidates);
       const selected = candidates.find((candidate) => candidate.file_path === filePath);
       if (!selected) throw new StudioError(404, "frame_candidate_not_found");
@@ -5903,6 +5961,7 @@ export const selectDeskStudioFrame = db.transaction(
         video: {
           ...video,
           file_path: selected.file_path,
+          asset_id: assetId,
           ...(typeof selected.muse_recipient === "string" && selected.muse_recipient
             ? { muse_recipient: selected.muse_recipient }
             : {}),
@@ -5949,6 +6008,7 @@ interface DeskLaunch {
   referenceAssetIds: string[];
   characterReferencePaths?: string[];
   reviewCandidates?: boolean;
+  keepExisting?: boolean;
   preferredAgentRecipient?: string;
   excludeAgentRecipients?: string[];
   videoMode?: "frames" | "ingredients";
@@ -6504,6 +6564,7 @@ export function updateDeskProjectConfig(
         throw new StudioError(400, "invalid_aspect_ratio");
       }
       nextState.aspectRatio = input.aspect_ratio;
+      nextState.videoAspectRatio = input.aspect_ratio;
     }
     if (input.image_count !== undefined) {
       if (typeof input.image_count !== "number" || !Number.isInteger(input.image_count) || input.image_count < 1 || input.image_count > 10) {
@@ -6521,7 +6582,8 @@ export function updateDeskProjectConfig(
       if (typeof input.video_duration !== "number" || !Number.isInteger(input.video_duration) || input.video_duration < 1 || input.video_duration > 60) {
         throw new StudioError(400, "invalid_video_duration");
       }
-      nextState.videoDuration = input.video_duration;
+      nextState.defaultVideoDuration = input.video_duration;
+      delete nextState.videoDuration;
     }
     const stateRevision = project.state_revision + 1;
     const updatedAt = new Date().toISOString();
@@ -6529,10 +6591,7 @@ export function updateDeskProjectConfig(
     db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
       .run(stateRevision, projectId, ownerId);
     return {
-      aspect_ratio: nextState.aspectRatio,
-      image_count: nextState.genCountPerNode,
-      video_count: nextState.videoGenCountPerNode,
-      video_duration: nextState.videoDuration,
+      ...readDeskProjectConfig(nextState),
       state_revision: stateRevision,
       updated_at: updatedAt,
     };

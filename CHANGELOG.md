@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Desk Gateway
+
+### Fixed
+- Desk project reads expose the saved Studio production settings. Jobs inherit the configured candidate count and expose candidate assets and failure diagnostics.
+- Desk reserves workers across independent scene jobs while preserving free quota and email priorities. Successful video retries replace the active clip and agent unless the caller requests `keep_existing` or candidate review.
+- Gateway startup migrates legacy single-output Desk retries where the preceding job's clip is still active.
+
 ## [Unreleased] - 2026-12-13 (`feat/canvas-video-ports`)
 
 ### Changed

@@ -151,6 +151,15 @@ try {
   await request("POST", desk + "/projects", writer.token, 409, { ...draft, name: "Other" }, "project-key");
   const web = await request("GET", `/api/tools/projects/${first.project.id}`, admin);
   assert.equal(web.project.id, first.project.id);
+  const webProjectUrl = `/api/tools/projects/${first.project.id}`;
+  await request("PATCH", webProjectUrl, admin, 200, {
+    state: { ...web.project.state, aspectRatio: "16:9", genCountPerNode: 3, videoGenCountPerNode: 6, defaultVideoDuration: 7 },
+    base_state_revision: web.project.state_revision,
+  });
+  assert.deepEqual((await request("GET", project, writer.token)).project.config, {
+    aspect_ratio: "16:9", image_count: 3, video_count: 6, video_duration: 7,
+  });
+  await request("PATCH", project + "/config", writer.token, 200, { video_count: 1 });
   const ingredients = await request("POST", desk + "/projects", writer.token, 201, {
     name: "Ingredients acceptance",
     tool_id: "ingredients",

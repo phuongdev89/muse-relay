@@ -468,6 +468,9 @@ test("content_policy_rejected and invalid_input terminate immediately with retry
     assert.equal(res1.status, "failed");
     assert.equal(res1.error?.code, "content_policy_rejected");
     assert.equal(res1.error?.retryable, false);
+    assert.equal(res1.error_code, "content_policy_rejected");
+    assert.equal(res1.error_message, res1.error?.message);
+    assert.equal(res1.retryable, false);
     assert.deepEqual(res1.assigned_agent, { id: recA, name: "Worker-A" });
     assert.equal(isWorkerInCooldown(seeded.ownerId, recA), false);
 
@@ -796,6 +799,89 @@ test("POST /projects/:id/retry routes cinema_manager retry through worker select
     db.prepare("DELETE FROM relay_desk_project_grants WHERE project_id = ?").run(seeded.projectId);
     db.prepare("DELETE FROM relay_desk_credentials WHERE id = ?").run(credId);
     db.prepare("DELETE FROM owner_users WHERE id = ?").run(seeded.ownerId);
+    seeded.cleanup();
+  }
+});
+
+test("Desk dispatches independent scenes concurrently and returns every configured video candidate", async () => {
+  const muses = Array.from({ length: 4 }, (_, index) => ({
+    recipient: randomUUID(), name: `Worker ${index}`, emailOwner: `worker${index}@company.org`, freePercent: 80,
+  }));
+  const seeded = seedDeskProject({ toolId: "ingredients", muses });
+  const { projectId, ownerId } = seeded;
+  const outputs: string[] = [];
+  const reply = (recipient: string, count: number) => {
+    for (let index = 0; index < count; index++) {
+      const output = saveGatewayFile({
+        ownerId, uploaderKind: "muse", recipient, filename: `${randomUUID()}.mp4`,
+        mimeType: "video/mp4", buffer: Buffer.from(randomUUID()),
+      });
+      outputs.push(output.gwPath);
+      assert.ok(submitMockResultForLatestMessage(ownerId, recipient, {
+        status: "done", output: { file_paths: [output.gwPath] },
+      }));
+    }
+  };
+  try {
+    const project = getStudioProject(projectId, ownerId);
+    const [scene] = project.state.scenes as Array<{ plan: { id: string } }>;
+    const scenes = muses.map((_, index) => ({ ...scene, plan: { ...scene!.plan, id: `scene-${index + 1}` } }));
+    db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?")
+      .run(JSON.stringify({ ...project.state, videoGenCountPerNode: 6, scenes }), projectId);
+    const jobs = scenes.map(({ plan }) => enqueueDeskStudioJob(projectId, ownerId, {
+      kind: "video", scene_id: plan.id, count: 1,
+    }));
+    assert.throws(() => enqueueDeskStudioJob(projectId, ownerId, {
+      kind: "video", scene_id: "scene-1", count: 1,
+    }), (error: unknown) => error instanceof StudioError && error.code === "scene_job_active");
+    jobs.forEach((job) => job.launch());
+    await Promise.all(muses.map((worker) => waitForJobMessage(ownerId, worker.recipient)));
+    muses.forEach((worker) => reply(worker.recipient, 1));
+    await Promise.all(jobs.map((job) => waitForJobTerminal(projectId, ownerId, job.jobId)));
+
+    const priorAgent = getDeskStudioJob(projectId, ownerId, jobs[0]!.jobId).assigned_agent;
+    const retryAgent = muses.find((worker) => worker.recipient !== priorAgent?.id)!;
+    const { recipient } = retryAgent;
+    const otherAgents = muses.filter((worker) => worker.recipient !== recipient).map((worker) => worker.recipient);
+    const job = enqueueDeskStudioJob(projectId, ownerId, {
+      kind: "video", scene_id: "scene-1", count: null, review_candidates: true,
+      exclude_agent_ids: otherAgents,
+    });
+    job.launch();
+    await waitForJobMessage(ownerId, recipient);
+    reply(recipient, 6);
+    const result = await waitForJobTerminal(projectId, ownerId, job.jobId);
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.result_asset_ids.length, 6);
+    assert.equal(result.candidates.length, 6);
+
+    const before = getStudioProject(projectId, ownerId).state.scenes as Array<{ video: { file_path: string } }>;
+    const retry = enqueueDeskStudioJob(projectId, ownerId, {
+      kind: "video", scene_id: "scene-1", count: 1,
+      exclude_agent_ids: otherAgents,
+    });
+    retry.launch();
+    await waitForJobMessage(ownerId, recipient);
+    reply(recipient, 1);
+    await waitForJobTerminal(projectId, ownerId, retry.jobId);
+    const after = getStudioProject(projectId, ownerId).state.scenes as Array<{
+      video: { file_path: string; muse_name: string };
+    }>;
+    assert.notEqual(after[0]!.video.file_path, before[0]!.video.file_path);
+    assert.equal(after[0]!.video.file_path, outputs.at(-1));
+    assert.equal(after[0]!.video.muse_name, retryAgent.name);
+
+    const keep = enqueueDeskStudioJob(projectId, ownerId, {
+      kind: "video", scene_id: "scene-1", count: 1, keep_existing: true, exclude_agent_ids: otherAgents,
+    });
+    keep.launch();
+    await waitForJobMessage(ownerId, recipient);
+    reply(recipient, 1);
+    await waitForJobTerminal(projectId, ownerId, keep.jobId);
+    const retained = getStudioProject(projectId, ownerId).state.scenes as typeof after;
+    assert.equal(retained[0]!.video.file_path, after[0]!.video.file_path);
+  } finally {
+    unlinkGatewayDiskFiles(outputs);
     seeded.cleanup();
   }
 });

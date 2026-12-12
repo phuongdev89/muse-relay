@@ -115,6 +115,13 @@ export function listCinemaJobDtos(projectId: string, ownerId: string, state: Obj
       superseded || sourceStatus === "cancelled" ? "cancelled" : sourceStatus === "pending" || sourceStatus === "queued" ? "queued" : "running";
     const filePath = candidate?.value.filePath ?? candidate?.value.file_path;
     const assetId = typeof filePath === "string" ? registerDeskOutputAsset(projectId, ownerId, record.scene_id, filePath) : null;
+    const error = status !== "failed" ? null : rejected
+      ? {
+          code: "qa_rejected",
+          message: sanitizeDiagnosticMessage(String(candidate?.value.reason ?? record.qa_reason ?? "qa_rejected")),
+          retryable: false,
+        }
+      : classifyDeskJobError(String(message?.error ?? image?.error_code ?? ""));
     return {
       id: job.id,
       project_id: projectId,
@@ -130,15 +137,10 @@ export function listCinemaJobDtos(projectId: string, ownerId: string, state: Obj
       assigned_agent: job.recipient
         ? { id: job.recipient, name: job.museName || job.recipient }
         : null,
-      error: status === "failed" ? (
-        rejected
-          ? {
-              code: "qa_rejected",
-              message: sanitizeDiagnosticMessage(String(candidate?.value.reason ?? record.qa_reason ?? "qa_rejected")),
-              retryable: false,
-            }
-          : classifyDeskJobError(String(message?.error ?? image?.error_code ?? ""))
-      ) : null,
+      error,
+      error_code: error?.code ?? null,
+      error_message: error?.message ?? null,
+      retryable: error?.retryable ?? false,
       created_at: record.created_at as string,
       updated_at: message?.completed_at ?? image?.updated_at ?? manager.updated_at,
     };

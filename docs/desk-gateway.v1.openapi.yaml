@@ -745,6 +745,15 @@ components:
           minimum: 0
         orchestrator: {$ref: '#/components/schemas/Orchestrator'}
         state: {$ref: '#/components/schemas/ProjectState'}
+        config:
+          type: object
+          description: Saved Studio production settings returned by GET /projects/{id}.
+          properties:
+            aspect_ratio: {type: string}
+            image_count: {type: integer}
+            video_count: {type: integer}
+            video_duration: {type: integer}
+          required: [aspect_ratio, image_count, video_count, video_duration]
         status:
           type: string
           enum:
@@ -959,11 +968,18 @@ components:
           - '1:1'
           - '4:5'
           - '3:4'
-          default: '9:16'
+          description: Defaults to the saved Studio aspect ratio for the requested media.
         count:
-          type: integer
+          type: [integer, 'null']
           minimum: 1
-          default: 1
+          description: Omission or null uses the project's video_count or image_count. The limit is 10 or the number of configured workers, whichever is greater.
+        review_candidates:
+          type: boolean
+          description: Return generated candidates for explicit selection.
+        keep_existing:
+          type: boolean
+          default: false
+          description: Retain the current active video when the new job succeeds.
         preferred_agent:
           type: string
           description: Optional preferred worker ID or recipient; applied only after free quota and non-Gmail priority.
@@ -1034,6 +1050,25 @@ components:
           items:
             type: string
             format: uuid
+        count:
+          type: integer
+          description: Number of requested generation slots for a Desk job.
+        asset_ids:
+          type: array
+          items: {type: string, format: uuid}
+        candidates:
+          type: array
+          items:
+            type: object
+            properties:
+              asset_id: {type: string, format: uuid}
+              file_path: {type: string}
+        error_code:
+          type: [string, 'null']
+        error_message:
+          type: [string, 'null']
+        retryable:
+          type: boolean
         error:
           oneOf:
           - type: object

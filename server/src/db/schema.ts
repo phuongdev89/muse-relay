@@ -1,3 +1,4 @@
+import { backfillDeskVideoRetries } from "./deskVideoRetry.js";
 import type Database from "better-sqlite3";
 
 function ensureColumn(
@@ -721,6 +722,7 @@ export function initSchema(db: Database.Database): void {
       );
   `);
   backfillConversationFiles(db);
+  backfillDeskVideoRetries(db);
 }
 
 function renameJsonKeysDeep(
