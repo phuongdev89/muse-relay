@@ -47,7 +47,9 @@ function handleStudioRoute(handler: (req: Request, res: Response) => void) {
     try {
       handler(req, res);
     } catch (error) {
-      if (error instanceof StudioError) throw new DeskError(error.status, error.code);
+      if (error instanceof StudioError) {
+        throw new DeskError(error.status, error.code, error.message, error.details);
+      }
       throw error;
     }
   };
@@ -138,7 +140,11 @@ export function mountDeskStudio(router: Router): void {
       deskAudit(req, "manager.start", projectId);
       res.json({ manager: cinemaManagerInfo(projectId) });
     } catch (error) {
-      next(error instanceof StudioError ? new DeskError(error.status, error.code) : error);
+      next(
+        error instanceof StudioError
+          ? new DeskError(error.status, error.code, error.message, error.details)
+          : error,
+      );
     }
   });
 
@@ -166,7 +172,11 @@ export function mountDeskStudio(router: Router): void {
         throw new DeskError(400, "invalid_character_reference_request");
       }
     } catch (error) {
-      next(error instanceof StudioError ? new DeskError(error.status, error.code) : error);
+      next(
+        error instanceof StudioError
+          ? new DeskError(error.status, error.code, error.message, error.details)
+          : error,
+      );
     }
   });
 

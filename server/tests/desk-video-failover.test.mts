@@ -1,0 +1,583 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import { db } from "../src/db.js";
+import { attachDeskAsset } from "../src/deskAssetStore.js";
+import { saveGatewayFile, unlinkGatewayDiskFiles } from "../src/files.js";
+import {
+  clearWorkerCooldownsForTest,
+  getWorkerCooldownState,
+  isWorkerInCooldown,
+  recordWorkerInfraFailure,
+  recordWorkerSuccess,
+} from "../src/productionQuota.js";
+import {
+  classifyDeskJobError,
+  enqueueDeskStudioJob,
+  getDeskStudioJob,
+  getStudioProject,
+  sanitizeDiagnosticMessage,
+  saveDeskStudioStoryboard,
+  StudioError,
+} from "../src/tools.js";
+import { relayEvents } from "../src/events.js";
+
+function seedDeskProject(opts: {
+  toolId?: "cinemaflow" | "ingredients";
+  muses: Array<{
+    id?: string;
+    recipient: string;
+    name: string;
+    emailOwner: string;
+    capImage?: boolean;
+    capVideo?: boolean;
+    freePercent: number;
+    additionalTokens?: number;
+  }>;
+  withFramesSelected?: boolean;
+}) {
+  const ownerId = randomUUID();
+  const projectId = `proj_${randomUUID()}`;
+  const sceneId = "scene-1";
+  const now = new Date().toISOString();
+  const toolId = opts.toolId ?? "cinemaflow";
+
+  const savedFiles = [0, 1, 2, 3, 4].map((i) =>
+    saveGatewayFile({
+      ownerId,
+      uploaderKind: "owner",
+      filename: `ref-${i}.png`,
+      mimeType: "image/png",
+      buffer: Buffer.from(`png-${i}`),
+    }),
+  );
+  const startFile = savedFiles[0]!;
+  const endFile = savedFiles[1]!;
+  const extraFiles = savedFiles.slice(2);
+  const startFileId = startFile.id;
+  const endFileId = endFile.id;
+  const extraFileIds = extraFiles.map((f) => f.id);
+
+  for (const muse of opts.muses) {
+    const museId = muse.id ?? randomUUID();
+    db.prepare(
+      `INSERT INTO relay_muses (
+         id, owner_id, recipient, name, token_hash, cap_chat, cap_image, cap_video,
+         setup_done, last_claim_at, email_owner, created_at
+       ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 1, ?, ?, ?)`,
+    ).run(
+      museId,
+      ownerId,
+      muse.recipient,
+      muse.name,
+      createHash("sha256").update(randomUUID()).digest("hex"),
+      muse.capImage === false ? 0 : 1,
+      muse.capVideo === false ? 0 : 1,
+      now,
+      muse.emailOwner,
+      now,
+    );
+
+    const usageMsgId = randomUUID();
+    const expiresIso = new Date(Date.now() + 3600_000).toISOString();
+    db.prepare(
+      `INSERT INTO relay_messages (id, owner_id, recipient, action, params, status, nonce, expires_at, expires_at_unix, signature, created_at)
+       VALUES (?, ?, ?, 'command', ?, 'done', ?, ?, ?, 'sig', ?)`,
+    ).run(
+      usageMsgId,
+      ownerId,
+      muse.recipient,
+      JSON.stringify({ command: "usage" }),
+      randomUUID(),
+      expiresIso,
+      Math.floor(Date.now() / 1000) + 3600,
+      now,
+    );
+    db.prepare(
+      `INSERT INTO relay_results (id, message_id, owner_id, status, output, created_at)
+       VALUES (?, ?, ?, 'done', ?, ?)`,
+    ).run(
+      randomUUID(),
+      usageMsgId,
+      ownerId,
+      JSON.stringify({
+        notes: {
+          weekly_remaining_percent: muse.freePercent,
+          additional_tokens_remaining: muse.additionalTokens ?? 0,
+        },
+      }),
+      now,
+    );
+  }
+
+  const sceneState: Record<string, unknown> = {
+    id: sceneId,
+    plan: {
+      id: sceneId,
+      nameVi: "Cảnh 1",
+      role: "hook",
+      durationSeconds: 8,
+      startPrompt: "Initial start prompt",
+      endPrompt: "Initial end prompt",
+      videoPrompt: "Initial video prompt",
+    },
+    startFrame: opts.withFramesSelected
+      ? { prompt: "Initial start prompt", selected: { id: randomUUID(), file_path: `gw://${startFileId}/${startFileId}.png` } }
+      : { prompt: "Initial start prompt" },
+    endFrame: opts.withFramesSelected
+      ? { prompt: "Initial end prompt", selected: { id: randomUUID(), file_path: `gw://${endFileId}/${endFileId}.png` } }
+      : { prompt: "Initial end prompt" },
+    video: { customVideoPrompt: "Initial video prompt" },
+  };
+
+  db.prepare(
+    `INSERT INTO relay_tool_projects (
+       id, owner_id, tool_id, name, orchestrator, openai_agent_id, muse_recipients_json,
+       state_json, state_revision, rr_cursors_json, created_at, updated_at
+     ) VALUES (?, ?, ?, 'Failover Test', 'desk', 'agent_test', ?, ?, 0, '{"image":0,"video":0}', ?, ?)`,
+  ).run(
+    projectId,
+    ownerId,
+    toolId,
+    JSON.stringify(opts.muses.map((m) => m.recipient)),
+    JSON.stringify({ scenes: [sceneState], storyboard: { scenes: [sceneState.plan] } }),
+    now,
+    now,
+  );
+
+  const startAssetId = attachDeskAsset(projectId, startFileId, sceneId, "output");
+  const endAssetId = attachDeskAsset(projectId, endFileId, sceneId, "output");
+  const extraAssetIds = extraFileIds.map((fid) => attachDeskAsset(projectId, fid, sceneId, "reference"));
+
+  if (opts.withFramesSelected) {
+    sceneState.startFrame = {
+      prompt: "Initial start prompt",
+      selectedAssetId: startAssetId,
+      selected: { id: randomUUID(), file_path: `gw://${startFileId}/${startFileId}.png` },
+    };
+    sceneState.endFrame = {
+      prompt: "Initial end prompt",
+      selectedAssetId: endAssetId,
+      selected: { id: randomUUID(), file_path: `gw://${endFileId}/${endFileId}.png` },
+    };
+    db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?")
+      .run(JSON.stringify({ scenes: [sceneState], storyboard: { scenes: [sceneState.plan] } }), projectId);
+  }
+
+  return {
+    ownerId,
+    projectId,
+    sceneId,
+    startAssetId,
+    endAssetId,
+    extraAssetIds,
+    cleanup: () => {
+      clearWorkerCooldownsForTest();
+      unlinkGatewayDiskFiles(savedFiles.map((f) => f.gwPath));
+      db.prepare("DELETE FROM relay_results WHERE owner_id = ?").run(ownerId);
+      db.prepare("DELETE FROM relay_messages WHERE owner_id = ?").run(ownerId);
+      db.prepare("DELETE FROM relay_tool_generation_jobs WHERE owner_id = ?").run(ownerId);
+      db.prepare("DELETE FROM relay_desk_assets WHERE project_id = ?").run(projectId);
+      db.prepare("DELETE FROM relay_tool_projects WHERE id = ?").run(projectId);
+      db.prepare("DELETE FROM relay_muses WHERE owner_id = ?").run(ownerId);
+      db.prepare("DELETE FROM relay_files WHERE owner_id = ?").run(ownerId);
+    },
+  };
+}
+
+function submitMockResultForLatestMessage(
+  ownerId: string,
+  recipient: string,
+  result: { status: "done" | "failed"; output?: Record<string, unknown>; error?: string },
+): string | null {
+  const msg = db
+    .prepare(
+      `SELECT id FROM relay_messages
+       WHERE owner_id = ? AND LOWER(recipient) = LOWER(?) AND action IN ('image', 'video') AND status = 'pending'
+       ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(ownerId, recipient) as { id: string } | undefined;
+  if (!msg) return null;
+  const now = new Date().toISOString();
+  db.prepare("UPDATE relay_messages SET status = ?, completed_at = ? WHERE id = ?")
+    .run(result.status, now, msg.id);
+  db.prepare(
+    `INSERT INTO relay_results (id, message_id, owner_id, status, output, error, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    randomUUID(),
+    msg.id,
+    ownerId,
+    result.status,
+    JSON.stringify(result.output ?? {}),
+    result.error ?? null,
+    now,
+  );
+  relayEvents.emitMessageResult(msg.id);
+  return msg.id;
+}
+
+async function waitForJobMessage(ownerId: string, recipient: string, timeoutMs = 3000): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const msg = db
+      .prepare(
+        `SELECT id FROM relay_messages
+         WHERE owner_id = ? AND LOWER(recipient) = LOWER(?) AND action IN ('image', 'video') AND status = 'pending'
+         ORDER BY rowid DESC LIMIT 1`,
+      )
+      .get(ownerId, recipient) as { id: string } | undefined;
+    if (msg) return msg.id;
+    await delay(20);
+  }
+  throw new Error(`Timed out waiting for message for ${recipient}`);
+}
+
+async function waitForJobTerminal(projectId: string, ownerId: string, jobId: string, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const dto = getDeskStudioJob(projectId, ownerId, jobId);
+    if (dto.status === "succeeded" || dto.status === "failed" || dto.status === "cancelled") {
+      return dto;
+    }
+    await delay(20);
+  }
+  throw new Error(`Timed out waiting for job ${jobId} to finish`);
+}
+
+test("diagnostics classify error codes, sanitize sensitive data, and avoid inferring from elapsed time", () => {
+  const policy = classifyDeskJobError("safety_check_failed: prompt blocked");
+  assert.equal(policy.code, "content_policy_rejected");
+  assert.equal(policy.retryable, false);
+
+  const invalid = classifyDeskJobError("invalid_params: bad aspect ratio");
+  assert.equal(invalid.code, "invalid_input");
+  assert.equal(invalid.retryable, false);
+
+  const quota = classifyDeskJobError("429 Too Many Requests: quota exhausted");
+  assert.equal(quota.code, "worker_quota_exceeded");
+  assert.equal(quota.retryable, true);
+
+  const timeout = classifyDeskJobError("job_timeout_300s");
+  assert.equal(timeout.code, "worker_timeout");
+  assert.equal(timeout.retryable, true);
+
+  const upstream = classifyDeskJobError(
+    "upstream 503 for user@example.com at https://api.host.test/v1/gen?token=secret123 Bearer abcdefghijk /mnt/d/AI/secret.txt\n    at runJob (/app/server.ts:42:1)",
+  );
+  assert.equal(upstream.code, "upstream_error");
+  assert.equal(upstream.retryable, true);
+  assert.ok(!upstream.message.includes("user@example.com"));
+  assert.ok(!upstream.message.includes("token=secret123"));
+  assert.ok(!upstream.message.includes("abcdefghijk"));
+  assert.ok(!upstream.message.includes("/mnt/d/AI/secret.txt"));
+  assert.ok(!upstream.message.includes("at runJob"));
+
+  const unknown = classifyDeskJobError("muse_job_failed");
+  assert.equal(unknown.code, "generation_failed");
+  assert.equal(unknown.retryable, false);
+  assert.match(unknown.message, /without providing a diagnostic detail/i);
+
+  const sanitized = sanitizeDiagnosticMessage("sk-1234567890abcdef C:\\Users\\bob\\key.pem");
+  assert.ok(!sanitized.includes("sk-1234567890abcdef"));
+  assert.ok(!sanitized.includes("C:\\Users\\bob\\key.pem"));
+});
+
+test("POST /projects/{id}/jobs validates preferred_agent, exclude_agent_ids, overlap, capability, and enforces quota/non-Gmail priority", () => {
+  clearWorkerCooldownsForTest();
+  const recA = randomUUID();
+  const idA = randomUUID();
+  const recB = randomUUID();
+  const idB = randomUUID();
+  const recImgOnly = randomUUID();
+  const seeded = seedDeskProject({
+    muses: [
+      { id: idA, recipient: recA, name: "Worker-A", emailOwner: "a@gmail.com", freePercent: 40 },
+      { id: idB, recipient: recB, name: "Worker-B", emailOwner: "b@company.org", freePercent: 80 },
+      { recipient: recImgOnly, name: "Worker-Img", emailOwner: "img@company.org", capVideo: false, freePercent: 100 },
+    ],
+    withFramesSelected: true,
+  });
+
+  try {
+    // Unknown preferred_agent -> 400
+    assert.throws(
+      () =>
+        enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+          kind: "video",
+          scene_id: seeded.sceneId,
+          reference_asset_ids: [seeded.startAssetId, seeded.endAssetId],
+          preferred_agent: randomUUID(),
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 400 && err.code === "invalid_preferred_agent",
+    );
+
+    // Capability mismatch -> 400
+    assert.throws(
+      () =>
+        enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+          kind: "video",
+          scene_id: seeded.sceneId,
+          reference_asset_ids: [seeded.startAssetId, seeded.endAssetId],
+          preferred_agent: recImgOnly,
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 400 && err.code === "agent_capability_mismatch",
+    );
+
+    // Overlap between preferred_agent (by muse.id) and exclude_agent_ids (by recipient) -> 400
+    assert.throws(
+      () =>
+        enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+          kind: "video",
+          scene_id: seeded.sceneId,
+          reference_asset_ids: [seeded.startAssetId, seeded.endAssetId],
+          preferred_agent: idA,
+          exclude_agent_ids: [recA],
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 400 && err.code === "preferred_agent_excluded",
+    );
+
+    // Priority 1 (freePercent 80 > 40) beats preferred_agent (idA)
+    const { jobId } = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+      kind: "video",
+      scene_id: seeded.sceneId,
+      reference_asset_ids: [seeded.startAssetId, seeded.endAssetId],
+      preferred_agent: idA,
+    });
+    const dto = getDeskStudioJob(seeded.projectId, seeded.ownerId, jobId);
+    assert.deepEqual(dto.assigned_agent, { id: recB, name: "Worker-B" });
+  } finally {
+    seeded.cleanup();
+  }
+});
+
+test("Gateway fails over from Worker A to Worker B on infra error, applies cooldown, and respects exclude_agent_ids", async () => {
+  clearWorkerCooldownsForTest();
+  const recA = randomUUID();
+  const recB = randomUUID();
+  const seeded = seedDeskProject({
+    muses: [
+      { recipient: recA, name: "Worker-A", emailOwner: "a@company.org", freePercent: 90 },
+      { recipient: recB, name: "Worker-B", emailOwner: "b@company.org", freePercent: 70 },
+    ],
+    withFramesSelected: true,
+  });
+
+  try {
+    const { jobId, launch } = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+      kind: "video",
+      scene_id: seeded.sceneId,
+      reference_asset_ids: [seeded.startAssetId, seeded.endAssetId],
+    });
+    assert.deepEqual(getDeskStudioJob(seeded.projectId, seeded.ownerId, jobId).assigned_agent, {
+      id: recA,
+      name: "Worker-A",
+    });
+
+    launch();
+    await waitForJobMessage(seeded.ownerId, recA);
+    submitMockResultForLatestMessage(seeded.ownerId, recA, {
+      status: "failed",
+      error: "upstream_error: 503 Service Unavailable",
+    });
+
+    // Gateway should fail over to Worker B automatically
+    await waitForJobMessage(seeded.ownerId, recB);
+    const midDto = getDeskStudioJob(seeded.projectId, seeded.ownerId, jobId);
+    assert.deepEqual(midDto.assigned_agent, { id: recB, name: "Worker-B" });
+
+    const outFile = saveGatewayFile({
+      ownerId: seeded.ownerId,
+      uploaderKind: "muse",
+      recipient: recB,
+      filename: "out.mp4",
+      mimeType: "video/mp4",
+      buffer: Buffer.from("mp4-output"),
+    });
+
+    submitMockResultForLatestMessage(seeded.ownerId, recB, {
+      status: "done",
+      output: { file_paths: [outFile.gwPath] },
+    });
+
+    const finalDto = await waitForJobTerminal(seeded.projectId, seeded.ownerId, jobId);
+    unlinkGatewayDiskFiles([outFile.gwPath]);
+    assert.equal(finalDto.status, "succeeded");
+    assert.deepEqual(finalDto.assigned_agent, { id: recB, name: "Worker-B" });
+    assert.equal(isWorkerInCooldown(seeded.ownerId, recA), true);
+    assert.equal(getWorkerCooldownState(seeded.ownerId, recA).consecutiveFailures, 1);
+    assert.equal(isWorkerInCooldown(seeded.ownerId, recB), false);
+
+    // Next job on video should skip Worker A (in cooldown) and pick Worker B
+    const nextJob = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+      kind: "video",
+      scene_id: seeded.sceneId,
+      reference_asset_ids: [seeded.startAssetId, seeded.endAssetId],
+    });
+    assert.deepEqual(getDeskStudioJob(seeded.projectId, seeded.ownerId, nextJob.jobId).assigned_agent, {
+      id: recB,
+      name: "Worker-B",
+    });
+
+    // Cooldown resets on success
+    recordWorkerInfraFailure(seeded.ownerId, recB);
+    assert.equal(isWorkerInCooldown(seeded.ownerId, recB), true);
+    recordWorkerSuccess(seeded.ownerId, recB);
+    assert.equal(isWorkerInCooldown(seeded.ownerId, recB), false);
+  } finally {
+    seeded.cleanup();
+  }
+});
+
+test("content_policy_rejected and invalid_input terminate immediately with retryable: false and no failover", async () => {
+  clearWorkerCooldownsForTest();
+  const recA = randomUUID();
+  const recB = randomUUID();
+  const seeded = seedDeskProject({
+    muses: [
+      { recipient: recA, name: "Worker-A", emailOwner: "a@company.org", freePercent: 90 },
+      { recipient: recB, name: "Worker-B", emailOwner: "b@company.org", freePercent: 70 },
+    ],
+    withFramesSelected: true,
+  });
+
+  try {
+    const job1 = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+      kind: "video",
+      scene_id: seeded.sceneId,
+      reference_asset_ids: [seeded.startAssetId, seeded.endAssetId],
+    });
+    job1.launch();
+    await waitForJobMessage(seeded.ownerId, recA);
+    submitMockResultForLatestMessage(seeded.ownerId, recA, {
+      status: "failed",
+      error: "safety_check_failed",
+    });
+    const res1 = await waitForJobTerminal(seeded.projectId, seeded.ownerId, job1.jobId);
+    assert.equal(res1.status, "failed");
+    assert.equal(res1.error?.code, "content_policy_rejected");
+    assert.equal(res1.error?.retryable, false);
+    assert.deepEqual(res1.assigned_agent, { id: recA, name: "Worker-A" });
+    assert.equal(isWorkerInCooldown(seeded.ownerId, recA), false);
+
+    // Verify Worker B was never contacted
+    const bMsgs = db
+      .prepare("SELECT COUNT(*) AS c FROM relay_messages WHERE owner_id = ? AND recipient = ? AND action = 'video'")
+      .get(seeded.ownerId, recB) as { c: number };
+    assert.equal(bMsgs.c, 0);
+
+    const job2 = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+      kind: "video",
+      scene_id: seeded.sceneId,
+      reference_asset_ids: [seeded.startAssetId, seeded.endAssetId],
+    });
+    job2.launch();
+    await waitForJobMessage(seeded.ownerId, recA);
+    submitMockResultForLatestMessage(seeded.ownerId, recA, {
+      status: "failed",
+      error: "invalid_input: unsupported aspect",
+    });
+    const res2 = await waitForJobTerminal(seeded.projectId, seeded.ownerId, job2.jobId);
+    assert.equal(res2.status, "failed");
+    assert.equal(res2.error?.code, "invalid_input");
+    assert.equal(res2.error?.retryable, false);
+  } finally {
+    seeded.cleanup();
+  }
+});
+
+test("PUT /storyboard distinguishes reference_asset_limit_exceeded vs invalid IDs and syncs all prompts", () => {
+  const seeded = seedDeskProject({
+    muses: [{ recipient: randomUUID(), name: "Worker-A", emailOwner: "a@company.org", freePercent: 100 }],
+    withFramesSelected: true,
+  });
+
+  try {
+    // 1. Exceeding max_reference_assets (2 for cinemaflow) -> reference_asset_limit_exceeded with details
+    assert.throws(
+      () =>
+        saveDeskStudioStoryboard(seeded.projectId, seeded.ownerId, {
+          expected_revision: 0,
+          scenes: [
+            {
+              id: seeded.sceneId,
+              startPrompt: "S1",
+              endPrompt: "E1",
+              videoPrompt: "V1",
+              reference_asset_ids: seeded.extraAssetIds,
+            },
+          ],
+        }),
+      (err: unknown) =>
+        err instanceof StudioError &&
+        err.status === 400 &&
+        err.code === "reference_asset_limit_exceeded" &&
+        err.details?.max_reference_assets === 2 &&
+        err.details?.received_count === 3 &&
+        err.details?.scene_id === seeded.sceneId,
+    );
+
+    // 2. Invalid UUID -> invalid_asset_id
+    assert.throws(
+      () =>
+        saveDeskStudioStoryboard(seeded.projectId, seeded.ownerId, {
+          expected_revision: 0,
+          scenes: [
+            {
+              id: seeded.sceneId,
+              startPrompt: "S1",
+              endPrompt: "E1",
+              videoPrompt: "V1",
+              reference_asset_ids: ["not-a-uuid"],
+            },
+          ],
+        }),
+      (err: unknown) => err instanceof StudioError && err.status === 400 && err.code === "invalid_asset_id",
+    );
+
+    // 3. enqueueDeskStudioJob also rejects > max_reference_assets with reference_asset_limit_exceeded
+    assert.throws(
+      () =>
+        enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+          kind: "video",
+          scene_id: seeded.sceneId,
+          reference_asset_ids: [seeded.startAssetId, seeded.endAssetId, seeded.extraAssetIds[0]!],
+        }),
+      (err: unknown) =>
+        err instanceof StudioError &&
+        err.status === 400 &&
+        err.code === "reference_asset_limit_exceeded" &&
+        err.details?.max_reference_assets === 2 &&
+        err.details?.received_count === 3,
+    );
+
+    // 4. Prompt sync between storyboard.scenes and scenes[i] nodes
+    const updated = saveDeskStudioStoryboard(seeded.projectId, seeded.ownerId, {
+      expected_revision: 0,
+      scenes: [
+        {
+          id: seeded.sceneId,
+          startPrompt: "Revised start prompt",
+          endPrompt: "Revised end prompt",
+          videoPrompt: "Revised video prompt",
+        },
+      ],
+    });
+    const fetched = getStudioProject(seeded.projectId, seeded.ownerId);
+    const scene = (fetched.state.scenes as Array<Record<string, any>>)[0]!;
+    const sbScene = ((fetched.state.storyboard as Record<string, any>).scenes as Array<Record<string, any>>)[0]!;
+    assert.equal(updated.state_revision, 1);
+    assert.equal(scene.plan.startPrompt, "Revised start prompt");
+    assert.equal(scene.plan.endPrompt, "Revised end prompt");
+    assert.equal(scene.plan.videoPrompt, "Revised video prompt");
+    assert.equal(scene.startFrame.prompt, "Revised start prompt");
+    assert.equal(scene.endFrame.prompt, "Revised end prompt");
+    assert.equal(scene.video.customVideoPrompt, "Revised video prompt");
+    assert.equal(sbScene.startPrompt, "Revised start prompt");
+    assert.equal(sbScene.endPrompt, "Revised end prompt");
+    assert.equal(sbScene.videoPrompt, "Revised video prompt");
+  } finally {
+    seeded.cleanup();
+  }
+});

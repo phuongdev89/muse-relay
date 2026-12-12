@@ -196,6 +196,7 @@ export interface DispatchPolicyCandidate<T> {
   item: T;
   freeQuotaPercent: number;
   nonGmailEmail: boolean;
+  preferred?: boolean;
   unusedInRound?: boolean;
   rejections?: number;
   rrOffset?: number;
@@ -214,6 +215,7 @@ export function sortByDispatchPolicy<T>(
     // 2. Prefer agent whose email does not end with gmail.com.
     if (a.nonGmailEmail !== b.nonGmailEmail) return a.nonGmailEmail ? -1 : 1;
     // Secondary scheduling mechanisms (only after priorities 1-2, before priority 3).
+    if ((a.preferred ?? false) !== (b.preferred ?? false)) return a.preferred ? -1 : 1;
     if ((a.unusedInRound ?? false) !== (b.unusedInRound ?? false)) return a.unusedInRound ? -1 : 1;
     if ((a.rejections ?? 0) !== (b.rejections ?? 0)) return (a.rejections ?? 0) - (b.rejections ?? 0);
     if ((a.rrOffset ?? 0) !== (b.rrOffset ?? 0)) return (a.rrOffset ?? 0) - (b.rrOffset ?? 0);
@@ -282,4 +284,68 @@ export async function requireProductionQuota(ownerId: string, agent: MuseRow, si
     .get(ownerId, agent.recipient.toLowerCase()) as {id: string} | undefined;
   if (check) await pollMuseResult(check.id, 60_000, signal);
   if (!hasProductionQuota(checkProductionQuotas(ownerId, [agent]).get(agent.recipient.toLowerCase()))) throw new Error("agent_quota_unavailable");
+}
+
+export const WORKER_COOLDOWN_MS = 2 * 60_000;
+
+interface WorkerCooldownEntry {
+  consecutiveFailures: number;
+  cooldownUntil: number;
+}
+
+const workerCooldowns = new Map<string, WorkerCooldownEntry>();
+
+function cooldownKey(ownerId: string, recipient: string): string {
+  return `${ownerId}:${recipient.toLowerCase()}`;
+}
+
+/** Records a retryable infra/quota/timeout failure and places the worker into a time-bounded cooldown. */
+export function recordWorkerInfraFailure(
+  ownerId: string,
+  recipient: string,
+  nowMs = Date.now(),
+  ttlMs = WORKER_COOLDOWN_MS,
+): { consecutiveFailures: number; cooldownUntil: number } {
+  const key = cooldownKey(ownerId, recipient);
+  const existing = workerCooldowns.get(key);
+  const consecutiveFailures = (existing?.consecutiveFailures ?? 0) + 1;
+  const boundedTtl = Math.max(1_000, ttlMs);
+  const cooldownUntil = nowMs + boundedTtl;
+  workerCooldowns.set(key, { consecutiveFailures, cooldownUntil });
+  return { consecutiveFailures, cooldownUntil };
+}
+
+/** Clears consecutive failure count and cooldown when a worker completes a job successfully. */
+export function recordWorkerSuccess(ownerId: string, recipient: string): void {
+  workerCooldowns.delete(cooldownKey(ownerId, recipient));
+}
+
+export function isWorkerInCooldown(ownerId: string, recipient: string, nowMs = Date.now()): boolean {
+  const entry = workerCooldowns.get(cooldownKey(ownerId, recipient));
+  if (!entry) return false;
+  if (nowMs >= entry.cooldownUntil) {
+    return false;
+  }
+  return true;
+}
+
+export function getWorkerCooldownState(
+  ownerId: string,
+  recipient: string,
+  nowMs = Date.now(),
+): { consecutiveFailures: number; cooldownUntil: number | null; inCooldown: boolean } {
+  const entry = workerCooldowns.get(cooldownKey(ownerId, recipient));
+  if (!entry) {
+    return { consecutiveFailures: 0, cooldownUntil: null, inCooldown: false };
+  }
+  const inCooldown = nowMs < entry.cooldownUntil;
+  return {
+    consecutiveFailures: entry.consecutiveFailures,
+    cooldownUntil: entry.cooldownUntil,
+    inCooldown,
+  };
+}
+
+export function clearWorkerCooldownsForTest(): void {
+  workerCooldowns.clear();
 }

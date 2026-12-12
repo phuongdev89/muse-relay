@@ -30,8 +30,13 @@ declare global {
 }
 
 export class DeskError extends Error {
-  constructor(public readonly status: number, public readonly code: string) {
-    super(code);
+  constructor(
+    public readonly status: number,
+    public readonly code: string,
+    message?: string,
+    public readonly details?: Record<string, unknown>,
+  ) {
+    super(message ?? code);
   }
 }
 
@@ -351,7 +356,11 @@ export function mountDeskCredentials(app: Express): void {
 export const handleDeskError: express.ErrorRequestHandler = (error, _req, res, next) => {
   if (res.headersSent) return next(error);
   if (error instanceof DeskError) {
-    res.status(error.status).json({ error: error.code });
+    res.status(error.status).json({
+      error: error.code,
+      ...(error.message && error.message !== error.code ? { message: error.message } : {}),
+      ...(error.details ? { details: error.details } : {}),
+    });
     return;
   }
   if (error.type === "entity.parse.failed" || error.type === "entity.too.large") {
