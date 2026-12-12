@@ -75,6 +75,9 @@ export function TimelinePreviewNodeCard(props: {
     priority: 0 | 1 | 2;
     controller: AbortController;
   } | null>(null);
+  const failedBufferPathsRef = useRef<Set<string>>(new Set());
+  const budgetSkippedPathsRef = useRef<Set<string>>(new Set());
+  const prevBufferAnchorRef = useRef<number>(-1);
   const [bufferTick, setBufferTick] = useState(0);
 
   useEffect(() => {
@@ -82,6 +85,8 @@ export function TimelinePreviewNodeCard(props: {
     return () => {
       activeBufferFetchRef.current?.controller.abort();
       activeBufferFetchRef.current = null;
+      failedBufferPathsRef.current.clear();
+      budgetSkippedPathsRef.current.clear();
       cache?.clear();
     };
   }, []);
@@ -100,6 +105,8 @@ export function TimelinePreviewNodeCard(props: {
         .then((res) => {
           if (cancelled) return;
           if (res.link) {
+            failedBufferPathsRef.current.delete(path);
+            budgetSkippedPathsRef.current.delete(path);
             setUrlByPath((prev) => (prev[path] === res.link ? prev : { ...prev, [path]: res.link! }));
             setErrByPath((prev) => {
               if (!(path in prev)) return prev;
@@ -194,6 +201,10 @@ export function TimelinePreviewNodeCard(props: {
     if (segmentPaths.length === 0) return;
 
     const anchor = activeSegmentIndex >= 0 ? activeSegmentIndex : 0;
+    if (prevBufferAnchorRef.current !== anchor) {
+      prevBufferAnchorRef.current = anchor;
+      budgetSkippedPathsRef.current.clear();
+    }
     const priorityOrder = computeBufferPriorityOrder(segmentPaths, anchor);
     const protectedPaths = new Set(priorityOrder.slice(0, 3).map((item) => item.filePath));
     for (const p of protectedPaths) {
@@ -201,7 +212,11 @@ export function TimelinePreviewNodeCard(props: {
     }
 
     const nextCandidate = priorityOrder.find(
-      (item) => Boolean(urlByPath[item.filePath]) && !cache.has(item.filePath),
+      (item) =>
+        Boolean(urlByPath[item.filePath]) &&
+        !cache.has(item.filePath) &&
+        !failedBufferPathsRef.current.has(item.filePath) &&
+        !budgetSkippedPathsRef.current.has(item.filePath),
     );
     if (!nextCandidate) return;
 
@@ -233,7 +248,15 @@ export function TimelinePreviewNodeCard(props: {
       })
       .then((blob) => {
         if (controller.signal.aborted) return;
-        const { blobUrl, evictedPaths } = cache.set(nextCandidate.filePath, blob, protectedPaths);
+        const { blobUrl, stored, evictedPaths } = cache.set(
+          nextCandidate.filePath,
+          blob,
+          protectedPaths,
+        );
+        if (!stored || !blobUrl) {
+          budgetSkippedPathsRef.current.add(nextCandidate.filePath);
+          return;
+        }
         setBlobUrlByPath((prev) => {
           const next = { ...prev, [nextCandidate.filePath]: blobUrl };
           for (const ev of evictedPaths) delete next[ev];
@@ -241,7 +264,9 @@ export function TimelinePreviewNodeCard(props: {
         });
       })
       .catch(() => {
-        // Ignore aborts or transient pre-buffer errors; remote URL fallback remains usable
+        if (!controller.signal.aborted) {
+          failedBufferPathsRef.current.add(nextCandidate.filePath);
+        }
       })
       .finally(() => {
         if (activeBufferFetchRef.current?.controller === controller) {

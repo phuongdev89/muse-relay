@@ -8,6 +8,9 @@
   - Updated `TimelinePreviewNodeCard` to scrub in real time during pointer drag, abort lower-priority background fetches in favor of the latest scrubbed position, reuse cached `blob:` URLs, display buffer progress (`Đệm X/Y`), and show a `Đang tải khung hình...` indicator when a frame is not yet ready.
 - **Tests**: Added priority-ordering and LRU memory-eviction tests in `scripts/canvas-timeline-tests.mts`.
 
+### Fixed
+- Enforced strict 128 MiB cap in `TimelineBlobCache.set` (rejecting oversized clips or when protected neighbors leave no evictable room) and skipped failed/budget-rejected clips in `TimelinePreviewNodeCard` so pre-buffering never loops or blocks subsequent clips while still falling back to original URL playback.
+
 ## [Unreleased] - 2026-12-13 (`feat/timeline-preview-node`)
 
 ### Added

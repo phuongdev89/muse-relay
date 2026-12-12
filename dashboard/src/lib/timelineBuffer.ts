@@ -96,29 +96,46 @@ export class TimelineBlobCache {
     filePath: string,
     blob: Blob,
     protectedPaths: ReadonlySet<string> = new Set(),
-  ): { blobUrl: string; evictedPaths: string[] } {
+  ): { blobUrl: string | null; stored: boolean; evictedPaths: string[] } {
+    const sizeBytes = Math.max(0, blob.size);
+    if (sizeBytes > this.maxBytes) {
+      return { blobUrl: null, stored: false, evictedPaths: [] };
+    }
+
     const existing = this.entries.get(filePath);
+    const existingSize = existing ? existing.sizeBytes : 0;
+    const baseBytes = this.totalBytes - existingSize;
+
+    const evictable = Array.from(this.entries.values())
+      .filter((e) => !protectedPaths.has(e.filePath) && e.filePath !== filePath)
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+
+    let projectedBytes = baseBytes;
+    const toEvict: TimelineBlobCacheEntry[] = [];
+    if (projectedBytes + sizeBytes > this.maxBytes) {
+      for (const candidate of evictable) {
+        if (projectedBytes + sizeBytes <= this.maxBytes) break;
+        projectedBytes -= candidate.sizeBytes;
+        toEvict.push(candidate);
+      }
+      // If protected entries + new blob still exceed maxBytes, reject without thrashing cache
+      if (projectedBytes + sizeBytes > this.maxBytes) {
+        return { blobUrl: null, stored: false, evictedPaths: [] };
+      }
+    }
+
     if (existing) {
       this.totalBytes -= existing.sizeBytes;
       this.revokeUrl(existing.blobUrl);
       this.entries.delete(filePath);
     }
 
-    const sizeBytes = Math.max(0, blob.size);
     const evictedPaths: string[] = [];
-
-    if (this.totalBytes + sizeBytes > this.maxBytes) {
-      const evictable = Array.from(this.entries.values())
-        .filter((e) => !protectedPaths.has(e.filePath) && e.filePath !== filePath)
-        .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
-
-      for (const candidate of evictable) {
-        if (this.totalBytes + sizeBytes <= this.maxBytes) break;
-        this.entries.delete(candidate.filePath);
-        this.totalBytes -= candidate.sizeBytes;
-        this.revokeUrl(candidate.blobUrl);
-        evictedPaths.push(candidate.filePath);
-      }
+    for (const candidate of toEvict) {
+      this.entries.delete(candidate.filePath);
+      this.totalBytes -= candidate.sizeBytes;
+      this.revokeUrl(candidate.blobUrl);
+      evictedPaths.push(candidate.filePath);
     }
 
     const blobUrl = this.createUrl(blob);
@@ -130,7 +147,7 @@ export class TimelineBlobCache {
     });
     this.totalBytes += sizeBytes;
 
-    return { blobUrl, evictedPaths };
+    return { blobUrl, stored: true, evictedPaths };
   }
 
   prune(validPaths: ReadonlySet<string>): string[] {

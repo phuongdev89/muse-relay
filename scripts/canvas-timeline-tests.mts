@@ -224,6 +224,7 @@ cache.set("/v/1.mp4", new Blob([new Uint8Array(80)]), protectedSet);
 cache.set("/v/2.mp4", new Blob([new Uint8Array(80)]), protectedSet);
 // Adding /v/3.mp4 (80B) exceeds 250B -> must evict unprotected /v/0.mp4, NOT protected /v/1 or /v/2
 const setRes = cache.set("/v/3.mp4", new Blob([new Uint8Array(80)]), protectedSet);
+assert.equal(setRes.stored, true);
 assert.deepEqual(setRes.evictedPaths, ["/v/0.mp4"]);
 assert.equal(cache.has("/v/0.mp4"), false);
 assert.equal(cache.has("/v/1.mp4"), true);
@@ -231,6 +232,21 @@ assert.equal(cache.has("/v/2.mp4"), true);
 assert.equal(cache.has("/v/3.mp4"), true);
 assert.equal(revokedUrls.length, 1);
 assert.equal(cache.stats().totalBytes, 240);
+
+// 8. Rejects clip larger than maxBytes without evicting existing entries
+const oversizedRes = cache.set("/v/huge.mp4", new Blob([new Uint8Array(300)]), protectedSet);
+assert.equal(oversizedRes.stored, false);
+assert.equal(oversizedRes.blobUrl, null);
+assert.deepEqual(oversizedRes.evictedPaths, []);
+assert.equal(cache.stats().totalBytes, 240);
+
+// 9. Rejects clip when protected entries leave no evictable room within maxBytes
+const fullProtectedRes = cache.set("/v/4.mp4", new Blob([new Uint8Array(80)]), protectedSet);
+assert.equal(fullProtectedRes.stored, false);
+assert.equal(fullProtectedRes.blobUrl, null);
+assert.deepEqual(fullProtectedRes.evictedPaths, []);
+assert.equal(cache.has("/v/4.mp4"), false);
+assert.ok(cache.stats().totalBytes <= 250);
 
 cache.clear();
 assert.equal(cache.stats().count, 0);
