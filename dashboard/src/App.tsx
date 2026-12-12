@@ -88,7 +88,12 @@ export default function App() {
     projectId: string;
     conversationId: string | null;
   } | null>(null);
+  const [studioChatSyncSettledId, setStudioChatSyncSettledId] = useState<string | null>(null);
   const syncedStudioConvoIdRef = useRef<string | null>(null);
+  const conversationsRef = useRef(conversations);
+  conversationsRef.current = conversations;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
 
   const [fleetItems, setFleetItems] = useState<FleetActivityItem[]>([]);
   const [fleetLoading, setFleetLoading] = useState(false);
@@ -196,23 +201,31 @@ export default function App() {
   useEffect(() => {
     if (!activeStudioConvoId) {
       syncedStudioConvoIdRef.current = null;
+      setStudioChatSyncSettledId(null);
       return;
     }
-    const conv = conversations.find((c) => c.id === activeStudioConvoId);
-    const hasProject = conv ? projects.some((p) => p.id === conv.project_id) : false;
+    const conv = conversationsRef.current.find((c) => c.id === activeStudioConvoId);
+    const hasProject = conv ? projectsRef.current.some((p) => p.id === conv.project_id) : false;
     if (conv && hasProject) {
       syncedStudioConvoIdRef.current = activeStudioConvoId;
+      setStudioChatSyncSettledId(activeStudioConvoId);
       return;
     }
     if (syncedStudioConvoIdRef.current === activeStudioConvoId) {
       return;
     }
     syncedStudioConvoIdRef.current = activeStudioConvoId;
-    if (!conv) {
-      void loadConversations();
-    }
-    void loadProjects();
-  }, [activeStudioConvoId, conversations, projects, loadConversations, loadProjects]);
+    let alive = true;
+    void Promise.all([
+      !conv ? loadConversations() : Promise.resolve([]),
+      loadProjects(),
+    ]).finally(() => {
+      if (alive) setStudioChatSyncSettledId(activeStudioConvoId);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [activeStudioConvoId, loadConversations, loadProjects]);
 
   const loadFleet = useCallback(async () => {
     const { items, error } = await fetchFleetActivity(FLEET_ACTIVITY_PAGE_SIZE);
@@ -811,9 +824,12 @@ export default function App() {
                       ? projects.find((p) => p.id === studioConvo.project_id) ?? null
                       : null;
                     if (!studioConvo || !studioConvoProject) {
+                      const settled = studioChatSyncSettledId === activeStudioChat.conversationId;
                       return (
                         <div className="empty-inline-box" style={{ margin: "12px" }}>
-                          <span className="hint">{t("studio.chatLoadingState")}</span>
+                          <span className="hint">
+                            {settled ? t("studio.chatEmptyState") : t("studio.chatLoadingState")}
+                          </span>
                         </div>
                       );
                     }
