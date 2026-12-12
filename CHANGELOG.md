@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - 2026-12-13 (`feat/timeline-buffer`)
+
+### Added
+- **Timeline Preview Pre-Buffering & Real-Time Scrubbing**:
+  - Added `dashboard/src/lib/timelineBuffer.ts` (`computeBufferPriorityOrder`, `TimelineBlobCache`) to pre-fetch video clips as in-memory `blob:` URLs, prioritizing the active clip and its two immediate neighbors (`±1`) before background-loading remaining clips within a 128 MB LRU memory budget (protecting active + neighbor clips from eviction and revoking evicted `blob:` URLs).
+  - Updated `TimelinePreviewNodeCard` to scrub in real time during pointer drag, abort lower-priority background fetches in favor of the latest scrubbed position, reuse cached `blob:` URLs, display buffer progress (`Đệm X/Y`), and show a `Đang tải khung hình...` indicator when a frame is not yet ready.
+- **Tests**: Added priority-ordering and LRU memory-eviction tests in `scripts/canvas-timeline-tests.mts`.
+
 ## [Unreleased] - 2026-12-13 (`feat/timeline-preview-node`)
 
 ### Added

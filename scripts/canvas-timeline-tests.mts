@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import {
+  computeBufferPriorityOrder,
+  TimelineBlobCache,
+} from "../dashboard/src/lib/timelineBuffer.js";
+import {
   buildTimelineSegments,
   computeTimelineGlobalTime,
   computeTimelineNodePosition,
@@ -183,5 +187,53 @@ const reconciledNull = reconcileTimelineAfterStoryboardChange({
   nextSceneCount: 1,
 });
 assert.equal(TIMELINE_NODE_KEY in reconciledNull.nodePositions, false);
+
+// 6. Buffer priority order: current clip (0) -> 2 neighbors (1) -> remaining by distance (2)
+const paths = ["/v/0.mp4", "/v/1.mp4", "/v/2.mp4", "/v/3.mp4", "/v/4.mp4"];
+const orderFrom2 = computeBufferPriorityOrder(paths, 2);
+assert.deepEqual(
+  orderFrom2.map((x) => [x.index, x.priority]),
+  [
+    [2, 0],
+    [3, 1],
+    [1, 1],
+    [4, 2],
+    [0, 2],
+  ],
+  "prioritizes active clip, then immediate neighbors, then remaining by distance",
+);
+
+const orderFrom0 = computeBufferPriorityOrder(paths, 0);
+assert.deepEqual(
+  orderFrom0.map((x) => x.index),
+  [0, 1, 2, 3, 4],
+);
+
+// 7. Memory-bounded LRU blob cache protects active & neighbor clips on eviction
+const revokedUrls: string[] = [];
+let seq = 0;
+const cache = new TimelineBlobCache({
+  maxBytes: 250,
+  createUrl: () => `blob:mock-${++seq}`,
+  revokeUrl: (u) => revokedUrls.push(u),
+});
+
+const protectedSet = new Set(["/v/1.mp4", "/v/2.mp4", "/v/3.mp4"]);
+cache.set("/v/0.mp4", new Blob([new Uint8Array(80)]), protectedSet);
+cache.set("/v/1.mp4", new Blob([new Uint8Array(80)]), protectedSet);
+cache.set("/v/2.mp4", new Blob([new Uint8Array(80)]), protectedSet);
+// Adding /v/3.mp4 (80B) exceeds 250B -> must evict unprotected /v/0.mp4, NOT protected /v/1 or /v/2
+const setRes = cache.set("/v/3.mp4", new Blob([new Uint8Array(80)]), protectedSet);
+assert.deepEqual(setRes.evictedPaths, ["/v/0.mp4"]);
+assert.equal(cache.has("/v/0.mp4"), false);
+assert.equal(cache.has("/v/1.mp4"), true);
+assert.equal(cache.has("/v/2.mp4"), true);
+assert.equal(cache.has("/v/3.mp4"), true);
+assert.equal(revokedUrls.length, 1);
+assert.equal(cache.stats().totalBytes, 240);
+
+cache.clear();
+assert.equal(cache.stats().count, 0);
+assert.equal(revokedUrls.length, 4);
 
 console.log("canvas-timeline-tests: PASS");

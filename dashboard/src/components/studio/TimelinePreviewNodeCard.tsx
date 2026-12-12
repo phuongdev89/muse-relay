@@ -9,6 +9,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { getResourceTempLink } from "../../lib/api";
+import { computeBufferPriorityOrder, TimelineBlobCache } from "../../lib/timelineBuffer";
 import {
   buildTimelineSegments,
   computeTimelineGlobalTime,
@@ -64,6 +65,27 @@ export function TimelinePreviewNodeCard(props: {
   const [actualDurations, setActualDurations] = useState<Record<string, number>>({});
   const inFlightPathsRef = useRef<Set<string>>(new Set());
 
+  const blobCacheRef = useRef<TimelineBlobCache | null>(null);
+  if (!blobCacheRef.current) {
+    blobCacheRef.current = new TimelineBlobCache();
+  }
+  const [blobUrlByPath, setBlobUrlByPath] = useState<Record<string, string>>({});
+  const activeBufferFetchRef = useRef<{
+    filePath: string;
+    priority: 0 | 1 | 2;
+    controller: AbortController;
+  } | null>(null);
+  const [bufferTick, setBufferTick] = useState(0);
+
+  useEffect(() => {
+    const cache = blobCacheRef.current;
+    return () => {
+      activeBufferFetchRef.current?.controller.abort();
+      activeBufferFetchRef.current = null;
+      cache?.clear();
+    };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     const missingPaths = readyVideos
@@ -117,6 +139,7 @@ export function TimelinePreviewNodeCard(props: {
   const [globalTimeSec, setGlobalTimeSec] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
+  const [isFrameLoading, setIsFrameLoading] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
@@ -125,13 +148,21 @@ export function TimelinePreviewNodeCard(props: {
     localTimeSec: number;
     shouldPlay: boolean;
   } | null>(null);
+  const latestScrubTargetRef = useRef<{
+    filePath: string;
+    localTimeSec: number;
+    shouldPlay: boolean;
+  } | null>(null);
   const wasPlayingBeforeScrubRef = useRef(false);
+  const activeClipLockedSrcRef = useRef<{ filePath: string; src: string } | null>(null);
 
   useEffect(() => {
     if (segments.length === 0) {
       setGlobalTimeSec(0);
       setIsPlaying(false);
+      setIsFrameLoading(false);
       pendingSeekRef.current = null;
+      latestScrubTargetRef.current = null;
       return;
     }
     setGlobalTimeSec((prev) => Math.min(Math.max(0, prev), totalDurationSec));
@@ -143,8 +174,117 @@ export function TimelinePreviewNodeCard(props: {
   );
   const activeSegment = resolved?.segment ?? null;
   const activeSegmentIndex = resolved?.segmentIndex ?? -1;
-  const activeUrl = activeSegment ? (urlByPath[activeSegment.filePath] ?? null) : null;
+
+  // Priority-based pre-buffering: current clip (0) -> 2 neighbors (1) -> background clips (2)
+  useEffect(() => {
+    const cache = blobCacheRef.current;
+    if (!cache) return;
+
+    const segmentPaths = segments.map((s) => s.filePath);
+    const validSet = new Set(segmentPaths);
+    const pruned = cache.prune(validSet);
+    if (pruned.length > 0) {
+      setBlobUrlByPath((prev) => {
+        const next = { ...prev };
+        for (const p of pruned) delete next[p];
+        return next;
+      });
+    }
+
+    if (segmentPaths.length === 0) return;
+
+    const anchor = activeSegmentIndex >= 0 ? activeSegmentIndex : 0;
+    const priorityOrder = computeBufferPriorityOrder(segmentPaths, anchor);
+    const protectedPaths = new Set(priorityOrder.slice(0, 3).map((item) => item.filePath));
+    for (const p of protectedPaths) {
+      cache.touch(p);
+    }
+
+    const nextCandidate = priorityOrder.find(
+      (item) => Boolean(urlByPath[item.filePath]) && !cache.has(item.filePath),
+    );
+    if (!nextCandidate) return;
+
+    const currentFetch = activeBufferFetchRef.current;
+    if (currentFetch) {
+      if (currentFetch.filePath === nextCandidate.filePath) return;
+      if (nextCandidate.priority < currentFetch.priority) {
+        currentFetch.controller.abort();
+        activeBufferFetchRef.current = null;
+      } else {
+        return;
+      }
+    }
+
+    const remoteUrl = urlByPath[nextCandidate.filePath];
+    if (!remoteUrl) return;
+
+    const controller = new AbortController();
+    activeBufferFetchRef.current = {
+      filePath: nextCandidate.filePath,
+      priority: nextCandidate.priority,
+      controller,
+    };
+
+    void fetch(remoteUrl, { signal: controller.signal })
+      .then(async (resp) => {
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return resp.blob();
+      })
+      .then((blob) => {
+        if (controller.signal.aborted) return;
+        const { blobUrl, evictedPaths } = cache.set(nextCandidate.filePath, blob, protectedPaths);
+        setBlobUrlByPath((prev) => {
+          const next = { ...prev, [nextCandidate.filePath]: blobUrl };
+          for (const ev of evictedPaths) delete next[ev];
+          return next;
+        });
+      })
+      .catch(() => {
+        // Ignore aborts or transient pre-buffer errors; remote URL fallback remains usable
+      })
+      .finally(() => {
+        if (activeBufferFetchRef.current?.controller === controller) {
+          activeBufferFetchRef.current = null;
+          setBufferTick((t) => t + 1);
+        }
+      });
+  }, [activeSegmentIndex, bufferTick, segments, urlByPath]);
+
+  const activeBlobUrl = activeSegment ? (blobUrlByPath[activeSegment.filePath] ?? null) : null;
+  const activeRemoteUrl = activeSegment ? (urlByPath[activeSegment.filePath] ?? null) : null;
+
+  // Keep current active clip src stable during active playback to avoid mid-stream reload;
+  // prefer buffered blob: URL whenever switching clips or when not yet playing.
+  let activeUrl: string | null = null;
+  if (activeSegment) {
+    const locked = activeClipLockedSrcRef.current;
+    if (activeBlobUrl) {
+      if (
+        locked &&
+        locked.filePath === activeSegment.filePath &&
+        locked.src !== activeBlobUrl &&
+        isPlaying &&
+        !isScrubbing
+      ) {
+        activeUrl = locked.src;
+      } else {
+        activeUrl = activeBlobUrl;
+        activeClipLockedSrcRef.current = { filePath: activeSegment.filePath, src: activeBlobUrl };
+      }
+    } else if (activeRemoteUrl) {
+      activeUrl = activeRemoteUrl;
+      activeClipLockedSrcRef.current = { filePath: activeSegment.filePath, src: activeRemoteUrl };
+    }
+  } else {
+    activeClipLockedSrcRef.current = null;
+  }
+
   const activeErr = activeSegment ? (errByPath[activeSegment.filePath] ?? null) : null;
+  const bufferedCount = useMemo(
+    () => segments.filter((s) => Boolean(blobUrlByPath[s.filePath])).length,
+    [blobUrlByPath, segments],
+  );
 
   const seekToGlobalTime = useCallback(
     (targetGlobalSec: number, shouldPlayOverride?: boolean) => {
@@ -153,16 +293,26 @@ export function TimelinePreviewNodeCard(props: {
 
       setGlobalTimeSec(nextResolved.clampedGlobalTimeSec);
       const nextShouldPlay = shouldPlayOverride ?? isPlaying;
-      const video = videoRef.current;
+      const targetFilePath = nextResolved.segment.filePath;
+      const targetLocalSec = nextResolved.localTimeSec;
+      latestScrubTargetRef.current = {
+        filePath: targetFilePath,
+        localTimeSec: targetLocalSec,
+        shouldPlay: nextShouldPlay,
+      };
 
-      if (
-        video &&
-        activeSegment?.filePath === nextResolved.segment.filePath &&
-        video.readyState >= 1
-      ) {
+      const video = videoRef.current;
+      if (video && activeSegment?.filePath === targetFilePath && video.readyState >= 1) {
         pendingSeekRef.current = null;
-        if (Math.abs(video.currentTime - nextResolved.localTimeSec) > 0.02) {
-          video.currentTime = nextResolved.localTimeSec;
+        if (Math.abs(video.currentTime - targetLocalSec) > 0.02) {
+          if (!video.seeking) {
+            setIsFrameLoading(true);
+            video.currentTime = targetLocalSec;
+          } else {
+            setIsFrameLoading(true);
+          }
+        } else {
+          setIsFrameLoading(false);
         }
         if (nextShouldPlay) {
           void video.play().catch(() => setIsPlaying(false));
@@ -170,9 +320,10 @@ export function TimelinePreviewNodeCard(props: {
           video.pause();
         }
       } else {
+        setIsFrameLoading(true);
         pendingSeekRef.current = {
-          filePath: nextResolved.segment.filePath,
-          localTimeSec: nextResolved.localTimeSec,
+          filePath: targetFilePath,
+          localTimeSec: targetLocalSec,
           shouldPlay: nextShouldPlay,
         };
       }
@@ -186,6 +337,9 @@ export function TimelinePreviewNodeCard(props: {
       setIsPlaying(false);
       if (pendingSeekRef.current) {
         pendingSeekRef.current.shouldPlay = false;
+      }
+      if (latestScrubTargetRef.current) {
+        latestScrubTargetRef.current.shouldPlay = false;
       }
       videoRef.current?.pause();
       return;
@@ -233,21 +387,68 @@ export function TimelinePreviewNodeCard(props: {
     if (!video || !activeSegment) return;
     applyMeasuredDuration(activeSegment.filePath, video.duration);
 
-    const pending = pendingSeekRef.current;
-    if (pending && pending.filePath === activeSegment.filePath) {
+    const latest = latestScrubTargetRef.current;
+    const pending =
+      latest && latest.filePath === activeSegment.filePath
+        ? latest
+        : pendingSeekRef.current?.filePath === activeSegment.filePath
+          ? pendingSeekRef.current
+          : null;
+
+    if (pending) {
       const clampedLocal = Math.min(
         Math.max(0, pending.localTimeSec),
         Number.isFinite(video.duration) && video.duration > 0 ? video.duration : pending.localTimeSec,
       );
-      video.currentTime = clampedLocal;
+      if (Math.abs(video.currentTime - clampedLocal) > 0.02) {
+        setIsFrameLoading(true);
+        video.currentTime = clampedLocal;
+      } else {
+        setIsFrameLoading(false);
+      }
       pendingSeekRef.current = null;
       if (pending.shouldPlay) {
         void video.play().catch(() => setIsPlaying(false));
       }
-    } else if (isPlaying) {
-      void video.play().catch(() => setIsPlaying(false));
+    } else {
+      setIsFrameLoading(false);
+      if (isPlaying) {
+        void video.play().catch(() => setIsPlaying(false));
+      }
     }
   }, [activeSegment, applyMeasuredDuration, isPlaying]);
+
+  const handleActiveVideoSeeked = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || !activeSegment) {
+      setIsFrameLoading(false);
+      return;
+    }
+    const latest = latestScrubTargetRef.current;
+    if (
+      latest &&
+      latest.filePath === activeSegment.filePath &&
+      Math.abs(video.currentTime - latest.localTimeSec) > 0.04 &&
+      video.readyState >= 1
+    ) {
+      const clamped = Math.min(
+        Math.max(0, latest.localTimeSec),
+        Number.isFinite(video.duration) && video.duration > 0 ? video.duration : latest.localTimeSec,
+      );
+      if (Math.abs(video.currentTime - clamped) > 0.03) {
+        video.currentTime = clamped;
+        return;
+      }
+    }
+    setIsFrameLoading(false);
+  }, [activeSegment]);
+
+  const handleActiveVideoCanPlay = useCallback(() => {
+    const video = videoRef.current;
+    if (video && !video.seeking) {
+      setIsFrameLoading(false);
+    }
+  }, []);
 
   const handleActiveVideoTimeUpdate = useCallback(() => {
     const video = videoRef.current;
@@ -271,6 +472,8 @@ export function TimelinePreviewNodeCard(props: {
       seekToGlobalTime(nextSeg.startSec, true);
     } else {
       setIsPlaying(false);
+      setIsFrameLoading(false);
+      latestScrubTargetRef.current = null;
       setGlobalTimeSec(totalDurationSec);
     }
   }, [activeSegmentIndex, seekToGlobalTime, segments, totalDurationSec]);
@@ -326,6 +529,8 @@ export function TimelinePreviewNodeCard(props: {
       if (shouldResume) {
         setIsPlaying(true);
         seekToGlobalTime(finalTime, true);
+      } else {
+        seekToGlobalTime(finalTime, false);
       }
     },
     [computeTimeFromPointer, isScrubbing, seekToGlobalTime, totalDurationSec],
@@ -437,6 +642,8 @@ export function TimelinePreviewNodeCard(props: {
                   preload="auto"
                   className="cf-timeline-video"
                   onLoadedMetadata={handleActiveVideoLoadedMetadata}
+                  onCanPlay={handleActiveVideoCanPlay}
+                  onSeeked={handleActiveVideoSeeked}
                   onTimeUpdate={handleActiveVideoTimeUpdate}
                   onEnded={handleActiveVideoEnded}
                 />
@@ -449,6 +656,11 @@ export function TimelinePreviewNodeCard(props: {
                   <span className="cf-timeline-clip-tag">
                     #{activeSegment.orderNumber} {activeSegment.nodeName}
                   </span>
+                  {(isFrameLoading || !activeUrl) && !activeErr && (
+                    <span className="cf-timeline-loading-badge" role="status">
+                      Đang tải khung hình...
+                    </span>
+                  )}
                 </div>
               )}
             </div>
@@ -466,6 +678,13 @@ export function TimelinePreviewNodeCard(props: {
 
               <span className="cf-timeline-timecode">
                 {formatTimelineTimecode(globalTimeSec)} / {formatTimelineTimecode(totalDurationSec)}
+              </span>
+
+              <span
+                className={`cf-timeline-buffer-pill${bufferedCount === segments.length ? " ready" : ""}`}
+                title="Số clip đã tải trước vào bộ nhớ để tua mượt"
+              >
+                Đệm {bufferedCount}/{segments.length}
               </span>
 
               <span className="cf-timeline-clip-count">
@@ -492,12 +711,13 @@ export function TimelinePreviewNodeCard(props: {
                 {segments.map((seg, idx) => {
                   const widthPct = totalDurationSec > 0 ? (seg.durationSec / totalDurationSec) * 100 : 0;
                   const isActive = idx === activeSegmentIndex;
+                  const isBuffered = Boolean(blobUrlByPath[seg.filePath]);
                   return (
                     <div
                       key={seg.sceneIndex}
-                      className={`cf-timeline-seg${isActive ? " active" : ""}${idx % 2 === 1 ? " alt" : ""}`}
+                      className={`cf-timeline-seg${isActive ? " active" : ""}${idx % 2 === 1 ? " alt" : ""}${isBuffered ? " buffered" : ""}`}
                       style={{ width: `${widthPct}%` }}
-                      title={`#${seg.orderNumber} ${seg.nodeName} (${seg.durationSec.toFixed(1)}s)`}
+                      title={`#${seg.orderNumber} ${seg.nodeName} (${seg.durationSec.toFixed(1)}s)${isBuffered ? " · Đã đệm" : ""}`}
                     >
                       <span className="cf-timeline-seg-label">
                         {seg.orderNumber}.{seg.shortLabel}
@@ -523,7 +743,7 @@ export function TimelinePreviewNodeCard(props: {
             {/* Preload metadata of non-active ready clips for accurate segment boundaries */}
             <div style={{ display: "none" }} aria-hidden="true">
               {readyVideos.map((item) => {
-                const url = urlByPath[item.filePath];
+                const url = blobUrlByPath[item.filePath] ?? urlByPath[item.filePath];
                 if (!url || item.filePath === activeSegment?.filePath) return null;
                 if (actualDurations[item.filePath] !== undefined) return null;
                 return (
