@@ -124,7 +124,9 @@ export function InspectorPanel(props: {
 
   const title =
     active?.kind === "studio"
-      ? t("insp.titleStudio")
+      ? props.studioChatNode
+        ? t("insp.titleConv")
+        : t("insp.titleStudio")
       : active?.kind === "agents"
         ? t("insp.titleAgents")
         : conversation

@@ -422,8 +422,10 @@ export function StudioView(props: {
   ) : null;
 
   useEffect(() => {
-    onManagerConversationId?.(activeProject?.manager?.conversation_id ?? null);
-  }, [activeProject?.manager?.conversation_id, onManagerConversationId]);
+    onManagerConversationId?.(
+      canRenderActiveCanvas ? (activeProject?.manager?.conversation_id ?? null) : null,
+    );
+  }, [canRenderActiveCanvas, activeProject?.manager?.conversation_id, onManagerConversationId]);
 
   if (
     !canRenderActiveCanvas &&

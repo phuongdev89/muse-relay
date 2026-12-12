@@ -769,13 +769,26 @@ export default function App() {
             onCloseMobile={() => setMobileInspectorOpen(false)}
             active={active}
             studioChatNode={
-              active?.kind === "studio" && activeStudioConvoId
+              active?.kind === "studio" && active.projectId
                 ? (() => {
+                    if (!activeStudioConvoId) {
+                      return (
+                        <div className="empty-inline-box" style={{ margin: "12px" }}>
+                          <span className="hint">{t("studio.chatEmptyState")}</span>
+                        </div>
+                      );
+                    }
                     const studioConvo = conversations.find((c) => c.id === activeStudioConvoId);
                     const studioConvoProject = studioConvo
                       ? projects.find((p) => p.id === studioConvo.project_id) ?? null
                       : null;
-                    if (!studioConvo || !studioConvoProject) return undefined;
+                    if (!studioConvo || !studioConvoProject) {
+                      return (
+                        <div className="empty-inline-box" style={{ margin: "12px" }}>
+                          <span className="hint">{t("studio.chatLoadingState")}</span>
+                        </div>
+                      );
+                    }
                     return (
                       <ConversationRoom
                         key={studioConvo.id}
