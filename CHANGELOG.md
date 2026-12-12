@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - 2026-12-12 (`feat/canvas-calendar`)
+
+### Added
+- **Calendar Transfer Integration (`Chuyển qua Calendar`)**:
+  - Added server proxy endpoints `GET /api/calendar/tasks` and `POST /api/calendar/tasks/:taskId/upload` in `server/src/calendar.ts` (configurable via `CALENDAR_API_URL` / `CALENDAR_API_TOKEN`, default `http://192.168.10.132:59592`), enforcing 256 MB/file limit, sending one multipart file per request with `category=clips`, preserving target on HTTP `409`, and forwarding HTTP error status + response body.
+  - Enabled **Chuyển qua Calendar** on `ReleaseNodeCard` in both `CinemaFlowCanvas` and `CinemaFlowLlmCanvas` with `CalendarTransferModal`: auto-matches project name against Calendar tasks (single match shows name + `TASK_ID` confirmation; zero/multiple matches open Select2-style searchable task selector), uploads finalized connected videos only after explicit confirmation, and displays `TASK_ID` + per-file results.
+- **Tests**: Added `server/tests/calendar-release.test.mts` and `scripts/calendar-transfer-tests.mts`.
+
 ## [Unreleased] - 2026-12-12 (`feat/canvas-release`)
 
 ### Added

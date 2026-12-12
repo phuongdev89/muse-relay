@@ -15,6 +15,7 @@ import {
   getUnapprovedImageNodeKey,
   getPreviousFrameNodePreview,
 } from "../studio/canvasPreview";
+import { CalendarTransferModal } from "../studio/CalendarTransferModal";
 import { downloadGatewayFile, ResourceThumbImage, ResourceVideoPlayer } from "../studio/canvasMedia";
 import { downloadReleaseZipArchive, ReleaseNodeCard } from "../studio/ReleaseNodeCard";
 import { CinemaFlowPreviewModal } from "../studio/CinemaFlowPreviewModal";
@@ -64,6 +65,7 @@ import {
   isReleaseNodeKey,
   reconcileReleaseAfterStoryboardChange,
   RELEASE_NODE_KEY,
+  resolveReleaseZipEntries,
 } from "../../lib/releaseZip";
 import {
   dedupeMediaRefs,
@@ -1526,6 +1528,7 @@ export function CinemaFlowCanvas(props: {
   const releaseNodeRef = useRef<CinemaFlowReleaseState | null>(releaseNode);
   releaseNodeRef.current = releaseNode;
   const [isDownloadingReleaseZip, setIsDownloadingReleaseZip] = useState(false);
+  const [showCalendarModal, setShowCalendarModal] = useState(false);
 
   const [isPlanning, setIsPlanning] = useState(false);
   const [planningProgress, setPlanningProgress] = useState<{ chars: number; phase?: string } | null>(
@@ -6370,6 +6373,7 @@ export function CinemaFlowCanvas(props: {
               onInputPortClick={(e) => handleInputPortClick(e, RELEASE_NODE_KEY)}
               onConnectAllVideos={handleConnectAllVideosToRelease}
               onDownloadZip={() => void handleDownloadReleaseZip()}
+              onTransferToCalendar={() => setShowCalendarModal(true)}
               onDelete={handleDeleteReleaseNode}
             />
           )}
@@ -8083,6 +8087,12 @@ export function CinemaFlowCanvas(props: {
           <p className="insp-lead">{t("insp.studioStep3Body")}</p>
         </div>
       </Modal>
+      <CalendarTransferModal
+        open={showCalendarModal}
+        projectName={project.name}
+        entries={resolveReleaseZipEntries(scenes, videoEdges)}
+        onClose={() => setShowCalendarModal(false)}
+      />
     </div>
   );
 }

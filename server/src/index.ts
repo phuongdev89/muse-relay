@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { mountAgents } from "./agents.js";
+import { mountCalendarRoutes } from "./calendar.js";
 import { mountImageJobs, startImageJobs, stopImageJobs } from "./imageJobs.js";
 import { mountApiKeys } from "./apikeys.js";
 import {
@@ -128,6 +129,7 @@ registerOfficeRoutes(app);
 mountCinemaManagers(app);
 mountAgents(app);
 mountPatches(app);
+mountCalendarRoutes(app);
 mountOwnerApi(app);
 mountImageJobs(app);
 mountProductionVerbose(app);

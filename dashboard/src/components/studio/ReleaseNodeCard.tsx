@@ -70,6 +70,7 @@ export function ReleaseNodeCard(props: {
   onInputPortClick: (e: ReactMouseEvent<HTMLButtonElement>) => void;
   onConnectAllVideos: () => void;
   onDownloadZip: () => void;
+  onTransferToCalendar: () => void;
   onDelete: () => void;
 }) {
   const {
@@ -84,6 +85,7 @@ export function ReleaseNodeCard(props: {
     onInputPortClick,
     onConnectAllVideos,
     onDownloadZip,
+    onTransferToCalendar,
     onDelete,
   } = props;
 
@@ -199,15 +201,19 @@ export function ReleaseNodeCard(props: {
           <button
             type="button"
             className="btn-ghost btn-sm cf-full-btn"
-            disabled={true}
-            aria-disabled="true"
-            title="Đang chờ CLI/API cho đích 03_visuals"
+            disabled={isDownloadingZip || readyCount === 0}
+            onClick={onTransferToCalendar}
+            title={
+              readyCount === 0
+                ? "Cần ít nhất 1 node video đã chốt nối vào Release"
+                : `Chuyển ${readyCount} video đã chốt sang Calendar (03_visuals)`
+            }
           >
             <FolderIcon size={13} />
             <span>Chuyển qua Calendar</span>
           </button>
           <div className="cf-release-calendar-note">
-            Tạm vô hiệu hóa · Đang chờ CLI/API cho đích <code>03_visuals</code>
+            Đẩy từng video đã chốt vào <code>03_visuals</code> (<code>category=clips</code>)
           </div>
         </div>
       </div>

@@ -48,6 +48,7 @@ import type {
 } from "../types";
 import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./resources";
 import { ownerState, type OwnerState } from "./format";
+import type { CalendarTask } from "./calendarTransfer";
 import { tNow } from "./i18n";
 
 // ---- crypto helpers (wizard + token rotation) -----------------------------
@@ -4207,6 +4208,103 @@ export async function deleteKocImage(kocId: string, imageId: string): Promise<st
   return error;
 }
 
+export async function fetchCalendarTasks(): Promise<{
+  tasks: CalendarTask[];
+  error: string | null;
+}> {
+  try {
+    const response = await fetch("/api/calendar/tasks", {
+      method: "GET",
+      headers: buildAuthHeaders(),
+    });
+    const text = await response.text();
+    let payload: Record<string, unknown> | null = null;
+    try {
+      payload = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+    } catch {
+      payload = null;
+    }
+    if (!response.ok) {
+      const detail =
+        typeof payload?.detail === "string"
+          ? payload.detail
+          : typeof payload?.error === "string"
+            ? payload.error
+            : text || response.statusText;
+      return { tasks: [], error: `HTTP ${response.status}: ${detail}` };
+    }
+    const rawTasks = Array.isArray(payload?.tasks) ? payload.tasks : [];
+    const tasks: CalendarTask[] = rawTasks
+      .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === "object"))
+      .map((t) => ({
+        id: typeof t.id === "string" ? t.id : "",
+        title: typeof t.title === "string" ? t.title : "",
+        date: typeof t.date === "string" ? t.date : "",
+        scheduled_date: typeof t.scheduled_date === "string" ? t.scheduled_date : "",
+        status: typeof t.status === "string" ? t.status : "",
+        koc: typeof t.koc === "string" ? t.koc : "",
+      }))
+      .filter((t) => t.id.length > 0);
+    return { tasks, error: null };
+  } catch (err) {
+    return { tasks: [], error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export interface CalendarClipUploadResult {
+  ok: boolean;
+  keptExisting: boolean;
+  httpStatus: number;
+  taskId: string;
+  filename: string;
+  detail: string;
+}
+
+export async function uploadCalendarClip(
+  taskId: string,
+  params: { file_path: string; filename: string },
+): Promise<CalendarClipUploadResult> {
+  try {
+    const response = await fetch(`/api/calendar/tasks/${encodeURIComponent(taskId)}/upload`, {
+      method: "POST",
+      headers: buildAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(params),
+    });
+    const text = await response.text();
+    let payload: Record<string, unknown> | null = null;
+    try {
+      payload = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+    } catch {
+      payload = null;
+    }
+    const httpStatus =
+      typeof payload?.httpStatus === "number" ? payload.httpStatus : response.status;
+    const detail =
+      typeof payload?.detail === "string"
+        ? payload.detail
+        : typeof payload?.error === "string"
+          ? payload.error
+          : text || response.statusText;
+    const keptExisting = httpStatus === 409 || payload?.keptExisting === true;
+    return {
+      ok: response.ok && payload?.ok !== false,
+      keptExisting,
+      httpStatus,
+      taskId,
+      filename: typeof payload?.filename === "string" ? payload.filename : params.filename,
+      detail,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      keptExisting: false,
+      httpStatus: 0,
+      taskId,
+      filename: params.filename,
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
 export async function materializeKocRefs(
   kocId: string,
   imageIds: string[],
