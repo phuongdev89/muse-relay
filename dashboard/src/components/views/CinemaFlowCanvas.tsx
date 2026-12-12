@@ -1894,6 +1894,7 @@ export function CinemaFlowCanvas(props: {
   const [connecting, setConnecting] = useState<{
     fromKey: string;
     kind: "frame" | "video";
+    outSide: "right" | "bottom";
     startX: number;
     startY: number;
     curX: number;
@@ -1902,6 +1903,7 @@ export function CinemaFlowCanvas(props: {
     startClientY: number;
   } | null>(null);
   const [pendingConnectFrom, setPendingConnectFrom] = useState<string | null>(null);
+  const [pendingConnectOutSide, setPendingConnectOutSide] = useState<"right" | "bottom">("right");
   const [hoveredInPort, setHoveredInPort] = useState<string | null>(null);
 
   // Modals & file inputs
@@ -5375,8 +5377,30 @@ export function CinemaFlowCanvas(props: {
   );
 
   const getPortWorldPos = useCallback(
-    (nodeKey: string, side: "in" | "out"): CinemaFlowNodePosition => {
+    (nodeKey: string, side: "in" | "out", targetKey?: string): CinemaFlowNodePosition => {
       const pos = getNodePos(nodeKey);
+      if (
+        side === "out" &&
+        isVideoNodeKey(nodeKey) &&
+        (isTimelineNodeKey(targetKey) || isReleaseNodeKey(targetKey))
+      ) {
+        return {
+          x: pos.x + Math.round(CARD_WIDTH / 2),
+          y: pos.y + VIDEO_HEIGHT,
+        };
+      }
+      if (side === "in" && isTimelineNodeKey(nodeKey)) {
+        return {
+          x: pos.x + Math.round(TIMELINE_CARD_WIDTH / 2),
+          y: pos.y,
+        };
+      }
+      if (side === "in" && isReleaseNodeKey(nodeKey)) {
+        return {
+          x: pos.x + Math.round(CARD_WIDTH / 2),
+          y: pos.y,
+        };
+      }
       return {
         x: pos.x + (side === "out" ? CARD_WIDTH : 0),
         y: pos.y + (side === "out" ? PORT_OUT_Y_OFFSET : PORT_IN_Y_OFFSET),
@@ -5385,21 +5409,28 @@ export function CinemaFlowCanvas(props: {
     [getNodePos],
   );
 
-  const tryAddEdge = useCallback((fromKey: string, toKey: string) => {
-    if (fromKey === toKey) {
-      toast(tNow("cf.edgeIncompatible"));
-      return;
-    }
-    const assetToFrame = isAssetNodeKey(fromKey) && isFrameNodeKey(toKey);
-    const assetToVideo = isAssetNodeKey(fromKey) && isVideoNodeKey(toKey);
-    const videoToRelease = isVideoNodeKey(fromKey) && isReleaseNodeKey(toKey);
-    const videoToTimeline = isVideoNodeKey(fromKey) && isTimelineNodeKey(toKey);
-    const bothFrame = (isFrameNodeKey(fromKey) && isFrameNodeKey(toKey)) || assetToFrame;
-    const bothVideo =
-      (isVideoNodeKey(fromKey) && isVideoNodeKey(toKey)) ||
-      assetToVideo ||
-      videoToRelease ||
-      videoToTimeline;
+  const tryAddEdge = useCallback(
+    (fromKey: string, toKey: string, outSide?: "right" | "bottom") => {
+      if (fromKey === toKey) {
+        toast(tNow("cf.edgeIncompatible"));
+        return;
+      }
+      const assetToFrame = isAssetNodeKey(fromKey) && isFrameNodeKey(toKey);
+      const assetToVideo = isAssetNodeKey(fromKey) && isVideoNodeKey(toKey);
+      const videoToRelease = isVideoNodeKey(fromKey) && isReleaseNodeKey(toKey);
+      const videoToTimeline = isVideoNodeKey(fromKey) && isTimelineNodeKey(toKey);
+      const isDeliveryTarget = videoToRelease || videoToTimeline;
+      if (outSide === "right" && isDeliveryTarget) {
+        toast(tNow("cf.edgeIncompatible"));
+        return;
+      }
+      if (outSide === "bottom" && !isDeliveryTarget) {
+        toast(tNow("cf.edgeIncompatible"));
+        return;
+      }
+      const bothFrame = (isFrameNodeKey(fromKey) && isFrameNodeKey(toKey)) || assetToFrame;
+      const bothVideo =
+        (isVideoNodeKey(fromKey) && isVideoNodeKey(toKey)) || assetToVideo || isDeliveryTarget;
     if (!bothFrame && !bothVideo) {
       toast(tNow("cf.edgeIncompatible"));
       return;
@@ -5445,13 +5476,22 @@ export function CinemaFlowCanvas(props: {
     }
   }, []);
 
-  const handleOutputPortMouseDown = (e: ReactMouseEvent<HTMLButtonElement>, nodeKey: string) => {
+  const handleOutputPortMouseDown = (
+    e: ReactMouseEvent<HTMLButtonElement>,
+    nodeKey: string,
+    outSide: "right" | "bottom" = "right",
+  ) => {
     e.stopPropagation();
     e.preventDefault();
-    const startPos = getPortWorldPos(nodeKey, "out");
+    const startPos = getPortWorldPos(
+      nodeKey,
+      "out",
+      outSide === "bottom" ? TIMELINE_NODE_KEY : undefined,
+    );
     setConnecting({
       fromKey: nodeKey,
       kind: isVideoNodeKey(nodeKey) ? "video" : "frame",
+      outSide,
       startX: startPos.x,
       startY: startPos.y,
       curX: startPos.x,
@@ -5464,7 +5504,7 @@ export function CinemaFlowCanvas(props: {
   const handleInputPortClick = (e: ReactMouseEvent<HTMLButtonElement>, nodeKey: string) => {
     e.stopPropagation();
     if (!pendingConnectFrom) return;
-    tryAddEdge(pendingConnectFrom, nodeKey);
+    tryAddEdge(pendingConnectFrom, nodeKey, pendingConnectOutSide);
     setPendingConnectFrom(null);
   };
 
@@ -5594,9 +5634,11 @@ export function CinemaFlowCanvas(props: {
       const isCompatible =
         candidateTo !== null &&
         candidateTo !== connecting.fromKey &&
-        (connecting.kind === "video"
-          ? isVideoNodeKey(candidateTo) || isReleaseNodeKey(candidateTo) || isTimelineNodeKey(candidateTo)
-          : isFrameNodeKey(candidateTo));
+        (connecting.outSide === "bottom"
+          ? isReleaseNodeKey(candidateTo) || isTimelineNodeKey(candidateTo)
+          : connecting.kind === "video"
+            ? isVideoNodeKey(candidateTo)
+            : isFrameNodeKey(candidateTo));
       setHoveredInPort(isCompatible ? candidateTo : null);
       return;
     }
@@ -5634,14 +5676,17 @@ export function CinemaFlowCanvas(props: {
         toKey = (direct ?? atPoint)?.getAttribute("data-port-in") ?? null;
       }
       if (toKey) {
-        tryAddEdge(connecting.fromKey, toKey);
+        tryAddEdge(connecting.fromKey, toKey, connecting.outSide);
         setPendingConnectFrom(null);
       } else if (
         e &&
         Math.hypot(e.clientX - connecting.startClientX, e.clientY - connecting.startClientY) < 6
       ) {
+        setPendingConnectOutSide(connecting.outSide);
         setPendingConnectFrom((prev) =>
-          prev === connecting.fromKey ? null : connecting.fromKey,
+          prev === connecting.fromKey && pendingConnectOutSide === connecting.outSide
+            ? null
+            : connecting.fromKey,
         );
       } else {
         setPendingConnectFrom(null);
@@ -5681,13 +5726,20 @@ export function CinemaFlowCanvas(props: {
     y1: number,
     x2: number,
     y2: number,
+    vertical = false,
   ): { d: string; midX: number; midY: number } => {
     let cx1: number;
     let cy1: number;
     let cx2: number;
     let cy2: number;
 
-    if (Math.abs(x2 - x1) < 120 && Math.abs(y2 - y1) > 120) {
+    if (vertical) {
+      const dy = Math.max(48, Math.abs(y2 - y1) * 0.45);
+      cx1 = x1;
+      cy1 = y1 + dy;
+      cx2 = x2;
+      cy2 = y2 - dy;
+    } else if (Math.abs(x2 - x1) < 120 && Math.abs(y2 - y1) > 120) {
       cx1 = x1 + 68;
       cy1 = y1 + (y2 - y1) * 0.25;
       cx2 = x2 - 68;
@@ -5839,16 +5891,19 @@ export function CinemaFlowCanvas(props: {
           return Boolean(tNode && scenes[tNode.index]);
         })
         .map((edge) => {
-          const p1 = getPortWorldPos(edge.from, "out");
+          const isTimeline = isTimelineNodeKey(edge.to);
+          const isRelease = isReleaseNodeKey(edge.to);
+          const isDelivery = isTimeline || isRelease;
+          const p1 = getPortWorldPos(edge.from, "out", edge.to);
           const p2 = getPortWorldPos(edge.to, "in");
-          const geom = computeBezierWithMidpoint(p1.x, p1.y, p2.x, p2.y);
+          const geom = computeBezierWithMidpoint(p1.x, p1.y, p2.x, p2.y, isDelivery);
           return {
             edge,
             ...geom,
             p1,
             p2,
-            color: "#a855f7",
-            arrowId: "purple",
+            color: isTimeline ? "#38bdf8" : isRelease ? "#34d399" : "#a855f7",
+            arrowId: isTimeline ? "sky" : isRelease ? "emerald" : "purple",
             fromLabel: formatNodeLabel(edge.from, scenes, isIngredients),
             toLabel: formatNodeLabel(edge.to, scenes, isIngredients),
           };
@@ -6119,6 +6174,8 @@ export function CinemaFlowCanvas(props: {
                 { id: "accent", color: "var(--color-accent)" },
                 { id: "busy", color: "var(--color-busy)" },
                 { id: "purple", color: "#a855f7" },
+                { id: "sky", color: "#38bdf8" },
+                { id: "emerald", color: "#34d399" },
                 { id: "ok", color: "var(--color-ok)" },
                 { id: "pink", color: "#ec4899" },
                 { id: "muted", color: "var(--color-ink-3)" },
@@ -6425,16 +6482,25 @@ export function CinemaFlowCanvas(props: {
                     connecting.startY,
                     connecting.curX,
                     connecting.curY,
+                    connecting.outSide === "bottom",
                   ).d
                 }
                 className="cf-flow-edge"
                 fill="none"
-                stroke={connecting.kind === "video" ? "#a855f7" : "var(--color-ok)"}
+                stroke={
+                  connecting.outSide === "bottom"
+                    ? "#38bdf8"
+                    : connecting.kind === "video"
+                      ? "#a855f7"
+                      : "var(--color-ok)"
+                }
                 strokeWidth={2.8}
                 markerEnd={
-                  connecting.kind === "video"
-                    ? "url(#cf-arrow-purple)"
-                    : "url(#cf-arrow-ok)"
+                  connecting.outSide === "bottom"
+                    ? "url(#cf-arrow-sky)"
+                    : connecting.kind === "video"
+                      ? "url(#cf-arrow-purple)"
+                      : "url(#cf-arrow-ok)"
                 }
               />
             )}
@@ -6485,8 +6551,10 @@ export function CinemaFlowCanvas(props: {
               scenes={scenes}
               videoEdges={videoEdges}
               isPortCompatible={Boolean(
-                (connecting && connecting.kind === "video" && !isReleaseNodeKey(connecting.fromKey)) ||
-                  (pendingConnectFrom && isVideoNodeKey(pendingConnectFrom)),
+                (connecting && connecting.outSide === "bottom") ||
+                  (pendingConnectFrom &&
+                    isVideoNodeKey(pendingConnectFrom) &&
+                    pendingConnectOutSide === "bottom"),
               )}
               isPortHovered={hoveredInPort === RELEASE_NODE_KEY}
               isDownloadingZip={isDownloadingReleaseZip}
@@ -6506,11 +6574,10 @@ export function CinemaFlowCanvas(props: {
               scenes={scenes}
               videoEdges={videoEdges}
               isPortCompatible={Boolean(
-                (connecting &&
-                  connecting.kind === "video" &&
-                  !isReleaseNodeKey(connecting.fromKey) &&
-                  !isTimelineNodeKey(connecting.fromKey)) ||
-                  (pendingConnectFrom && isVideoNodeKey(pendingConnectFrom)),
+                (connecting && connecting.outSide === "bottom") ||
+                  (pendingConnectFrom &&
+                    isVideoNodeKey(pendingConnectFrom) &&
+                    pendingConnectOutSide === "bottom"),
               )}
               isPortHovered={hoveredInPort === TIMELINE_NODE_KEY}
               onInputPortClick={(e) => handleInputPortClick(e, TIMELINE_NODE_KEY)}
@@ -7133,17 +7200,23 @@ export function CinemaFlowCanvas(props: {
 
             const renderNodePorts = (nodeKey: string, portKind: "frame" | "video") => {
               const isOutActive =
-                connecting?.fromKey === nodeKey || pendingConnectFrom === nodeKey;
+                (connecting?.fromKey === nodeKey && connecting.outSide === "right") ||
+                (pendingConnectFrom === nodeKey && pendingConnectOutSide === "right");
+              const isBottomOutActive =
+                (connecting?.fromKey === nodeKey && connecting.outSide === "bottom") ||
+                (pendingConnectFrom === nodeKey && pendingConnectOutSide === "bottom");
               const isInCompatible =
                 (connecting &&
                   connecting.kind === portKind &&
+                  connecting.outSide !== "bottom" &&
                   connecting.fromKey !== nodeKey) ||
                 (pendingConnectFrom !== null &&
                   pendingConnectFrom !== nodeKey &&
                   (isAssetNodeKey(pendingConnectFrom) ||
-                    (portKind === "video"
-                      ? isVideoNodeKey(pendingConnectFrom)
-                      : isFrameNodeKey(pendingConnectFrom))));
+                    (pendingConnectOutSide !== "bottom" &&
+                      (portKind === "video"
+                        ? isVideoNodeKey(pendingConnectFrom)
+                        : isFrameNodeKey(pendingConnectFrom)))));
               const isInHovered = hoveredInPort === nodeKey;
               return (
                 <>
@@ -7162,10 +7235,29 @@ export function CinemaFlowCanvas(props: {
                     className={`cf-port cf-port-out cf-port-${portKind}${isOutActive ? " active" : ""}`}
                     style={{ top: PORT_OUT_Y_OFFSET }}
                     data-port-out={nodeKey}
-                    onMouseDown={(e) => handleOutputPortMouseDown(e, nodeKey)}
-                    title={t("cf.portOutTitle")}
-                    aria-label={t("cf.portOutTitle")}
+                    onMouseDown={(e) => handleOutputPortMouseDown(e, nodeKey, "right")}
+                    title={
+                      portKind === "video"
+                        ? "Nối tham chiếu sang node Video khác"
+                        : t("cf.portOutTitle")
+                    }
+                    aria-label={
+                      portKind === "video"
+                        ? "Cổng ra tham chiếu node Video"
+                        : t("cf.portOutTitle")
+                    }
                   />
+                  {portKind === "video" && (
+                    <button
+                      type="button"
+                      className={`cf-port cf-port-out-bottom cf-port-timeline${isBottomOutActive ? " active" : ""}`}
+                      data-port-out={nodeKey}
+                      data-port-out-side="bottom"
+                      onMouseDown={(e) => handleOutputPortMouseDown(e, nodeKey, "bottom")}
+                      title="Nối video tới Preview Timeline hoặc Release"
+                      aria-label="Cổng dưới node Video nối Timeline hoặc Release"
+                    />
+                  )}
                 </>
               );
             };

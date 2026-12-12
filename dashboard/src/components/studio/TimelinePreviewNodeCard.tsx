@@ -24,7 +24,7 @@ import { LinkIcon, PauseIcon, PlayIcon, TrashIcon, VideoIcon } from "../common/I
 export function TimelinePreviewNodeCard(props: {
   position: CinemaFlowNodePosition;
   width: number;
-  portInYOffset: number;
+  portInYOffset?: number;
   scenes: Pick<CinemaFlowSceneState, "plan" | "video">[];
   videoEdges: CinemaFlowEdge[];
   isPortCompatible: boolean;
@@ -36,7 +36,6 @@ export function TimelinePreviewNodeCard(props: {
   const {
     position,
     width,
-    portInYOffset,
     scenes,
     videoEdges,
     isPortCompatible,
@@ -598,15 +597,14 @@ export function TimelinePreviewNodeCard(props: {
     >
       <button
         type="button"
-        className={`cf-port cf-port-in cf-port-video${isPortCompatible ? " compatible" : ""}${isPortHovered ? " hovered" : ""}`}
-        style={{ top: portInYOffset }}
+        className={`cf-port cf-port-in-top cf-port-timeline${isPortCompatible ? " compatible" : ""}${isPortHovered ? " hovered" : ""}`}
         data-port-in={TIMELINE_NODE_KEY}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.stopPropagation();
           onInputPortClick(e);
         }}
-        title="Nhận kết nối từ các node Video"
+        title="Nhận kết nối từ cổng dưới các node Video"
         aria-label="Cổng vào node Preview Timeline"
       />
 

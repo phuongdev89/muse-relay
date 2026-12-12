@@ -350,8 +350,28 @@
   transform: translateY(-50%);
 }
 
+.cf-port-in-top {
+  top: -9px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.cf-port-out-bottom {
+  bottom: -9px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
 .cf-port-video {
   border-color: #a855f7;
+}
+
+.cf-port-timeline {
+  border-color: #38bdf8;
+}
+
+.cf-port-release {
+  border-color: #34d399;
 }
 
 .cf-port-asset {
@@ -365,10 +385,31 @@
   background: var(--color-ok);
 }
 
+.cf-port-in-top:hover,
+.cf-port-in-top.active,
+.cf-port-in-top.hovered,
+.cf-port-out-bottom:hover,
+.cf-port-out-bottom.active,
+.cf-port-out-bottom.hovered {
+  transform: translateX(-50%) scale(1.28);
+}
+
 .cf-port-video:hover,
 .cf-port-video.active,
 .cf-port-video.hovered {
   background: #a855f7;
+}
+
+.cf-port-timeline:hover,
+.cf-port-timeline.active,
+.cf-port-timeline.hovered {
+  background: #38bdf8;
+}
+
+.cf-port-release:hover,
+.cf-port-release.active,
+.cf-port-release.hovered {
+  background: #34d399;
 }
 
 .cf-port.compatible {
@@ -376,8 +417,21 @@
   transform: translateY(-50%) scale(1.18);
 }
 
+.cf-port-in-top.compatible,
+.cf-port-out-bottom.compatible {
+  transform: translateX(-50%) scale(1.18);
+}
+
 .cf-port-video.compatible {
   box-shadow: 0 0 0 4px rgba(168, 85, 247, 0.3);
+}
+
+.cf-port-timeline.compatible {
+  box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.32);
+}
+
+.cf-port-release.compatible {
+  box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.32);
 }
 
 .cf-edge-del-btn {

@@ -61,7 +61,7 @@ export async function downloadReleaseZipArchive(params: {
 export function ReleaseNodeCard(props: {
   position: CinemaFlowNodePosition;
   width: number;
-  portInYOffset: number;
+  portInYOffset?: number;
   scenes: Pick<CinemaFlowSceneState, "plan" | "video">[];
   videoEdges: CinemaFlowEdge[];
   isPortCompatible: boolean;
@@ -76,7 +76,6 @@ export function ReleaseNodeCard(props: {
   const {
     position,
     width,
-    portInYOffset,
     scenes,
     videoEdges,
     isPortCompatible,
@@ -106,15 +105,14 @@ export function ReleaseNodeCard(props: {
     >
       <button
         type="button"
-        className={`cf-port cf-port-in cf-port-video${isPortCompatible ? " compatible" : ""}${isPortHovered ? " hovered" : ""}`}
-        style={{ top: portInYOffset }}
+        className={`cf-port cf-port-in-top cf-port-release${isPortCompatible ? " compatible" : ""}${isPortHovered ? " hovered" : ""}`}
         data-port-in={RELEASE_NODE_KEY}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.stopPropagation();
           onInputPortClick(e);
         }}
-        title="Nhận kết nối từ các node Video"
+        title="Nhận kết nối từ cổng dưới các node Video"
         aria-label="Cổng vào node Release"
       />
 

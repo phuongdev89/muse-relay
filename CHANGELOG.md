@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - 2026-12-13 (`feat/canvas-video-ports`)
+
+### Changed
+- **Cinema Flow Video Delivery Ports & Edge Colors**:
+  - Added a dedicated bottom output port (`.cf-port-out-bottom.cf-port-timeline`) on Video nodes for `Video → Timeline / Release` wiring, keeping the right-side output port dedicated exclusively to `Video → Video` reference connections.
+  - Moved the input ports of `TimelinePreviewNodeCard` and `ReleaseNodeCard` to the top edge (`.cf-port-in-top`).
+  - Colored `Video → Timeline` edges `#38bdf8` (sky) and `Video → Release` edges `#34d399` (emerald) with vertical bezier curves, keeping reference edges `#a855f7` (purple) across saved edges, manual wiring, and **Nối tất cả video** in both `CinemaFlowCanvas` and `CinemaFlowLlmCanvas`.
+
 ## [Unreleased] - 2026-12-13 (`feat/timeline-buffer`)
 
 ### Added
