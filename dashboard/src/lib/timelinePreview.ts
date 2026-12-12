@@ -257,17 +257,25 @@ export function resolveTimelinePosition(
 
 /**
  * Convert an active segment index + local video time back to global timeline seconds.
+ * When `clampBeforeNextBoundary` is true and the segment is not the last one,
+ * caps the result just below `seg.endSec` so `onTimeUpdate` never prematurely
+ * switches the active segment before `onEnded` fires.
  */
 export function computeTimelineGlobalTime(
   segments: TimelineSegment[],
   segmentIndex: number,
   localTimeSec: number,
+  clampBeforeNextBoundary = false,
 ): number {
   const seg = segments[segmentIndex];
   if (!seg) return 0;
   const safeLocal = Number.isFinite(localTimeSec) ? localTimeSec : 0;
   const clampedLocal = Math.min(Math.max(0, safeLocal), seg.durationSec);
-  return seg.startSec + clampedLocal;
+  const rawGlobal = seg.startSec + clampedLocal;
+  if (clampBeforeNextBoundary && segmentIndex < segments.length - 1) {
+    return Math.min(rawGlobal, Math.max(seg.startSec, seg.endSec - 0.001));
+  }
+  return rawGlobal;
 }
 
 /**

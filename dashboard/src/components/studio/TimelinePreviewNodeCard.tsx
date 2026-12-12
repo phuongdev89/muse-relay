@@ -251,11 +251,16 @@ export function TimelinePreviewNodeCard(props: {
 
   const handleActiveVideoTimeUpdate = useCallback(() => {
     const video = videoRef.current;
-    if (!video || isScrubbing || activeSegmentIndex < 0) return;
+    if (!video || video.ended || isScrubbing || activeSegmentIndex < 0) return;
     const pending = pendingSeekRef.current;
     if (pending && activeSegment && pending.filePath === activeSegment.filePath) return;
 
-    const nextGlobal = computeTimelineGlobalTime(segments, activeSegmentIndex, video.currentTime);
+    const nextGlobal = computeTimelineGlobalTime(
+      segments,
+      activeSegmentIndex,
+      video.currentTime,
+      true,
+    );
     setGlobalTimeSec(nextGlobal);
   }, [activeSegment, activeSegmentIndex, isScrubbing, segments]);
 

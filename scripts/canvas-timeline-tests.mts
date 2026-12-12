@@ -140,6 +140,22 @@ assert.equal(resolveTimelinePosition(emptyBuilt.segments, 2), null);
 // 4. Global time calculation & formatting
 const gTime = computeTimelineGlobalTime(builtWithActual.segments, 1, 2.3);
 assert.ok(Math.abs(gTime - 6.5) < 1e-6);
+// Clamping onTimeUpdate at end of non-final clip must keep active segment on clip 0
+const clampedAtEndOfClip0 = computeTimelineGlobalTime(builtWithActual.segments, 0, 4.2, true);
+assert.ok(clampedAtEndOfClip0 < builtWithActual.segments[0]!.endSec);
+const resolvedAfterClampedUpdate = resolveTimelinePosition(
+  builtWithActual.segments,
+  clampedAtEndOfClip0,
+);
+assert.ok(resolvedAfterClampedUpdate);
+assert.equal(
+  resolvedAfterClampedUpdate.segmentIndex,
+  0,
+  "onTimeUpdate at end of non-final clip must not advance segment before onEnded",
+);
+// Final clip is allowed to reach exact totalDurationSec
+const atEndOfFinalClip = computeTimelineGlobalTime(builtWithActual.segments, 2, 5.8, true);
+assert.ok(Math.abs(atEndOfFinalClip - 15.0) < 1e-6);
 assert.equal(formatTimelineTimecode(0), "00:00.0");
 assert.equal(formatTimelineTimecode(65.4), "01:05.4");
 

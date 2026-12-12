@@ -9,6 +9,9 @@
   - Always orders connected clips by `sceneIndex` ascending regardless of edge or render completion order, and preloads clip metadata durations for accurate cross-boundary seeking.
 - **Tests**: Added `scripts/canvas-timeline-tests.mts`.
 
+### Fixed
+- Clamped `onTimeUpdate` on non-final timeline segments just below the clip boundary and ignored `timeupdate` when `video.ended` is true, preventing premature segment switching before `onEnded` advances to the next clip.
+
 ### Deployment Notes
 - Frontend-only change (`dashboard/`); no database schema or migration changes required.
 
