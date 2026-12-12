@@ -186,6 +186,7 @@ export function createCalendarHandlers(deps: CalendarUploadDependencies = {}) {
           method: "POST",
           headers: buildCalendarHeaders(cfg.token),
           body: form,
+          redirect: "manual",
           signal: AbortSignal.timeout(120_000),
         },
       );
@@ -203,7 +204,7 @@ export function createCalendarHandlers(deps: CalendarUploadDependencies = {}) {
         return;
       }
 
-      if (!upstream.ok) {
+      if (upstream.status !== 200) {
         res.status(upstream.status >= 400 ? upstream.status : 502).json({
           ok: false,
           httpStatus: upstream.status,

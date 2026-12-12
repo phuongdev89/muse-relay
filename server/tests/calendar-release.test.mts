@@ -110,6 +110,7 @@ function createMockResponse() {
     openBlob: async () => new Blob([new Uint8Array([1, 2, 3])], { type: "video/mp4" }),
     fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
       capturedUrl = String(url);
+      assert.equal(init?.redirect, "manual");
       const form = init?.body as FormData;
       capturedCategory = String(form.get("category") ?? "");
       const uploaded = form.get("file") as File;
@@ -175,6 +176,21 @@ function createMockResponse() {
   assert.equal(errMock.getStatus(), 422);
   assert.equal(errMock.getBody().httpStatus, 422);
   assert.equal(errMock.getBody().detail, "Invalid clip payload");
+
+  for (const [status, detail] of [[302, "Login required"], [202, "Queued"]] as const) {
+    const mock = createMockResponse();
+    await makeHandler(status, detail).handleUploadClip(
+      {
+        params: { taskId: "task-1" },
+        body: { file_path: "gw://00000000-0000-4000-8000-000000000001/clip.mp4" },
+      } as any,
+      mock.res,
+    );
+    assert.equal(mock.getStatus(), 502);
+    assert.equal(mock.getBody().ok, false);
+    assert.equal(mock.getBody().httpStatus, status);
+    assert.equal(mock.getBody().detail, detail);
+  }
 }
 
 console.log("calendar-release-tests: PASS");

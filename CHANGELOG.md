@@ -8,6 +8,9 @@
   - Enabled **Chuyển qua Calendar** on `ReleaseNodeCard` in both `CinemaFlowCanvas` and `CinemaFlowLlmCanvas` with `CalendarTransferModal`: auto-matches project name against Calendar tasks (single match shows name + `TASK_ID` confirmation; zero/multiple matches open Select2-style searchable task selector), uploads finalized connected videos only after explicit confirmation, and displays `TASK_ID` + per-file results.
 - **Tests**: Added `server/tests/calendar-release.test.mts` and `scripts/calendar-transfer-tests.mts`.
 
+### Fixed
+- Calendar uploads report success only on a direct HTTP 200 response from the upload endpoint. Redirects and other statuses report the upstream code and response.
+
 ## [Unreleased] - 2026-12-12 (`feat/canvas-release`)
 
 ### Added

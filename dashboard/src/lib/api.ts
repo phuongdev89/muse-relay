@@ -4287,7 +4287,7 @@ export async function uploadCalendarClip(
           : text || response.statusText;
     const keptExisting = httpStatus === 409 || payload?.keptExisting === true;
     return {
-      ok: response.ok && payload?.ok !== false,
+      ok: response.ok && httpStatus === 200 && payload?.ok === true,
       keptExisting,
       httpStatus,
       taskId,
