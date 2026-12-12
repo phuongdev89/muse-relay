@@ -2393,3 +2393,219 @@ select.cf-llm-image-select {
   align-items: center;
   gap: 0.45rem;
 }
+
+/* ---- Timeline Preview Node ---- */
+.cf-node-timeline {
+  border-color: rgba(56, 189, 248, 0.38);
+}
+
+.cf-node-timeline.ready {
+  border-color: rgba(52, 211, 153, 0.48);
+}
+
+.cf-timeline-waiting {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem 0.55rem;
+  border-radius: 8px;
+  background: var(--color-paper-3);
+  border: 1px dashed var(--color-rule-strong);
+}
+
+.cf-timeline-waiting-title {
+  font-size: 0.72rem;
+  color: var(--color-ink-2);
+  font-weight: 600;
+}
+
+.cf-timeline-pending-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  max-height: 92px;
+  overflow-y: auto;
+}
+
+.cf-timeline-pending-pill {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  padding: 0.14rem 0.36rem;
+  border-radius: 999px;
+  background: var(--color-paper-2);
+  border: 1px solid var(--color-rule);
+  color: var(--color-ink-3);
+}
+
+.cf-timeline-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #090b10;
+  border: 1px solid var(--color-rule);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cf-timeline-video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: #090b10;
+}
+
+.cf-timeline-stage-msg {
+  font-size: 0.72rem;
+  color: var(--color-ink-3);
+  padding: 0.5rem;
+  text-align: center;
+}
+
+.cf-timeline-stage-overlay {
+  position: absolute;
+  top: 0.35rem;
+  left: 0.35rem;
+  pointer-events: none;
+}
+
+.cf-timeline-clip-tag {
+  display: inline-block;
+  padding: 0.14rem 0.4rem;
+  border-radius: 5px;
+  background: rgba(9, 11, 16, 0.75);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  color: #f8fafc;
+}
+
+.cf-timeline-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.cf-timeline-play-btn {
+  padding: 0.22rem 0.42rem;
+  min-height: 26px;
+}
+
+.cf-timeline-timecode {
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  color: var(--color-ink);
+  letter-spacing: 0.01em;
+}
+
+.cf-timeline-clip-count {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 0.67rem;
+  color: var(--color-ink-3);
+}
+
+.cf-timeline-track {
+  position: relative;
+  height: 30px;
+  border-radius: 7px;
+  background: var(--color-paper-3);
+  border: 1px solid var(--color-rule-strong);
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+  overflow: visible;
+}
+
+.cf-timeline-track.scrubbing {
+  border-color: var(--color-accent);
+}
+
+.cf-timeline-segments {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.cf-timeline-seg {
+  height: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 0.2rem;
+  background: rgba(148, 163, 184, 0.08);
+  border-right: 1.5px solid rgba(255, 255, 255, 0.22);
+  box-sizing: border-box;
+}
+
+.cf-timeline-seg.alt {
+  background: rgba(148, 163, 184, 0.15);
+}
+
+.cf-timeline-seg.active {
+  background: rgba(56, 189, 248, 0.2);
+}
+
+.cf-timeline-seg:last-child {
+  border-right: none;
+}
+
+.cf-timeline-seg-label {
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  color: var(--color-ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.cf-timeline-progress {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  border-radius: 6px 0 0 6px;
+  background: rgba(56, 189, 248, 0.24);
+  pointer-events: none;
+}
+
+.cf-timeline-playhead {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.8);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.cf-timeline-playhead-knob {
+  position: absolute;
+  top: -3px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #38bdf8;
+  border: 1.5px solid #0f172a;
+}
+
+.cf-timeline-pending-note {
+  font-size: 0.67rem;
+  line-height: 1.3;
+  color: var(--color-wait);
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.24);
+  border-radius: 6px;
+  padding: 0.24rem 0.42rem;
+}

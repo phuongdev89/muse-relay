@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased] - 2026-12-13 (`feat/timeline-preview-node`)
+
+### Added
+- **Preview Timeline Node (`timeline_preview`)**:
+  - Added `+ Timeline` button in canvas topbar (max 1 per canvas, deletable and persistent via `timelinePreview` in `CinemaFlowProjectState`) in both `CinemaFlowCanvas` and `CinemaFlowLlmCanvas`.
+  - Created `TimelinePreviewNodeCard` (`dashboard/src/components/studio/TimelinePreviewNodeCard.tsx`) and timeline math utilities (`dashboard/src/lib/timelinePreview.ts`) with port-to-port wiring, one-click **Nối tất cả video**, continuous sequential playback from video 1 to end, Play/Pause control, unified timeline scrubber with clip boundary markers, and live status for unready/rendering clips.
+  - Always orders connected clips by `sceneIndex` ascending regardless of edge or render completion order, and preloads clip metadata durations for accurate cross-boundary seeking.
+- **Tests**: Added `scripts/canvas-timeline-tests.mts`.
+
+### Deployment Notes
+- Frontend-only change (`dashboard/`); no database schema or migration changes required.
+
 ## [Unreleased] - 2026-12-12 (`feat/canvas-calendar`)
 
 ### Added

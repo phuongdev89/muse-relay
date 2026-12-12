@@ -18,6 +18,7 @@ import {
 import { CalendarTransferModal } from "../studio/CalendarTransferModal";
 import { downloadGatewayFile, ResourceThumbImage, ResourceVideoPlayer } from "../studio/canvasMedia";
 import { downloadReleaseZipArchive, ReleaseNodeCard } from "../studio/ReleaseNodeCard";
+import { TimelinePreviewNodeCard } from "../studio/TimelinePreviewNodeCard";
 import { CinemaFlowPreviewModal } from "../studio/CinemaFlowPreviewModal";
 import {
   MAX_IMAGE_REF_PATHS,
@@ -68,6 +69,12 @@ import {
   resolveReleaseZipEntries,
 } from "../../lib/releaseZip";
 import {
+  computeTimelineNodePosition,
+  isTimelineNodeKey,
+  reconcileTimelineAfterStoryboardChange,
+  TIMELINE_NODE_KEY,
+} from "../../lib/timelinePreview";
+import {
   dedupeMediaRefs,
   findStudioTool,
   formatDeskOperator,
@@ -89,6 +96,7 @@ import type {
   CinemaFlowSceneRole,
   CinemaFlowSceneState,
   CinemaFlowStoryboard,
+  CinemaFlowTimelinePreviewState,
   CinemaFlowVideoState,
   Muse,
   OpenAIAgent,
@@ -126,6 +134,7 @@ import { KocPickerModal } from "../studio/KocPickerModal";
 import "./CinemaFlowCanvas.css";
 
 const CARD_WIDTH = 320;
+const TIMELINE_CARD_WIDTH = 420;
 const ROOT_WIDTH = 420;
 const ROOT_HEIGHT = 360;
 const BRANCH_HEIGHT = 156;
@@ -248,7 +257,7 @@ function sanitizeEdges(
   const seen = new Set<string>();
   const out: CinemaFlowEdge[] = [];
   const inBounds = (key: string): boolean => {
-    if (isAssetNodeKey(key) || isReleaseNodeKey(key)) return true;
+    if (isAssetNodeKey(key) || isReleaseNodeKey(key) || isTimelineNodeKey(key)) return true;
     if (maxScenes === undefined) return true;
     const f = parseFrameNodeKey(key);
     if (f) return f.index >= 0 && f.index < maxScenes;
@@ -309,6 +318,7 @@ function formatNodeLabel(
   isIngredients = false,
 ): string {
   if (isReleaseNodeKey(nodeKey)) return "Release";
+  if (isTimelineNodeKey(nodeKey)) return "Preview Timeline";
   const frameParsed = parseFrameNodeKey(nodeKey);
   if (frameParsed) {
     const id =
@@ -675,13 +685,38 @@ function hydrateState(
   } else {
     delete nodePositions[RELEASE_NODE_KEY];
   }
+  const hasTimelineObj = Boolean(
+    r.timelinePreview && typeof r.timelinePreview === "object" && !Array.isArray(r.timelinePreview),
+  );
+  const timelinePreview: CinemaFlowTimelinePreviewState | null = hasTimelineObj
+    ? {
+        ...(typeof (r.timelinePreview as Record<string, unknown>).createdAt === "number"
+          ? { createdAt: (r.timelinePreview as Record<string, unknown>).createdAt as number }
+          : {}),
+      }
+    : null;
+  if (timelinePreview) {
+    if (!nodePositions[TIMELINE_NODE_KEY]) {
+      nodePositions[TIMELINE_NODE_KEY] = computeTimelineNodePosition(
+        nodePositions,
+        scenes.length,
+        CARD_WIDTH,
+        ROOT_WIDTH,
+      );
+    }
+  } else {
+    delete nodePositions[TIMELINE_NODE_KEY];
+  }
   const hydratedImageEdges =
     sanitizeEdges(r.imageEdges, frameEdgeValidator, scenes.length) ??
     (scenes.length > 0 ? buildDefaultImageEdges(scenes.length, isIngredients) : []);
   const hydratedVideoEdges =
     sanitizeEdges(
       r.videoEdges,
-      (k) => isVideoNodeKey(k) || (Boolean(release) && isReleaseNodeKey(k)),
+      (k) =>
+        isVideoNodeKey(k) ||
+        (Boolean(release) && isReleaseNodeKey(k)) ||
+        (Boolean(timelinePreview) && isTimelineNodeKey(k)),
       scenes.length,
     ) ?? [];
   const imageAgentId =
@@ -712,6 +747,7 @@ function hydrateState(
     imageEdges: hydratedImageEdges,
     videoEdges: hydratedVideoEdges,
     release,
+    timelinePreview,
     ...(r.referenceOrder && typeof r.referenceOrder === "object" && !Array.isArray(r.referenceOrder)
       ? { referenceOrder: r.referenceOrder as Record<string, string[]> }
       : {}),
@@ -738,6 +774,7 @@ function buildPersistableSnapshot(params: {
   imageEdges?: CinemaFlowEdge[];
   videoEdges?: CinemaFlowEdge[];
   release?: CinemaFlowReleaseState | null;
+  timelinePreview?: CinemaFlowTimelinePreviewState | null;
   referenceOrder?: Record<string, string[]>;
 }): CinemaFlowProjectState {
   return {
@@ -790,6 +827,7 @@ function buildPersistableSnapshot(params: {
     imageEdges: params.imageEdges ?? [],
     videoEdges: params.videoEdges ?? [],
     ...(params.release ? { release: params.release } : { release: null }),
+    ...(params.timelinePreview ? { timelinePreview: params.timelinePreview } : { timelinePreview: null }),
     ...(params.referenceOrder ? { referenceOrder: params.referenceOrder } : {}),
   };
 }
@@ -1527,6 +1565,10 @@ export function CinemaFlowCanvas(props: {
   );
   const releaseNodeRef = useRef<CinemaFlowReleaseState | null>(releaseNode);
   releaseNodeRef.current = releaseNode;
+  const [timelinePreviewNode, setTimelinePreviewNode] =
+    useState<CinemaFlowTimelinePreviewState | null>(initialHydrated.timelinePreview ?? null);
+  const timelinePreviewNodeRef = useRef<CinemaFlowTimelinePreviewState | null>(timelinePreviewNode);
+  timelinePreviewNodeRef.current = timelinePreviewNode;
   const [isDownloadingReleaseZip, setIsDownloadingReleaseZip] = useState(false);
   const [showCalendarModal, setShowCalendarModal] = useState(false);
 
@@ -2021,6 +2063,54 @@ export function CinemaFlowCanvas(props: {
     });
   }, []);
 
+  const handleAddTimelinePreviewNode = useCallback(() => {
+    if (timelinePreviewNodeRef.current) {
+      toast("Mỗi canvas chỉ được có tối đa 1 node Preview Timeline.");
+      return;
+    }
+    setNodePositions((prev) => ({
+      ...prev,
+      [TIMELINE_NODE_KEY]: computeTimelineNodePosition(
+        prev,
+        scenesRef.current.length,
+        CARD_WIDTH,
+        ROOT_WIDTH,
+      ),
+    }));
+    setTimelinePreviewNode({ createdAt: Date.now() });
+  }, []);
+
+  const handleDeleteTimelinePreviewNode = useCallback(() => {
+    setTimelinePreviewNode(null);
+    setVideoEdges((prev) =>
+      prev.filter((e) => e.to !== TIMELINE_NODE_KEY && e.from !== TIMELINE_NODE_KEY),
+    );
+    setNodePositions((prev) => {
+      if (!(TIMELINE_NODE_KEY in prev)) return prev;
+      const next = { ...prev };
+      delete next[TIMELINE_NODE_KEY];
+      return next;
+    });
+    setPendingConnectFrom((prev) => (isTimelineNodeKey(prev) ? null : prev));
+  }, []);
+
+  const handleConnectAllVideosToTimeline = useCallback(() => {
+    if (!timelinePreviewNodeRef.current) return;
+    setVideoEdges((prev) => {
+      const existing = new Set(
+        prev.filter((e) => e.to === TIMELINE_NODE_KEY).map((e) => e.from),
+      );
+      const additions: CinemaFlowEdge[] = [];
+      for (let i = 0; i < scenesRef.current.length; i++) {
+        const fromKey = `video_${i}`;
+        if (!existing.has(fromKey)) {
+          additions.push({ id: newUuid(), from: fromKey, to: TIMELINE_NODE_KEY });
+        }
+      }
+      return additions.length > 0 ? [...prev, ...additions] : prev;
+    });
+  }, []);
+
   const handleDownloadReleaseZip = useCallback(async () => {
     if (isDownloadingReleaseZip) return;
     setIsDownloadingReleaseZip(true);
@@ -2388,6 +2478,7 @@ export function CinemaFlowCanvas(props: {
         setImageEdges(next.imageEdges ?? []);
         setVideoEdges(next.videoEdges ?? []);
         setReleaseNode(next.release ?? null);
+        setTimelinePreviewNode(next.timelinePreview ?? null);
         setSaveStatus("saved");
         setManager(fresh.manager);
       } catch {
@@ -2509,6 +2600,7 @@ export function CinemaFlowCanvas(props: {
     setImageEdges(next.imageEdges ?? []);
     setVideoEdges(next.videoEdges ?? []);
     setReleaseNode(next.release ?? null);
+    setTimelinePreviewNode(next.timelinePreview ?? null);
     setPendingConnectFrom(null);
     setConnecting(null);
     const snap = buildPersistableSnapshot(next);
@@ -2596,6 +2688,7 @@ export function CinemaFlowCanvas(props: {
         imageEdges,
         videoEdges,
         release: releaseNode,
+        timelinePreview: timelinePreviewNode,
       }),
     [
       topicInput,
@@ -2617,6 +2710,7 @@ export function CinemaFlowCanvas(props: {
       imageEdges,
       videoEdges,
       releaseNode,
+      timelinePreviewNode,
     ],
   );
   const serializedSnapshot = useMemo(
@@ -3243,7 +3337,14 @@ export function CinemaFlowCanvas(props: {
         cardWidth: CARD_WIDTH,
         rootWidth: ROOT_WIDTH,
       });
-      setNodePositions(reconciled.nodePositions);
+      const reconciledTimeline = reconcileTimelineAfterStoryboardChange({
+        timelinePreview: timelinePreviewNodeRef.current,
+        nextPositions: reconciled.nodePositions,
+        nextSceneCount: nextScenes.length,
+        cardWidth: CARD_WIDTH,
+        rootWidth: ROOT_WIDTH,
+      });
+      setNodePositions(reconciledTimeline.nodePositions);
       setImageEdges(buildDefaultImageEdges(nextScenes.length, isIngredients));
       setVideoEdges(reconciled.videoEdges);
       setPendingConnectFrom(null);
@@ -5111,6 +5212,7 @@ export function CinemaFlowCanvas(props: {
             setImageEdges(restored.imageEdges ?? []);
             setVideoEdges(restored.videoEdges ?? []);
             setReleaseNode(restored.release ?? null);
+            setTimelinePreviewNode(restored.timelinePreview ?? null);
             setPreviewMedia(null);
             setCandidateModal(null);
             setPendingConnectFrom(null);
@@ -5291,9 +5393,13 @@ export function CinemaFlowCanvas(props: {
     const assetToFrame = isAssetNodeKey(fromKey) && isFrameNodeKey(toKey);
     const assetToVideo = isAssetNodeKey(fromKey) && isVideoNodeKey(toKey);
     const videoToRelease = isVideoNodeKey(fromKey) && isReleaseNodeKey(toKey);
+    const videoToTimeline = isVideoNodeKey(fromKey) && isTimelineNodeKey(toKey);
     const bothFrame = (isFrameNodeKey(fromKey) && isFrameNodeKey(toKey)) || assetToFrame;
     const bothVideo =
-      (isVideoNodeKey(fromKey) && isVideoNodeKey(toKey)) || assetToVideo || videoToRelease;
+      (isVideoNodeKey(fromKey) && isVideoNodeKey(toKey)) ||
+      assetToVideo ||
+      videoToRelease ||
+      videoToTimeline;
     if (!bothFrame && !bothVideo) {
       toast(tNow("cf.edgeIncompatible"));
       return;
@@ -5324,7 +5430,7 @@ export function CinemaFlowCanvas(props: {
         return;
       }
       const incomingCount = current.filter((e) => e.to === toKey).length + 1;
-      if (!videoToRelease && incomingCount + 2 > 6) {
+      if (!videoToRelease && !videoToTimeline && incomingCount + 2 > 6) {
         toast(tNow("cf.edgeMaxRefsWarn", { max: 6 }));
       }
       setVideoEdges((prev) => [...prev, { id: newUuid(), from: fromKey, to: toKey }]);
@@ -5489,7 +5595,7 @@ export function CinemaFlowCanvas(props: {
         candidateTo !== null &&
         candidateTo !== connecting.fromKey &&
         (connecting.kind === "video"
-          ? isVideoNodeKey(candidateTo) || isReleaseNodeKey(candidateTo)
+          ? isVideoNodeKey(candidateTo) || isReleaseNodeKey(candidateTo) || isTimelineNodeKey(candidateTo)
           : isFrameNodeKey(candidateTo));
       setHoveredInPort(isCompatible ? candidateTo : null);
       return;
@@ -5728,6 +5834,7 @@ export function CinemaFlowCanvas(props: {
           const f = parseVideoNodeKey(edge.from);
           if (!f || !scenes[f.index]) return false;
           if (isReleaseNodeKey(edge.to)) return Boolean(releaseNode);
+          if (isTimelineNodeKey(edge.to)) return Boolean(timelinePreviewNode);
           const tNode = parseVideoNodeKey(edge.to);
           return Boolean(tNode && scenes[tNode.index]);
         })
@@ -5746,7 +5853,7 @@ export function CinemaFlowCanvas(props: {
             toLabel: formatNodeLabel(edge.to, scenes, isIngredients),
           };
         }),
-    [getPortWorldPos, isIngredients, releaseNode, scenes, videoEdges],
+    [getPortWorldPos, isIngredients, releaseNode, scenes, timelinePreviewNode, videoEdges],
   );
 
   const canBatchRenderAnyVideo = useMemo(
@@ -5873,6 +5980,19 @@ export function CinemaFlowCanvas(props: {
               title={releaseNode ? "Đã có node Release (tối đa 1)" : "Thêm node Release"}
             >
               + Release
+            </button>
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              disabled={Boolean(timelinePreviewNode)}
+              onClick={handleAddTimelinePreviewNode}
+              title={
+                timelinePreviewNode
+                  ? "Đã có node Preview Timeline (tối đa 1)"
+                  : "Thêm node Preview Timeline"
+              }
+            >
+              + Timeline
             </button>
           </div>
 
@@ -6375,6 +6495,27 @@ export function CinemaFlowCanvas(props: {
               onDownloadZip={() => void handleDownloadReleaseZip()}
               onTransferToCalendar={() => setShowCalendarModal(true)}
               onDelete={handleDeleteReleaseNode}
+            />
+          )}
+
+          {timelinePreviewNode && (
+            <TimelinePreviewNodeCard
+              position={getNodePos(TIMELINE_NODE_KEY)}
+              width={TIMELINE_CARD_WIDTH}
+              portInYOffset={PORT_IN_Y_OFFSET}
+              scenes={scenes}
+              videoEdges={videoEdges}
+              isPortCompatible={Boolean(
+                (connecting &&
+                  connecting.kind === "video" &&
+                  !isReleaseNodeKey(connecting.fromKey) &&
+                  !isTimelineNodeKey(connecting.fromKey)) ||
+                  (pendingConnectFrom && isVideoNodeKey(pendingConnectFrom)),
+              )}
+              isPortHovered={hoveredInPort === TIMELINE_NODE_KEY}
+              onInputPortClick={(e) => handleInputPortClick(e, TIMELINE_NODE_KEY)}
+              onConnectAllVideos={handleConnectAllVideosToTimeline}
+              onDelete={handleDeleteTimelinePreviewNode}
             />
           )}
 
