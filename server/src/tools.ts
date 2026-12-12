@@ -1458,11 +1458,6 @@ export const reserveMuseRoundRobinTx = db.transaction(
     const cursor = cursors[kind];
     const usageMap = getAgentUsageMetricsMap(ownerId);
     const latestSpeedMap = getAgentLatestSpeedMap(ownerId, kind);
-    const nowUnix = Math.floor(Date.now() / 1000);
-    const busyRows = selectBusyProductionRecipientsStmt.all(ownerId, nowUnix) as Array<{
-      recipient: string;
-    }>;
-    const busyRecipients = new Set(busyRows.map((r) => r.recipient.toLowerCase()));
     const preferredLower = preferredRecipient?.toLowerCase();
     const indexedCapable = capable.map((muse, idx) => ({
       muse,
@@ -1484,7 +1479,6 @@ export const reserveMuseRoundRobinTx = db.transaction(
             nonGmailEmail: isNonGmailEmail(muse.email_owner),
             preferred: Boolean(preferredLower && rec === preferredLower),
             unusedInRound: !assignedInRound.has(rec),
-            idle: !busyRecipients.has(rec),
             rrOffset: (entry.idx - turnCursor + capable.length) % capable.length,
             additionalTokens: usage?.additionalTokens ?? 0,
             latestSpeedMs: latestSpeedMap.get(rec) ?? Number.POSITIVE_INFINITY,
