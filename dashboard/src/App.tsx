@@ -828,7 +828,7 @@ export default function App() {
                       return (
                         <div className="empty-inline-box" style={{ margin: "12px" }}>
                           <span className="hint">
-                            {settled ? t("studio.chatEmptyState") : t("studio.chatLoadingState")}
+                            {settled ? t("studio.chatUnavailableState") : t("studio.chatLoadingState")}
                           </span>
                         </div>
                       );
