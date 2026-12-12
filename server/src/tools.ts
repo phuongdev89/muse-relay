@@ -4434,17 +4434,19 @@ function museSupportsKind(muse: MuseRow, kind: "image" | "video"): boolean {
   return kind === "image" ? muse.cap_image === true : muse.cap_video === true;
 }
 
-function assignGenerationMuses(
+export function validateProjectAgentSelection(
   project: ToolProjectDbRow,
   kind: "image" | "video",
-  count: number,
-  refreshQuota: boolean,
-  allowPartial = false,
   options?: {
     preferredAgent?: unknown;
     excludeAgentIds?: unknown;
   },
-): { assigned: MuseRow[]; preferredRecipient?: string; excludeRecipients: string[] } {
+): {
+  allCapable: MuseRow[];
+  capable: MuseRow[];
+  preferredRecipient?: string;
+  excludeRecipients: string[];
+} {
   const resolvedMuses = resolveConfiguredProjectMuses(project);
   const allCapable = resolvedMuses.filter((muse) => museSupportsKind(muse, kind));
 
@@ -4508,6 +4510,40 @@ function assignGenerationMuses(
     throw new StudioError(400, "no_capable_muse", `No eligible ${kind} workers remain after exclusions`);
   }
 
+  return {
+    allCapable,
+    capable,
+    preferredRecipient,
+    excludeRecipients: Array.from(excludeRecipientsSet),
+  };
+}
+
+export function validateDeskProjectAgentSelection(
+  projectId: string,
+  ownerId: string,
+  kind: "image" | "video",
+  options?: {
+    preferredAgent?: unknown;
+    excludeAgentIds?: unknown;
+  },
+) {
+  const project = getStudioProjectRow(projectId, ownerId);
+  return validateProjectAgentSelection(project, kind, options);
+}
+
+function assignGenerationMuses(
+  project: ToolProjectDbRow,
+  kind: "image" | "video",
+  count: number,
+  refreshQuota: boolean,
+  allowPartial = false,
+  options?: {
+    preferredAgent?: unknown;
+    excludeAgentIds?: unknown;
+  },
+): { assigned: MuseRow[]; preferredRecipient?: string; excludeRecipients: string[] } {
+  const { capable, preferredRecipient, excludeRecipients } = validateProjectAgentSelection(project, kind, options);
+
   if (!allowPartial && count > capable.length) {
     throw new StudioError(400, "invalid_count", `count exceeds the ${capable.length} configured ${kind} workers`);
   }
@@ -4545,7 +4581,7 @@ function assignGenerationMuses(
   return {
     assigned: assignedMuses,
     ...(preferredRecipient ? { preferredRecipient } : {}),
-    excludeRecipients: [...excludeRecipientsSet],
+    excludeRecipients,
   };
 }
 

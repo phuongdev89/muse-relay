@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import express from "express";
 import { db } from "../src/db.js";
+import { handleDeskError, requireDeskCredential, requireDeskProject } from "../src/deskAuth.js";
+import { mountDeskStudio } from "../src/deskStudio.js";
 import { attachDeskAsset } from "../src/deskAssetStore.js";
 import { saveGatewayFile, unlinkGatewayDiskFiles } from "../src/files.js";
+import { sha256Hex } from "../src/relay/crypto.js";
+import {
+  selectNextFreeAgent,
+  stopCinemaManagers,
+  waitForIdleCinemaManagersForTest,
+} from "../src/cinemaManager.js";
 import {
   clearWorkerCooldownsForTest,
   getWorkerCooldownState,
@@ -578,6 +588,214 @@ test("PUT /storyboard distinguishes reference_asset_limit_exceeded vs invalid ID
     assert.equal(sbScene.endPrompt, "Revised end prompt");
     assert.equal(sbScene.videoPrompt, "Revised video prompt");
   } finally {
+    seeded.cleanup();
+  }
+});
+
+async function invokeExpressJson(
+  app: express.Express,
+  method: string,
+  url: string,
+  token: string,
+  body?: unknown,
+): Promise<{ status: number; body: Record<string, any> }> {
+  const server = createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const addr = server.address() as { port: number };
+    const response = await fetch(`http://127.0.0.1:${addr.port}${url}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await response.text();
+    return {
+      status: response.status,
+      body: text ? (JSON.parse(text) as Record<string, any>) : {},
+    };
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+test("POST /projects/:id/retry routes cinema_manager retry through worker selection, enforces exclude_agent_ids and quota/non-Gmail priority, and returns assigned_agent", async () => {
+  const highCorp = {
+    recipient: randomUUID(),
+    name: "High Corp",
+    emailOwner: "high@company.com",
+    freePercent: 95,
+  };
+  const lowGmail = {
+    recipient: randomUUID(),
+    name: "Low Gmail",
+    emailOwner: "low@gmail.com",
+    freePercent: 50,
+  };
+  const lowCorp = {
+    recipient: randomUUID(),
+    name: "Low Corp",
+    emailOwner: "low@company.com",
+    freePercent: 50,
+  };
+  const seeded = seedDeskProject({
+    muses: [highCorp, lowGmail, lowCorp],
+    withFramesSelected: true,
+  });
+
+  const deskToken = `sk-desk-${randomBytes(32).toString("base64url")}`;
+  const credId = randomUUID();
+  const now = new Date().toISOString();
+  const managerConvId = `conv-cm-${randomUUID()}`;
+
+  try {
+    db.prepare(
+      "INSERT OR IGNORE INTO owner_users (id, email, password_hash, role) VALUES (?, ?, 'unused', 'admin')",
+    ).run(seeded.ownerId, `${seeded.ownerId}@test.invalid`);
+    db.prepare(
+      "INSERT INTO relay_desk_credentials (id, owner_id, issued_by, name, token_hash, can_create_projects, created_at) VALUES (?, ?, ?, 'test-cred', ?, 1, ?)",
+    ).run(credId, seeded.ownerId, seeded.ownerId, sha256Hex(deskToken), now);
+    db.prepare(
+      "INSERT INTO relay_desk_project_grants (credential_id, project_id, scope) VALUES (?, ?, 'write')",
+    ).run(credId, seeded.projectId);
+
+    const app = express();
+    const deskRouter = express.Router();
+    deskRouter.use(requireDeskCredential);
+    deskRouter.use("/projects/:id", requireDeskProject);
+    deskRouter.use(express.json());
+    mountDeskStudio(deskRouter);
+    deskRouter.use(handleDeskError);
+    app.use("/api/desk/v1", deskRouter);
+
+    // 1. Desk-orchestrated project returns 409 cinema_manager_not_active on /retry
+    const deskBlocked = await invokeExpressJson(
+      app,
+      "POST",
+      `/api/desk/v1/projects/${seeded.projectId}/retry`,
+      deskToken,
+      { target_key: "0:video" },
+    );
+    assert.equal(deskBlocked.status, 409);
+    assert.equal(deskBlocked.body.error, "cinema_manager_not_active");
+
+    // 2. Switch project to cinema_manager and seed active manager row
+    db.prepare("UPDATE relay_tool_projects SET orchestrator = 'cinema_manager' WHERE id = ? AND owner_id = ?")
+      .run(seeded.projectId, seeded.ownerId);
+    const cmRelayProjectId = `rproj-${randomUUID()}`;
+    db.prepare(
+      "INSERT INTO relay_projects (id, owner_id, name, created_at) VALUES (?, ?, 'CM Relay Proj', ?)",
+    ).run(cmRelayProjectId, seeded.ownerId, now);
+    db.prepare(
+      `INSERT INTO relay_conversations (id, project_id, owner_id, title, mode, created_at)
+       VALUES (?, ?, ?, 'CM Conv', 'mixed', ?)`,
+    ).run(managerConvId, cmRelayProjectId, seeded.ownerId, now);
+    db.prepare(
+      `INSERT INTO relay_cinema_managers
+       (project_id, owner_id, conversation_id, group_id, enabled, status, progress_json, updated_at)
+       VALUES (?, ?, ?, ?, 1, 'running', ?, ?)`,
+    ).run(
+      seeded.projectId,
+      seeded.ownerId,
+      managerConvId,
+      `grp-${randomUUID()}`,
+      JSON.stringify({ epoch: 1, jobs: {}, nodes: { "0:video": { attempts: 1, failed: true, error: "upstream_error" } }, pendingQa: {} }),
+      now,
+    );
+
+    // 3. Overlap between preferred_agent and exclude_agent_ids returns 400 preferred_agent_excluded
+    const overlapRes = await invokeExpressJson(
+      app,
+      "POST",
+      `/api/desk/v1/projects/${seeded.projectId}/retry`,
+      deskToken,
+      {
+        target_key: "0:video",
+        preferred_agent: lowGmail.recipient,
+        exclude_agent_ids: [lowGmail.recipient],
+      },
+    );
+    assert.equal(overlapRes.status, 400);
+    assert.equal(overlapRes.body.error, "preferred_agent_excluded");
+
+    // 4. Valid cinema_manager retry: exclude highCorp, prefer lowGmail -> lowCorp MUST win via Priority 2 (non-Gmail)
+    const retryRes = await invokeExpressJson(
+      app,
+      "POST",
+      `/api/desk/v1/projects/${seeded.projectId}/retry`,
+      deskToken,
+      {
+        target_key: "0:video",
+        preferred_agent: lowGmail.recipient,
+        exclude_agent_ids: [highCorp.recipient],
+      },
+    );
+    assert.equal(retryRes.status, 200, JSON.stringify(retryRes.body));
+    assert.equal(retryRes.body.ok, true);
+    assert.equal(retryRes.body.target_key, "0:video");
+
+    await waitForIdleCinemaManagersForTest(seeded.projectId);
+
+    // Verify persisted progress_json holds preferredRecipient & excludedRecipients and selectNextFreeAgent honors them + Priority 1-2
+    const mgrRow = db
+      .prepare("SELECT progress_json FROM relay_cinema_managers WHERE project_id = ? AND owner_id = ?")
+      .get(seeded.projectId, seeded.ownerId) as { progress_json: string };
+    const progress = JSON.parse(mgrRow.progress_json) as {
+      nodes: Record<string, { preferredRecipient?: string; excludedRecipients?: string[] }>;
+    };
+    const nodeState = progress.nodes["0:video"];
+    assert.ok(nodeState);
+    assert.equal(nodeState.preferredRecipient, lowGmail.recipient);
+    assert.deepEqual(nodeState.excludedRecipients, [highCorp.recipient.toLowerCase()]);
+
+    const museRows = db
+      .prepare("SELECT * FROM relay_muses WHERE owner_id = ? AND recipient IN (?, ?, ?)")
+      .all(seeded.ownerId, highCorp.recipient, lowGmail.recipient, lowCorp.recipient) as any[];
+    const usageMap = new Map<string, any>([
+      [highCorp.recipient.toLowerCase(), { freePercent: 95, additionalTokens: 0 }],
+      [lowGmail.recipient.toLowerCase(), { freePercent: 50, additionalTokens: 0 }],
+      [lowCorp.recipient.toLowerCase(), { freePercent: 50, additionalTokens: 0 }],
+    ]);
+    const selected = selectNextFreeAgent({
+      capable: museRows,
+      kind: "video",
+      cursors: { image: 0, video: 0 },
+      busyRecipients: new Set(),
+      usageMetricsMap: usageMap,
+      preferredRecipient: nodeState.preferredRecipient,
+      excludedRecipients: new Set(nodeState.excludedRecipients),
+    });
+    assert.equal(selected?.recipient, lowCorp.recipient);
+
+    // 5. Verify GET /projects/:id/jobs returns assigned_agent: { id, name } for the real dispatched cinema_manager job
+    const jobsRes = await invokeExpressJson(
+      app,
+      "GET",
+      `/api/desk/v1/projects/${seeded.projectId}/jobs`,
+      deskToken,
+    );
+    assert.equal(jobsRes.status, 200);
+    const listedJob = (jobsRes.body.jobs as Array<Record<string, any>>).find(
+      (j) => j.scene_id === seeded.sceneId && j.node_type === "video",
+    );
+    assert.ok(listedJob, JSON.stringify(jobsRes.body));
+    assert.deepEqual(listedJob.assigned_agent, {
+      id: lowCorp.recipient,
+      name: lowCorp.name,
+    });
+  } finally {
+    stopCinemaManagers();
+    db.prepare("DELETE FROM relay_cinema_jobs WHERE project_id = ?").run(seeded.projectId);
+    db.prepare("DELETE FROM relay_cinema_managers WHERE project_id = ?").run(seeded.projectId);
+    db.prepare("DELETE FROM relay_conversations WHERE id = ?").run(managerConvId);
+    db.prepare("DELETE FROM relay_projects WHERE owner_id = ?").run(seeded.ownerId);
+    db.prepare("DELETE FROM relay_messages WHERE owner_id = ?").run(seeded.ownerId);
+    db.prepare("DELETE FROM relay_desk_project_grants WHERE project_id = ?").run(seeded.projectId);
+    db.prepare("DELETE FROM relay_desk_credentials WHERE id = ?").run(credId);
+    db.prepare("DELETE FROM owner_users WHERE id = ?").run(seeded.ownerId);
     seeded.cleanup();
   }
 });

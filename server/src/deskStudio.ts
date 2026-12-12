@@ -28,6 +28,7 @@ import {
   saveDeskStudioStoryboard,
   selectDeskStudioFrame,
   StudioError,
+  validateDeskProjectAgentSelection,
   type ToolProjectRecord,
 } from "./tools.js";
 
@@ -42,10 +43,10 @@ function sendStudioUpdate(project: ToolProjectRecord): void {
   });
 }
 
-function handleStudioRoute(handler: (req: Request, res: Response) => void) {
-  return (req: Request, res: Response): void => {
+function handleStudioRoute(handler: (req: Request, res: Response) => void | Promise<void>) {
+  return async (req: Request, res: Response): Promise<void> => {
     try {
-      handler(req, res);
+      await handler(req, res);
     } catch (error) {
       if (error instanceof StudioError) {
         throw new DeskError(error.status, error.code, error.message, error.details);
@@ -288,9 +289,27 @@ export function mountDeskStudio(router: Router): void {
   router.post("/projects/:id/retry", handleStudioRoute(async (req, res) => {
     const projectId = String(req.params.id);
     const { ownerId } = deskPrincipal(req);
-    const { target_key } = req.body ?? {};
+    const project = getStudioProject(projectId, ownerId);
+    if (project.orchestrator !== "cinema_manager") {
+      throw new DeskError(409, "cinema_manager_not_active");
+    }
+    const { target_key, preferred_agent, exclude_agent_ids } = req.body ?? {};
     if (typeof target_key !== "string") throw new DeskError(400, "invalid_target_key");
-    const result = await retryCinemaNode({ projectId, ownerId, targetKey: target_key });
+    const kind = target_key.endsWith(":video") ? "video" : "image";
+    const selection =
+      preferred_agent !== undefined || exclude_agent_ids !== undefined
+        ? validateDeskProjectAgentSelection(projectId, ownerId, kind, {
+            preferredAgent: preferred_agent,
+            excludeAgentIds: exclude_agent_ids,
+          })
+        : undefined;
+    const result = await retryCinemaNode({
+      projectId,
+      ownerId,
+      targetKey: target_key,
+      preferredAgent: selection?.preferredRecipient,
+      excludeAgentIds: selection?.excludeRecipients,
+    });
     if (!result.ok) throw new DeskError(409, result.reason ?? "retry_failed");
     deskAudit(req, "node.retry", projectId);
     res.json(result);
