@@ -714,6 +714,9 @@ components:
           type: string
         message:
           type: string
+        details:
+          type: object
+          additionalProperties: true
       required:
       - error
     Orchestrator:
@@ -961,6 +964,14 @@ components:
           type: integer
           minimum: 1
           default: 1
+        preferred_agent:
+          type: string
+          description: Optional preferred worker ID or recipient; applied only after free quota and non-Gmail priority.
+        exclude_agent_ids:
+          type: array
+          items:
+            type: string
+          description: Optional list of worker IDs or recipients to exclude from selection and failover.
       required:
       - kind
       - scene_id
@@ -1004,6 +1015,18 @@ components:
           - succeeded
           - failed
           - cancelled
+        assigned_agent:
+          oneOf:
+          - type: object
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+            required:
+            - id
+            - name
+          - type: 'null'
         cancellation_requested:
           type: boolean
         result_asset_ids:
@@ -1016,6 +1039,16 @@ components:
           - type: object
             properties:
               code:
+                type: string
+                enum:
+                - content_policy_rejected
+                - invalid_input
+                - worker_quota_exceeded
+                - worker_timeout
+                - upstream_error
+                - generation_failed
+                - qa_rejected
+              message:
                 type: string
               retryable:
                 type: boolean

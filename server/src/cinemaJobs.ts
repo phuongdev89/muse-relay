@@ -1,6 +1,7 @@
 import { db } from "./db.js";
 import { registerDeskOutputAsset } from "./deskAssetStore.js";
 import type { ActiveJob, ManagerProgress } from "./cinemaManager.js";
+import { classifyDeskJobError, sanitizeDiagnosticMessage } from "./tools.js";
 
 type Obj = Record<string, any>;
 
@@ -126,12 +127,18 @@ export function listCinemaJobDtos(projectId: string, ownerId: string, state: Obj
       candidates: assetId ? [{ asset_id: assetId, file_path: filePath }] : [],
       review_candidates: !selected,
       cancellation_requested: false,
-      assigned_agent: job.recipient,
-      error: status === "failed" ? {
-        code: rejected ? "qa_rejected" : "generation_failed",
-        message: String(candidate?.value.reason ?? record.qa_reason ?? message?.error ?? image?.error_code ?? "generation_failed").slice(0, 500),
-        retryable: false,
-      } : null,
+      assigned_agent: job.recipient
+        ? { id: job.recipient, name: job.museName || job.recipient }
+        : null,
+      error: status === "failed" ? (
+        rejected
+          ? {
+              code: "qa_rejected",
+              message: sanitizeDiagnosticMessage(String(candidate?.value.reason ?? record.qa_reason ?? "qa_rejected")),
+              retryable: false,
+            }
+          : classifyDeskJobError(String(message?.error ?? image?.error_code ?? ""))
+      ) : null,
       created_at: record.created_at as string,
       updated_at: message?.completed_at ?? image?.updated_at ?? manager.updated_at,
     };

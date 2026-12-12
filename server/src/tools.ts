@@ -3,6 +3,9 @@ import {
   getAgentLatestSpeedMap,
   getAgentUsageMetricsMap,
   isNonGmailEmail,
+  isWorkerInCooldown,
+  recordWorkerInfraFailure,
+  recordWorkerSuccess,
   selectNonExhaustedAgents,
   sortByDispatchPolicy,
 } from "./productionQuota.js";
@@ -797,6 +800,13 @@ function upsertGenerateResult(
   for (const item of existing) {
     byIndex.set(item.index, item);
   }
+  const prior = byIndex.get(incoming.index);
+  // Concurrency / late-response safety: never overwrite a completed slot output with a late error or duplicate.
+  if (prior && prior.file_paths.some((p) => typeof p === "string" && p.trim().length > 0)) {
+    return [...byIndex.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map((entry) => entry[1]);
+  }
   byIndex.set(incoming.index, incoming);
   return [...byIndex.entries()]
     .sort((a, b) => a[0] - b[0])
@@ -1452,6 +1462,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
     kind: "image" | "video",
     capable: MuseRow[],
     count: number,
+    preferredRecipient?: string,
   ): MuseRow[] | null => {
     const row = selectProjectCursorsStmt.get(projectId, ownerId) as
       | { rr_cursors_json: string }
@@ -1468,6 +1479,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
       recipient: string;
     }>;
     const busyRecipients = new Set(busyRows.map((r) => r.recipient.toLowerCase()));
+    const preferredLower = preferredRecipient?.toLowerCase();
     const indexedCapable = capable.map((muse, idx) => ({
       muse,
       idx,
@@ -1488,6 +1500,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
             item: entry,
             freeQuotaPercent: usage?.freePercent ?? 0,
             nonGmailEmail: isNonGmailEmail(entry.muse.email_owner),
+            preferred: Boolean(preferredLower && entry.rec === preferredLower),
             unusedInRound: !assignedInRound.has(entry.rec),
             idle: !busyRecipients.has(entry.rec),
             rrOffset: (entry.idx - turnCursor + capable.length) % capable.length,
@@ -2363,7 +2376,12 @@ function validateProductionSettings(raw: unknown, ownerId: string): Record<strin
 }
 
 export class StudioError extends Error {
-  constructor(public status: number, public code: string, message?: string) {
+  constructor(
+    public status: number,
+    public code: string,
+    message?: string,
+    public details?: Record<string, unknown>,
+  ) {
     super(message ?? code);
   }
 }
@@ -4517,30 +4535,105 @@ function parseGenerationTarget(
   };
 }
 
+function resolveConfiguredProjectMuses(project: ToolProjectDbRow): MuseRow[] {
+  const managerInfo = cinemaManagerInfo(project.id);
+  const controller = managerInfo?.controller_recipient;
+  const secondaryController = managerInfo?.secondary_controller_recipient;
+  const configuredRecipients = [...new Set(parseMuseRecipients(project.muse_recipients_json)
+    .map((recipient) => recipient.toLowerCase()))]
+    .filter((recipient) =>
+      recipient !== controller?.toLowerCase() &&
+      recipient !== secondaryController?.toLowerCase(),
+    );
+  return configuredRecipients
+    .map((recipient) => resolveMuseModelSync(project.owner_id, recipient))
+    .filter((muse): muse is MuseRow => Boolean(muse));
+}
+
+function findConfiguredMuseByIdOrRecipient(muses: MuseRow[], rawId: string): MuseRow | undefined {
+  const needle = rawId.trim().toLowerCase();
+  if (!needle) return undefined;
+  return muses.find(
+    (muse) => muse.recipient.toLowerCase() === needle || muse.id.toLowerCase() === needle,
+  );
+}
+
+function museSupportsKind(muse: MuseRow, kind: "image" | "video"): boolean {
+  return kind === "image" ? muse.cap_image === true : muse.cap_video === true;
+}
+
 function assignGenerationMuses(
   project: ToolProjectDbRow,
   kind: "image" | "video",
   count: number,
   refreshQuota: boolean,
   allowPartial = false,
-): MuseRow[] {
-  const managerInfo = cinemaManagerInfo(project.id);
-  const controller = managerInfo?.controller_recipient;
-  const secondaryController = managerInfo?.secondary_controller_recipient;
-  const configuredRecipients = [...new Set(parseMuseRecipients(project.muse_recipients_json)
-    .map(recipient => recipient.toLowerCase()))]
-    .filter(recipient =>
-      recipient !== controller?.toLowerCase() &&
-      recipient !== secondaryController?.toLowerCase()
-    );
-  const resolvedMuses = configuredRecipients.map((recipient) => resolveMuseModelSync(project.owner_id, recipient));
-  const capable = resolvedMuses.filter((muse): muse is MuseRow => {
-    if (!muse) return false;
-    return kind === "image" ? muse.cap_image === true : muse.cap_video === true;
-  });
+  options?: {
+    preferredAgent?: unknown;
+    excludeAgentIds?: unknown;
+  },
+): { assigned: MuseRow[]; preferredRecipient?: string; excludeRecipients: string[] } {
+  const resolvedMuses = resolveConfiguredProjectMuses(project);
+  const allCapable = resolvedMuses.filter((muse) => museSupportsKind(muse, kind));
 
-  if (capable.length === 0) {
+  if (allCapable.length === 0) {
     throw new StudioError(400, "no_capable_muse", `No configured Muse in this project supports ${kind} generation`);
+  }
+
+  let preferredRecipient: string | undefined;
+  if (options?.preferredAgent !== undefined) {
+    if (typeof options.preferredAgent !== "string" || !options.preferredAgent.trim()) {
+      throw new StudioError(400, "invalid_preferred_agent", "preferred_agent must be a non-empty string");
+    }
+    const matched = findConfiguredMuseByIdOrRecipient(resolvedMuses, options.preferredAgent);
+    if (!matched) {
+      throw new StudioError(400, "invalid_preferred_agent", "preferred_agent is not in the project's agent pool", {
+        agent_id: options.preferredAgent,
+      });
+    }
+    if (!museSupportsKind(matched, kind)) {
+      throw new StudioError(400, "agent_capability_mismatch", `preferred_agent does not support ${kind} generation`, {
+        agent_id: options.preferredAgent,
+        required_capability: kind,
+      });
+    }
+    preferredRecipient = matched.recipient;
+  }
+
+  const excludeRecipientsSet = new Set<string>();
+  if (options?.excludeAgentIds !== undefined) {
+    if (!Array.isArray(options.excludeAgentIds)) {
+      throw new StudioError(400, "invalid_exclude_agent_ids", "exclude_agent_ids must be an array of agent IDs");
+    }
+    for (const rawExclude of options.excludeAgentIds) {
+      if (typeof rawExclude !== "string" || !rawExclude.trim()) {
+        throw new StudioError(400, "invalid_exclude_agent_ids", "Every exclude_agent_ids entry must be a non-empty string");
+      }
+      const matched = findConfiguredMuseByIdOrRecipient(resolvedMuses, rawExclude);
+      if (!matched) {
+        throw new StudioError(400, "invalid_exclude_agent_ids", "exclude_agent_ids contains an agent not in the project's agent pool", {
+          agent_id: rawExclude,
+        });
+      }
+      if (!museSupportsKind(matched, kind)) {
+        throw new StudioError(400, "agent_capability_mismatch", `exclude_agent_ids contains an agent that does not support ${kind} generation`, {
+          agent_id: rawExclude,
+          required_capability: kind,
+        });
+      }
+      excludeRecipientsSet.add(matched.recipient.toLowerCase());
+    }
+  }
+
+  if (preferredRecipient && excludeRecipientsSet.has(preferredRecipient.toLowerCase())) {
+    throw new StudioError(400, "preferred_agent_excluded", "preferred_agent cannot also be in exclude_agent_ids", {
+      preferred_agent: options?.preferredAgent,
+    });
+  }
+
+  const capable = allCapable.filter((muse) => !excludeRecipientsSet.has(muse.recipient.toLowerCase()));
+  if (capable.length === 0) {
+    throw new StudioError(400, "no_capable_muse", `No eligible ${kind} workers remain after exclusions`);
   }
 
   if (!allowPartial && count > capable.length) {
@@ -4552,8 +4645,13 @@ function assignGenerationMuses(
     throw new StudioError(503, "no_live_muse", `No Live Muse available for ${kind} generation (${capable.length} capable Muse(s) are standby or offline)`);
   }
 
+  const healthyCapable = liveCapable.filter((muse) => !isWorkerInCooldown(project.owner_id, muse.recipient));
+  if (healthyCapable.length === 0) {
+    throw new StudioError(503, "no_live_muse", `All live capable workers for ${kind} generation are currently in cooldown`);
+  }
+
   const { eligible: eligibleCapable, exhausted: exhaustedCapable } =
-    selectNonExhaustedAgents(project.owner_id, liveCapable);
+    selectNonExhaustedAgents(project.owner_id, healthyCapable);
   if (refreshQuota && exhaustedCapable.length > 0) {
     checkProductionQuotas(project.owner_id, exhaustedCapable);
   }
@@ -4567,11 +4665,44 @@ function assignGenerationMuses(
     kind,
     eligibleCapable,
     jobCount,
+    preferredRecipient,
   );
   if (!assignedMuses) {
     throw new StudioError(404, "project_not_found");
   }
-  return assignedMuses;
+  return {
+    assigned: assignedMuses,
+    ...(preferredRecipient ? { preferredRecipient } : {}),
+    excludeRecipients: [...excludeRecipientsSet],
+  };
+}
+
+function selectFailoverDeskMuse(
+  project: ToolProjectDbRow,
+  kind: "image" | "video",
+  ownerId: string,
+  excludedRecipients: ReadonlySet<string>,
+  preferredRecipient?: string,
+): MuseRow | null {
+  const candidates = resolveConfiguredProjectMuses(project).filter(
+    (muse) =>
+      museSupportsKind(muse, kind) &&
+      !excludedRecipients.has(muse.recipient.toLowerCase()) &&
+      isMuseLive(muse) &&
+      !isWorkerInCooldown(ownerId, muse.recipient),
+  );
+  if (candidates.length === 0) return null;
+  const { eligible } = selectNonExhaustedAgents(ownerId, candidates);
+  if (eligible.length === 0) return null;
+  const picked = reserveMuseRoundRobinTx.immediate(
+    project.id,
+    ownerId,
+    kind,
+    eligible,
+    1,
+    preferredRecipient,
+  );
+  return picked?.[0] ?? null;
 }
 
 function refreshGenerationQuota(ownerId: string, assignedMuses: MuseRow[]): void {
@@ -4702,7 +4833,7 @@ export async function handleProjectGenerate(
 
   let assignedMuses: MuseRow[];
   try {
-    assignedMuses = assignGenerationMuses(project, kind, count, true);
+    assignedMuses = assignGenerationMuses(project, kind, count, true).assigned;
   } catch (error) {
     if (!(error instanceof StudioError)) throw error;
     res.status(error.status).json({ error: error.code, message: error.message });
@@ -5087,6 +5218,58 @@ const deskScenePlan = (raw: unknown, index: number, total: number): CinemaFlowSc
   };
 };
 
+function validateDeskReferenceAssetIds(opts: {
+  projectId: string;
+  ownerId: string;
+  rawRefs: unknown;
+  maxRefs: number;
+  sceneId?: string;
+}): string[] {
+  const { projectId, ownerId, rawRefs, maxRefs, sceneId } = opts;
+  const sceneMeta = sceneId ? { scene_id: sceneId } : {};
+  if (!Array.isArray(rawRefs)) {
+    throw new StudioError(
+      400,
+      "invalid_reference_asset_ids",
+      "reference_asset_ids must be an array of asset UUIDs",
+      sceneMeta,
+    );
+  }
+  if (rawRefs.length > maxRefs) {
+    throw new StudioError(
+      400,
+      "reference_asset_limit_exceeded",
+      `Reference asset count (${rawRefs.length}) exceeds max_reference_assets (${maxRefs})`,
+      {
+        max_reference_assets: maxRefs,
+        received_count: rawRefs.length,
+        ...sceneMeta,
+      },
+    );
+  }
+  const cleanRefs: string[] = [];
+  for (const id of rawRefs) {
+    if (typeof id !== "string" || !UUID_RE.test(id)) {
+      throw new StudioError(
+        400,
+        "invalid_asset_id",
+        "Each reference_asset_ids entry must be a valid UUID",
+        { asset_id: id, ...sceneMeta },
+      );
+    }
+    if (!resolveDeskAssetPath(projectId, ownerId, id)) {
+      throw new StudioError(
+        404,
+        "asset_not_found",
+        "Referenced asset was not found in this project",
+        { asset_id: id, ...sceneMeta },
+      );
+    }
+    cleanRefs.push(id);
+  }
+  return cleanRefs;
+}
+
 export const saveDeskStudioStoryboard = db.transaction(
   (projectId: string, ownerId: string, raw: unknown): ToolProjectRecord => {
     if (!isRecord(raw) || !Array.isArray(raw.scenes) || raw.scenes.length < 1 || raw.scenes.length > MAX_SCENE_COUNT) {
@@ -5113,15 +5296,14 @@ export const saveDeskStudioStoryboard = db.transaction(
         ? (value.referenceAssetIds ?? value.reference_asset_ids)
         : undefined;
       if (rawRefs !== undefined) {
-        if (!Array.isArray(rawRefs)) throw new StudioError(400, "invalid_reference_asset_ids");
         const maxRefs = project.tool_id === "ingredients" ? 5 : 2;
-        if (rawRefs.length > maxRefs) throw new StudioError(400, "invalid_reference_asset_ids");
-        const cleanRefs: string[] = [];
-        for (const id of rawRefs) {
-          if (typeof id !== "string" || !UUID_RE.test(id)) throw new StudioError(400, "invalid_asset_id");
-          if (!resolveDeskAssetPath(projectId, ownerId, id)) throw new StudioError(404, "asset_not_found");
-          cleanRefs.push(id);
-        }
+        const cleanRefs = validateDeskReferenceAssetIds({
+          projectId,
+          ownerId,
+          rawRefs,
+          maxRefs,
+          sceneId: plan.id,
+        });
         return { ...plan, referenceAssetIds: cleanRefs };
       }
       if (!Array.isArray(previousPlan.referenceAssetIds)) return plan;
@@ -5172,16 +5354,15 @@ export const saveDeskStudioStoryboard = db.transaction(
     const scenes = plans.map((plan) => {
       const existing: unknown = previousScenes[findStudioScene(previous, plan.id)];
       const current = isRecord(existing) ? existing : {};
-      const previousPlan = isRecord(current.plan) ? current.plan : {};
       const startFrame = isRecord(current.startFrame) ? current.startFrame : {};
       const endFrame = isRecord(current.endFrame) ? current.endFrame : {};
       const video = isRecord(current.video) ? current.video : {};
       return {
         ...current,
         plan,
-        startFrame: { ...startFrame, prompt: plan.startPrompt === previousPlan.startPrompt ? startFrame.prompt ?? plan.startPrompt : plan.startPrompt },
-        endFrame: { ...endFrame, prompt: plan.endPrompt === previousPlan.endPrompt ? endFrame.prompt ?? plan.endPrompt : plan.endPrompt },
-        video: { ...video, customVideoPrompt: plan.videoPrompt === previousPlan.videoPrompt ? video.customVideoPrompt ?? plan.videoPrompt : plan.videoPrompt },
+        startFrame: { ...startFrame, prompt: plan.startPrompt },
+        endFrame: { ...endFrame, prompt: plan.endPrompt },
+        video: { ...video, customVideoPrompt: plan.videoPrompt },
       };
     });
     const topic = typeof raw.topic === "string" ? raw.topic.trim() : extractSummaryFromState(previous).topic;
@@ -5222,24 +5403,159 @@ function listStudioJobRows(projectId: string, ownerId: string): ToolGenerationJo
   ).all(projectId, ownerId) as ToolGenerationJobDbRow[];
 }
 
+export type DeskJobErrorCode =
+  | "content_policy_rejected"
+  | "invalid_input"
+  | "worker_quota_exceeded"
+  | "worker_timeout"
+  | "upstream_error"
+  | "generation_failed";
+
+export interface ClassifiedDeskJobError {
+  code: DeskJobErrorCode;
+  message: string;
+  retryable: boolean;
+}
+
+export function sanitizeDiagnosticMessage(raw: string): string {
+  let text = raw
+    // Drop stack trace frames
+    .replace(/\r?\n\s*at\s+[\s\S]*$/i, "")
+    // Strip URL query strings and fragments
+    .replace(/(https?:\/\/[^\s?#]+)[?#][^\s]*/gi, "$1")
+    // Redact emails
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[redacted-email]")
+    // Redact Bearer/Authorization tokens and common secret prefixes
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[redacted-token]")
+    .replace(/\b(sk-|relay_|rk_|pk_)[A-Za-z0-9_-]{8,}\b/gi, "[redacted-token]")
+    .replace(/\b([a-z_]*(?:token|secret|password|api_key|apikey|key)\s*[=:]\s*)([^\s,;]+)/gi, "$1[redacted]")
+    // Redact long hex strings (e.g. 24+ hex chars)
+    .replace(/\b[0-9a-f]{24,}\b/gi, "[redacted-hex]")
+    // Redact Windows/Unix local filesystem paths
+    .replace(/[A-Za-z]:\\[^\s"'`<>|]+/g, "[redacted-path]")
+    .replace(/(?:^|[\s(])(\/(?:mnt|home|Users|tmp|var|etc|opt|srv|root|app)\/[^\s"'`<>)]+)/g, (full, p1: string) =>
+      full.replace(p1, "[redacted-path]"),
+    )
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (text.length > 240) {
+    text = `${text.slice(0, 237)}...`;
+  }
+  return text;
+}
+
+export function classifyDeskJobError(rawError: string | null | undefined): ClassifiedDeskJobError {
+  const raw = typeof rawError === "string" ? rawError.trim() : "";
+  const lower = raw.toLowerCase();
+  const sanitized = sanitizeDiagnosticMessage(raw);
+  const genericSignals = new Set(["", "muse_job_failed", "muse_generation_failed", "generation_failed"]);
+
+  if (
+    /content_policy_rejected|safety_check_failed|safety_check|content_policy|policy_rejected|policy violation|blocked by safety|unsafe content|prohibited content|\bnsfw\b|\bmoderation\b/.test(
+      lower,
+    )
+  ) {
+    return {
+      code: "content_policy_rejected",
+      message:
+        sanitized && !genericSignals.has(lower)
+          ? sanitized
+          : "Request rejected by upstream content safety policy.",
+      retryable: false,
+    };
+  }
+
+  if (
+    /invalid_input|invalid_params|invalid_prompt|invalid_aspect_ratio|invalid_reference|asset_not_found|out_of_scope|unsupported_media|bad_request|400 bad request/.test(
+      lower,
+    )
+  ) {
+    return {
+      code: "invalid_input",
+      message:
+        sanitized && !genericSignals.has(lower)
+          ? sanitized
+          : "Request failed due to invalid input parameters or missing reference assets.",
+      retryable: false,
+    };
+  }
+
+  if (
+    /worker_quota_exceeded|agent_quota_unavailable|agent_quota_exhausted|quota_exceeded|quota exhausted|insufficient quota|rate_limit|rate limit|too many requests|\b429\b|credit_exhausted|out of credits/.test(
+      lower,
+    )
+  ) {
+    return {
+      code: "worker_quota_exceeded",
+      message:
+        sanitized && !genericSignals.has(lower)
+          ? sanitized
+          : "Assigned worker reported quota or rate-limit exhaustion.",
+      retryable: true,
+    };
+  }
+
+  if (
+    /worker_timeout|job_timeout_300s|\btimeout\b|timed out|etimedout|deadline exceeded|504 gateway timeout/.test(
+      lower,
+    )
+  ) {
+    return {
+      code: "worker_timeout",
+      message:
+        sanitized && !genericSignals.has(lower)
+          ? sanitized
+          : "Assigned worker timed out before returning a result.",
+      retryable: true,
+    };
+  }
+
+  if (
+    /upstream_error|server_restarted|generation_worker_failed|muse_job_insert_failed|agent_unavailable|client_disconnected|econnreset|econnrefused|enotfound|\b502\b|\b503\b|\b500\b|internal server error|service unavailable|bad gateway|network error|fetch failed|\bupstream\b/.test(
+      lower,
+    )
+  ) {
+    return {
+      code: "upstream_error",
+      message:
+        sanitized && !genericSignals.has(lower)
+          ? sanitized
+          : "Assigned worker encountered a temporary upstream or infrastructure error.",
+      retryable: true,
+    };
+  }
+
+  return {
+    code: "generation_failed",
+    message:
+      sanitized && !genericSignals.has(lower)
+        ? `Upstream failed without a specific diagnostic category: ${sanitized}`
+        : "Upstream failed without providing a diagnostic detail.",
+    retryable: false,
+  };
+}
+
 function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unknown>) {
-  const retryableCodes = [
-    "server_restarted", "generation_worker_failed", "muse_job_insert_failed",
-    "job_timeout_300s", "client_disconnected", "agent_quota_unavailable", "agent_unavailable",
-  ];
-  const publicCodes = [...retryableCodes, "asset_not_found", "safety_check_failed", "out_of_scope", "muse_job_failed", "invalid_params"];
-  const rawErr = row.error ?? "";
-  const isInvalidParams = rawErr === "invalid_params" || rawErr.startsWith("invalid_params:");
-  const code = isInvalidParams
-    ? "invalid_params"
-    : publicCodes.includes(rawErr)
-      ? rawErr
-      : "generation_failed";
-  const message = isInvalidParams && rawErr.includes(":")
-    ? rawErr.slice(rawErr.indexOf(":") + 1).replace(/[\r\n]+/g, " ").trim().slice(0, 200)
-    : undefined;
-  const retryable = row.status === "failed" && retryableCodes.includes(code)
-    && !studioRelayWorkPending(row.project_id, row.owner_id, { jobId: row.id });
+  const agents = parseJobsMetaJson(row.jobs_meta_json);
+  const latestAgent = agents.length > 0 ? agents[agents.length - 1] : undefined;
+  const assigned_agent =
+    latestAgent && typeof latestAgent.recipient === "string" && latestAgent.recipient.trim()
+      ? {
+          id: latestAgent.recipient,
+          name:
+            typeof latestAgent.muse_name === "string" && latestAgent.muse_name.trim()
+              ? latestAgent.muse_name
+              : latestAgent.recipient,
+        }
+      : null;
+
+  const classified = classifyDeskJobError(row.error);
+  const retryable =
+    row.status === "failed" &&
+    classified.retryable &&
+    !studioRelayWorkPending(row.project_id, row.owner_id, { jobId: row.id });
   return {
     id: row.id,
     project_id: row.project_id,
@@ -5247,13 +5563,17 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
     kind: row.kind,
     node_type: row.node_type,
     status: row.status === "done" ? "succeeded" : row.status,
+    assigned_agent,
     result_asset_ids: parseStringArray(row.result_asset_ids_json),
     ...(row.desk_launch_json && (JSON.parse(row.desk_launch_json) as DeskLaunch).reviewCandidates
       ? { review_candidates: true, worker_count: row.expected_count }
       : row.expected_count > 1
         ? { worker_count: row.expected_count }
         : {}),
-    error: row.status === "failed" ? { code, ...(message ? { message } : {}), retryable } : null,
+    error:
+      row.status === "failed"
+        ? { code: classified.code, message: classified.message, retryable }
+        : null,
     cancellation_requested: Boolean(row.cancel_requested_at),
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -5371,10 +5691,13 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   }
   const rawAssetIds = approvedRefs ?? requestedRefs ?? [];
   const maxRefs = kind === "image" ? 4 : videoMode === "frames" ? 2 : 5;
-  if (!Array.isArray(rawAssetIds)) {
-    throw new StudioError(400, "invalid_reference_asset_ids");
-  }
-  const assetIds = videoMode === "frames" ? rawAssetIds.slice(0, 2) : rawAssetIds;
+  const assetIds = validateDeskReferenceAssetIds({
+    projectId,
+    ownerId,
+    rawRefs: rawAssetIds,
+    maxRefs,
+    sceneId,
+  });
   if (videoMode === "frames") {
     if (assetIds.length !== 2 || assetIds[0] === assetIds[1]) {
       throw new StudioError(400, "frames_require_start_end");
@@ -5403,14 +5726,6 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
       }
     }
   }
-  if (assetIds.length > maxRefs) {
-    throw new StudioError(400, "invalid_reference_asset_ids");
-  }
-  for (const id of new Set<unknown>(assetIds)) {
-    if (typeof id !== "string" || !UUID_RE.test(id)) throw new StudioError(400, "invalid_asset_id");
-    const path = resolveDeskAssetPath(projectId, ownerId, id);
-    if (!path) throw new StudioError(404, "asset_not_found");
-  }
   const reviewCandidates = (kind === "image" || kind === "video") && raw.review_candidates === true;
   if ((raw.review_candidates !== undefined && typeof raw.review_candidates !== "boolean") ||
       (raw.review_candidates === true && !reviewCandidates)) {
@@ -5426,7 +5741,11 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     );
     if (alreadySelected) throw new StudioError(409, "frame_already_selected");
   }
-  const assigned = assignGenerationMuses(project, kind, count, false, reviewCandidates);
+  const assignment = assignGenerationMuses(project, kind, count, false, reviewCandidates, {
+    preferredAgent: raw.preferred_agent,
+    excludeAgentIds: raw.exclude_agent_ids,
+  });
+  const assigned = assignment.assigned;
   const jobsMeta = assigned.map((agent, index): GenerationJobMeta => ({
     index, recipient: agent.recipient, muse_name: agent.name,
   }));
@@ -5439,6 +5758,8 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   const spec: DeskLaunch = {
     prompt, aspectRatio, durationSeconds,
     ...(reviewCandidates ? { reviewCandidates } : {}),
+    ...(assignment.preferredRecipient ? { preferredAgentRecipient: assignment.preferredRecipient } : {}),
+    ...(assignment.excludeRecipients.length > 0 ? { excludeAgentRecipients: assignment.excludeRecipients } : {}),
     referenceAssetIds: [...new Set<string>(assetIds)],
     ...(kind === "image" ? {
       characterReferencePaths: readCharacterImages(state)
@@ -5592,9 +5913,36 @@ interface DeskLaunch {
   referenceAssetIds: string[];
   characterReferencePaths?: string[];
   reviewCandidates?: boolean;
+  preferredAgentRecipient?: string;
+  excludeAgentRecipients?: string[];
   videoMode?: "frames" | "ingredients";
   conversationId: string;
 }
+
+const MAX_DESK_FAILOVER_HOPS = 2;
+
+const reassignDeskJobSlotMetaTx = db.transaction(
+  (
+    jobId: string,
+    projectId: string,
+    ownerId: string,
+    slotIndex: number,
+    nextMuse: MuseRow,
+  ): boolean => {
+    const current = getStudioJobRow(projectId, ownerId, jobId);
+    if (!current || current.status !== "running") return false;
+    const meta = parseJobsMetaJson(current.jobs_meta_json);
+    const updatedMeta = meta.map((item) =>
+      item.index === slotIndex
+        ? { index: item.index, recipient: nextMuse.recipient, muse_name: nextMuse.name }
+        : item,
+    );
+    db.prepare(
+      "UPDATE relay_tool_generation_jobs SET jobs_meta_json = ?, updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
+    ).run(JSON.stringify(updatedMeta), new Date().toISOString(), jobId, projectId, ownerId);
+    return true;
+  },
+);
 
 let deskStudioDraining = false;
 relayEvents.onRelayShutdown(() => {
@@ -5634,23 +5982,76 @@ function scheduleDeskStudioJob(jobId: string): void {
       .run(new Date().toISOString(), jobId);
     relayEvents.emitToolProjectUpdated(projectId);
 
-    const startJob = async (agent: MuseRow, index: number): Promise<GenerateJobResult> => {
+    const startJob = async (initialAgent: MuseRow, index: number): Promise<GenerateJobResult> => {
       const completed = existingResults.get(index);
       if (completed) return completed;
-      const messageId = agents[index]?.message_id;
-      const live = resolveMuseModelSync(ownerId, agent.recipient);
-      if (!messageId && (!live || refPaths.some((path) => !path))) {
-        return toGenerateErrorResult(index, agent, new Error(!live ? "agent_unavailable" : "asset_not_found"));
+      let currentAgent = initialAgent;
+      let messageId = agents[index]?.message_id;
+      const triedRecipients = new Set<string>([
+        initialAgent.recipient.toLowerCase(),
+        ...(spec.excludeAgentRecipients ?? []).map((r) => r.toLowerCase()),
+      ]);
+
+      for (let hop = 0; hop <= MAX_DESK_FAILOVER_HOPS; hop++) {
+        const live = resolveMuseModelSync(ownerId, currentAgent.recipient);
+        let attemptResult: GenerateJobResult;
+        if (!messageId && (!live || refPaths.some((path) => !path))) {
+          attemptResult = toGenerateErrorResult(
+            index,
+            currentAgent,
+            new Error(!live ? "agent_unavailable" : "asset_not_found"),
+          );
+        } else {
+          attemptResult = await runSingleMuseGenerationJob({
+            ownerId, projectId, targetLabel: formatManualTargetLabel(target, kind),
+            conversationId: spec.conversationId, jobIndex: index,
+            varyShot: !spec.reviewCandidates && row.expected_count > 1,
+            kind, prompt: spec.prompt, aspectRatio: spec.aspectRatio, durationSeconds: spec.durationSeconds,
+            refPaths: launchReferencePaths,
+            videoMode: spec.videoMode,
+            targetMuse: live ?? currentAgent, detachedJobId: jobId, signal: controller.signal, resumeMessageId: messageId,
+          });
+        }
+
+        if (attemptResult.file_paths.some((p) => typeof p === "string" && p.trim().length > 0)) {
+          recordWorkerSuccess(ownerId, currentAgent.recipient);
+          return attemptResult;
+        }
+
+        const classified = classifyDeskJobError(attemptResult.error);
+        if (!classified.retryable) {
+          return attemptResult;
+        }
+
+        recordWorkerInfraFailure(ownerId, currentAgent.recipient);
+
+        if (controller.signal.aborted || hop >= MAX_DESK_FAILOVER_HOPS) {
+          return attemptResult;
+        }
+        const currentJob = getStudioJobRow(projectId, ownerId, jobId);
+        if (!currentJob || currentJob.status !== "running") {
+          return attemptResult;
+        }
+        const projectRow = getStudioProjectRow(projectId, ownerId);
+        const nextMuse = selectFailoverDeskMuse(
+          projectRow,
+          kind,
+          ownerId,
+          triedRecipients,
+          spec.preferredAgentRecipient,
+        );
+        if (!nextMuse) {
+          return attemptResult;
+        }
+        if (!reassignDeskJobSlotMetaTx.immediate(jobId, projectId, ownerId, index, nextMuse)) {
+          return attemptResult;
+        }
+        triedRecipients.add(nextMuse.recipient.toLowerCase());
+        currentAgent = nextMuse;
+        messageId = undefined;
+        relayEvents.emitToolProjectUpdated(projectId);
       }
-      return runSingleMuseGenerationJob({
-        ownerId, projectId, targetLabel: formatManualTargetLabel(target, kind),
-        conversationId: spec.conversationId, jobIndex: index,
-        varyShot: !spec.reviewCandidates && row.expected_count > 1,
-        kind, prompt: spec.prompt, aspectRatio: spec.aspectRatio, durationSeconds: spec.durationSeconds,
-        refPaths: launchReferencePaths,
-        videoMode: spec.videoMode,
-        targetMuse: live ?? agent, detachedJobId: jobId, signal: controller.signal, resumeMessageId: messageId,
-      });
+      return toGenerateErrorResult(index, currentAgent, new Error("upstream_error"));
     };
     void runDetachedGeneration({
       ownerId, projectId, target, jobId, assignedMuses: assigned, startJob,
@@ -6139,7 +6540,7 @@ export async function generateDeskCharacterReference(
   if (deskStudioDraining || isSubmitFrozen()) throw new StudioError(503, "submit_frozen");
   const rawCount = req.body.count ?? state.genCountPerNode ?? 1;
   const count = Math.max(1, Math.min(Number.isInteger(Number(rawCount)) ? Number(rawCount) : 1, 10));
-  const workers = assignGenerationMuses(project, "image", count, false);
+  const workers = assignGenerationMuses(project, "image", count, false).assigned;
   if (workers.length === 0) throw new StudioError(503, "no_live_muse");
   const conversation = ensureCinemaManagerConversation(projectId, ownerId, false);
   const aspectRatio = typeof state.aspectRatio === "string" ? state.aspectRatio : "1:1";
