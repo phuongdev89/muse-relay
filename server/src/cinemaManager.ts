@@ -104,6 +104,7 @@ export interface NodeProgressState {
   roundRecipients?: string[];
   timedOutRecipients?: string[];
   rejectedCounts?: Record<string, number>;
+  preferredRecipient?: string;
   excludedRecipients?: string[];
   candidates?: NodeCandidate[];
   safetyRevisionPending?: ActiveJob;
@@ -3345,6 +3346,7 @@ export function selectNextFreeAgent(opts: {
   fallbackQaScoreMap?: Map<string, number>;
   usedInRound?: Set<string>;
   timedOutRecipients?: Set<string>;
+  preferredRecipient?: string;
   excludedRecipients?: Set<string>;
   rejectedCounts?: Record<string, number>;
   nowMs?: number;
@@ -3359,6 +3361,7 @@ export function selectNextFreeAgent(opts: {
     fallbackQaScoreMap,
     usedInRound,
     timedOutRecipients,
+    preferredRecipient,
     excludedRecipients,
     rejectedCounts,
     nowMs: providedNowMs,
@@ -3366,9 +3369,11 @@ export function selectNextFreeAgent(opts: {
   if (!capable.length) return undefined;
   const nowMs = providedNowMs ?? Date.now();
   const start = Number(cursors[kind] || 0);
+  const preferredLower = preferredRecipient?.trim().toLowerCase();
   const candidates: Array<{
     muse: MuseRow;
     rrIndex: number;
+    preferred: boolean;
     unusedInRound: boolean;
     rejections: number;
     freeQuotaPercent: number;
@@ -3401,6 +3406,7 @@ export function selectNextFreeAgent(opts: {
     candidates.push({
       muse: candidate,
       rrIndex,
+      preferred: Boolean(preferredLower && rec === preferredLower),
       unusedInRound: !(usedInRound?.has(rec) ?? false),
       rejections,
       freeQuotaPercent: usage?.freePercent ?? 0,
@@ -3422,6 +3428,7 @@ export function selectNextFreeAgent(opts: {
     // 2. Prefer agent whose email does not end with gmail.com.
     if (a.nonGmailEmail !== b.nonGmailEmail) return a.nonGmailEmail ? -1 : 1;
     // Secondary scheduling mechanisms (only after priorities 1-2, before priority 3).
+    if (a.preferred !== b.preferred) return a.preferred ? -1 : 1;
     if (a.unusedInRound !== b.unusedInRound) return a.unusedInRound ? -1 : 1;
     if (a.rejections !== b.rejections) return a.rejections - b.rejections;
     // 3. Prefer agent with more additional quota.
@@ -4793,6 +4800,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               fallbackQaScoreMap,
               usedInRound,
               timedOutRecipients,
+              preferredRecipient: progress.nodes[key]?.preferredRecipient,
               excludedRecipients: excludedSet,
               rejectedCounts: progress.nodes[key]?.rejectedCounts,
               nowMs,
@@ -5642,6 +5650,8 @@ export async function retryCinemaNode(opts: {
   projectId: string;
   ownerId: string;
   targetKey: string;
+  preferredAgent?: string;
+  excludeAgentIds?: string[];
 }): Promise<{ ok: boolean; reason?: string; target_key?: string; node_status?: string }> {
   const target = parseTargetSpecFromNodeKey(opts.targetKey);
   if (!target) return { ok: false, reason: "invalid_target_key" };
@@ -5699,6 +5709,14 @@ export async function retryCinemaNode(opts: {
         }
         if (progress.nodes && opts.targetKey in progress.nodes) {
           delete progress.nodes[opts.targetKey];
+        }
+        if (opts.preferredAgent || opts.excludeAgentIds?.length) {
+          progress.nodes = progress.nodes ?? {};
+          progress.nodes[opts.targetKey] = {
+            attempts: 0,
+            ...(opts.preferredAgent ? { preferredRecipient: opts.preferredAgent } : {}),
+            ...(opts.excludeAgentIds?.length ? { excludedRecipients: opts.excludeAgentIds } : {}),
+          };
         }
         if (progress.pendingQa && opts.targetKey in progress.pendingQa) {
           delete progress.pendingQa[opts.targetKey];
