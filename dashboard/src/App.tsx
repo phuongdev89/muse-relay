@@ -182,6 +182,19 @@ export default function App() {
     return data;
   }, []);
 
+  useEffect(() => {
+    if (!activeStudioConvoId) return;
+    const conv = conversations.find((c) => c.id === activeStudioConvoId);
+    if (!conv) {
+      void loadConversations();
+      void loadProjects();
+      return;
+    }
+    if (!projects.some((p) => p.id === conv.project_id)) {
+      void loadProjects();
+    }
+  }, [activeStudioConvoId, conversations, projects, loadConversations, loadProjects]);
+
   const loadFleet = useCallback(async () => {
     const { items, error } = await fetchFleetActivity(FLEET_ACTIVITY_PAGE_SIZE);
     setFleetLoading(false);
@@ -765,6 +778,7 @@ export default function App() {
                     if (!studioConvo || !studioConvoProject) return undefined;
                     return (
                       <ConversationRoom
+                        key={studioConvo.id}
                         project={studioConvoProject}
                         conversation={studioConvo}
                         muses={muses}
