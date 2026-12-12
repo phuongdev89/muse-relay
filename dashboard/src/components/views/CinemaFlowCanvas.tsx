@@ -16,6 +16,7 @@ import {
   getPreviousFrameNodePreview,
 } from "../studio/canvasPreview";
 import { downloadGatewayFile, ResourceThumbImage, ResourceVideoPlayer } from "../studio/canvasMedia";
+import { downloadReleaseZipArchive, ReleaseNodeCard } from "../studio/ReleaseNodeCard";
 import { CinemaFlowPreviewModal } from "../studio/CinemaFlowPreviewModal";
 import {
   MAX_IMAGE_REF_PATHS,
@@ -59,6 +60,12 @@ import { museConnectionInfo } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
 import { isImageAgent } from "../../lib/imageAgents";
 import {
+  computeReleaseNodePosition,
+  isReleaseNodeKey,
+  reconcileReleaseAfterStoryboardChange,
+  RELEASE_NODE_KEY,
+} from "../../lib/releaseZip";
+import {
   dedupeMediaRefs,
   findStudioTool,
   formatDeskOperator,
@@ -75,6 +82,7 @@ import type {
   CinemaFlowMediaRef,
   CinemaFlowNodePosition,
   CinemaFlowProjectState,
+  CinemaFlowReleaseState,
   CinemaFlowScenePlan,
   CinemaFlowSceneRole,
   CinemaFlowSceneState,
@@ -238,7 +246,7 @@ function sanitizeEdges(
   const seen = new Set<string>();
   const out: CinemaFlowEdge[] = [];
   const inBounds = (key: string): boolean => {
-    if (isAssetNodeKey(key)) return true;
+    if (isAssetNodeKey(key) || isReleaseNodeKey(key)) return true;
     if (maxScenes === undefined) return true;
     const f = parseFrameNodeKey(key);
     if (f) return f.index >= 0 && f.index < maxScenes;
@@ -298,6 +306,7 @@ function formatNodeLabel(
   sceneList: CinemaFlowSceneState[],
   isIngredients = false,
 ): string {
+  if (isReleaseNodeKey(nodeKey)) return "Release";
   const frameParsed = parseFrameNodeKey(nodeKey);
   if (frameParsed) {
     const id =
@@ -643,10 +652,36 @@ function hydrateState(
 
   const frameEdgeValidator = (key: string): boolean =>
     isIngredients ? parseFrameNodeKey(key)?.type === "start" : isFrameNodeKey(key);
+  const hasReleaseObj =
+    Boolean(r.release && typeof r.release === "object" && !Array.isArray(r.release));
+  const release: CinemaFlowReleaseState | null = hasReleaseObj
+    ? {
+        ...(typeof (r.release as Record<string, unknown>).createdAt === "number"
+          ? { createdAt: (r.release as Record<string, unknown>).createdAt as number }
+          : {}),
+      }
+    : null;
+  if (release) {
+    if (!nodePositions[RELEASE_NODE_KEY]) {
+      nodePositions[RELEASE_NODE_KEY] = computeReleaseNodePosition(
+        nodePositions,
+        scenes.length,
+        CARD_WIDTH,
+        ROOT_WIDTH,
+      );
+    }
+  } else {
+    delete nodePositions[RELEASE_NODE_KEY];
+  }
   const hydratedImageEdges =
     sanitizeEdges(r.imageEdges, frameEdgeValidator, scenes.length) ??
     (scenes.length > 0 ? buildDefaultImageEdges(scenes.length, isIngredients) : []);
-  const hydratedVideoEdges = sanitizeEdges(r.videoEdges, isVideoNodeKey, scenes.length) ?? [];
+  const hydratedVideoEdges =
+    sanitizeEdges(
+      r.videoEdges,
+      (k) => isVideoNodeKey(k) || (Boolean(release) && isReleaseNodeKey(k)),
+      scenes.length,
+    ) ?? [];
   const imageAgentId =
     typeof r.imageAgentId === "string"
       ? r.imageAgentId
@@ -674,6 +709,7 @@ function hydrateState(
     nodePositions,
     imageEdges: hydratedImageEdges,
     videoEdges: hydratedVideoEdges,
+    release,
     ...(r.referenceOrder && typeof r.referenceOrder === "object" && !Array.isArray(r.referenceOrder)
       ? { referenceOrder: r.referenceOrder as Record<string, string[]> }
       : {}),
@@ -699,6 +735,7 @@ function buildPersistableSnapshot(params: {
   nodePositions: Record<string, CinemaFlowNodePosition>;
   imageEdges?: CinemaFlowEdge[];
   videoEdges?: CinemaFlowEdge[];
+  release?: CinemaFlowReleaseState | null;
   referenceOrder?: Record<string, string[]>;
 }): CinemaFlowProjectState {
   return {
@@ -750,6 +787,7 @@ function buildPersistableSnapshot(params: {
     nodePositions: params.nodePositions,
     imageEdges: params.imageEdges ?? [],
     videoEdges: params.videoEdges ?? [],
+    ...(params.release ? { release: params.release } : { release: null }),
     ...(params.referenceOrder ? { referenceOrder: params.referenceOrder } : {}),
   };
 }
@@ -1482,6 +1520,12 @@ export function CinemaFlowCanvas(props: {
   const [videoEdges, setVideoEdges] = useState<CinemaFlowEdge[]>(
     initialHydrated.videoEdges ?? [],
   );
+  const [releaseNode, setReleaseNode] = useState<CinemaFlowReleaseState | null>(
+    initialHydrated.release ?? null,
+  );
+  const releaseNodeRef = useRef<CinemaFlowReleaseState | null>(releaseNode);
+  releaseNodeRef.current = releaseNode;
+  const [isDownloadingReleaseZip, setIsDownloadingReleaseZip] = useState(false);
 
   const [isPlanning, setIsPlanning] = useState(false);
   const [planningProgress, setPlanningProgress] = useState<{ chars: number; phase?: string } | null>(
@@ -1521,6 +1565,7 @@ export function CinemaFlowCanvas(props: {
         nodePositions: initialHydrated.nodePositions,
         imageEdges: initialHydrated.imageEdges ?? [],
         videoEdges: initialHydrated.videoEdges ?? [],
+        release: initialHydrated.release ?? null,
       }),
     [initialHydrated],
   );
@@ -1925,6 +1970,70 @@ export function CinemaFlowCanvas(props: {
     setAssets((prev) => [...prev, newAsset]);
   }, []);
 
+  const handleAddReleaseNode = useCallback(() => {
+    if (releaseNodeRef.current) {
+      toast("Mỗi canvas chỉ được có tối đa 1 node Release.");
+      return;
+    }
+    setNodePositions((prev) => ({
+      ...prev,
+      [RELEASE_NODE_KEY]: computeReleaseNodePosition(
+        prev,
+        scenesRef.current.length,
+        CARD_WIDTH,
+        ROOT_WIDTH,
+      ),
+    }));
+    setReleaseNode({ createdAt: Date.now() });
+  }, []);
+
+  const handleDeleteReleaseNode = useCallback(() => {
+    setReleaseNode(null);
+    setVideoEdges((prev) =>
+      prev.filter((e) => e.to !== RELEASE_NODE_KEY && e.from !== RELEASE_NODE_KEY),
+    );
+    setNodePositions((prev) => {
+      if (!(RELEASE_NODE_KEY in prev)) return prev;
+      const next = { ...prev };
+      delete next[RELEASE_NODE_KEY];
+      return next;
+    });
+    setPendingConnectFrom((prev) => (isReleaseNodeKey(prev) ? null : prev));
+  }, []);
+
+  const handleConnectAllVideosToRelease = useCallback(() => {
+    if (!releaseNodeRef.current) return;
+    setVideoEdges((prev) => {
+      const existing = new Set(
+        prev.filter((e) => e.to === RELEASE_NODE_KEY).map((e) => e.from),
+      );
+      const additions: CinemaFlowEdge[] = [];
+      for (let i = 0; i < scenesRef.current.length; i++) {
+        const fromKey = `video_${i}`;
+        if (!existing.has(fromKey)) {
+          additions.push({ id: newUuid(), from: fromKey, to: RELEASE_NODE_KEY });
+        }
+      }
+      return additions.length > 0 ? [...prev, ...additions] : prev;
+    });
+  }, []);
+
+  const handleDownloadReleaseZip = useCallback(async () => {
+    if (isDownloadingReleaseZip) return;
+    setIsDownloadingReleaseZip(true);
+    try {
+      await downloadReleaseZipArchive({
+        projectName: project.name,
+        scenes: scenesRef.current,
+        videoEdges: videoEdgesRef.current,
+      });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : tNow("api.failed"));
+    } finally {
+      setIsDownloadingReleaseZip(false);
+    }
+  }, [isDownloadingReleaseZip, project.name]);
+
   const handleDeleteAsset = useCallback((idx: number) => {
     setAssets((prev) => prev.filter((_, i) => i !== idx));
     const remappedImg = remapAssetKeysAfterDelete(idx, imageEdgesRef.current, nodePositions);
@@ -2275,6 +2384,7 @@ export function CinemaFlowCanvas(props: {
         setNodePositions(next.nodePositions);
         setImageEdges(next.imageEdges ?? []);
         setVideoEdges(next.videoEdges ?? []);
+        setReleaseNode(next.release ?? null);
         setSaveStatus("saved");
         setManager(fresh.manager);
       } catch {
@@ -2395,6 +2505,7 @@ export function CinemaFlowCanvas(props: {
     setNodePositions(next.nodePositions);
     setImageEdges(next.imageEdges ?? []);
     setVideoEdges(next.videoEdges ?? []);
+    setReleaseNode(next.release ?? null);
     setPendingConnectFrom(null);
     setConnecting(null);
     const snap = buildPersistableSnapshot(next);
@@ -2481,6 +2592,7 @@ export function CinemaFlowCanvas(props: {
         nodePositions,
         imageEdges,
         videoEdges,
+        release: releaseNode,
       }),
     [
       topicInput,
@@ -2501,6 +2613,7 @@ export function CinemaFlowCanvas(props: {
       nodePositions,
       imageEdges,
       videoEdges,
+      releaseNode,
     ],
   );
   const serializedSnapshot = useMemo(
@@ -3120,9 +3233,16 @@ export function CinemaFlowCanvas(props: {
       });
       scenesRef.current = nextScenes;
       setScenes(nextScenes);
-      setNodePositions(computeInitialLayout(nextScenes.length, isIngredients));
+      const reconciled = reconcileReleaseAfterStoryboardChange({
+        release: releaseNodeRef.current,
+        nextPositions: computeInitialLayout(nextScenes.length, isIngredients),
+        nextSceneCount: nextScenes.length,
+        cardWidth: CARD_WIDTH,
+        rootWidth: ROOT_WIDTH,
+      });
+      setNodePositions(reconciled.nodePositions);
       setImageEdges(buildDefaultImageEdges(nextScenes.length, isIngredients));
-      setVideoEdges([]);
+      setVideoEdges(reconciled.videoEdges);
       setPendingConnectFrom(null);
       setConnecting(null);
       window.setTimeout(() => fitView(), 120);
@@ -4987,6 +5107,7 @@ export function CinemaFlowCanvas(props: {
             setNodePositions(restored.nodePositions);
             setImageEdges(restored.imageEdges ?? []);
             setVideoEdges(restored.videoEdges ?? []);
+            setReleaseNode(restored.release ?? null);
             setPreviewMedia(null);
             setCandidateModal(null);
             setPendingConnectFrom(null);
@@ -5166,8 +5287,10 @@ export function CinemaFlowCanvas(props: {
     }
     const assetToFrame = isAssetNodeKey(fromKey) && isFrameNodeKey(toKey);
     const assetToVideo = isAssetNodeKey(fromKey) && isVideoNodeKey(toKey);
+    const videoToRelease = isVideoNodeKey(fromKey) && isReleaseNodeKey(toKey);
     const bothFrame = (isFrameNodeKey(fromKey) && isFrameNodeKey(toKey)) || assetToFrame;
-    const bothVideo = (isVideoNodeKey(fromKey) && isVideoNodeKey(toKey)) || assetToVideo;
+    const bothVideo =
+      (isVideoNodeKey(fromKey) && isVideoNodeKey(toKey)) || assetToVideo || videoToRelease;
     if (!bothFrame && !bothVideo) {
       toast(tNow("cf.edgeIncompatible"));
       return;
@@ -5198,7 +5321,7 @@ export function CinemaFlowCanvas(props: {
         return;
       }
       const incomingCount = current.filter((e) => e.to === toKey).length + 1;
-      if (incomingCount + 2 > 6) {
+      if (!videoToRelease && incomingCount + 2 > 6) {
         toast(tNow("cf.edgeMaxRefsWarn", { max: 6 }));
       }
       setVideoEdges((prev) => [...prev, { id: newUuid(), from: fromKey, to: toKey }]);
@@ -5363,7 +5486,7 @@ export function CinemaFlowCanvas(props: {
         candidateTo !== null &&
         candidateTo !== connecting.fromKey &&
         (connecting.kind === "video"
-          ? isVideoNodeKey(candidateTo)
+          ? isVideoNodeKey(candidateTo) || isReleaseNodeKey(candidateTo)
           : isFrameNodeKey(candidateTo));
       setHoveredInPort(isCompatible ? candidateTo : null);
       return;
@@ -5600,8 +5723,10 @@ export function CinemaFlowCanvas(props: {
       videoEdges
         .filter((edge) => {
           const f = parseVideoNodeKey(edge.from);
+          if (!f || !scenes[f.index]) return false;
+          if (isReleaseNodeKey(edge.to)) return Boolean(releaseNode);
           const tNode = parseVideoNodeKey(edge.to);
-          return Boolean(f && tNode && scenes[f.index] && scenes[tNode.index]);
+          return Boolean(tNode && scenes[tNode.index]);
         })
         .map((edge) => {
           const p1 = getPortWorldPos(edge.from, "out");
@@ -5618,7 +5743,7 @@ export function CinemaFlowCanvas(props: {
             toLabel: formatNodeLabel(edge.to, scenes, isIngredients),
           };
         }),
-    [getPortWorldPos, isIngredients, scenes, videoEdges],
+    [getPortWorldPos, isIngredients, releaseNode, scenes, videoEdges],
   );
 
   const canBatchRenderAnyVideo = useMemo(
@@ -5726,97 +5851,117 @@ export function CinemaFlowCanvas(props: {
         </div>
 
         <div className="cf-topbar-right">
-          {!managerRunning && (
+          <div className="cf-topbar-group">
+            {!managerRunning && (
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={handleAddAsset}
+                title="Thêm node Tài sản"
+              >
+                + Tài sản
+              </button>
+            )}
             <button
               type="button"
               className="btn-ghost btn-sm"
-              onClick={handleAddAsset}
-              title="Thêm node Tài sản"
+              disabled={Boolean(releaseNode)}
+              onClick={handleAddReleaseNode}
+              title={releaseNode ? "Đã có node Release (tối đa 1)" : "Thêm node Release"}
             >
-              + Tài sản
-            </button>
-          )}
-          {scenes.length > 0 && (
-            <div className="cf-stats-pill">
-              <span>
-                {t("cf.totalDuration")} <strong>{totalDurationSeconds}s</strong>
-              </span>
-              <span className="cf-sep">|</span>
-              <span>
-                {t("cf.sceneColumns")} <strong>{scenes.length}</strong>
-              </span>
-            </div>
-          )}
-
-          <span className={`cf-save-pill state-${saveStatus}`}>
-            {saveStatus === "saving"
-              ? t("cf.saveStatusSaving")
-              : saveStatus === "dirty"
-                ? t("cf.saveStatusDirty")
-                : saveStatus === "error"
-                  ? t("cf.saveStatusError")
-                  : t("cf.saveStatusSaved")}
-          </span>
-
-          <div className="cf-zoom-bar">
-            <button
-              type="button"
-              className="cf-zoom-btn"
-              onClick={() => handleZoom(-0.15)}
-              title={t("cf.zoomOut")}
-              aria-label={t("cf.zoomOut")}
-            >
-              −
-            </button>
-            <span className="cf-zoom-pct">{Math.round(transform.zoom * 100)}%</span>
-            <button
-              type="button"
-              className="cf-zoom-btn"
-              onClick={() => handleZoom(0.15)}
-              title={t("cf.zoomIn")}
-              aria-label={t("cf.zoomIn")}
-            >
-              +
-            </button>
-            <button
-              type="button"
-              className="cf-zoom-btn cf-fit-btn"
-              onClick={fitView}
-              title={t("cf.fitView")}
-            >
-              Fit
+              + Release
             </button>
           </div>
 
-          <ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} />
+          <span className="cf-topbar-divider" aria-hidden="true" />
 
-          <button
-            type="button"
-            className="btn-ghost btn-sm"
-            onClick={() => setShowKnowledgeModal(true)}
-          >
-            <FileTextIcon size={13} />
-            <span>{t("cf.knowledgeBtn")}</span>
-          </button>
+          <div className="cf-topbar-group">
+            {scenes.length > 0 && (
+              <div className="cf-stats-pill">
+                <span>
+                  {t("cf.totalDuration")} <strong>{totalDurationSeconds}s</strong>
+                </span>
+                <span className="cf-sep">|</span>
+                <span>
+                  {t("cf.sceneColumns")} <strong>{scenes.length}</strong>
+                </span>
+              </div>
+            )}
 
-          <button
-            type="button"
-            className="btn-ghost btn-sm"
-            onClick={() => setShowGuideModal(true)}
-          >
-            <FileTextIcon size={13} />
-            <span>{t("insp.titleStudio")}</span>
-          </button>
+            <span className={`cf-save-pill state-${saveStatus}`}>
+              {saveStatus === "saving"
+                ? t("cf.saveStatusSaving")
+                : saveStatus === "dirty"
+                  ? t("cf.saveStatusDirty")
+                  : saveStatus === "error"
+                    ? t("cf.saveStatusError")
+                    : t("cf.saveStatusSaved")}
+            </span>
 
-          <button
-            type="button"
-            className={`btn-ghost btn-sm${inspectorOpen ? " active" : ""}`}
-            onClick={onToggleInspector}
-            aria-pressed={inspectorOpen}
-            title={t("insp.titleStudio")}
-          >
-            <PanelRightIcon size={14} />
-          </button>
+            <div className="cf-zoom-bar">
+              <button
+                type="button"
+                className="cf-zoom-btn"
+                onClick={() => handleZoom(-0.15)}
+                title={t("cf.zoomOut")}
+                aria-label={t("cf.zoomOut")}
+              >
+                −
+              </button>
+              <span className="cf-zoom-pct">{Math.round(transform.zoom * 100)}%</span>
+              <button
+                type="button"
+                className="cf-zoom-btn"
+                onClick={() => handleZoom(0.15)}
+                title={t("cf.zoomIn")}
+                aria-label={t("cf.zoomIn")}
+              >
+                +
+              </button>
+              <button
+                type="button"
+                className="cf-zoom-btn cf-fit-btn"
+                onClick={fitView}
+                title={t("cf.fitView")}
+              >
+                Fit
+              </button>
+            </div>
+          </div>
+
+          <span className="cf-topbar-divider" aria-hidden="true" />
+
+          <div className="cf-topbar-group">
+            <ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} />
+
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={() => setShowKnowledgeModal(true)}
+            >
+              <FileTextIcon size={13} />
+              <span>{t("cf.knowledgeBtn")}</span>
+            </button>
+
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={() => setShowGuideModal(true)}
+            >
+              <FileTextIcon size={13} />
+              <span>{t("insp.titleStudio")}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`btn-ghost btn-sm${inspectorOpen ? " active" : ""}`}
+              onClick={onToggleInspector}
+              aria-pressed={inspectorOpen}
+              title={t("insp.titleStudio")}
+            >
+              <PanelRightIcon size={14} />
+            </button>
+          </div>
         </div>
       </header>
 
@@ -6208,6 +6353,26 @@ export function CinemaFlowCanvas(props: {
               <XIcon size={10} />
             </button>
           ))}
+
+          {releaseNode && (
+            <ReleaseNodeCard
+              position={getNodePos(RELEASE_NODE_KEY)}
+              width={CARD_WIDTH}
+              portInYOffset={PORT_IN_Y_OFFSET}
+              scenes={scenes}
+              videoEdges={videoEdges}
+              isPortCompatible={Boolean(
+                (connecting && connecting.kind === "video" && !isReleaseNodeKey(connecting.fromKey)) ||
+                  (pendingConnectFrom && isVideoNodeKey(pendingConnectFrom)),
+              )}
+              isPortHovered={hoveredInPort === RELEASE_NODE_KEY}
+              isDownloadingZip={isDownloadingReleaseZip}
+              onInputPortClick={(e) => handleInputPortClick(e, RELEASE_NODE_KEY)}
+              onConnectAllVideos={handleConnectAllVideosToRelease}
+              onDownloadZip={() => void handleDownloadReleaseZip()}
+              onDelete={handleDeleteReleaseNode}
+            />
+          )}
 
           {/* 1. IMAGE CONFIG NODE */}
           <div

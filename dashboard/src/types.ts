@@ -431,6 +431,10 @@ export interface CinemaFlowEdge {
   to: string;
 }
 
+export interface CinemaFlowReleaseState {
+  createdAt?: number;
+}
+
 export interface CinemaFlowProjectState {
   version?: string;
   topicInput: string;
@@ -454,6 +458,7 @@ export interface CinemaFlowProjectState {
   imageEdges?: CinemaFlowEdge[];
   referenceOrder?: Record<string, string[]>;
   videoEdges?: CinemaFlowEdge[];
+  release?: CinemaFlowReleaseState | null;
 }
 
 export interface ToolGenerationJob {
