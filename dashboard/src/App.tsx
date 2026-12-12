@@ -84,6 +84,7 @@ export default function App() {
   const [projectAgents, setProjectAgents] = useState<ProjectAgent[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [active, setActive] = useState<ActiveRoom>(null);
+  const [activeStudioConvoId, setActiveStudioConvoId] = useState<string | null>(null);
 
   const [fleetItems, setFleetItems] = useState<FleetActivityItem[]>([]);
   const [fleetLoading, setFleetLoading] = useState(false);
@@ -286,6 +287,9 @@ export default function App() {
       if (document.hidden) return;
       void loadFleet();
       void loadMuses();
+      void loadProjects();
+      void loadProjectAgents();
+      void loadConversations();
     }, FLEET_POLL_MS);
     const usageTimer = setInterval(() => {
       if (document.hidden) return;
@@ -295,6 +299,9 @@ export default function App() {
       if (!document.hidden) {
         void loadFleet();
         void loadMuses();
+        void loadProjects();
+        void loadProjectAgents();
+        void loadConversations();
         void loadUsageReports();
       }
     };
@@ -304,7 +311,7 @@ export default function App() {
       clearInterval(usageTimer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [ownerEmail, loadFleet, loadMuses, loadUsageReports]);
+  }, [ownerEmail, loadFleet, loadMuses, loadProjects, loadProjectAgents, loadConversations, loadUsageReports]);
 
   // ---- sidebar unread read-state (client-side, lib/reads.ts) ----------------
 
@@ -623,6 +630,7 @@ export default function App() {
                 openaiAgents={openaiAgents}
                 inspectorOpen={effectiveInspectorOpen}
                 onToggleInspector={toggleInspector}
+                onManagerConversationId={setActiveStudioConvoId}
                 onSelectProject={(projectId, opts) =>
                   switchRoom(
                     {
@@ -747,6 +755,31 @@ export default function App() {
             mobileOpen={mobileInspectorOpen && active?.kind !== "office"}
             onCloseMobile={() => setMobileInspectorOpen(false)}
             active={active}
+            studioChatNode={
+              active?.kind === "studio" && activeStudioConvoId
+                ? (() => {
+                    const studioConvo = conversations.find((c) => c.id === activeStudioConvoId);
+                    const studioConvoProject = studioConvo
+                      ? projects.find((p) => p.id === studioConvo.project_id) ?? null
+                      : null;
+                    if (!studioConvo || !studioConvoProject) return undefined;
+                    return (
+                      <ConversationRoom
+                        project={studioConvoProject}
+                        conversation={studioConvo}
+                        muses={muses}
+                        openaiAgents={openaiAgents}
+                        inspectorOpen={false}
+                        onToggleInspector={() => {}}
+                        onPathsChange={() => {}}
+                        onConversationUpdated={loadConversations}
+                        onConversationDeleted={() => void loadConversations()}
+                        embedded
+                      />
+                    );
+                  })()
+                : undefined
+            }
             muse={activeMuse}
             museSummary={activeMuse ? fleetSummary.get(activeMuse.recipient) ?? null : null}
             musesCount={muses.length}

@@ -25,6 +25,7 @@ import { mountKocs } from "./kocLibrary.js";
 import { mountGateway } from "./gateway.js";
 import {
   deskCapabilities,
+  deskUsageMiddleware,
   handleDeskError,
   mountDeskCredentials,
   requireDeskCredential,
@@ -143,6 +144,7 @@ mountStudioResources(app);
 
 const desk = express.Router();
 desk.use(requireDeskCredential);
+desk.use(deskUsageMiddleware);
 desk.get("/capabilities", deskCapabilities);
 desk.post("/projects", requireDeskProjectCreate);
 desk.use("/projects/:id", requireDeskProject);
