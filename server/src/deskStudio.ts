@@ -27,6 +27,7 @@ import {
   patchDeskStudioProject,
   saveDeskStudioStoryboard,
   selectDeskStudioFrame,
+  stopActiveDeskJobsForNode,
   StudioError,
   type ToolProjectRecord,
 } from "./tools.js";
@@ -217,13 +218,19 @@ export function mountDeskStudio(router: Router): void {
 
   router.put("/projects/:id/jobs/:jobId/selection", handleStudioRoute((req, res) => {
     const projectId = String(req.params.id);
+    const ownerId = deskPrincipal(req).ownerId;
+    const jobId = String(req.params.jobId);
     const project = db.transaction(() => {
       const updated = selectDeskStudioFrame(
-        projectId, deskPrincipal(req).ownerId, String(req.params.jobId), req.body,
+        projectId, ownerId, jobId, req.body,
       );
       deskAudit(req, "frame.select", projectId);
       return updated;
     }).immediate();
+    const selectedJob = getDeskStudioJob(projectId, ownerId, jobId);
+    if (selectedJob.scene_id) {
+      stopActiveDeskJobsForNode(projectId, ownerId, selectedJob.scene_id, selectedJob.node_type, undefined);
+    }
     sendStudioUpdate(project);
     res.json({ asset_id: req.body.asset_id });
   }));
@@ -246,6 +253,8 @@ export function mountDeskStudio(router: Router): void {
   router.post("/projects/:id/approve", handleStudioRoute((req, res) => {
     const projectId = String(req.params.id);
     const { ownerId } = deskPrincipal(req);
+    const project = getStudioProject(projectId, ownerId);
+    if (project.orchestrator !== "desk") throw new DeskError(409, "cinema_manager_controls_production");
     const { target_key, file_path, message_id } = req.body ?? {};
     const ok = approveCinemaResource({
       projectId,
@@ -262,6 +271,8 @@ export function mountDeskStudio(router: Router): void {
   router.post("/projects/:id/reject", handleStudioRoute((req, res) => {
     const projectId = String(req.params.id);
     const { ownerId } = deskPrincipal(req);
+    const project = getStudioProject(projectId, ownerId);
+    if (project.orchestrator !== "desk") throw new DeskError(409, "cinema_manager_controls_production");
     const { target_key, file_path } = req.body ?? {};
     if (typeof target_key !== "string") throw new DeskError(400, "invalid_target_key");
     const ok = rejectCinemaResource({
@@ -278,6 +289,8 @@ export function mountDeskStudio(router: Router): void {
   router.post("/projects/:id/retry", handleStudioRoute(async (req, res) => {
     const projectId = String(req.params.id);
     const { ownerId } = deskPrincipal(req);
+    const project = getStudioProject(projectId, ownerId);
+    if (project.orchestrator !== "desk") throw new DeskError(409, "cinema_manager_controls_production");
     const { target_key } = req.body ?? {};
     if (typeof target_key !== "string") throw new DeskError(400, "invalid_target_key");
     const result = await retryCinemaNode({ projectId, ownerId, targetKey: target_key });

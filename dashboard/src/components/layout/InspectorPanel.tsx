@@ -75,6 +75,7 @@ export function InspectorPanel(props: {
   desktopOpen: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  studioChatNode?: React.ReactNode;
   active: ActiveRoom;
   muse: Muse | null;
   museSummary: MuseFleetSummary | null;
@@ -158,7 +159,7 @@ export function InspectorPanel(props: {
 
         <div className="inspector-body">
           {active?.kind === "studio" ? (
-            <StudioInspector toolId={active.toolId} />
+            props.studioChatNode ?? <StudioInspector toolId={active.toolId} />
           ) : active?.kind === "agents" ? (
             <AgentsInspector musesCount={props.musesCount} openaiCount={props.openaiCount} />
           ) : conversation && project ? (

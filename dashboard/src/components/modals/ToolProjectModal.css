@@ -169,6 +169,7 @@
 }
 
 .cinema-project-muses {
+  --cinema-selected: var(--color-ok);
   min-width: 0;
   padding: 0;
   margin: 0;

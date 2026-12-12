@@ -643,6 +643,14 @@ export function initSchema(db: Database.Database): void {
   ensureColumn(db, "relay_cinema_managers", "controller_recipient", "TEXT");
   ensureColumn(db, "relay_cinema_managers", "secondary_openai_agent_id", "TEXT");
   ensureColumn(db, "relay_cinema_managers", "secondary_controller_recipient", "TEXT");
+  // Idempotent handoff invariant: Desk-orchestrated projects never retain an enabled or running Cinema Manager.
+  db.prepare(`
+    UPDATE relay_cinema_managers
+    SET enabled = 0,
+        status = CASE WHEN status = 'running' THEN 'paused' ELSE status END
+    WHERE project_id IN (SELECT id FROM relay_tool_projects WHERE orchestrator = 'desk')
+      AND (enabled != 0 OR status = 'running')
+  `).run();
   ensureColumn(
     db,
     "relay_agents_openai",

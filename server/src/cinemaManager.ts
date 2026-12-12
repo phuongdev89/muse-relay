@@ -554,6 +554,8 @@ function armRoundTimeoutTimer(projectId: string, delayMs: number): void {
   roundTimeoutTimers.set(projectId, handle);
 }
 
+const handoffJobWaiters = new Map<string, { projectId: string; ac: AbortController }>();
+
 export function cancelProjectWaiters(projectId: string): void {
   clearRoundTimeoutTimer(projectId);
   for (const [jobId, entry] of jobWaiters) {
@@ -562,6 +564,304 @@ export function cancelProjectWaiters(projectId: string): void {
       entry.ac.abort();
     }
   }
+}
+
+function cancelHandoffWaiters(projectId: string): void {
+  for (const [jobId, entry] of handoffJobWaiters) {
+    if (entry.projectId === projectId) {
+      handoffJobWaiters.delete(jobId);
+      entry.ac.abort();
+    }
+  }
+}
+
+function armHandoffJobWaiter(projectId: string, ownerId: string, jobId: string, timeoutMs?: number): void {
+  if (handoffJobWaiters.has(jobId)) return;
+  const ac = new AbortController();
+  handoffJobWaiters.set(jobId, { projectId, ac });
+  void relayEvents
+    .waitForMessageResult(jobId, timeoutMs ?? getRuntimeSetting("JOB_WAIT_TIMEOUT_MS"), ac.signal)
+    .then(() => {
+      handoffJobWaiters.delete(jobId);
+      harvestPausedManagerJobs(projectId, ownerId);
+    })
+    .catch(() => {
+      handoffJobWaiters.delete(jobId);
+    });
+}
+
+function appendHarvestedCandidate(
+  state: Obj,
+  job: ActiveJob,
+  filePath: string,
+  nowIso: string,
+): boolean {
+  const ref = {
+    id: randomUUID(),
+    file_path: filePath,
+    muse_recipient: job.recipient,
+    muse_name: job.museName,
+    created_at: nowIso,
+  };
+  if (job.node === "asset") {
+    const assets = Array.isArray(state.assets) ? state.assets : null;
+    const idx = job.assetIndex ?? -1;
+    const asset = assets && idx >= 0 ? assets[idx] : null;
+    if (!asset || typeof asset !== "object") return false;
+    const existing = Array.isArray(asset.candidates) ? asset.candidates : [];
+    if (existing.some((c: unknown) => Boolean(c && typeof c === "object" && (c as Obj).file_path === filePath))) {
+      return false;
+    }
+    asset.candidates = [...existing, ref];
+    asset.isGenerating = false;
+    asset.error = null;
+    return true;
+  }
+  const scenes = Array.isArray(state.scenes) ? state.scenes : null;
+  const scene = scenes && job.scene >= 0 ? scenes[job.scene] : null;
+  if (!scene || typeof scene !== "object") return false;
+  const nodeObj = scene[job.node] && typeof scene[job.node] === "object" ? { ...(scene[job.node] as Obj) } : {};
+  const existing = Array.isArray(nodeObj.candidates) ? nodeObj.candidates : [];
+  if (existing.some((c: unknown) => Boolean(c && typeof c === "object" && (c as Obj).file_path === filePath))) {
+    return false;
+  }
+  nodeObj.candidates = [...existing, ref];
+  if (job.node === "video") nodeObj.isRendering = false;
+  else nodeObj.isGenerating = false;
+  nodeObj.error = null;
+  scene[job.node] = nodeObj;
+  return true;
+}
+
+/**
+ * Merges completed/failed in-flight Cinema Manager jobs into `state_json` when
+ * the manager is paused/disabled (e.g. after handing off to Manual or Desk),
+ * without starting or resuming the Cinema Manager scheduler.
+ */
+export function harvestPausedManagerJobs(projectId: string, ownerId: string): boolean {
+  const pre = cinemaManagerInfo(projectId);
+  if (!pre || pre.owner_id !== ownerId || pre.status === "running") return false;
+  const preProgress = parseProgress(pre.progress_json);
+  if (Object.keys(preProgress.jobs).length === 0) return false;
+
+  const outcome = db.transaction(() => {
+    const mgr = cinemaManagerInfo(projectId);
+    if (!mgr || mgr.owner_id !== ownerId || mgr.status === "running") {
+      return { stateModified: false };
+    }
+    const tool = db
+      .prepare("SELECT state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+      .get(projectId, ownerId) as { state_json: string } | undefined;
+    if (!tool) return { stateModified: false };
+
+    const state = JSON.parse(tool.state_json) as Obj;
+    const progress = parseProgress(mgr.progress_json);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let stateModified = false;
+    let progressModified = false;
+
+    for (const [jobId, job] of Object.entries(progress.jobs)) {
+      if (job.imageModel) {
+        const img = db
+          .prepare("SELECT status, output_json FROM relay_image_jobs WHERE id = ? AND owner_id = ?")
+          .get(jobId, ownerId) as { status: string; output_json: string | null } | undefined;
+        if (!img) {
+          delete progress.jobs[jobId];
+          progressModified = true;
+          continue;
+        }
+        if (img.status === "succeeded" && img.output_json) {
+          try {
+            const outputs = JSON.parse(img.output_json) as Array<{ file_path?: string }>;
+            for (const item of outputs) {
+              if (typeof item?.file_path === "string" && item.file_path.trim()) {
+                if (appendHarvestedCandidate(state, job, item.file_path.trim(), nowIso)) {
+                  stateModified = true;
+                }
+              }
+            }
+          } catch {
+            // ignore malformed output_json
+          }
+          delete progress.jobs[jobId];
+          progressModified = true;
+        } else if (img.status === "failed" || img.status === "cancelled") {
+          delete progress.jobs[jobId];
+          progressModified = true;
+        }
+        continue;
+      }
+
+      const resultRow = db
+        .prepare("SELECT status, output, error FROM relay_results WHERE message_id = ? AND owner_id = ?")
+        .get(jobId, ownerId) as RelayResultRow | undefined;
+      if (resultRow) {
+        if (resultRow.status === "done") {
+          const output = safeReadResultOutput(resultRow.output);
+          for (const filePath of output.paths) {
+            if (typeof filePath === "string" && filePath.trim()) {
+              if (appendHarvestedCandidate(state, job, filePath.trim(), nowIso)) {
+                stateModified = true;
+              }
+            }
+          }
+        }
+        delete progress.jobs[jobId];
+        progressModified = true;
+        continue;
+      }
+
+      const msg = db
+        .prepare("SELECT status, expires_at_unix, claim_expires_at FROM relay_messages WHERE id = ? AND owner_id = ?")
+        .get(jobId, ownerId) as { status: string; expires_at_unix: number; claim_expires_at: string | null } | undefined;
+      const expired =
+        !msg ||
+        msg.status === "failed" ||
+        (msg.status === "pending" && Number(msg.expires_at_unix) * 1000 <= nowMs) ||
+        (msg.status === "processing" && msg.claim_expires_at && Date.parse(msg.claim_expires_at) <= nowMs);
+      if (expired) {
+        delete progress.jobs[jobId];
+        progressModified = true;
+      }
+    }
+
+    if (stateModified) {
+      db.prepare(
+        "UPDATE relay_tool_projects SET state_json = ?, state_revision = state_revision + 1, updated_at = ? WHERE id = ? AND owner_id = ?",
+      ).run(JSON.stringify(state), nowIso, projectId, ownerId);
+    }
+    if (stateModified || progressModified) {
+      db.prepare(
+        "UPDATE relay_cinema_managers SET progress_json = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?",
+      ).run(JSON.stringify(progress), nowIso, projectId, ownerId);
+    }
+    return { stateModified };
+  }).immediate();
+
+  if (outcome.stateModified) {
+    relayEvents.emitToolProjectUpdated(projectId);
+  }
+  return outcome.stateModified;
+}
+
+/**
+ * Pauses an active/enabled Cinema Manager for mode handoff (to Manual or Desk)
+ * while keeping in-flight generation jobs running and arming handoff waiters so
+ * completed results still land in `state_json`.
+ */
+export function pauseCinemaManagerForHandoff(projectId: string, ownerId: string): void {
+  cancelProjectWaiters(projectId);
+  const m = cinemaManagerInfo(projectId);
+  if (!m || m.owner_id !== ownerId) return;
+  const now = new Date().toISOString();
+  db.prepare(
+    "UPDATE relay_cinema_managers SET enabled = 0, status = CASE WHEN status = 'running' THEN 'paused' ELSE status END, updated_at = ? WHERE project_id = ? AND owner_id = ?",
+  ).run(now, projectId, ownerId);
+
+  const progress = parseProgress(m.progress_json);
+  const tool = db
+    .prepare("SELECT state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+    .get(projectId, ownerId) as { state_json: string } | undefined;
+  const state = tool ? (JSON.parse(tool.state_json) as Obj) : {};
+  const timeoutMs = getProjectJobWaitTimeoutMs(state);
+  for (const job of Object.values(progress.jobs)) {
+    if (!job.imageModel) {
+      armHandoffJobWaiter(projectId, ownerId, job.id, timeoutMs);
+    }
+  }
+  harvestPausedManagerJobs(projectId, ownerId);
+  relayEvents.emitToolProjectUpdated(projectId);
+}
+
+/**
+ * Returns active (in-flight or pending-QA) node targets held by Cinema Manager
+ * so Manual and Desk dispatch paths can prevent duplicate jobs on the same node.
+ */
+export function getActiveManagerNodeTargets(
+  projectId: string,
+  ownerId: string,
+): Array<{ sceneIndex: number; nodeType: "start" | "end" | "video" | "asset"; assetIndex?: number }> {
+  const m = cinemaManagerInfo(projectId);
+  if (!m || m.owner_id !== ownerId) return [];
+  const progress = parseProgress(m.progress_json);
+  const nowMs = Date.now();
+  const targets: Array<{ sceneIndex: number; nodeType: "start" | "end" | "video" | "asset"; assetIndex?: number }> = [];
+
+  const toTarget = (job: ActiveJob) => {
+    if (job.node === "asset") {
+      return { sceneIndex: -1, nodeType: "asset" as const, assetIndex: job.assetIndex };
+    }
+    const nodeType = job.node === "startFrame" ? "start" : job.node === "endFrame" ? "end" : "video";
+    return { sceneIndex: job.scene, nodeType: nodeType as "start" | "end" | "video" };
+  };
+
+  for (const job of Object.values(progress.jobs)) {
+    let active = false;
+    if (job.imageModel) {
+      active = Boolean(
+        db.prepare(
+          "SELECT 1 FROM relay_image_jobs WHERE id = ? AND owner_id = ? AND status IN ('queued', 'running', 'persisting')",
+        ).get(job.id, ownerId),
+      );
+    } else {
+      const msg = db
+        .prepare("SELECT status, expires_at_unix, claim_expires_at FROM relay_messages WHERE id = ? AND owner_id = ?")
+        .get(job.id, ownerId) as { status: string; expires_at_unix: number; claim_expires_at: string | null } | undefined;
+      active = Boolean(
+        msg &&
+          (msg.status === "pending" || msg.status === "processing") &&
+          Number(msg.expires_at_unix) * 1000 > nowMs &&
+          (!msg.claim_expires_at || Date.parse(msg.claim_expires_at) > nowMs),
+      );
+    }
+    if (active) targets.push(toTarget(job));
+  }
+
+  if (m.status === "running") {
+    for (const job of Object.values(progress.pendingQa)) {
+      targets.push(toTarget(job));
+    }
+  }
+  return targets;
+}
+
+export function isCinemaManagerRunningOrWorking(projectId: string): boolean {
+  const manager = cinemaManagerInfo(projectId);
+  return Boolean(manager && (manager.status === "running" || working.has(projectId)));
+}
+
+function getExternalActiveNodeKeys(projectId: string, ownerId: string, state: Obj): Set<string> {
+  const rows = db
+    .prepare(
+      "SELECT scene_index, scene_id, node_type FROM relay_tool_generation_jobs WHERE project_id = ? AND owner_id = ? AND status IN ('queued', 'running')",
+    )
+    .all(projectId, ownerId) as Array<{ scene_index: number; scene_id: string | null; node_type: string }>;
+  const keys = new Set<string>();
+  const scenes = Array.isArray(state.scenes) ? state.scenes : [];
+  for (const row of rows) {
+    let sceneIdx = row.scene_index;
+    if (row.scene_id) {
+      const resolved = scenes.findIndex((s: unknown, i: number) => {
+        if (s && typeof s === "object") {
+          const plan = (s as Obj).plan;
+          if (plan && typeof plan === "object" && typeof (plan as Obj).id === "string") {
+            return (plan as Obj).id === row.scene_id;
+          }
+        }
+        return `scene_${i + 1}` === row.scene_id;
+      });
+      if (resolved >= 0) sceneIdx = resolved;
+    }
+    if (sceneIdx < 0) continue;
+    const mappedNode: SceneNodeType | null =
+      row.node_type === "start" ? "startFrame"
+        : row.node_type === "end" ? "endFrame"
+          : row.node_type === "video" ? "video"
+            : null;
+    if (mappedNode) keys.add(nodeKey(sceneIdx, mappedNode));
+  }
+  return keys;
 }
 
 function projectExists(projectId: string): boolean {
@@ -1065,17 +1365,20 @@ export function ensureCinemaManagerConversation(
       .prepare("SELECT * FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
       .get(projectId, ownerId) as Obj | undefined;
     if (!tool) throw new Error("project_not_found");
+    const chatProjectName =
+      String(tool.tool_id ?? "").trim() === "ingredients" ? "Ingredients" : "Start-End Frames";
     let chat = db
       .prepare(
-        "SELECT id FROM relay_projects WHERE owner_id = ? AND name = 'Start-End Frames' AND description = '' ORDER BY created_at LIMIT 1",
+        "SELECT id FROM relay_projects WHERE owner_id = ? AND name = ? AND description = '' ORDER BY created_at LIMIT 1",
       )
-      .get(ownerId) as { id: string } | undefined;
+      .get(ownerId, chatProjectName) as { id: string } | undefined;
     const now = new Date().toISOString();
     if (!chat) {
       chat = { id: randomUUID() };
-      db.prepare("INSERT INTO relay_projects (id, owner_id, name, description) VALUES (?, ?, 'Start-End Frames', '')").run(
+      db.prepare("INSERT INTO relay_projects (id, owner_id, name, description) VALUES (?, ?, ?, '')").run(
         chat.id,
         ownerId,
+        chatProjectName,
       );
     }
     const conversationId = randomUUID();
@@ -3983,11 +4286,11 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
 
     db.transaction(() => {
       const freshMgr = cinemaManagerInfo(m.project_id);
-      if (!freshMgr || freshMgr.status !== "running") return;
+      if (!freshMgr || freshMgr.status !== "running" || !freshMgr.enabled) return;
       const tool = db
         .prepare("SELECT * FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
         .get(m.project_id, m.owner_id) as Obj | undefined;
-      if (!tool) return;
+      if (!tool || tool.orchestrator !== "cinema_manager") return;
 
       const isIngredients = isIngredientsTool(tool);
       prevStateJsonForApproval = typeof tool.state_json === "string" ? tool.state_json : null;
@@ -4330,11 +4633,13 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
         save(freshMgr, progress);
       } else {
         // 5. Collect ready nodes and check capability & deadlock conditions.
+        const externalActiveKeys = getExternalActiveNodeKeys(freshMgr.project_id, freshMgr.owner_id, state);
         const readyNodes = collectReadyNodes(state, progress, isIngredients);
         if (
           readyNodes.length === 0 &&
           Object.keys(progress.jobs).length === 0 &&
-          Object.keys(progress.pendingQa).length === 0
+          Object.keys(progress.pendingQa).length === 0 &&
+          externalActiveKeys.size === 0
         ) {
           const failedNode = Object.values(progress.nodes).find((n) => n.failed);
           const reasons = explainUnreadyNodes(state, progress, isIngredients);
@@ -4396,6 +4701,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             rn.targetType === "asset"
               ? assetNodeKey(rn.assetIndex)
               : nodeKey(rn.scene, rn.node);
+          if (externalActiveKeys.has(key)) continue;
           let nodeState = progress.nodes[key] ?? { attempts: 0 };
           if (nodeState.safetyRevisionPending) continue;
           const decision = qaFailureDecision(state, rn.kind, nodeState.museQaFails ?? 0, nodeState.imageQaFails ?? 0);
@@ -4681,6 +4987,10 @@ export function stopCinemaManagers(): void {
   for (const jobId of Array.from(jobWaiters.keys())) {
     cancelJobWaiter(jobId);
   }
+  for (const [jobId, entry] of handoffJobWaiters) {
+    handoffJobWaiters.delete(jobId);
+    entry.ac.abort();
+  }
 }
 
 export function stopCinemaManager(
@@ -4753,6 +5063,8 @@ export async function startCinemaManager(
   | { ok: true; manager: Manager | undefined }
   | { ok: false; status: number; error: string; message?: string }
 > {
+  cancelHandoffWaiters(projectId);
+  harvestPausedManagerJobs(projectId, ownerId);
   const tool = db
     .prepare("SELECT * FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
     .get(projectId, ownerId) as Obj | undefined;
@@ -4764,14 +5076,6 @@ export async function startCinemaManager(
     return { ok: false, status: 409, error: "manager_busy" };
   }
   if (isSubmitFrozen()) return { ok: false, status: 503, error: "submit_frozen" };
-  const manual = db
-    .prepare(
-      "SELECT 1 FROM relay_tool_generation_jobs WHERE project_id = ? AND owner_id = ? AND status = 'running' LIMIT 1",
-    )
-    .get(projectId, ownerId);
-  if (manual) {
-    return { ok: false, status: 409, error: "Wait for manual production to finish" };
-  }
   const state = JSON.parse(tool.state_json) as Obj;
   if (!state.storyboard || !state.scenes?.length) {
     return { ok: false, status: 400, error: "storyboard_required" };
@@ -4900,9 +5204,6 @@ export async function startCinemaManager(
   }
   if (latestTool.state_revision !== tool.state_revision) {
     return { ok: false, status: 409, error: "stale_storyboard" };
-  }
-  if (db.prepare("SELECT 1 FROM relay_tool_generation_jobs WHERE project_id = ? AND owner_id = ? AND status IN ('queued', 'running')").get(projectId, ownerId)) {
-    return { ok: false, status: 409, error: "Wait for manual production to finish" };
   }
   const latestMgr = cinemaManagerInfo(projectId);
   if (!latestMgr?.enabled || latestMgr.status === "running" || working.has(projectId)) {

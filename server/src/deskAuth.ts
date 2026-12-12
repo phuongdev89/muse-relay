@@ -1,8 +1,8 @@
-import express, { type Express, type Request, type RequestHandler, type Response } from "express";
+import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import { randomBytes, randomUUID } from "node:crypto";
 import { sha256Hex } from "./apikeys.js";
 import { getOwnerAuth, requireAdminAuth } from "./auth.js";
-import { db } from "./db.js";
+import { db, insertUsageRow } from "./db.js";
 import { isMuseLive } from "./gateway.js";
 
 interface DeskPrincipal {
@@ -33,6 +33,29 @@ export class DeskError extends Error {
   constructor(public readonly status: number, public readonly code: string) {
     super(code);
   }
+}
+
+export function deskUsageMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const startedMs = performance.now();
+  res.on("finish", () => {
+    if (!req.desk) return;
+    try {
+      insertUsageRow({
+        ownerId: req.desk.ownerId,
+        keyId: req.desk.id,
+        endpoint: `/api/desk/v1${req.path}`,
+        model: deskOperatorFromRequest(req).model,
+        status: res.statusCode,
+        latencyMs: Math.max(0, Math.round(performance.now() - startedMs)),
+        promptTokens: null,
+        completionTokens: null,
+        error: res.statusCode >= 400 ? `http_${res.statusCode}` : null,
+      });
+    } catch (err) {
+      console.error("desk relay_api_usage insert failed:", err);
+    }
+  });
+  next();
 }
 
 export function deskPrincipal(req: Request): DeskPrincipal {
