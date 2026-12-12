@@ -372,6 +372,10 @@ async function handleUsageSummary(req: Request, res: Response): Promise<void> {
     .prepare("SELECT id, name FROM relay_api_keys WHERE owner_id = ?")
     .all(auth.userId) as { id: string; name: string }[];
   for (const row of keyRows) keyNames.set(row.id, row.name);
+  const deskRows = db
+    .prepare("SELECT id, name FROM relay_desk_credentials WHERE owner_id = ?")
+    .all(auth.userId) as { id: string; name: string }[];
+  for (const row of deskRows) keyNames.set(row.id, row.name);
 
   res.json({
     days: dayList.map((date) => {
@@ -508,7 +512,7 @@ function parseIntBounded(
   return parsed;
 }
 
-async function handleUsageLogs(req: Request, res: Response): Promise<void> {
+export async function handleUsageLogs(req: Request, res: Response): Promise<void> {
   const auth = getOwnerAuth(req);
 
   const days = parseDays(req.query.days);
@@ -562,6 +566,10 @@ async function handleUsageLogs(req: Request, res: Response): Promise<void> {
     .prepare("SELECT id, name FROM relay_api_keys WHERE owner_id = ?")
     .all(auth.userId) as { id: string; name: string }[];
   for (const row of keyRows) keyNames.set(row.id, row.name);
+  const deskRows = db
+    .prepare("SELECT id, name FROM relay_desk_credentials WHERE owner_id = ?")
+    .all(auth.userId) as { id: string; name: string }[];
+  for (const row of deskRows) keyNames.set(row.id, row.name);
 
   res.json({
     logs: rows.slice(offset, offset + limit).map((row) => ({

@@ -1527,6 +1527,8 @@ export function CinemaFlowCanvas(props: {
   const hydratedProjectIdRef = useRef<string>(project.id);
   const projectUpdatedAtRef = useRef<string | undefined>(project.updated_at || undefined);
   const stateRevisionRef = useRef<number | undefined>(project.state_revision);
+  const saveStatusRef = useRef(saveStatus);
+  saveStatusRef.current = saveStatus;
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const lastSavedSnapshotObjRef = useRef<CinemaFlowProjectState>(initialSavedSnapshot);
   const lastSavedSnapshotRef = useRef<string>(JSON.stringify(initialSavedSnapshot));
@@ -1814,6 +1816,7 @@ export function CinemaFlowCanvas(props: {
 
   // Modals & file inputs
   const [showKnowledgeModal, setShowKnowledgeModal] = useState(false);
+  const [showGuideModal, setShowGuideModal] = useState(false);
   const [showSampleModal, setShowSampleModal] = useState(false);
   const [copiedSample, setCopiedSample] = useState(false);
   const [previewMedia, setPreviewMedia] = useState<CanvasPreviewMedia | null>(null);
@@ -2225,6 +2228,67 @@ export function CinemaFlowCanvas(props: {
     setManager(fresh.manager);
     window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
   };
+
+  useEffect(() => {
+    if (!inspectorOpen) return;
+    let cancelled = false;
+    let inFlight = false;
+    const projectId = project.id;
+    const poll = async () => {
+      if (inFlight || document.hidden || saveStatusRef.current === "saving" || saveStatusRef.current === "dirty") return;
+      inFlight = true;
+      try {
+        const { project: fresh } = await getToolProject(projectId);
+        const statusAfter: string = saveStatusRef.current;
+        if (
+          cancelled ||
+          !fresh ||
+          hydratedProjectIdRef.current !== projectId ||
+          statusAfter === "saving" ||
+          statusAfter === "dirty"
+        ) {
+          return;
+        }
+        const nextRev = fresh.state_revision ?? 0;
+        const curRev = stateRevisionRef.current ?? 0;
+        if (nextRev <= curRev) return;
+        const next = hydrateState(fresh.state, isIngredients);
+        const snapshot = buildPersistableSnapshot(next);
+        lastSavedSnapshotRef.current = JSON.stringify(snapshot);
+        lastSavedSnapshotObjRef.current = snapshot;
+        syncProjectCursor(fresh.updated_at, fresh.state_revision);
+        setTopicInput(next.topicInput);
+        setSceneCount(next.sceneCount);
+        setAspectRatio(next.aspectRatio);
+        setGenCountPerNode(next.genCountPerNode);
+        setVideoAspectRatio(next.videoAspectRatio ?? "9:16");
+        setVideoGenCountPerNode(next.videoGenCountPerNode ?? 1);
+        setDefaultVideoDuration(next.defaultVideoDuration);
+        setAutoSequential(next.autoSequential);
+        setAutoReuseImages(next.autoReuseImages);
+        setImageAgentId(next.imageAgentId);
+        setCharacterPrompt(next.characterPrompt ?? "");
+        setCharacterImages(next.characterImages);
+        setStoryboard(next.storyboard);
+        scenesRef.current = next.scenes;
+        setScenes(next.scenes);
+        setNodePositions(next.nodePositions);
+        setImageEdges(next.imageEdges ?? []);
+        setVideoEdges(next.videoEdges ?? []);
+        setSaveStatus("saved");
+        setManager(fresh.manager);
+      } catch {
+        // ignore transient polling errors
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = setInterval(() => void poll(), 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [inspectorOpen, project.id, isIngredients, saveStatus]);
 
   const [managedFrameUpload, setManagedFrameUpload] = useState<{ projectId: string; frameKey: string } | null>(null);
 
@@ -3445,11 +3509,8 @@ export function CinemaFlowCanvas(props: {
                   const existingImgs = resolveIngredientImages(baseFrame);
                   const existingPaths = new Set(existingImgs.map((img) => img.file_path));
                   const freshCands = newlyArrived.filter((c) => !existingPaths.has(c.file_path));
-                  if (count === 1 && existingImgs.length < MAX_INGREDIENTS_IMAGES && freshCands[0]) {
-                    const nextImgs = dedupeMediaRefs([...existingImgs, freshCands[0]]).slice(
-                      0,
-                      MAX_INGREDIENTS_IMAGES,
-                    );
+                  if (freshCands.length > 0) {
+                    const nextImgs = dedupeMediaRefs([...existingImgs, ...freshCands]);
                     return {
                       ...s,
                       startFrame: {
@@ -5740,6 +5801,15 @@ export function CinemaFlowCanvas(props: {
 
           <button
             type="button"
+            className="btn-ghost btn-sm"
+            onClick={() => setShowGuideModal(true)}
+          >
+            <FileTextIcon size={13} />
+            <span>{t("insp.titleStudio")}</span>
+          </button>
+
+          <button
+            type="button"
             className={`btn-ghost btn-sm${inspectorOpen ? " active" : ""}`}
             onClick={onToggleInspector}
             aria-pressed={inspectorOpen}
@@ -7834,6 +7904,20 @@ export function CinemaFlowCanvas(props: {
           setKocPickerOpen(false);
         }}
       />
+      <Modal
+        open={showGuideModal}
+        onClose={() => setShowGuideModal(false)}
+        labelledBy="cf-guide-modal-title"
+      >
+        <div className="modal-head">
+          <h2 id="cf-guide-modal-title">{t("insp.titleStudio")}</h2>
+        </div>
+        <div className="insp-section">
+          <p className="insp-lead">{t("insp.studioStep1Body")}</p>
+          <p className="insp-lead">{t("insp.studioStep2Body")}</p>
+          <p className="insp-lead">{t("insp.studioStep3Body")}</p>
+        </div>
+      </Modal>
     </div>
   );
 }

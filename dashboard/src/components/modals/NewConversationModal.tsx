@@ -3,6 +3,8 @@ import { useMemo, useState } from "react";
 import { createConversation, createGroup, deleteGroup } from "../../lib/api";
 import { buildDefaultGroupRulesTemplate } from "../../lib/groupRules";
 import { useLang, type I18nKey } from "../../lib/i18n";
+import { CheckIcon } from "../common/Icons";
+import "./ToolProjectModal.css";
 import type {
   Conversation,
   ConversationMode,
@@ -198,29 +200,34 @@ export function NewConversationModal(props: {
         }}
       />
 
-      <label>{t("newConv.agentsLabel", { count: participants.length })}</label>
-      <div className="check-list">
-        {availableAgents.map((item) => {
-          const key = `${item.kind}:${item.ref}`;
-          return (
-            <label key={key} className="check-item check-item-split">
-              <span className="check-item-left">
+      <div className="cinema-project-muses">
+        <div className="cinema-muses-head">
+          <span className="cinema-muses-title">{t("newConv.agentsLabel", { count: participants.length })}</span>
+        </div>
+        <div className="cinema-muse-grid">
+          {availableAgents.map((item) => {
+            const key = `${item.kind}:${item.ref}`;
+            const checked = picked.has(key);
+            return (
+              <label key={key} className="cinema-muse-card">
                 <input
                   type="checkbox"
-                  checked={picked.has(key)}
+                  checked={checked}
                   onChange={() => toggle(item)}
                 />
-                <span className="check-item-name">{item.name}</span>
-              </span>
-              <span className="check-item-right">
-                <span className={`agent-kind-tag ${item.kind}`}>
-                  {item.kind === "muse" ? "Muse" : "OpenAI"}
+                <span className="cinema-muse-check" aria-hidden="true">
+                  <CheckIcon size={12} />
                 </span>
-                <span className="check-item-sub">{item.sub}</span>
-              </span>
-            </label>
-          );
-        })}
+                <span className="cinema-muse-info">
+                  <strong>{item.name}</strong>
+                  <span className="cinema-muse-status">
+                    {item.kind === "muse" ? "Muse" : "OpenAI"} · {item.sub}
+                  </span>
+                </span>
+              </label>
+            );
+          })}
+        </div>
         {availableAgents.length === 0 && (
           <div className="empty-inline-box">
             <span className="hint">{t("newConv.emptyAgents")}</span>

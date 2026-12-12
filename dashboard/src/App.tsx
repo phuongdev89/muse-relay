@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRailPreference } from "./lib/useRailPreference";
 import { PwaInstallPrompt } from "./components/layout/PwaInstallPrompt";
 import {
@@ -84,6 +84,16 @@ export default function App() {
   const [projectAgents, setProjectAgents] = useState<ProjectAgent[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [active, setActive] = useState<ActiveRoom>(null);
+  const [activeStudioChat, setActiveStudioChat] = useState<{
+    projectId: string;
+    conversationId: string | null;
+  } | null>(null);
+  const [studioChatSyncSettledId, setStudioChatSyncSettledId] = useState<string | null>(null);
+  const syncedStudioConvoIdRef = useRef<string | null>(null);
+  const conversationsRef = useRef(conversations);
+  conversationsRef.current = conversations;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
 
   const [fleetItems, setFleetItems] = useState<FleetActivityItem[]>([]);
   const [fleetLoading, setFleetLoading] = useState(false);
@@ -180,6 +190,42 @@ export default function App() {
     setConversations(data);
     return data;
   }, []);
+
+  const activeStudioConvoId =
+    active?.kind === "studio" &&
+    active.projectId &&
+    activeStudioChat?.projectId === active.projectId
+      ? activeStudioChat.conversationId
+      : null;
+
+  useEffect(() => {
+    if (!activeStudioConvoId) {
+      syncedStudioConvoIdRef.current = null;
+      setStudioChatSyncSettledId(null);
+      return;
+    }
+    const conv = conversationsRef.current.find((c) => c.id === activeStudioConvoId);
+    const hasProject = conv ? projectsRef.current.some((p) => p.id === conv.project_id) : false;
+    if (conv && hasProject) {
+      syncedStudioConvoIdRef.current = activeStudioConvoId;
+      setStudioChatSyncSettledId(activeStudioConvoId);
+      return;
+    }
+    if (syncedStudioConvoIdRef.current === activeStudioConvoId) {
+      return;
+    }
+    syncedStudioConvoIdRef.current = activeStudioConvoId;
+    let alive = true;
+    void Promise.all([
+      !conv ? loadConversations() : Promise.resolve([]),
+      loadProjects(),
+    ]).finally(() => {
+      if (alive) setStudioChatSyncSettledId(activeStudioConvoId);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [activeStudioConvoId, loadConversations, loadProjects]);
 
   const loadFleet = useCallback(async () => {
     const { items, error } = await fetchFleetActivity(FLEET_ACTIVITY_PAGE_SIZE);
@@ -286,6 +332,9 @@ export default function App() {
       if (document.hidden) return;
       void loadFleet();
       void loadMuses();
+      void loadProjects();
+      void loadProjectAgents();
+      void loadConversations();
     }, FLEET_POLL_MS);
     const usageTimer = setInterval(() => {
       if (document.hidden) return;
@@ -295,6 +344,9 @@ export default function App() {
       if (!document.hidden) {
         void loadFleet();
         void loadMuses();
+        void loadProjects();
+        void loadProjectAgents();
+        void loadConversations();
         void loadUsageReports();
       }
     };
@@ -304,7 +356,7 @@ export default function App() {
       clearInterval(usageTimer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [ownerEmail, loadFleet, loadMuses, loadUsageReports]);
+  }, [ownerEmail, loadFleet, loadMuses, loadProjects, loadProjectAgents, loadConversations, loadUsageReports]);
 
   // ---- sidebar unread read-state (client-side, lib/reads.ts) ----------------
 
@@ -623,6 +675,7 @@ export default function App() {
                 openaiAgents={openaiAgents}
                 inspectorOpen={effectiveInspectorOpen}
                 onToggleInspector={toggleInspector}
+                onManagerConversation={setActiveStudioChat}
                 onSelectProject={(projectId, opts) =>
                   switchRoom(
                     {
@@ -747,6 +800,57 @@ export default function App() {
             mobileOpen={mobileInspectorOpen && active?.kind !== "office"}
             onCloseMobile={() => setMobileInspectorOpen(false)}
             active={active}
+            studioChatNode={
+              active?.kind === "studio" && active.projectId
+                ? (() => {
+                    if (activeStudioChat?.projectId !== active.projectId) {
+                      return (
+                        <div className="empty-inline-box" style={{ margin: "12px" }}>
+                          <span className="hint">{t("studio.chatLoadingState")}</span>
+                        </div>
+                      );
+                    }
+                    if (!activeStudioChat.conversationId) {
+                      return (
+                        <div className="empty-inline-box" style={{ margin: "12px" }}>
+                          <span className="hint">{t("studio.chatEmptyState")}</span>
+                        </div>
+                      );
+                    }
+                    const studioConvo = conversations.find(
+                      (c) => c.id === activeStudioChat.conversationId,
+                    );
+                    const studioConvoProject = studioConvo
+                      ? projects.find((p) => p.id === studioConvo.project_id) ?? null
+                      : null;
+                    if (!studioConvo || !studioConvoProject) {
+                      const settled = studioChatSyncSettledId === activeStudioChat.conversationId;
+                      return (
+                        <div className="empty-inline-box" style={{ margin: "12px" }}>
+                          <span className="hint">
+                            {settled ? t("studio.chatUnavailableState") : t("studio.chatLoadingState")}
+                          </span>
+                        </div>
+                      );
+                    }
+                    return (
+                      <ConversationRoom
+                        key={studioConvo.id}
+                        project={studioConvoProject}
+                        conversation={studioConvo}
+                        muses={muses}
+                        openaiAgents={openaiAgents}
+                        inspectorOpen={false}
+                        onToggleInspector={() => {}}
+                        onPathsChange={() => {}}
+                        onConversationUpdated={loadConversations}
+                        onConversationDeleted={() => void loadConversations()}
+                        embedded
+                      />
+                    );
+                  })()
+                : undefined
+            }
             muse={activeMuse}
             museSummary={activeMuse ? fleetSummary.get(activeMuse.recipient) ?? null : null}
             musesCount={muses.length}

@@ -43,16 +43,25 @@ export function ToolProjectModal(props: {
   const chatMuses = useMemo(() => muses.filter((muse) => muse.cap_chat), [muses]);
   const { lang, t } = useLang();
   const isEdit = Boolean(project);
-  const isDesk = isDeskOrchestrated(project);
-
-  const [name, setName] = useState(project?.name ?? "");
-  const [description, setDescription] = useState(project?.description ?? "");
   const initialController =
     project?.manager?.controller_recipient ??
     (openaiAgents.length === 0 ? chatMuses[0]?.recipient ?? "" : "");
-  const [llmManaged, setLlmManaged] = useState(
-    project ? Boolean(project.manager?.enabled) : Boolean(initialController),
+  const [productionMode, setProductionMode] = useState<"manual" | "desk" | "openai">(() =>
+    isDeskOrchestrated(project)
+      ? "desk"
+      : project
+        ? project.manager?.enabled
+          ? "openai"
+          : "manual"
+        : initialController
+          ? "openai"
+          : "manual",
   );
+  const isDesk = productionMode === "desk";
+  const llmManaged = productionMode === "openai";
+
+  const [name, setName] = useState(project?.name ?? "");
+  const [description, setDescription] = useState(project?.description ?? "");
   const [controllerRecipient, setControllerRecipient] = useState(initialController);
   const [openaiAgentId, setOpenaiAgentId] = useState<string>(() => {
     if (project?.openai_agent_id && openaiAgents.some((a) => a.id === project.openai_agent_id)) {
@@ -241,24 +250,22 @@ export function ToolProjectModal(props: {
       .map((muse) => muse.recipient);
     setSaving(true);
     const res = project
-      ? isDesk
-        ? await updateToolProject(project.id, {
-            production_settings: productionSettings,
-            name: trimmedName,
-            description: trimmedDesc,
-            muse_recipients: recipients,
-          })
-        : await updateToolProject(project.id, {
-            production_settings: productionSettings,
-            name: trimmedName,
-            description: trimmedDesc,
-            openai_agent_id: controllerRecipient ? "" : openaiAgentId,
-            muse_recipients: recipients,
-            llm_managed: llmManaged,
-            controller_recipient: controllerRecipient || null,
-            secondary_openai_agent_id: secondaryOpenaiAgentId || null,
-            secondary_controller_recipient: secondaryControllerRecipient || null,
-          })
+      ? await updateToolProject(project.id, {
+          production_settings: productionSettings,
+          name: trimmedName,
+          description: trimmedDesc,
+          orchestrator: isDesk ? "desk" : "cinema_manager",
+          openai_agent_id: isDesk ? undefined : controllerRecipient ? "" : openaiAgentId,
+          muse_recipients: recipients,
+          llm_managed: isDesk ? false : llmManaged,
+          ...(isDesk
+            ? {}
+            : {
+                controller_recipient: controllerRecipient || null,
+                secondary_openai_agent_id: secondaryOpenaiAgentId || null,
+                secondary_controller_recipient: secondaryControllerRecipient || null,
+              }),
+        })
       : await createToolProject({
           tool_id: toolId,
           production_settings: productionSettings,
@@ -386,7 +393,9 @@ export function ToolProjectModal(props: {
                     }
                     onChange={(event) => {
                       const parsed = parseAgentSelection(event.target.value);
-                      if (parsed.kind === "muse" && !controllerRecipient) setLlmManaged(true);
+                      if (parsed.kind === "muse" && !controllerRecipient && !isDesk) {
+                        setProductionMode("openai");
+                      }
                       const nextControllerRecipient = parsed.kind === "muse" ? parsed.id : "";
                       const nextOpenaiId = parsed.kind === "openai" ? parsed.id : openaiAgentId;
                       setControllerRecipient(nextControllerRecipient);
@@ -427,26 +436,41 @@ export function ToolProjectModal(props: {
                 </label>
               )}
             </div>
-            <label className={`cinema-manager-toggle${isDesk ? " is-locked" : ""}`}>
-              <span>{t("studio.autoProduction")}</span>
-              <input
-                type="checkbox"
-                role="switch"
-                checked={isDesk ? true : llmManaged}
-                disabled={isDesk}
-                onChange={(e) => {
-                  if (isDesk) return;
-                  setLlmManaged(e.target.checked);
-                }}
-              />
-              <span className="cinema-switch-track" aria-hidden="true" />
-            </label>
+            {isEdit ? (
+              <label htmlFor="tp-production-mode">
+                {t("studio.productionModeLabel")}
+                <select
+                  id="tp-production-mode"
+                  value={productionMode}
+                  onChange={(event) => {
+                    const next = event.target.value as "manual" | "desk" | "openai";
+                    setProductionMode(next);
+                  }}
+                >
+                  <option value="manual">{t("studio.modeManual")}</option>
+                  <option value="desk">{t("studio.modeDesk")}</option>
+                  <option value="openai">{t("studio.modeOpenai")}</option>
+                </select>
+              </label>
+            ) : (
+              <label className="cinema-manager-toggle">
+                <span>{t("studio.autoProduction")}</span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={llmManaged}
+                  onChange={(e) => {
+                    setProductionMode(e.target.checked ? "openai" : "manual");
+                  }}
+                />
+                <span className="cinema-switch-track" aria-hidden="true" />
+              </label>
+            )}
           </div>
 
-          {isDesk && (
+          {isEdit && (
             <p className="hint cinema-desk-lock-hint">
-              <LockIcon size={12} />
-              <span>{t("studio.deskLockedAutoHint")}</span>
+              <span>{t("studio.modeHandoffHint")}</span>
             </p>
           )}
 

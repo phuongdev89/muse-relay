@@ -27,8 +27,13 @@ import {
   cinemaManagerHoldsProduction,
   configureCinemaManager,
   ensureCinemaManagerConversation,
+  getActiveManagerNodeTargets,
+  harvestPausedManagerJobs,
+  isCinemaManagerRunningOrWorking,
   logCinemaProjectMessage,
+  pauseCinemaManagerForHandoff,
   resetCinemaManagerProgress,
+  scheduleCinemaManager,
   stopCinemaManager,
   askRelayController,
 } from "./cinemaManager.js";
@@ -616,6 +621,14 @@ const updateProjectCursorsStmt = db.prepare(`
   UPDATE relay_tool_projects
   SET rr_cursors_json = ?, updated_at = ?
   WHERE id = ? AND owner_id = ?
+`);
+
+const selectBusyProductionRecipientsStmt = db.prepare(`
+  SELECT DISTINCT LOWER(recipient) AS recipient
+  FROM relay_messages
+  WHERE owner_id = ?
+    AND action IN ('image', 'video')
+    AND (status = 'processing' OR (status = 'pending' AND expires_at_unix > ?))
 `);
 
 const updateProjectStateStmt = db.prepare(`
@@ -1229,7 +1242,9 @@ const finalizeGenerationJobTx = db.transaction(
         0,
       );
 
-      if (!hasVideoPath && candidates.length === 1 && (jobRow.expected_count <= 1 || totalProducedFiles <= 1)) {
+      const reviewCandidates = jobRow.desk_launch_json &&
+        (JSON.parse(jobRow.desk_launch_json) as DeskLaunch).reviewCandidates;
+      if (!reviewCandidates && !hasVideoPath && candidates.length === 1 && (jobRow.expected_count <= 1 || totalProducedFiles <= 1)) {
         const only = candidates[0]!;
         const nextVideo: Record<string, unknown> = {
           ...existingVideo,
@@ -1418,7 +1433,7 @@ const deleteProjectTx = db.transaction(
       db.prepare(
         `DELETE FROM relay_projects
          WHERE id = ? AND owner_id = ?
-           AND name = 'Start-End Frames' AND description = ''
+           AND name IN ('Start-End Frames', 'Ingredients') AND description = ''
            AND NOT EXISTS (
              SELECT 1 FROM relay_conversations WHERE project_id = ?
            )`,
@@ -1453,11 +1468,17 @@ export const reserveMuseRoundRobinTx = db.transaction(
       | { rr_cursors_json: string }
       | undefined;
     if (!row) return null;
+    if (capable.length === 0 || count <= 0) return [];
 
     const cursors = parseRrCursors(row.rr_cursors_json);
-    const cursor = cursors[kind];
+    let cursor = cursors[kind] % capable.length;
     const usageMap = getAgentUsageMetricsMap(ownerId);
     const latestSpeedMap = getAgentLatestSpeedMap(ownerId, kind);
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const busyRows = selectBusyProductionRecipientsStmt.all(ownerId, nowUnix) as Array<{
+      recipient: string;
+    }>;
+    const busyRecipients = new Set(busyRows.map((r) => r.recipient.toLowerCase()));
     const preferredLower = preferredRecipient?.toLowerCase();
     const indexedCapable = capable.map((muse, idx) => ({
       muse,
@@ -1466,33 +1487,39 @@ export const reserveMuseRoundRobinTx = db.transaction(
     }));
     const assignedInRound = new Set<string>();
     const assigned: MuseRow[] = [];
+
     for (let i = 0; i < count; i++) {
-      const turnCursor = (cursor + i) % capable.length;
+      if (assignedInRound.size >= indexedCapable.length) {
+        assignedInRound.clear();
+      }
+      const turnCursor = cursor;
       const ranked = sortByDispatchPolicy(
         indexedCapable.map((entry) => {
-          const rec = entry.rec;
-          const muse = entry.muse;
-          const usage = usageMap.get(rec);
+          const usage = usageMap.get(entry.rec);
           return {
-            item: muse,
+            item: entry,
             freeQuotaPercent: usage?.freePercent ?? 0,
-            nonGmailEmail: isNonGmailEmail(muse.email_owner),
-            preferred: Boolean(preferredLower && rec === preferredLower),
-            unusedInRound: !assignedInRound.has(rec),
+            nonGmailEmail: isNonGmailEmail(entry.muse.email_owner),
+            preferred: Boolean(preferredLower && entry.rec === preferredLower),
+            unusedInRound: !assignedInRound.has(entry.rec),
+            idle: !busyRecipients.has(entry.rec),
             rrOffset: (entry.idx - turnCursor + capable.length) % capable.length,
             additionalTokens: usage?.additionalTokens ?? 0,
-            latestSpeedMs: latestSpeedMap.get(rec) ?? Number.POSITIVE_INFINITY,
+            latestSpeedMs: latestSpeedMap.get(entry.rec) ?? Number.POSITIVE_INFINITY,
             latestQaScore:
-              typeof muse.last_qa_score === "number" && Number.isFinite(muse.last_qa_score)
-                ? muse.last_qa_score
+              typeof entry.muse.last_qa_score === "number" && Number.isFinite(entry.muse.last_qa_score)
+                ? entry.muse.last_qa_score
                 : -1,
             randomOrder: Math.random(),
           };
         }),
       );
-      assigned.push(ranked[0]!.item);
+      const picked = ranked[0]!.item;
+      assigned.push(picked.muse);
+      assignedInRound.add(picked.rec);
+      cursor = (picked.idx + 1) % capable.length;
     }
-    cursors[kind] = (cursor + count) % capable.length;
+    cursors[kind] = cursor;
 
     updateProjectCursorsStmt.run(
       JSON.stringify(cursors),
@@ -2509,8 +2536,11 @@ async function handleCreateProject(req: Request, res: Response): Promise<void> {
 
 function handleGetProject(req: Request, res: Response): void {
   const auth = getOwnerAuth(req);
-  const row = getOwnedProjectOr404(req, res, auth.userId);
+  let row = getOwnedProjectOr404(req, res, auth.userId);
   if (!row) return;
+  if (harvestPausedManagerJobs(row.id, auth.userId)) {
+    row = getOwnedProjectOr404(req, res, auth.userId) ?? row;
+  }
   if (!cinemaManagerInfo(row.id)) {
     try {
       ensureCinemaManagerConversation(row.id, auth.userId, false);
@@ -3026,6 +3056,12 @@ const updateProjectTx = db.transaction(
     );
 
     if (
+      opts.orchestrator === "desk" ||
+      opts.llmManaged === false
+    ) {
+      pauseCinemaManagerForHandoff(opts.projectId, opts.ownerId);
+    }
+    if (
       opts.llmManaged !== undefined ||
       opts.controllerRecipient !== undefined ||
       opts.secondaryOpenaiAgentId !== undefined ||
@@ -3033,10 +3069,83 @@ const updateProjectTx = db.transaction(
       controllerChanged
     ) {
       const existingManager = cinemaManagerInfo(opts.projectId);
-      const enabled = opts.llmManaged ?? Boolean(existingManager?.enabled);
+      const effectiveOrchestrator = opts.orchestrator ?? latest.orchestrator;
+      const enabled =
+        effectiveOrchestrator === "desk"
+          ? false
+          : (opts.llmManaged ?? Boolean(existingManager?.enabled));
       ensureCinemaManagerConversation(opts.projectId, opts.ownerId, enabled);
       configureCinemaManager(opts.projectId, opts.ownerId, enabled);
       const refreshedManager = cinemaManagerInfo(opts.projectId);
+      if (controllerChanged && refreshedManager?.conversation_id) {
+        const convRow = db
+          .prepare("SELECT participants FROM relay_conversations WHERE id = ? AND owner_id = ?")
+          .get(refreshedManager.conversation_id, opts.ownerId) as { participants: string } | undefined;
+        if (convRow) {
+          let participants: Array<{ kind: string; ref: string; name: string }> = [];
+          try {
+            const parsed = JSON.parse(convRow.participants);
+            if (Array.isArray(parsed)) participants = parsed;
+          } catch {
+            participants = [];
+          }
+          const workerMuseSet = new Set<string>();
+          try {
+            const mList = JSON.parse(opts.museRecipientsJson ?? latest.muse_recipients_json ?? "[]");
+            if (Array.isArray(mList)) {
+              for (const r of mList) if (typeof r === "string") workerMuseSet.add(r.trim().toLowerCase());
+            }
+          } catch {
+            // ignore
+          }
+          if (prevPrimaryOpenai && (prevPrimaryOpenai !== nextPrimaryOpenai || nextPrimaryMuse)) {
+            participants = participants.filter(
+              (p) => !(p.kind === "openai" && p.ref.trim().toLowerCase() === prevPrimaryOpenai),
+            );
+          }
+          if (
+            prevPrimaryMuse &&
+            prevPrimaryMuse !== nextPrimaryMuse &&
+            !workerMuseSet.has(prevPrimaryMuse.trim().toLowerCase())
+          ) {
+            participants = participants.filter(
+              (p) => !(p.kind === "muse" && p.ref.trim().toLowerCase() === prevPrimaryMuse.trim().toLowerCase()),
+            );
+          }
+          if (!nextPrimaryMuse && nextPrimaryOpenai && !participants.some((p) => p.kind === "openai" && p.ref.trim().toLowerCase() === nextPrimaryOpenai)) {
+            const agentRow = db
+              .prepare("SELECT id, name, model FROM relay_agents_openai WHERE id = ? AND owner_id = ?")
+              .get(opts.openaiAgentId ?? latest.openai_agent_id, opts.ownerId) as
+              | { id: string; name: string; model: string | null }
+              | undefined;
+            if (agentRow) {
+              participants.unshift({
+                kind: "openai",
+                ref: agentRow.id,
+                name: String(agentRow.name || agentRow.model || "LLM").trim() || "LLM",
+              });
+            }
+          }
+          if (
+            nextPrimaryMuse &&
+            !participants.some((p) => p.kind === "muse" && p.ref.trim().toLowerCase() === nextPrimaryMuse.trim().toLowerCase())
+          ) {
+            const museRow = db
+              .prepare("SELECT name, recipient FROM relay_muses WHERE lower(recipient) = ? AND owner_id = ?")
+              .get(nextPrimaryMuse.trim().toLowerCase(), opts.ownerId) as
+              | { name: string; recipient: string }
+              | undefined;
+            if (museRow) {
+              participants.unshift({ kind: "muse", ref: museRow.recipient, name: museRow.name });
+            }
+          }
+          db.prepare("UPDATE relay_conversations SET participants = ? WHERE id = ? AND owner_id = ?").run(
+            JSON.stringify(participants),
+            refreshedManager.conversation_id,
+            opts.ownerId,
+          );
+        }
+      }
       if (
         opts.controllerRecipient !== undefined ||
         opts.secondaryOpenaiAgentId !== undefined ||
@@ -3107,7 +3216,7 @@ const updateProjectTx = db.transaction(
   },
 );
 
-async function handleUpdateProject(req: Request, res: Response): Promise<void> {
+export async function handleUpdateProject(req: Request, res: Response): Promise<void> {
   const auth = getOwnerAuth(req);
   const existing = getOwnedProjectOr404(req, res, auth.userId);
   if (!existing) return;
@@ -3120,6 +3229,21 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
   if (req.body.llm_managed !== undefined && typeof req.body.llm_managed !== "boolean") {
     res.status(400).json({ error: "invalid_llm_managed" }); return;
   }
+
+  let nextOrchestrator: StudioOrchestrator = existing.orchestrator;
+  if (req.body.orchestrator !== undefined) {
+    try {
+      nextOrchestrator = parseStudioOrchestrator(req.body.orchestrator, existing.orchestrator);
+    } catch (error) {
+      if (error instanceof StudioError) {
+        res.status(error.status).json({ error: error.code });
+        return;
+      }
+      throw error;
+    }
+  }
+  const nextLlmManaged: boolean | undefined =
+    nextOrchestrator === "desk" ? false : req.body.llm_managed;
 
   let nextStatus: ToolProjectStatus | undefined;
   if (req.body.status !== undefined) {
@@ -3144,9 +3268,14 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     req.body.secondary_openai_agent_id === undefined &&
     req.body.secondary_controller_recipient === undefined &&
     req.body.llm_managed === undefined &&
+    req.body.orchestrator === undefined &&
     req.body.production_settings === undefined;
 
-  if (cinemaManagerInfo(existing.id)?.status === "running" && !isStatusOnlyPatch) {
+  const isHandoffPausePatch =
+    req.body.state === undefined &&
+    (nextOrchestrator === "desk" || nextLlmManaged === false);
+
+  if (cinemaManagerInfo(existing.id)?.status === "running" && !isStatusOnlyPatch && !isHandoffPausePatch) {
     res.status(409).json({ error: "Stop LLM production before editing this project" }); return;
   }
 
@@ -3223,7 +3352,11 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     const selectedController = req.body.controller_recipient === undefined
       ? cinemaManagerInfo(existing.id)?.controller_recipient
       : req.body.controller_recipient;
-    const agentCheck = selectedController && !nonEmptyString(req.body.openai_agent_id)
+    const allowEmptyAgent =
+      nextOrchestrator === "desk" ||
+      nextLlmManaged === false ||
+      Boolean(selectedController);
+    const agentCheck = allowEmptyAgent && !nonEmptyString(req.body.openai_agent_id)
       ? { ok: true as const, agentId: "" }
       : await validateOpenAIAgentForOwner(req.body.openai_agent_id, auth.userId);
     if (!agentCheck.ok) {
@@ -3378,10 +3511,11 @@ async function handleUpdateProject(req: Request, res: Response): Promise<void> {
     baseStateRevision,
     baseUpdatedAt,
     status: nextStatus,
+    orchestrator: nextOrchestrator,
     controllerRecipient,
     secondaryOpenaiAgentId,
     secondaryControllerRecipient,
-    llmManaged: req.body.llm_managed,
+    llmManaged: nextLlmManaged,
     now,
   });
   if (!updated) {
@@ -4612,7 +4746,7 @@ function refreshGenerationQuota(ownerId: string, assignedMuses: MuseRow[]): void
   checkProductionQuotas(ownerId, unique);
 }
 
-async function handleProjectGenerate(
+export async function handleProjectGenerate(
   req: Request,
   res: Response,
 ): Promise<void> {
@@ -4694,7 +4828,7 @@ async function handleProjectGenerate(
     durationSeconds = req.body.duration_seconds;
   }
 
-  const maxRefs = kind === "image" ? 4 : 6;
+  const maxRefs = kind === "image" ? 4 : project.tool_id === "ingredients" ? 5 : 6;
   const referencePaths: string[] = [];
   if (
     req.body.reference_file_paths !== undefined &&
@@ -4754,6 +4888,14 @@ async function handleProjectGenerate(
   let detachedController: AbortController | null = null;
 
   if (target) {
+    const targetSceneId = studioSceneIdAt(parseJsonObject(project.state_json), target.scene_index) ?? undefined;
+    if (hasActiveNodeJob(project.id, auth.userId, target.scene_index, target.node_type, targetSceneId)) {
+      res.status(409).json({
+        error: "scene_job_active",
+        message: "A job is already running for this node",
+      });
+      return;
+    }
     detachedJobId = randomUUID();
     detachedController = new AbortController();
     activeJobControllers.set(detachedJobId, detachedController);
@@ -4765,7 +4907,7 @@ async function handleProjectGenerate(
       kind,
       expectedCount: jobCount,
       jobsMeta,
-      sceneId: studioSceneIdAt(parseJsonObject(project.state_json), target.scene_index) ?? undefined,
+      sceneId: targetSceneId,
       now: new Date().toISOString(),
     });
     abortJobControllers(priorIds);
@@ -4875,6 +5017,9 @@ async function handleProjectGenerate(
             updated_at: finalizeMeta.updated_at,
           });
         }
+        if (cinemaManagerInfo(project.id)?.status === "running") {
+          scheduleCinemaManager(project.id);
+        }
       }
       sse.writeEvent(
         "done",
@@ -4939,6 +5084,7 @@ function getStudioProjectRow(projectId: string, ownerId: string): ToolProjectDbR
 }
 
 export function getStudioProject(projectId: string, ownerId: string): ToolProjectRecord {
+  harvestPausedManagerJobs(projectId, ownerId);
   return rowToProjectRecord(getStudioProjectRow(projectId, ownerId));
 }
 
@@ -4985,6 +5131,25 @@ function studioRelayWorkPending(
   }));
 }
 
+function hasActiveNodeJob(
+  projectId: string,
+  ownerId: string,
+  sceneIndex: number,
+  nodeType: GenerationNodeType,
+  sceneId?: string,
+): boolean {
+  harvestPausedManagerJobs(projectId, ownerId);
+  if (selectRunningGenJobsForTargetStmt.get(projectId, ownerId, sceneIndex, nodeType)) {
+    return true;
+  }
+  if (studioRelayWorkPending(projectId, ownerId, { sceneId, nodeType })) {
+    return true;
+  }
+  return getActiveManagerNodeTargets(projectId, ownerId).some(
+    (t) => t.sceneIndex === sceneIndex && t.nodeType === nodeType,
+  );
+}
+
 const activeStudioImageRequests = new Map<string, number>();
 
 function ensureStudioProductionIdle(projectId: string, ownerId: string): void {
@@ -5024,7 +5189,11 @@ export const patchDeskStudioProject = db.transaction(
       const controllers = new Set([manager?.controller_recipient, manager?.secondary_controller_recipient]);
       recipients = JSON.stringify(check.recipients.filter((recipient) => !controllers.has(recipient)));
     }
-    if (orchestrator !== current.orchestrator || agentId !== current.openai_agent_id) {
+    if (raw.llm_managed !== undefined && typeof raw.llm_managed !== "boolean") {
+      throw new StudioError(400, "invalid_llm_managed");
+    }
+    const llmManaged = orchestrator === "desk" ? false : (raw.llm_managed as boolean | undefined);
+    if (agentId !== current.openai_agent_id) {
       ensureStudioProductionIdle(projectId, ownerId);
     }
     updateProjectTx.immediate({
@@ -5035,6 +5204,7 @@ export const patchDeskStudioProject = db.transaction(
       openaiAgentId: agentId,
       museRecipientsJson: recipients,
       orchestrator,
+      llmManaged,
       now: new Date().toISOString(),
     });
     if (orchestrator === "desk" && deskOperator &&
@@ -5433,7 +5603,9 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
     result_asset_ids: parseStringArray(row.result_asset_ids_json),
     ...(row.desk_launch_json && (JSON.parse(row.desk_launch_json) as DeskLaunch).reviewCandidates
       ? { review_candidates: true, worker_count: row.expected_count }
-      : {}),
+      : row.expected_count > 1
+        ? { worker_count: row.expected_count }
+        : {}),
     error:
       row.status === "failed"
         ? { code: classified.code, message: classified.message, retryable }
@@ -5466,7 +5638,11 @@ function cancelStudioJob(projectId: string, ownerId: string, jobId: string): Too
 }
 
 export function getDeskStudioJob(projectId: string, ownerId: string, jobId: string, cancel = false) {
-  const state = getStudioProject(projectId, ownerId).state;
+  const project = getStudioProject(projectId, ownerId);
+  if (cancel && project.orchestrator !== "desk") {
+    throw new StudioError(409, "cinema_manager_controls_production");
+  }
+  const state = project.state;
   if (!UUID_RE.test(jobId)) throw new StudioError(400, "invalid_job_id");
   const row = cancel ? cancelStudioJob(projectId, ownerId, jobId) : getStudioJobRow(projectId, ownerId, jobId);
   if (!row) {
@@ -5484,7 +5660,7 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   const project = getStudioProjectRow(projectId, ownerId);
   if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
   if (project.status === "done") throw new StudioError(409, "project_done");
-  if (cinemaManagerHoldsProduction(projectId)) throw new StudioError(409, "production_busy");
+  if (isCinemaManagerRunningOrWorking(projectId)) throw new StudioError(409, "production_busy");
   if (deskStudioDraining || isSubmitFrozen()) throw new StudioError(503, "submit_frozen");
   const state = parseJsonObject(project.state_json);
   const sceneId = nonEmptyString(raw.scene_id);
@@ -5498,10 +5674,11 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   if (kind === "video" ? nodeType !== "video" : (nodeType !== "start" && nodeType !== "end")) {
     throw new StudioError(400, "invalid_node_type");
   }
+  const topUp = raw.top_up === true;
   const target: GenerationTarget = { scene_index: sceneIndex, node_type: nodeType as GenerationNodeType };
   if (
-    selectRunningGenJobsForTargetStmt.get(projectId, ownerId, sceneIndex, nodeType) ||
-    studioRelayWorkPending(projectId, ownerId, { sceneId, nodeType: target.node_type })
+    !topUp &&
+    hasActiveNodeJob(projectId, ownerId, sceneIndex, nodeType as GenerationNodeType, sceneId)
   ) {
     throw new StudioError(409, "scene_job_active");
   }
@@ -5585,13 +5762,20 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
       }
     }
   }
-  const reviewCandidates = kind === "image" && raw.review_candidates === true;
+  const reviewCandidates = (kind === "image" || kind === "video") && raw.review_candidates === true;
   if ((raw.review_candidates !== undefined && typeof raw.review_candidates !== "boolean") ||
       (raw.review_candidates === true && !reviewCandidates)) {
     throw new StudioError(400, "invalid_review_candidates");
   }
-  if (reviewCandidates && (count > 4 || project.tool_id !== "cinemaflow")) {
+  if (reviewCandidates && (count > 10 || (kind === "image" && project.tool_id !== "cinemaflow"))) {
     throw new StudioError(400, "invalid_count");
+  }
+  if (topUp) {
+    const existingNode = nodeType === "start" ? scene.startFrame : nodeType === "end" ? scene.endFrame : scene.video;
+    const alreadySelected = isRecord(existingNode) && (
+      nodeType === "video" ? Boolean(nonEmptyString(existingNode.file_path)) : hasValidSelectedMedia(existingNode)
+    );
+    if (alreadySelected) throw new StudioError(409, "frame_already_selected");
   }
   const assignment = assignGenerationMuses(project, kind, count, false, reviewCandidates, {
     preferredAgent: raw.preferred_agent,
@@ -5630,6 +5814,29 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   return { jobId, launch: () => scheduleDeskStudioJob(jobId) };
 }
 
+export function stopActiveDeskJobsForNode(
+  projectId: string,
+  ownerId: string,
+  sceneId: string,
+  nodeType: string,
+  excludeJobId?: string,
+): void {
+  const activeRows = listStudioJobRows(projectId, ownerId).filter(
+    (row) =>
+      row.id !== excludeJobId &&
+      row.scene_id === sceneId &&
+      row.node_type === nodeType &&
+      (row.status === "running" || row.status === "queued"),
+  );
+  if (activeRows.length === 0) return;
+  const now = new Date().toISOString();
+  for (const row of activeRows) {
+    updateGenJobCancelledByIdStmt.run(now, row.id, projectId, ownerId);
+  }
+  stopPendingAgentsForGenerationJobs(projectId, ownerId, activeRows);
+  abortJobControllers(activeRows.map((row) => row.id));
+}
+
 export const selectDeskStudioFrame = db.transaction(
   (projectId: string, ownerId: string, jobId: string, raw: unknown): ToolProjectRecord => {
     const assetId = isRecord(raw) ? raw.asset_id : undefined;
@@ -5637,11 +5844,14 @@ export const selectDeskStudioFrame = db.transaction(
       throw new StudioError(400, "invalid_asset_id");
     }
     const project = getStudioProjectRow(projectId, ownerId);
+    if (project.orchestrator !== "desk") {
+      throw new StudioError(409, "cinema_manager_controls_production");
+    }
     const job = getStudioJobRow(projectId, ownerId, jobId);
     if (!job || !job.desk_launch_json ||
         !(JSON.parse(job.desk_launch_json) as DeskLaunch).reviewCandidates ||
-        job.status !== "done" || !job.scene_id ||
-        (job.node_type !== "start" && job.node_type !== "end") ||
+        (job.status !== "done" && job.status !== "running") || !job.scene_id ||
+        (job.node_type !== "start" && job.node_type !== "end" && job.node_type !== "video") ||
         !parseStringArray(job.result_asset_ids_json).includes(assetId)) {
       throw new StudioError(404, "frame_candidate_not_found");
     }
@@ -5650,30 +5860,83 @@ export const selectDeskStudioFrame = db.transaction(
     const index = findStudioScene(state, job.scene_id);
     const scenes = Array.isArray(state.scenes) ? [...state.scenes] : [];
     const scene: unknown = scenes[index];
-    const frameKey = job.node_type === "start" ? "startFrame" : "endFrame";
-    const frame = isRecord(scene) ? scene[frameKey] : undefined;
-    if (!filePath || !isRecord(scene) || !isRecord(frame)) {
+    if (!filePath || !isRecord(scene)) {
       throw new StudioError(404, "frame_candidate_not_found");
     }
-    if (extractSelectedFilePath(frame) === filePath) return getStudioProject(projectId, ownerId);
-    if (hasValidSelectedMedia(frame)) throw new StudioError(409, "frame_already_selected");
-    const latestJob = listStudioJobRows(projectId, ownerId).find(
-      (row) => row.scene_id === job.scene_id && row.node_type === job.node_type,
-    );
-    if (latestJob?.id !== job.id) throw new StudioError(409, "frame_candidates_changed");
-
-
-    const candidates = extractMediaRefObjects(frame.candidates);
-    const selected = candidates.find((candidate) => candidate.file_path === filePath);
-    if (!selected) throw new StudioError(404, "frame_candidate_not_found");
-
-    scenes[index] = {
-      ...scene,
-      [frameKey]: { ...frame, selected, candidates: [], error: null },
-    };
+    const targetJobsAsc = listStudioJobRows(projectId, ownerId)
+      .filter((row) => row.scene_id === job.scene_id && row.node_type === job.node_type)
+      .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+    let roundStartIdx = 0;
+    for (let i = targetJobsAsc.length - 1; i >= 0; i -= 1) {
+      const row = targetJobsAsc[i]!;
+      if (row.status === "failed" || row.status === "cancelled") {
+        roundStartIdx = i + 1;
+        break;
+      }
+    }
+    const roundJobs = targetJobsAsc.slice(roundStartIdx).filter((row) => {
+      if (!row.desk_launch_json) return false;
+      try {
+        return Boolean((JSON.parse(row.desk_launch_json) as DeskLaunch).reviewCandidates);
+      } catch {
+        return false;
+      }
+    });
+    const hasActiveRoundJob = roundJobs.some((row) => row.status === "running" || row.status === "queued");
+    if (hasActiveRoundJob) {
+      const expectedCount = roundJobs.reduce((sum, row) => sum + Math.max(1, row.expected_count), 0);
+      const uniqueAssetIds = new Set(roundJobs.flatMap((row) => parseStringArray(row.result_asset_ids_json)));
+      if (uniqueAssetIds.size * 3 <= expectedCount * 2) {
+        throw new StudioError(409, "early_selection_threshold_not_met");
+      }
+    }
+    const now = new Date().toISOString();
+    if (job.node_type === "video") {
+      const video = isRecord(scene.video) ? scene.video : {};
+      if (nonEmptyString(video.file_path) === filePath) return getStudioProject(projectId, ownerId);
+      if (nonEmptyString(video.file_path)) throw new StudioError(409, "frame_already_selected");
+      const candidates = extractMediaRefObjects(video.candidates);
+      const selected = candidates.find((candidate) => candidate.file_path === filePath);
+      if (!selected) throw new StudioError(404, "frame_candidate_not_found");
+      scenes[index] = {
+        ...scene,
+        video: {
+          ...video,
+          file_path: selected.file_path,
+          ...(typeof selected.muse_recipient === "string" && selected.muse_recipient
+            ? { muse_recipient: selected.muse_recipient }
+            : {}),
+          ...(typeof selected.muse_name === "string" && selected.muse_name
+            ? { muse_name: selected.muse_name }
+            : {}),
+          candidates: [],
+          error: null,
+        },
+      };
+    } else {
+      const frameKey = job.node_type === "start" ? "startFrame" : "endFrame";
+      const frame = scene[frameKey];
+      if (!isRecord(frame)) {
+        throw new StudioError(404, "frame_candidate_not_found");
+      }
+      if (extractSelectedFilePath(frame) === filePath) return getStudioProject(projectId, ownerId);
+      if (hasValidSelectedMedia(frame)) throw new StudioError(409, "frame_already_selected");
+      const candidates = extractMediaRefObjects(frame.candidates);
+      const selected = candidates.find((candidate) => candidate.file_path === filePath);
+      if (!selected) throw new StudioError(404, "frame_candidate_not_found");
+      scenes[index] = {
+        ...scene,
+        [frameKey]: { ...frame, selected, candidates: [], error: null },
+      };
+    }
+    if (job.status === "running") {
+      db.prepare(
+        "UPDATE relay_tool_generation_jobs SET status = 'done', updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
+      ).run(now, job.id, projectId, ownerId);
+    }
     updateProjectStateStmt.run(
       JSON.stringify({ ...state, scenes }), project.state_revision + 1,
-      new Date().toISOString(), projectId, ownerId,
+      now, projectId, ownerId,
     );
     return getStudioProject(projectId, ownerId);
   },
@@ -5870,6 +6133,9 @@ async function runDetachedGeneration(opts: {
     }
     const finalize = finalizeGenerationJobTx.immediate(jobId, projectId, ownerId, target, results);
     if (finalize) relayEvents.emitToolProjectUpdated(projectId, finalize);
+    if (cinemaManagerInfo(projectId)?.status === "running") {
+      scheduleCinemaManager(projectId);
+    }
     return { results, finalize };
   } finally {
     activeJobControllers.delete(jobId);
@@ -6360,6 +6626,10 @@ async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<
   if (!project) return;
   if (project.orchestrator === "desk" && req.body?.node_key !== "character") {
     res.status(409).json({ error: "desk_controls_production" });
+    return;
+  }
+  if (cinemaManagerInfo(project.id)?.status === "running") {
+    res.status(409).json({ error: "Stop LLM production before manual generation" });
     return;
   }
   activeStudioImageRequests.set(project.id, (activeStudioImageRequests.get(project.id) ?? 0) + 1);
