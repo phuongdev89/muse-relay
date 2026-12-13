@@ -4433,7 +4433,6 @@ async function runSingleMuseGenerationJob(opts: {
     if (outcome.kind === "timeout") {
       expireTimedOutRelayMessageTx.immediate(dispatchedJobId, ownerId, "job_timeout_300s");
       recordWorkerInfraFailure(ownerId, targetMuse.recipient, Date.now(), undefined, dispatchedJobId);
-      relayEvents.emitProductionSlotReleased(ownerId);
       safeLogManualProduction({
         projectId,
         ownerId,
@@ -6411,7 +6410,6 @@ function scheduleDeskStudioJob(jobId: string): void {
         if (!releaseDeskJobSlotForRetryTx.immediate(jobId, projectId, ownerId, index)) {
           return attemptResult;
         }
-        relayEvents.emitProductionSlotReleased(ownerId);
         currentAgent = { recipient: "", name: "" } as MuseRow;
         messageId = undefined;
         relayEvents.emitToolProjectUpdated(projectId);
@@ -6452,7 +6450,9 @@ async function runDetachedGeneration(opts: {
     const results = await Promise.all(opts.assignedMuses.map(async (agent, index) => {
       const result = await opts.startJob(agent, index).catch((error: unknown) => toGenerateErrorResult(index, agent, error));
       const merge = opts.completedIndices?.has(index) ? null : mergeGenerationResultTx.immediate(jobId, projectId, ownerId, target, result);
-      relayEvents.emitProductionSlotReleased(ownerId);
+      if (result.file_paths.length > 0 || !isWorkerInCooldown(ownerId, result.recipient)) {
+        relayEvents.emitProductionSlotReleased(ownerId);
+      }
       if (merge) relayEvents.emitToolProjectUpdated(projectId, merge);
       return result;
     }));

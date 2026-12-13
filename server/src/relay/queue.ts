@@ -882,6 +882,7 @@ export async function submitResult(
     }
   }
 
+  let putWorkerInCooldown = false;
   if (outcome.messageAction === "image" || outcome.messageAction === "video") {
     if (result.status === "done") {
       recordWorkerSuccess(outcome.messageOwnerId, muse.recipient);
@@ -893,10 +894,11 @@ export async function submitResult(
         undefined,
         result.message_id,
       );
+      putWorkerInCooldown = true;
     }
   }
   relayEvents.emitMessageResult(result.message_id);
-  if (outcome.messageAction === "image" || outcome.messageAction === "video") {
+  if (!putWorkerInCooldown && (outcome.messageAction === "image" || outcome.messageAction === "video")) {
     relayEvents.emitProductionSlotReleased(outcome.messageOwnerId);
   }
 
@@ -1749,7 +1751,6 @@ export function sweepExpiredLeases(): {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const expiredMessageIds: string[] = [];
-  const releasedOwnerIds = new Set<string>();
   const expiredProductionWorkers: Array<{ ownerId: string; recipient: string; messageId: string }> = [];
   const reclaimed: Array<{ id: string; recipient: string }> = [];
 
@@ -1829,7 +1830,6 @@ export function sweepExpiredLeases(): {
         ).run(randomUUID(), row.id, row.owner_id);
         expiredMessageIds.push(row.id);
         if (row.action === "image" || row.action === "video") {
-          releasedOwnerIds.add(row.owner_id);
           expiredProductionWorkers.push({
             ownerId: row.owner_id,
             recipient: row.recipient,
@@ -1943,9 +1943,6 @@ export function sweepExpiredLeases(): {
   }
   for (const id of expiredMessageIds) {
     relayEvents.emitMessageResult(id);
-  }
-  for (const ownerId of releasedOwnerIds) {
-    relayEvents.emitProductionSlotReleased(ownerId);
   }
   for (const row of reclaimed) {
     relayEvents.emitMessageQueued(row.recipient, row.id);
