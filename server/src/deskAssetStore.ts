@@ -34,6 +34,7 @@ export function deskAssetDto(row: AssetRow) {
     scene_id: row.scene_id,
     kind: row.kind,
     filename: row.filename,
+    file_path: `gw://${row.id}/${row.filename}`,
     mime_type: row.mime_type,
     size_bytes: row.size_bytes,
     sha256: row.sha256,
