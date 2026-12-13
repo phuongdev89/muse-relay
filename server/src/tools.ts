@@ -507,7 +507,7 @@ function rowToDeskOperator(row: ToolProjectDbRow): DeskOperatorSummary | null {
   };
 }
 
-function enrichStateVideoAssetIds(
+function enrichStateNodeAssetIds(
   projectId: string,
   ownerId: string,
   state: Record<string, unknown>,
@@ -515,26 +515,52 @@ function enrichStateVideoAssetIds(
   if (!Array.isArray(state.scenes) || state.scenes.length === 0) return state;
   let changed = false;
   const nextScenes = state.scenes.map((scene, index) => {
-    if (!isRecord(scene) || !isRecord(scene.video)) return scene;
-    const filePath = nonEmptyString(scene.video.file_path);
-    if (!filePath) return scene;
+    if (!isRecord(scene)) return scene;
     const sceneId = studioSceneIdAt(state, index) ?? `scene-${index + 1}`;
-    const assetId = registerDeskOutputAsset(projectId, ownerId, sceneId, filePath);
-    if (!assetId || scene.video.asset_id === assetId) return scene;
-    changed = true;
-    return {
-      ...scene,
-      video: {
-        ...scene.video,
-        asset_id: assetId,
-      },
-    };
+    let updatedScene = scene;
+
+    for (const frameKey of ["startFrame", "endFrame"] as const) {
+      const frame = scene[frameKey];
+      if (!isRecord(frame) || !isRecord(frame.selected)) continue;
+      const framePath = nonEmptyString(frame.selected.file_path);
+      if (!framePath) continue;
+      const assetId = registerDeskOutputAsset(projectId, ownerId, sceneId, framePath);
+      if (assetId && frame.selected.asset_id !== assetId) {
+        changed = true;
+        updatedScene = {
+          ...updatedScene,
+          [frameKey]: {
+            ...frame,
+            selected: { ...frame.selected, asset_id: assetId },
+          },
+        };
+      }
+    }
+
+    if (isRecord(scene.video)) {
+      const filePath = nonEmptyString(scene.video.file_path);
+      if (filePath) {
+        const assetId = registerDeskOutputAsset(projectId, ownerId, sceneId, filePath);
+        if (assetId && scene.video.asset_id !== assetId) {
+          changed = true;
+          updatedScene = {
+            ...updatedScene,
+            video: {
+              ...scene.video,
+              asset_id: assetId,
+            },
+          };
+        }
+      }
+    }
+
+    return updatedScene;
   });
   return changed ? { ...state, scenes: nextScenes } : state;
 }
 
 function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
-  const state = enrichStateVideoAssetIds(row.id, row.owner_id, parseJsonObject(row.state_json));
+  const state = enrichStateNodeAssetIds(row.id, row.owner_id, parseJsonObject(row.state_json));
   return {
     manager: cinemaManagerInfo(row.id),
     id: row.id,
@@ -1103,9 +1129,10 @@ const mergeGenerationResultTx = db.transaction(
     if (target.node_type === "start" || target.node_type === "end") {
       const frameKey = target.node_type === "start" ? "startFrame" : "endFrame";
       const existingFrame = isRecord(scene[frameKey]) ? scene[frameKey] : {};
+      const launch = parseDeskLaunchSafe(jobRow.desk_launch_json);
       const allowAppendIngredients =
         projRow.tool_id === "ingredients" && target.node_type === "start";
-      if (!allowAppendIngredients && hasValidSelectedMedia(existingFrame)) {
+      if (!allowAppendIngredients && hasValidSelectedMedia(existingFrame) && !launch?.reviewCandidates) {
         return {
           updated_at: projRow.updated_at,
           state_revision: projRow.state_revision,
@@ -1252,6 +1279,9 @@ const finalizeGenerationJobTx = db.transaction(
           ...existingFrame,
           selected: promoted,
           ...(populateSelectedImages ? { selectedImages: [promoted] } : {}),
+          selectedJobId: jobRow.id,
+          selectedRoundJobIds: [jobRow.id],
+          selectedAt: now,
           candidates: [],
           error: null,
         };
@@ -1315,6 +1345,9 @@ const finalizeGenerationJobTx = db.transaction(
           muse_recipient: output.recipient,
           muse_name: output.muse_name,
           lastRenderDuration: Math.max(5, launch.durationSeconds),
+          selectedJobId: jobRow.id,
+          selectedRoundJobIds: [jobRow.id],
+          selectedAt: now,
           candidates: [],
           error: null,
         };
@@ -6127,6 +6160,7 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
     row.status === "failed" &&
     classified.retryable &&
     !studioRelayWorkPending(row.project_id, row.owner_id, { jobId: row.id });
+  const deskLaunch = parseDeskLaunchSafe(row.desk_launch_json);
   return {
     id: row.id,
     project_id: row.project_id,
@@ -6142,11 +6176,12 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
     error_code: row.status === "failed" ? classified.code : null,
     error_message: row.status === "failed" ? classified.message : null,
     retryable,
-    ...(row.desk_launch_json && (JSON.parse(row.desk_launch_json) as DeskLaunch).reviewCandidates
+    ...(deskLaunch?.reviewCandidates
       ? { review_candidates: true, worker_count: row.expected_count }
       : row.expected_count > 1
         ? { worker_count: row.expected_count }
         : {}),
+    ...(deskLaunch?.topUp ? { top_up: true } : {}),
     error:
       row.status === "failed"
         ? { code: classified.code, message: classified.message, retryable }
@@ -6347,6 +6382,8 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   const spec: DeskLaunch = {
     prompt, aspectRatio, durationSeconds,
     reviewCandidates,
+    topUp,
+    startsNewRound: !topUp,
     keepExisting: raw.keep_existing === true,
     ...(preferredRecipient ? { preferredAgentRecipient: preferredRecipient } : {}),
     ...(excludeRecipients.length > 0 ? { excludeAgentRecipients: excludeRecipients } : {}),
@@ -6366,6 +6403,31 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
 
   db.transaction(() => {
     const enqueueNow = new Date().toISOString();
+    if (!topUp) {
+      // Starting a new round keeps any currently approved asset intact while clearing stale candidates from prior rounds.
+      const freshProj = getStudioProjectRow(projectId, ownerId);
+      const freshState = parseJsonObject(freshProj.state_json);
+      const freshScenes = Array.isArray(freshState.scenes) ? [...freshState.scenes] : [];
+      const freshIdx = findStudioScene(freshState, sceneId);
+      const freshScene = freshScenes[freshIdx];
+      if (isRecord(freshScene)) {
+        const stateNodeKey = nodeType === "start" ? "startFrame" : nodeType === "end" ? "endFrame" : "video";
+        const currentNode = freshScene[stateNodeKey];
+        if (isRecord(currentNode) && Array.isArray(currentNode.candidates) && currentNode.candidates.length > 0) {
+          freshScenes[freshIdx] = {
+            ...freshScene,
+            [stateNodeKey]: { ...currentNode, candidates: [] },
+          };
+          updateProjectStateStmt.run(
+            JSON.stringify({ ...freshState, scenes: freshScenes }),
+            freshProj.state_revision + 1,
+            enqueueNow,
+            projectId,
+            ownerId,
+          );
+        }
+      }
+    }
     const placeholderMeta: GenerationJobMeta[] = Array.from({ length: count }, (_, index) => ({
       index,
       recipient: "",
@@ -6417,6 +6479,172 @@ export function stopActiveDeskJobsForNode(
   abortJobControllers(activeRows.map((row) => row.id));
 }
 
+function parseDeskLaunchSafe(rawJson: string | null | undefined): DeskLaunch | null {
+  if (!rawJson) return null;
+  try {
+    return JSON.parse(rawJson) as DeskLaunch;
+  } catch {
+    return null;
+  }
+}
+
+function listTargetJobsChronological(
+  projectId: string,
+  ownerId: string,
+  sceneId: string,
+  nodeType: string,
+): ToolGenerationJobDbRow[] {
+  return db.prepare(
+    `SELECT * FROM relay_tool_generation_jobs
+     WHERE project_id = ? AND owner_id = ? AND scene_id = ? AND node_type = ?
+     ORDER BY created_at ASC, rowid ASC`,
+  ).all(projectId, ownerId, sceneId, nodeType) as ToolGenerationJobDbRow[];
+}
+
+function resolveNodeRoundJobs(
+  targetJobsAsc: ToolGenerationJobDbRow[],
+  selectedRoundSet: Set<string>,
+): ToolGenerationJobDbRow[] {
+  let roundStartIdx = 0;
+  for (let i = targetJobsAsc.length - 1; i >= 0; i -= 1) {
+    const row = targetJobsAsc[i]!;
+    if (row.status === "failed" || row.status === "cancelled") {
+      roundStartIdx = i + 1;
+      break;
+    }
+    if (i > 0) {
+      const rowLaunch = parseDeskLaunchSafe(row.desk_launch_json);
+      if (rowLaunch?.startsNewRound === true) {
+        roundStartIdx = i;
+        break;
+      }
+      const prevRow = targetJobsAsc[i - 1]!;
+      if (selectedRoundSet.has(prevRow.id) && !rowLaunch?.topUp) {
+        roundStartIdx = i;
+        break;
+      }
+    }
+  }
+  return targetJobsAsc
+    .slice(roundStartIdx)
+    .filter((row) => Boolean(parseDeskLaunchSafe(row.desk_launch_json)?.reviewCandidates));
+}
+
+function clearFrameSelectionState(frameObj: unknown): Record<string, unknown> {
+  const rec = isRecord(frameObj) ? { ...frameObj } : {};
+  delete rec.selected;
+  delete rec.selectedImages;
+  delete rec.selectedJobId;
+  delete rec.selectedRoundJobIds;
+  delete rec.selectedAt;
+  delete rec.isExactVisualReuse;
+  rec.candidates = [];
+  rec.error = null;
+  return rec;
+}
+
+function clearVideoSelectionState(videoObj: unknown): Record<string, unknown> {
+  const rec = isRecord(videoObj) ? { ...videoObj } : {};
+  delete rec.file_path;
+  delete rec.asset_id;
+  delete rec.muse_recipient;
+  delete rec.muse_name;
+  delete rec.lastRenderDuration;
+  delete rec.selectedJobId;
+  delete rec.selectedRoundJobIds;
+  delete rec.selectedAt;
+  rec.candidates = [];
+  rec.error = null;
+  return rec;
+}
+
+function resetDownstreamDependentNodes(
+  state: Record<string, unknown>,
+  scenes: unknown[],
+  toolId: string,
+  originIndex: number,
+  originNodeType: "start" | "end",
+): Array<{ sceneId: string; nodeType: "end" | "start" | "video" }> {
+  const isIngredients = toolId === "ingredients";
+  const rootKey = `${originNodeType}_${originIndex}`;
+  const queue: string[] = [rootKey];
+  const visited = new Set<string>([rootKey]);
+  const resetFrameKeys = new Set<string>();
+  const resetVideoIndices = new Set<number>();
+
+  const imageEdges = Array.isArray(state.imageEdges) ? state.imageEdges : [];
+  const videoEdgeLists = [
+    ...(Array.isArray(state.deskReferenceEdges) ? state.deskReferenceEdges : []),
+    ...(Array.isArray(state.videoEdges) ? state.videoEdges : []),
+  ];
+
+  while (queue.length > 0) {
+    const curr = queue.shift()!;
+    const frameMatch = /^(start|end)_(\d+)$/.exec(curr);
+    if (frameMatch) {
+      const kind = frameMatch[1] as "start" | "end";
+      const idx = Number(frameMatch[2]);
+      if (!isIngredients) {
+        if (kind === "start") {
+          const endKey = `end_${idx}`;
+          if (!visited.has(endKey)) {
+            visited.add(endKey);
+            resetFrameKeys.add(endKey);
+            queue.push(endKey);
+          }
+        }
+        resetVideoIndices.add(idx);
+      }
+    }
+
+    for (const edge of imageEdges) {
+      if (!isRecord(edge) || edge.from !== curr || typeof edge.to !== "string") continue;
+      if (/^(start|end)_(\d+)$/.test(edge.to) && !visited.has(edge.to)) {
+        visited.add(edge.to);
+        resetFrameKeys.add(edge.to);
+        queue.push(edge.to);
+      }
+    }
+
+    for (const edge of videoEdgeLists) {
+      if (!isRecord(edge) || edge.from !== curr || typeof edge.to !== "string") continue;
+      const vidMatch = /^video_(\d+)$/.exec(edge.to);
+      if (vidMatch) resetVideoIndices.add(Number(vidMatch[1]));
+    }
+  }
+
+  const resetTargets: Array<{ sceneId: string; nodeType: "end" | "start" | "video" }> = [];
+
+  for (const nodeKey of resetFrameKeys) {
+    const match = /^(start|end)_(\d+)$/.exec(nodeKey);
+    if (!match) continue;
+    const kind = match[1] as "start" | "end";
+    const idx = Number(match[2]);
+    const rawScene = scenes[idx];
+    if (!isRecord(rawScene)) continue;
+    const stateFrameKey = kind === "start" ? "startFrame" : "endFrame";
+    scenes[idx] = {
+      ...rawScene,
+      [stateFrameKey]: clearFrameSelectionState(rawScene[stateFrameKey]),
+    };
+    const sid = studioSceneIdAt(state, idx);
+    if (sid) resetTargets.push({ sceneId: sid, nodeType: kind });
+  }
+
+  for (const idx of resetVideoIndices) {
+    const rawScene = scenes[idx];
+    if (!isRecord(rawScene)) continue;
+    scenes[idx] = {
+      ...rawScene,
+      video: clearVideoSelectionState(rawScene.video),
+    };
+    const sid = studioSceneIdAt(state, idx);
+    if (sid) resetTargets.push({ sceneId: sid, nodeType: "video" });
+  }
+
+  return resetTargets;
+}
+
 export const selectDeskStudioFrame = db.transaction(
   (projectId: string, ownerId: string, jobId: string, raw: unknown): ToolProjectRecord => {
     const assetId = isRecord(raw) ? raw.asset_id : undefined;
@@ -6428,8 +6656,8 @@ export const selectDeskStudioFrame = db.transaction(
       throw new StudioError(409, "cinema_manager_controls_production");
     }
     const job = getStudioJobRow(projectId, ownerId, jobId);
-    if (!job || !job.desk_launch_json ||
-        !(JSON.parse(job.desk_launch_json) as DeskLaunch).reviewCandidates ||
+    const launch = parseDeskLaunchSafe(job?.desk_launch_json);
+    if (!job || !launch?.reviewCandidates ||
         (job.status !== "done" && job.status !== "running") || !job.scene_id ||
         (job.node_type !== "start" && job.node_type !== "end" && job.node_type !== "video") ||
         !parseStringArray(job.result_asset_ids_json).includes(assetId)) {
@@ -6443,25 +6671,54 @@ export const selectDeskStudioFrame = db.transaction(
     if (!filePath || !isRecord(scene)) {
       throw new StudioError(404, "frame_candidate_not_found");
     }
-    const targetJobsAsc = listStudioJobRows(projectId, ownerId)
-      .filter((row) => row.scene_id === job.scene_id && row.node_type === job.node_type)
-      .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
-    let roundStartIdx = 0;
-    for (let i = targetJobsAsc.length - 1; i >= 0; i -= 1) {
-      const row = targetJobsAsc[i]!;
-      if (row.status === "failed" || row.status === "cancelled") {
-        roundStartIdx = i + 1;
-        break;
+
+    const stateNodeKey = job.node_type === "start" ? "startFrame" : job.node_type === "end" ? "endFrame" : "video";
+    const existingNodeRaw = scene[stateNodeKey];
+    if (job.node_type !== "video" && !isRecord(existingNodeRaw)) {
+      throw new StudioError(404, "frame_candidate_not_found");
+    }
+    const existingNode = isRecord(existingNodeRaw) ? existingNodeRaw : {};
+    const existingPath =
+      job.node_type === "video"
+        ? nonEmptyString(existingNode.file_path) ?? ""
+        : extractSelectedFilePath(existingNode);
+    const selectedJobId = nonEmptyString(existingNode.selectedJobId);
+    const selectedRoundSet = new Set<string>(
+      Array.isArray(existingNode.selectedRoundJobIds)
+        ? existingNode.selectedRoundJobIds.filter((id): id is string => typeof id === "string")
+        : selectedJobId
+          ? [selectedJobId]
+          : [],
+    );
+
+    const targetJobsAsc = listTargetJobsChronological(projectId, ownerId, job.scene_id, job.node_type);
+    const roundJobs = resolveNodeRoundJobs(targetJobsAsc, selectedRoundSet);
+    const isInCurrentRound = roundJobs.some((row) => row.id === job.id);
+
+    // Idempotent when re-selecting the exact currently-approved asset in its round (or legacy state without selectedJobId).
+    if (existingPath && existingPath === filePath && (!selectedJobId || selectedRoundSet.has(job.id) || isInCurrentRound)) {
+      return getStudioProject(projectId, ownerId);
+    }
+
+    if (!isInCurrentRound) {
+      throw new StudioError(409, "frame_candidate_stale", "Candidate belongs to a superseded, cancelled, or failed round.");
+    }
+
+    if (existingPath && existingPath !== filePath) {
+      const roundProducedCurrentSelection = roundJobs.some((row) =>
+        parseStringArray(row.result_asset_ids_json).some(
+          (aid) => resolveDeskAssetPath(projectId, ownerId, aid) === existingPath,
+        ),
+      );
+      const inSameApprovedRound =
+        selectedRoundSet.size > 0
+          ? roundJobs.some((row) => selectedRoundSet.has(row.id))
+          : roundProducedCurrentSelection || !launch.startsNewRound;
+      if (inSameApprovedRound) {
+        throw new StudioError(409, "frame_already_selected");
       }
     }
-    const roundJobs = targetJobsAsc.slice(roundStartIdx).filter((row) => {
-      if (!row.desk_launch_json) return false;
-      try {
-        return Boolean((JSON.parse(row.desk_launch_json) as DeskLaunch).reviewCandidates);
-      } catch {
-        return false;
-      }
-    });
+
     const hasActiveRoundJob = roundJobs.some((row) => row.status === "running" || row.status === "queued");
     if (hasActiveRoundJob) {
       const expectedCount = roundJobs.reduce((sum, row) => sum + Math.max(1, row.expected_count), 0);
@@ -6470,20 +6727,18 @@ export const selectDeskStudioFrame = db.transaction(
         throw new StudioError(409, "early_selection_threshold_not_met");
       }
     }
+
     const now = new Date().toISOString();
+    const roundJobIds = roundJobs.map((row) => row.id);
+    const candidates = extractMediaRefObjects(existingNode.candidates);
+    const selected = candidates.find((candidate) => candidate.file_path === filePath);
+    if (!selected) throw new StudioError(404, "frame_candidate_not_found");
+
     if (job.node_type === "video") {
-      const video = isRecord(scene.video) ? scene.video : {};
-      if (nonEmptyString(video.file_path) === filePath) return getStudioProject(projectId, ownerId);
-      if (nonEmptyString(video.file_path) && (JSON.parse(job.desk_launch_json) as DeskLaunch).keepExisting) {
-        throw new StudioError(409, "frame_already_selected");
-      }
-      const candidates = extractMediaRefObjects(video.candidates);
-      const selected = candidates.find((candidate) => candidate.file_path === filePath);
-      if (!selected) throw new StudioError(404, "frame_candidate_not_found");
       scenes[index] = {
         ...scene,
         video: {
-          ...video,
+          ...existingNode,
           file_path: selected.file_path,
           asset_id: assetId,
           ...(typeof selected.muse_recipient === "string" && selected.muse_recipient
@@ -6492,26 +6747,33 @@ export const selectDeskStudioFrame = db.transaction(
           ...(typeof selected.muse_name === "string" && selected.muse_name
             ? { muse_name: selected.muse_name }
             : {}),
+          selectedJobId: job.id,
+          selectedRoundJobIds: roundJobIds,
+          selectedAt: now,
           candidates: [],
           error: null,
         },
       };
     } else {
-      const frameKey = job.node_type === "start" ? "startFrame" : "endFrame";
-      const frame = scene[frameKey];
-      if (!isRecord(frame)) {
-        throw new StudioError(404, "frame_candidate_not_found");
-      }
-      if (extractSelectedFilePath(frame) === filePath) return getStudioProject(projectId, ownerId);
-      if (hasValidSelectedMedia(frame)) throw new StudioError(409, "frame_already_selected");
-      const candidates = extractMediaRefObjects(frame.candidates);
-      const selected = candidates.find((candidate) => candidate.file_path === filePath);
-      if (!selected) throw new StudioError(404, "frame_candidate_not_found");
       scenes[index] = {
         ...scene,
-        [frameKey]: { ...frame, selected, candidates: [], error: null },
+        [stateNodeKey]: {
+          ...existingNode,
+          selected: { ...selected, asset_id: assetId },
+          selectedJobId: job.id,
+          selectedRoundJobIds: roundJobIds,
+          selectedAt: now,
+          candidates: [],
+          error: null,
+        },
       };
     }
+
+    const resetTargets =
+      existingPath && existingPath !== filePath && (job.node_type === "start" || job.node_type === "end")
+        ? resetDownstreamDependentNodes(state, scenes, project.tool_id, index, job.node_type)
+        : [];
+
     if (job.status === "running") {
       db.prepare(
         "UPDATE relay_tool_generation_jobs SET status = 'done', updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
@@ -6521,6 +6783,9 @@ export const selectDeskStudioFrame = db.transaction(
       JSON.stringify({ ...state, scenes }), project.state_revision + 1,
       now, projectId, ownerId,
     );
+    for (const target of resetTargets) {
+      stopActiveDeskJobsForNode(projectId, ownerId, target.sceneId, target.nodeType, undefined);
+    }
     return getStudioProject(projectId, ownerId);
   },
 );
@@ -6532,6 +6797,8 @@ interface DeskLaunch {
   referenceAssetIds: string[];
   characterReferencePaths?: string[];
   reviewCandidates?: boolean;
+  topUp?: boolean;
+  startsNewRound?: boolean;
   keepExisting?: boolean;
   preferredAgentRecipient?: string;
   excludeAgentRecipients?: string[];

@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased] - 2026-12-13 (`feat/select-frame-new-round`)
+
+### Fixed & Added
+- **Desk Gateway `select-frame` new-round replacement, stale/scope guards, & downstream cascade (`server/src/tools.ts`, `server/src/deskAssetStore.ts`):**
+  - Allowed `selectDeskStudioFrame` to replace an already-approved `start`, `end`, or `video` asset using a verified candidate from a newer `reviewCandidates` round (`startsNewRound: true`), while preserving the previously approved asset during generation/early-review until selection succeeds and preventing arbitrary switching within the same already-approved round (`409 frame_already_selected`).
+  - Allowed `recordGenerationCandidateTx` to record new-round candidates for `start`/`end` nodes with existing approved assets (without overwriting `selected`) and cleared stale candidates on non-`top_up` round starts.
+  - Rejected candidates from stale/superseded/cancelled/failed rounds (`409 frame_candidate_stale`) and wrong project/scene/node scopes (`404 frame_candidate_not_found`), kept idempotent re-selection and `> 2/3` early-review guards, exposed `top_up` on Desk job DTOs, included `file_path` in `deskAssetDto`, and enriched `asset_id` on `startFrame.selected`/`endFrame.selected` and `video`.
+  - Automatically reset dependent downstream nodes (`start` -> `end`/`video`; `end` -> `video`, plus graph edges in `imageEdges`/`deskReferenceEdges`/`videoEdges`) and stopped active downstream jobs upon replacement.
+  - Kept dispatch priorities and SQLite schema unchanged; added isolated test coverage in `server/tests/desk-select-frame-new-round.test.mts`.
+
 ## [Unreleased] - 2026-12-13 (`feat/canvas-auto-arrange`)
 
 ### Added
