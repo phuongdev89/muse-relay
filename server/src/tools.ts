@@ -1557,6 +1557,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
       loadMap.set(picked.rec, (loadMap.get(picked.rec) ?? 0) + 1);
       cursor = (picked.idx + 1) % capable.length;
     }
+    if (assigned.length === 0) return assigned;
     cursors[kind] = cursor;
 
     updateProjectCursorsStmt.run(

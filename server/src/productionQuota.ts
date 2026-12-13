@@ -423,7 +423,7 @@ export function setWorkerCooldownTtlForTest(ttlMs: number | null): void {
 interface WorkerCooldownEntry {
   consecutiveFailures: number;
   cooldownUntil: number;
-  lastFailureKey?: string;
+  recentFailureKeys: Set<string>;
 }
 
 const workerCooldowns = new Map<string, WorkerCooldownEntry>();
@@ -472,7 +472,7 @@ export function recordWorkerInfraFailure(
 ): { consecutiveFailures: number; cooldownUntil: number } {
   const key = cooldownKey(ownerId, recipient);
   const existing = workerCooldowns.get(key);
-  if (failureKey && existing?.lastFailureKey === failureKey) {
+  if (failureKey && existing?.recentFailureKeys.has(failureKey)) {
     return {
       consecutiveFailures: existing.consecutiveFailures,
       cooldownUntil: existing.cooldownUntil,
@@ -481,10 +481,18 @@ export function recordWorkerInfraFailure(
   const consecutiveFailures = (existing?.consecutiveFailures ?? 0) + 1;
   const boundedTtl = Math.max(50, ttlMs);
   const cooldownUntil = nowMs + boundedTtl;
+  const recentFailureKeys = existing?.recentFailureKeys ?? new Set<string>();
+  if (failureKey) {
+    if (recentFailureKeys.size >= 64) {
+      const oldest = recentFailureKeys.values().next().value;
+      if (oldest !== undefined) recentFailureKeys.delete(oldest);
+    }
+    recentFailureKeys.add(failureKey);
+  }
   workerCooldowns.set(key, {
     consecutiveFailures,
     cooldownUntil,
-    ...(failureKey ? { lastFailureKey: failureKey } : {}),
+    recentFailureKeys,
   });
   return { consecutiveFailures, cooldownUntil };
 }

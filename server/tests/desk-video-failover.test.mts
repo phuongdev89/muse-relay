@@ -1,21 +1,31 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import express from "express";
-import { db } from "../src/db.js";
-import { handleDeskError, requireDeskCredential, requireDeskProject } from "../src/deskAuth.js";
-import { mountDeskStudio } from "../src/deskStudio.js";
-import { attachDeskAsset } from "../src/deskAssetStore.js";
-import { saveGatewayFile, unlinkGatewayDiskFiles } from "../src/files.js";
-import { sha256Hex } from "../src/relay/crypto.js";
-import {
+
+// Isolate test SQLite DB and uploaded files in temp directory to avoid mutating server/data and WSL2 9P fsync stalls.
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-desk-failover-"));
+process.env.RELAY_DB_PATH = path.join(tmpDir, "test-relay.db");
+process.env.RELAY_FILES_DIR = path.join(tmpDir, "files");
+process.env.RELAY_SIGNING_SECRET ??= "desk-video-failover-test-secret";
+
+const { db } = await import("../src/db.js");
+const { handleDeskError, requireDeskCredential, requireDeskProject } = await import("../src/deskAuth.js");
+const { mountDeskStudio } = await import("../src/deskStudio.js");
+const { attachDeskAsset } = await import("../src/deskAssetStore.js");
+const { saveGatewayFile, unlinkGatewayDiskFiles } = await import("../src/files.js");
+const { sha256Hex } = await import("../src/relay/crypto.js");
+const {
   selectNextFreeAgent,
   stopCinemaManagers,
   waitForIdleCinemaManagersForTest,
-} from "../src/cinemaManager.js";
-import {
+} = await import("../src/cinemaManager.js");
+const {
   clearWorkerCooldownsForTest,
   getActiveProductionLoadMap,
   getWorkerCooldownState,
@@ -23,9 +33,9 @@ import {
   recordWorkerInfraFailure,
   recordWorkerSuccess,
   setWorkerCooldownTtlForTest,
-} from "../src/productionQuota.js";
-import { claimMessage, resolveMuse, submitResult, sweepExpiredLeases } from "../src/relay/queue.js";
-import {
+} = await import("../src/productionQuota.js");
+const { claimMessage, resolveMuse, submitResult, sweepExpiredLeases } = await import("../src/relay/queue.js");
+const {
   classifyDeskJobError,
   enqueueDeskStudioJob,
   getDeskStudioJob,
@@ -33,8 +43,17 @@ import {
   sanitizeDiagnosticMessage,
   saveDeskStudioStoryboard,
   StudioError,
-} from "../src/tools.js";
-import { relayEvents } from "../src/events.js";
+} = await import("../src/tools.js");
+const { relayEvents } = await import("../src/events.js");
+
+test.after(() => {
+  try {
+    db.close();
+  } catch {
+    // Ignore close errors during test teardown.
+  }
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
 
 function seedDeskProject(opts: {
   toolId?: "cinemaflow" | "ingredients";
@@ -1264,7 +1283,7 @@ test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 
 
 test("Desk 6x6 survives two consecutive timeout waves with 3-task cap, cooldown wait, slot release, and no duplicate leases", async () => {
   clearWorkerCooldownsForTest();
-  setWorkerCooldownTtlForTest(600);
+  setWorkerCooldownTtlForTest(1200);
   const prevOwnerEnv = process.env.RELAY_OWNER_ID;
   const muses = Array.from({ length: 10 }, (_, idx) => ({
     recipient: randomUUID().toLowerCase(),
@@ -1360,12 +1379,10 @@ test("Desk 6x6 survives two consecutive timeout waves with 3-task cap, cooldown 
 
       // All 10 agents must be in cooldown and 0 new messages dispatched while waiting
       assert.ok(muses.every((m) => isWorkerInCooldown(ownerId, m.recipient)));
-      const midPending = (
-        db
-          .prepare("SELECT COUNT(*) AS c FROM relay_messages WHERE owner_id = ? AND action = 'video' AND status = 'pending'")
-          .get(ownerId) as { c: number }
-      ).c;
-      assert.equal(midPending, 0);
+      const midPendingRows = db
+        .prepare("SELECT id, recipient, created_at FROM relay_messages WHERE owner_id = ? AND action = 'video' AND status = 'pending'")
+        .all(ownerId) as Array<{ id: string; recipient: string; created_at: string }>;
+      assert.equal(midPendingRows.length, 0);
 
       // Old leases from the expired wave must reject late submitResult with 409
       const staleRes = await submitResult(claimedLeases[0]!.muse!, {
@@ -1380,12 +1397,12 @@ test("Desk 6x6 survives two consecutive timeout waves with 3-task cap, cooldown 
 
     // Wave 1 timeout -> wait through cooldown -> Wave 2 dispatches 30
     await claimAndExpireWave();
-    await delay(650);
+    await delay(1300);
     assert.equal(await waitForPendingCount(30), 30);
 
     // Wave 2 timeout -> wait through cooldown -> Wave 3 dispatches 30 + remaining 6 waiting tasks
     await claimAndExpireWave();
-    await delay(650);
+    await delay(1300);
     assert.equal(await waitForPendingCount(30), 30);
 
     let completedTotal = 0;
