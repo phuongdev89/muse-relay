@@ -5,6 +5,7 @@ const MESSAGE_QUEUED_PREFIX = "message_queued:";
 const PATCH_QUEUED_PREFIX = "patch_queued:";
 const PATCH_SYNC_EVENT = "patch_sync_requested";
 const TOOL_PROJECT_UPDATED_PREFIX = "tool_project_updated:";
+const PRODUCTION_SLOT_RELEASED_PREFIX = "production_slot_released:";
 const RELAY_SHUTDOWN_EVENT = "relay_shutdown";
 
 export interface ToolProjectUpdateEvent {
@@ -196,6 +197,33 @@ class RelayEventBus {
     return () => {
       this.emitter.removeListener(eventName, cb);
     };
+  }
+
+  /** Notifies waiting dispatch/failover tasks that an agent slot was freed for `ownerId`. */
+  emitProductionSlotReleased(ownerId: string): void {
+    const key = ownerId.trim().toLowerCase();
+    if (key) {
+      this.emitter.emit(`${PRODUCTION_SLOT_RELEASED_PREFIX}${key}`);
+    }
+  }
+
+  /**
+   * Waits until a production slot is released for `ownerId`, `timeoutMs` elapses,
+   * `signal` aborts, or the relay shuts down.
+   */
+  waitForProductionSlot(
+    ownerId: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const key = ownerId.trim().toLowerCase();
+    if (!key) return Promise.resolve(false);
+    return this.waitForEvent(
+      `${PRODUCTION_SLOT_RELEASED_PREFIX}${key}`,
+      timeoutMs,
+      signal,
+      true,
+    );
   }
 
   /** Wakes all long-polling waiters and WS listeners on relay shutdown. */

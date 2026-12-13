@@ -3,8 +3,10 @@ import {
   getActiveProductionLoadMap,
   getAgentLatestSpeedMap,
   getAgentUsageMetricsMap,
+  getEarliestCooldownExpiryMs,
   isNonGmailEmail,
   isWorkerInCooldown,
+  MAX_ACTIVE_TASKS_PER_AGENT,
   recordWorkerInfraFailure,
   recordWorkerSuccess,
   reserveInFlightDispatchSlots,
@@ -913,15 +915,23 @@ const stopPendingAgentsForGenerationJobs = db.transaction(
     };
 
     const failPendingMsgStmt = db.prepare(
-      "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status = 'pending'",
+      "UPDATE relay_messages SET status = 'failed', completed_at = ?, claim_expires_at = NULL WHERE id = ? AND owner_id = ? AND status IN ('pending', 'processing')",
     );
     const checkProcessingMsgStmt = db.prepare(
       "SELECT 1 FROM relay_messages WHERE id = ? AND owner_id = ? AND status = 'processing'",
+    );
+    const clearMsgProgressStmt = db.prepare(
+      "DELETE FROM relay_claim_progress WHERE message_id = ?",
+    );
+    const insertCancelledResultStmt = db.prepare(
+      `INSERT OR IGNORE INTO relay_results (id, message_id, owner_id, status, output, error, created_at)
+       VALUES (?, ?, ?, 'failed', '{"file_paths":[],"notes":null,"text":null}', 'job_cancelled', ?)`,
     );
     const cancelImageJobStmt = db.prepare(
       "UPDATE relay_image_jobs SET status = 'cancelled', stage = 'cancelled', updated_at = ? WHERE id = ? AND owner_id = ? AND status IN ('queued','running','persisting')",
     );
 
+    let releasedSlot = false;
     for (const row of jobRows) {
       const metas = parseJobsMetaJson(row.jobs_meta_json);
       const results = parseResultsJson(row.results_json);
@@ -940,7 +950,6 @@ const stopPendingAgentsForGenerationJobs = db.transaction(
         if (completedIndices.has(meta.index)) continue;
 
         if (meta.message_id) {
-          failPendingMsgStmt.run(nowIso, meta.message_id, ownerId);
           const isProcessing = checkProcessingMsgStmt.get(meta.message_id, ownerId);
           const recLower = meta.recipient.trim().toLowerCase();
           if (isProcessing && recLower && !stoppedRecipients.has(recLower)) {
@@ -956,12 +965,21 @@ const stopPendingAgentsForGenerationJobs = db.transaction(
               },
             });
           }
+          const upd = failPendingMsgStmt.run(nowIso, meta.message_id, ownerId);
+          if (upd.changes > 0) {
+            clearMsgProgressStmt.run(meta.message_id);
+            insertCancelledResultStmt.run(randomUUID(), meta.message_id, ownerId, nowIso);
+            releasedSlot = true;
+          }
         }
 
         if (meta.image_job_id) {
           cancelImageJobStmt.run(nowIso, meta.image_job_id, ownerId);
         }
       }
+    }
+    if (releasedSlot) {
+      relayEvents.emitProductionSlotReleased(ownerId);
     }
   },
 );
@@ -1471,6 +1489,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
     capable: MuseRow[],
     count: number,
     preferredRecipient?: string,
+    initialUsedRecipients?: ReadonlySet<string>,
   ): MuseRow[] | null => {
     const row = selectProjectCursorsStmt.get(projectId, ownerId) as
       | { rr_cursors_json: string }
@@ -1482,7 +1501,8 @@ export const reserveMuseRoundRobinTx = db.transaction(
     let cursor = cursors[kind] % capable.length;
     const usageMap = getAgentUsageMetricsMap(ownerId);
     const latestSpeedMap = getAgentLatestSpeedMap(ownerId, kind);
-    const nowUnix = Math.floor(Date.now() / 1000);
+    const nowMs = Date.now();
+    const nowUnix = Math.floor(nowMs / 1000);
     const loadMap = getActiveProductionLoadMap(ownerId, nowUnix);
     const preferredLower = preferredRecipient?.toLowerCase();
     const indexedCapable = capable.map((muse, idx) => ({
@@ -1490,15 +1510,26 @@ export const reserveMuseRoundRobinTx = db.transaction(
       idx,
       rec: muse.recipient.toLowerCase(),
     }));
-    const assignedInRound = new Set<string>();
+    const assignedInRound = new Set<string>(
+      initialUsedRecipients ? Array.from(initialUsedRecipients, (r) => r.toLowerCase()) : [],
+    );
     const assigned: MuseRow[] = [];
 
     for (let i = 0; i < count; i++) {
-      if (assignedInRound.size >= indexedCapable.length) {
-        assignedInRound.clear();
+      const available = indexedCapable.filter(
+        (entry) =>
+          (loadMap.get(entry.rec) ?? 0) < MAX_ACTIVE_TASKS_PER_AGENT &&
+          !isWorkerInCooldown(ownerId, entry.rec, nowMs),
+      );
+      if (available.length === 0) break;
+
+      if (available.every((entry) => assignedInRound.has(entry.rec))) {
+        for (const entry of available) assignedInRound.delete(entry.rec);
       }
+
+      const turnCursor = cursor;
       const ranked = sortByDispatchPolicy(
-        indexedCapable.map((entry) => {
+        available.map((entry) => {
           const usage = usageMap.get(entry.rec);
           const activeLoad = loadMap.get(entry.rec) ?? 0;
           return {
@@ -1509,6 +1540,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
             unusedInRound: !assignedInRound.has(entry.rec),
             activeLoad,
             idle: activeLoad === 0,
+            rrOffset: (entry.idx - turnCursor + capable.length) % capable.length,
             additionalTokens: usage?.additionalTokens ?? 0,
             latestSpeedMs: latestSpeedMap.get(entry.rec) ?? Number.POSITIVE_INFINITY,
             latestQaScore:
@@ -4399,10 +4431,9 @@ async function runSingleMuseGenerationJob(opts: {
     }
     const outcome = await pollMuseResult(dispatchedJobId, MUSE_JOB_TIMEOUT_MS, signal);
     if (outcome.kind === "timeout") {
-      if (detachedJobId) {
-        db.prepare("UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status = 'pending'")
-          .run(new Date().toISOString(), dispatchedJobId, ownerId);
-      }
+      expireTimedOutRelayMessageTx.immediate(dispatchedJobId, ownerId, "job_timeout_300s");
+      recordWorkerInfraFailure(ownerId, targetMuse.recipient, Date.now(), undefined, dispatchedJobId);
+      relayEvents.emitProductionSlotReleased(ownerId);
       safeLogManualProduction({
         projectId,
         ownerId,
@@ -4664,6 +4695,129 @@ export function validateDeskProjectAgentSelection(
   return validateProjectAgentSelection(project, kind, options);
 }
 
+const DESK_SLOT_WAIT_TIMEOUT_MS = 15 * 60_000;
+
+const expireTimedOutRelayMessageTx = db.transaction(
+  (messageId: string, ownerId: string, errorCode: string): boolean => {
+    const nowIso = new Date().toISOString();
+    const upd = db
+      .prepare(
+        `UPDATE relay_messages
+         SET status = 'failed', completed_at = ?, claim_expires_at = NULL
+         WHERE id = ? AND owner_id = ? AND status IN ('pending', 'processing')`,
+      )
+      .run(nowIso, messageId, ownerId);
+    if (upd.changes === 0) return false;
+    db.prepare("DELETE FROM relay_claim_progress WHERE message_id = ?").run(messageId);
+    db.prepare(
+      `INSERT OR IGNORE INTO relay_results (id, message_id, owner_id, status, output, error, created_at)
+       VALUES (?, ?, ?, 'failed', '{"file_paths":[],"notes":null,"text":null}', ?, ?)`,
+    ).run(randomUUID(), messageId, ownerId, errorCode, nowIso);
+    return true;
+  },
+);
+
+const releaseDeskJobSlotForRetryTx = db.transaction(
+  (jobId: string, projectId: string, ownerId: string, slotIndex: number): boolean => {
+    const current = getStudioJobRow(projectId, ownerId, jobId);
+    if (!current || (current.status !== "queued" && current.status !== "running")) return false;
+    const meta = parseJobsMetaJson(current.jobs_meta_json);
+    const targetSlot = meta.find((item) => item.index === slotIndex);
+    if (targetSlot?.message_id) {
+      expireTimedOutRelayMessageTx.immediate(targetSlot.message_id, ownerId, "slot_reassigned");
+    }
+    const updatedMeta = meta.map((item) =>
+      item.index === slotIndex
+        ? { index: item.index, recipient: "", muse_name: "" }
+        : item,
+    );
+    db.prepare(
+      "UPDATE relay_tool_generation_jobs SET jobs_meta_json = ?, updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
+    ).run(JSON.stringify(updatedMeta), new Date().toISOString(), jobId, projectId, ownerId);
+    return true;
+  },
+);
+
+type ReserveSingleSlotResult =
+  | { status: "reserved"; muse: MuseRow }
+  | { status: "wait"; nextCooldownMs: number | null }
+  | { status: "exhausted" }
+  | { status: "aborted" };
+
+const reserveSingleDeskSlotTx = db.transaction(
+  (opts: {
+    jobId: string;
+    projectId: string;
+    ownerId: string;
+    kind: "image" | "video";
+    slotIndex: number;
+    excludedRecipients?: ReadonlySet<string>;
+    preferredRecipient?: string;
+  }): ReserveSingleSlotResult => {
+    const current = getStudioJobRow(opts.projectId, opts.ownerId, opts.jobId);
+    if (!current || (current.status !== "queued" && current.status !== "running")) {
+      return { status: "aborted" };
+    }
+    const project = getStudioProjectRow(opts.projectId, opts.ownerId);
+    const excluded = opts.excludedRecipients;
+    const capable = resolveConfiguredProjectMuses(project).filter(
+      (muse) =>
+        museSupportsKind(muse, opts.kind) &&
+        !(excluded?.has(muse.recipient.toLowerCase()) ?? false),
+    );
+    const liveCapable = capable.filter((muse) => isMuseLive(muse));
+    if (liveCapable.length === 0) return { status: "exhausted" };
+    const { eligible } = selectNonExhaustedAgents(opts.ownerId, liveCapable);
+    if (eligible.length === 0) return { status: "exhausted" };
+
+    const meta = parseJobsMetaJson(current.jobs_meta_json);
+    const results = parseResultsJson(current.results_json);
+    const usedInJob = new Set<string>();
+    for (const item of meta) {
+      if (item.index !== opts.slotIndex && item.recipient.trim()) {
+        usedInJob.add(item.recipient.toLowerCase());
+      }
+    }
+    for (const res of results) {
+      if (res.index !== opts.slotIndex && res.recipient.trim()) {
+        usedInJob.add(res.recipient.toLowerCase());
+      }
+    }
+
+    const picked = reserveMuseRoundRobinTx.immediate(
+      opts.projectId,
+      opts.ownerId,
+      opts.kind,
+      eligible,
+      1,
+      opts.preferredRecipient,
+      usedInJob,
+    );
+    if (!picked) return { status: "aborted" };
+    const muse = picked[0];
+    if (!muse) {
+      const earliestExpiry = getEarliestCooldownExpiryMs(
+        opts.ownerId,
+        eligible.map((m) => m.recipient),
+      );
+      return {
+        status: "wait",
+        nextCooldownMs: earliestExpiry !== null ? Math.max(50, earliestExpiry - Date.now()) : null,
+      };
+    }
+
+    const updatedMeta = meta.map((item) =>
+      item.index === opts.slotIndex
+        ? { index: item.index, recipient: muse.recipient, muse_name: muse.name }
+        : item,
+    );
+    db.prepare(
+      "UPDATE relay_tool_generation_jobs SET jobs_meta_json = ?, updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
+    ).run(JSON.stringify(updatedMeta), new Date().toISOString(), opts.jobId, opts.projectId, opts.ownerId);
+    return { status: "reserved", muse };
+  },
+);
+
 function assignGenerationMuses(
   project: ToolProjectDbRow,
   kind: "image" | "video",
@@ -4678,6 +4832,7 @@ function assignGenerationMuses(
   assigned: MuseRow[];
   preferredRecipient?: string;
   excludeRecipients: string[];
+  eligibleCapable: MuseRow[];
   inFlight: InFlightDispatchReservation;
 } {
   const { capable, preferredRecipient, excludeRecipients } = validateProjectAgentSelection(project, kind, options);
@@ -4691,19 +4846,15 @@ function assignGenerationMuses(
     throw new StudioError(503, "no_live_muse", `No Live Muse available for ${kind} generation (${capable.length} capable Muse(s) are standby or offline)`);
   }
 
-  const healthyCapable = liveCapable.filter((muse) => !isWorkerInCooldown(project.owner_id, muse.recipient));
-  if (healthyCapable.length === 0) {
-    throw new StudioError(503, "no_live_muse", `All live capable workers for ${kind} generation are currently in cooldown`);
-  }
-
   const { eligible: eligibleCapable, exhausted: exhaustedCapable } =
-    selectNonExhaustedAgents(project.owner_id, healthyCapable);
+    selectNonExhaustedAgents(project.owner_id, liveCapable);
   if (refreshQuota && exhaustedCapable.length > 0) {
     checkProductionQuotas(project.owner_id, exhaustedCapable);
   }
   if (!eligibleCapable.length) {
     throw new StudioError(409, "agent_quota_exhausted", "Các agent khả dụng đã hết hạn mức.");
   }
+
   const assignedMuses = reserveMuseRoundRobinTx.immediate(
     project.id,
     project.owner_id,
@@ -4723,41 +4874,89 @@ function assignGenerationMuses(
     assigned: assignedMuses,
     ...(preferredRecipient ? { preferredRecipient } : {}),
     excludeRecipients,
+    eligibleCapable,
     inFlight,
   };
 }
 
-function selectFailoverDeskMuse(
+async function acquireGenerationMusesAsync(
   project: ToolProjectDbRow,
   kind: "image" | "video",
-  ownerId: string,
-  excludedRecipients: ReadonlySet<string>,
-  preferredRecipient?: string,
-): { muse: MuseRow; inFlight: InFlightDispatchReservation } | null {
-  const candidates = resolveConfiguredProjectMuses(project).filter(
-    (muse) =>
-      museSupportsKind(muse, kind) &&
-      !excludedRecipients.has(muse.recipient.toLowerCase()) &&
-      isMuseLive(muse) &&
-      !isWorkerInCooldown(ownerId, muse.recipient),
-  );
-  if (candidates.length === 0) return null;
-  const { eligible } = selectNonExhaustedAgents(ownerId, candidates);
-  if (eligible.length === 0) return null;
-  const picked = reserveMuseRoundRobinTx.immediate(
-    project.id,
-    ownerId,
-    kind,
-    eligible,
-    1,
-    preferredRecipient,
-  );
-  const muse = picked?.[0];
-  if (!muse) return null;
-  return {
-    muse,
-    inFlight: reserveInFlightDispatchSlots(ownerId, [muse.recipient]),
+  count: number,
+  refreshQuota: boolean,
+  allowWorkerReuse = false,
+  signal?: AbortSignal,
+): Promise<{
+  assigned: MuseRow[];
+  inFlight: InFlightDispatchReservation;
+}> {
+  const deadline = Date.now() + DESK_SLOT_WAIT_TIMEOUT_MS;
+  const initial = assignGenerationMuses(project, kind, count, refreshQuota, allowWorkerReuse);
+  const assigned: MuseRow[] = [...initial.assigned];
+  const reservations: InFlightDispatchReservation[] = [initial.inFlight];
+  const releaseAll = () => {
+    for (const r of reservations) r.releaseAll();
   };
+  const releaseRecipient = (recipient: string) => {
+    const rec = recipient.trim().toLowerCase();
+    for (const r of reservations) r.releaseRecipient(rec);
+  };
+
+  try {
+    while (assigned.length < count) {
+      if (signal?.aborted || deskStudioDraining) {
+        throw new StudioError(503, "no_live_muse", "Dispatch aborted while waiting for worker slot");
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new StudioError(503, "no_live_muse", `Timed out waiting for available ${kind} worker slot`);
+      }
+      const freshProject = getStudioProjectRow(project.id, project.owner_id);
+      const { capable } = validateProjectAgentSelection(freshProject, kind);
+      const liveCapable = capable.filter((muse) => isMuseLive(muse));
+      if (liveCapable.length === 0) {
+        throw new StudioError(503, "no_live_muse", `No Live Muse available for ${kind} generation`);
+      }
+      const { eligible } = selectNonExhaustedAgents(freshProject.owner_id, liveCapable);
+      if (eligible.length === 0) {
+        throw new StudioError(409, "agent_quota_exhausted", "Các agent khả dụng đã hết hạn mức.");
+      }
+      const usedInBatch = new Set(assigned.map((m) => m.recipient.toLowerCase()));
+      const picked = reserveMuseRoundRobinTx.immediate(
+        freshProject.id,
+        freshProject.owner_id,
+        kind,
+        eligible,
+        1,
+        undefined,
+        usedInBatch,
+      );
+      if (!picked) {
+        throw new StudioError(404, "project_not_found");
+      }
+      if (picked[0]) {
+        assigned.push(picked[0]);
+        reservations.push(reserveInFlightDispatchSlots(freshProject.owner_id, [picked[0].recipient]));
+        continue;
+      }
+      const earliestExpiry = getEarliestCooldownExpiryMs(
+        freshProject.owner_id,
+        eligible.map((m) => m.recipient),
+      );
+      const waitMs = Math.min(
+        earliestExpiry !== null ? Math.max(50, earliestExpiry - Date.now()) : 5_000,
+        remainingMs,
+      );
+      await relayEvents.waitForProductionSlot(freshProject.owner_id, waitMs, signal);
+    }
+    return {
+      assigned,
+      inFlight: { releaseRecipient, releaseAll },
+    };
+  } catch (error) {
+    releaseAll();
+    throw error;
+  }
 }
 
 function refreshGenerationQuota(ownerId: string, assignedMuses: MuseRow[]): void {
@@ -4886,9 +5085,9 @@ export async function handleProjectGenerate(
     }
   }
 
-  let assignment: ReturnType<typeof assignGenerationMuses>;
+  let assignment: Awaited<ReturnType<typeof acquireGenerationMusesAsync>>;
   try {
-    assignment = assignGenerationMuses(project, kind, count, true);
+    assignment = await acquireGenerationMusesAsync(project, kind, count, true, false);
   } catch (error) {
     if (!(error instanceof StudioError)) throw error;
     res.status(error.status).json({ error: error.code, message: error.message });
@@ -5588,7 +5787,7 @@ export function classifyDeskJobError(rawError: string | null | undefined): Class
   }
 
   if (
-    /worker_timeout|job_timeout_300s|\btimeout\b|timed out|etimedout|deadline exceeded|504 gateway timeout/.test(
+    /worker_timeout|job_timeout_300s|lease_expired|\btimeout\b|timed out|etimedout|deadline exceeded|504 gateway timeout/.test(
       lower,
     )
   ) {
@@ -5854,45 +6053,67 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     );
     if (alreadySelected) throw new StudioError(409, "frame_already_selected");
   }
-  const assignment = assignGenerationMuses(project, kind, count, false, true, {
+  const { capable, preferredRecipient, excludeRecipients } = validateProjectAgentSelection(project, kind, {
     preferredAgent: raw.preferred_agent,
     excludeAgentIds: raw.exclude_agent_ids,
   });
+  const liveCapable = capable.filter((muse) => isMuseLive(muse));
+  if (liveCapable.length === 0) {
+    throw new StudioError(503, "no_live_muse", `No Live Muse available for ${kind} generation (${capable.length} capable Muse(s) are standby or offline)`);
+  }
+  const { eligible: eligibleCapable } = selectNonExhaustedAgents(project.owner_id, liveCapable);
+  if (!eligibleCapable.length) {
+    throw new StudioError(409, "agent_quota_exhausted", "Các agent khả dụng đã hết hạn mức.");
+  }
+
   const jobId = randomUUID();
-  try {
-    const assigned = assignment.assigned;
-    const jobsMeta = assigned.map((agent, index): GenerationJobMeta => ({
-      index, recipient: agent.recipient, muse_name: agent.name,
+  const excludedSet = new Set(excludeRecipients.map((r) => r.toLowerCase()));
+  const companion = ensureCinemaManagerConversation(projectId, ownerId, false);
+  const spec: DeskLaunch = {
+    prompt, aspectRatio, durationSeconds,
+    reviewCandidates,
+    keepExisting: raw.keep_existing === true,
+    ...(preferredRecipient ? { preferredAgentRecipient: preferredRecipient } : {}),
+    ...(excludeRecipients.length > 0 ? { excludeAgentRecipients: excludeRecipients } : {}),
+    referenceAssetIds: [...new Set<string>(assetIds)],
+    ...(kind === "image" ? {
+      characterReferencePaths: readCharacterImages(state)
+        .flatMap((image) => {
+          const filePath = isRecord(image) ? image.file_path : image;
+          return typeof filePath === "string" && getGatewayFileForOwner(filePath, ownerId)
+            ? [filePath]
+            : [];
+        }).slice(0, 2),
+    } : {}),
+    ...(videoMode ? { videoMode } : {}),
+    conversationId: companion.conversation_id,
+  };
+
+  db.transaction(() => {
+    const placeholderMeta: GenerationJobMeta[] = Array.from({ length: count }, (_, index) => ({
+      index,
+      recipient: "",
+      muse_name: "",
     }));
-    const companion = ensureCinemaManagerConversation(projectId, ownerId, false);
     startDetachedGenerationJobTx.immediate({
       projectId, ownerId, jobId, sceneId, target, kind,
-      expectedCount: assigned.length, jobsMeta, queued: true, now: new Date().toISOString(),
+      expectedCount: count, jobsMeta: placeholderMeta, queued: true, now: new Date().toISOString(),
     });
-    const spec: DeskLaunch = {
-      prompt, aspectRatio, durationSeconds,
-      reviewCandidates,
-      keepExisting: raw.keep_existing === true,
-      ...(assignment.preferredRecipient ? { preferredAgentRecipient: assignment.preferredRecipient } : {}),
-      ...(assignment.excludeRecipients.length > 0 ? { excludeAgentRecipients: assignment.excludeRecipients } : {}),
-      referenceAssetIds: [...new Set<string>(assetIds)],
-      ...(kind === "image" ? {
-        characterReferencePaths: readCharacterImages(state)
-          .flatMap((image) => {
-            const filePath = isRecord(image) ? image.file_path : image;
-            return typeof filePath === "string" && getGatewayFileForOwner(filePath, ownerId)
-              ? [filePath]
-              : [];
-          }).slice(0, 2),
-      } : {}),
-      ...(videoMode ? { videoMode } : {}),
-      conversationId: companion.conversation_id,
-    };
     db.prepare("UPDATE relay_tool_generation_jobs SET desk_launch_json = ? WHERE id = ?")
       .run(JSON.stringify(spec), jobId);
-  } finally {
-    assignment.inFlight.releaseAll();
-  }
+    for (let index = 0; index < count; index++) {
+      const slotResult = reserveSingleDeskSlotTx.immediate({
+        jobId,
+        projectId,
+        ownerId,
+        kind,
+        slotIndex: index,
+        excludedRecipients: excludedSet,
+        preferredRecipient,
+      });
+      if (slotResult.status !== "reserved") break;
+    }
+  }).immediate();
   return { jobId, launch: () => scheduleDeskStudioJob(jobId) };
 }
 
@@ -6043,29 +6264,6 @@ interface DeskLaunch {
 
 const MAX_DESK_FAILOVER_HOPS = 2;
 
-const reassignDeskJobSlotMetaTx = db.transaction(
-  (
-    jobId: string,
-    projectId: string,
-    ownerId: string,
-    slotIndex: number,
-    nextMuse: MuseRow,
-  ): boolean => {
-    const current = getStudioJobRow(projectId, ownerId, jobId);
-    if (!current || current.status !== "running") return false;
-    const meta = parseJobsMetaJson(current.jobs_meta_json);
-    const updatedMeta = meta.map((item) =>
-      item.index === slotIndex
-        ? { index: item.index, recipient: nextMuse.recipient, muse_name: nextMuse.name }
-        : item,
-    );
-    db.prepare(
-      "UPDATE relay_tool_generation_jobs SET jobs_meta_json = ?, updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
-    ).run(JSON.stringify(updatedMeta), new Date().toISOString(), jobId, projectId, ownerId);
-    return true;
-  },
-);
-
 let deskStudioDraining = false;
 relayEvents.onRelayShutdown(() => {
   deskStudioDraining = true;
@@ -6109,12 +6307,57 @@ function scheduleDeskStudioJob(jobId: string): void {
       if (completed) return completed;
       let currentAgent = initialAgent;
       let messageId = agents[index]?.message_id;
-      const triedRecipients = new Set<string>([
-        initialAgent.recipient.toLowerCase(),
-        ...(spec.excludeAgentRecipients ?? []).map((r) => r.toLowerCase()),
-      ]);
+      const triedRecipients = new Set<string>(
+        (spec.excludeAgentRecipients ?? []).map((r) => r.toLowerCase()),
+      );
+      if (currentAgent.recipient.trim()) {
+        triedRecipients.add(currentAgent.recipient.toLowerCase());
+      }
+      let lastError = "upstream_error";
+
+      const acquireSlot = async (): Promise<{ ok: true; muse: MuseRow } | { ok: false; error: string }> => {
+        const waitDeadline = Date.now() + DESK_SLOT_WAIT_TIMEOUT_MS;
+        while (!controller.signal.aborted && !deskStudioDraining) {
+          const res = reserveSingleDeskSlotTx.immediate({
+            jobId,
+            projectId,
+            ownerId,
+            kind,
+            slotIndex: index,
+            excludedRecipients: triedRecipients,
+            preferredRecipient: spec.preferredAgentRecipient,
+          });
+          if (res.status === "reserved") {
+            relayEvents.emitToolProjectUpdated(projectId);
+            return { ok: true, muse: res.muse };
+          }
+          if (res.status === "aborted") {
+            return { ok: false, error: "job_cancelled" };
+          }
+          if (res.status === "exhausted") {
+            return { ok: false, error: lastError };
+          }
+          const remainingMs = waitDeadline - Date.now();
+          if (remainingMs <= 0) {
+            return { ok: false, error: lastError };
+          }
+          const waitMs = Math.min(res.nextCooldownMs ?? 5_000, remainingMs);
+          await relayEvents.waitForProductionSlot(ownerId, waitMs, controller.signal);
+        }
+        return { ok: false, error: "client_disconnected" };
+      };
 
       for (let hop = 0; hop <= MAX_DESK_FAILOVER_HOPS; hop++) {
+        if (!currentAgent.recipient.trim()) {
+          const acquired = await acquireSlot();
+          if (!acquired.ok) {
+            return toGenerateErrorResult(index, currentAgent, new Error(acquired.error));
+          }
+          currentAgent = acquired.muse;
+          triedRecipients.add(currentAgent.recipient.toLowerCase());
+          messageId = undefined;
+        }
+
         const live = resolveMuseModelSync(ownerId, currentAgent.recipient);
         let attemptResult: GenerateJobResult;
         if (!messageId && (!live || refPaths.some((path) => !path))) {
@@ -6141,45 +6384,39 @@ function scheduleDeskStudioJob(jobId: string): void {
         }
 
         const classified = classifyDeskJobError(attemptResult.error);
-        if (!classified.retryable) {
+        if (!classified.retryable || controller.signal.aborted) {
           return attemptResult;
         }
 
-        recordWorkerInfraFailure(ownerId, currentAgent.recipient);
+        recordWorkerInfraFailure(
+          ownerId,
+          currentAgent.recipient,
+          Date.now(),
+          undefined,
+          getStudioJobRow(projectId, ownerId, jobId)
+            ? parseJobsMetaJson(getStudioJobRow(projectId, ownerId, jobId)!.jobs_meta_json).find(
+                (item) => item.index === index,
+              )?.message_id
+            : undefined,
+        );
+        lastError = attemptResult.error || classified.code;
 
-        if (controller.signal.aborted || hop >= MAX_DESK_FAILOVER_HOPS) {
+        if (hop >= MAX_DESK_FAILOVER_HOPS) {
           return attemptResult;
         }
         const currentJob = getStudioJobRow(projectId, ownerId, jobId);
         if (!currentJob || currentJob.status !== "running") {
           return attemptResult;
         }
-        const projectRow = getStudioProjectRow(projectId, ownerId);
-        const failover = selectFailoverDeskMuse(
-          projectRow,
-          kind,
-          ownerId,
-          triedRecipients,
-          spec.preferredAgentRecipient,
-        );
-        if (!failover) {
+        if (!releaseDeskJobSlotForRetryTx.immediate(jobId, projectId, ownerId, index)) {
           return attemptResult;
         }
-        let reassigned = false;
-        try {
-          reassigned = reassignDeskJobSlotMetaTx.immediate(jobId, projectId, ownerId, index, failover.muse);
-        } finally {
-          failover.inFlight.releaseAll();
-        }
-        if (!reassigned) {
-          return attemptResult;
-        }
-        triedRecipients.add(failover.muse.recipient.toLowerCase());
-        currentAgent = failover.muse;
+        relayEvents.emitProductionSlotReleased(ownerId);
+        currentAgent = { recipient: "", name: "" } as MuseRow;
         messageId = undefined;
         relayEvents.emitToolProjectUpdated(projectId);
       }
-      return toGenerateErrorResult(index, currentAgent, new Error("upstream_error"));
+      return toGenerateErrorResult(index, currentAgent, new Error(lastError));
     };
     void runDetachedGeneration({
       ownerId, projectId, target, jobId, assignedMuses: assigned, startJob,
@@ -6215,6 +6452,7 @@ async function runDetachedGeneration(opts: {
     const results = await Promise.all(opts.assignedMuses.map(async (agent, index) => {
       const result = await opts.startJob(agent, index).catch((error: unknown) => toGenerateErrorResult(index, agent, error));
       const merge = opts.completedIndices?.has(index) ? null : mergeGenerationResultTx.immediate(jobId, projectId, ownerId, target, result);
+      relayEvents.emitProductionSlotReleased(ownerId);
       if (merge) relayEvents.emitToolProjectUpdated(projectId, merge);
       return result;
     }));
@@ -6667,7 +6905,7 @@ export async function generateDeskCharacterReference(
   if (deskStudioDraining || isSubmitFrozen()) throw new StudioError(503, "submit_frozen");
   const rawCount = req.body.count ?? state.genCountPerNode ?? 1;
   const count = Math.max(1, Math.min(Number.isInteger(Number(rawCount)) ? Number(rawCount) : 1, 10));
-  const assignment = assignGenerationMuses(project, "image", count, false);
+  const assignment = await acquireGenerationMusesAsync(project, "image", count, false);
   const workers = assignment.assigned;
   if (workers.length === 0) {
     assignment.inFlight.releaseAll();

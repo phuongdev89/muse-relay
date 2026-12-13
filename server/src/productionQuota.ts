@@ -5,7 +5,8 @@ import { insertMuseJobSync, pollMuseResult, type MuseRow } from "./gateway.js";
 type Obj = Record<string, any>;
 
 export const PRODUCTION_QUOTA_MAX_AGE_MS = 5 * 60_000;
-export const DISPATCH_SOFT_CAP_TASKS_PER_AGENT = 4;
+export const MAX_ACTIVE_TASKS_PER_AGENT = 3;
+export const DISPATCH_SOFT_CAP_TASKS_PER_AGENT = MAX_ACTIVE_TASKS_PER_AGENT;
 export interface AgentUsageMetrics {
   freePercent: number | null;
   additionalTokens: number | null;
@@ -265,6 +266,7 @@ const selectUnlinkedGenerationJobLoadStmt = db.prepare(`
     AND json_extract(slot.value, '$.message_id') IS NULL
     AND json_extract(slot.value, '$.image_job_id') IS NULL
     AND json_type(slot.value, '$.recipient') = 'text'
+    AND length(trim(json_extract(slot.value, '$.recipient'))) > 0
     AND NOT EXISTS (
       SELECT 1 FROM json_each(j.results_json) res
       WHERE json_extract(res.value, '$.index') = json_extract(slot.value, '$.index')
@@ -408,10 +410,20 @@ export async function requireProductionQuota(ownerId: string, agent: MuseRow, si
 }
 
 export const WORKER_COOLDOWN_MS = 2 * 60_000;
+let workerCooldownTtlOverrideForTest: number | null = null;
+
+export function getDefaultWorkerCooldownMs(): number {
+  return workerCooldownTtlOverrideForTest ?? WORKER_COOLDOWN_MS;
+}
+
+export function setWorkerCooldownTtlForTest(ttlMs: number | null): void {
+  workerCooldownTtlOverrideForTest = ttlMs === null ? null : Math.max(50, ttlMs);
+}
 
 interface WorkerCooldownEntry {
   consecutiveFailures: number;
   cooldownUntil: number;
+  lastFailureKey?: string;
 }
 
 const workerCooldowns = new Map<string, WorkerCooldownEntry>();
@@ -420,19 +432,60 @@ function cooldownKey(ownerId: string, recipient: string): string {
   return `${ownerId}:${recipient.toLowerCase()}`;
 }
 
+export function isRetryableWorkerError(rawError: string | null | undefined): boolean {
+  const lower = typeof rawError === "string" ? rawError.trim().toLowerCase() : "";
+  if (!lower) return false;
+  if (
+    /content_policy_rejected|safety_check_failed|safety_check|content_policy|policy_rejected|policy violation|blocked by safety|unsafe content|prohibited content|\bnsfw\b|\bmoderation\b/.test(
+      lower,
+    )
+  ) {
+    return false;
+  }
+  if (
+    /invalid_input|invalid_params|invalid_prompt|invalid_aspect_ratio|invalid_reference|asset_not_found|out_of_scope|unsupported_media|bad_request|400 bad request/.test(
+      lower,
+    )
+  ) {
+    return false;
+  }
+  return (
+    /worker_quota_exceeded|agent_quota_unavailable|agent_quota_exhausted|quota_exceeded|quota exhausted|insufficient quota|rate_limit|rate limit|too many requests|\b429\b|credit_exhausted|out of credits/.test(
+      lower,
+    ) ||
+    /worker_timeout|job_timeout_300s|lease_expired|\btimeout\b|timed out|etimedout|deadline exceeded|504 gateway timeout/.test(
+      lower,
+    ) ||
+    /upstream_error|server_restarted|generation_worker_failed|muse_job_insert_failed|agent_unavailable|client_disconnected|econnreset|econnrefused|enotfound|\b502\b|\b503\b|\b500\b|internal server error|service unavailable|bad gateway|network error|fetch failed|\bupstream\b/.test(
+      lower,
+    )
+  );
+}
+
 /** Records a retryable infra/quota/timeout failure and places the worker into a time-bounded cooldown. */
 export function recordWorkerInfraFailure(
   ownerId: string,
   recipient: string,
   nowMs = Date.now(),
-  ttlMs = WORKER_COOLDOWN_MS,
+  ttlMs = getDefaultWorkerCooldownMs(),
+  failureKey?: string,
 ): { consecutiveFailures: number; cooldownUntil: number } {
   const key = cooldownKey(ownerId, recipient);
   const existing = workerCooldowns.get(key);
+  if (failureKey && existing?.lastFailureKey === failureKey) {
+    return {
+      consecutiveFailures: existing.consecutiveFailures,
+      cooldownUntil: existing.cooldownUntil,
+    };
+  }
   const consecutiveFailures = (existing?.consecutiveFailures ?? 0) + 1;
-  const boundedTtl = Math.max(1_000, ttlMs);
+  const boundedTtl = Math.max(50, ttlMs);
   const cooldownUntil = nowMs + boundedTtl;
-  workerCooldowns.set(key, { consecutiveFailures, cooldownUntil });
+  workerCooldowns.set(key, {
+    consecutiveFailures,
+    cooldownUntil,
+    ...(failureKey ? { lastFailureKey: failureKey } : {}),
+  });
   return { consecutiveFailures, cooldownUntil };
 }
 
@@ -467,6 +520,23 @@ export function getWorkerCooldownState(
   };
 }
 
+export function getEarliestCooldownExpiryMs(
+  ownerId: string,
+  recipients: Iterable<string>,
+  nowMs = Date.now(),
+): number | null {
+  let earliest: number | null = null;
+  for (const rec of recipients) {
+    const entry = workerCooldowns.get(cooldownKey(ownerId, rec));
+    if (!entry || nowMs >= entry.cooldownUntil) continue;
+    if (earliest === null || entry.cooldownUntil < earliest) {
+      earliest = entry.cooldownUntil;
+    }
+  }
+  return earliest;
+}
+
 export function clearWorkerCooldownsForTest(): void {
   workerCooldowns.clear();
+  workerCooldownTtlOverrideForTest = null;
 }

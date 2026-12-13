@@ -3,6 +3,8 @@ import {
   getActiveProductionLoadMap,
   hasProductionQuota,
   isNonGmailEmail,
+  isWorkerInCooldown,
+  MAX_ACTIVE_TASKS_PER_AGENT,
   requireProductionQuota,
   sortByDispatchPolicy,
   type AgentUsageMetrics,
@@ -3354,6 +3356,7 @@ export function selectNextFreeAgent(opts: {
   kind: JobKind;
   cursors: Obj;
   busyRecipients: Set<string>;
+  ownerId?: string;
   activeLoadMap?: Map<string, number>;
   usageMetricsMap?: Map<string, AgentUsageMetrics>;
   latestSpeedMap?: Map<string, number>;
@@ -3370,6 +3373,7 @@ export function selectNextFreeAgent(opts: {
     kind,
     cursors,
     busyRecipients,
+    ownerId,
     activeLoadMap,
     usageMetricsMap,
     latestSpeedMap,
@@ -3395,6 +3399,7 @@ export function selectNextFreeAgent(opts: {
     if (excludedRecipients?.has(rec)) continue;
     if (timedOutRecipients?.has(rec)) continue;
     if (busyRecipients.has(rec)) continue;
+    if (ownerId && isWorkerInCooldown(ownerId, rec, nowMs)) continue;
 
     const rawRejections = rejectedCounts?.[rec];
     const rejections =
@@ -3406,6 +3411,7 @@ export function selectNextFreeAgent(opts: {
         ? candidate.last_qa_score
         : fallbackQaScoreMap?.get(rec);
     const activeLoad = activeLoadMap?.get(rec) ?? 0;
+    if (activeLoad >= MAX_ACTIVE_TASKS_PER_AGENT) continue;
 
     candidates.push({
       item: { muse: candidate, rrIndex },
@@ -4781,6 +4787,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               kind: rn.kind,
               cursors,
               busyRecipients,
+              ownerId: freshMgr.owner_id,
               activeLoadMap,
               usageMetricsMap,
               latestSpeedMap: latestSpeedByKind[rn.kind],

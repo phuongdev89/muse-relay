@@ -14,12 +14,17 @@ process.env.RELAY_SIGNING_SECRET = "dispatch-policy-test-secret";
 const { db } = await import("../src/db.js");
 const {
   clearInFlightDispatchReservationsForTest,
+  clearWorkerCooldownsForTest,
   DISPATCH_SOFT_CAP_TASKS_PER_AGENT,
   getActiveProductionLoadMap,
   getAgentLatestSpeedMap,
+  isWorkerInCooldown,
+  MAX_ACTIVE_TASKS_PER_AGENT,
   reserveInFlightDispatchSlots,
   sortByDispatchPolicy,
 } = await import("../src/productionQuota.js");
+const { claimMessage, resolveMuse, submitResult, sweepExpiredLeases } = await import("../src/relay/queue.js");
+const { sha256Hex } = await import("../src/relay/crypto.js");
 const {
   configureCinemaManager,
   cinemaManagerInfo,
@@ -217,11 +222,13 @@ test("reserveMuseRoundRobinTx ranks all eligible Muses per slot without pre-filt
   const batch = reserveMuseRoundRobinTx(projectId, ownerId, "image", capable, 9);
   assert.ok(batch);
   const names = batch.map((m) => m.name);
-  // billy & brandon share 92% + non-gmail (> m3's 91%), so they win all 9 slots; unusedInRound alternates them first
+  // billy & brandon share 92% + non-gmail (> m3's 91%), capped at 3 each (6 slots), then m3 (91%) takes 3 slots
   assert.equal(names.length, 9);
   assert.equal(names[0], "billy");
   assert.equal(names[1], "brandon");
-  assert.ok(names.every((n) => n === "billy" || n === "brandon"));
+  assert.equal(names.filter((n) => n === "billy").length, 3);
+  assert.equal(names.filter((n) => n === "brandon").length, 3);
+  assert.equal(names.filter((n) => n === "m3").length, 3);
 
   db.prepare("DELETE FROM relay_results WHERE owner_id = ?").run(ownerId);
   db.prepare("DELETE FROM relay_messages WHERE owner_id = ?").run(ownerId);
@@ -278,11 +285,11 @@ test("reserveMuseRoundRobinTx enforces priority 1-2, prefers idle Muses, wraps o
   assert.deepEqual(seq1?.map((m) => m.recipient), [museA]);
   assert.deepEqual(seq2?.map((m) => m.recipient), [museA]);
 
-  // Batch larger than pool (count=4): already-used museA still wins all 4 slots due to Priority 1 (90% > 40%)
+  // Batch larger than 3-task per-agent cap (count=4): museA takes 3 slots (max cap), then slot 4 goes to museB
   const batchWrap = reserveMuseRoundRobinTx(projectId, ownerId, "image", capable, 4);
   assert.deepEqual(
     batchWrap?.map((m) => m.recipient),
-    [museA, museA, museA, museA],
+    [museA, museA, museA, museB],
   );
 
   // Active processing image job on museA does NOT override Priority 1 (90% > 40%), so museA still wins
@@ -341,8 +348,9 @@ test("reserveMuseRoundRobinTx enforces priority 1-2, prefers idle Muses, wraps o
   db.prepare("DELETE FROM relay_tool_projects WHERE id = ?").run(projectId);
 });
 
-test("sortByDispatchPolicy applies soft cap (4) and lowest activeLoad strictly after P1-P2 and before P3", () => {
-  assert.equal(DISPATCH_SOFT_CAP_TASKS_PER_AGENT, 4);
+test("sortByDispatchPolicy applies soft cap (3) and lowest activeLoad strictly after P1-P2 and before P3", () => {
+  assert.equal(DISPATCH_SOFT_CAP_TASKS_PER_AGENT, 3);
+  assert.equal(MAX_ACTIVE_TASKS_PER_AGENT, 3);
 
   // P1 beats soft cap + lowest load
   const p1OverCap = sortByDispatchPolicy([
@@ -538,6 +546,7 @@ test("Manual /generate and Cinema Manager enforce Priority 1 (freeQuotaPercent) 
   const ownerId = `owner_${randomUUID()}`;
   const openAiId = randomUUID();
   const projectId = randomUUID();
+  const cmProjId = randomUUID();
   const now = new Date().toISOString();
   const futureUnix = Math.floor(Date.now() / 1000) + 3600;
 
@@ -577,12 +586,12 @@ test("Manual /generate and Cinema Manager enforce Priority 1 (freeQuotaPercent) 
     );
   };
 
-  // Case 1: highGmail has 90% free + 4 active tasks (at soft cap), midCorp has 60% free + 0 active tasks
+  // Case 1: highGmail has 90% free + 2 active tasks (< 3 cap, still has slot), midCorp has 60% free + 0 active tasks
   seedUsage(highGmail, 90, 0);
   seedUsage(midCorp, 60, 50_000_000);
   seedUsage(lowCorp, 40, 50_000_000);
 
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 2; i++) {
     db.prepare(
       `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, created_at)
        VALUES (?, ?, ?, 'image', '{}', ?, 'sig', '2099-01-01T00:00:00.000Z', ?, 'processing', ?)`,
@@ -599,11 +608,26 @@ test("Manual /generate and Cinema Manager enforce Priority 1 (freeQuotaPercent) 
   const generateHandler = (app as any).router.stack.find(
     (l: any) => l.route?.path === "/api/tools/projects/:id/generate" && l.route.methods.post,
   ).route.stack.at(-1).handle;
+  const cancelAllHandler = (app as any).router.stack.find(
+    (l: any) => l.route?.path === "/api/tools/projects/:id/jobs/cancel-all" && l.route.methods.post,
+  ).route.stack.at(-1).handle;
+
+  const cancelAllProjectJobs = async () => {
+    const req: any = {
+      params: { id: projectId },
+      query: {},
+      body: {},
+      auth: { userId: ownerId, actorId: ownerId, role: "admin", displayName: "Owner" },
+    };
+    const res: any = { statusCode: 200, status(n: number) { this.statusCode = n; return this; }, json() {} };
+    await Promise.resolve(cancelAllHandler(req, res));
+  };
 
   const invokeGenerate = async (body: Record<string, unknown>) => {
     let statusCode = 200;
     const events: Array<{ event: string; data: any }> = [];
     let settled = false;
+    let handlerPromise!: Promise<unknown>;
     const res: any = new EventEmitter();
     res.writableEnded = false;
     res.destroyed = false;
@@ -633,7 +657,7 @@ test("Manual /generate and Cinema Manager enforce Priority 1 (freeQuotaPercent) 
         }
         return true;
       };
-      Promise.resolve(
+      handlerPromise = Promise.resolve(
         generateHandler(
           {
             body: { ...body, stream: true },
@@ -643,7 +667,8 @@ test("Manual /generate and Cinema Manager enforce Priority 1 (freeQuotaPercent) 
           },
           res,
         ),
-      )
+      );
+      handlerPromise
         .then(() => {
           if (!settled) {
             settled = true;
@@ -652,20 +677,34 @@ test("Manual /generate and Cinema Manager enforce Priority 1 (freeQuotaPercent) 
         })
         .catch(reject);
     });
+    await cancelAllProjectJobs();
+    await handlerPromise.catch(() => {});
     return { statusCode, events };
   };
 
   try {
-    // Manual generate: P1 wins (highGmail 90% beats midCorp 60%, despite 4 active tasks and gmail!)
+    // Manual generate: P1 wins among slot-available agents (highGmail 90% at 2/3 beats midCorp 60%)
     const manP1 = await invokeGenerate({ kind: "image", prompt: "P1 manual check", aspect_ratio: "9:16", count: 1 });
     assert.equal(manP1.statusCode, 200, JSON.stringify(manP1.events));
     const manP1Jobs = manP1.events.find((e) => e.event === "started")?.data?.jobs;
     assert.equal(manP1Jobs?.[0]?.recipient, highGmail);
 
-    // Case 2: Equal quota (60% == 60%) between highGmail and midCorp; midCorp has 4 active tasks, highGmail has 0 -> P2 (non-gmail) wins!
+    // When highGmail reaches 3/3 active tasks (no slot left), Manual generate skips it and picks midCorp (60% > 40%)
+    db.prepare(
+      `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, created_at)
+       VALUES (?, ?, ?, 'image', '{}', ?, 'sig', '2099-01-01T00:00:00.000Z', ?, 'processing', ?)`,
+    ).run(randomUUID(), ownerId, highGmail, randomUUID(), futureUnix, now);
+    const manP1Full = await invokeGenerate({ kind: "image", prompt: "P1 cap check", aspect_ratio: "9:16", count: 1 });
+    assert.equal(manP1Full.statusCode, 200, JSON.stringify(manP1Full.events));
+    assert.equal(manP1Full.events.find((e) => e.event === "started")?.data?.jobs?.[0]?.recipient, midCorp);
+
+    // Case 2: Equal quota (60% == 60%) between highGmail and midCorp; midCorp has 2 active tasks (< 3), highGmail has 0 -> P2 (non-gmail) wins!
+    await new Promise((r) => setTimeout(r, 20));
+    clearInFlightDispatchReservationsForTest();
+    db.prepare("DELETE FROM relay_tool_generation_jobs WHERE owner_id = ?").run(ownerId);
     db.prepare("DELETE FROM relay_messages WHERE owner_id = ? AND action = 'image'").run(ownerId);
     seedUsage(highGmail, 60, 90_000_000);
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 2; i++) {
       db.prepare(
         `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, created_at)
          VALUES (?, ?, ?, 'image', '{}', ?, 'sig', '2099-01-01T00:00:00.000Z', ?, 'processing', ?)`,
@@ -676,40 +715,42 @@ test("Manual /generate and Cinema Manager enforce Priority 1 (freeQuotaPercent) 
     const manP2Jobs = manP2.events.find((e) => e.event === "started")?.data?.jobs;
     assert.equal(manP2Jobs?.[0]?.recipient, midCorp);
 
-    // Cinema Manager selectNextFreeAgent with activeLoadMap:
+    // Cinema Manager selectNextFreeAgent with activeLoadMap (within slot-available agents < 3):
     const muses = db.prepare("SELECT * FROM relay_muses WHERE owner_id = ?").all(ownerId) as any[];
     const usageMap = new Map([
       [highGmail, { freePercent: 85, additionalTokens: 0 }],
       [midCorp, { freePercent: 60, additionalTokens: 50_000_000 }],
       [lowCorp, { freePercent: 60, additionalTokens: 50_000_000 }],
     ]);
-    // P1 beats over-cap load
+    // P1 beats lower load while highGmail < 3
     const cmP1 = selectNextFreeAgent({
       capable: muses,
       kind: "image",
       cursors: { image: 0 },
       busyRecipients: new Set(),
-      activeLoadMap: new Map([[highGmail, 5], [midCorp, 0], [lowCorp, 0]]),
+      activeLoadMap: new Map([[highGmail, 2], [midCorp, 0], [lowCorp, 0]]),
       usageMetricsMap: usageMap,
     });
     assert.equal(cmP1?.recipient, highGmail);
 
-    // P2 beats over-cap load when P1 ties (highGmail=60 vs midCorp=60)
+    // P2 beats lower load when P1 ties and midCorp < 3
     usageMap.set(highGmail, { freePercent: 60, additionalTokens: 90_000_000 });
     const cmP2 = selectNextFreeAgent({
       capable: muses,
       kind: "image",
       cursors: { image: 0 },
       busyRecipients: new Set(),
-      activeLoadMap: new Map([[midCorp, 5], [highGmail, 0], [lowCorp, 0]]),
+      activeLoadMap: new Map([[midCorp, 2], [highGmail, 0], [lowCorp, 0]]),
       usageMetricsMap: usageMap,
     });
     assert.ok(cmP2?.recipient === midCorp || cmP2?.recipient === lowCorp);
     assert.notEqual(cmP2?.recipient, highGmail);
 
     // Cinema Manager runCinemaManager respects unlinked Desk queued slots on another project of the same owner
+    await new Promise((r) => setTimeout(r, 20));
+    clearInFlightDispatchReservationsForTest();
+    db.prepare("DELETE FROM relay_tool_generation_jobs WHERE owner_id = ?").run(ownerId);
     db.prepare("DELETE FROM relay_messages WHERE owner_id = ? AND action = 'image'").run(ownerId);
-    const cmProjId = randomUUID();
     db.prepare(
       `INSERT INTO relay_tool_projects (id, owner_id, tool_id, name, orchestrator, openai_agent_id, muse_recipients_json, state_json, created_at, updated_at)
        VALUES (?, ?, 'cinemaflow', 'CM Cross Check', 'cinema_manager', ?, ?, ?, ?, ?)`,
@@ -737,7 +778,11 @@ test("Manual /generate and Cinema Manager enforce Priority 1 (freeQuotaPercent) 
     assert.ok(cmJobs.length >= 1);
     assert.ok(cmJobs.every((j) => j.recipient !== midCorp), "Cinema Manager must skip agent with queued Desk slot");
   } finally {
+    await cancelAllProjectJobs().catch(() => {});
+    db.prepare("UPDATE relay_cinema_managers SET status = 'paused' WHERE owner_id = ?").run(ownerId);
     stopCinemaManagers();
+    await waitForIdleCinemaManagersForTest(cmProjId).catch(() => {});
+    await new Promise((r) => setTimeout(r, 100));
     clearInFlightDispatchReservationsForTest();
     db.prepare("DELETE FROM relay_cinema_jobs WHERE owner_id = ?").run(ownerId);
     db.prepare("DELETE FROM relay_cinema_managers WHERE owner_id = ?").run(ownerId);
@@ -750,5 +795,72 @@ test("Manual /generate and Cinema Manager enforce Priority 1 (freeQuotaPercent) 
     db.prepare("DELETE FROM relay_muses WHERE owner_id = ?").run(ownerId);
     db.prepare("DELETE FROM relay_agents_openai WHERE id = ?").run(openAiId);
     db.prepare("DELETE FROM owner_users WHERE id = ?").run(ownerId);
+  }
+});
+
+test("claimMessage and sweepExpiredLeases prevent duplicate lease delivery and release slots on error", async () => {
+  clearWorkerCooldownsForTest();
+  const prevOwnerEnv = process.env.RELAY_OWNER_ID;
+  const ownerId = randomUUID();
+  process.env.RELAY_OWNER_ID = ownerId;
+  const recipient = randomUUID().toLowerCase();
+  const token = `tok-lease-${randomUUID()}`;
+  const now = new Date().toISOString();
+
+  try {
+    db.prepare(
+      `INSERT INTO relay_muses (id, owner_id, recipient, name, token_hash, cap_chat, cap_image, cap_video, setup_done, last_claim_at)
+       VALUES (?, ?, ?, 'LeaseMuse', ?, 1, 1, 1, 1, ?)`,
+    ).run(randomUUID(), ownerId, recipient, sha256Hex(token), now);
+
+    // Seed a completed /usage command so recordClaimHeartbeat does not auto-enqueue an extra /usage command on firstClaim.
+    db.prepare(
+      `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, created_at)
+       VALUES (?, ?, ?, 'command', '{"command":"usage"}', ?, 'sig', '2099-01-01T00:00:00.000Z', ?, 'done', ?)`,
+    ).run(randomUUID(), ownerId, recipient, randomUUID(), Math.floor(Date.now() / 1000) + 3600, now);
+
+    const { insertMuseJobSync } = await import("../src/gateway.js");
+    const msg = insertMuseJobSync({
+      ownerId,
+      recipient,
+      action: "video",
+      params: { prompt: "lease isolation" },
+    });
+    assert.ok(msg);
+    assert.equal(getActiveProductionLoadMap(ownerId).get(recipient), 1);
+
+    const resolved = resolveMuse(token)!;
+    const firstClaim = claimMessage(resolved, { relayVersion: "2.0.3", patchSeq: 7 });
+    assert.ok(firstClaim.message);
+    const secondClaim = claimMessage(resolved, { relayVersion: "2.0.3", patchSeq: 7 });
+    assert.equal(secondClaim.message, null, "already-leased processing message cannot be claimed twice");
+
+    // Simulate expired processing lease -> sweepExpiredLeases closes it, triggers cooldown, and frees slot
+    db.prepare("UPDATE relay_messages SET claim_expires_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 60_000).toISOString(), msg.id);
+    const swept = sweepExpiredLeases();
+    assert.equal(swept.expiredMessages, 1);
+    assert.equal(getActiveProductionLoadMap(ownerId).get(recipient) ?? 0, 0);
+    assert.equal(isWorkerInCooldown(ownerId, recipient), true);
+
+    // Expired/failed message cannot be re-claimed or submitted with stale claim_id
+    const afterExpiryClaim = claimMessage(resolved, { relayVersion: "2.0.3", patchSeq: 7 });
+    assert.equal(afterExpiryClaim.message, null);
+    const staleSubmit = await submitResult(resolved, {
+      message_id: msg.id,
+      claim_id: (firstClaim.message as { claim_id: string }).claim_id,
+      status: "done",
+      output: { text: "late", file_paths: [], notes: null },
+      error: null,
+    });
+    assert.equal(staleSubmit.status, 409);
+  } finally {
+    if (prevOwnerEnv === undefined) delete process.env.RELAY_OWNER_ID;
+    else process.env.RELAY_OWNER_ID = prevOwnerEnv;
+    clearWorkerCooldownsForTest();
+    db.prepare("DELETE FROM relay_claim_progress").run();
+    db.prepare("DELETE FROM relay_results WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_messages WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_muses WHERE owner_id = ?").run(ownerId);
   }
 });
