@@ -1572,6 +1572,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
     count: number,
     preferredRecipient?: string,
     initialUsedRecipients?: ReadonlySet<string>,
+    preferUnusedInJob?: boolean,
   ): MuseRow[] | null => {
     const row = selectProjectCursorsStmt.get(projectId, ownerId) as
       | { rr_cursors_json: string }
@@ -1587,6 +1588,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
     const nowUnix = Math.floor(nowMs / 1000);
     const loadMap = getActiveProductionLoadMap(ownerId, nowUnix);
     const preferredLower = preferredRecipient?.toLowerCase();
+    const spreadPerJob = preferUnusedInJob ?? count > 1;
     const indexedCapable = capable.map((muse, idx) => ({
       muse,
       idx,
@@ -1605,13 +1607,20 @@ export const reserveMuseRoundRobinTx = db.transaction(
       );
       if (available.length === 0) break;
 
-      if (available.every((entry) => assignedInRound.has(entry.rec))) {
+      if (!spreadPerJob && available.every((entry) => assignedInRound.has(entry.rec))) {
         for (const entry of available) assignedInRound.delete(entry.rec);
       }
 
+      const candidatePool = spreadPerJob
+        ? (() => {
+            const freshInJob = available.filter((entry) => !assignedInRound.has(entry.rec));
+            return freshInJob.length > 0 ? freshInJob : available;
+          })()
+        : available;
+
       const turnCursor = cursor;
       const ranked = sortByDispatchPolicy(
-        available.map((entry) => {
+        candidatePool.map((entry) => {
           const usage = usageMap.get(entry.rec);
           const activeLoad = loadMap.get(entry.rec) ?? 0;
           return {
@@ -4862,11 +4871,16 @@ const reserveSingleDeskSlotTx = db.transaction(
       }
     }
     for (const res of results) {
-      if (res.index !== opts.slotIndex && res.recipient.trim()) {
+      if (
+        res.index !== opts.slotIndex &&
+        res.recipient.trim() &&
+        res.file_paths.some((p) => typeof p === "string" && p.trim().length > 0)
+      ) {
         usedInJob.add(res.recipient.toLowerCase());
       }
     }
 
+    const isMultiCandidateJob = Math.max(current.expected_count, meta.length) > 1;
     const picked = reserveMuseRoundRobinTx.immediate(
       opts.projectId,
       opts.ownerId,
@@ -4875,6 +4889,7 @@ const reserveSingleDeskSlotTx = db.transaction(
       1,
       opts.preferredRecipient,
       usedInJob,
+      isMultiCandidateJob,
     );
     if (!picked) return { status: "aborted" };
     const muse = picked[0];
@@ -5020,6 +5035,7 @@ async function acquireGenerationMusesAsync(
         1,
         undefined,
         usedInBatch,
+        count > 1,
       );
       if (!picked) {
         throw new StudioError(404, "project_not_found");

@@ -1088,11 +1088,12 @@ test("Desk retry 6x6 concurrent requests with 10 live equal-tier agents spread c
   }
 });
 
-test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 2 (nonGmailEmail) even when they prevent spreading", async () => {
+test("Desk 6x6 spreads per job with P1->P2 inside group while 1-candidate failover preserves strict P1/P2", async () => {
   clearWorkerCooldownsForTest();
 
   // Part A: 10 agents where 1 agent has 95% free quota (gmail) and 9 agents have 80% free quota (company.org)
-  // Among agents with slots (< 3), P1 gives first 3 slots to the 95% agent, then 27 slots (3 each) to the 80% agents, holding 6 waiting.
+  // Across 6 concurrent 6-candidate jobs, each job spreads across 6 distinct workers (TopQuota gets <= 1 per job,
+  // winning slot 0 in jobs 1..3 up to system cap 3), reserving 30 slots total and holding 6 waiting.
   {
     const topAgent = { recipient: randomUUID().toLowerCase(), name: "TopQuota", emailOwner: "top@gmail.com", freePercent: 95 };
     const others = Array.from({ length: 9 }, (_, i) => ({
@@ -1115,6 +1116,7 @@ test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 
         seeded.projectId,
       );
       const assignedAll: string[] = [];
+      const perJobRecipients: string[][] = [];
       for (const scene of scenes) {
         const job = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
           kind: "video",
@@ -1126,10 +1128,19 @@ test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 
           .prepare("SELECT jobs_meta_json FROM relay_tool_generation_jobs WHERE id = ?")
           .get(job.jobId) as { jobs_meta_json: string };
         const metas = JSON.parse(row.jobs_meta_json) as Array<{ recipient: string }>;
-        assignedAll.push(...metas.map((m) => m.recipient.toLowerCase()));
+        const recs = metas.map((m) => m.recipient.toLowerCase());
+        perJobRecipients.push(recs);
+        assignedAll.push(...recs);
       }
       assert.equal(assignedAll.length, 36);
-      assert.deepEqual(assignedAll.slice(0, 3), [topAgent.recipient, topAgent.recipient, topAgent.recipient]);
+      // Jobs 1..3 each place TopQuota at slot 0 (1 per job) and 5 distinct Corps
+      for (let j = 0; j < 3; j++) {
+        assert.equal(perJobRecipients[j]![0], topAgent.recipient);
+        assert.equal(new Set(perJobRecipients[j]).size, 6);
+      }
+      // Jobs 4..5 spread across 6 distinct Corps each; Job 6 holds 6 waiting slots once all 10 hit cap 3
+      assert.equal(new Set(perJobRecipients[3]).size, 6);
+      assert.equal(new Set(perJobRecipients[4]).size, 6);
       assert.equal(assignedAll.filter((r) => r === topAgent.recipient).length, 3);
       assert.equal(assignedAll.filter((r) => r !== "").length, 30);
       assert.equal(assignedAll.filter((r) => r === "").length, 6);
@@ -1139,7 +1150,7 @@ test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 
   }
 
   // Part B: 10 agents at equal 80% quota where 2 are non-Gmail and 8 are Gmail
-  // Among agents with slots (< 3), P2 gives first 6 slots to the 2 non-Gmail agents (3 each), then 24 slots (3 each) to the 8 Gmail agents, holding 6 waiting.
+  // Each 6-candidate job spreads across 6 distinct workers, placing non-Gmail CorpA + CorpB first while they have capacity (< 3).
   {
     const corpA = { recipient: randomUUID().toLowerCase(), name: "CorpA", emailOwner: "a@company.org", freePercent: 80 };
     const corpB = { recipient: randomUUID().toLowerCase(), name: "CorpB", emailOwner: "b@company.org", freePercent: 80 };
@@ -1163,6 +1174,7 @@ test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 
         seeded.projectId,
       );
       const assignedAll: string[] = [];
+      const perJobRecipients: string[][] = [];
       for (const scene of scenes) {
         const job = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
           kind: "video",
@@ -1174,10 +1186,15 @@ test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 
           .prepare("SELECT jobs_meta_json FROM relay_tool_generation_jobs WHERE id = ?")
           .get(job.jobId) as { jobs_meta_json: string };
         const metas = JSON.parse(row.jobs_meta_json) as Array<{ recipient: string }>;
-        assignedAll.push(...metas.map((m) => m.recipient.toLowerCase()));
+        const recs = metas.map((m) => m.recipient.toLowerCase());
+        perJobRecipients.push(recs);
+        assignedAll.push(...recs);
       }
       assert.equal(assignedAll.length, 36);
-      assert.equal(assignedAll.slice(0, 6).filter((r) => r === corpA.recipient || r === corpB.recipient).length, 6);
+      for (let j = 0; j < 3; j++) {
+        assert.deepEqual(new Set(perJobRecipients[j]!.slice(0, 2)), new Set([corpA.recipient, corpB.recipient]));
+        assert.equal(new Set(perJobRecipients[j]).size, 6);
+      }
       assert.equal(assignedAll.filter((r) => r === corpA.recipient).length, 3);
       assert.equal(assignedAll.filter((r) => r === corpB.recipient).length, 3);
       assert.equal(assignedAll.filter((r) => r !== "").length, 30);
@@ -1464,5 +1481,312 @@ test("Desk 6x6 survives two consecutive timeout waves with 3-task cap, cooldown 
     clearWorkerCooldownsForTest();
     unlinkGatewayDiskFiles(outputs);
     seeded.cleanup();
+  }
+});
+
+test("Desk multi-candidate spread: 6 varied-quota workers, fewer workers repeat via P1/P2, concurrent cap 3, queue wakeup, and failover without double counting", async () => {
+  clearWorkerCooldownsForTest();
+
+  // Scenario 1: 6 slots on 6 workers with different quotas & email domains ->
+  // spreads across all 6 workers in exact P1->P2 order and reports agentDistribution = 1 each.
+  {
+    const workers = [
+      { recipient: randomUUID().toLowerCase(), name: "W95Gmail", emailOwner: "w1@gmail.com", freePercent: 95 },
+      { recipient: randomUUID().toLowerCase(), name: "W90Corp", emailOwner: "w2@company.org", freePercent: 90 },
+      { recipient: randomUUID().toLowerCase(), name: "W85Gmail", emailOwner: "w3@gmail.com", freePercent: 85 },
+      { recipient: randomUUID().toLowerCase(), name: "W80Corp", emailOwner: "w4@company.org", freePercent: 80 },
+      { recipient: randomUUID().toLowerCase(), name: "W80Gmail", emailOwner: "w5@gmail.com", freePercent: 80 },
+      { recipient: randomUUID().toLowerCase(), name: "W70Corp", emailOwner: "w6@company.org", freePercent: 70 },
+    ];
+    const seeded = seedDeskProject({ muses: workers, withFramesSelected: true });
+    try {
+      const proj = getStudioProject(seeded.projectId, seeded.ownerId);
+      const [baseScene] = proj.state.scenes as Array<Record<string, any>>;
+      const scenes = Array.from({ length: 4 }, (_, i) => ({
+        ...baseScene,
+        id: `spread-s${i + 1}`,
+        plan: { ...baseScene!.plan, id: `spread-s${i + 1}` },
+      }));
+      db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(
+        JSON.stringify({ ...proj.state, videoGenCountPerNode: 6, scenes }),
+        seeded.projectId,
+      );
+
+      // Enqueue 3 concurrent 6-slot jobs -> every job spreads 1 each; all workers reach system cap 3 (18 total).
+      const jobs = [0, 1, 2].map((idx) =>
+        enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+          kind: "video",
+          scene_id: scenes[idx]!.id,
+          count: 6,
+          review_candidates: true,
+          reference_asset_ids: [seeded.startAssetId, seeded.endAssetId],
+        }),
+      );
+      for (const j of jobs) {
+        const dto = getDeskStudioJob(seeded.projectId, seeded.ownerId, j.jobId);
+        assert.deepEqual(
+          dto.subTasks.map((t: { agentId: string | null }) => t.agentId),
+          workers.map((w) => w.recipient),
+        );
+        assert.deepEqual(dto.agentDistribution, {
+          W95Gmail: 1,
+          W90Corp: 1,
+          W85Gmail: 1,
+          W80Corp: 1,
+          W80Gmail: 1,
+          W70Corp: 1,
+        });
+      }
+
+      // 4th concurrent 6-slot job must queue (cap 3 reached across all 6 workers) without overflowing
+      const job4 = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+        kind: "video",
+        scene_id: scenes[3]!.id,
+        count: 6,
+        review_candidates: true,
+        reference_asset_ids: [seeded.startAssetId, seeded.endAssetId],
+      });
+      const dto4Queued = getDeskStudioJob(seeded.projectId, seeded.ownerId, job4.jobId);
+      assert.equal(dto4Queued.subTasks.every((t: { agentId: string | null }) => t.agentId === null), true);
+      assert.deepEqual(dto4Queued.agentDistribution, {});
+
+      // Cancel Job 1 slot/job isn't needed: mark Job 1 done via DB? Better: test queue wakeup cleanly below!
+    } finally {
+      seeded.cleanup();
+    }
+  }
+
+  // Scenario 2: Fewer workers than slots (4 workers for 6 slots) ->
+  // Group 1 picks all 4 distinct workers by P1->P2; Group 2 repeats highest P1 up to cap 3 without violating cap.
+  {
+    const w1 = { recipient: randomUUID().toLowerCase(), name: "F95Gmail", emailOwner: "f1@gmail.com", freePercent: 95 };
+    const w2 = { recipient: randomUUID().toLowerCase(), name: "F90Corp", emailOwner: "f2@company.org", freePercent: 90 };
+    const w3 = { recipient: randomUUID().toLowerCase(), name: "F90Gmail", emailOwner: "f3@gmail.com", freePercent: 90 };
+    const w4 = { recipient: randomUUID().toLowerCase(), name: "F80Corp", emailOwner: "f4@company.org", freePercent: 80 };
+    const seeded = seedDeskProject({ toolId: "ingredients", muses: [w4, w3, w2, w1], withFramesSelected: true });
+    try {
+      const job = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+        kind: "video",
+        scene_id: seeded.sceneId,
+        count: 6,
+        review_candidates: true,
+      });
+      const dto = getDeskStudioJob(seeded.projectId, seeded.ownerId, job.jobId);
+      assert.deepEqual(
+        dto.subTasks.map((t: { agentId: string | null }) => t.agentId),
+        [w1.recipient, w2.recipient, w3.recipient, w4.recipient, w1.recipient, w1.recipient],
+      );
+      assert.deepEqual(dto.agentDistribution, {
+        F95Gmail: 3,
+        F90Corp: 1,
+        F90Gmail: 1,
+        F80Corp: 1,
+      });
+      const loadMap = getActiveProductionLoadMap(seeded.ownerId);
+      assert.equal(loadMap.get(w1.recipient), 3);
+      assert.equal(loadMap.get(w2.recipient), 1);
+      assert.equal(loadMap.get(w3.recipient), 1);
+      assert.equal(loadMap.get(w4.recipient), 1);
+    } finally {
+      seeded.cleanup();
+    }
+  }
+
+  // Scenario 3: Retry/Failover & Queue Wakeup + No Double-Counting
+  // Part 3a: 7 workers for 6 slots -> failover picks unused 7th worker (Group 1) even though top worker has higher quota & < 3 load.
+  {
+    const workers = [
+      { recipient: randomUUID().toLowerCase(), name: "R1", emailOwner: "r1@company.org", freePercent: 95 },
+      { recipient: randomUUID().toLowerCase(), name: "R2", emailOwner: "r2@company.org", freePercent: 90 },
+      { recipient: randomUUID().toLowerCase(), name: "R3", emailOwner: "r3@company.org", freePercent: 85 },
+      { recipient: randomUUID().toLowerCase(), name: "R4", emailOwner: "r4@company.org", freePercent: 80 },
+      { recipient: randomUUID().toLowerCase(), name: "R5", emailOwner: "r5@company.org", freePercent: 75 },
+      { recipient: randomUUID().toLowerCase(), name: "R6", emailOwner: "r6@company.org", freePercent: 70 },
+      { recipient: randomUUID().toLowerCase(), name: "R7Backup", emailOwner: "r7@company.org", freePercent: 60 },
+    ];
+    const seeded = seedDeskProject({ toolId: "ingredients", muses: workers, withFramesSelected: true });
+    const outPaths: string[] = [];
+    try {
+      const job = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, {
+        kind: "video",
+        scene_id: seeded.sceneId,
+        count: 6,
+        review_candidates: true,
+      });
+      job.launch();
+      await Promise.all(workers.slice(0, 6).map((w) => waitForJobMessage(seeded.ownerId, w.recipient)));
+
+      // R3 fails -> releaseDeskJobSlotForRetryTx frees R3's load; failover must pick R7Backup (Group 1 unused), not R1!
+      submitMockResultForLatestMessage(seeded.ownerId, workers[2]!.recipient, {
+        status: "failed",
+        error: "upstream_error: 503",
+      });
+      await waitForJobMessage(seeded.ownerId, workers[6]!.recipient);
+
+      // Verify R3 load is 0 (not double-counted), R7Backup load is 1, and R1..R6(except R3)+R7Backup each have 1
+      const midLoad = getActiveProductionLoadMap(seeded.ownerId);
+      assert.equal(midLoad.get(workers[2]!.recipient) ?? 0, 0);
+      assert.equal(midLoad.get(workers[6]!.recipient), 1);
+      const midDto = getDeskStudioJob(seeded.projectId, seeded.ownerId, job.jobId);
+      assert.deepEqual(midDto.agentDistribution, {
+        R1: 1,
+        R2: 1,
+        R4: 1,
+        R5: 1,
+        R6: 1,
+        R7Backup: 1,
+      });
+
+      for (const w of [workers[0]!, workers[1]!, workers[3]!, workers[4]!, workers[5]!, workers[6]!]) {
+        const out = saveGatewayFile({
+          ownerId: seeded.ownerId,
+          uploaderKind: "muse",
+          recipient: w.recipient,
+          filename: `${w.name}-${randomUUID()}.mp4`,
+          mimeType: "video/mp4",
+          buffer: Buffer.from(`vid-${w.name}`),
+        });
+        outPaths.push(out.gwPath);
+        submitMockResultForLatestMessage(seeded.ownerId, w.recipient, {
+          status: "done",
+          output: { file_paths: [out.gwPath] },
+        });
+      }
+      const done = await waitForJobTerminal(seeded.projectId, seeded.ownerId, job.jobId);
+      assert.equal(done.status, "succeeded");
+      assert.deepEqual(done.agentDistribution, {});
+      assert.deepEqual(
+        done.subTasks.map((t: { agentName: string | null }) => t.agentName),
+        ["R1", "R2", "R7Backup", "R4", "R5", "R6"],
+      );
+    } finally {
+      try {
+        getDeskStudioJob(seeded.projectId, seeded.ownerId, job.jobId, true);
+      } catch {
+        // Ignore already terminal job cancel.
+      }
+      await delay(30);
+      unlinkGatewayDiskFiles(outPaths);
+      seeded.cleanup();
+    }
+  }
+
+  // Part 3b: Queue wakeup across concurrent jobs + busy-at-cap worker skipped cleanly ->
+  // Job 1 (2 slots: W1, W2) + Job 2 (2 slots: W1, W2) + Job 3 (2 slots: W1, W2) => W1 & W2 at cap 3.
+  // Job 4 (6 slots) queues waiting; W1 finishes slot on Job 1 -> Job 4 wakes and assigns W1 without exceeding cap.
+  {
+    const w1 = { recipient: randomUUID().toLowerCase(), name: "Q1", emailOwner: "q1@company.org", freePercent: 95 };
+    const w2 = { recipient: randomUUID().toLowerCase(), name: "Q2", emailOwner: "q2@company.org", freePercent: 80 };
+    const seeded = seedDeskProject({ toolId: "ingredients", muses: [w1, w2], withFramesSelected: true });
+    const outPaths: string[] = [];
+    const activeJobs: Array<ReturnType<typeof enqueueDeskStudioJob>> = [];
+    try {
+      const proj = getStudioProject(seeded.projectId, seeded.ownerId);
+      const [baseScene] = proj.state.scenes as Array<Record<string, any>>;
+      const scenes = Array.from({ length: 4 }, (_, i) => ({
+        ...baseScene,
+        id: `q-s${i + 1}`,
+        plan: { ...baseScene!.plan, id: `q-s${i + 1}` },
+      }));
+      db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(
+        JSON.stringify({ ...proj.state, videoGenCountPerNode: 6, scenes }),
+        seeded.projectId,
+      );
+
+      const j1 = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, { kind: "video", scene_id: "q-s1", count: 2, review_candidates: true });
+      const j2 = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, { kind: "video", scene_id: "q-s2", count: 2, review_candidates: true });
+      const j3 = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, { kind: "video", scene_id: "q-s3", count: 2, review_candidates: true });
+      const j4 = enqueueDeskStudioJob(seeded.projectId, seeded.ownerId, { kind: "video", scene_id: "q-s4", count: 2, review_candidates: true });
+      activeJobs.push(j1, j2, j3, j4);
+
+      assert.equal(getDeskStudioJob(seeded.projectId, seeded.ownerId, j4.jobId).subTasks.every((t: { agentId: string | null }) => t.agentId === null), true);
+
+      j1.launch();
+      j2.launch();
+      j3.launch();
+      j4.launch();
+
+      // Wait until j1..j3 have actually dispatched all 6 messages (3 each on Q1 & Q2)
+      const waitCount = async (rec: string, expected: number) => {
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline) {
+          const c = (db.prepare(
+            "SELECT COUNT(*) AS cnt FROM relay_messages WHERE owner_id = ? AND LOWER(recipient) = LOWER(?) AND action = 'video' AND status = 'pending'",
+          ).get(seeded.ownerId, rec) as { cnt: number }).cnt;
+          if (c >= expected) return;
+          await delay(15);
+        }
+        throw new Error(`Timed out waiting for ${expected} pending messages on ${rec}`);
+      };
+      await waitCount(w1.recipient, 3);
+      await waitCount(w2.recipient, 3);
+
+      // Complete 1 task on Q1 and 1 task on Q2 -> j4 slots should wake and receive Q1 & Q2 cleanly (cap 3)
+      for (const w of [w1, w2]) {
+        const out = saveGatewayFile({
+          ownerId: seeded.ownerId,
+          uploaderKind: "muse",
+          recipient: w.recipient,
+          filename: `wake-${w.name}-${randomUUID()}.mp4`,
+          mimeType: "video/mp4",
+          buffer: Buffer.from(`wake-${w.name}-${randomUUID()}`),
+        });
+        outPaths.push(out.gwPath);
+        submitMockResultForLatestMessage(seeded.ownerId, w.recipient, {
+          status: "done",
+          output: { file_paths: [out.gwPath] },
+        });
+      }
+
+      const wakeDeadline = Date.now() + 4000;
+      let j4Mid = getDeskStudioJob(seeded.projectId, seeded.ownerId, j4.jobId);
+      while (Date.now() < wakeDeadline && j4Mid.subTasks.some((t: { agentId: string | null }) => t.agentId === null)) {
+        await delay(15);
+        j4Mid = getDeskStudioJob(seeded.projectId, seeded.ownerId, j4.jobId);
+      }
+      assert.deepEqual(j4Mid.agentDistribution, { Q1: 1, Q2: 1 });
+      const loadCheck = getActiveProductionLoadMap(seeded.ownerId);
+      assert.equal(loadCheck.get(w1.recipient), 3);
+      assert.equal(loadCheck.get(w2.recipient), 3);
+
+      // Finish all remaining tasks so jobs terminate cleanly before cleanup
+      let safety = 0;
+      while (safety < 20) {
+        const pending = db.prepare(
+          "SELECT id, recipient FROM relay_messages WHERE owner_id = ? AND action = 'video' AND status = 'pending'",
+        ).all(seeded.ownerId) as Array<{ id: string; recipient: string }>;
+        if (pending.length === 0) break;
+        for (const p of pending) {
+          const out = saveGatewayFile({
+            ownerId: seeded.ownerId,
+            uploaderKind: "muse",
+            recipient: p.recipient,
+            filename: `fin-${randomUUID()}.mp4`,
+            mimeType: "video/mp4",
+            buffer: Buffer.from(p.id),
+          });
+          outPaths.push(out.gwPath);
+          const ts = new Date().toISOString();
+          db.prepare("UPDATE relay_messages SET status = 'done', completed_at = ? WHERE id = ?").run(ts, p.id);
+          db.prepare("INSERT INTO relay_results (id, message_id, owner_id, status, output, created_at) VALUES (?, ?, ?, 'done', ?, ?)")
+            .run(randomUUID(), p.id, seeded.ownerId, JSON.stringify({ file_paths: [out.gwPath] }), ts);
+          relayEvents.emitMessageResult(p.id);
+        }
+        safety++;
+        await delay(30);
+      }
+      await Promise.all([j1, j2, j3, j4].map((j) => waitForJobTerminal(seeded.projectId, seeded.ownerId, j.jobId)));
+    } finally {
+      for (const j of activeJobs) {
+        try {
+          getDeskStudioJob(seeded.projectId, seeded.ownerId, j.jobId, true);
+        } catch {
+          // Ignore already terminal job cancel.
+        }
+      }
+      await delay(30);
+      unlinkGatewayDiskFiles(outPaths);
+      seeded.cleanup();
+    }
   }
 });
