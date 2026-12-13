@@ -1,4 +1,13 @@
-import { checkProductionQuotas, hasProductionQuota, requireProductionQuota, isNonGmailEmail, type AgentUsageMetrics } from "./productionQuota.js";
+import {
+  checkProductionQuotas,
+  getActiveProductionLoadMap,
+  hasProductionQuota,
+  isNonGmailEmail,
+  requireProductionQuota,
+  sortByDispatchPolicy,
+  type AgentUsageMetrics,
+  type DispatchPolicyCandidate,
+} from "./productionQuota.js";
 export { parseTokenMagnitude, isNonGmailEmail } from "./productionQuota.js";
 import { productionPolicy, qaFailureDecision } from "./productionSettings.js";
 import { enqueueProductionImage } from "./imageJobs.js";
@@ -3333,7 +3342,11 @@ function getBusyRecipients(ownerId: string, nowUnix: number): Set<string> {
          AND (status = 'processing' OR (status = 'pending' AND expires_at_unix > ?))`,
     )
     .all(ownerId, nowUnix) as Array<{ recipient: string }>;
-  return new Set(rows.map((r) => r.recipient.toLowerCase()));
+  const busy = new Set(rows.map((r) => r.recipient.toLowerCase()));
+  for (const [rec, load] of getActiveProductionLoadMap(ownerId, nowUnix)) {
+    if (load > 0) busy.add(rec);
+  }
+  return busy;
 }
 
 export function selectNextFreeAgent(opts: {
@@ -3341,6 +3354,7 @@ export function selectNextFreeAgent(opts: {
   kind: JobKind;
   cursors: Obj;
   busyRecipients: Set<string>;
+  activeLoadMap?: Map<string, number>;
   usageMetricsMap?: Map<string, AgentUsageMetrics>;
   latestSpeedMap?: Map<string, number>;
   fallbackQaScoreMap?: Map<string, number>;
@@ -3356,6 +3370,7 @@ export function selectNextFreeAgent(opts: {
     kind,
     cursors,
     busyRecipients,
+    activeLoadMap,
     usageMetricsMap,
     latestSpeedMap,
     fallbackQaScoreMap,
@@ -3370,19 +3385,7 @@ export function selectNextFreeAgent(opts: {
   const nowMs = providedNowMs ?? Date.now();
   const start = Number(cursors[kind] || 0);
   const preferredLower = preferredRecipient?.trim().toLowerCase();
-  const candidates: Array<{
-    muse: MuseRow;
-    rrIndex: number;
-    preferred: boolean;
-    unusedInRound: boolean;
-    rejections: number;
-    freeQuotaPercent: number;
-    nonGmailEmail: boolean;
-    additionalTokens: number;
-    latestSpeedMs: number;
-    latestQaScore: number;
-    randomOrder: number;
-  }> = [];
+  const candidates: Array<DispatchPolicyCandidate<{ muse: MuseRow; rrIndex: number }>> = [];
 
   for (let i = 0; i < capable.length; i++) {
     const rrIndex = (start + i) % capable.length;
@@ -3402,12 +3405,14 @@ export function selectNextFreeAgent(opts: {
       typeof candidate.last_qa_score === "number" && Number.isFinite(candidate.last_qa_score)
         ? candidate.last_qa_score
         : fallbackQaScoreMap?.get(rec);
+    const activeLoad = activeLoadMap?.get(rec) ?? 0;
 
     candidates.push({
-      muse: candidate,
-      rrIndex,
+      item: { muse: candidate, rrIndex },
       preferred: Boolean(preferredLower && rec === preferredLower),
       unusedInRound: !(usedInRound?.has(rec) ?? false),
+      activeLoad,
+      idle: activeLoad === 0,
       rejections,
       freeQuotaPercent: usage?.freePercent ?? 0,
       nonGmailEmail: isNonGmailEmail(candidate.email_owner),
@@ -3422,27 +3427,7 @@ export function selectNextFreeAgent(opts: {
 
   if (!candidates.length) return undefined;
 
-  candidates.sort((a, b) => {
-    // 1. Prefer agent with more free quota.
-    if (a.freeQuotaPercent !== b.freeQuotaPercent) return b.freeQuotaPercent - a.freeQuotaPercent;
-    // 2. Prefer agent whose email does not end with gmail.com.
-    if (a.nonGmailEmail !== b.nonGmailEmail) return a.nonGmailEmail ? -1 : 1;
-    // Secondary scheduling mechanisms (only after priorities 1-2, before priority 3).
-    if (a.preferred !== b.preferred) return a.preferred ? -1 : 1;
-    if (a.unusedInRound !== b.unusedInRound) return a.unusedInRound ? -1 : 1;
-    if (a.rejections !== b.rejections) return a.rejections - b.rejections;
-    // 3. Prefer agent with more additional quota.
-    if (a.additionalTokens !== b.additionalTokens) return b.additionalTokens - a.additionalTokens;
-    // 4. Prefer agent with faster completion speed on its most recent task.
-    if (a.latestSpeedMs !== b.latestSpeedMs) return a.latestSpeedMs < b.latestSpeedMs ? -1 : 1;
-    // 5. Prefer agent with higher score on its most recent QA-reviewed task.
-    if (a.latestQaScore !== b.latestQaScore) return b.latestQaScore - a.latestQaScore;
-    // 6. Random tie-breaker.
-    if (a.randomOrder !== b.randomOrder) return a.randomOrder < b.randomOrder ? -1 : 1;
-    return 0;
-  });
-
-  const picked = candidates[0]!;
+  const picked = sortByDispatchPolicy(candidates)[0]!.item;
   cursors[kind] = (picked.rrIndex + 1) % capable.length;
   return picked.muse;
 }
@@ -4623,6 +4608,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
 
       const recentActivityMap = getRecentActivityTimestamps(freshMgr.owner_id);
       const busyRecipients = getBusyRecipients(freshMgr.owner_id, nowUnix);
+      const activeLoadMap = getActiveProductionLoadMap(freshMgr.owner_id, nowUnix);
 
       // 4.5. Reconcile scene & character-linked asset prompts once against attached character reference images before dispatching.
       const charRefs = getValidCharacterRefs(state, freshMgr.owner_id);
@@ -4795,6 +4781,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               kind: rn.kind,
               cursors,
               busyRecipients,
+              activeLoadMap,
               usageMetricsMap,
               latestSpeedMap: latestSpeedByKind[rn.kind],
               fallbackQaScoreMap,
@@ -4815,6 +4802,8 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               busyRecipients,
               isIngredients,
             });
+            const chosenRec = chosen.recipient.toLowerCase();
+            activeLoadMap.set(chosenRec, (activeLoadMap.get(chosenRec) ?? 0) + 1);
             jobsToArm.push(dispatched.id);
             dispatchedInRound++;
           }

@@ -1,16 +1,34 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import express from "express";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-dispatch-policy-"));
 process.env.RELAY_DB_PATH = path.join(tmpDir, "test-relay.db");
+process.env.RELAY_SIGNING_SECRET = "dispatch-policy-test-secret";
 
 const { db } = await import("../src/db.js");
-const { getAgentLatestSpeedMap, sortByDispatchPolicy } = await import("../src/productionQuota.js");
-const { reserveMuseRoundRobinTx } = await import("../src/tools.js");
+const {
+  clearInFlightDispatchReservationsForTest,
+  DISPATCH_SOFT_CAP_TASKS_PER_AGENT,
+  getActiveProductionLoadMap,
+  getAgentLatestSpeedMap,
+  reserveInFlightDispatchSlots,
+  sortByDispatchPolicy,
+} = await import("../src/productionQuota.js");
+const {
+  configureCinemaManager,
+  cinemaManagerInfo,
+  runCinemaManager,
+  selectNextFreeAgent,
+  stopCinemaManagers,
+  waitForIdleCinemaManagersForTest,
+} = await import("../src/cinemaManager.js");
+const { mountTools, reserveMuseRoundRobinTx } = await import("../src/tools.js");
 
 test.after(() => {
   try {
@@ -321,4 +339,416 @@ test("reserveMuseRoundRobinTx enforces priority 1-2, prefers idle Muses, wraps o
   db.prepare("DELETE FROM relay_results WHERE owner_id = ?").run(ownerId);
   db.prepare("DELETE FROM relay_messages WHERE owner_id = ?").run(ownerId);
   db.prepare("DELETE FROM relay_tool_projects WHERE id = ?").run(projectId);
+});
+
+test("sortByDispatchPolicy applies soft cap (4) and lowest activeLoad strictly after P1-P2 and before P3", () => {
+  assert.equal(DISPATCH_SOFT_CAP_TASKS_PER_AGENT, 4);
+
+  // P1 beats soft cap + lowest load
+  const p1OverCap = sortByDispatchPolicy([
+    {
+      item: "low-quota-idle",
+      freeQuotaPercent: 50,
+      nonGmailEmail: true,
+      activeLoad: 0,
+      unusedInRound: true,
+      preferred: true,
+      additionalTokens: 99_000,
+      latestSpeedMs: 100,
+      latestQaScore: 100,
+      randomOrder: 0.01,
+    },
+    {
+      item: "high-quota-over-cap",
+      freeQuotaPercent: 80,
+      nonGmailEmail: false,
+      activeLoad: 6,
+      unusedInRound: false,
+      preferred: false,
+      additionalTokens: 0,
+      latestSpeedMs: 50_000,
+      latestQaScore: 1,
+      randomOrder: 0.99,
+    },
+  ]);
+  assert.equal(p1OverCap[0]?.item, "high-quota-over-cap");
+
+  // P2 beats soft cap + lowest load when P1 ties
+  const p2OverCap = sortByDispatchPolicy([
+    {
+      item: "gmail-idle",
+      freeQuotaPercent: 80,
+      nonGmailEmail: false,
+      activeLoad: 0,
+      unusedInRound: true,
+      preferred: true,
+      additionalTokens: 99_000,
+      latestSpeedMs: 100,
+      latestQaScore: 100,
+      randomOrder: 0.01,
+    },
+    {
+      item: "corp-over-cap",
+      freeQuotaPercent: 80,
+      nonGmailEmail: true,
+      activeLoad: 6,
+      unusedInRound: false,
+      preferred: false,
+      additionalTokens: 0,
+      latestSpeedMs: 50_000,
+      latestQaScore: 1,
+      randomOrder: 0.99,
+    },
+  ]);
+  assert.equal(p2OverCap[0]?.item, "corp-over-cap");
+
+  // Within same P1+P2 tier: under soft cap (< 4) beats at/over soft cap (>= 4) even if over-cap is unusedInRound & preferred
+  const softCapWins = sortByDispatchPolicy([
+    {
+      item: "over-cap-preferred",
+      freeQuotaPercent: 80,
+      nonGmailEmail: true,
+      activeLoad: 4,
+      unusedInRound: true,
+      preferred: true,
+      additionalTokens: 99_000,
+      latestSpeedMs: 100,
+      latestQaScore: 100,
+      randomOrder: 0.01,
+    },
+    {
+      item: "under-cap-used",
+      freeQuotaPercent: 80,
+      nonGmailEmail: true,
+      activeLoad: 2,
+      unusedInRound: false,
+      preferred: false,
+      additionalTokens: 0,
+      latestSpeedMs: 50_000,
+      latestQaScore: 1,
+      randomOrder: 0.99,
+    },
+  ]);
+  assert.equal(softCapWins[0]?.item, "under-cap-used");
+
+  // Within same P1+P2 tier & under soft cap: lower activeLoad beats higher activeLoad and beats P3 (additionalTokens)
+  const lowerLoadWins = sortByDispatchPolicy([
+    {
+      item: "load-2-rich-tokens",
+      freeQuotaPercent: 80,
+      nonGmailEmail: true,
+      activeLoad: 2,
+      unusedInRound: true,
+      additionalTokens: 50_000,
+      latestSpeedMs: 100,
+      latestQaScore: 100,
+      randomOrder: 0.01,
+    },
+    {
+      item: "load-1-fewer-tokens",
+      freeQuotaPercent: 80,
+      nonGmailEmail: true,
+      activeLoad: 1,
+      unusedInRound: true,
+      additionalTokens: 100,
+      latestSpeedMs: 50_000,
+      latestQaScore: 1,
+      randomOrder: 0.99,
+    },
+  ]);
+  assert.equal(lowerLoadWins[0]?.item, "load-1-fewer-tokens");
+});
+
+test("getActiveProductionLoadMap counts queued + running + unlinked jobs + in-flight reservations accurately", () => {
+  clearInFlightDispatchReservationsForTest();
+  const ownerId = `owner_${randomUUID()}`;
+  const projectId = `proj_${randomUUID()}`;
+  const now = new Date().toISOString();
+  const futureUnix = Math.floor(Date.now() / 1000) + 3600;
+
+  const agentA = randomUUID().toLowerCase();
+  const agentB = randomUUID().toLowerCase();
+  const agentC = randomUUID().toLowerCase();
+
+  db.prepare(
+    `INSERT INTO relay_tool_projects (id, owner_id, tool_id, name, openai_agent_id, muse_recipients_json, state_json, rr_cursors_json, created_at, updated_at)
+     VALUES (?, ?, 'cinemaflow', 'Load Count Test', 'agent_test', ?, '{}', '{"image":0,"video":0}', ?, ?)`,
+  ).run(projectId, ownerId, JSON.stringify([agentA, agentB, agentC]), now, now);
+
+  // 2 active production messages on agentA (1 pending, 1 processing) + 1 non-production command message (ignored) + 1 done message (ignored)
+  const insertMsg = db.prepare(
+    `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, created_at)
+     VALUES (?, ?, ?, ?, '{}', ?, 'sig', '2099-01-01T00:00:00.000Z', ?, ?, ?)`,
+  );
+  insertMsg.run(randomUUID(), ownerId, agentA, "video", randomUUID(), futureUnix, "pending", now);
+  insertMsg.run(randomUUID(), ownerId, agentA, "image", randomUUID(), futureUnix, "processing", now);
+  insertMsg.run(randomUUID(), ownerId, agentA, "command", randomUUID(), futureUnix, "pending", now);
+  insertMsg.run(randomUUID(), ownerId, agentA, "video", randomUUID(), futureUnix, "done", now);
+
+  // 1 unlinked manual detached job slot on agentB + 1 already-completed unlinked slot on agentC (in results_json -> excluded) + 1 linked slot on agentC (excluded)
+  db.prepare(
+    `INSERT INTO relay_tool_generation_jobs (
+       id, project_id, owner_id, scene_index, node_type, kind, status, expected_count,
+       jobs_meta_json, results_json, created_at, updated_at
+     ) VALUES (?, ?, ?, 0, 'video', 'video', 'running', 3, ?, ?, ?, ?)`,
+  ).run(
+    randomUUID(),
+    projectId,
+    ownerId,
+    JSON.stringify([
+      { index: 0, recipient: agentB, muse_name: "B" },
+      { index: 1, recipient: agentC, muse_name: "C" },
+      { index: 2, recipient: agentC, muse_name: "C", message_id: "already-linked" },
+    ]),
+    JSON.stringify([{ index: 1, recipient: agentC, muse_name: "C", file_paths: [], error: "agent_unavailable" }]),
+    now,
+    now,
+  );
+
+  // 1 in-flight reservation on agentB
+  const reservation = reserveInFlightDispatchSlots(ownerId, [agentB, agentA]);
+  try {
+    const loadMap = getActiveProductionLoadMap(ownerId);
+    assert.equal(loadMap.get(agentA), 3); // 2 relay_messages + 1 in-flight
+    assert.equal(loadMap.get(agentB), 2); // 1 unlinked job slot + 1 in-flight
+    assert.equal(loadMap.get(agentC) ?? 0, 0); // completed/linked slots ignored
+
+    // Verify reserveMuseRoundRobinTx picks lowest-load equal-tier agentC first
+    const capable = [
+      { recipient: agentA, name: "A", email_owner: "a@company.org", last_qa_score: 99 },
+      { recipient: agentB, name: "B", email_owner: "b@company.org", last_qa_score: 99 },
+      { recipient: agentC, name: "C", email_owner: "c@company.org", last_qa_score: 10 },
+    ] as Parameters<typeof reserveMuseRoundRobinTx>[3];
+    const picked = reserveMuseRoundRobinTx(projectId, ownerId, "video", capable, 1);
+    assert.equal(picked?.[0]?.recipient, agentC);
+
+    reservation.releaseRecipient(agentA);
+    assert.equal(getActiveProductionLoadMap(ownerId).get(agentA), 2);
+  } finally {
+    reservation.releaseAll();
+    clearInFlightDispatchReservationsForTest();
+    db.prepare("DELETE FROM relay_tool_generation_jobs WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_messages WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_tool_projects WHERE id = ?").run(projectId);
+  }
+});
+
+test("Manual /generate and Cinema Manager enforce Priority 1 (freeQuotaPercent) and Priority 2 (nonGmailEmail) even over soft cap / load", async () => {
+  clearInFlightDispatchReservationsForTest();
+  const ownerId = `owner_${randomUUID()}`;
+  const openAiId = randomUUID();
+  const projectId = randomUUID();
+  const now = new Date().toISOString();
+  const futureUnix = Math.floor(Date.now() / 1000) + 3600;
+
+  const highGmail = randomUUID().toLowerCase();
+  const midCorp = randomUUID().toLowerCase();
+  const lowCorp = randomUUID().toLowerCase();
+
+  db.prepare(
+    "INSERT INTO owner_users (id, email, password_hash, display_name) VALUES (?, ?, 'test', 'Owner')",
+  ).run(ownerId, `${ownerId}@test.local`);
+  db.prepare(
+    "INSERT INTO relay_agents_openai (id, owner_id, name, base_url, model, api_key) VALUES (?, ?, 'Director', 'https://example.test', 'test', 'test')",
+  ).run(openAiId, ownerId);
+
+  const insertMuse = db.prepare(
+    `INSERT INTO relay_muses (id, owner_id, recipient, name, email_owner, cap_chat, cap_image, cap_video, setup_done, last_claim_at)
+     VALUES (?, ?, ?, ?, ?, 1, 1, 1, 1, ?)`,
+  );
+  insertMuse.run(randomUUID(), ownerId, highGmail, "HighGmail", "high@gmail.com", now);
+  insertMuse.run(randomUUID(), ownerId, midCorp, "MidCorp", "mid@company.org", now);
+  insertMuse.run(randomUUID(), ownerId, lowCorp, "LowCorp", "low@company.org", now);
+
+  const seedUsage = (recipient: string, freePercent: number, additionalTokens = 0) => {
+    const msgId = randomUUID();
+    db.prepare(
+      `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, created_at)
+       VALUES (?, ?, ?, 'command', '{"command":"usage"}', ?, 'sig', '2099-01-01T00:00:00.000Z', ?, 'done', ?)`,
+    ).run(msgId, ownerId, recipient, randomUUID(), futureUnix, now);
+    db.prepare(
+      "INSERT INTO relay_results (id, message_id, owner_id, status, output, created_at) VALUES (?, ?, ?, 'done', ?, ?)",
+    ).run(
+      randomUUID(),
+      msgId,
+      ownerId,
+      JSON.stringify({ notes: { weekly_remaining_percent: freePercent, additional_tokens_remaining: additionalTokens } }),
+      now,
+    );
+  };
+
+  // Case 1: highGmail has 90% free + 4 active tasks (at soft cap), midCorp has 60% free + 0 active tasks
+  seedUsage(highGmail, 90, 0);
+  seedUsage(midCorp, 60, 50_000_000);
+  seedUsage(lowCorp, 40, 50_000_000);
+
+  for (let i = 0; i < 4; i++) {
+    db.prepare(
+      `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, created_at)
+       VALUES (?, ?, ?, 'image', '{}', ?, 'sig', '2099-01-01T00:00:00.000Z', ?, 'processing', ?)`,
+    ).run(randomUUID(), ownerId, highGmail, randomUUID(), futureUnix, now);
+  }
+
+  db.prepare(
+    `INSERT INTO relay_tool_projects (id, owner_id, tool_id, name, orchestrator, openai_agent_id, muse_recipients_json, state_json, created_at, updated_at)
+     VALUES (?, ?, 'cinemaflow', 'Manual Dispatch Test', 'cinema_manager', ?, ?, '{}', ?, ?)`,
+  ).run(projectId, ownerId, openAiId, JSON.stringify([lowCorp, midCorp, highGmail]), now, now);
+
+  const app = express();
+  mountTools(app);
+  const generateHandler = (app as any).router.stack.find(
+    (l: any) => l.route?.path === "/api/tools/projects/:id/generate" && l.route.methods.post,
+  ).route.stack.at(-1).handle;
+
+  const invokeGenerate = async (body: Record<string, unknown>) => {
+    let statusCode = 200;
+    const events: Array<{ event: string; data: any }> = [];
+    let settled = false;
+    const res: any = new EventEmitter();
+    res.writableEnded = false;
+    res.destroyed = false;
+    res.status = (n: number) => {
+      statusCode = n;
+      return res;
+    };
+    res.setHeader = () => {};
+    res.flushHeaders = () => {};
+    res.json = (payload: any) => {
+      res.writableEnded = true;
+      events.push({ event: "json", data: payload });
+    };
+    res.end = () => {
+      res.writableEnded = true;
+    };
+    await new Promise<void>((resolve, reject) => {
+      res.write = (chunk: string) => {
+        const m = /event:\s*(\S+)\ndata:\s*(.+)\n/.exec(chunk);
+        if (m) {
+          events.push({ event: m[1]!, data: JSON.parse(m[2]!) });
+          if (m[1] === "started" && !settled) {
+            settled = true;
+            res.emit("close");
+            resolve();
+          }
+        }
+        return true;
+      };
+      Promise.resolve(
+        generateHandler(
+          {
+            body: { ...body, stream: true },
+            params: { id: projectId },
+            query: {},
+            auth: { userId: ownerId, actorId: ownerId, role: "admin", displayName: "Owner" },
+          },
+          res,
+        ),
+      )
+        .then(() => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        })
+        .catch(reject);
+    });
+    return { statusCode, events };
+  };
+
+  try {
+    // Manual generate: P1 wins (highGmail 90% beats midCorp 60%, despite 4 active tasks and gmail!)
+    const manP1 = await invokeGenerate({ kind: "image", prompt: "P1 manual check", aspect_ratio: "9:16", count: 1 });
+    assert.equal(manP1.statusCode, 200, JSON.stringify(manP1.events));
+    const manP1Jobs = manP1.events.find((e) => e.event === "started")?.data?.jobs;
+    assert.equal(manP1Jobs?.[0]?.recipient, highGmail);
+
+    // Case 2: Equal quota (60% == 60%) between highGmail and midCorp; midCorp has 4 active tasks, highGmail has 0 -> P2 (non-gmail) wins!
+    db.prepare("DELETE FROM relay_messages WHERE owner_id = ? AND action = 'image'").run(ownerId);
+    seedUsage(highGmail, 60, 90_000_000);
+    for (let i = 0; i < 4; i++) {
+      db.prepare(
+        `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, created_at)
+         VALUES (?, ?, ?, 'image', '{}', ?, 'sig', '2099-01-01T00:00:00.000Z', ?, 'processing', ?)`,
+      ).run(randomUUID(), ownerId, midCorp, randomUUID(), futureUnix, now);
+    }
+    const manP2 = await invokeGenerate({ kind: "image", prompt: "P2 manual check", aspect_ratio: "9:16", count: 1 });
+    assert.equal(manP2.statusCode, 200, JSON.stringify(manP2.events));
+    const manP2Jobs = manP2.events.find((e) => e.event === "started")?.data?.jobs;
+    assert.equal(manP2Jobs?.[0]?.recipient, midCorp);
+
+    // Cinema Manager selectNextFreeAgent with activeLoadMap:
+    const muses = db.prepare("SELECT * FROM relay_muses WHERE owner_id = ?").all(ownerId) as any[];
+    const usageMap = new Map([
+      [highGmail, { freePercent: 85, additionalTokens: 0 }],
+      [midCorp, { freePercent: 60, additionalTokens: 50_000_000 }],
+      [lowCorp, { freePercent: 60, additionalTokens: 50_000_000 }],
+    ]);
+    // P1 beats over-cap load
+    const cmP1 = selectNextFreeAgent({
+      capable: muses,
+      kind: "image",
+      cursors: { image: 0 },
+      busyRecipients: new Set(),
+      activeLoadMap: new Map([[highGmail, 5], [midCorp, 0], [lowCorp, 0]]),
+      usageMetricsMap: usageMap,
+    });
+    assert.equal(cmP1?.recipient, highGmail);
+
+    // P2 beats over-cap load when P1 ties (highGmail=60 vs midCorp=60)
+    usageMap.set(highGmail, { freePercent: 60, additionalTokens: 90_000_000 });
+    const cmP2 = selectNextFreeAgent({
+      capable: muses,
+      kind: "image",
+      cursors: { image: 0 },
+      busyRecipients: new Set(),
+      activeLoadMap: new Map([[midCorp, 5], [highGmail, 0], [lowCorp, 0]]),
+      usageMetricsMap: usageMap,
+    });
+    assert.ok(cmP2?.recipient === midCorp || cmP2?.recipient === lowCorp);
+    assert.notEqual(cmP2?.recipient, highGmail);
+
+    // Cinema Manager runCinemaManager respects unlinked Desk queued slots on another project of the same owner
+    db.prepare("DELETE FROM relay_messages WHERE owner_id = ? AND action = 'image'").run(ownerId);
+    const cmProjId = randomUUID();
+    db.prepare(
+      `INSERT INTO relay_tool_projects (id, owner_id, tool_id, name, orchestrator, openai_agent_id, muse_recipients_json, state_json, created_at, updated_at)
+       VALUES (?, ?, 'cinemaflow', 'CM Cross Check', 'cinema_manager', ?, ?, ?, ?, ?)`,
+    ).run(
+      cmProjId,
+      ownerId,
+      openAiId,
+      JSON.stringify([highGmail, midCorp]),
+      JSON.stringify({ storyboard: { topic: "Cross" }, scenes: [{ plan: { startPrompt: "S1", endPrompt: "E1", videoPrompt: "V1", durationSeconds: 8 }, startFrame: { prompt: "S1" }, endFrame: { prompt: "E1" }, video: {} }] }),
+      now,
+      now,
+    );
+    // Desk queues an unlinked job on midCorp -> Cinema Manager must see midCorp as busy and avoid double-booking midCorp!
+    db.prepare(
+      `INSERT INTO relay_tool_generation_jobs (id, project_id, owner_id, scene_index, node_type, kind, status, expected_count, jobs_meta_json, results_json, desk_launch_json, created_at, updated_at)
+       VALUES (?, ?, ?, 0, 'image', 'image', 'queued', 1, ?, '[]', '{}', ?, ?)`,
+    ).run(randomUUID(), projectId, ownerId, JSON.stringify([{ index: 0, recipient: midCorp, muse_name: "MidCorp" }]), now, now);
+
+    configureCinemaManager(cmProjId, ownerId, true);
+    db.prepare("UPDATE relay_cinema_managers SET status = 'running' WHERE project_id = ?").run(cmProjId);
+    await runCinemaManager(cinemaManagerInfo(cmProjId)!);
+    await waitForIdleCinemaManagersForTest(cmProjId);
+    const cmProg = JSON.parse(cinemaManagerInfo(cmProjId)!.progress_json);
+    const cmJobs = Object.values(cmProg.jobs) as Array<{ recipient: string }>;
+    assert.ok(cmJobs.length >= 1);
+    assert.ok(cmJobs.every((j) => j.recipient !== midCorp), "Cinema Manager must skip agent with queued Desk slot");
+  } finally {
+    stopCinemaManagers();
+    clearInFlightDispatchReservationsForTest();
+    db.prepare("DELETE FROM relay_cinema_jobs WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_cinema_managers WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_conversations WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_projects WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_tool_generation_jobs WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_results WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_messages WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_tool_projects WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_muses WHERE owner_id = ?").run(ownerId);
+    db.prepare("DELETE FROM relay_agents_openai WHERE id = ?").run(openAiId);
+    db.prepare("DELETE FROM owner_users WHERE id = ?").run(ownerId);
+  }
 });

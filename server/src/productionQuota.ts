@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { db } from "./db.js";
 import { insertMuseJobSync, pollMuseResult, type MuseRow } from "./gateway.js";
 
 type Obj = Record<string, any>;
 
 export const PRODUCTION_QUOTA_MAX_AGE_MS = 5 * 60_000;
+export const DISPATCH_SOFT_CAP_TASKS_PER_AGENT = 4;
 export interface AgentUsageMetrics {
   freePercent: number | null;
   additionalTokens: number | null;
@@ -198,6 +200,7 @@ export interface DispatchPolicyCandidate<T> {
   nonGmailEmail: boolean;
   preferred?: boolean;
   unusedInRound?: boolean;
+  activeLoad?: number;
   idle?: boolean;
   rejections?: number;
   rrOffset?: number;
@@ -205,6 +208,13 @@ export interface DispatchPolicyCandidate<T> {
   latestSpeedMs: number;
   latestQaScore: number;
   randomOrder: number;
+}
+
+function candidateActiveLoad<T>(candidate: DispatchPolicyCandidate<T>): number {
+  if (typeof candidate.activeLoad === "number" && Number.isFinite(candidate.activeLoad)) {
+    return Math.max(0, candidate.activeLoad);
+  }
+  return candidate.idle === false ? 1 : 0;
 }
 
 export function sortByDispatchPolicy<T>(
@@ -216,9 +226,14 @@ export function sortByDispatchPolicy<T>(
     // 2. Prefer agent whose email does not end with gmail.com.
     if (a.nonGmailEmail !== b.nonGmailEmail) return a.nonGmailEmail ? -1 : 1;
     // Secondary scheduling mechanisms (only after priorities 1-2, before priority 3).
-    if ((a.preferred ?? false) !== (b.preferred ?? false)) return a.preferred ? -1 : 1;
+    const aLoad = candidateActiveLoad(a);
+    const bLoad = candidateActiveLoad(b);
+    const aOverSoftCap = aLoad >= DISPATCH_SOFT_CAP_TASKS_PER_AGENT;
+    const bOverSoftCap = bLoad >= DISPATCH_SOFT_CAP_TASKS_PER_AGENT;
+    if (aOverSoftCap !== bOverSoftCap) return aOverSoftCap ? 1 : -1;
     if ((a.unusedInRound ?? false) !== (b.unusedInRound ?? false)) return a.unusedInRound ? -1 : 1;
-    if ((a.idle ?? true) !== (b.idle ?? true)) return (a.idle ?? true) ? -1 : 1;
+    if ((a.preferred ?? false) !== (b.preferred ?? false)) return a.preferred ? -1 : 1;
+    if (aLoad !== bLoad) return aLoad - bLoad;
     if ((a.rejections ?? 0) !== (b.rejections ?? 0)) return (a.rejections ?? 0) - (b.rejections ?? 0);
     if ((a.rrOffset ?? 0) !== (b.rrOffset ?? 0)) return (a.rrOffset ?? 0) - (b.rrOffset ?? 0);
     // 3. Prefer agent with more additional quota.
@@ -231,6 +246,110 @@ export function sortByDispatchPolicy<T>(
     if (a.randomOrder !== b.randomOrder) return a.randomOrder < b.randomOrder ? -1 : 1;
     return 0;
   });
+}
+
+const selectActiveRelayMessageLoadStmt = db.prepare(`
+  SELECT LOWER(recipient) AS recipient, COUNT(*) AS active_count
+  FROM relay_messages
+  WHERE owner_id = ?
+    AND action IN ('image', 'video')
+    AND (status = 'processing' OR (status = 'pending' AND expires_at_unix > ?))
+  GROUP BY LOWER(recipient)
+`);
+
+const selectUnlinkedGenerationJobLoadStmt = db.prepare(`
+  SELECT LOWER(json_extract(slot.value, '$.recipient')) AS recipient, COUNT(*) AS active_count
+  FROM relay_tool_generation_jobs j, json_each(j.jobs_meta_json) slot
+  WHERE j.owner_id = ?
+    AND j.status IN ('queued', 'running')
+    AND json_extract(slot.value, '$.message_id') IS NULL
+    AND json_extract(slot.value, '$.image_job_id') IS NULL
+    AND json_type(slot.value, '$.recipient') = 'text'
+    AND NOT EXISTS (
+      SELECT 1 FROM json_each(j.results_json) res
+      WHERE json_extract(res.value, '$.index') = json_extract(slot.value, '$.index')
+    )
+  GROUP BY LOWER(json_extract(slot.value, '$.recipient'))
+`);
+
+const inFlightDispatchReservations = new Map<string, { ownerId: string; counts: Map<string, number> }>();
+
+export interface InFlightDispatchReservation {
+  releaseRecipient: (recipient: string) => void;
+  releaseAll: () => void;
+}
+
+/** Tracks in-flight dispatch selections before DB persistence to prevent concurrent double-picks. */
+export function reserveInFlightDispatchSlots(
+  ownerId: string,
+  recipients: string[],
+): InFlightDispatchReservation {
+  const id = randomUUID();
+  const counts = new Map<string, number>();
+  for (const r of recipients) {
+    const rec = r.trim().toLowerCase();
+    if (!rec) continue;
+    counts.set(rec, (counts.get(rec) ?? 0) + 1);
+  }
+  if (counts.size > 0) {
+    inFlightDispatchReservations.set(id, { ownerId, counts });
+  }
+  return {
+    releaseRecipient: (recipient: string) => {
+      const entry = inFlightDispatchReservations.get(id);
+      if (!entry) return;
+      const rec = recipient.trim().toLowerCase();
+      const next = (entry.counts.get(rec) ?? 0) - 1;
+      if (next > 0) {
+        entry.counts.set(rec, next);
+      } else {
+        entry.counts.delete(rec);
+      }
+      if (entry.counts.size === 0) {
+        inFlightDispatchReservations.delete(id);
+      }
+    },
+    releaseAll: () => {
+      inFlightDispatchReservations.delete(id);
+    },
+  };
+}
+
+/** Returns per-agent queued + running + in-flight production task counts for an owner. */
+export function getActiveProductionLoadMap(
+  ownerId: string,
+  nowUnix = Math.floor(Date.now() / 1000),
+): Map<string, number> {
+  const loadMap = new Map<string, number>();
+  const addCount = (recipient: string | null | undefined, count: number) => {
+    const rec = typeof recipient === "string" ? recipient.trim().toLowerCase() : "";
+    if (!rec || count <= 0) return;
+    loadMap.set(rec, (loadMap.get(rec) ?? 0) + count);
+  };
+
+  const msgRows = selectActiveRelayMessageLoadStmt.all(ownerId, nowUnix) as Array<{
+    recipient: string;
+    active_count: number;
+  }>;
+  for (const row of msgRows) addCount(row.recipient, row.active_count);
+
+  const jobRows = selectUnlinkedGenerationJobLoadStmt.all(ownerId) as Array<{
+    recipient: string;
+    active_count: number;
+  }>;
+  for (const row of jobRows) addCount(row.recipient, row.active_count);
+
+  for (const reservation of inFlightDispatchReservations.values()) {
+    if (reservation.ownerId !== ownerId) continue;
+    for (const [rec, count] of reservation.counts) {
+      addCount(rec, count);
+    }
+  }
+  return loadMap;
+}
+
+export function clearInFlightDispatchReservationsForTest(): void {
+  inFlightDispatchReservations.clear();
 }
 
 
