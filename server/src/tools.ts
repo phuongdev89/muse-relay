@@ -186,12 +186,33 @@ export interface GenerationTarget {
   node_type: GenerationNodeType;
 }
 
+export type DeskSubTaskStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "timeout"
+  | "reassigned";
+
+export interface DeskSubTaskDto {
+  index: number;
+  taskId: string;
+  agentId: string | null;
+  agentName: string | null;
+  status: DeskSubTaskStatus;
+  updatedAt: string;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
+
 export interface GenerationJobMeta {
   index: number;
   recipient: string;
   muse_name: string;
   message_id?: string;
   image_job_id?: string;
+  reassigned?: boolean;
+  updated_at?: string;
 }
 
 export interface GenerateJobResult {
@@ -200,6 +221,7 @@ export interface GenerateJobResult {
   muse_name: string;
   file_paths: string[];
   error: string | null;
+  updated_at?: string;
 }
 
 export interface ToolGenerationJob {
@@ -218,7 +240,7 @@ export interface ToolGenerationJob {
   updated_at: string;
 }
 
-interface ToolGenerationJobDbRow {
+export interface ToolGenerationJobDbRow {
   id: string;
   project_id: string;
   owner_id: string;
@@ -362,12 +384,17 @@ function parseResultsJson(raw: string): GenerateJobResult[] {
         ? item.file_paths.filter((p): p is string => typeof p === "string")
         : [];
       const error = typeof item.error === "string" ? item.error : null;
+      const updatedAt =
+        typeof item.updated_at === "string" && item.updated_at.trim()
+          ? item.updated_at.trim()
+          : undefined;
       results.push({
         index,
         recipient,
         muse_name: museName,
         file_paths: paths,
         error,
+        ...(updatedAt ? { updated_at: updatedAt } : {}),
       });
     }
     return results;
@@ -391,6 +418,11 @@ function parseJobsMetaJson(raw: string): GenerationJobMeta[] {
         typeof item.image_job_id === "string" && item.image_job_id.trim()
           ? item.image_job_id.trim()
           : undefined;
+      const reassigned = item.reassigned === true ? true : undefined;
+      const updatedAt =
+        typeof item.updated_at === "string" && item.updated_at.trim()
+          ? item.updated_at.trim()
+          : undefined;
       metas.push({
         index:
           typeof item.index === "number" && Number.isInteger(item.index) && item.index >= 0
@@ -400,6 +432,8 @@ function parseJobsMetaJson(raw: string): GenerationJobMeta[] {
         muse_name: typeof item.muse_name === "string" ? item.muse_name : "",
         ...(messageId ? { message_id: messageId } : {}),
         ...(imageJobId ? { image_job_id: imageJobId } : {}),
+        ...(reassigned ? { reassigned: true } : {}),
+        ...(updatedAt ? { updated_at: updatedAt } : {}),
       });
     }
     return metas;
@@ -872,6 +906,7 @@ const attachGenerationJobRefTx = db.transaction(
     ) as ToolGenerationJobDbRow | undefined;
     if (!row) return;
     const metas = parseJobsMetaJson(row.jobs_meta_json);
+    const now = new Date().toISOString();
     let updated = false;
     const nextMetas = metas.map((meta) => {
       if (meta.index !== opts.jobIndex) return meta;
@@ -880,12 +915,13 @@ const attachGenerationJobRefTx = db.transaction(
         ...meta,
         ...(opts.messageId ? { message_id: opts.messageId } : {}),
         ...(opts.imageJobId ? { image_job_id: opts.imageJobId } : {}),
+        updated_at: now,
       };
     });
     if (!updated) return;
     updateGenJobMetaStmt.run(
       JSON.stringify(nextMetas),
-      new Date().toISOString(),
+      now,
       opts.detachedJobId,
       opts.projectId,
       opts.ownerId,
@@ -999,7 +1035,11 @@ const mergeGenerationResultTx = db.transaction(
 
     const now = new Date().toISOString();
     const existingResults = parseResultsJson(jobRow.results_json);
-    const updatedResults = upsertGenerateResult(existingResults, result);
+    const stampedResult: GenerateJobResult = {
+      ...result,
+      updated_at: result.updated_at ?? now,
+    };
+    const updatedResults = upsertGenerateResult(existingResults, stampedResult);
     updateGenJobResultsStmt.run(
       JSON.stringify(updatedResults),
       now,
@@ -1137,17 +1177,26 @@ const finalizeGenerationJobTx = db.transaction(
     }
 
     const now = new Date().toISOString();
-    const hasAnyOutput = results.some((r) =>
+    const existingUpdatedAtByIndex = new Map(
+      parseResultsJson(jobRow.results_json)
+        .filter((r) => Boolean(r.updated_at))
+        .map((r) => [r.index, r.updated_at!]),
+    );
+    const stampedResults: GenerateJobResult[] = results.map((r) => ({
+      ...r,
+      updated_at: r.updated_at ?? existingUpdatedAtByIndex.get(r.index) ?? now,
+    }));
+    const hasAnyOutput = stampedResults.some((r) =>
       r.file_paths.some((p) => typeof p === "string" && p.trim().length > 0),
     );
     const firstError =
-      results.find((r) => typeof r.error === "string" && r.error.trim().length > 0)
+      stampedResults.find((r) => typeof r.error === "string" && r.error.trim().length > 0)
         ?.error ?? "muse_generation_failed";
     const finalStatus: GenerationJobStatus = hasAnyOutput ? "done" : "failed";
 
     finalizeGenJobRowStmt.run(
       finalStatus,
-      JSON.stringify(results),
+      JSON.stringify(stampedResults),
       finalStatus === "done" ? null : firstError,
       now,
       jobId,
@@ -4726,14 +4775,15 @@ const releaseDeskJobSlotForRetryTx = db.transaction(
     if (targetSlot?.message_id) {
       expireTimedOutRelayMessageTx.immediate(targetSlot.message_id, ownerId, "slot_reassigned");
     }
+    const now = new Date().toISOString();
     const updatedMeta = meta.map((item) =>
       item.index === slotIndex
-        ? { index: item.index, recipient: "", muse_name: "" }
+        ? { index: item.index, recipient: "", muse_name: "", reassigned: true, updated_at: now }
         : item,
     );
     db.prepare(
       "UPDATE relay_tool_generation_jobs SET jobs_meta_json = ?, updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
-    ).run(JSON.stringify(updatedMeta), new Date().toISOString(), jobId, projectId, ownerId);
+    ).run(JSON.stringify(updatedMeta), now, jobId, projectId, ownerId);
     return true;
   },
 );
@@ -4806,14 +4856,21 @@ const reserveSingleDeskSlotTx = db.transaction(
       };
     }
 
+    const now = new Date().toISOString();
     const updatedMeta = meta.map((item) =>
       item.index === opts.slotIndex
-        ? { index: item.index, recipient: muse.recipient, muse_name: muse.name }
+        ? {
+            index: item.index,
+            recipient: muse.recipient,
+            muse_name: muse.name,
+            ...(item.reassigned ? { reassigned: true } : {}),
+            updated_at: now,
+          }
         : item,
     );
     db.prepare(
       "UPDATE relay_tool_generation_jobs SET jobs_meta_json = ?, updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
-    ).run(JSON.stringify(updatedMeta), new Date().toISOString(), opts.jobId, opts.projectId, opts.ownerId);
+    ).run(JSON.stringify(updatedMeta), now, opts.jobId, opts.projectId, opts.ownerId);
     return { status: "reserved", muse };
   },
 );
@@ -5101,10 +5158,12 @@ export async function handleProjectGenerate(
   try {
     refreshGenerationQuota(auth.userId, assignedMuses);
 
+    const startedAt = new Date().toISOString();
     const jobsMeta: GenerationJobMeta[] = assignedMuses.map((m, idx) => ({
       index: idx,
       recipient: m.recipient,
       muse_name: m.name,
+      updated_at: startedAt,
     }));
 
     if (target) {
@@ -5826,9 +5885,223 @@ export function classifyDeskJobError(rawError: string | null | undefined): Class
   };
 }
 
+const selectRelayMessageForSubTaskStmt = db.prepare(
+  "SELECT id, status, claimed_at, completed_at, created_at FROM relay_messages WHERE id = ? AND owner_id = ?",
+);
+
+const selectRelayImageJobForSubTaskStmt = db.prepare(
+  "SELECT id, status, updated_at, started_at, completed_at, created_at FROM relay_image_jobs WHERE id = ? AND owner_id = ?",
+);
+
+/** Counts active (non-terminal, non-queued) sub-tasks keyed by worker name. */
+export function buildAgentDistribution(
+  subTasks: ReadonlyArray<Pick<DeskSubTaskDto, "status" | "agentName" | "agentId">>,
+): Record<string, number> {
+  const distribution: Record<string, number> = {};
+  for (const task of subTasks) {
+    if (task.status !== "running" && task.status !== "reassigned") continue;
+    const workerLabel = task.agentName?.trim() || task.agentId?.trim();
+    if (!workerLabel) continue;
+    distribution[workerLabel] = (distribution[workerLabel] ?? 0) + 1;
+  }
+  return distribution;
+}
+
+/** Builds per-slot sub-task status DTOs ordered by index (0..n-1) for a Desk generation job. */
+export function buildDeskSubTasks(row: ToolGenerationJobDbRow): DeskSubTaskDto[] {
+  const metas = parseJobsMetaJson(row.jobs_meta_json);
+  const results = parseResultsJson(row.results_json);
+  const metaByIndex = new Map<number, GenerationJobMeta>();
+  for (const meta of metas) {
+    metaByIndex.set(meta.index, meta);
+  }
+  const resultByIndex = new Map<number, GenerateJobResult>();
+  for (const result of results) {
+    resultByIndex.set(result.index, result);
+  }
+
+  const maxMetaIndex = metas.reduce((max, item) => Math.max(max, item.index), -1);
+  const maxResultIndex = results.reduce((max, item) => Math.max(max, item.index), -1);
+  const slotCount = Math.max(
+    row.expected_count,
+    metas.length,
+    results.length,
+    maxMetaIndex + 1,
+    maxResultIndex + 1,
+    0,
+  );
+
+  const isTerminalParent =
+    row.status === "done" || row.status === "failed" || row.status === "cancelled";
+
+  const subTasks: DeskSubTaskDto[] = [];
+  for (let index = 0; index < slotCount; index++) {
+    const meta = metaByIndex.get(index);
+    const result = resultByIndex.get(index);
+    const taskId = `${row.id}:${index}`;
+
+    const message = meta?.message_id
+      ? (selectRelayMessageForSubTaskStmt.get(meta.message_id, row.owner_id) as
+          | {
+              id: string;
+              status: string;
+              claimed_at: string | null;
+              completed_at: string | null;
+              created_at: string;
+            }
+          | undefined)
+      : undefined;
+    const imageJob = meta?.image_job_id
+      ? (selectRelayImageJobForSubTaskStmt.get(meta.image_job_id, row.owner_id) as
+          | {
+              id: string;
+              status: string;
+              updated_at: string;
+              started_at: string | null;
+              completed_at: string | null;
+              created_at: string;
+            }
+          | undefined)
+      : undefined;
+
+    if (result) {
+      const rawAgentId = (result.recipient || meta?.recipient || "").trim();
+      const rawAgentName = (result.muse_name || meta?.muse_name || rawAgentId).trim();
+      const agentId = rawAgentId || null;
+      const agentName = agentId ? rawAgentName || agentId : null;
+      const updatedAt =
+        result.updated_at ||
+        message?.completed_at ||
+        imageJob?.completed_at ||
+        imageJob?.updated_at ||
+        meta?.updated_at ||
+        row.updated_at;
+
+      const hasValidOutput = result.file_paths.some(
+        (p) => typeof p === "string" && p.trim().length > 0,
+      );
+      if (hasValidOutput) {
+        subTasks.push({
+          index,
+          taskId,
+          agentId,
+          agentName,
+          status: "succeeded",
+          updatedAt,
+          errorCode: null,
+          errorMessage: null,
+        });
+        continue;
+      }
+
+      if (result.error === "job_cancelled" || (result.error === null && row.status === "cancelled")) {
+        subTasks.push({
+          index,
+          taskId,
+          agentId,
+          agentName,
+          status: "failed",
+          updatedAt,
+          errorCode: "job_cancelled",
+          errorMessage: "Job was cancelled.",
+        });
+        continue;
+      }
+
+      const classified = classifyDeskJobError(result.error ?? row.error ?? "muse_generation_failed");
+      subTasks.push({
+        index,
+        taskId,
+        agentId,
+        agentName,
+        status: classified.code === "worker_timeout" ? "timeout" : "failed",
+        updatedAt,
+        errorCode: classified.code,
+        errorMessage: classified.message,
+      });
+      continue;
+    }
+
+    const rawRecipient = (meta?.recipient || "").trim();
+    const rawMuseName = (meta?.muse_name || "").trim();
+    const assignedAgentId = rawRecipient || null;
+    const assignedAgentName = assignedAgentId ? rawMuseName || assignedAgentId : null;
+    const activeUpdatedAt =
+      message?.completed_at ||
+      imageJob?.completed_at ||
+      imageJob?.updated_at ||
+      message?.claimed_at ||
+      meta?.updated_at ||
+      message?.created_at ||
+      imageJob?.created_at ||
+      row.updated_at;
+
+    if (isTerminalParent) {
+      if (row.status === "cancelled") {
+        subTasks.push({
+          index,
+          taskId,
+          agentId: assignedAgentId,
+          agentName: assignedAgentName,
+          status: "failed",
+          updatedAt: activeUpdatedAt,
+          errorCode: "job_cancelled",
+          errorMessage: "Job was cancelled.",
+        });
+      } else {
+        const classified = classifyDeskJobError(row.error ?? "generation_worker_failed");
+        subTasks.push({
+          index,
+          taskId,
+          agentId: assignedAgentId,
+          agentName: assignedAgentName,
+          status: classified.code === "worker_timeout" ? "timeout" : "failed",
+          updatedAt: activeUpdatedAt,
+          errorCode: classified.code,
+          errorMessage: classified.message,
+        });
+      }
+      continue;
+    }
+
+    if (!assignedAgentId) {
+      subTasks.push({
+        index,
+        taskId,
+        agentId: null,
+        agentName: null,
+        status: meta?.reassigned ? "reassigned" : "queued",
+        updatedAt: activeUpdatedAt,
+        errorCode: null,
+        errorMessage: null,
+      });
+      continue;
+    }
+
+    const isWorking =
+      message?.status === "processing" ||
+      imageJob?.status === "running" ||
+      imageJob?.status === "persisting";
+    subTasks.push({
+      index,
+      taskId,
+      agentId: assignedAgentId,
+      agentName: assignedAgentName,
+      status: meta?.reassigned && !isWorking ? "reassigned" : "running",
+      updatedAt: activeUpdatedAt,
+      errorCode: null,
+      errorMessage: null,
+    });
+  }
+
+  return subTasks;
+}
+
 function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unknown>) {
   const agents = parseJobsMetaJson(row.jobs_meta_json);
   const results = parseResultsJson(row.results_json);
+  const subTasks = buildDeskSubTasks(row);
+  const agentDistribution = buildAgentDistribution(subTasks);
   const representative = row.status === "failed"
     ? results.find((result) => result.error === row.error)
     : results.find((result) => result.file_paths.length > 0);
@@ -5879,6 +6152,8 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
         ? { code: classified.code, message: classified.message, retryable }
         : null,
     cancellation_requested: Boolean(row.cancel_requested_at),
+    subTasks,
+    agentDistribution,
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -6090,14 +6365,16 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   };
 
   db.transaction(() => {
+    const enqueueNow = new Date().toISOString();
     const placeholderMeta: GenerationJobMeta[] = Array.from({ length: count }, (_, index) => ({
       index,
       recipient: "",
       muse_name: "",
+      updated_at: enqueueNow,
     }));
     startDetachedGenerationJobTx.immediate({
       projectId, ownerId, jobId, sceneId, target, kind,
-      expectedCount: count, jobsMeta: placeholderMeta, queued: true, now: new Date().toISOString(),
+      expectedCount: count, jobsMeta: placeholderMeta, queued: true, now: enqueueNow,
     });
     db.prepare("UPDATE relay_tool_generation_jobs SET desk_launch_json = ? WHERE id = ?")
       .run(JSON.stringify(spec), jobId);

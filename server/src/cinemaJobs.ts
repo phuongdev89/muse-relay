@@ -1,7 +1,13 @@
 import { db } from "./db.js";
 import { registerDeskOutputAsset } from "./deskAssetStore.js";
 import type { ActiveJob, ManagerProgress } from "./cinemaManager.js";
-import { classifyDeskJobError, sanitizeDiagnosticMessage } from "./tools.js";
+import {
+  buildAgentDistribution,
+  classifyDeskJobError,
+  sanitizeDiagnosticMessage,
+  type DeskSubTaskDto,
+  type DeskSubTaskStatus,
+} from "./tools.js";
 
 type Obj = Record<string, any>;
 
@@ -100,7 +106,7 @@ export function listCinemaJobDtos(projectId: string, ownerId: string, state: Obj
   return records.filter((record) => record.scene_id !== null).map((record) => {
     const job = JSON.parse(record.metadata_json) as ActiveJob;
     const candidate = candidates.get(job.id);
-    const message = db.prepare(`SELECT m.status, m.created_at, m.completed_at, r.status AS result_status, r.error
+    const message = db.prepare(`SELECT m.status, m.created_at, m.claimed_at, m.completed_at, r.status AS result_status, r.error
       FROM relay_messages m LEFT JOIN relay_results r ON r.message_id = m.id AND r.owner_id = m.owner_id
       WHERE m.id = ? AND m.owner_id = ?`).get(job.id, ownerId) as Obj | undefined;
     const image = job.imageModel ? db.prepare("SELECT status, error_code, updated_at FROM relay_image_jobs WHERE id = ? AND owner_id = ?")
@@ -122,6 +128,55 @@ export function listCinemaJobDtos(projectId: string, ownerId: string, state: Obj
           retryable: false,
         }
       : classifyDeskJobError(String(message?.error ?? image?.error_code ?? ""));
+    const recipientId = typeof job.recipient === "string" && job.recipient.trim() ? job.recipient.trim() : null;
+    const recipientName = recipientId
+      ? (typeof job.museName === "string" && job.museName.trim() ? job.museName.trim() : recipientId)
+      : null;
+    const subTaskStatus: DeskSubTaskStatus = selected
+      ? "succeeded"
+      : rejected || failed
+        ? error?.code === "worker_timeout"
+          ? "timeout"
+          : "failed"
+        : superseded || sourceStatus === "cancelled"
+          ? "failed"
+          : recipientId
+            ? "running"
+            : "queued";
+    const subTaskUpdatedAt =
+      message?.completed_at ??
+      message?.claimed_at ??
+      image?.updated_at ??
+      message?.created_at ??
+      manager.updated_at ??
+      (record.created_at as string);
+    const subTasks: DeskSubTaskDto[] = [
+      {
+        index: 0,
+        taskId: `${job.id}:0`,
+        agentId: subTaskStatus === "queued" ? null : recipientId,
+        agentName: subTaskStatus === "queued" ? null : recipientName,
+        status: subTaskStatus,
+        updatedAt: subTaskUpdatedAt,
+        errorCode:
+          subTaskStatus === "failed" || subTaskStatus === "timeout"
+            ? rejected || failed
+              ? error?.code ?? "generation_failed"
+              : sourceStatus === "cancelled"
+                ? "job_cancelled"
+                : "superseded"
+            : null,
+        errorMessage:
+          subTaskStatus === "failed" || subTaskStatus === "timeout"
+            ? rejected || failed
+              ? error?.message ?? "Upstream failed without providing a diagnostic detail."
+              : sourceStatus === "cancelled"
+                ? "Job was cancelled."
+                : "Superseded by selected candidate."
+            : null,
+      },
+    ];
+    const agentDistribution = buildAgentDistribution(subTasks);
     return {
       id: job.id,
       project_id: projectId,
@@ -141,6 +196,8 @@ export function listCinemaJobDtos(projectId: string, ownerId: string, state: Obj
       error_code: error?.code ?? null,
       error_message: error?.message ?? null,
       retryable: error?.retryable ?? false,
+      subTasks,
+      agentDistribution,
       created_at: record.created_at as string,
       updated_at: message?.completed_at ?? image?.updated_at ?? manager.updated_at,
     };

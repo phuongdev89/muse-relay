@@ -999,6 +999,48 @@ components:
           format: uuid
       required:
       - job_id
+    SubTaskStatus:
+      type: string
+      enum:
+      - queued
+      - running
+      - succeeded
+      - failed
+      - timeout
+      - reassigned
+    SubTask:
+      type: object
+      properties:
+        index:
+          type: integer
+          minimum: 0
+        taskId:
+          type: string
+          description: Stable sub-task identifier (`{jobId}:{index}`).
+        agentId:
+          type: [string, 'null']
+          description: Assigned worker ID, or null while queued or unassigned.
+        agentName:
+          type: [string, 'null']
+          description: Assigned worker display name, or null while queued or unassigned.
+        status:
+          $ref: '#/components/schemas/SubTaskStatus'
+        updatedAt:
+          type: string
+          format: date-time
+        errorCode:
+          type: [string, 'null']
+        errorMessage:
+          type: [string, 'null']
+      required:
+      - index
+      - taskId
+      - agentId
+      - agentName
+      - status
+      - updatedAt
+      - errorCode
+      - errorMessage
     Job:
       type: object
       properties:
@@ -1045,6 +1087,17 @@ components:
           - type: 'null'
         cancellation_requested:
           type: boolean
+        subTasks:
+          type: array
+          description: Per-slot worker progress and status ordered by index (0..n-1).
+          items:
+            $ref: '#/components/schemas/SubTask'
+        agentDistribution:
+          type: object
+          description: Active non-terminal sub-task count keyed by worker name.
+          additionalProperties:
+            type: integer
+            minimum: 0
         result_asset_ids:
           type: array
           items:

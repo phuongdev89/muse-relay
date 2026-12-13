@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased] - 2026-12-13 (`feat/worker-progress-status`)
+
+### Added
+- **Desk Job Status per-task worker progress & distribution (`server/src/tools.ts`, `server/src/cinemaJobs.ts`, `docs/desk-gateway.v1.openapi.yaml`):**
+  - Added `subTasks` (`index`, stable `taskId`, `agentId`, `agentName`, `status`, `updatedAt`, `errorCode`, `errorMessage`) and `agentDistribution` (active non-terminal task count keyed by worker name) to `GET /api/desk/v1/projects/:id/jobs`, `GET /api/desk/v1/projects/:id/jobs/:jobId`, and `POST /api/desk/v1/projects/:id/jobs/:jobId/cancel` for both Desk and Cinema Manager jobs.
+  - Preserved `agentId: null` / `agentName: null` when `queued`, tracked `reassigned` transitions across failover in `jobs_meta_json` and `updated_at` in `jobs_meta_json`/`results_json`, mapped `worker_timeout` to `timeout`, and documented `SubTaskStatus` / `SubTask` in `docs/desk-gateway.v1.openapi.yaml`.
+  - Kept dispatch priority ordering (`freeQuotaPercent` -> `nonGmailEmail` -> ...) and SQLite schema unchanged.
+- **Tests (`server/tests/desk-worker-progress.test.mts`):**
+  - Added tests covering 6-slot jobs (`queued`, `running`, `agentDistribution`, `reassigned` failover with stable `taskId`/`index`, `succeeded`, `failed`, `timeout`, cancellation), `owner_id` query scoping, cross-project/owner access boundaries, and Cinema Manager DTO parity.
+- **Deployment notes:** Server and OpenAPI change only (`server/`, `docs/desk-gateway.v1.openapi.yaml`); no database schema migration or production DB modification required.
+
 ## [Unreleased] - Desk Gateway
 
 ### Fixed
