@@ -6,6 +6,8 @@
 - Desk project reads expose the saved Studio production settings. Jobs inherit the configured candidate count and expose candidate assets and failure diagnostics.
 - Desk reserves workers across independent scene jobs while preserving free quota and email priorities. Successful video retries replace the active clip and agent unless the caller requests `keep_existing` or candidate review.
 - Gateway startup migrates legacy single-output Desk retries where the preceding job's clip is still active.
+- Dispatch policy now tracks per-agent queued, running, unlinked job slots, and in-flight allocations (`getActiveProductionLoadMap` / `reserveInFlightDispatchSlots`), enforces a 4-task/agent soft cap and candidate spread across concurrent scenes strictly after Priority 1 (`freeQuotaPercent`) and Priority 2 (`nonGmailEmail`) across Desk, Manual, and Cinema Manager paths.
+- Deployment notes: Server-only change (`server/`); no database schema or migration changes required.
 
 ## [Unreleased] - 2026-12-13 (`feat/canvas-video-ports`)
 

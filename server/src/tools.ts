@@ -1,13 +1,16 @@
 import {
   checkProductionQuotas,
+  getActiveProductionLoadMap,
   getAgentLatestSpeedMap,
   getAgentUsageMetricsMap,
   isNonGmailEmail,
   isWorkerInCooldown,
   recordWorkerInfraFailure,
   recordWorkerSuccess,
+  reserveInFlightDispatchSlots,
   selectNonExhaustedAgents,
   sortByDispatchPolicy,
+  type InFlightDispatchReservation,
 } from "./productionQuota.js";
 import { PRODUCTION_SETTING_KEYS } from "./productionSettings.js";
 import express, { type Express, type Request, type Response } from "express";
@@ -621,23 +624,6 @@ const updateProjectCursorsStmt = db.prepare(`
   UPDATE relay_tool_projects
   SET rr_cursors_json = ?, updated_at = ?
   WHERE id = ? AND owner_id = ?
-`);
-
-const selectBusyProductionRecipientsStmt = db.prepare(`
-  SELECT DISTINCT LOWER(recipient) AS recipient
-  FROM relay_messages
-  WHERE owner_id = ?
-    AND action IN ('image', 'video')
-    AND (status = 'processing' OR (status = 'pending' AND expires_at_unix > ?))
-`);
-
-const selectUnlinkedDeskProductionRecipientsStmt = db.prepare(`
-  SELECT json_extract(slot.value, '$.recipient') AS recipient
-  FROM relay_tool_generation_jobs j, json_each(j.jobs_meta_json) slot
-  WHERE j.owner_id = ? AND j.status IN ('queued', 'running')
-    AND j.desk_launch_json IS NOT NULL
-    AND json_extract(slot.value, '$.message_id') IS NULL
-    AND json_type(slot.value, '$.recipient') = 'text'
 `);
 
 const updateProjectStateStmt = db.prepare(`
@@ -1497,12 +1483,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
     const usageMap = getAgentUsageMetricsMap(ownerId);
     const latestSpeedMap = getAgentLatestSpeedMap(ownerId, kind);
     const nowUnix = Math.floor(Date.now() / 1000);
-    const busyRows = selectBusyProductionRecipientsStmt.all(ownerId, nowUnix) as Array<{
-      recipient: string;
-    }>;
-    const busyRecipients = new Set(busyRows.map((r) => r.recipient.toLowerCase()));
-    const queuedSlots = selectUnlinkedDeskProductionRecipientsStmt.all(ownerId) as Array<{ recipient: string }>;
-    for (const slot of queuedSlots) busyRecipients.add(slot.recipient.toLowerCase());
+    const loadMap = getActiveProductionLoadMap(ownerId, nowUnix);
     const preferredLower = preferredRecipient?.toLowerCase();
     const indexedCapable = capable.map((muse, idx) => ({
       muse,
@@ -1516,18 +1497,18 @@ export const reserveMuseRoundRobinTx = db.transaction(
       if (assignedInRound.size >= indexedCapable.length) {
         assignedInRound.clear();
       }
-      const turnCursor = cursor;
       const ranked = sortByDispatchPolicy(
         indexedCapable.map((entry) => {
           const usage = usageMap.get(entry.rec);
+          const activeLoad = loadMap.get(entry.rec) ?? 0;
           return {
             item: entry,
             freeQuotaPercent: usage?.freePercent ?? 0,
             nonGmailEmail: isNonGmailEmail(entry.muse.email_owner),
             preferred: Boolean(preferredLower && entry.rec === preferredLower),
             unusedInRound: !assignedInRound.has(entry.rec),
-            idle: !busyRecipients.has(entry.rec),
-            rrOffset: (entry.idx - turnCursor + capable.length) % capable.length,
+            activeLoad,
+            idle: activeLoad === 0,
             additionalTokens: usage?.additionalTokens ?? 0,
             latestSpeedMs: latestSpeedMap.get(entry.rec) ?? Number.POSITIVE_INFINITY,
             latestQaScore:
@@ -1541,6 +1522,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
       const picked = ranked[0]!.item;
       assigned.push(picked.muse);
       assignedInRound.add(picked.rec);
+      loadMap.set(picked.rec, (loadMap.get(picked.rec) ?? 0) + 1);
       cursor = (picked.idx + 1) % capable.length;
     }
     cursors[kind] = cursor;
@@ -4283,6 +4265,7 @@ async function runSingleMuseGenerationJob(opts: {
   detachedJobId?: string | null;
   signal?: AbortSignal;
   resumeMessageId?: string;
+  onMessagePersisted?: () => void;
 }): Promise<GenerateJobResult> {
   const {
     ownerId,
@@ -4380,6 +4363,7 @@ async function runSingleMuseGenerationJob(opts: {
         return { id: inserted.id, reused: false };
       }).immediate() : submit();
       if (job && "reused" in job && !job.reused) relayEvents.emitMessageQueued(targetMuse.recipient, job.id);
+      if (job) opts.onMessagePersisted?.();
       if (!job) {
         safeLogManualProduction({
           projectId,
@@ -4690,7 +4674,12 @@ function assignGenerationMuses(
     preferredAgent?: unknown;
     excludeAgentIds?: unknown;
   },
-): { assigned: MuseRow[]; preferredRecipient?: string; excludeRecipients: string[] } {
+): {
+  assigned: MuseRow[];
+  preferredRecipient?: string;
+  excludeRecipients: string[];
+  inFlight: InFlightDispatchReservation;
+} {
   const { capable, preferredRecipient, excludeRecipients } = validateProjectAgentSelection(project, kind, options);
 
   if (!allowWorkerReuse && count > capable.length) {
@@ -4726,10 +4715,15 @@ function assignGenerationMuses(
   if (!assignedMuses) {
     throw new StudioError(404, "project_not_found");
   }
+  const inFlight = reserveInFlightDispatchSlots(
+    project.owner_id,
+    assignedMuses.map((m) => m.recipient),
+  );
   return {
     assigned: assignedMuses,
     ...(preferredRecipient ? { preferredRecipient } : {}),
     excludeRecipients,
+    inFlight,
   };
 }
 
@@ -4739,7 +4733,7 @@ function selectFailoverDeskMuse(
   ownerId: string,
   excludedRecipients: ReadonlySet<string>,
   preferredRecipient?: string,
-): MuseRow | null {
+): { muse: MuseRow; inFlight: InFlightDispatchReservation } | null {
   const candidates = resolveConfiguredProjectMuses(project).filter(
     (muse) =>
       museSupportsKind(muse, kind) &&
@@ -4758,7 +4752,12 @@ function selectFailoverDeskMuse(
     1,
     preferredRecipient,
   );
-  return picked?.[0] ?? null;
+  const muse = picked?.[0];
+  if (!muse) return null;
+  return {
+    muse,
+    inFlight: reserveInFlightDispatchSlots(ownerId, [muse.recipient]),
+  };
 }
 
 function refreshGenerationQuota(ownerId: string, assignedMuses: MuseRow[]): void {
@@ -4887,53 +4886,62 @@ export async function handleProjectGenerate(
     }
   }
 
-  let assignedMuses: MuseRow[];
+  let assignment: ReturnType<typeof assignGenerationMuses>;
   try {
-    assignedMuses = assignGenerationMuses(project, kind, count, true).assigned;
+    assignment = assignGenerationMuses(project, kind, count, true);
   } catch (error) {
     if (!(error instanceof StudioError)) throw error;
     res.status(error.status).json({ error: error.code, message: error.message });
     return;
   }
-  refreshGenerationQuota(auth.userId, assignedMuses);
-  const jobCount = count;
-
-  const jobsMeta: GenerationJobMeta[] = assignedMuses.map((m, idx) => ({
-    index: idx,
-    recipient: m.recipient,
-    muse_name: m.name,
-  }));
-
+  const assignedMuses = assignment.assigned;
   let detachedJobId: string | null = null;
   let detachedController: AbortController | null = null;
+  const jobCount = count;
+  let companion: ReturnType<typeof ensureCinemaManagerConversation>;
+  try {
+    refreshGenerationQuota(auth.userId, assignedMuses);
 
-  if (target) {
-    const targetSceneId = studioSceneIdAt(parseJsonObject(project.state_json), target.scene_index) ?? undefined;
-    if (hasActiveNodeJob(project.id, auth.userId, target.scene_index, target.node_type, targetSceneId)) {
-      res.status(409).json({
-        error: "scene_job_active",
-        message: "A job is already running for this node",
+    const jobsMeta: GenerationJobMeta[] = assignedMuses.map((m, idx) => ({
+      index: idx,
+      recipient: m.recipient,
+      muse_name: m.name,
+    }));
+
+    if (target) {
+      const targetSceneId = studioSceneIdAt(parseJsonObject(project.state_json), target.scene_index) ?? undefined;
+      if (hasActiveNodeJob(project.id, auth.userId, target.scene_index, target.node_type, targetSceneId)) {
+        res.status(409).json({
+          error: "scene_job_active",
+          message: "A job is already running for this node",
+        });
+        return;
+      }
+      detachedJobId = randomUUID();
+      detachedController = new AbortController();
+      activeJobControllers.set(detachedJobId, detachedController);
+      const priorIds = startDetachedGenerationJobTx.immediate({
+        jobId: detachedJobId,
+        projectId: project.id,
+        ownerId: auth.userId,
+        target,
+        kind,
+        expectedCount: jobCount,
+        jobsMeta,
+        sceneId: targetSceneId,
+        now: new Date().toISOString(),
       });
-      return;
+      abortJobControllers(priorIds);
+      assignment.inFlight.releaseAll();
     }
-    detachedJobId = randomUUID();
-    detachedController = new AbortController();
-    activeJobControllers.set(detachedJobId, detachedController);
-    const priorIds = startDetachedGenerationJobTx.immediate({
-      jobId: detachedJobId,
-      projectId: project.id,
-      ownerId: auth.userId,
-      target,
-      kind,
-      expectedCount: jobCount,
-      jobsMeta,
-      sceneId: targetSceneId,
-      now: new Date().toISOString(),
-    });
-    abortJobControllers(priorIds);
-  }
 
-  const companion = ensureCinemaManagerConversation(project.id, auth.userId, false);
+    companion = ensureCinemaManagerConversation(project.id, auth.userId, false);
+  } catch (error) {
+    assignment.inFlight.releaseAll();
+    throw error;
+  } finally {
+    if (target) assignment.inFlight.releaseAll();
+  }
   const targetLabel = formatManualTargetLabel(target, kind);
   const captureSnapshot = () => {
     try {
@@ -4963,6 +4971,9 @@ export async function handleProjectGenerate(
       targetMuse,
       detachedJobId,
       signal,
+      ...(!detachedJobId
+        ? { onMessagePersisted: () => assignment.inFlight.releaseRecipient(targetMuse.recipient) }
+        : {}),
     });
 
   if (req.body.stream === true) {
@@ -4980,6 +4991,11 @@ export async function handleProjectGenerate(
     const jobSignal = detachedController ? detachedController.signal : sseAbort!.signal;
 
     try {
+      const jobsMeta: GenerationJobMeta[] = assignedMuses.map((m, idx) => ({
+        index: idx,
+        recipient: m.recipient,
+        muse_name: m.name,
+      }));
       sse.writeEvent(
         "started",
         detachedJobId ? { job_id: detachedJobId, jobs: jobsMeta } : { jobs: jobsMeta },
@@ -5057,6 +5073,7 @@ export async function handleProjectGenerate(
           : { results },
       );
     } finally {
+      assignment.inFlight.releaseAll();
       if (detachedJobId) {
         activeJobControllers.delete(detachedJobId);
       }
@@ -5081,9 +5098,14 @@ export async function handleProjectGenerate(
     return;
   }
 
-  const settled = await Promise.allSettled(
-    assignedMuses.map((targetMuse, jobIndex) => startJob(targetMuse, jobIndex)),
-  );
+  let settled: PromiseSettledResult<GenerateJobResult>[];
+  try {
+    settled = await Promise.allSettled(
+      assignedMuses.map((targetMuse, jobIndex) => startJob(targetMuse, jobIndex)),
+    );
+  } finally {
+    assignment.inFlight.releaseAll();
+  }
   captureSnapshot();
 
   const results: GenerateJobResult[] = settled.map((outcome, idx) => {
@@ -5836,37 +5858,41 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     preferredAgent: raw.preferred_agent,
     excludeAgentIds: raw.exclude_agent_ids,
   });
-  const assigned = assignment.assigned;
-  const jobsMeta = assigned.map((agent, index): GenerationJobMeta => ({
-    index, recipient: agent.recipient, muse_name: agent.name,
-  }));
   const jobId = randomUUID();
-  const companion = ensureCinemaManagerConversation(projectId, ownerId, false);
-  startDetachedGenerationJobTx.immediate({
-    projectId, ownerId, jobId, sceneId, target, kind,
-    expectedCount: assigned.length, jobsMeta, queued: true, now: new Date().toISOString(),
-  });
-  const spec: DeskLaunch = {
-    prompt, aspectRatio, durationSeconds,
-    reviewCandidates,
-    keepExisting: raw.keep_existing === true,
-    ...(assignment.preferredRecipient ? { preferredAgentRecipient: assignment.preferredRecipient } : {}),
-    ...(assignment.excludeRecipients.length > 0 ? { excludeAgentRecipients: assignment.excludeRecipients } : {}),
-    referenceAssetIds: [...new Set<string>(assetIds)],
-    ...(kind === "image" ? {
-      characterReferencePaths: readCharacterImages(state)
-        .flatMap((image) => {
-          const filePath = isRecord(image) ? image.file_path : image;
-          return typeof filePath === "string" && getGatewayFileForOwner(filePath, ownerId)
-            ? [filePath]
-            : [];
-        }).slice(0, 2),
-    } : {}),
-    ...(videoMode ? { videoMode } : {}),
-    conversationId: companion.conversation_id,
-  };
-  db.prepare("UPDATE relay_tool_generation_jobs SET desk_launch_json = ? WHERE id = ?")
-    .run(JSON.stringify(spec), jobId);
+  try {
+    const assigned = assignment.assigned;
+    const jobsMeta = assigned.map((agent, index): GenerationJobMeta => ({
+      index, recipient: agent.recipient, muse_name: agent.name,
+    }));
+    const companion = ensureCinemaManagerConversation(projectId, ownerId, false);
+    startDetachedGenerationJobTx.immediate({
+      projectId, ownerId, jobId, sceneId, target, kind,
+      expectedCount: assigned.length, jobsMeta, queued: true, now: new Date().toISOString(),
+    });
+    const spec: DeskLaunch = {
+      prompt, aspectRatio, durationSeconds,
+      reviewCandidates,
+      keepExisting: raw.keep_existing === true,
+      ...(assignment.preferredRecipient ? { preferredAgentRecipient: assignment.preferredRecipient } : {}),
+      ...(assignment.excludeRecipients.length > 0 ? { excludeAgentRecipients: assignment.excludeRecipients } : {}),
+      referenceAssetIds: [...new Set<string>(assetIds)],
+      ...(kind === "image" ? {
+        characterReferencePaths: readCharacterImages(state)
+          .flatMap((image) => {
+            const filePath = isRecord(image) ? image.file_path : image;
+            return typeof filePath === "string" && getGatewayFileForOwner(filePath, ownerId)
+              ? [filePath]
+              : [];
+          }).slice(0, 2),
+      } : {}),
+      ...(videoMode ? { videoMode } : {}),
+      conversationId: companion.conversation_id,
+    };
+    db.prepare("UPDATE relay_tool_generation_jobs SET desk_launch_json = ? WHERE id = ?")
+      .run(JSON.stringify(spec), jobId);
+  } finally {
+    assignment.inFlight.releaseAll();
+  }
   return { jobId, launch: () => scheduleDeskStudioJob(jobId) };
 }
 
@@ -6129,21 +6155,27 @@ function scheduleDeskStudioJob(jobId: string): void {
           return attemptResult;
         }
         const projectRow = getStudioProjectRow(projectId, ownerId);
-        const nextMuse = selectFailoverDeskMuse(
+        const failover = selectFailoverDeskMuse(
           projectRow,
           kind,
           ownerId,
           triedRecipients,
           spec.preferredAgentRecipient,
         );
-        if (!nextMuse) {
+        if (!failover) {
           return attemptResult;
         }
-        if (!reassignDeskJobSlotMetaTx.immediate(jobId, projectId, ownerId, index, nextMuse)) {
+        let reassigned = false;
+        try {
+          reassigned = reassignDeskJobSlotMetaTx.immediate(jobId, projectId, ownerId, index, failover.muse);
+        } finally {
+          failover.inFlight.releaseAll();
+        }
+        if (!reassigned) {
           return attemptResult;
         }
-        triedRecipients.add(nextMuse.recipient.toLowerCase());
-        currentAgent = nextMuse;
+        triedRecipients.add(failover.muse.recipient.toLowerCase());
+        currentAgent = failover.muse;
         messageId = undefined;
         relayEvents.emitToolProjectUpdated(projectId);
       }
@@ -6635,20 +6667,30 @@ export async function generateDeskCharacterReference(
   if (deskStudioDraining || isSubmitFrozen()) throw new StudioError(503, "submit_frozen");
   const rawCount = req.body.count ?? state.genCountPerNode ?? 1;
   const count = Math.max(1, Math.min(Number.isInteger(Number(rawCount)) ? Number(rawCount) : 1, 10));
-  const workers = assignGenerationMuses(project, "image", count, false).assigned;
-  if (workers.length === 0) throw new StudioError(503, "no_live_muse");
-  const conversation = ensureCinemaManagerConversation(projectId, ownerId, false);
-  const aspectRatio = typeof state.aspectRatio === "string" ? state.aspectRatio : "1:1";
-  const jobResults = await Promise.all(
-    workers.map((worker, idx) =>
-      runSingleMuseGenerationJob({
-        ownerId, projectId, conversationId: conversation.conversation_id,
-        targetLabel: "Character reference", jobIndex: idx, varyShot: count > 1,
-        kind: "image", prompt, aspectRatio, durationSeconds: 5,
-        refPaths: [], targetMuse: worker,
-      }).then((result) => ({ worker, result })),
-    ),
-  );
+  const assignment = assignGenerationMuses(project, "image", count, false);
+  const workers = assignment.assigned;
+  if (workers.length === 0) {
+    assignment.inFlight.releaseAll();
+    throw new StudioError(503, "no_live_muse");
+  }
+  let jobResults: Array<{ worker: MuseRow; result: GenerateJobResult }>;
+  try {
+    const conversation = ensureCinemaManagerConversation(projectId, ownerId, false);
+    const aspectRatio = typeof state.aspectRatio === "string" ? state.aspectRatio : "1:1";
+    jobResults = await Promise.all(
+      workers.map((worker, idx) =>
+        runSingleMuseGenerationJob({
+          ownerId, projectId, conversationId: conversation.conversation_id,
+          targetLabel: "Character reference", jobIndex: idx, varyShot: count > 1,
+          kind: "image", prompt, aspectRatio, durationSeconds: 5,
+          refPaths: [], targetMuse: worker,
+          onMessagePersisted: () => assignment.inFlight.releaseRecipient(worker.recipient),
+        }).then((result) => ({ worker, result })),
+      ),
+    );
+  } finally {
+    assignment.inFlight.releaseAll();
+  }
   const generated: Array<{ imageId: string; candidate: Record<string, unknown> }> = [];
   for (const { worker, result } of jobResults) {
     const filePath = result.file_paths[0];
