@@ -7,6 +7,7 @@
 - Desk reserves workers across independent scene jobs while preserving free quota and email priorities. Successful video retries replace the active clip and agent unless the caller requests `keep_existing` or candidate review.
 - Gateway startup migrates legacy single-output Desk retries where the preceding job's clip is still active.
 - Dispatch policy now tracks per-agent queued, running, unlinked job slots, and in-flight allocations (`getActiveProductionLoadMap` / `reserveInFlightDispatchSlots`), enforces a 4-task/agent soft cap and candidate spread across concurrent scenes strictly after Priority 1 (`freeQuotaPercent`) and Priority 2 (`nonGmailEmail`) across Desk, Manual, and Cinema Manager paths.
+- Dispatch and failover now perform atomic per-task slot reservation (`reserveSingleDeskSlotTx` / `reserveMuseRoundRobinTx`) with a hard cap of `3` active (`queued + running`) tasks per agent, apply immediate worker cooldown on `lease_expired` / `job_timeout_300s` / retryable worker failures before slot-release wakeups, hold queued tasks waiting via `waitForProductionSlot` when all eligible agents are at cap or in cooldown while preserving Priority 1 (`freeQuotaPercent`) then Priority 2 (`nonGmailEmail`) among available agents, and harden `claimMessage` / `sweepExpiredLeases` / job timeout cleanup against duplicate lease delivery or stale slots.
 - Deployment notes: Server-only change (`server/`); no database schema or migration changes required.
 
 ## [Unreleased] - 2026-12-13 (`feat/canvas-video-ports`)

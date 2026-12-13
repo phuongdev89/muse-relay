@@ -3,6 +3,11 @@ import { db } from "../db.js";
 import { env, isSubmitFrozen } from "../env.js";
 import { relayEvents } from "../events.js";
 import {
+  isRetryableWorkerError,
+  recordWorkerInfraFailure,
+  recordWorkerSuccess,
+} from "../productionQuota.js";
+import {
   buildGatewayMuseSignedUrl,
   getGatewayFileById,
   isGatewayFileOwnedBy,
@@ -345,12 +350,14 @@ export function claimMessage(
     const sql = ownerAllowlist
       ? `SELECT id, owner_id, recipient, action, params, nonce, expires_at_unix, signature, attempts
          FROM relay_messages
-         WHERE LOWER(recipient) = ? AND status = 'pending' AND expires_at_unix > ? AND owner_id = ?
+         WHERE LOWER(recipient) = ? AND status = 'pending' AND claim_id IS NULL AND expires_at_unix > ? AND owner_id = ?
+           AND NOT EXISTS (SELECT 1 FROM relay_results r WHERE r.message_id = relay_messages.id)
          ORDER BY created_at ASC
          LIMIT ?`
       : `SELECT id, owner_id, recipient, action, params, nonce, expires_at_unix, signature, attempts
          FROM relay_messages
-         WHERE LOWER(recipient) = ? AND status = 'pending' AND expires_at_unix > ?
+         WHERE LOWER(recipient) = ? AND status = 'pending' AND claim_id IS NULL AND expires_at_unix > ?
+           AND NOT EXISTS (SELECT 1 FROM relay_results r WHERE r.message_id = relay_messages.id)
          ORDER BY created_at ASC
          LIMIT ?`;
 
@@ -412,7 +419,8 @@ export function claimMessage(
                claim_expires_at = ?,
                claimed_at = ?,
                attempts = attempts + 1
-           WHERE id = ? AND status = 'pending'`,
+           WHERE id = ? AND status = 'pending' AND claim_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM relay_results r WHERE r.message_id = relay_messages.id)`,
         )
         .run(claimId, claimExpiresAt, claimedAt, candidate.id);
 
@@ -874,7 +882,23 @@ export async function submitResult(
     }
   }
 
+  if (outcome.messageAction === "image" || outcome.messageAction === "video") {
+    if (result.status === "done") {
+      recordWorkerSuccess(outcome.messageOwnerId, muse.recipient);
+    } else if (isRetryableWorkerError(result.error)) {
+      recordWorkerInfraFailure(
+        outcome.messageOwnerId,
+        muse.recipient,
+        Date.now(),
+        undefined,
+        result.message_id,
+      );
+    }
+  }
   relayEvents.emitMessageResult(result.message_id);
+  if (outcome.messageAction === "image" || outcome.messageAction === "video") {
+    relayEvents.emitProductionSlotReleased(outcome.messageOwnerId);
+  }
 
   // Best-effort group mention routing + Gateway resource bridge.
   if (result.status === "done" && outcome.messageAction === "chat") {
@@ -1725,6 +1749,8 @@ export function sweepExpiredLeases(): {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const expiredMessageIds: string[] = [];
+  const releasedOwnerIds = new Set<string>();
+  const expiredProductionWorkers: Array<{ ownerId: string; recipient: string; messageId: string }> = [];
   const reclaimed: Array<{ id: string; recipient: string }> = [];
 
   const counts = db.transaction(() => {
@@ -1732,12 +1758,14 @@ export function sweepExpiredLeases(): {
     let expiredPatches = 0;
 
     // Progress-enabled clients may recover a local stuck claim until reports
-    // stop for five minutes. Never apply this policy to legacy silent clients.
+    // stop for five minutes. Never apply this policy to legacy silent clients
+    // or messages that already recorded a terminal result.
     const silent = db.prepare(`
       SELECT m.id, m.owner_id, m.recipient, m.action, m.params, m.nonce, m.expires_at_unix
       FROM relay_messages m
       JOIN relay_claim_progress p ON p.message_id=m.id AND p.claim_id=m.claim_id
       WHERE m.status='processing' AND p.at < ?
+        AND NOT EXISTS (SELECT 1 FROM relay_results r WHERE r.message_id = m.id)
     `).all(new Date(nowMs - 5 * 60_000).toISOString()) as Array<{
       id: string; owner_id: string; recipient: string; action: string;
       params: string; nonce: string; expires_at_unix: number;
@@ -1767,7 +1795,7 @@ export function sweepExpiredLeases(): {
     // 1. Expired processing message leases (legacy expiry behavior).
     const processingMessages = db
       .prepare(
-        `SELECT id, owner_id, claim_expires_at
+        `SELECT id, owner_id, recipient, action, claim_expires_at
          FROM relay_messages
          WHERE status = 'processing' AND claim_expires_at IS NOT NULL
            AND NOT EXISTS (
@@ -1778,6 +1806,8 @@ export function sweepExpiredLeases(): {
       .all() as Array<{
       id: string;
       owner_id: string;
+      recipient: string;
+      action: string;
       claim_expires_at: string;
     }>;
 
@@ -1798,6 +1828,14 @@ export function sweepExpiredLeases(): {
            VALUES (?, ?, ?, 'failed', '{"file_paths":[],"notes":null,"text":null}', 'lease_expired')`,
         ).run(randomUUID(), row.id, row.owner_id);
         expiredMessageIds.push(row.id);
+        if (row.action === "image" || row.action === "video") {
+          releasedOwnerIds.add(row.owner_id);
+          expiredProductionWorkers.push({
+            ownerId: row.owner_id,
+            recipient: row.recipient,
+            messageId: row.id,
+          });
+        }
         expiredMessages++;
       }
     }
@@ -1900,8 +1938,14 @@ export function sweepExpiredLeases(): {
     return { expiredMessages, expiredPatches };
   }).immediate();
 
+  for (const w of expiredProductionWorkers) {
+    recordWorkerInfraFailure(w.ownerId, w.recipient, nowMs, undefined, w.messageId);
+  }
   for (const id of expiredMessageIds) {
     relayEvents.emitMessageResult(id);
+  }
+  for (const ownerId of releasedOwnerIds) {
+    relayEvents.emitProductionSlotReleased(ownerId);
   }
   for (const row of reclaimed) {
     relayEvents.emitMessageQueued(row.recipient, row.id);

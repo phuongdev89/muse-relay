@@ -17,11 +17,14 @@ import {
 } from "../src/cinemaManager.js";
 import {
   clearWorkerCooldownsForTest,
+  getActiveProductionLoadMap,
   getWorkerCooldownState,
   isWorkerInCooldown,
   recordWorkerInfraFailure,
   recordWorkerSuccess,
+  setWorkerCooldownTtlForTest,
 } from "../src/productionQuota.js";
+import { claimMessage, resolveMuse, submitResult, sweepExpiredLeases } from "../src/relay/queue.js";
 import {
   classifyDeskJobError,
   enqueueDeskStudioJob,
@@ -810,6 +813,7 @@ test("Desk dispatches independent scenes concurrently and returns every configur
   const seeded = seedDeskProject({ toolId: "ingredients", muses });
   const { projectId, ownerId } = seeded;
   const outputs: string[] = [];
+  const jobs: Array<ReturnType<typeof enqueueDeskStudioJob>> = [];
   const reply = (recipient: string, count: number) => {
     for (let index = 0; index < count; index++) {
       const output = saveGatewayFile({
@@ -848,9 +852,11 @@ test("Desk dispatches independent scenes concurrently and returns every configur
       exclude_agent_ids: otherAgents,
     });
     job.launch();
-    await waitForJobMessage(ownerId, recipient);
-    reply(recipient, 6);
-    const result = await waitForJobTerminal(projectId, ownerId, job.jobId);
+    for (let index = 0; index < 6; index++) {
+      await waitForJobMessage(ownerId, recipient);
+      reply(recipient, 1);
+    }
+    const result = await waitForJobTerminal(projectId, ownerId, job.jobId, 10_000);
     assert.equal(result.status, "succeeded");
     assert.equal(result.result_asset_ids.length, 6);
     assert.equal(result.candidates.length, 6);
@@ -907,6 +913,7 @@ test("Desk retry 6x6 concurrent requests with 10 live equal-tier agents spread c
   const credId = randomUUID();
   const now = new Date().toISOString();
   const outputs: string[] = [];
+  const jobs: Array<ReturnType<typeof enqueueDeskStudioJob>> = [];
 
   try {
     db.prepare(
@@ -972,19 +979,27 @@ test("Desk retry 6x6 concurrent requests with 10 live equal-tier agents spread c
         assert.ok(res.body.job_id);
       }
 
-      // Inspect persisted jobs_meta_json across all 6 jobs (before workers even finish)
+      // Inspect initial persisted jobs_meta_json across all 6 jobs:
+      // 10 agents x 3 tasks/agent = 30 tasks immediately reserved (max 3/agent), 6 tasks held waiting!
       const jobRows = db
         .prepare("SELECT id, scene_id, jobs_meta_json FROM relay_tool_generation_jobs WHERE project_id = ? AND owner_id = ?")
         .all(projectId, ownerId) as Array<{ id: string; scene_id: string; jobs_meta_json: string }>;
       assert.equal(jobRows.length, 6);
 
       const perAgentCounts = new Map<string, number>(muses.map((m) => [m.recipient, 0]));
+      let waitingSlots = 0;
       for (const row of jobRows) {
         const metas = JSON.parse(row.jobs_meta_json) as Array<{ index: number; recipient: string }>;
-        assert.equal(metas.length, 6, `Scene ${row.scene_id} should have 6 candidates`);
-        const distinctInScene = new Set(metas.map((m) => m.recipient.toLowerCase()));
-        assert.equal(distinctInScene.size, 6, `Scene ${row.scene_id} must spread across 6 distinct agents`);
-        for (const m of metas) {
+        assert.equal(metas.length, 6, `Scene ${row.scene_id} should have 6 slots`);
+        const assignedInScene = metas.filter((m) => m.recipient.trim().length > 0);
+        waitingSlots += metas.length - assignedInScene.length;
+        const distinctInScene = new Set(assignedInScene.map((m) => m.recipient.toLowerCase()));
+        assert.equal(
+          distinctInScene.size,
+          assignedInScene.length,
+          `Scene ${row.scene_id} assigned slots must spread across distinct agents`,
+        );
+        for (const m of assignedInScene) {
           const rec = m.recipient.toLowerCase();
           perAgentCounts.set(rec, (perAgentCounts.get(rec) ?? 0) + 1);
         }
@@ -992,52 +1007,49 @@ test("Desk retry 6x6 concurrent requests with 10 live equal-tier agents spread c
 
       const counts = Array.from(perAgentCounts.values());
       const totalAssigned = counts.reduce((sum, n) => sum + n, 0);
-      assert.equal(totalAssigned, 36);
+      assert.equal(totalAssigned, 30);
+      assert.equal(waitingSlots, 6);
       assert.ok(
-        counts.every((c) => c <= 4),
-        `Expected every equal-tier agent to receive <= 4 tasks, got [${counts.join(", ")}]`,
+        counts.every((c) => c <= 3),
+        `Expected every equal-tier agent to receive <= 3 tasks initially, got [${counts.join(", ")}]`,
       );
-      assert.equal(Math.max(...counts), 4);
-      assert.equal(Math.min(...counts), 3);
 
-      // Wait for all 36 relay_messages to enqueue and verify actual message distribution matches
-      const deadline = Date.now() + 4000;
-      let pendingMsgs: Array<{ id: string; recipient: string }> = [];
-      while (Date.now() < deadline) {
-        pendingMsgs = db
+      // Drive all 36 tasks to completion while asserting active per-agent load NEVER exceeds 3
+      let completedCount = 0;
+      const loopDeadline = Date.now() + 12_000;
+      while (completedCount < 36 && Date.now() < loopDeadline) {
+        const pendingMsgs = db
           .prepare("SELECT id, LOWER(recipient) AS recipient FROM relay_messages WHERE owner_id = ? AND action = 'video' AND status = 'pending'")
           .all(ownerId) as Array<{ id: string; recipient: string }>;
-        if (pendingMsgs.length === 36) break;
+        if (pendingMsgs.length === 0) {
+          await delay(20);
+          continue;
+        }
+        const liveLoad = getActiveProductionLoadMap(ownerId);
+        for (const m of muses) {
+          assert.ok((liveLoad.get(m.recipient) ?? 0) <= 3, `Active load exceeded 3 for ${m.name}`);
+        }
+        for (const msg of pendingMsgs) {
+          const out = saveGatewayFile({
+            ownerId,
+            uploaderKind: "muse",
+            recipient: msg.recipient,
+            filename: `${randomUUID()}.mp4`,
+            mimeType: "video/mp4",
+            buffer: Buffer.from(msg.id),
+          });
+          outputs.push(out.gwPath);
+          const ts = new Date().toISOString();
+          db.prepare("UPDATE relay_messages SET status = 'done', completed_at = ? WHERE id = ?").run(ts, msg.id);
+          db.prepare(
+            "INSERT INTO relay_results (id, message_id, owner_id, status, output, created_at) VALUES (?, ?, ?, 'done', ?, ?)",
+          ).run(randomUUID(), msg.id, ownerId, JSON.stringify({ file_paths: [out.gwPath] }), ts);
+          relayEvents.emitMessageResult(msg.id);
+          completedCount++;
+        }
         await delay(20);
       }
-      assert.equal(pendingMsgs.length, 36);
-      const msgCountsByAgent = new Map<string, number>();
-      for (const msg of pendingMsgs) {
-        msgCountsByAgent.set(msg.recipient, (msgCountsByAgent.get(msg.recipient) ?? 0) + 1);
-      }
-      assert.ok(
-        Array.from(msgCountsByAgent.values()).every((c) => c <= 4),
-        "Dispatched relay_messages per agent must all be <= 4",
-      );
-
-      // Complete all 36 tasks and confirm all 6 retry jobs succeed with 6 candidates each
-      for (const msg of pendingMsgs) {
-        const out = saveGatewayFile({
-          ownerId,
-          uploaderKind: "muse",
-          recipient: msg.recipient,
-          filename: `${randomUUID()}.mp4`,
-          mimeType: "video/mp4",
-          buffer: Buffer.from(msg.id),
-        });
-        outputs.push(out.gwPath);
-        const ts = new Date().toISOString();
-        db.prepare("UPDATE relay_messages SET status = 'done', completed_at = ? WHERE id = ?").run(ts, msg.id);
-        db.prepare(
-          "INSERT INTO relay_results (id, message_id, owner_id, status, output, created_at) VALUES (?, ?, ?, 'done', ?, ?)",
-        ).run(randomUUID(), msg.id, ownerId, JSON.stringify({ file_paths: [out.gwPath] }), ts);
-        relayEvents.emitMessageResult(msg.id);
-      }
+      assert.equal(completedCount, 36);
 
       const finalDtos = await Promise.all(responses.map((r) => waitForJobTerminal(projectId, ownerId, r.body.job_id, 15_000)));
       for (const dto of finalDtos) {
@@ -1060,7 +1072,8 @@ test("Desk retry 6x6 concurrent requests with 10 live equal-tier agents spread c
 test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 2 (nonGmailEmail) even when they prevent spreading", async () => {
   clearWorkerCooldownsForTest();
 
-  // Part A: 10 agents where 1 agent has 95% free quota (gmail) and 9 agents have 80% free quota (company.org) -> P1 routes all 36 tasks to the 95% agent
+  // Part A: 10 agents where 1 agent has 95% free quota (gmail) and 9 agents have 80% free quota (company.org)
+  // Among agents with slots (< 3), P1 gives first 3 slots to the 95% agent, then 27 slots (3 each) to the 80% agents, holding 6 waiting.
   {
     const topAgent = { recipient: randomUUID().toLowerCase(), name: "TopQuota", emailOwner: "top@gmail.com", freePercent: 95 };
     const others = Array.from({ length: 9 }, (_, i) => ({
@@ -1097,13 +1110,17 @@ test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 
         assignedAll.push(...metas.map((m) => m.recipient.toLowerCase()));
       }
       assert.equal(assignedAll.length, 36);
-      assert.equal(assignedAll.filter((r) => r === topAgent.recipient).length, 36);
+      assert.deepEqual(assignedAll.slice(0, 3), [topAgent.recipient, topAgent.recipient, topAgent.recipient]);
+      assert.equal(assignedAll.filter((r) => r === topAgent.recipient).length, 3);
+      assert.equal(assignedAll.filter((r) => r !== "").length, 30);
+      assert.equal(assignedAll.filter((r) => r === "").length, 6);
     } finally {
       seeded.cleanup();
     }
   }
 
-  // Part B: 10 agents at equal 80% quota where only 2 are non-Gmail and 8 are Gmail -> P2 routes all 36 tasks to the 2 non-Gmail agents (18 each)
+  // Part B: 10 agents at equal 80% quota where 2 are non-Gmail and 8 are Gmail
+  // Among agents with slots (< 3), P2 gives first 6 slots to the 2 non-Gmail agents (3 each), then 24 slots (3 each) to the 8 Gmail agents, holding 6 waiting.
   {
     const corpA = { recipient: randomUUID().toLowerCase(), name: "CorpA", emailOwner: "a@company.org", freePercent: 80 };
     const corpB = { recipient: randomUUID().toLowerCase(), name: "CorpB", emailOwner: "b@company.org", freePercent: 80 };
@@ -1141,8 +1158,11 @@ test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 
         assignedAll.push(...metas.map((m) => m.recipient.toLowerCase()));
       }
       assert.equal(assignedAll.length, 36);
-      assert.equal(assignedAll.filter((r) => r === corpA.recipient).length, 18);
-      assert.equal(assignedAll.filter((r) => r === corpB.recipient).length, 18);
+      assert.equal(assignedAll.slice(0, 6).filter((r) => r === corpA.recipient || r === corpB.recipient).length, 6);
+      assert.equal(assignedAll.filter((r) => r === corpA.recipient).length, 3);
+      assert.equal(assignedAll.filter((r) => r === corpB.recipient).length, 3);
+      assert.equal(assignedAll.filter((r) => r !== "").length, 30);
+      assert.equal(assignedAll.filter((r) => r === "").length, 6);
     } finally {
       seeded.cleanup();
     }
@@ -1191,7 +1211,7 @@ test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 
     }
   }
 
-  // Part D: Desk failover honors Priority 2 (nonGmailEmail) when free quota ties, even if non-Gmail is at soft cap (4 tasks)
+  // Part D: Desk failover honors Priority 2 (nonGmailEmail) while non-Gmail has a slot (< 3), then falls back to Gmail once non-Gmail hits cap 3
   {
     const workerA = { recipient: randomUUID().toLowerCase(), name: "Fail2A", emailOwner: "a@company.org", freePercent: 95 };
     const workerBGmail = { recipient: randomUUID().toLowerCase(), name: "Fail2B", emailOwner: "b@gmail.com", freePercent: 80 };
@@ -1201,7 +1221,7 @@ test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 
     try {
       const now = new Date().toISOString();
       const futureUnix = Math.floor(Date.now() / 1000) + 3600;
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < 2; i++) {
         db.prepare(
           `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, created_at)
            VALUES (?, ?, ?, 'video', '{}', ?, 'sig', '2099-01-01T00:00:00.000Z', ?, 'processing', ?)`,
@@ -1239,5 +1259,193 @@ test("Desk 6x6 and failover preserve Priority 1 (freeQuotaPercent) and Priority 
       unlinkGatewayDiskFiles(outPaths);
       seeded.cleanup();
     }
+  }
+});
+
+test("Desk 6x6 survives two consecutive timeout waves with 3-task cap, cooldown wait, slot release, and no duplicate leases", async () => {
+  clearWorkerCooldownsForTest();
+  setWorkerCooldownTtlForTest(600);
+  const prevOwnerEnv = process.env.RELAY_OWNER_ID;
+  const muses = Array.from({ length: 10 }, (_, idx) => ({
+    recipient: randomUUID().toLowerCase(),
+    name: `WaveAgent-${idx + 1}`,
+    emailOwner: `wave${idx + 1}@company.org`,
+    freePercent: 80,
+    token: `tok-wave-${idx}-${randomUUID()}`,
+  }));
+  const seeded = seedDeskProject({ toolId: "ingredients", muses, withFramesSelected: true });
+  const { projectId, ownerId } = seeded;
+  process.env.RELAY_OWNER_ID = ownerId;
+  const outputs: string[] = [];
+  const jobs: Array<ReturnType<typeof enqueueDeskStudioJob>> = [];
+
+  try {
+    for (const m of muses) {
+      db.prepare("UPDATE relay_muses SET token_hash = ? WHERE recipient = ? AND owner_id = ?")
+        .run(sha256Hex(m.token), m.recipient, ownerId);
+    }
+
+    const project = getStudioProject(projectId, ownerId);
+    const [baseScene] = project.state.scenes as Array<Record<string, any>>;
+    const scenes = Array.from({ length: 6 }, (_, idx) => ({
+      ...baseScene,
+      id: `wave-scene-${idx + 1}`,
+      plan: { ...baseScene!.plan, id: `wave-scene-${idx + 1}`, nameVi: `Wave ${idx + 1}` },
+    }));
+    db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ? AND owner_id = ?").run(
+      JSON.stringify({ ...project.state, videoGenCountPerNode: 6, scenes, storyboard: { scenes: scenes.map((s) => s.plan) } }),
+      projectId,
+      ownerId,
+    );
+
+    jobs.push(
+      ...scenes.map((scene) =>
+        enqueueDeskStudioJob(projectId, ownerId, {
+          kind: "video",
+          scene_id: scene.id,
+          count: 6,
+          review_candidates: true,
+        }),
+      ),
+    );
+
+    const initialLoad = getActiveProductionLoadMap(ownerId);
+    assert.ok(muses.every((m) => (initialLoad.get(m.recipient) ?? 0) === 3));
+    jobs.forEach((j) => j.launch());
+
+    const waitForPendingCount = async (target: number) => {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        const c = (
+          db
+            .prepare("SELECT COUNT(*) AS c FROM relay_messages WHERE owner_id = ? AND action = 'video' AND status = 'pending'")
+            .get(ownerId) as { c: number }
+        ).c;
+        if (c >= target) return c;
+        await delay(15);
+      }
+      return (
+        db
+          .prepare("SELECT COUNT(*) AS c FROM relay_messages WHERE owner_id = ? AND action = 'video' AND status = 'pending'")
+          .get(ownerId) as { c: number }
+      ).c;
+    };
+
+    assert.equal(await waitForPendingCount(30), 30);
+
+    const claimAndExpireWave = async () => {
+      const claimedLeases: Array<{ muse: ReturnType<typeof resolveMuse>; id: string; claim_id: string }> = [];
+      for (const m of muses) {
+        const resolved = resolveMuse(m.token)!;
+        while (true) {
+          const claimed = claimMessage(resolved, { relayVersion: "2.0.3", patchSeq: 7 });
+          if (!claimed.message) break;
+          const msg = claimed.message as { id: string; claim_id: string };
+          claimedLeases.push({ muse: resolved, id: msg.id, claim_id: msg.claim_id });
+          // Attempting a second immediate claim must never re-issue the same lease
+          const dup = claimMessage(resolved, { relayVersion: "2.0.3", patchSeq: 7 });
+          if (dup.message) {
+            assert.notEqual((dup.message as { id: string }).id, msg.id);
+            const msg2 = dup.message as { id: string; claim_id: string };
+            claimedLeases.push({ muse: resolved, id: msg2.id, claim_id: msg2.claim_id });
+          }
+        }
+      }
+      assert.equal(claimedLeases.length, 30);
+      db.prepare("UPDATE relay_messages SET claim_expires_at = ? WHERE owner_id = ? AND status = 'processing'")
+        .run(new Date(Date.now() - 60_000).toISOString(), ownerId);
+      const swept = sweepExpiredLeases();
+      assert.equal(swept.expiredMessages, 30);
+      await delay(30);
+
+      // All 10 agents must be in cooldown and 0 new messages dispatched while waiting
+      assert.ok(muses.every((m) => isWorkerInCooldown(ownerId, m.recipient)));
+      const midPending = (
+        db
+          .prepare("SELECT COUNT(*) AS c FROM relay_messages WHERE owner_id = ? AND action = 'video' AND status = 'pending'")
+          .get(ownerId) as { c: number }
+      ).c;
+      assert.equal(midPending, 0);
+
+      // Old leases from the expired wave must reject late submitResult with 409
+      const staleRes = await submitResult(claimedLeases[0]!.muse!, {
+        message_id: claimedLeases[0]!.id,
+        claim_id: claimedLeases[0]!.claim_id,
+        status: "done",
+        output: { text: "stale", file_paths: [], notes: null },
+        error: null,
+      });
+      assert.equal(staleRes.status, 409);
+    };
+
+    // Wave 1 timeout -> wait through cooldown -> Wave 2 dispatches 30
+    await claimAndExpireWave();
+    await delay(650);
+    assert.equal(await waitForPendingCount(30), 30);
+
+    // Wave 2 timeout -> wait through cooldown -> Wave 3 dispatches 30 + remaining 6 waiting tasks
+    await claimAndExpireWave();
+    await delay(650);
+    assert.equal(await waitForPendingCount(30), 30);
+
+    let completedTotal = 0;
+    const finishDeadline = Date.now() + 8000;
+    while (completedTotal < 36 && Date.now() < finishDeadline) {
+      let progressed = false;
+      for (const m of muses) {
+        const resolved = resolveMuse(m.token)!;
+        const c = claimMessage(resolved, { relayVersion: "2.0.3", patchSeq: 7 });
+        if (!c.message) continue;
+        progressed = true;
+        const msg = c.message as { id: string; claim_id: string };
+        const out = saveGatewayFile({
+          ownerId,
+          uploaderKind: "muse",
+          recipient: m.recipient,
+          messageId: msg.id,
+          claimId: msg.claim_id,
+          filename: `${randomUUID()}.mp4`,
+          mimeType: "video/mp4",
+          buffer: Buffer.from(msg.id),
+        });
+        outputs.push(out.gwPath);
+        const sub = await submitResult(resolved, {
+          message_id: msg.id,
+          claim_id: msg.claim_id,
+          status: "done",
+          output: { text: "ok", file_paths: [out.gwPath] },
+          error: null,
+        });
+        assert.equal(sub.status, 200);
+        completedTotal++;
+        const curLoad = getActiveProductionLoadMap(ownerId);
+        for (const agent of muses) {
+          assert.ok((curLoad.get(agent.recipient) ?? 0) <= 3);
+        }
+      }
+      if (!progressed) await delay(20);
+    }
+    assert.equal(completedTotal, 36);
+
+    const finalDtos = await Promise.all(jobs.map((j) => waitForJobTerminal(projectId, ownerId, j.jobId, 10_000)));
+    for (const dto of finalDtos) {
+      assert.equal(dto.status, "succeeded");
+      assert.equal(dto.candidates.length, 6);
+    }
+  } finally {
+    for (const j of jobs) {
+      try {
+        getDeskStudioJob(projectId, ownerId, j.jobId, true);
+      } catch {
+        // Ignore already-finished/deleted job cancellation errors.
+      }
+    }
+    await delay(50);
+    if (prevOwnerEnv === undefined) delete process.env.RELAY_OWNER_ID;
+    else process.env.RELAY_OWNER_ID = prevOwnerEnv;
+    setWorkerCooldownTtlForTest(null);
+    clearWorkerCooldownsForTest();
+    unlinkGatewayDiskFiles(outputs);
+    seeded.cleanup();
   }
 });
