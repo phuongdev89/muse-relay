@@ -9,7 +9,7 @@ import {
   type StoreZipInput,
 } from "../../lib/releaseZip";
 import type { CinemaFlowEdge, CinemaFlowNodePosition, CinemaFlowSceneState } from "../../types";
-import { DownloadIcon, FolderIcon, LinkIcon, TrashIcon, VideoIcon } from "../common/Icons";
+import { DownloadIcon, FolderIcon, LinkIcon, RefreshIcon, TrashIcon, VideoIcon } from "../common/Icons";
 import { toast } from "../common/ui";
 
 export async function downloadReleaseZipArchive(params: {
@@ -67,10 +67,13 @@ export function ReleaseNodeCard(props: {
   isPortCompatible: boolean;
   isPortHovered: boolean;
   isDownloadingZip: boolean;
+  isRefreshing?: boolean;
+  refreshError?: string | null;
   onInputPortClick: (e: ReactMouseEvent<HTMLButtonElement>) => void;
   onConnectAllVideos: () => void;
   onDownloadZip: () => void;
   onTransferToCalendar: () => void;
+  onRefresh?: () => void | Promise<void>;
   onDelete: () => void;
 }) {
   const {
@@ -81,10 +84,13 @@ export function ReleaseNodeCard(props: {
     isPortCompatible,
     isPortHovered,
     isDownloadingZip,
+    isRefreshing = false,
+    refreshError = null,
     onInputPortClick,
     onConnectAllVideos,
     onDownloadZip,
     onTransferToCalendar,
+    onRefresh,
     onDelete,
   } = props;
 
@@ -125,6 +131,22 @@ export function ReleaseNodeCard(props: {
           <span className={`cf-node-badge ${readyCount > 0 ? "ok" : "purple"}`}>
             {readyCount}/{connectedVideos.length} chốt
           </span>
+          {onRefresh && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs cf-node-refresh-btn nodrag"
+              disabled={isRefreshing || isDownloadingZip}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                void onRefresh();
+              }}
+              title={isRefreshing ? "Đang tải lại..." : "Làm mới dữ liệu Release"}
+              aria-label={isRefreshing ? "Đang tải lại..." : "Làm mới dữ liệu Release"}
+            >
+              <RefreshIcon size={12} className={isRefreshing ? "cf-spin" : undefined} />
+            </button>
+          )}
           <button
             type="button"
             className="btn-ghost btn-xs cf-release-del-btn nodrag"
@@ -142,6 +164,16 @@ export function ReleaseNodeCard(props: {
       </div>
 
       <div className="cf-node-body nodrag">
+        {isRefreshing && (
+          <div className="cf-node-refresh-status" role="status">
+            Đang tải lại dữ liệu...
+          </div>
+        )}
+        {refreshError && (
+          <div className="cf-error-banner" role="alert">
+            {refreshError}
+          </div>
+        )}
         {connectedVideos.length === 0 ? (
           <div className="cf-release-empty">
             Nối các node video vào cổng bên trái để gom các video đã chốt.
