@@ -19,7 +19,7 @@ import {
   TIMELINE_NODE_KEY,
 } from "../../lib/timelinePreview";
 import type { CinemaFlowEdge, CinemaFlowNodePosition, CinemaFlowSceneState } from "../../types";
-import { LinkIcon, PauseIcon, PlayIcon, TrashIcon, VideoIcon } from "../common/Icons";
+import { LinkIcon, PauseIcon, PlayIcon, RefreshIcon, TrashIcon, VideoIcon } from "../common/Icons";
 
 export function TimelinePreviewNodeCard(props: {
   position: CinemaFlowNodePosition;
@@ -29,8 +29,12 @@ export function TimelinePreviewNodeCard(props: {
   videoEdges: CinemaFlowEdge[];
   isPortCompatible: boolean;
   isPortHovered: boolean;
+  isRefreshing?: boolean;
+  refreshError?: string | null;
+  refreshSignal?: number;
   onInputPortClick: (e: ReactMouseEvent<HTMLButtonElement>) => void;
   onConnectAllVideos: () => void;
+  onRefresh?: () => void | Promise<void>;
   onDelete: () => void;
 }) {
   const {
@@ -40,8 +44,12 @@ export function TimelinePreviewNodeCard(props: {
     videoEdges,
     isPortCompatible,
     isPortHovered,
+    isRefreshing = false,
+    refreshError = null,
+    refreshSignal = 0,
     onInputPortClick,
     onConnectAllVideos,
+    onRefresh,
     onDelete,
   } = props;
 
@@ -78,6 +86,17 @@ export function TimelinePreviewNodeCard(props: {
   const budgetSkippedPathsRef = useRef<Set<string>>(new Set());
   const prevBufferAnchorRef = useRef<number>(-1);
   const [bufferTick, setBufferTick] = useState(0);
+  const prevRefreshSignalRef = useRef<number>(refreshSignal);
+
+  useEffect(() => {
+    if (refreshSignal === prevRefreshSignalRef.current) return;
+    prevRefreshSignalRef.current = refreshSignal;
+    failedBufferPathsRef.current.clear();
+    budgetSkippedPathsRef.current.clear();
+    setErrByPath({});
+    setUrlByPath({});
+    setBufferTick((t) => t + 1);
+  }, [refreshSignal]);
 
   useEffect(() => {
     const cache = blobCacheRef.current;
@@ -617,6 +636,22 @@ export function TimelinePreviewNodeCard(props: {
           <span className={`cf-node-badge ${segments.length > 0 ? "ok" : "purple"}`}>
             {readyVideos.length}/{connectedVideos.length} sẵn sàng
           </span>
+          {onRefresh && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs cf-node-refresh-btn nodrag"
+              disabled={isRefreshing}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                void onRefresh();
+              }}
+              title={isRefreshing ? "Đang tải lại..." : "Làm mới dữ liệu Preview Timeline"}
+              aria-label={isRefreshing ? "Đang tải lại..." : "Làm mới dữ liệu Preview Timeline"}
+            >
+              <RefreshIcon size={12} className={isRefreshing ? "cf-spin" : undefined} />
+            </button>
+          )}
           <button
             type="button"
             className="btn-ghost btn-xs cf-release-del-btn nodrag"
@@ -634,6 +669,16 @@ export function TimelinePreviewNodeCard(props: {
       </div>
 
       <div className="cf-node-body nodrag" onMouseDown={(e) => e.stopPropagation()}>
+        {isRefreshing && (
+          <div className="cf-node-refresh-status" role="status">
+            Đang tải lại dữ liệu...
+          </div>
+        )}
+        {refreshError && (
+          <div className="cf-error-banner" role="alert">
+            {refreshError}
+          </div>
+        )}
         {connectedVideos.length === 0 ? (
           <div className="cf-release-empty">
             Nối các node video vào cổng bên trái để ghép timeline preview theo thứ tự từ 1 đến hết.

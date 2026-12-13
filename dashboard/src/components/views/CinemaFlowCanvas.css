@@ -2693,3 +2693,28 @@ select.cf-llm-image-select {
   border-radius: 6px;
   padding: 0.24rem 0.42rem;
 }
+
+.cf-arrange-btn {
+  color: var(--color-ink);
+  white-space: nowrap;
+  padding-inline: 0.48rem;
+}
+
+.cf-node-refresh-btn {
+  padding: 0.16rem 0.32rem;
+  min-height: auto;
+  color: var(--color-ink-2);
+}
+
+.cf-node-refresh-btn:hover:not(:disabled) {
+  color: var(--color-accent-strong);
+}
+
+.cf-node-refresh-status {
+  font-size: 0.68rem;
+  color: var(--color-wait);
+  padding: 0.24rem 0.42rem;
+  border-radius: 6px;
+  background: var(--color-wait-bg);
+  border: 1px solid var(--color-accent-border);
+}
