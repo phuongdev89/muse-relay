@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - 2026-12-13 (`feat/per-job-worker-spread`)
+
+### Changed & Added
+- **Multi-candidate per-job worker spread exception (`server/src/tools.ts`, `docs/production-dispatch-policy.vi.md`, `server/tests/dispatch-policy.test.mts`, `server/tests/desk-video-failover.test.mts`):**
+  - Updated `reserveMuseRoundRobinTx`, `reserveSingleDeskSlotTx`, and `acquireGenerationMusesAsync` so multi-candidate jobs (`expected_count > 1`) select eligible workers with capacity who have not yet received a candidate in the same job (Group 1) before repeating workers in the job (Group 2), across initial reservation, queue wait, retry, and failover.
+  - Preserved strict Priority 1 (free quota) -> Priority 2 (non-Gmail email) -> secondary mechanisms -> Priorities 3–6 ordering within each group, preserved baseline single-candidate (`count = 1`, Cinema Manager, manual 1-candidate) behavior, enforced `MAX_ACTIVE_TASKS_PER_AGENT = 3` and cooldown/eligibility limits, and avoided double-counting failed/reassigned slots in `usedInJob` and `getActiveProductionLoadMap`.
+  - Documented the owner-confirmed multi-candidate exception in `docs/production-dispatch-policy.vi.md` and added isolated unit/integration tests covering 6 varied-quota workers, fewer-worker repeat via P1/P2, concurrent cap 3, queue wakeup, and failover.
+
 ## [Unreleased] - 2026-12-13 (`feat/select-frame-new-round`)
 
 ### Fixed & Added

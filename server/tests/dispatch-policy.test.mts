@@ -164,7 +164,7 @@ test("priorities 3-5 (additionalTokens -> latestSpeedMs -> latestQaScore) apply 
   assert.equal(ranked[0]?.item, "faster");
 });
 
-test("reserveMuseRoundRobinTx ranks all eligible Muses per slot without pre-filtering already-used agents", () => {
+test("reserveMuseRoundRobinTx spreads multi-candidate jobs across distinct workers first (P1->P2 within group) while 1-candidate calls follow strict P1->P2", () => {
   const ownerId = `owner_${randomUUID()}`;
   const projectId = `proj_${randomUUID()}`;
   const now = new Date().toISOString();
@@ -222,13 +222,25 @@ test("reserveMuseRoundRobinTx ranks all eligible Muses per slot without pre-filt
   const batch = reserveMuseRoundRobinTx(projectId, ownerId, "image", capable, 9);
   assert.ok(batch);
   const names = batch.map((m) => m.name);
-  // billy & brandon share 92% + non-gmail (> m3's 91%), capped at 3 each (6 slots), then m3 (91%) takes 3 slots
+  // Multi-candidate job (count=9): Group 1 selects all 9 highest-ranked unused-in-job workers first, ordered by P1 -> P2
   assert.equal(names.length, 9);
-  assert.equal(names[0], "billy");
-  assert.equal(names[1], "brandon");
-  assert.equal(names.filter((n) => n === "billy").length, 3);
-  assert.equal(names.filter((n) => n === "brandon").length, 3);
-  assert.equal(names.filter((n) => n === "m3").length, 3);
+  assert.deepEqual(names, ["billy", "brandon", "m3", "m4", "m5", "m6", "m7", "m8", "m9"]);
+
+  // Separate 1-candidate dispatches keep baseline strict P1 -> P2 ordering (billy x3, brandon x3, m3 x3)
+  const insertActiveMsg = db.prepare(
+    `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, claimed_at, created_at)
+     VALUES (?, ?, ?, 'image', '{}', ?, 'sig', '2099-01-01T00:00:00.000Z', 4102444800, 'processing', ?, ?)`,
+  );
+  const singlePicks: string[] = [];
+  for (let i = 0; i < 9; i++) {
+    const one = reserveMuseRoundRobinTx(projectId, ownerId, "image", capable, 1);
+    assert.equal(one?.length, 1);
+    singlePicks.push(one![0]!.name);
+    insertActiveMsg.run(`active_${i}_${randomUUID()}`, ownerId, one![0]!.recipient, randomUUID(), now, now);
+  }
+  assert.equal(singlePicks.filter((n) => n === "billy").length, 3);
+  assert.equal(singlePicks.filter((n) => n === "brandon").length, 3);
+  assert.equal(singlePicks.filter((n) => n === "m3").length, 3);
 
   db.prepare("DELETE FROM relay_results WHERE owner_id = ?").run(ownerId);
   db.prepare("DELETE FROM relay_messages WHERE owner_id = ?").run(ownerId);
@@ -272,11 +284,11 @@ test("reserveMuseRoundRobinTx enforces priority 1-2, prefers idle Muses, wraps o
     { recipient: museA, email_owner: "a@gmail.com", last_qa_score: 5 },
   ] as Parameters<typeof reserveMuseRoundRobinTx>[3];
 
-  // Concurrent batch of 2: museA (90% > 40%) wins both slots even though already used in the same batch
+  // Multi-candidate batch of 2: Group 1 picks museA (90%) for slot 0, then unused museB (40%) for slot 1
   const batch1 = reserveMuseRoundRobinTx(projectId, ownerId, "image", capable, 2);
   assert.deepEqual(
     batch1?.map((m) => m.recipient),
-    [museA, museA],
+    [museA, museB],
   );
 
   // Sequential single-slot dispatches when both are idle still honor priority 1 (museA)
@@ -285,11 +297,13 @@ test("reserveMuseRoundRobinTx enforces priority 1-2, prefers idle Muses, wraps o
   assert.deepEqual(seq1?.map((m) => m.recipient), [museA]);
   assert.deepEqual(seq2?.map((m) => m.recipient), [museA]);
 
-  // Batch larger than 3-task per-agent cap (count=4): museA takes 3 slots (max cap), then slot 4 goes to museB
+  // Multi-candidate batch larger than worker count (count=4 on 2 workers): Group 1 picks [museA, museB],
+  // then Group 2 repeats highest-P1 worker museA up to system cap (3), leaving slot 3 for museB?
+  // Wait: museA has 1 load after slot 0, so Group 2 picks museA at slot 2 (load=2) and museA at slot 3 (load=3).
   const batchWrap = reserveMuseRoundRobinTx(projectId, ownerId, "image", capable, 4);
   assert.deepEqual(
     batchWrap?.map((m) => m.recipient),
-    [museA, museA, museA, museB],
+    [museA, museB, museA, museA],
   );
 
   // Active processing image job on museA does NOT override Priority 1 (90% > 40%), so museA still wins
@@ -314,7 +328,9 @@ test("reserveMuseRoundRobinTx enforces priority 1-2, prefers idle Muses, wraps o
 
   db.prepare("DELETE FROM relay_messages WHERE id IN (?, ?)").run(activeImgId, pendingCmdId);
 
-  // Equal quota (90% == 90%), non-gmail (museB) vs gmail (museA): already-used museB wins all 3 slots in batch
+  // Equal quota (90% == 90%), non-gmail (museB) vs gmail (museA):
+  // Multi-candidate batch of 3 picks P2 museB first, unused museA second, then Group 2 repeats P2 museB;
+  // single-candidate dispatches keep picking non-gmail museB strictly.
   const nonGmailVsGmail = [
     { recipient: museA, email_owner: "a@gmail.com", last_qa_score: 10 },
     { recipient: museB, email_owner: "b@custom.io", last_qa_score: 5 },
@@ -322,8 +338,12 @@ test("reserveMuseRoundRobinTx enforces priority 1-2, prefers idle Muses, wraps o
   const batchNonGmail = reserveMuseRoundRobinTx(projectId, ownerId, "image", nonGmailVsGmail, 3);
   assert.deepEqual(
     batchNonGmail?.map((m) => m.recipient),
-    [museB, museB, museB],
+    [museB, museA, museB],
   );
+  const singleNonGmail1 = reserveMuseRoundRobinTx(projectId, ownerId, "image", nonGmailVsGmail, 1);
+  const singleNonGmail2 = reserveMuseRoundRobinTx(projectId, ownerId, "image", nonGmailVsGmail, 1);
+  assert.deepEqual(singleNonGmail1?.map((m) => m.recipient), [museB]);
+  assert.deepEqual(singleNonGmail2?.map((m) => m.recipient), [museB]);
 
   // Equal quota (90% == 90%) and equal non-gmail: unusedInRound distributes across both Muses in batch
   const batchTiedAll = reserveMuseRoundRobinTx(projectId, ownerId, "image", tiedCapable, 4);
