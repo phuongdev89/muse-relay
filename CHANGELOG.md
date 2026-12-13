@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased] - 2026-12-13 (`feat/canvas-auto-arrange`)
+
+### Added
+- **Canvas Auto Arrange, Auto-Connect Timeline/Release, & Delivery Node Refresh (`dashboard/src/lib/canvasArrange.ts`, `CinemaFlowCanvas`, `CinemaFlowLlmCanvas`, `TimelinePreviewNodeCard`, `ReleaseNodeCard`):**
+  - Added an **Auto arrange** button next to **Fit** in both Studio canvases (`CinemaFlowCanvas` and `CinemaFlowLlmCanvas`). Layout runs deterministically from source tiers to output nodes using measured `.cf-node` dimensions, preserves scene order, prevents overlaps, fits/persists coordinates via the existing save mechanism (`nodePositions`), and preserves edges and node content.
+  - Auto-connects eligible scene video nodes (`video_0..video_{N-1}`) in ascending scene order when adding **Timeline** or **Release** (single-pass deduplicated edges; empty scene graphs remain valid; user-deleted edges stay deleted).
+  - Added a **Refresh** action with loading and error states on both `TimelinePreviewNodeCard` and `ReleaseNodeCard` to reload project video/asset state via `getToolProject` while preserving connections, scene order, local selections, and unsaved local edits.
+  - Added deterministic unit coverage in `scripts/canvas-auto-arrange-tests.mts`.
+
 ## [Unreleased] - 2026-12-13 (`feat/worker-progress-status`)
 
 ### Added

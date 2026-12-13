@@ -62,6 +62,13 @@ import { museConnectionInfo } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
 import { isImageAgent } from "../../lib/imageAgents";
 import {
+  buildAutoVideoTargetEdges,
+  computeAutoArrangeLayout,
+  computeFitViewTransform,
+  measureCanvasNodeSizes,
+  mergeRefreshedProjectMedia,
+} from "../../lib/canvasArrange";
+import {
   computeReleaseNodePosition,
   isReleaseNodeKey,
   reconcileReleaseAfterStoryboardChange,
@@ -1571,6 +1578,9 @@ export function CinemaFlowCanvas(props: {
   timelinePreviewNodeRef.current = timelinePreviewNode;
   const [isDownloadingReleaseZip, setIsDownloadingReleaseZip] = useState(false);
   const [showCalendarModal, setShowCalendarModal] = useState(false);
+  const [isRefreshingDeliveryNodes, setIsRefreshingDeliveryNodes] = useState(false);
+  const [deliveryRefreshError, setDeliveryRefreshError] = useState<string | null>(null);
+  const [timelineRefreshSignal, setTimelineRefreshSignal] = useState(0);
 
   const [isPlanning, setIsPlanning] = useState(false);
   const [planningProgress, setPlanningProgress] = useState<{ chars: number; phase?: string } | null>(
@@ -1650,6 +1660,8 @@ export function CinemaFlowCanvas(props: {
   characterImagesRef.current = characterImages;
   const assetsRef = useRef<CinemaFlowAssetState[]>(assets);
   assetsRef.current = assets;
+  const nodePositionsRef = useRef<Record<string, CinemaFlowNodePosition>>(nodePositions);
+  nodePositionsRef.current = nodePositions;
   const aspectRatioRef = useRef<string>(aspectRatio);
   aspectRatioRef.current = aspectRatio;
   const genCountRef = useRef<number>(genCountPerNode);
@@ -2032,6 +2044,14 @@ export function CinemaFlowCanvas(props: {
       ),
     }));
     setReleaseNode({ createdAt: Date.now() });
+    setVideoEdges((prev) =>
+      buildAutoVideoTargetEdges({
+        sceneCount: scenesRef.current.length,
+        targetKey: RELEASE_NODE_KEY,
+        existingEdges: prev,
+        createId: newUuid,
+      }),
+    );
   }, []);
 
   const handleDeleteReleaseNode = useCallback(() => {
@@ -2050,19 +2070,14 @@ export function CinemaFlowCanvas(props: {
 
   const handleConnectAllVideosToRelease = useCallback(() => {
     if (!releaseNodeRef.current) return;
-    setVideoEdges((prev) => {
-      const existing = new Set(
-        prev.filter((e) => e.to === RELEASE_NODE_KEY).map((e) => e.from),
-      );
-      const additions: CinemaFlowEdge[] = [];
-      for (let i = 0; i < scenesRef.current.length; i++) {
-        const fromKey = `video_${i}`;
-        if (!existing.has(fromKey)) {
-          additions.push({ id: newUuid(), from: fromKey, to: RELEASE_NODE_KEY });
-        }
-      }
-      return additions.length > 0 ? [...prev, ...additions] : prev;
-    });
+    setVideoEdges((prev) =>
+      buildAutoVideoTargetEdges({
+        sceneCount: scenesRef.current.length,
+        targetKey: RELEASE_NODE_KEY,
+        existingEdges: prev,
+        createId: newUuid,
+      }),
+    );
   }, []);
 
   const handleAddTimelinePreviewNode = useCallback(() => {
@@ -2080,6 +2095,14 @@ export function CinemaFlowCanvas(props: {
       ),
     }));
     setTimelinePreviewNode({ createdAt: Date.now() });
+    setVideoEdges((prev) =>
+      buildAutoVideoTargetEdges({
+        sceneCount: scenesRef.current.length,
+        targetKey: TIMELINE_NODE_KEY,
+        existingEdges: prev,
+        createId: newUuid,
+      }),
+    );
   }, []);
 
   const handleDeleteTimelinePreviewNode = useCallback(() => {
@@ -2098,19 +2121,14 @@ export function CinemaFlowCanvas(props: {
 
   const handleConnectAllVideosToTimeline = useCallback(() => {
     if (!timelinePreviewNodeRef.current) return;
-    setVideoEdges((prev) => {
-      const existing = new Set(
-        prev.filter((e) => e.to === TIMELINE_NODE_KEY).map((e) => e.from),
-      );
-      const additions: CinemaFlowEdge[] = [];
-      for (let i = 0; i < scenesRef.current.length; i++) {
-        const fromKey = `video_${i}`;
-        if (!existing.has(fromKey)) {
-          additions.push({ id: newUuid(), from: fromKey, to: TIMELINE_NODE_KEY });
-        }
-      }
-      return additions.length > 0 ? [...prev, ...additions] : prev;
-    });
+    setVideoEdges((prev) =>
+      buildAutoVideoTargetEdges({
+        sceneCount: scenesRef.current.length,
+        targetKey: TIMELINE_NODE_KEY,
+        existingEdges: prev,
+        createId: newUuid,
+      }),
+    );
   }, []);
 
   const handleDownloadReleaseZip = useCallback(async () => {
@@ -3020,6 +3038,94 @@ export function CinemaFlowCanvas(props: {
     onBack();
   };
 
+  const handleRefreshDeliveryNodes = useCallback(async () => {
+    if (isRefreshingDeliveryNodes) return;
+    const targetProjectId = project.id;
+    setIsRefreshingDeliveryNodes(true);
+    setDeliveryRefreshError(null);
+    try {
+      const res = await getToolProject(targetProjectId);
+      if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+      if (res.error || !res.project) {
+        setDeliveryRefreshError(res.error || tNow("api.failed"));
+        return;
+      }
+      const fresh = res.project;
+      if (fresh.state) {
+        const freshState = hydrateState(fresh.state, isIngredients);
+        const activeTargets = new Set(
+          fresh.manager?.status === "running" ? fresh.manager.active_targets ?? [] : [],
+        );
+        const merged = mergeRefreshedProjectMedia({
+          prevScenes: scenesRef.current,
+          prevAssets: assetsRef.current,
+          serverScenes: freshState.scenes,
+          serverAssets: freshState.assets ?? [],
+          lastSavedSnapshotObj: lastSavedSnapshotObjRef.current,
+          deletedPaths: deletedCandidatePathsRef.current,
+          activeTargets,
+        });
+        if (merged.savedSnapshotChanged) {
+          lastSavedSnapshotObjRef.current = merged.nextSavedSnapshotObj;
+          lastSavedSnapshotRef.current = JSON.stringify(merged.nextSavedSnapshotObj);
+        }
+        if (merged.scenesChanged) {
+          scenesRef.current = merged.scenes;
+          setScenes(merged.scenes);
+        }
+        if (merged.assetsChanged) {
+          assetsRef.current = merged.assets;
+          setAssets(merged.assets);
+        }
+      }
+      syncProjectCursor(fresh.updated_at, fresh.state_revision);
+      setManager(fresh.manager);
+      if (fresh.active_jobs && fresh.active_jobs.length > 0) {
+        applyJobBatch(fresh.active_jobs, fresh);
+      }
+      setTimelineRefreshSignal((n) => n + 1);
+    } catch (err) {
+      if (isMountedRef.current && activeProjectIdRef.current === targetProjectId) {
+        setDeliveryRefreshError(err instanceof Error ? err.message : tNow("api.failed"));
+      }
+    } finally {
+      if (isMountedRef.current && activeProjectIdRef.current === targetProjectId) {
+        setIsRefreshingDeliveryNodes(false);
+      }
+    }
+  }, [applyJobBatch, isIngredients, isRefreshingDeliveryNodes, project.id, syncProjectCursor]);
+
+  const handleAutoArrange = useCallback(() => {
+    const nodeSizes = measureCanvasNodeSizes(containerRef.current);
+    const nextPositions = computeAutoArrangeLayout({
+      sceneCount: scenesRef.current.length,
+      assetCount: assetsRef.current.length,
+      isIngredients,
+      hasRelease: Boolean(releaseNodeRef.current),
+      hasTimelinePreview: Boolean(timelinePreviewNodeRef.current),
+      nodeSizes,
+      defaults: {
+        cardWidth: CARD_WIDTH,
+        timelineCardWidth: TIMELINE_CARD_WIDTH,
+        rootWidth: ROOT_WIDTH,
+        rootHeight: ROOT_HEIGHT,
+        branchHeight: BRANCH_HEIGHT,
+        frameHeight: FRAME_HEIGHT,
+        videoHeight: VIDEO_HEIGHT,
+        colGap: COL_GAP,
+      },
+    });
+    nodePositionsRef.current = nextPositions;
+    setNodePositions(nextPositions);
+    if (!managerRunning) {
+      const nextSnapshot: CinemaFlowProjectState = {
+        ...persistableSnapshotRef.current,
+        nodePositions: nextPositions,
+      };
+      void saveSnapshotNow(nextSnapshot, JSON.stringify(nextSnapshot));
+    }
+  }, [isIngredients, managerRunning, saveSnapshotNow]);
+
   // Fit View
   const fitView = useCallback(() => {
     if (!containerRef.current) return;
@@ -3030,13 +3136,18 @@ export function CinemaFlowCanvas(props: {
       CARD_WIDTH * 2 + COL_GAP * 2 + numCols * CARD_WIDTH + (numCols - 1) * COL_GAP + 140;
     const totalContentHeight =
       scenesRef.current.length > 0 ? (isIngredients ? 2320 : 2860) : 1080;
-    const padding = 40;
-    const scaleX = (containerWidth - padding * 2) / totalContentWidth;
-    const scaleY = (containerHeight - padding * 2) / totalContentHeight;
-    const zoom = Math.min(1.0, Math.max(0.2, Math.min(scaleX, scaleY)));
-    const x = Math.max(20, (containerWidth - totalContentWidth * zoom) / 2);
-    const y = 24;
-    setTransform({ x, y, zoom });
+    const nextTransform = computeFitViewTransform({
+      containerWidth,
+      containerHeight,
+      nodePositions: nodePositionsRef.current,
+      nodeSizes: measureCanvasNodeSizes(containerRef.current),
+      fallbackWidth: totalContentWidth,
+      fallbackHeight: totalContentHeight,
+      defaultCardWidth: CARD_WIDTH,
+      timelineCardWidth: TIMELINE_CARD_WIDTH,
+      rootWidth: ROOT_WIDTH,
+    });
+    setTransform(nextTransform);
   }, [isIngredients]);
 
   const handleZoom = (delta: number) => {
@@ -6104,6 +6215,15 @@ export function CinemaFlowCanvas(props: {
               >
                 Fit
               </button>
+              <button
+                type="button"
+                className="cf-zoom-btn cf-arrange-btn"
+                onClick={handleAutoArrange}
+                title={t("cf.autoArrange")}
+                aria-label={t("cf.autoArrange")}
+              >
+                Auto arrange
+              </button>
             </div>
           </div>
 
@@ -6558,6 +6678,9 @@ export function CinemaFlowCanvas(props: {
               )}
               isPortHovered={hoveredInPort === RELEASE_NODE_KEY}
               isDownloadingZip={isDownloadingReleaseZip}
+              isRefreshing={isRefreshingDeliveryNodes}
+              refreshError={deliveryRefreshError}
+              onRefresh={() => void handleRefreshDeliveryNodes()}
               onInputPortClick={(e) => handleInputPortClick(e, RELEASE_NODE_KEY)}
               onConnectAllVideos={handleConnectAllVideosToRelease}
               onDownloadZip={() => void handleDownloadReleaseZip()}
@@ -6580,6 +6703,10 @@ export function CinemaFlowCanvas(props: {
                     pendingConnectOutSide === "bottom"),
               )}
               isPortHovered={hoveredInPort === TIMELINE_NODE_KEY}
+              isRefreshing={isRefreshingDeliveryNodes}
+              refreshError={deliveryRefreshError}
+              refreshSignal={timelineRefreshSignal}
+              onRefresh={() => void handleRefreshDeliveryNodes()}
               onInputPortClick={(e) => handleInputPortClick(e, TIMELINE_NODE_KEY)}
               onConnectAllVideos={handleConnectAllVideosToTimeline}
               onDelete={handleDeleteTimelinePreviewNode}
