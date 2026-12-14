@@ -1,6 +1,7 @@
 import {
   checkProductionQuotas,
   getActiveProductionLoadMap,
+  getAgentUsageMetricsMap,
   hasProductionQuota,
   isNonGmailEmail,
   isWorkerInCooldown,
@@ -11,6 +12,12 @@ import {
   type DispatchPolicyCandidate,
 } from "./productionQuota.js";
 export { parseTokenMagnitude, isNonGmailEmail } from "./productionQuota.js";
+import {
+  buildScopedReconcilePlan,
+  resolveCharacterRefsForTarget,
+  targetKeyForAsset,
+  targetKeyForSceneNode,
+} from "./characterScope.js";
 import { productionPolicy, qaFailureDecision } from "./productionSettings.js";
 import { enqueueProductionImage } from "./imageJobs.js";
 import { validateRasterImage } from "./imageProviders.js";
@@ -1811,6 +1818,7 @@ export async function askRelayController(
   images: string[],
   signal?: AbortSignal,
   recipientOverride?: string,
+  options?: { allowUnreportedQuota?: boolean },
 ): Promise<Obj> {
   const { ac: abort, release: releaseProjectAc } = trackProjectController(
     m.project_id,
@@ -1821,7 +1829,14 @@ export async function askRelayController(
     const controller = await resolveMuseModel(m.owner_id, targetRecipient);
     if (abort.signal.aborted || !projectExists(m.project_id)) throw new Error("project_deleted");
     if (!controller?.cap_chat) throw new Error("controller_unavailable");
-    await requireProductionQuota(m.owner_id, controller, abort.signal);
+    if (options?.allowUnreportedQuota) {
+      const latestReport = getAgentUsageMetricsMap(m.owner_id).get(controller.recipient.toLowerCase());
+      if (latestReport && !hasProductionQuota(latestReport)) {
+        throw new Error("agent_quota_unavailable");
+      }
+    } else {
+      await requireProductionQuota(m.owner_id, controller, abort.signal);
+    }
     const workspace = await ensureStudioWorkspace(m.project_id, m.owner_id);
     if (abort.signal.aborted || !projectExists(m.project_id)) throw new Error("project_deleted");
     const rules = workspace
@@ -2800,25 +2815,10 @@ async function processQaJob(
   }
 }
 
-function extractCharacterRefPaths(state: Obj): string[] {
-  if (!Array.isArray(state.characterImages)) return [];
-  const refs: string[] = [];
-  for (const item of state.characterImages) {
-    const raw =
-      typeof item === "string"
-        ? item.trim()
-        : item && typeof item === "object" && typeof item.file_path === "string"
-          ? item.file_path.trim()
-          : "";
-    if (!raw || !parseGatewayFilePath(raw)) continue;
-    if (!refs.includes(raw)) refs.push(raw);
-  }
-  return refs;
-}
-
-function getValidCharacterRefs(state: Obj, ownerId: string): string[] {
-  return extractCharacterRefPaths(state).filter(
-    (fp) => getGatewayFileForOwner(fp, ownerId) !== null,
+function getScopedCharacterReconcilePlan(state: Obj, ownerId: string) {
+  return buildScopedReconcilePlan(
+    state,
+    (fp) => Boolean(parseGatewayFilePath(fp)) && getGatewayFileForOwner(fp, ownerId) !== null,
   );
 }
 
@@ -2865,47 +2865,65 @@ async function reconcileCharacterPrompts(
     const state = JSON.parse(tool.state_json) as Obj;
     const scenes = Array.isArray(state.scenes) ? state.scenes : [];
     const assets = Array.isArray(state.assets) ? state.assets : [];
-    const charAssets = assets
-      .map((asset: Obj, assetIndex: number) => ({ assetIndex, asset }))
-      .filter(({ asset }) => asset && typeof asset === "object" && asset.usesCharacterRef === true);
-    if (!scenes.length) return;
+    const plan = getScopedCharacterReconcilePlan(state, ownerId);
+    const activeScenes = plan.sceneNodeRefs.filter(
+      (s) => s.start.length > 0 || s.end.length > 0 || s.video.length > 0,
+    );
+    const activeAssets = plan.assetRefs.filter((a) => a.refs.length > 0);
+    if (!scenes.length || (activeScenes.length === 0 && activeAssets.length === 0)) return;
 
     const images: string[] = [];
-    for (const ref of charRefs.slice(0, 4)) {
+    for (const ref of charRefs) {
       images.push(...(await qaImages(ref, ownerId)));
       if (ac.signal.aborted || !projectExists(projectId)) return;
     }
     if (!images.length) return;
+    const slotTarget = getSlotTarget(tool, m, 1);
+    const askImages =
+      slotTarget?.kind === "muse" && images.length > 3
+        ? await packQaMediaImages([], images, 3)
+        : images;
 
     const directive =
-      charAssets.length > 0
-        ? "Inspect the attached character reference image(s). Rewrite ONLY conflicting character appearance, ethnicity, hair color/style, skin tone, age, and wardrobe descriptions across all scenes and any character-referenced assets (where usesCharacterRef is true) so every human subject matches the attached character reference image(s) 100% faithfully. Keep camera framing, lighting, props, action, duration, and Negative blocks completely intact. Return JSON: { scenes: Array<{ scene: number, startPrompt: string, endPrompt: string, videoPrompt: string }>, assets?: Array<{ assetIndex: number, prompt: string }> }."
-        : "Inspect the attached character reference image(s). Rewrite ONLY conflicting character appearance, ethnicity, hair color/style, skin tone, age, and wardrobe descriptions across all scenes so every human subject matches the attached character reference image(s) 100% faithfully. Keep camera framing, lighting, props, action, duration, and Negative blocks completely intact. Return JSON: { scenes: Array<{ scene: number, startPrompt: string, endPrompt: string, videoPrompt: string }> }.";
+      activeAssets.length > 0
+        ? "Inspect the attached character reference image(s). Rewrite ONLY conflicting character appearance, ethnicity, hair color/style, skin tone, age, and wardrobe descriptions across the provided scoped scenes/nodes and scoped assets so every human subject matches its scoped character reference image(s) 100% faithfully. Keep camera framing, lighting, props, action, duration, and Negative blocks completely intact. Return JSON: { scenes: Array<{ scene: number, startPrompt?: string, endPrompt?: string, videoPrompt?: string }>, assets?: Array<{ assetIndex: number, prompt: string }> }."
+        : "Inspect the attached character reference image(s). Rewrite ONLY conflicting character appearance, ethnicity, hair color/style, skin tone, age, and wardrobe descriptions across the provided scoped scenes/nodes so every human subject matches its scoped character reference image(s) 100% faithfully. Keep camera framing, lighting, props, action, duration, and Negative blocks completely intact. Return JSON: { scenes: Array<{ scene: number, startPrompt?: string, endPrompt?: string, videoPrompt?: string }> }.";
 
     const inputPayload: Obj = {
-      scenes: scenes.map((s: Obj, idx: number) => ({
-        scene: idx,
-        startPrompt: typeof s?.startFrame?.prompt === "string" ? s.startFrame.prompt : "",
-        endPrompt: typeof s?.endFrame?.prompt === "string" ? s.endFrame.prompt : "",
-        videoPrompt:
-          typeof s?.video?.customVideoPrompt === "string" && s.video.customVideoPrompt.trim()
-            ? s.video.customVideoPrompt
-            : typeof s?.plan?.videoPrompt === "string"
-              ? s.plan.videoPrompt
-              : "",
-      })),
+      scenes: activeScenes.map((scope) => {
+        const s = scenes[scope.sceneIndex] as Obj | undefined;
+        const entry: Obj = { scene: scope.sceneIndex };
+        if (scope.start.length > 0) {
+          entry.startPrompt = typeof s?.startFrame?.prompt === "string" ? s.startFrame.prompt : "";
+        }
+        if (scope.end.length > 0) {
+          entry.endPrompt = typeof s?.endFrame?.prompt === "string" ? s.endFrame.prompt : "";
+        }
+        if (scope.video.length > 0) {
+          entry.videoPrompt =
+            typeof s?.video?.customVideoPrompt === "string" && s.video.customVideoPrompt.trim()
+              ? s.video.customVideoPrompt
+              : typeof s?.plan?.videoPrompt === "string"
+                ? s.plan.videoPrompt
+                : "";
+        }
+        return entry;
+      }),
     };
-    if (charAssets.length > 0) {
-      inputPayload.assets = charAssets.map(({ assetIndex, asset }) => ({
-        assetIndex,
-        id: typeof asset.id === "string" ? asset.id : `asset_${assetIndex}`,
-        nameVi: typeof asset.nameVi === "string" ? asset.nameVi : "",
-        kind: typeof asset.kind === "string" ? asset.kind : "other",
-        prompt: typeof asset.prompt === "string" ? asset.prompt : "",
-      }));
+    if (activeAssets.length > 0) {
+      inputPayload.assets = activeAssets.map(({ assetIndex }) => {
+        const asset = (assets[assetIndex] ?? {}) as Obj;
+        return {
+          assetIndex,
+          id: typeof asset.id === "string" ? asset.id : `asset_${assetIndex}`,
+          nameVi: typeof asset.nameVi === "string" ? asset.nameVi : "",
+          kind: typeof asset.kind === "string" ? asset.kind : "other",
+          prompt: typeof asset.prompt === "string" ? asset.prompt : "",
+        };
+      });
     }
 
-    const response = await ask(tool, m, directive, inputPayload, images, ac.signal);
+    const response = await ask(tool, m, directive, inputPayload, askImages, ac.signal);
     if (ac.signal.aborted || !projectExists(projectId)) return;
 
     if (!Array.isArray(response.scenes)) {
@@ -2926,7 +2944,8 @@ async function reconcileCharacterPrompts(
         .get(projectId, ownerId) as Obj | undefined;
       if (!freshTool) return;
       const freshState = JSON.parse(freshTool.state_json) as Obj;
-      if (getValidCharacterRefs(freshState, ownerId).join("|") !== charRefsKey) return;
+      const freshPlan = getScopedCharacterReconcilePlan(freshState, ownerId);
+      if (freshPlan.key !== charRefsKey) return;
 
       const freshScenes = Array.isArray(freshState.scenes) ? freshState.scenes : [];
       for (const entry of response.scenes as Obj[]) {
@@ -2936,9 +2955,11 @@ async function reconcileCharacterPrompts(
           continue;
         }
         const sceneObj = freshScenes[idx];
-        if (!sceneObj || typeof sceneObj !== "object") continue;
+        const sceneScope = freshPlan.sceneNodeRefs[idx];
+        if (!sceneObj || typeof sceneObj !== "object" || !sceneScope) continue;
 
         if (
+          sceneScope.start.length > 0 &&
           !isNodeSelected(sceneObj, "startFrame") &&
           typeof entry.startPrompt === "string" &&
           entry.startPrompt.trim() &&
@@ -2951,6 +2972,7 @@ async function reconcileCharacterPrompts(
           stateUpdated = true;
         }
         if (
+          sceneScope.end.length > 0 &&
           !isNodeSelected(sceneObj, "endFrame") &&
           typeof entry.endPrompt === "string" &&
           entry.endPrompt.trim() &&
@@ -2963,6 +2985,7 @@ async function reconcileCharacterPrompts(
           stateUpdated = true;
         }
         if (
+          sceneScope.video.length > 0 &&
           !isNodeSelected(sceneObj, "video") &&
           typeof entry.videoPrompt === "string" &&
           entry.videoPrompt.trim() &&
@@ -2986,7 +3009,8 @@ async function reconcileCharacterPrompts(
             continue;
           }
           const assetObj = freshAssets[idx];
-          if (!assetObj || typeof assetObj !== "object" || assetObj.usesCharacterRef !== true) {
+          const assetScope = freshPlan.assetRefs[idx];
+          if (!assetObj || typeof assetObj !== "object" || !assetScope || assetScope.refs.length === 0) {
             continue;
           }
           if (
@@ -3011,7 +3035,7 @@ async function reconcileCharacterPrompts(
       save(freshMgr, freshProgress);
       log(
         freshMgr,
-        `Đã đồng bộ tham chiếu nhân vật cho ${freshScenes.length} cảnh${reconciledAssetCount > 0 ? ` và ${reconciledAssetCount} tài sản` : ""}`,
+        `Đã đồng bộ tham chiếu nhân vật cho ${activeScenes.length} cảnh${reconciledAssetCount > 0 ? ` và ${reconciledAssetCount} tài sản` : ""}`,
       );
     }).immediate();
 
@@ -3053,26 +3077,11 @@ async function reconcileCharacterPrompts(
   }
 }
 
-function hasValidCharacterImages(state: Obj): boolean {
-  return (
-    Array.isArray(state.characterImages) &&
-    state.characterImages.some(
-      (x: unknown) =>
-        (typeof x === "string" && x.trim().length > 0) ||
-        (Boolean(x) &&
-          typeof x === "object" &&
-          typeof (x as Obj).file_path === "string" &&
-          (x as Obj).file_path.trim().length > 0),
-    )
-  );
-}
-
 function buildDispatchPrompt(
   state: Obj,
   progress: ManagerProgress,
   target: ReadyNode,
 ): string {
-  const hasCharRefs = hasValidCharacterImages(state);
   if (target.targetType === "asset") {
     const key = assetNodeKey(target.assetIndex);
     const nodeState = progress.nodes[key];
@@ -3085,7 +3094,11 @@ function buildDispatchPrompt(
     if (TOPOLOGY_LEAK_RE.test(prompt)) {
       throw new Error("production_prompt_exposes_agent_topology");
     }
-    if (hasCharRefs && asset?.usesCharacterRef === true && !prompt.startsWith(CHAR_REF_LOCK_PREFIX)) {
+    const hasCharRefs = resolveCharacterRefsForTarget(
+      state,
+      targetKeyForAsset(target.assetIndex),
+    ).length > 0;
+    if (hasCharRefs && !prompt.startsWith(CHAR_REF_LOCK_PREFIX)) {
       return `${CHAR_REF_LOCK_PREFIX}${prompt}`.slice(0, 4000);
     }
     return prompt;
@@ -3106,6 +3119,10 @@ function buildDispatchPrompt(
   if (TOPOLOGY_LEAK_RE.test(prompt)) {
     throw new Error("production_prompt_exposes_agent_topology");
   }
+  const hasCharRefs = resolveCharacterRefsForTarget(
+    state,
+    targetKeyForSceneNode(target.scene, target.node),
+  ).length > 0;
   if (hasCharRefs && !prompt.startsWith(CHAR_REF_LOCK_PREFIX)) {
     return `${CHAR_REF_LOCK_PREFIX}${prompt}`.slice(0, 4000);
   }
@@ -3166,25 +3183,22 @@ function getIncomingEdgeRefs(
 }
 
 function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): string[] {
-  const charRefs: string[] = Array.isArray(state.characterImages)
-    ? state.characterImages
-        .map((x: unknown) =>
-          typeof x === "string"
-            ? x.trim()
-            : x && typeof x === "object" && typeof (x as Obj).file_path === "string"
-              ? (x as Obj).file_path.trim()
-              : "",
-        )
-        .filter(Boolean)
-    : [];
-
   if (target.targetType === "asset") {
-    const asset = Array.isArray(state.assets) ? state.assets[target.assetIndex] : undefined;
-    return asset?.usesCharacterRef === true ? charRefs.slice(0, 4) : [];
+    const charRefs = resolveCharacterRefsForTarget(state, targetKeyForAsset(target.assetIndex));
+    if (charRefs.length > 4) {
+      throw new Error(
+        `Vượt giới hạn tham chiếu ảnh (${charRefs.length}/4). Vui lòng ngắt bớt đường nối hoặc ảnh nhân vật.`,
+      );
+    }
+    return charRefs;
   }
 
   const scene = state.scenes[target.scene];
   if (target.node === "video") {
+    const charRefs = resolveCharacterRefsForTarget(
+      state,
+      targetKeyForSceneNode(target.scene, "video"),
+    );
     const baseRefs = isIngredients
       ? getIngredientImagePaths(scene)
       : [getSelectedFilePath(scene, "startFrame"), getSelectedFilePath(scene, "endFrame")].filter(Boolean);
@@ -3211,12 +3225,19 @@ function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): st
         }
       }
     }
-    const merged = Array.from(new Set([...baseRefs, ...videoAssetRefs].filter(Boolean)));
-    if (merged.length > 6) {
-      throw new Error(`Vượt giới hạn tham chiếu video (${merged.length}/6). Vui lòng ngắt bớt đường nối tài sản hoặc tham chiếu.`);
+    const merged = Array.from(new Set([...baseRefs, ...videoAssetRefs, ...charRefs].filter(Boolean)));
+    if (merged.length > 5) {
+      throw new Error(
+        `Vượt giới hạn tham chiếu video (${merged.length}/5). Vui lòng ngắt bớt đường nối tài sản hoặc tham chiếu.`,
+      );
     }
     return merged;
   }
+
+  const charRefs = resolveCharacterRefsForTarget(
+    state,
+    targetKeyForSceneNode(target.scene, target.node),
+  );
 
   const hasExplicitEdges = Array.isArray(state.imageEdges);
   const incoming = getIncomingEdgeRefs(state, target.scene, target.node, isIngredients);
@@ -4616,9 +4637,10 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
       const busyRecipients = getBusyRecipients(freshMgr.owner_id, nowUnix);
       const activeLoadMap = getActiveProductionLoadMap(freshMgr.owner_id, nowUnix);
 
-      // 4.5. Reconcile scene & character-linked asset prompts once against attached character reference images before dispatching.
-      const charRefs = getValidCharacterRefs(state, freshMgr.owner_id);
-      const charRefsKey = charRefs.join("|");
+      // 4.5. Reconcile scoped scene & asset prompts once against attached character reference images before dispatching.
+      const reconcilePlan = getScopedCharacterReconcilePlan(state, freshMgr.owner_id);
+      const charRefs = reconcilePlan.allRefs;
+      const charRefsKey = reconcilePlan.key;
       if (charRefs.length > 0 && progress.reconciledCharKey !== charRefsKey) {
         reconcileLaunch = { charRefs, charRefsKey };
         dispatchIdleKeepalives({

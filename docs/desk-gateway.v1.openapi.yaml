@@ -89,6 +89,36 @@ paths:
         content:
           application/json:
             schema: {$ref: '#/components/schemas/PatchProject'}
+  /projects/{project_id}/config:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    patch:
+      operationId: patchProjectConfig
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProjectConfigResponse'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PatchProjectConfig'}
   /projects/{project_id}/storyboard:
     parameters:
     - name: project_id
@@ -746,14 +776,7 @@ components:
         orchestrator: {$ref: '#/components/schemas/Orchestrator'}
         state: {$ref: '#/components/schemas/ProjectState'}
         config:
-          type: object
-          description: Saved Studio production settings returned by GET /projects/{id}.
-          properties:
-            aspect_ratio: {type: string}
-            image_count: {type: integer}
-            video_count: {type: integer}
-            video_duration: {type: integer}
-          required: [aspect_ratio, image_count, video_count, video_duration]
+          $ref: '#/components/schemas/ProjectConfig'
         status:
           type: string
           enum:
@@ -830,6 +853,83 @@ components:
       - category
       - totalDurationSeconds
       - scenes
+    QualityTier:
+      type: string
+      enum:
+      - fast
+      - balanced
+      - strict
+    QaMode:
+      type: string
+      enum:
+      - none
+      - careful
+      - strict
+    QualityRequirements:
+      type: object
+      properties:
+        capable_image_count: {type: integer, minimum: 0}
+        live_image_count: {type: integer, minimum: 0}
+        capable_video_count: {type: integer, minimum: 0}
+        live_video_count: {type: integer, minimum: 0}
+        image_min_workers: {type: integer, minimum: 1}
+        video_min_workers: {type: integer, minimum: 1}
+        image_threshold_reachable: {type: boolean}
+        video_threshold_reachable: {type: boolean}
+      required:
+      - capable_image_count
+      - live_image_count
+      - capable_video_count
+      - live_video_count
+      - image_min_workers
+      - video_min_workers
+      - image_threshold_reachable
+      - video_threshold_reachable
+    ProjectConfig:
+      type: object
+      description: Saved Studio production settings returned by GET /projects/{id}.
+      properties:
+        aspect_ratio: {type: string}
+        image_count: {type: integer, minimum: 1}
+        video_count: {type: integer, minimum: 1}
+        video_duration: {type: integer, minimum: 1}
+        quality_tier: {$ref: '#/components/schemas/QualityTier'}
+        qa_mode: {$ref: '#/components/schemas/QaMode'}
+        quality_requirements: {$ref: '#/components/schemas/QualityRequirements'}
+      required:
+      - aspect_ratio
+      - image_count
+      - video_count
+      - video_duration
+      - quality_tier
+      - qa_mode
+      - quality_requirements
+    PatchProjectConfig:
+      type: object
+      properties:
+        aspect_ratio:
+          type: string
+          enum: ['9:16', '16:9', '1:1', '4:5', '3:4']
+        image_count:
+          type: integer
+          minimum: 1
+        video_count:
+          type: integer
+          minimum: 1
+        video_duration:
+          type: integer
+          minimum: 1
+          maximum: 60
+        quality_tier: {$ref: '#/components/schemas/QualityTier'}
+        qa_mode: {$ref: '#/components/schemas/QaMode'}
+    ProjectConfigResponse:
+      allOf:
+      - $ref: '#/components/schemas/ProjectConfig'
+      - type: object
+        properties:
+          state_revision: {type: integer, minimum: 0}
+          updated_at: {type: string, format: date-time}
+        required: [state_revision, updated_at]
     CreateProject:
       type: object
       properties:
@@ -851,6 +951,8 @@ components:
           items:
             type: string
             format: uuid
+        quality_tier: {$ref: '#/components/schemas/QualityTier'}
+        qa_mode: {$ref: '#/components/schemas/QaMode'}
       required:
       - name
     ProjectResponse:
@@ -955,11 +1057,11 @@ components:
           - video
         reference_asset_ids:
           type: array
-          maxItems: 6
+          maxItems: 5
           items:
             type: string
             format: uuid
-          description: Tối đa 4 với image và 6 với video.
+          description: Tối đa 4 với image, 2 với video mode frames và 5 với video mode ingredients (tính cả tham chiếu nhân vật theo scope).
         aspect_ratio:
           type: string
           enum:
@@ -972,10 +1074,10 @@ components:
         count:
           type: [integer, 'null']
           minimum: 1
-          description: Omission or null uses the project's video_count or image_count. The limit is 10 or the number of configured workers, whichever is greater.
+          description: Omission or null uses the project's video_count or image_count (at least ceil(capable_workers / 2) in strict tier). The limit is 10 or the number of configured workers, whichever is greater.
         review_candidates:
           type: boolean
-          description: Return generated candidates for explicit selection.
+          description: Return generated candidates for explicit selection. Defaults to false when qa_mode=none and true when qa_mode=careful|strict.
         keep_existing:
           type: boolean
           default: false
@@ -1122,6 +1224,24 @@ components:
           type: [string, 'null']
         retryable:
           type: boolean
+        quality_tier:
+          $ref: '#/components/schemas/QualityTier'
+        qa_mode:
+          $ref: '#/components/schemas/QaMode'
+        distinct_worker_count:
+          type: integer
+          minimum: 0
+          description: Distinct workers that produced valid output (when succeeded) or are assigned/succeeded (while running).
+        required_min_workers:
+          type: integer
+          minimum: 1
+          description: Minimum distinct workers required by the job's quality tier (ceil(capable / 2) for strict).
+        quality_threshold_met:
+          type: boolean
+          description: True only when distinct_worker_count >= required_min_workers and job is not failed/cancelled.
+        quality_warning:
+          type: [string, 'null']
+          description: Present when quality_threshold_met is false.
         error:
           oneOf:
           - type: object
@@ -1439,11 +1559,58 @@ components:
       required:
       - project_id
       - scope
+    QualityPresetTier:
+      type: object
+      properties:
+        tier: {$ref: '#/components/schemas/QualityTier'}
+        label_vi: {type: string}
+        image_count: {type: integer, minimum: 1}
+        video_count: {type: integer, minimum: 1}
+        qa_mode: {$ref: '#/components/schemas/QaMode'}
+        review_candidates: {type: boolean}
+        min_qa_pass_score: {type: integer}
+        image_min_workers: {type: integer, minimum: 1}
+        video_min_workers: {type: integer, minimum: 1}
+        image_threshold_reachable: {type: boolean}
+        video_threshold_reachable: {type: boolean}
+      required:
+      - tier
+      - label_vi
+      - image_count
+      - video_count
+      - qa_mode
+      - review_candidates
+      - image_min_workers
+      - video_min_workers
+      - image_threshold_reachable
+      - video_threshold_reachable
     Capabilities:
       type: object
       properties:
         can_create_projects:
           type: boolean
+        supports_frame_candidate_review:
+          type: boolean
+        supports_character_reference:
+          type: boolean
+        quality_presets:
+          type: object
+          properties:
+            question_vi: {type: string}
+            worker_summary:
+              type: object
+              properties:
+                capable_image_count: {type: integer, minimum: 0}
+                live_image_count: {type: integer, minimum: 0}
+                capable_video_count: {type: integer, minimum: 0}
+                live_video_count: {type: integer, minimum: 0}
+            tiers:
+              type: array
+              items: {$ref: '#/components/schemas/QualityPresetTier'}
+          required:
+          - question_vi
+          - worker_summary
+          - tiers
         projects:
           type: array
           items: {$ref: '#/components/schemas/ProjectGrant'}
@@ -1454,6 +1621,11 @@ components:
             enum:
             - image
             - video
+        muses:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
       required:
       - can_create_projects
       - projects

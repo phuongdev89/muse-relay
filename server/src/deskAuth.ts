@@ -4,6 +4,7 @@ import { sha256Hex } from "./apikeys.js";
 import { getOwnerAuth, requireAdminAuth } from "./auth.js";
 import { db, insertUsageRow } from "./db.js";
 import { isMuseLive } from "./gateway.js";
+import { buildDeskQualityPresets } from "./productionSettings.js";
 
 interface DeskPrincipal {
   id: string;
@@ -270,10 +271,21 @@ export const deskCapabilities: RequestHandler = (req, res) => {
       token_rotated_at: row.token_rotated_at,
     }),
   }));
+  const capableImageCount = muses.filter((m) => m.cap_image).length;
+  const liveImageCount = muses.filter((m) => m.cap_image && m.online).length;
+  const capableVideoCount = muses.filter((m) => m.cap_video).length;
+  const liveVideoCount = muses.filter((m) => m.cap_video && m.online).length;
+  const quality_presets = buildDeskQualityPresets({
+    capableImageCount,
+    liveImageCount,
+    capableVideoCount,
+    liveVideoCount,
+  });
   res.json({
     can_create_projects: principal.canCreateProjects,
     supports_frame_candidate_review: true,
     supports_character_reference: true,
+    quality_presets,
     projects,
     media: Object.entries(available).filter(([, enabled]) => enabled === 1).map(([kind]) => kind),
     muses,

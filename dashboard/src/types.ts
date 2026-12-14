@@ -439,6 +439,13 @@ export interface CinemaFlowTimelinePreviewState {
   createdAt?: number;
 }
 
+export interface CinemaFlowCharacterState {
+  id: string;
+  nameVi: string;
+  prompt: string;
+  images: CinemaFlowMediaRef[];
+}
+
 export interface CinemaFlowProjectState {
   version?: string;
   topicInput: string;
@@ -452,9 +459,13 @@ export interface CinemaFlowProjectState {
   autoReuseImages: boolean;
   managerTimeoutSeconds?: number;
   qaPassScore?: number;
+  deskQualityTier?: "fast" | "balanced" | "strict" | null;
+  deskQaMode?: "none" | "careful" | "strict";
   imageAgentId?: string | null;
   characterPrompt?: string;
   characterImages: CinemaFlowMediaRef[];
+  characters?: CinemaFlowCharacterState[];
+  characterEdges?: CinemaFlowEdge[];
   assets?: CinemaFlowAssetState[];
   storyboard: CinemaFlowStoryboard | null;
   scenes: CinemaFlowSceneState[];

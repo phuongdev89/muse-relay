@@ -1,4 +1,10 @@
-import type { CinemaFlowAssetState, CinemaFlowEdge, CinemaFlowMediaRef, CinemaFlowSceneState } from "../../types";
+import type {
+  CinemaFlowAssetState,
+  CinemaFlowCharacterState,
+  CinemaFlowEdge,
+  CinemaFlowMediaRef,
+  CinemaFlowSceneState,
+} from "../../types";
 
 export interface CanvasPreviewMedia {
   file_path: string;
@@ -10,8 +16,14 @@ export interface CanvasPreviewMedia {
   isCandidate?: boolean;
 }
 
+function isCharacterStateList(
+  items: ReadonlyArray<CinemaFlowMediaRef | CinemaFlowCharacterState>,
+): items is CinemaFlowCharacterState[] {
+  return items.length > 0 && "images" in items[0]! && Array.isArray(items[0]!.images);
+}
+
 export function canvasPreviewImages(
-  characters: CinemaFlowMediaRef[],
+  characters: CinemaFlowMediaRef[] | CinemaFlowCharacterState[],
   scenes: CinemaFlowSceneState[],
   assets: CinemaFlowAssetState[] = [],
   opts?: { isIngredients?: boolean },
@@ -43,7 +55,13 @@ export function canvasPreviewImages(
     selectedMedia.forEach((item) => pushItem(item, false));
     candidateMedia.forEach((item) => pushItem(item, true));
   };
-  add("characters", "Characters", characters, [], (index) => `Character #${index + 1}`);
+  if (isCharacterStateList(characters)) {
+    characters.forEach((char) =>
+      add(char.id, char.nameVi, char.images, [], (index) => `${char.nameVi} #${index + 1}`),
+    );
+  } else {
+    add("characters", "Characters", characters, [], (index) => `Character #${index + 1}`);
+  }
   assets.forEach((asset, index) =>
     add(
       `asset_${index}`,
@@ -221,7 +239,18 @@ export function canvasPreviewObjective(
   media: CanvasPreviewMedia,
   scenes: CinemaFlowSceneState[],
   assets: CinemaFlowAssetState[] = [],
+  characters: CinemaFlowCharacterState[] = [],
 ) {
+  if (media.nodeKey && /^character(?:_\d+|_[A-Za-z0-9-]+)?$/.test(media.nodeKey)) {
+    const char = characters.find((c) => c.id === media.nodeKey);
+    const prompt = char?.prompt?.trim() ?? "";
+    return {
+      prompt,
+      mediaKey: JSON.stringify(
+        char ? [media.type, "character", char.id] : [media.type, "character", null, media.file_path],
+      ),
+    };
+  }
   const [nodeType, index] = media.nodeKey?.split("_") ?? [];
   const scene = scenes[Number(index)];
   const asset = nodeType === "asset" ? assets[Number(index)] : undefined;
@@ -241,7 +270,7 @@ export function canvasPreviewObjective(
   };
 }
 
-/** Returns `nodeKey` (`asset_N`, `start_N`, or `end_N`) when `media` is an image on an unapproved node, else null. */
+/** Returns `nodeKey` (`character_*`, `asset_N`, `start_N`, or `end_N`) when `media` is an image on an unapproved node, else null. */
 export function getUnapprovedImageNodeKey(
   media: CanvasPreviewMedia | null | undefined,
   scenes: CinemaFlowSceneState[],
@@ -250,6 +279,9 @@ export function getUnapprovedImageNodeKey(
   if (!media || media.type !== "image" || !media.nodeKey) return null;
   if (media.nodeKey === "characters" || media.nodeKey === "character") {
     return "character";
+  }
+  if (/^character(?:_\d+|_[A-Za-z0-9-]+)$/.test(media.nodeKey)) {
+    return media.nodeKey;
   }
   const match = /^(asset|start|end)_(\d+)$/.exec(media.nodeKey);
   if (!match) return null;
