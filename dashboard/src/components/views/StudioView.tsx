@@ -38,7 +38,6 @@ import {
 import { NavigationLink } from "../common/NavigationLink";
 import { ErrorMsg, Modal, toast } from "../common/ui";
 import { ToolProjectModal } from "../modals/ToolProjectModal";
-import { StudioResourcesModal } from "../studio/StudioResourcesModal";
 import { ProjectDoneButton } from "../studio/ProjectDoneButton";
 import { CinemaFlowCanvas } from "./CinemaFlowCanvas";
 import { CinemaFlowLlmCanvas } from "./CinemaFlowLlmCanvas";
@@ -134,7 +133,6 @@ export function StudioView(props: {
   const [projects, setProjects] = useState<ToolProject[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [resourcesOpen, setResourcesOpen] = useState(false);
   const [activeProject, setActiveProject] = useState<ToolProject | null>(null);
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [deepLinkLoading, setDeepLinkLoading] = useState<boolean>(() => Boolean(projectId));
@@ -470,17 +468,10 @@ export function StudioView(props: {
             openRequestIdRef.current = null;
             activeProjectRef.current = null;
             setActiveProject(null);
-            setResourcesOpen(false);
             onSelectProjectRef.current?.(null);
             void loadProjects();
           }}
           onEditAgents={() => setModalState({ open: true, project: activeProject })}
-          projectResourcesButton={
-            <button type="button" className="btn-ghost btn-sm" onClick={() => setResourcesOpen(true)}>
-              <LayersIcon size={12} />
-              <span>{lang === "vi" ? "Tài nguyên" : "Resources"}</span>
-            </button>
-          }
           onProjectUpdated={(updated) => {
             if (activeProjectRef.current?.id !== updated.id) return;
             if (projectIdRef.current && projectIdRef.current !== updated.id) return;
@@ -488,13 +479,6 @@ export function StudioView(props: {
           }}
         />
         {modalNode}
-        {resourcesOpen && (
-          <StudioResourcesModal
-            key={activeProject.id}
-            projectId={activeProject.id}
-            onClose={() => setResourcesOpen(false)}
-          />
-        )}
       </section>
     );
   }

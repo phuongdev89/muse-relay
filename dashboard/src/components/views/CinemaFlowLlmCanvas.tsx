@@ -74,7 +74,6 @@ import { tNow, useLang } from "../../lib/i18n";
 import { isImageAgent } from "../../lib/imageAgents";
 import {
   dedupeMediaRefs,
-  findStudioTool,
   formatDeskOperator,
   isDeskOrchestrated,
   isIngredientsTool,
@@ -129,15 +128,11 @@ import { NavigationLink } from "../common/NavigationLink";
 import {
   BotIcon,
   CheckIcon,
-  ChevronLeftIcon,
   DownloadIcon,
-  EditIcon,
   EyeIcon,
-  FileTextIcon,
   ImageIcon,
   LayersIcon,
   LockIcon,
-  PanelRightIcon,
   SlidersIcon,
   TrashIcon,
   UploadIcon,
@@ -148,6 +143,7 @@ import {
 } from "../common/Icons";
 import { Modal, copyText, toast } from "../common/ui";
 import { ProjectDoneButton } from "../studio/ProjectDoneButton";
+import { CanvasProjectHeader, CanvasViewportControls } from "./CanvasProjectHeader";
 import { CanvasImageUploadButton } from "../studio/CanvasImageUploadButton";
 import { CanvasCountSlider } from "../studio/CanvasCountSlider";
 import { KocPickerModal } from "../studio/KocPickerModal";
@@ -1882,7 +1878,6 @@ export function CinemaFlowLlmCanvas(props: {
   onToggleInspector: () => void;
   onBack: () => void;
   onEditAgents: () => void;
-  projectResourcesButton?: React.ReactNode;
   onProjectUpdated: (updated: ToolProject) => void;
 }) {
   const { project, muses, openaiAgents, inspectorOpen, onToggleInspector, onBack, onEditAgents } =
@@ -1890,7 +1885,6 @@ export function CinemaFlowLlmCanvas(props: {
   const { t, lang } = useLang();
   const isIngredients = isIngredientsTool(project.tool_id);
   const isDesk = isDeskOrchestrated(project);
-  const toolMeta = findStudioTool(project.tool_id);
 
   const [manager, setManager] = useState(project.manager);
   const [controllerRecipient, setControllerRecipient] = useState(project.manager?.controller_recipient ?? "");
@@ -5352,232 +5346,42 @@ export function CinemaFlowLlmCanvas(props: {
       />
 
       {/* Top Canvas Header */}
-      <header className="cf-topbar">
-        <div className="cf-topbar-left">
-          <button
-            type="button"
-            className="btn-ghost btn-sm"
-            onClick={() => void handleBackClick()}
-          >
-            <ChevronLeftIcon size={14} />
-            <span>{t("cf.backToProjects")}</span>
-          </button>
-
-          <div className="cf-brand-meta">
-            <span className="cf-brand-badge">{toolMeta.shortBadge}</span>
-            <div className="cf-project-title-wrap">
-              <strong className="cf-project-title">{project.name}</strong>
-              <span className="cf-version-pill">{toolMeta.name}</span>
-            </div>
-          </div>
-
-          <div className="cf-agent-pills">
-            <span className={`cf-agent-pill${isDesk ? "" : " openai"}`}>
-              <BotIcon size={12} />
-              <span>
-                {isDesk
-                  ? formatDeskOperator(project)
-                  : selectedController
-                    ? selectedController.name
-                    : assignedOpenai
-                      ? `${assignedOpenai.name} (${assignedOpenai.model})`
-                      : t("studio.missingAgent")}
-              </span>
+      <CanvasProjectHeader
+        projectName={project.name}
+        toolId={project.tool_id}
+        saveStatus={saveStatus}
+        inspectorOpen={inspectorOpen}
+        onBack={() => void handleBackClick()}
+        onToggleInspector={onToggleInspector}
+        onAddCharacter={managerRunning ? undefined : handleAddCharacter}
+        onAddAsset={managerRunning ? undefined : handleAddAsset}
+        onAddTimeline={timelinePreviewNode ? undefined : handleAddTimelinePreviewNode}
+        onAddRelease={releaseNode ? undefined : handleAddReleaseNode}
+        doneAction={<ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} confirmChange />}
+        agentName={isDesk
+          ? formatDeskOperator(project)
+          : manager?.active_controller_slot === 2 && secondaryControllerLabel
+            ? secondaryControllerLabel
+            : selectedController?.name ?? (assignedOpenai ? `${assignedOpenai.name} (${assignedOpenai.model})` : t("studio.missingAgent"))}
+        isDesk={isDesk}
+        deskQualityTier={deskQualityTier}
+        imageWorkers={imageMuses.length}
+        videoWorkers={videoMuses.length}
+        onEditAgents={onEditAgents}
+        onShowRules={() => setShowKnowledgeModal(true)}
+        notice={!isDesk && (secondaryControllerLabel || manager?.active_controller_slot === 2) && (
+          <span className={`cf-agent-pill cf-header-notice ${manager?.active_controller_slot === 2 ? "failover-active" : "backup"}`}
+            title={secondaryControllerLabel ? t("cf.secondaryControllerPill", { name: secondaryControllerLabel }) : t("cf.failoverSlotActiveNoTurns")}>
+            <span>
+              {manager?.active_controller_slot === 2
+                ? typeof manager.secondary_turns_remaining === "number" && manager.secondary_turns_remaining > 0
+                  ? t("cf.failoverSlotActive", { turns: manager.secondary_turns_remaining })
+                  : t("cf.failoverSlotActiveNoTurns")
+                : secondaryControllerLabel && t("cf.secondaryControllerPill", { name: secondaryControllerLabel })}
             </span>
-            {!isDesk && (secondaryControllerLabel || manager?.active_controller_slot === 2) && (
-              <span
-                className={`cf-agent-pill ${
-                  manager?.active_controller_slot === 2 ? "failover-active" : "backup"
-                }`}
-              >
-                {secondaryControllerLabel && (
-                  <span>{t("cf.secondaryControllerPill", { name: secondaryControllerLabel })}</span>
-                )}
-                {manager?.active_controller_slot === 2 && (
-                  <strong>
-                    {typeof manager.secondary_turns_remaining === "number" &&
-                    manager.secondary_turns_remaining > 0
-                      ? t("cf.failoverSlotActive", { turns: manager.secondary_turns_remaining })
-                      : t("cf.failoverSlotActiveNoTurns")}
-                  </strong>
-                )}
-              </span>
-            )}
-            {isDesk && deskQualityTier && (
-              <span className="cf-agent-pill desk-tier">
-                <span>{t("cf.deskTierBadge", { tier: deskQualityTier })}</span>
-              </span>
-            )}
-            <span className="cf-agent-pill muse">
-              <ImageIcon size={12} />
-              <span>{t("cf.rotatingImgMuses", { count: imageMuses.length })}</span>
-            </span>
-            {isDesk && deskQualityTier && (
-              <span className="cf-agent-pill desk-tier">
-                <span>{t("cf.deskTierBadge", { tier: deskQualityTier })}</span>
-              </span>
-            )}
-            <span className="cf-agent-pill muse">
-              <VideoIcon size={12} />
-              <span>{t("cf.rotatingVidMuses", { count: videoMuses.length })}</span>
-            </span>
-            <button type="button" className="btn-ghost btn-sm" onClick={onEditAgents}>
-              <EditIcon size={12} />
-              <span>{t("cf.editAgents")}</span>
-            </button>
-            {props.projectResourcesButton}
-          </div>
-        </div>
-
-        <div className="cf-topbar-right">
-          <div className="cf-topbar-group">
-            {!managerRunning && (
-              <>
-                <button
-                  type="button"
-                  className="btn-ghost btn-sm"
-                  onClick={handleAddCharacter}
-                  title={t("cf.addCharacterTitle")}
-                >
-                  {t("cf.addCharacterBtn")}
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-sm"
-                  onClick={handleAddAsset}
-                  title="Thêm node Tài sản"
-                >
-                  + Tài sản
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              disabled={Boolean(releaseNode)}
-              onClick={handleAddReleaseNode}
-              title={releaseNode ? "Đã có node Release (tối đa 1)" : "Thêm node Release"}
-            >
-              + Release
-            </button>
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              disabled={Boolean(timelinePreviewNode)}
-              onClick={handleAddTimelinePreviewNode}
-              title={
-                timelinePreviewNode
-                  ? "Đã có node Preview Timeline (tối đa 1)"
-                  : "Thêm node Preview Timeline"
-              }
-            >
-              + Timeline
-            </button>
-          </div>
-
-          <span className="cf-topbar-divider" aria-hidden="true" />
-
-          <div className="cf-topbar-group">
-            {(scenes.length > 0 || assets.length > 0) && (
-              <div className="cf-stats-pill">
-                {assets.length > 0 && (
-                  <>
-                    <span>
-                      {t("cf.assetsCount")} <strong>{assets.length}</strong>
-                    </span>
-                    {scenes.length > 0 && <span className="cf-sep">|</span>}
-                  </>
-                )}
-                {scenes.length > 0 && (
-                  <>
-                    <span>
-                      {t("cf.totalDuration")} <strong>{totalDurationSeconds}s</strong>
-                    </span>
-                    <span className="cf-sep">|</span>
-                    <span>
-                      {t("cf.sceneColumns")} <strong>{scenes.length}</strong>
-                    </span>
-                  </>
-                )}
-              </div>
-            )}
-
-            <span className={`cf-save-pill state-${saveStatus}`}>
-              {saveStatus === "saving"
-                ? t("cf.saveStatusSaving")
-                : saveStatus === "dirty"
-                  ? t("cf.saveStatusDirty")
-                  : saveStatus === "error"
-                    ? t("cf.saveStatusError")
-                    : t("cf.saveStatusSaved")}
-            </span>
-
-            <div className="cf-zoom-bar">
-              <button
-                type="button"
-                className="cf-zoom-btn"
-                onClick={() => handleZoom(-0.15)}
-                title={t("cf.zoomOut")}
-                aria-label={t("cf.zoomOut")}
-              >
-                −
-              </button>
-              <span className="cf-zoom-pct">{Math.round(transform.zoom * 100)}%</span>
-              <button
-                type="button"
-                className="cf-zoom-btn"
-                onClick={() => handleZoom(0.15)}
-                title={t("cf.zoomIn")}
-                aria-label={t("cf.zoomIn")}
-              >
-                +
-              </button>
-              <button
-                type="button"
-                className="cf-zoom-btn cf-fit-btn"
-                onClick={fitView}
-                title={t("cf.fitView")}
-              >
-                Fit
-              </button>
-              <button
-                type="button"
-                className="cf-zoom-btn cf-arrange-btn"
-                onClick={handleAutoArrange}
-                title={t("cf.autoArrange")}
-                aria-label={t("cf.autoArrange")}
-              >
-                Auto arrange
-              </button>
-            </div>
-          </div>
-
-          <span className="cf-topbar-divider" aria-hidden="true" />
-
-          <div className="cf-topbar-group">
-            <ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} />
-
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              onClick={() => setShowKnowledgeModal(true)}
-            >
-              <FileTextIcon size={13} />
-              <span>{t("cf.knowledgeBtn")}</span>
-            </button>
-
-            <button
-              type="button"
-              className={`btn-ghost btn-sm${inspectorOpen ? " active" : ""}`}
-              onClick={onToggleInspector}
-              aria-pressed={inspectorOpen}
-              title={t("insp.titleStudio")}
-            >
-              <PanelRightIcon size={14} />
-            </button>
-          </div>
-        </div>
-      </header>
+          </span>
+        )}
+      />
 
       {/* Infinite Pan & Zoom Canvas */}
       <div
@@ -5596,6 +5400,35 @@ export function CinemaFlowLlmCanvas(props: {
         onTouchCancel={handleTouchEndCanvas}
         onWheel={handleWheelCanvas}
       >
+        <CanvasViewportControls
+          zoom={transform.zoom}
+          onZoom={handleZoom}
+          onFit={fitView}
+          onAutoArrange={handleAutoArrange}
+          stats={(scenes.length > 0 || assets.length > 0) && (
+            <div className="cf-stats-pill">
+              {assets.length > 0 && (
+                <>
+                  <span>
+                    {t("cf.assetsCount")} <strong>{assets.length}</strong>
+                  </span>
+                  {scenes.length > 0 && <span className="cf-sep">|</span>}
+                </>
+              )}
+              {scenes.length > 0 && (
+                <>
+                  <span>
+                    {t("cf.totalDuration")} <strong>{totalDurationSeconds}s</strong>
+                  </span>
+                  <span className="cf-sep">|</span>
+                  <span>
+                    {t("cf.sceneColumns")} <strong>{scenes.length}</strong>
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+        />
         <div
           className="cf-world"
           style={{
@@ -5883,11 +5716,11 @@ export function CinemaFlowLlmCanvas(props: {
               isDownloadingZip={isDownloadingReleaseZip}
               isRefreshing={isRefreshingDeliveryNodes}
               refreshError={deliveryRefreshError}
-              onRefresh={() => void handleRefreshDeliveryNodes()}
               onInputPortClick={() => handleConnectAssetToTarget(RELEASE_NODE_KEY)}
               onConnectAllVideos={handleConnectAllVideosToRelease}
               onDownloadZip={() => void handleDownloadReleaseZip()}
               onTransferToCalendar={() => setShowCalendarModal(true)}
+              onRefresh={() => void handleRefreshDeliveryNodes()}
               onDelete={handleDeleteReleaseNode}
             />
           )}
@@ -5908,9 +5741,9 @@ export function CinemaFlowLlmCanvas(props: {
               isRefreshing={isRefreshingDeliveryNodes}
               refreshError={deliveryRefreshError}
               refreshSignal={timelineRefreshSignal}
-              onRefresh={() => void handleRefreshDeliveryNodes()}
               onInputPortClick={() => handleConnectAssetToTarget(TIMELINE_NODE_KEY)}
               onConnectAllVideos={handleConnectAllVideosToTimeline}
+              onRefresh={() => void handleRefreshDeliveryNodes()}
               onDelete={handleDeleteTimelinePreviewNode}
             />
           )}
@@ -7356,34 +7189,6 @@ export function CinemaFlowLlmCanvas(props: {
             );
           })}
         </div>
-
-        {/* Floating Minimap (no Fit button inside viewport) */}
-        {scenes.length > 0 && (
-          <div className="cf-minimap nodrag">
-            <div className="cf-minimap-head">
-              <span>{t("cf.minimapTitle")}</span>
-            </div>
-            <div className="cf-minimap-body">
-              <div
-                className="cf-minimap-root"
-                style={{ left: Math.min(165, Math.max(4, rootPos.x * 0.04)) }}
-              />
-              {scenes.map((sc, i) => {
-                const pos = nodePositions[`start_${i}`] ?? {
-                  x: 840 + i * (CARD_WIDTH + COL_GAP),
-                  y: 870,
-                };
-                return (
-                  <div
-                    key={sc.plan.id}
-                    className={`cf-minimap-col${sc.video.file_path ? " done" : ""}`}
-                    style={{ left: Math.min(182, Math.max(4, pos.x * 0.04)) }}
-                  />
-                );
-              })}
-            </div>
-          </div>
-        )}
       </div>
 
       {activePreview && (
