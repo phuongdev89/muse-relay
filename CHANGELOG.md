@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased] - 2026-12-14 (`codex/desk-revise-scene`)
+
+### Added
+- **Desk Gateway per-scene revision endpoint (`server/src/tools.ts`, `server/src/deskStudio.ts`, `docs/desk-gateway.v1.openapi.yaml`):**
+  - Added `PATCH /api/desk/v1/projects/:id/scenes/:sceneId` (`reviseDeskStudioScene`) with `expected_revision` optimistic locking, scene-level busy checks (`409 production_busy` / `409 scene_busy` without blocking on unrelated scenes), and strict isolation of other scenes, IDs, order, topic, jobs, edges, and frame/video selections.
+  - Supports partial updates for `start_prompt`, `end_prompt`, `video_prompt`, `duration_seconds` (`4..10`), `continuity_notes` (`""` clears `editorialTrimNotes`), `reference_asset_ids` (replace/clear), `add_reference_asset_ids` / `remove_reference_asset_ids` (order-preserving deduplication, no-op handling), and `clear_references`, including cross-scene output assets in the same project while rejecting foreign-project assets (`404 asset_not_found`) and conflicting reference combinations (`400 conflicting_reference_operations`).
+  - Returns `changed_fields`, dependency-ordered `nodes_to_retry` (`["start", "end", "video"]`), `total_duration_seconds`, and `state_revision` / `storyboard_revision`, skipping revision bumps and SSE updates on no-op revisions.
+  - Added isolated test coverage in `server/tests/desk-revise-scene.test.mts`.
+- **Deployment notes:** Server and OpenAPI change only (`server/`, `docs/desk-gateway.v1.openapi.yaml`); no database schema migration required.
+
 ## [Unreleased] - Canvas character references and Desk quality
 
 - Added multiple character nodes and reference inheritance by graph edge, plus a relay worker fallback for Desk media objectives.
