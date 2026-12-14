@@ -4,6 +4,7 @@ import {
   getAgentLatestSpeedMap,
   getAgentUsageMetricsMap,
   getEarliestCooldownExpiryMs,
+  hasProductionQuota,
   isNonGmailEmail,
   isWorkerInCooldown,
   MAX_ACTIVE_TASKS_PER_AGENT,
@@ -14,7 +15,23 @@ import {
   sortByDispatchPolicy,
   type InFlightDispatchReservation,
 } from "./productionQuota.js";
-import { PRODUCTION_SETTING_KEYS } from "./productionSettings.js";
+import {
+  computeStrictMinWorkers,
+  defaultQaModeForTier,
+  normalizeDeskQaMode,
+  normalizeDeskQualityTier,
+  PRODUCTION_SETTING_KEYS,
+  PROTECTED_PROJECT_STATE_KEYS,
+  type DeskQaMode,
+  type DeskQualityTier,
+} from "./productionSettings.js";
+import {
+  resolveCharacterGraph,
+  resolveCharacterRefsForTarget,
+  resolveRootCharacterRefs,
+  targetKeyForSceneNode,
+  toCharacterFromKey,
+} from "./characterScope.js";
 import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
@@ -588,7 +605,7 @@ function rowToProjectSummary(row: ToolProjectDbRow): ToolProjectSummary {
   const { topic, scene_count } = extractSummaryFromState(state);
   return {
     manager: cinemaManagerInfo(row.id),
-    state: Object.fromEntries(PRODUCTION_SETTING_KEYS.filter(key => key in state).map(key => [key, state[key]])),
+    state: Object.fromEntries(PROTECTED_PROJECT_STATE_KEYS.filter(key => key in state).map(key => [key, state[key]])),
     id: row.id,
     tool_id: row.tool_id,
     name: row.name,
@@ -1559,6 +1576,40 @@ const deleteProjectTx = db.transaction(
   },
 );
 
+function getChatLatestSpeedMap(ownerId: string): Map<string, number> {
+  const rows = db
+    .prepare(
+      `SELECT LOWER(recipient) AS recipient, claimed_at, created_at, completed_at
+       FROM relay_messages
+       WHERE owner_id = ?
+         AND action = 'chat'
+         AND status = 'done'
+         AND completed_at IS NOT NULL
+       ORDER BY completed_at DESC, rowid DESC
+       LIMIT 500`,
+    )
+    .all(ownerId) as Array<{
+    recipient: string;
+    claimed_at: string | null;
+    created_at: string;
+    completed_at: string;
+  }>;
+  const map = new Map<string, number>();
+  for (const row of rows) {
+    const rec = row.recipient.toLowerCase();
+    if (map.has(rec)) continue;
+    const startRaw = row.claimed_at || row.created_at;
+    const startMs = Date.parse(startRaw.endsWith("Z") ? startRaw : startRaw.replace(" ", "T") + "Z");
+    const endMs = Date.parse(
+      row.completed_at.endsWith("Z") ? row.completed_at : row.completed_at.replace(" ", "T") + "Z",
+    );
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+      map.set(rec, endMs - startMs);
+    }
+  }
+  return map;
+}
+
 /**
  * Atomically reads the project's round-robin cursor for `kind`, assigns `count`
  * consecutive capable Muses, and persists the advanced cursor in SQLite.
@@ -1567,7 +1618,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
   (
     projectId: string,
     ownerId: string,
-    kind: "image" | "video",
+    kind: "image" | "video" | "chat",
     capable: MuseRow[],
     count: number,
     preferredRecipient?: string,
@@ -1583,7 +1634,8 @@ export const reserveMuseRoundRobinTx = db.transaction(
     const cursors = parseRrCursors(row.rr_cursors_json);
     let cursor = cursors[kind] % capable.length;
     const usageMap = getAgentUsageMetricsMap(ownerId);
-    const latestSpeedMap = getAgentLatestSpeedMap(ownerId, kind);
+    const latestSpeedMap =
+      kind === "chat" ? getChatLatestSpeedMap(ownerId) : getAgentLatestSpeedMap(ownerId, kind);
     const nowMs = Date.now();
     const nowUnix = Math.floor(nowMs / 1000);
     const loadMap = getActiveProductionLoadMap(ownerId, nowUnix);
@@ -2022,7 +2074,7 @@ function openSseStream(
   };
 }
 
-const MAX_STORYBOARD_CHAR_IMAGES = 2;
+const MAX_STORYBOARD_CHAR_IMAGES = 20;
 
 async function resolveStoryboardCharacterImageUrls(
   rawBodyCharImages: unknown,
@@ -2040,7 +2092,7 @@ async function resolveStoryboardCharacterImageUrls(
         ok: false,
         status: 400,
         error: "invalid_character_images",
-        message: "character_images must be an array of up to 2 gw:// file paths",
+        message: `character_images must be an array of up to ${MAX_STORYBOARD_CHAR_IMAGES} gw:// file paths`,
       };
     }
     if (rawBodyCharImages.length > MAX_STORYBOARD_CHAR_IMAGES) {
@@ -2065,31 +2117,22 @@ async function resolveStoryboardCharacterImageUrls(
     }
   } else {
     const state = parseJsonObject(stateJson);
-    if (Array.isArray(state.characterImages)) {
-      for (const item of state.characterImages) {
-        const fp =
-          typeof item === "string"
-            ? nonEmptyString(item)
-            : isRecord(item)
-              ? nonEmptyString(item.file_path)
-              : undefined;
-        if (!fp) continue;
-        if (!parseGatewayFilePath(fp)) {
-          return {
-            ok: false,
-            status: 400,
-            error: "invalid_character_images",
-            message: "Invalid gw:// file path in project characterImages",
-          };
-        }
-        if (!rawList.includes(fp)) rawList.push(fp);
-        if (rawList.length >= MAX_STORYBOARD_CHAR_IMAGES) break;
+    const rootRefs = resolveRootCharacterRefs(state);
+    for (const fp of rootRefs) {
+      if (!parseGatewayFilePath(fp)) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_character_images",
+          message: "Invalid gw:// file path in project character references",
+        };
       }
+      if (!rawList.includes(fp)) rawList.push(fp);
     }
   }
 
   const urls: string[] = [];
-  for (const fp of rawList.slice(0, MAX_STORYBOARD_CHAR_IMAGES)) {
+  for (const fp of rawList) {
     if (!getGatewayFileForOwner(fp, ownerId)) {
       return {
         ok: false,
@@ -2609,6 +2652,34 @@ export function createStudioProject(
       recipient !== controller.recipient &&
       recipient !== secondaryController.secondaryControllerRecipient,
   );
+  if (body.quality_tier !== undefined) {
+    const tier = normalizeDeskQualityTier(body.quality_tier);
+    if (!tier) throw new StudioError(400, "invalid_quality_tier");
+    let qaModeOverride: DeskQaMode | undefined;
+    if (body.qa_mode !== undefined) {
+      const parsedQaMode = normalizeDeskQaMode(body.qa_mode);
+      if (!parsedQaMode) throw new StudioError(400, "invalid_qa_mode");
+      qaModeOverride = parsedQaMode;
+    }
+    const resolvedWorkers = productionRecipients
+      .map((rec) => resolveMuseModelSync(ownerId, rec))
+      .filter((muse): muse is MuseRow => Boolean(muse));
+    const capableImageCount = resolvedWorkers.filter((m) => m.cap_image).length;
+    const capableVideoCount = resolvedWorkers.filter((m) => m.cap_video).length;
+    Object.assign(
+      productionSettings,
+      applyDeskQualityTierToState(productionSettings, {
+        qualityTier: tier,
+        qaMode: qaModeOverride,
+        capableImageCount,
+        capableVideoCount,
+      }),
+    );
+  } else if (body.qa_mode !== undefined) {
+    const parsedQaMode = normalizeDeskQaMode(body.qa_mode);
+    if (!parsedQaMode) throw new StudioError(400, "invalid_qa_mode");
+    productionSettings.deskQaMode = parsedQaMode;
+  }
   const llmManaged = orchestrator === "cinema_manager" && (body.llm_managed ?? Boolean(controller.recipient)) === true;
   const deskAgentName = deskOperator ? (deskOperator.agentName ?? deskOperator.credentialName) : null;
   const deskAgentModel = deskOperator ? deskOperator.model : null;
@@ -2809,13 +2880,27 @@ function mergeIncomingProjectState(
     updated_at: string;
   }>;
 
+  const existingState = parseJsonObject(existingStateRaw);
+  const incomingWithCharacters =
+    (incomingState.characters === undefined && existingState.characters !== undefined) ||
+    (incomingState.characterEdges === undefined && existingState.characterEdges !== undefined)
+      ? {
+          ...incomingState,
+          ...(incomingState.characters === undefined && existingState.characters !== undefined
+            ? { characters: existingState.characters }
+            : {}),
+          ...(incomingState.characterEdges === undefined && existingState.characterEdges !== undefined
+            ? { characterEdges: existingState.characterEdges }
+            : {}),
+        }
+      : incomingState;
+
   if (jobTargets.length === 0) {
-    return incomingState;
+    return incomingWithCharacters;
   }
 
-  const existingState = parseJsonObject(existingStateRaw);
-  if (!Array.isArray(existingState.scenes) || !Array.isArray(incomingState.scenes)) {
-    return incomingState;
+  if (!Array.isArray(existingState.scenes) || !Array.isArray(incomingWithCharacters.scenes)) {
+    return incomingWithCharacters;
   }
 
   const targetMap = new Map<
@@ -2862,7 +2947,7 @@ function mergeIncomingProjectState(
     return incomingState;
   }
 
-  const nextScenes = [...incomingState.scenes];
+  const nextScenes = [...incomingWithCharacters.scenes];
   let mutated = false;
 
   for (const { sceneIndex, nodeType, hasRunning, deskCompleted } of targetMap.values()) {
@@ -3002,7 +3087,7 @@ function mergeIncomingProjectState(
     }
   }
 
-  return mutated ? { ...incomingState, scenes: nextScenes } : incomingState;
+  return mutated ? { ...incomingWithCharacters, scenes: nextScenes } : incomingWithCharacters;
 }
 
 function canonicalJson(val: unknown): unknown {
@@ -3085,7 +3170,35 @@ function storyboardContentSignature(state: Record<string, unknown>): string {
             : "",
       )
     : [];
-  return JSON.stringify({ assets, imageEdges, scenes, characterImages });
+  const characters = Array.isArray(state.characters)
+    ? state.characters.map((rawChar) => {
+        const c = isRecord(rawChar) ? rawChar : {};
+        const images = Array.isArray(c.images)
+          ? c.images.map((item) =>
+              typeof item === "string"
+                ? item.trim()
+                : isRecord(item) && typeof item.file_path === "string"
+                  ? item.file_path.trim()
+                  : "",
+            )
+          : [];
+        return {
+          id: typeof c.id === "string" ? c.id.trim() : "",
+          prompt: typeof c.prompt === "string" ? c.prompt : "",
+          images,
+        };
+      })
+    : null;
+  const characterEdges = Array.isArray(state.characterEdges)
+    ? state.characterEdges.map((rawEdge) => {
+        const e = isRecord(rawEdge) ? rawEdge : {};
+        return {
+          from: typeof e.from === "string" ? e.from.trim() : "",
+          to: typeof e.to === "string" ? e.to.trim() : "",
+        };
+      })
+    : null;
+  return JSON.stringify({ assets, imageEdges, scenes, characterImages, characters, characterEdges });
 }
 
 function didStoryboardContentChange(
@@ -3137,7 +3250,7 @@ const updateProjectTx = db.transaction(
         opts.deletedCandidatePaths ?? new Set(),
       );
       const stored = parseJsonObject(latest.state_json);
-      for (const key of PRODUCTION_SETTING_KEYS) {
+      for (const key of PROTECTED_PROJECT_STATE_KEYS) {
         if (key in stored) mergedState[key] = stored[key];
         else delete mergedState[key];
       }
@@ -3869,6 +3982,59 @@ function handleGetMediaObjective(req: Request, res: Response): void {
   res.json({ description: getMediaObjective(project.id, mediaKey) });
 }
 
+async function dispatchMediaObjectiveToMuseWorker(
+  project: ToolProjectDbRow,
+  directive: string,
+  input: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const configured = resolveConfiguredProjectMuses(project);
+  const capable = configured.filter((muse) => muse.cap_chat === true);
+  if (capable.length === 0) {
+    throw new StudioError(400, "no_capable_muse", "No configured agent in this project supports chat tasks");
+  }
+  const liveCapable = capable.filter((muse) => isMuseLive(muse));
+  if (liveCapable.length === 0) {
+    throw new StudioError(503, "no_live_muse", `No live agent available for chat objective generation (${capable.length} capable agent(s) are standby or offline)`);
+  }
+  const { eligible } = selectNonExhaustedAgents(project.owner_id, liveCapable);
+  if (eligible.length === 0) {
+    throw new StudioError(409, "agent_quota_exhausted", "Các agent khả dụng đã hết hạn mức.");
+  }
+  const picked = reserveMuseRoundRobinTx.immediate(
+    project.id,
+    project.owner_id,
+    "chat",
+    eligible,
+    1,
+  );
+  if (!picked) {
+    throw new StudioError(404, "project_not_found");
+  }
+  const chosen = picked[0];
+  if (!chosen) {
+    throw new StudioError(503, "no_live_muse", "No available agent slot for media objective generation");
+  }
+  const conversationManager = ensureCinemaManagerConversation(project.id, project.owner_id, false);
+  try {
+    return await askRelayController(
+      project,
+      conversationManager,
+      `Agent, ${directive}`,
+      input,
+      [],
+      signal,
+      chosen.recipient,
+      { allowUnreportedQuota: true },
+    );
+  } catch (err) {
+    if (err instanceof Error && err.message === "agent_quota_unavailable") {
+      throw new StudioError(409, "agent_quota_exhausted", "Các agent khả dụng đã hết hạn mức.");
+    }
+    throw err;
+  }
+}
+
 async function generateMediaObjective(
   project: ToolProjectDbRow,
   kind: "image" | "video",
@@ -3892,33 +4058,43 @@ async function generateMediaObjective(
   const input = { prompt };
   const signal = AbortSignal.timeout(MEDIA_OBJECTIVE_TIMEOUT_MS);
   const manager = cinemaManagerInfo(project.id);
+  const configuredAgentId = nonEmptyString(project.openai_agent_id);
   let value: unknown;
   if (manager?.controller_recipient) {
     value = await askRelayController(project, manager, `Agent, ${directive}`, input, [], signal);
-  } else {
-    const lookup = await fetchOpenAIAgentById(project.openai_agent_id, project.owner_id);
+  } else if (configuredAgentId) {
+    const lookup = await fetchOpenAIAgentById(configuredAgentId, project.owner_id);
     const agent = lookup.row;
-    if (!agent) throw new Error("openai_agent_not_found");
-    const wireApi = normalizeOpenAIWireApi(agent.wire_api);
-    const baseUrl = nonEmptyString(agent.base_url);
-    const targetUrl = baseUrl && normalizeChatCompletionsUrl(baseUrl, wireApi);
-    const apiKey = nonEmptyString(agent.api_key);
-    const model = nonEmptyString(agent.model);
-    if (!targetUrl || !apiKey || !model) throw new Error("incomplete_agent_config");
-    const result = await fetchOpenAIChatStreamed({
-      targetUrl,
-      apiKey,
-      model,
-      wireApi,
-      signal,
-      messages: [
-        { role: "system", content: directive },
-        { role: "user", content: JSON.stringify(input) },
-      ],
-    });
-    if (!result.ok) throw new Error(result.error);
-    const parsed = parseCompletionPayload(result.content);
-    if (parsed.ok) value = parsed.value;
+    if (!agent) {
+      if (project.orchestrator === "desk") {
+        value = await dispatchMediaObjectiveToMuseWorker(project, directive, input, signal);
+      } else {
+        throw new Error("openai_agent_not_found");
+      }
+    } else {
+      const wireApi = normalizeOpenAIWireApi(agent.wire_api);
+      const baseUrl = nonEmptyString(agent.base_url);
+      const targetUrl = baseUrl && normalizeChatCompletionsUrl(baseUrl, wireApi);
+      const apiKey = nonEmptyString(agent.api_key);
+      const model = nonEmptyString(agent.model);
+      if (!targetUrl || !apiKey || !model) throw new Error("incomplete_agent_config");
+      const result = await fetchOpenAIChatStreamed({
+        targetUrl,
+        apiKey,
+        model,
+        wireApi,
+        signal,
+        messages: [
+          { role: "system", content: directive },
+          { role: "user", content: JSON.stringify(input) },
+        ],
+      });
+      if (!result.ok) throw new Error(result.error);
+      const parsed = parseCompletionPayload(result.content);
+      if (parsed.ok) value = parsed.value;
+    }
+  } else {
+    value = await dispatchMediaObjectiveToMuseWorker(project, directive, input, signal);
   }
   const rawDescription = isRecord(value) ? nonEmptyString(value.description) : null;
   const description = rawDescription ? sanitizeObjectiveHtml(rawDescription) : "";
@@ -3980,7 +4156,11 @@ async function handleCreateMediaObjective(req: Request, res: Response): Promise<
   }
   try {
     res.json({ description: await pending });
-  } catch {
+  } catch (err) {
+    if (err instanceof StudioError) {
+      res.status(err.status).json({ error: err.code, message: err.message });
+      return;
+    }
     res.status(502).json({ error: "media_objective_failed" });
   }
 }
@@ -4041,6 +4221,13 @@ async function handleProjectStoryboard(
     );
     if (!characterRefs.ok) {
       res.status(characterRefs.status).json({ error: characterRefs.error, message: characterRefs.message });
+      return;
+    }
+    if (characterRefs.urls.length > 3) {
+      res.status(400).json({
+        error: "too_many_character_images",
+        message: "Relay controller storyboard accepts at most 3 root character reference images",
+      });
       return;
     }
     const controller = await resolveMuseModel(auth.userId, manager.controller_recipient);
@@ -5152,7 +5339,7 @@ export async function handleProjectGenerate(
     durationSeconds = req.body.duration_seconds;
   }
 
-  const maxRefs = kind === "image" ? 4 : project.tool_id === "ingredients" ? 5 : 6;
+  const maxRefs = kind === "image" ? 4 : 5;
   const referencePaths: string[] = [];
   if (
     req.body.reference_file_paths !== undefined &&
@@ -5189,6 +5376,25 @@ export async function handleProjectGenerate(
         referencePaths.push(valid);
       }
     }
+  }
+  if (target) {
+    const projectState = parseJsonObject(project.state_json);
+    const targetKey = targetKeyForSceneNode(target.scene_index, target.node_type);
+    const scopedCharRefs = resolveCharacterRefsForTarget(projectState, targetKey)
+      .filter((fp) => Boolean(getGatewayFileForOwner(fp, auth.userId)));
+    const mergedRefs = [
+      ...referencePaths,
+      ...scopedCharRefs.filter((fp) => !referencePaths.includes(fp)),
+    ];
+    if (mergedRefs.length > maxRefs) {
+      res.status(400).json({
+        error: "too_many_references",
+        message: `${kind} accepts at most ${maxRefs} reference_file_paths (including ${scopedCharRefs.length} scoped character references)`,
+      });
+      return;
+    }
+    referencePaths.length = 0;
+    referencePaths.push(...mergedRefs);
   }
 
   let assignment: Awaited<ReturnType<typeof acquireGenerationMusesAsync>>;
@@ -5432,7 +5638,92 @@ function getStudioProjectRow(projectId: string, ownerId: string): ToolProjectDbR
   return row;
 }
 
-export function readDeskProjectConfig(state: Record<string, unknown>) {
+function applyDeskQualityTierToState(
+  state: Record<string, unknown>,
+  opts: {
+    qualityTier?: DeskQualityTier;
+    qaMode?: DeskQaMode;
+    capableImageCount: number;
+    capableVideoCount: number;
+  },
+): Record<string, unknown> {
+  const nextState = { ...state };
+  if (opts.qualityTier) {
+    nextState.deskQualityTier = opts.qualityTier;
+    nextState.deskQaMode = opts.qaMode ?? defaultQaModeForTier(opts.qualityTier);
+    if (opts.qualityTier === "fast") {
+      nextState.genCountPerNode = 4;
+      nextState.videoGenCountPerNode = 1;
+    } else if (opts.qualityTier === "balanced") {
+      nextState.genCountPerNode = 8;
+      nextState.videoGenCountPerNode = 4;
+    } else {
+      nextState.genCountPerNode = computeStrictMinWorkers(opts.capableImageCount);
+      nextState.videoGenCountPerNode = computeStrictMinWorkers(opts.capableVideoCount);
+      const currentQaScore =
+        typeof nextState.qaPassScore === "number" && Number.isFinite(nextState.qaPassScore)
+          ? nextState.qaPassScore
+          : 0;
+      nextState.qaPassScore = Math.max(85, currentQaScore);
+    }
+  } else if (opts.qaMode) {
+    nextState.deskQaMode = opts.qaMode;
+  }
+  return nextState;
+}
+
+function resolveDeskQualityWorkerCounts(
+  project?: ToolProjectDbRow | ToolProjectRecord | { id?: string; owner_id?: string; muse_recipients_json?: string; muse_recipients?: string[] },
+): {
+  capableImageCount: number;
+  liveImageCount: number;
+  capableVideoCount: number;
+  liveVideoCount: number;
+} {
+  if (!project) {
+    return {
+      capableImageCount: 0,
+      liveImageCount: 0,
+      capableVideoCount: 0,
+      liveVideoCount: 0,
+    };
+  }
+  let dbProject: ToolProjectDbRow | undefined;
+  if ("muse_recipients_json" in project && typeof project.muse_recipients_json === "string" && typeof project.owner_id === "string" && typeof project.id === "string") {
+    dbProject = project as ToolProjectDbRow;
+  } else if (typeof project.id === "string") {
+    dbProject = db.prepare("SELECT * FROM relay_tool_projects WHERE id = ?").get(project.id) as ToolProjectDbRow | undefined;
+  }
+  if (!dbProject) {
+    return {
+      capableImageCount: 0,
+      liveImageCount: 0,
+      capableVideoCount: 0,
+      liveVideoCount: 0,
+    };
+  }
+  const muses = resolveConfiguredProjectMuses(dbProject);
+  const capableImage = muses.filter((m) => m.cap_image);
+  const capableVideo = muses.filter((m) => m.cap_video);
+  return {
+    capableImageCount: capableImage.length,
+    liveImageCount: capableImage.filter((m) => isMuseLive(m)).length,
+    capableVideoCount: capableVideo.length,
+    liveVideoCount: capableVideo.filter((m) => isMuseLive(m)).length,
+  };
+}
+
+export function readDeskProjectConfig(
+  state: Record<string, unknown>,
+  project?: ToolProjectDbRow | ToolProjectRecord | { id?: string; owner_id?: string; muse_recipients_json?: string; muse_recipients?: string[] },
+) {
+  const quality_tier: DeskQualityTier = normalizeDeskQualityTier(state.deskQualityTier) ?? "fast";
+  const qa_mode: DeskQaMode = normalizeDeskQaMode(state.deskQaMode) ?? defaultQaModeForTier(quality_tier);
+  const counts = resolveDeskQualityWorkerCounts(project);
+  const image_min_workers =
+    quality_tier === "strict" ? computeStrictMinWorkers(counts.capableImageCount) : 1;
+  const video_min_workers =
+    quality_tier === "strict" ? computeStrictMinWorkers(counts.capableVideoCount) : 1;
   return {
     aspect_ratio: typeof state.aspectRatio === "string" && SUPPORTED_ASPECT_RATIOS.has(state.aspectRatio)
       ? state.aspectRatio : "9:16",
@@ -5441,6 +5732,20 @@ export function readDeskProjectConfig(state: Record<string, unknown>) {
     video_count: typeof state.videoGenCountPerNode === "number" && state.videoGenCountPerNode >= 1
       ? Math.round(state.videoGenCountPerNode) : 1,
     video_duration: Math.max(4, Math.min(10, Math.round(Number(state.defaultVideoDuration ?? state.videoDuration) || 8))),
+    quality_tier,
+    qa_mode,
+    quality_requirements: {
+      capable_image_count: counts.capableImageCount,
+      live_image_count: counts.liveImageCount,
+      capable_video_count: counts.capableVideoCount,
+      live_video_count: counts.liveVideoCount,
+      image_min_workers,
+      video_min_workers,
+      image_threshold_reachable:
+        counts.capableImageCount > 0 && counts.liveImageCount >= image_min_workers,
+      video_threshold_reachable:
+        counts.capableVideoCount > 0 && counts.liveVideoCount >= video_min_workers,
+    },
   };
 }
 
@@ -6177,6 +6482,62 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
     classified.retryable &&
     !studioRelayWorkPending(row.project_id, row.owner_id, { jobId: row.id });
   const deskLaunch = parseDeskLaunchSafe(row.desk_launch_json);
+  const quality_tier: DeskQualityTier =
+    deskLaunch?.qualityTier ?? normalizeDeskQualityTier(state.deskQualityTier) ?? "fast";
+  const qa_mode: DeskQaMode =
+    deskLaunch?.qaMode ?? normalizeDeskQaMode(state.deskQaMode) ?? defaultQaModeForTier(quality_tier);
+
+  let required_min_workers: number;
+  if (typeof deskLaunch?.requiredMinWorkers === "number" && Number.isInteger(deskLaunch.requiredMinWorkers) && deskLaunch.requiredMinWorkers >= 1) {
+    required_min_workers = deskLaunch.requiredMinWorkers;
+  } else if (quality_tier === "strict") {
+    const counts = resolveDeskQualityWorkerCounts({ id: row.project_id });
+    const capableForKind = row.kind === "video" ? counts.capableVideoCount : counts.capableImageCount;
+    required_min_workers = computeStrictMinWorkers(capableForKind);
+  } else {
+    required_min_workers = 1;
+  }
+
+  const distinctWorkers = new Set<string>();
+  if (row.status === "done") {
+    for (const res of results) {
+      const rec = res.recipient.trim().toLowerCase();
+      if (rec && res.file_paths.some((p) => typeof p === "string" && p.trim().length > 0)) {
+        distinctWorkers.add(rec);
+      }
+    }
+    if (distinctWorkers.size === 0 && results.length === 0) {
+      for (const agent of agents) {
+        const rec = agent.recipient.trim().toLowerCase();
+        if (rec) distinctWorkers.add(rec);
+      }
+    }
+  } else if (row.status === "failed" || row.status === "cancelled") {
+    for (const res of results) {
+      const rec = res.recipient.trim().toLowerCase();
+      if (rec && res.file_paths.some((p) => typeof p === "string" && p.trim().length > 0)) {
+        distinctWorkers.add(rec);
+      }
+    }
+  } else {
+    for (const task of subTasks) {
+      if (
+        task.agentId &&
+        (task.status === "succeeded" || task.status === "running" || task.status === "reassigned")
+      ) {
+        distinctWorkers.add(task.agentId.trim().toLowerCase());
+      }
+    }
+  }
+  const distinct_worker_count = distinctWorkers.size;
+  const quality_threshold_met =
+    row.status === "failed" || row.status === "cancelled"
+      ? false
+      : distinct_worker_count >= required_min_workers;
+  const quality_warning = quality_threshold_met
+    ? undefined
+    : `Quality tier '${quality_tier}' requires at least ${required_min_workers} distinct worker(s), but only ${distinct_worker_count} distinct worker(s) ${row.status === "done" ? "produced valid output" : "are active or completed"}.`;
+
   return {
     id: row.id,
     project_id: row.project_id,
@@ -6192,6 +6553,12 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
     error_code: row.status === "failed" ? classified.code : null,
     error_message: row.status === "failed" ? classified.message : null,
     retryable,
+    quality_tier,
+    qa_mode,
+    distinct_worker_count,
+    required_min_workers,
+    quality_threshold_met,
+    ...(quality_warning ? { quality_warning } : {}),
     ...(deskLaunch?.reviewCandidates
       ? { review_candidates: true, worker_count: row.expected_count }
       : row.expected_count > 1
@@ -6285,16 +6652,27 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   const nodePrompt = isRecord(node) ? nonEmptyString(nodeType === "video" ? node.customVideoPrompt : node.prompt) : undefined;
   const prompt = nodePrompt ?? nonEmptyString(planPrompt);
   if (!prompt || prompt.length > MAX_PROMPT_CHARS) throw new StudioError(400, "invalid_prompt");
-  const config = readDeskProjectConfig(state);
+  const config = readDeskProjectConfig(state, project);
   const videoAspectRatio = state.videoAspectRatio;
   const projectAspectRatio = kind === "video" && typeof videoAspectRatio === "string" &&
     SUPPORTED_ASPECT_RATIOS.has(videoAspectRatio) ? videoAspectRatio : config.aspect_ratio;
   const aspectRatio = raw.aspect_ratio ?? projectAspectRatio;
   if (typeof aspectRatio !== "string" || !SUPPORTED_ASPECT_RATIOS.has(aspectRatio)) throw new StudioError(400, "invalid_aspect_ratio");
-  const count = raw.count ?? (kind === "video" ? config.video_count : config.image_count);
+  const { allCapable, capable, preferredRecipient, excludeRecipients } = validateProjectAgentSelection(project, kind, {
+    preferredAgent: raw.preferred_agent,
+    excludeAgentIds: raw.exclude_agent_ids,
+  });
+  const countOmitted = raw.count === undefined || raw.count === null;
+  const rawCount = countOmitted ? (kind === "video" ? config.video_count : config.image_count) : raw.count;
   const countLimit = Math.max(10, parseMuseRecipients(project.muse_recipients_json).length);
-  if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > countLimit) {
+  if (typeof rawCount !== "number" || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > countLimit) {
     throw new StudioError(400, "invalid_count");
+  }
+  let count: number = rawCount;
+  const requiredMinWorkers =
+    config.quality_tier === "strict" ? computeStrictMinWorkers(allCapable.length) : 1;
+  if (config.quality_tier === "strict" && countOmitted) {
+    count = Math.max(count, requiredMinWorkers);
   }
   const durationSeconds = typeof scene.plan.durationSeconds === "number" && Number.isInteger(scene.plan.durationSeconds)
     ? Math.max(4, Math.min(10, scene.plan.durationSeconds))
@@ -6367,11 +6745,13 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
       }
     }
   }
-  const reviewCandidates = (kind === "image" || kind === "video") && raw.review_candidates === true;
-  if ((raw.review_candidates !== undefined && typeof raw.review_candidates !== "boolean") ||
-      (raw.review_candidates === true && !reviewCandidates)) {
+  if (raw.review_candidates !== undefined && typeof raw.review_candidates !== "boolean") {
     throw new StudioError(400, "invalid_review_candidates");
   }
+  const reviewCandidates =
+    raw.review_candidates !== undefined
+      ? raw.review_candidates === true
+      : config.qa_mode !== "none";
   if (topUp) {
     const existingNode = nodeType === "start" ? scene.startFrame : nodeType === "end" ? scene.endFrame : scene.video;
     const alreadySelected = isRecord(existingNode) && (
@@ -6379,10 +6759,28 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     );
     if (alreadySelected) throw new StudioError(409, "frame_already_selected");
   }
-  const { capable, preferredRecipient, excludeRecipients } = validateProjectAgentSelection(project, kind, {
-    preferredAgent: raw.preferred_agent,
-    excludeAgentIds: raw.exclude_agent_ids,
-  });
+  const explicitReferencePaths = assetIds
+    .map((id) => resolveDeskAssetPath(projectId, ownerId, id))
+    .filter((filePath): filePath is string => Boolean(filePath));
+  const scopedCharRefs = resolveCharacterRefsForTarget(
+    state,
+    targetKeyForSceneNode(sceneIndex, nodeType as "start" | "end" | "video"),
+  ).filter((fp) => Boolean(getGatewayFileForOwner(fp, ownerId)));
+  const mergedRefs = Array.from(new Set([...explicitReferencePaths, ...scopedCharRefs]));
+  if (mergedRefs.length > maxRefs) {
+    const message =
+      kind === "video" && videoMode === "frames"
+        ? `Video in 'frames' mode accepts at most ${maxRefs} reference assets, but ${mergedRefs.length} references are required after including ${scopedCharRefs.length} scoped character reference(s). Unlink character references from video_${sceneIndex} or use 'ingredients' mode.`
+        : `Reference count (${mergedRefs.length}) exceeds max_reference_assets (${maxRefs}) after including ${scopedCharRefs.length} scoped character reference(s)`;
+    throw new StudioError(400, "reference_asset_limit_exceeded", message, {
+      max_reference_assets: maxRefs,
+      received_count: mergedRefs.length,
+      explicit_count: explicitReferencePaths.length,
+      character_reference_count: scopedCharRefs.length,
+      scene_id: sceneId,
+      ...(videoMode ? { video_mode: videoMode } : {}),
+    });
+  }
   const liveCapable = capable.filter((muse) => isMuseLive(muse));
   if (liveCapable.length === 0) {
     throw new StudioError(503, "no_live_muse", `No Live Muse available for ${kind} generation (${capable.length} capable Muse(s) are standby or offline)`);
@@ -6401,18 +6799,13 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     topUp,
     startsNewRound: !topUp,
     keepExisting: raw.keep_existing === true,
+    qualityTier: config.quality_tier,
+    qaMode: config.qa_mode,
+    requiredMinWorkers,
     ...(preferredRecipient ? { preferredAgentRecipient: preferredRecipient } : {}),
     ...(excludeRecipients.length > 0 ? { excludeAgentRecipients: excludeRecipients } : {}),
     referenceAssetIds: [...new Set<string>(assetIds)],
-    ...(kind === "image" ? {
-      characterReferencePaths: readCharacterImages(state)
-        .flatMap((image) => {
-          const filePath = isRecord(image) ? image.file_path : image;
-          return typeof filePath === "string" && getGatewayFileForOwner(filePath, ownerId)
-            ? [filePath]
-            : [];
-        }).slice(0, 2),
-    } : {}),
+    characterReferencePaths: scopedCharRefs,
     ...(videoMode ? { videoMode } : {}),
     conversationId: companion.conversation_id,
   };
@@ -6816,6 +7209,9 @@ interface DeskLaunch {
   topUp?: boolean;
   startsNewRound?: boolean;
   keepExisting?: boolean;
+  qualityTier?: DeskQualityTier;
+  qaMode?: DeskQaMode;
+  requiredMinWorkers?: number;
   preferredAgentRecipient?: string;
   excludeAgentRecipients?: string[];
   videoMode?: "frames" | "ingredients";
@@ -6850,12 +7246,26 @@ function scheduleDeskStudioJob(jobId: string): void {
     const kind = row.kind === "video" ? "video" : "image";
     const refPaths = spec.referenceAssetIds.map((id) => resolveDeskAssetPath(projectId, ownerId, id));
     const explicitReferencePaths = refPaths.filter((filePath): filePath is string => Boolean(filePath));
-    const launchReferencePaths = kind === "image"
-      ? [...new Set([
-          ...explicitReferencePaths,
-          ...(spec.characterReferencePaths ?? []).filter((filePath) => Boolean(getGatewayFileForOwner(filePath, ownerId))),
-        ])].slice(0, 4)
-      : explicitReferencePaths;
+    const launchReferencePaths = [
+      ...new Set([
+        ...explicitReferencePaths,
+        ...(spec.characterReferencePaths ?? []).filter((filePath) => Boolean(getGatewayFileForOwner(filePath, ownerId))),
+      ]),
+    ];
+    const maxLaunchRefs = kind === "image" ? 4 : spec.videoMode === "frames" ? 2 : 5;
+    if (launchReferencePaths.length > maxLaunchRefs) {
+      finalizeGenJobRowStmt.run(
+        "failed",
+        "[]",
+        "reference_asset_limit_exceeded",
+        new Date().toISOString(),
+        jobId,
+        projectId,
+        ownerId,
+      );
+      relayEvents.emitToolProjectUpdated(projectId);
+      return;
+    }
     const controller = new AbortController();
     activeJobControllers.set(jobId, controller);
     db.prepare("UPDATE relay_tool_generation_jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'")
@@ -7138,24 +7548,22 @@ function collectLlmNodeReferencePaths(
   target: LlmNodeTarget,
   maxRefs: number,
 ): string[] {
-  const charRefs: string[] = Array.isArray(state.characterImages)
-    ? state.characterImages
-        .map((item) =>
-          typeof item === "string"
-            ? item.trim()
-            : isRecord(item) && typeof item.file_path === "string"
-              ? item.file_path.trim()
-              : "",
-        )
-        .filter(Boolean)
-    : [];
+  const charRefs = resolveCharacterRefsForTarget(state, target.nodeKey);
 
   if (target.kind === "asset") {
-    const assets = Array.isArray(state.assets) ? state.assets : [];
-    const asset = assets[target.index];
-    return isRecord(asset) && asset.usesCharacterRef === true
-      ? charRefs.slice(0, maxRefs)
-      : [];
+    if (charRefs.length > maxRefs) {
+      throw new StudioError(
+        400,
+        "reference_limit_exceeded",
+        `Reference count (${charRefs.length}) exceeds max_input_images (${maxRefs})`,
+        {
+          max_input_images: maxRefs,
+          received_count: charRefs.length,
+          node_key: target.nodeKey,
+        },
+      );
+    }
+    return charRefs;
   }
 
   const scenes = Array.isArray(state.scenes) ? state.scenes : [];
@@ -7186,20 +7594,25 @@ function collectLlmNodeReferencePaths(
     if (startPath) directFrameRefs.push(startPath);
   }
 
-  const chosenSet = new Set<string>();
-  for (const refPath of [...directFrameRefs, ...linkedAssetRefs, ...charRefs]) {
-    if (!refPath || chosenSet.has(refPath)) continue;
-    chosenSet.add(refPath);
-    if (chosenSet.size >= maxRefs) break;
-  }
-
-  const ordered: string[] = [];
+  const merged: string[] = [];
   for (const refPath of [...charRefs, ...directFrameRefs, ...linkedAssetRefs]) {
-    if (chosenSet.has(refPath) && !ordered.includes(refPath)) {
-      ordered.push(refPath);
+    if (refPath && !merged.includes(refPath)) {
+      merged.push(refPath);
     }
   }
-  return ordered;
+  if (merged.length > maxRefs) {
+    throw new StudioError(
+      400,
+      "reference_limit_exceeded",
+      `Reference count (${merged.length}) exceeds max_input_images (${maxRefs})`,
+      {
+        max_input_images: maxRefs,
+        received_count: merged.length,
+        node_key: target.nodeKey,
+      },
+    );
+  }
+  return merged;
 }
 
 const appendLlmCandidateTx = db.transaction(
@@ -7383,28 +7796,58 @@ export function clearDeskCharacterReferences(projectId: string, ownerId: string,
 export function updateDeskProjectConfig(
   projectId: string,
   ownerId: string,
-  input: { aspect_ratio?: unknown; image_count?: unknown; video_count?: unknown; video_duration?: unknown },
+  input: {
+    aspect_ratio?: unknown;
+    image_count?: unknown;
+    video_count?: unknown;
+    video_duration?: unknown;
+    quality_tier?: unknown;
+    qa_mode?: unknown;
+  },
 ) {
   const updated = db.transaction(() => {
     const project = getStudioProjectRow(projectId, ownerId);
     if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
     const state = parseJsonObject(project.state_json);
-    const nextState: Record<string, unknown> = { ...state };
+    let nextState: Record<string, unknown> = { ...state };
+    const counts = resolveDeskQualityWorkerCounts(project);
+    const countLimit = Math.max(10, parseMuseRecipients(project.muse_recipients_json).length);
+
+    let parsedTier: DeskQualityTier | undefined;
+    if (input.quality_tier !== undefined) {
+      const tier = normalizeDeskQualityTier(input.quality_tier);
+      if (!tier) throw new StudioError(400, "invalid_quality_tier");
+      parsedTier = tier;
+    }
+    let parsedQaMode: DeskQaMode | undefined;
+    if (input.qa_mode !== undefined) {
+      const mode = normalizeDeskQaMode(input.qa_mode);
+      if (!mode) throw new StudioError(400, "invalid_qa_mode");
+      parsedQaMode = mode;
+    }
+    if (parsedTier !== undefined || parsedQaMode !== undefined) {
+      nextState = applyDeskQualityTierToState(nextState, {
+        qualityTier: parsedTier,
+        qaMode: parsedQaMode,
+        capableImageCount: counts.capableImageCount,
+        capableVideoCount: counts.capableVideoCount,
+      });
+    }
     if (input.aspect_ratio !== undefined) {
-      if (typeof input.aspect_ratio !== "string" || !["16:9", "9:16", "1:1"].includes(input.aspect_ratio)) {
+      if (typeof input.aspect_ratio !== "string" || !SUPPORTED_ASPECT_RATIOS.has(input.aspect_ratio)) {
         throw new StudioError(400, "invalid_aspect_ratio");
       }
       nextState.aspectRatio = input.aspect_ratio;
       nextState.videoAspectRatio = input.aspect_ratio;
     }
     if (input.image_count !== undefined) {
-      if (typeof input.image_count !== "number" || !Number.isInteger(input.image_count) || input.image_count < 1 || input.image_count > 10) {
+      if (typeof input.image_count !== "number" || !Number.isInteger(input.image_count) || input.image_count < 1 || input.image_count > countLimit) {
         throw new StudioError(400, "invalid_image_count");
       }
       nextState.genCountPerNode = input.image_count;
     }
     if (input.video_count !== undefined) {
-      if (typeof input.video_count !== "number" || !Number.isInteger(input.video_count) || input.video_count < 1 || input.video_count > 10) {
+      if (typeof input.video_count !== "number" || !Number.isInteger(input.video_count) || input.video_count < 1 || input.video_count > countLimit) {
         throw new StudioError(400, "invalid_video_count");
       }
       nextState.videoGenCountPerNode = input.video_count;
@@ -7422,13 +7865,90 @@ export function updateDeskProjectConfig(
     db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
       .run(stateRevision, projectId, ownerId);
     return {
-      ...readDeskProjectConfig(nextState),
+      ...readDeskProjectConfig(nextState, project),
       state_revision: stateRevision,
       updated_at: updatedAt,
     };
   }).immediate();
   relayEvents.emitToolProjectUpdated(projectId, updated);
   return updated;
+}
+
+const appendCharacterNodeCandidateTx = db.transaction(
+  (projectId: string, ownerId: string, charId: string, candidate: Record<string, unknown>, prompt: string) => {
+    const project = getStudioProjectRow(projectId, ownerId);
+    const state = parseJsonObject(project.state_json);
+    const fromKey = toCharacterFromKey(charId);
+    if (!fromKey) throw new StudioError(400, "invalid_node_key");
+
+    const hasCharsArray = Array.isArray(state.characters);
+    const hasEdgesArray = Array.isArray(state.characterEdges);
+    const { characters, edges } = resolveCharacterGraph(state);
+    const nextCharacters = characters.map((ch) => ({
+      ...ch,
+      id: toCharacterFromKey(ch.id) ?? ch.id,
+      images: [...ch.images],
+    }));
+    const idx = nextCharacters.findIndex((ch) => toCharacterFromKey(ch.id) === fromKey);
+    let updatedImages: unknown[];
+    if (idx >= 0) {
+      const current = nextCharacters[idx]!;
+      const exists = current.images.some((img) =>
+        (isRecord(img) ? img.file_path : img) === candidate.file_path,
+      );
+      updatedImages = exists ? current.images : [...current.images, candidate];
+      nextCharacters[idx] = {
+        ...current,
+        prompt: prompt || current.prompt,
+        images: updatedImages as typeof current.images,
+      };
+    } else {
+      updatedImages = [candidate];
+      const numericId = Number(charId);
+      const defaultName = Number.isInteger(numericId) && numericId >= 0
+        ? `Nhân vật ${numericId + 1}`
+        : `Nhân vật ${charId}`;
+      nextCharacters.push({
+        id: fromKey,
+        nameVi: defaultName,
+        prompt,
+        images: [candidate as { id?: string; file_path: string }],
+      });
+    }
+
+    const nextState: Record<string, unknown> = {
+      ...state,
+      characters: nextCharacters,
+      ...(!hasCharsArray && !hasEdgesArray && edges.length > 0 ? { characterEdges: edges } : {}),
+    };
+    const stateRevision = project.state_revision + 1;
+    const updatedAt = new Date().toISOString();
+    updateProjectStateStmt.run(JSON.stringify(nextState), stateRevision, updatedAt, projectId, ownerId);
+    if (project.orchestrator === "desk") {
+      db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
+        .run(stateRevision, projectId, ownerId);
+    }
+    return { candidates: updatedImages, state_revision: stateRevision, updated_at: updatedAt };
+  },
+);
+
+function finishGeneratedCharacterNodeReference(
+  projectId: string,
+  ownerId: string,
+  charId: string,
+  fileId: string,
+  candidate: Record<string, unknown>,
+  prompt: string,
+) {
+  const updated = db.transaction(() => {
+    const result = appendCharacterNodeCandidateTx.immediate(projectId, ownerId, charId, candidate, prompt);
+    const existingAsset = listDeskAssets(projectId, ownerId)
+      .find((asset) => asset.id === fileId && asset.kind === "reference");
+    const assetId = existingAsset?.asset_id ?? attachDeskAsset(projectId, fileId, null, "reference");
+    return { asset_id: assetId, ...result };
+  }).immediate();
+  relayEvents.emitToolProjectUpdated(projectId, updated);
+  return { ok: true, candidate, ...updated };
 }
 
 function finishGeneratedCharacterReference(
@@ -7520,11 +8040,15 @@ export async function generateDeskCharacterReference(
   });
 }
 
+function isCharacterNodeKey(raw: unknown): boolean {
+  return raw === "character" || (typeof raw === "string" && /^character_[A-Za-z0-9_-]{1,64}$/.test(raw.trim()));
+}
+
 async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<void> {
   const auth = getOwnerAuth(req);
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
-  if (project.orchestrator === "desk" && req.body?.node_key !== "character") {
+  if (project.orchestrator === "desk" && !isCharacterNodeKey(req.body?.node_key)) {
     res.status(409).json({ error: "desk_controls_production" });
     return;
   }
@@ -7551,19 +8075,36 @@ async function generateWebLlmNodeImage(
     return;
   }
 
-  const character = body.node_key === "character";
+  const legacyCharacter = body.node_key === "character";
+  const charKeyMatch =
+    typeof body.node_key === "string"
+      ? /^character_([A-Za-z0-9_-]{1,64})$/.exec(body.node_key.trim())
+      : null;
+  const scopedCharId = charKeyMatch ? charKeyMatch[1]! : null;
   const target = parseLlmImageNodeKey(body.node_key);
-  if (!character && !target) {
+  if (!legacyCharacter && !scopedCharId && !target) {
     res.status(400).json({ error: "invalid_node_key" });
     return;
   }
 
   const state = parseJsonObject(project.state_json);
-  if (character && readCharacterImages(state).length >= 2) {
+  if (legacyCharacter && readCharacterImages(state).length >= 2) {
     res.status(409).json({ error: "character_reference_limit" });
     return;
   }
-  const targetNode = target ? getTargetNodeFromState(state, target) : { prompt: state.characterPrompt };
+  const scopedCharPrompt = scopedCharId
+    ? (() => {
+        const fromKey = toCharacterFromKey(scopedCharId);
+        const { characters } = resolveCharacterGraph(state);
+        const found = characters.find((ch) => toCharacterFromKey(ch.id) === fromKey);
+        return found?.prompt ?? "";
+      })()
+    : "";
+  const targetNode = target
+    ? getTargetNodeFromState(state, target)
+    : legacyCharacter
+      ? { prompt: state.characterPrompt }
+      : { prompt: scopedCharPrompt };
   if (!targetNode) {
     res.status(404).json({ error: "node_not_found" });
     return;
@@ -7703,7 +8244,7 @@ async function generateWebLlmNodeImage(
       ownerId: ownerId,
       uploaderKind: "api",
       threadId: null,
-      filename: `llm-${target?.nodeKey ?? "character"}-${randomUUID().slice(0, 8)}.${validated.raster.extension}`,
+      filename: `llm-${target?.nodeKey ?? (scopedCharId ? `character_${scopedCharId}` : "character")}-${randomUUID().slice(0, 8)}.${validated.raster.extension}`,
       mimeType: validated.raster.mimeType,
       buffer: validated.bytes,
     });
@@ -7716,8 +8257,25 @@ async function generateWebLlmNodeImage(
       created_at: new Date().toISOString(),
     };
 
-    if (!target) {
+    if (legacyCharacter) {
       res.json(finishGeneratedCharacterReference(project.id, ownerId, saved.id, candidate, prompt));
+      return;
+    }
+    if (scopedCharId) {
+      res.json(
+        finishGeneratedCharacterNodeReference(
+          project.id,
+          ownerId,
+          scopedCharId,
+          saved.id,
+          candidate,
+          prompt,
+        ),
+      );
+      return;
+    }
+    if (!target) {
+      res.status(400).json({ error: "invalid_node_key" });
       return;
     }
 
@@ -7746,7 +8304,11 @@ async function generateWebLlmNodeImage(
     });
   } catch (err) {
     if (err instanceof StudioError) {
-      res.status(err.status).json({ error: err.code });
+      res.status(err.status).json({
+        error: err.code,
+        ...(err.message && err.message !== err.code ? { message: err.message } : {}),
+        ...(err.details ? { details: err.details } : {}),
+      });
       return;
     }
     if (err instanceof ImageProviderError) {

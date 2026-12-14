@@ -23,7 +23,11 @@ export function computeRootViewportTransform(
   if (containerWidth <= 0 || containerHeight <= 0) return null;
 
   const rootPos = positions.root ?? fallbackPositions.root;
-  const charPos = positions.character ?? fallbackPositions.character;
+  const charPos =
+    positions.character_0 ??
+    positions.character ??
+    fallbackPositions.character_0 ??
+    fallbackPositions.character;
   const configPos = positions.config ?? fallbackPositions.config;
   const configVidPos = positions.config_video ?? fallbackPositions.config_video;
   if (!rootPos || !charPos) return null;

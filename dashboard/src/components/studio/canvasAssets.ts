@@ -7,7 +7,7 @@ import type {
 } from "../../types";
 
 export const MAX_IMAGE_REF_PATHS = 4;
-export const MAX_VIDEO_REF_PATHS = 6;
+export const MAX_VIDEO_REF_PATHS = 5;
 
 const ASSET_KEY_RE = /^asset_(\d+)$/;
 

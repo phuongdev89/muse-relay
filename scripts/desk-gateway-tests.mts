@@ -157,7 +157,22 @@ try {
     base_state_revision: web.project.state_revision,
   });
   assert.deepEqual((await request("GET", project, writer.token)).project.config, {
-    aspect_ratio: "16:9", image_count: 3, video_count: 6, video_duration: 7,
+    aspect_ratio: "16:9",
+    image_count: 3,
+    video_count: 6,
+    video_duration: 7,
+    quality_tier: "fast",
+    qa_mode: "none",
+    quality_requirements: {
+      capable_image_count: 1,
+      live_image_count: 1,
+      capable_video_count: 1,
+      live_video_count: 1,
+      image_min_workers: 1,
+      video_min_workers: 1,
+      image_threshold_reachable: true,
+      video_threshold_reachable: true,
+    },
   });
   await request("PATCH", project + "/config", writer.token, 200, { video_count: 1 });
   const ingredients = await request("POST", desk + "/projects", writer.token, 201, {

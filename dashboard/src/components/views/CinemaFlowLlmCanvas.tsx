@@ -23,8 +23,25 @@ import { downloadReleaseZipArchive, ReleaseNodeCard } from "../studio/ReleaseNod
 import { TimelinePreviewNodeCard } from "../studio/TimelinePreviewNodeCard";
 import { CinemaFlowPreviewModal } from "../studio/CinemaFlowPreviewModal";
 import {
+  MAX_IMAGE_REF_PATHS,
+  MAX_VIDEO_REF_PATHS,
   remapAssetKeysAfterDelete,
+  resolveAssetImagePath,
+  validateReferenceLimit,
 } from "../studio/canvasAssets";
+import {
+  hydrateCharactersAndEdges,
+  isBranchNodeKey,
+  isCharacterNodeKey,
+  isValidCharacterTargetKey,
+  migrateLegacyCharacterPositions,
+  nextCharacterId,
+  normalizeCharacterNodeKey,
+  parseBranchNodeKey,
+  resolveCharacterRefPathsForTarget,
+  resolveScopedCharactersForTarget,
+  syncLegacyCharacterFields,
+} from "../studio/canvasCharacters";
 import { LlmImageGenerateAction } from "../studio/LlmImageGenerateAction";
 import { computeRootViewportTransform, useCandidateModalShortcuts } from "../studio/canvasViewport";
 import {
@@ -90,6 +107,7 @@ import type {
   CinemaFlowAssetKind,
   CinemaFlowAssetPlan,
   CinemaFlowAssetState,
+  CinemaFlowCharacterState,
   CinemaFlowEdge,
   CinemaFlowFrameState,
   CinemaFlowMediaRef,
@@ -446,7 +464,7 @@ function computeInitialLayout(
   const a = computeLayoutAnchors(numScenes, numAssets, isIngredients);
   const positions: Record<string, CinemaFlowNodePosition> = {
     config: { x: a.leftConfigX, y: a.rootY },
-    character: { x: a.charX, y: a.charY },
+    character_0: { x: a.charX, y: a.charY },
     root: { x: a.rootX, y: a.rootY },
     config_video: { x: a.rootX + ROOT_WIDTH + COL_GAP, y: a.rootY },
   };
@@ -557,13 +575,6 @@ function hydrateState(
     r.qaPassScore,
     DEFAULT_QA_PASS_SCORE,
   );
-
-  const characterImages = Array.isArray(r.characterImages)
-    ? r.characterImages
-        .map(sanitizeMediaRef)
-        .filter((c): c is CinemaFlowMediaRef => c !== null)
-        .slice(0, 2)
-    : [];
 
   const sbRecord =
     r.storyboard && typeof r.storyboard === "object" && !Array.isArray(r.storyboard)
@@ -808,6 +819,12 @@ function hydrateState(
   }
 
   const baseLayout = computeInitialLayout(scenes.length || sceneCount, assets.length, isIngredients);
+  const { characters, characterEdges } = hydrateCharactersAndEdges(r, {
+    sanitizeMediaRef,
+    sceneCount: scenes.length,
+    assetCount: assets.length,
+    isIngredients,
+  });
   const savedPositions =
     r.nodePositions && typeof r.nodePositions === "object" && !Array.isArray(r.nodePositions)
       ? (r.nodePositions as Record<string, unknown>)
@@ -827,24 +844,39 @@ function hydrateState(
       };
     }
   }
+  const migratedPositions = migrateLegacyCharacterPositions(nodePositions);
+  for (const key of Object.keys(nodePositions)) delete nodePositions[key];
+  Object.assign(nodePositions, migratedPositions);
+  if (!characters.some((c) => c.id === "character_0")) {
+    delete nodePositions.character_0;
+  }
+  const anchorChar = baseLayout.character_0!;
+  characters.forEach((char, idx) => {
+    if (!nodePositions[char.id]) {
+      nodePositions[char.id] = {
+        x: anchorChar.x + idx * (CARD_WIDTH + COL_GAP),
+        y: anchorChar.y,
+      };
+    }
+  });
 
   if (
     nodePositions.root &&
-    nodePositions.character &&
+    nodePositions.character_0 &&
     nodePositions.root.y < 150 &&
-    Math.abs(nodePositions.character.y - nodePositions.root.y) < 30
+    Math.abs(nodePositions.character_0.y - nodePositions.root.y) < 30
   ) {
     const deltaY = baseLayout.root.y - nodePositions.root.y;
     for (const key of Object.keys(nodePositions)) {
-      if (key === "character") continue;
+      if (isCharacterNodeKey(key)) continue;
       nodePositions[key] = {
         x: nodePositions[key]!.x,
         y: nodePositions[key]!.y + deltaY,
       };
     }
-    nodePositions.character = {
+    nodePositions.character_0 = {
       x: nodePositions.root.x + (ROOT_WIDTH - CARD_WIDTH) / 2,
-      y: baseLayout.character.y,
+      y: anchorChar.y,
     };
   }
   if (release) {
@@ -879,6 +911,20 @@ function hydrateState(
         ? null
         : undefined;
 
+  const deskQualityTier =
+    r.deskQualityTier === "fast" ||
+    r.deskQualityTier === "balanced" ||
+    r.deskQualityTier === "strict"
+      ? r.deskQualityTier
+      : r.deskQualityTier === null
+        ? null
+        : undefined;
+  const deskQaMode =
+    r.deskQaMode === "none" || r.deskQaMode === "careful" || r.deskQaMode === "strict"
+      ? r.deskQaMode
+      : undefined;
+  const legacyChar = syncLegacyCharacterFields(characters, characterEdges);
+
   return {
     version: "2026-11-26",
     topicInput,
@@ -892,9 +938,13 @@ function hydrateState(
     autoReuseImages: false,
     managerTimeoutSeconds,
     qaPassScore,
+    ...(deskQualityTier !== undefined ? { deskQualityTier } : {}),
+    ...(deskQaMode !== undefined ? { deskQaMode } : {}),
     ...(imageAgentId !== undefined ? { imageAgentId } : {}),
-    characterPrompt: typeof r.characterPrompt === "string" ? r.characterPrompt : "",
-    characterImages,
+    characterPrompt: legacyChar.characterPrompt,
+    characterImages: legacyChar.characterImages,
+    characters,
+    characterEdges,
     assets,
     storyboard,
     scenes,
@@ -919,9 +969,13 @@ function buildPersistableSnapshot(params: {
   defaultVideoDuration: number;
   managerTimeoutSeconds?: number;
   qaPassScore?: number;
+  deskQualityTier?: "fast" | "balanced" | "strict" | null;
+  deskQaMode?: "none" | "careful" | "strict";
   imageAgentId?: string | null;
   characterPrompt?: string;
   characterImages: CinemaFlowMediaRef[];
+  characters?: CinemaFlowCharacterState[];
+  characterEdges?: CinemaFlowEdge[];
   assets?: CinemaFlowAssetState[];
   storyboard: CinemaFlowStoryboard | null;
   scenes: CinemaFlowSceneState[];
@@ -932,6 +986,15 @@ function buildPersistableSnapshot(params: {
   timelinePreview?: CinemaFlowTimelinePreviewState | null;
   referenceOrder?: Record<string, string[]>;
 }): CinemaFlowProjectState {
+  const characters = params.characters ?? [];
+  const characterEdges = params.characterEdges ?? [];
+  const legacyChar =
+    params.characters !== undefined
+      ? syncLegacyCharacterFields(characters, characterEdges)
+      : {
+          characterPrompt: params.characterPrompt ?? "",
+          characterImages: params.characterImages,
+        };
   return {
     version: "2026-11-26",
     topicInput: params.topicInput,
@@ -943,9 +1006,13 @@ function buildPersistableSnapshot(params: {
     defaultVideoDuration: params.defaultVideoDuration,
     autoSequential: true,
     autoReuseImages: false,
+    ...(params.deskQualityTier !== undefined ? { deskQualityTier: params.deskQualityTier } : {}),
+    ...(params.deskQaMode !== undefined ? { deskQaMode: params.deskQaMode } : {}),
     ...(params.imageAgentId !== undefined ? { imageAgentId: params.imageAgentId } : {}),
-    characterPrompt: params.characterPrompt ?? "",
-    characterImages: params.characterImages,
+    characterPrompt: legacyChar.characterPrompt,
+    characterImages: legacyChar.characterImages,
+    characters,
+    characterEdges,
     assets: (params.assets ?? []).map((a) => ({
       id: a.id,
       nameVi: a.nameVi,
@@ -1862,9 +1929,17 @@ export function CinemaFlowLlmCanvas(props: {
   const [imageAgentId, setImageAgentId] = useState<string | null | undefined>(
     initialHydrated.imageAgentId,
   );
-  const [characterPrompt, setCharacterPrompt] = useState(initialHydrated.characterPrompt ?? "");
-  const [characterImages, setCharacterImages] = useState<CinemaFlowMediaRef[]>(
-    initialHydrated.characterImages,
+  const [deskQualityTier, setDeskQualityTier] = useState<CinemaFlowProjectState["deskQualityTier"]>(
+    initialHydrated.deskQualityTier,
+  );
+  const [deskQaMode, setDeskQaMode] = useState<CinemaFlowProjectState["deskQaMode"]>(
+    initialHydrated.deskQaMode,
+  );
+  const [characters, setCharacters] = useState<CinemaFlowCharacterState[]>(
+    initialHydrated.characters ?? [],
+  );
+  const [characterEdges, setCharacterEdges] = useState<CinemaFlowEdge[]>(
+    initialHydrated.characterEdges ?? [],
   );
   const [assets, setAssets] = useState<CinemaFlowAssetState[]>(initialHydrated.assets ?? []);
   const [storyboard, setStoryboard] = useState<CinemaFlowStoryboard | null>(
@@ -1901,9 +1976,9 @@ export function CinemaFlowLlmCanvas(props: {
   );
   const [planningError, setPlanningError] = useState<string | null>(null);
   const [jsonStatus, setJsonStatus] = useState<{ type: "ok" | "err"; text: string } | null>(null);
-  const [isUploadingChar, setIsUploadingChar] = useState(false);
-  const [charGenerating, setCharGenerating] = useState(false);
-  const [kocPickerOpen, setKocPickerOpen] = useState(false);
+  const [uploadingCharId, setUploadingCharId] = useState<string | null>(null);
+  const [charGeneratingMap, setCharGeneratingMap] = useState<Record<string, boolean>>({});
+  const [kocPickerCharId, setKocPickerCharId] = useState<string | null>(null);
   const [frameTotalMap, setFrameTotalMap] = useState<Record<string, number>>({});
   const [frameCompletedMap, setFrameCompletedMap] = useState<Record<string, number>>({});
   const [videoTotalMap, setVideoTotalMap] = useState<Record<string, number>>({});
@@ -1923,9 +1998,14 @@ export function CinemaFlowLlmCanvas(props: {
         videoGenCountPerNode: initialHydrated.videoGenCountPerNode,
         defaultVideoDuration: initialHydrated.defaultVideoDuration,
         managerTimeoutSeconds: initialHydrated.managerTimeoutSeconds,
+        qaPassScore: initialHydrated.qaPassScore,
+        deskQualityTier: initialHydrated.deskQualityTier,
+        deskQaMode: initialHydrated.deskQaMode,
         imageAgentId: initialHydrated.imageAgentId,
         characterPrompt: initialHydrated.characterPrompt,
         characterImages: initialHydrated.characterImages,
+        characters: initialHydrated.characters ?? [],
+        characterEdges: initialHydrated.characterEdges ?? [],
         assets: initialHydrated.assets ?? [],
         storyboard: initialHydrated.storyboard,
         scenes: initialHydrated.scenes,
@@ -1963,6 +2043,12 @@ export function CinemaFlowLlmCanvas(props: {
   scenesRef.current = scenes;
   const assetsRef = useRef<CinemaFlowAssetState[]>(assets);
   assetsRef.current = assets;
+  const charactersRef = useRef<CinemaFlowCharacterState[]>(characters);
+  charactersRef.current = characters;
+  const characterEdgesRef = useRef<CinemaFlowEdge[]>(characterEdges);
+  characterEdgesRef.current = characterEdges;
+  const imageEdgesRef = useRef<CinemaFlowEdge[]>(imageEdges);
+  imageEdgesRef.current = imageEdges;
   const nodePositionsRef = useRef<Record<string, CinemaFlowNodePosition>>(nodePositions);
   nodePositionsRef.current = nodePositions;
   const isMountedRef = useRef(true);
@@ -2050,8 +2136,8 @@ export function CinemaFlowLlmCanvas(props: {
   const [copiedSample, setCopiedSample] = useState(false);
   const [previewMedia, setPreviewMedia] = useState<CanvasPreviewMedia | null>(null);
   const previewImages = useMemo(
-    () => canvasPreviewImages(characterImages, scenes, assets, { isIngredients }),
-    [characterImages, scenes, assets, isIngredients],
+    () => canvasPreviewImages(characters, scenes, assets, { isIngredients }),
+    [characters, scenes, assets, isIngredients],
   );
   const previewVideos = useMemo(() => canvasPreviewVideos(scenes), [scenes]);
   const candidatePreviewImages = useMemo(
@@ -2103,7 +2189,9 @@ export function CinemaFlowLlmCanvas(props: {
         isCandidate: true,
       }
     : currentCandidateImage ?? previewMedia;
-  const previewObjective = activePreview ? canvasPreviewObjective(activePreview, scenes, assets) : null;
+  const previewObjective = activePreview
+    ? canvasPreviewObjective(activePreview, scenes, assets, characters)
+    : null;
   const imageGallery = activePreview?.type === "image" ? previewImageGallery(previewImages, activePreview) : null;
   const videoGallery = activePreview?.type === "video" ? previewVideoGallery(previewVideos, activePreview) : null;
   const activeGallery = imageGallery ?? videoGallery;
@@ -2143,13 +2231,21 @@ export function CinemaFlowLlmCanvas(props: {
   }, [activeImageAgents, defaultImageAgentId]);
   const [llmImageBusy, setLlmImageBusy] = useState(false);
 
-  const handleGenerateCharacterImages = async () => {
-    const prompt = characterPrompt.trim();
-    if (!prompt || characterImages.length >= 2 || charGenerating || isUploadingChar || managerRunning || imageCount <= 0) {
+  const handleGenerateCharacterImages = async (charId: string) => {
+    const targetChar = charactersRef.current.find((c) => c.id === charId);
+    const prompt = targetChar?.prompt.trim() ?? "";
+    if (
+      !targetChar ||
+      !prompt ||
+      charGeneratingMap[charId] ||
+      uploadingCharId === charId ||
+      managerRunning ||
+      imageCount <= 0
+    ) {
       return;
     }
     const targetProjectId = project.id;
-    setCharGenerating(true);
+    setCharGeneratingMap((prev) => ({ ...prev, [charId]: true }));
     try {
       const res = await generateToolMediaStream(targetProjectId, {
         kind: "image",
@@ -2171,10 +2267,29 @@ export function CinemaFlowLlmCanvas(props: {
           muse_recipient: item.muse_recipient ?? res.muse_recipient,
           created_at: new Date().toISOString(),
         }));
-        setCharacterImages((prev) => [...prev, ...newRefs].slice(0, 2));
+        setCharacters((prev) =>
+          prev.map((c) => {
+            if (c.id !== charId) return c;
+            const seen = new Set(c.images.map((img) => img.file_path));
+            const merged = [...c.images];
+            for (const nr of newRefs) {
+              if (!seen.has(nr.file_path)) {
+                seen.add(nr.file_path);
+                merged.push(nr);
+              }
+            }
+            return { ...c, images: merged };
+          }),
+        );
       }
     } finally {
-      if (isMountedRef.current) setCharGenerating(false);
+      if (isMountedRef.current) {
+        setCharGeneratingMap((prev) => {
+          const next = { ...prev };
+          delete next[charId];
+          return next;
+        });
+      }
     }
   };
 
@@ -2185,9 +2300,13 @@ export function CinemaFlowLlmCanvas(props: {
       toast(t("cf.callLlmImageNoAgent"));
       return;
     }
-    if (nodeKey === "character") {
-      const prompt = characterPrompt.trim();
-      if (!prompt || characterImages.length >= 2 || managerRunning || isUploadingChar) return;
+    if (isCharacterNodeKey(nodeKey)) {
+      const normalizedId = normalizeCharacterNodeKey(nodeKey);
+      const targetChar =
+        charactersRef.current.find((c) => c.id === nodeKey) ??
+        charactersRef.current.find((c) => c.id === normalizedId);
+      const prompt = targetChar?.prompt.trim() ?? "";
+      if (!targetChar || !prompt || managerRunning || uploadingCharId === targetChar.id) return;
       const targetProjectId = project.id;
       setLlmImageBusy(true);
       try {
@@ -2202,7 +2321,7 @@ export function CinemaFlowLlmCanvas(props: {
           }
         }
         const res = await generateNodeLlmImage(targetProjectId, {
-          node_key: nodeKey,
+          node_key: targetChar.id,
           agent_id: agentId,
           prompt,
         });
@@ -2212,18 +2331,33 @@ export function CinemaFlowLlmCanvas(props: {
           return;
         }
         syncProjectCursor(res.updated_at, res.state_revision);
-        const references = res.candidates ?? (res.project
-          ? hydrateState(res.project.state, isIngredients).characterImages
-          : res.candidate && appendCandidateToNode(snapshot.characterImages, res.candidate).slice(0, 2));
-        if (!references) {
+        let nextImages: CinemaFlowMediaRef[] | null = null;
+        if (Array.isArray(res.candidates)) {
+          nextImages = res.candidates;
+        } else if (res.project?.state) {
+          const srv = hydrateState(res.project.state, isIngredients);
+          const srvChar =
+            srv.characters?.find((c) => c.id === targetChar.id) ??
+            srv.characters?.find((c) => c.id === normalizedId);
+          nextImages = srvChar ? srvChar.images : srv.characterImages;
+        } else if (res.candidate) {
+          nextImages = appendCandidateToNode(targetChar.images, res.candidate);
+        }
+        if (!nextImages) {
           toast(t("api.failed"));
           return;
         }
-        setCharacterImages(references);
+        const updatedChars = charactersRef.current.map((c) =>
+          c.id === targetChar.id ? { ...c, prompt, images: nextImages } : c,
+        );
+        charactersRef.current = updatedChars;
+        setCharacters(updatedChars);
+        const legacy = syncLegacyCharacterFields(updatedChars, characterEdgesRef.current);
         const saved = {
           ...lastSavedSnapshotObjRef.current,
-          characterPrompt: prompt,
-          characterImages: references,
+          characterPrompt: legacy.characterPrompt,
+          characterImages: legacy.characterImages,
+          characters: updatedChars,
         };
         lastSavedSnapshotObjRef.current = saved;
         lastSavedSnapshotRef.current = JSON.stringify(saved);
@@ -2242,10 +2376,55 @@ export function CinemaFlowLlmCanvas(props: {
       nodeKind === "asset"
         ? (assetsRef.current[index]?.prompt?.trim() ?? "")
         : (scenesRef.current[index]?.[nodeKind === "start" ? "startFrame" : "endFrame"]?.prompt?.trim() ?? "");
+
+    const charRefs = resolveCharacterRefPathsForTarget(
+      charactersRef.current,
+      characterEdgesRef.current,
+      nodeKey,
+      assetsRef.current,
+    );
+    const edgeRefs: string[] = [];
+    if (nodeKind !== "asset") {
+      for (const edge of imageEdgesRef.current) {
+        if (edge.to !== nodeKey) continue;
+        const assetMatch = parseAssetNodeKey(edge.from);
+        if (assetMatch) {
+          const ap = resolveAssetImagePath(assetsRef.current[assetMatch.index]);
+          if (ap && !edgeRefs.includes(ap)) edgeRefs.push(ap);
+          continue;
+        }
+        const frameMatch = parseFrameNodeKey(edge.from);
+        if (frameMatch) {
+          const srcScene = scenesRef.current[frameMatch.index];
+          const srcFrame =
+            frameMatch.type === "start" ? srcScene?.startFrame : srcScene?.endFrame;
+          const fp = srcFrame?.selected?.file_path?.trim();
+          if (fp && !edgeRefs.includes(fp)) edgeRefs.push(fp);
+        }
+      }
+    }
+    const combinedRefs = Array.from(new Set([...charRefs, ...edgeRefs].filter(Boolean)));
+    const selectedAgent = activeImageAgents.find((a) => a.id === agentId);
+    const agentLimit = selectedAgent?.image_config?.max_input_images ?? MAX_IMAGE_REF_PATHS;
+    const refCheck = validateReferenceLimit(combinedRefs, Math.max(1, agentLimit));
+    if (!refCheck.ok) {
+      toast(refCheck.message);
+      return;
+    }
     const targetProjectId = project.id;
 
     setLlmImageBusy(true);
     try {
+      const snapshot = persistableSnapshotRef.current;
+      const snapshotJson = JSON.stringify(snapshot);
+      if (snapshotJson !== lastSavedSnapshotRef.current) {
+        const saved = await saveSnapshotNow(snapshot, snapshotJson);
+        if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+        if (!saved.project) {
+          if (saved.error) toast(t("common.errorPrefix", { err: saved.error }));
+          return;
+        }
+      }
       const res = await generateNodeLlmImage(targetProjectId, {
         node_key: nodeKey,
         agent_id: agentId,
@@ -2415,6 +2594,7 @@ export function CinemaFlowLlmCanvas(props: {
 
 
   const charFileInputRef = useRef<HTMLInputElement | null>(null);
+  const charUploadTargetRef = useRef<string | null>(null);
   const jsonImportInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -2449,8 +2629,10 @@ export function CinemaFlowLlmCanvas(props: {
     setManagerTimeoutSeconds(nextTimeout);
     setTimeoutDraft(String(nextTimeout));
     setImageAgentId(next.imageAgentId);
-    setCharacterPrompt(next.characterPrompt ?? "");
-    setCharacterImages(next.characterImages);
+    setDeskQualityTier(next.deskQualityTier);
+    setDeskQaMode(next.deskQaMode);
+    setCharacters(next.characters ?? []);
+    setCharacterEdges(next.characterEdges ?? []);
     const activeTargets = new Set(
       project.manager?.status === "running" ? project.manager.active_targets ?? [] : [],
     );
@@ -2527,6 +2709,24 @@ export function CinemaFlowLlmCanvas(props: {
         setQaPassScore(clampedQa);
         setQaPassScoreDraft(String(clampedQa));
       }
+      if ("deskQualityTier" in st) {
+        const nextTier =
+          st.deskQualityTier === "fast" ||
+          st.deskQualityTier === "balanced" ||
+          st.deskQualityTier === "strict"
+            ? st.deskQualityTier
+            : st.deskQualityTier === null
+              ? null
+              : undefined;
+        setDeskQualityTier(nextTier);
+      }
+      if ("deskQaMode" in st) {
+        const nextMode =
+          st.deskQaMode === "none" || st.deskQaMode === "careful" || st.deskQaMode === "strict"
+            ? st.deskQaMode
+            : undefined;
+        setDeskQaMode(nextMode);
+      }
     }
   }, [project.id, project.updated_at, project.state_revision, project.state, syncProjectCursor]);
 
@@ -2599,9 +2799,13 @@ export function CinemaFlowLlmCanvas(props: {
         defaultVideoDuration,
         managerTimeoutSeconds,
         qaPassScore,
+        deskQualityTier,
+        deskQaMode,
         imageAgentId,
-        characterPrompt,
-        characterImages,
+        characterPrompt: "",
+        characterImages: [],
+        characters,
+        characterEdges,
         assets,
         storyboard,
         scenes,
@@ -2621,9 +2825,11 @@ export function CinemaFlowLlmCanvas(props: {
       defaultVideoDuration,
       managerTimeoutSeconds,
       qaPassScore,
+      deskQualityTier,
+      deskQaMode,
       imageAgentId,
-      characterPrompt,
-      characterImages,
+      characters,
+      characterEdges,
       assets,
       storyboard,
       scenes,
@@ -2993,8 +3199,12 @@ export function CinemaFlowLlmCanvas(props: {
         : mergedPositions;
       const snapshot = buildPersistableSnapshot({
         ...persistableSnapshotRef.current,
+        deskQualityTier: next.deskQualityTier,
+        deskQaMode: next.deskQaMode,
         characterPrompt: next.characterPrompt,
         characterImages: next.characterImages,
+        characters: next.characters ?? [],
+        characterEdges: next.characterEdges ?? [],
         assets: nextAssets,
         storyboard: next.storyboard ?? persistableSnapshotRef.current.storyboard,
         scenes: nextScenes,
@@ -3007,8 +3217,12 @@ export function CinemaFlowLlmCanvas(props: {
       lastSavedSnapshotObjRef.current = snapshot;
       assetsRef.current = nextAssets;
       setAssets(nextAssets);
-      setCharacterPrompt(next.characterPrompt ?? "");
-      setCharacterImages(next.characterImages);
+      setDeskQualityTier(next.deskQualityTier);
+      setDeskQaMode(next.deskQaMode);
+      charactersRef.current = next.characters ?? [];
+      setCharacters(next.characters ?? []);
+      characterEdgesRef.current = next.characterEdges ?? [];
+      setCharacterEdges(next.characterEdges ?? []);
       scenesRef.current = nextScenes;
       setScenes(nextScenes);
       if (isDesk) {
@@ -3167,13 +3381,18 @@ export function CinemaFlowLlmCanvas(props: {
 
   const handleAutoArrange = useCallback(() => {
     const nodeSizes = measureCanvasNodeSizes(containerRef.current);
+    const firstChar = charactersRef.current[0];
+    const layoutSizes = { ...nodeSizes };
+    if (firstChar && nodeSizes[firstChar.id] && !layoutSizes.character) {
+      layoutSizes.character = nodeSizes[firstChar.id]!;
+    }
     const nextPositions = computeAutoArrangeLayout({
       sceneCount: scenesRef.current.length,
       assetCount: assetsRef.current.length,
       isIngredients,
       hasRelease: Boolean(releaseNodeRef.current),
       hasTimelinePreview: Boolean(timelinePreviewNodeRef.current),
-      nodeSizes,
+      nodeSizes: layoutSizes,
       defaults: {
         cardWidth: CARD_WIDTH,
         timelineCardWidth: TIMELINE_CARD_WIDTH,
@@ -3186,6 +3405,22 @@ export function CinemaFlowLlmCanvas(props: {
         colGap: COL_GAP,
       },
     });
+    const charAnchor = nextPositions.character;
+    delete nextPositions.character;
+    const chars = charactersRef.current;
+    if (chars.length > 0 && charAnchor) {
+      const totalCharsWidth =
+        chars.reduce((sum, c) => sum + (nodeSizes[c.id]?.width ?? CARD_WIDTH), 0) +
+        (chars.length - 1) * COL_GAP;
+      const rootPos = nextPositions.root;
+      const centerX = rootPos ? rootPos.x + ROOT_WIDTH / 2 : charAnchor.x + CARD_WIDTH / 2;
+      let cursorX = Math.round(centerX - totalCharsWidth / 2);
+      for (const c of chars) {
+        const w = nodeSizes[c.id]?.width ?? CARD_WIDTH;
+        nextPositions[c.id] = { x: cursorX, y: charAnchor.y };
+        cursorX += w + COL_GAP;
+      }
+    }
     nodePositionsRef.current = nextPositions;
     setNodePositions(nextPositions);
     if (!managerRunning) {
@@ -3502,7 +3737,12 @@ export function CinemaFlowLlmCanvas(props: {
           topic: clean,
           scene_count: sceneCount,
           aspect_ratio: aspectRatio,
-          character_images: characterImages.map((c) => c.file_path),
+          character_images: resolveCharacterRefPathsForTarget(
+            charactersRef.current,
+            characterEdgesRef.current,
+            "root",
+            assetsRef.current,
+          ),
         },
         {
           signal: controller.signal,
@@ -3549,15 +3789,15 @@ export function CinemaFlowLlmCanvas(props: {
   };
 
   const handleCharacterFiles = async (e: ChangeEvent<HTMLInputElement>) => {
-    if (managerRunning) return;
     const files = e.target.files;
-    if (!files || files.length === 0) return;
-    const remaining = 2 - characterImages.length;
-    if (remaining <= 0) return;
+    const charId = charUploadTargetRef.current;
+    e.target.value = "";
+    charUploadTargetRef.current = null;
+    if (managerRunning || !files || files.length === 0 || !charId) return;
 
     const targetProjectId = project.id;
-    const picked = Array.from(files).slice(0, remaining);
-    setIsUploadingChar(true);
+    const picked = Array.from(files);
+    setUploadingCharId(charId);
     const uploaded: CinemaFlowMediaRef[] = [];
     for (const file of picked) {
       const res = await uploadGatewayFile({
@@ -3577,10 +3817,22 @@ export function CinemaFlowLlmCanvas(props: {
       });
     }
     if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
-    setIsUploadingChar(false);
-    e.target.value = "";
+    setUploadingCharId(null);
     if (uploaded.length > 0) {
-      setCharacterImages((prev) => [...prev, ...uploaded].slice(0, 2));
+      setCharacters((prev) =>
+        prev.map((c) => {
+          if (c.id !== charId) return c;
+          const seen = new Set(c.images.map((img) => img.file_path));
+          const merged = [...c.images];
+          for (const up of uploaded) {
+            if (!seen.has(up.file_path)) {
+              seen.add(up.file_path);
+              merged.push(up);
+            }
+          }
+          return { ...c, images: merged };
+        }),
+      );
     }
   };
 
@@ -3667,8 +3919,10 @@ export function CinemaFlowLlmCanvas(props: {
             setVideoAspectRatio(restored.videoAspectRatio ?? "9:16");
             setVideoGenCountPerNode(restored.videoGenCountPerNode ?? 1);
             setDefaultVideoDuration(restored.defaultVideoDuration);
-            setCharacterPrompt(restored.characterPrompt ?? "");
-            setCharacterImages(restored.characterImages);
+            setDeskQualityTier(restored.deskQualityTier);
+            setDeskQaMode(restored.deskQaMode);
+            setCharacters(restored.characters ?? []);
+            setCharacterEdges(restored.characterEdges ?? []);
             const nextAssets = restored.assets ?? [];
             assetsRef.current = nextAssets;
             setAssets(nextAssets);
@@ -3724,7 +3978,7 @@ export function CinemaFlowLlmCanvas(props: {
   };
 
   const handleExportJson = () => {
-    if (scenes.length === 0 && characterImages.length === 0 && assets.length === 0) {
+    if (scenes.length === 0 && characters.every((c) => c.images.length === 0) && assets.length === 0) {
       setJsonStatus({ type: "err", text: "No scenes to export yet." });
       return;
     }
@@ -3847,7 +4101,11 @@ export function CinemaFlowLlmCanvas(props: {
   const getFallbackNodePos = useCallback((nodeKey: string): CinemaFlowNodePosition => {
     const a = computeLayoutAnchors(scenesRef.current.length || 1, assetsRef.current.length);
     if (nodeKey === "config") return { x: a.leftConfigX, y: a.rootY };
-    if (nodeKey === "character") return { x: a.charX, y: a.charY };
+    if (isCharacterNodeKey(nodeKey)) {
+      const m = /^character_(\d+)$/.exec(normalizeCharacterNodeKey(nodeKey));
+      const idx = m ? Number(m[1]) : 0;
+      return { x: a.charX + idx * (CARD_WIDTH + COL_GAP), y: a.charY };
+    }
     if (nodeKey === "root") return { x: a.rootX, y: a.rootY };
     if (nodeKey === "config_video") {
       return { x: a.rootX + ROOT_WIDTH + COL_GAP, y: a.rootY };
@@ -3893,6 +4151,18 @@ export function CinemaFlowLlmCanvas(props: {
   const getPortWorldPos = useCallback(
     (nodeKey: string, side: "in" | "out", targetKey?: string): CinemaFlowNodePosition => {
       const pos = getNodePos(nodeKey);
+      if (side === "in" && nodeKey === "root") {
+        return {
+          x: pos.x + Math.round(ROOT_WIDTH / 2),
+          y: pos.y,
+        };
+      }
+      if (side === "in" && isBranchNodeKey(nodeKey)) {
+        return {
+          x: pos.x,
+          y: pos.y + Math.round(BRANCH_HEIGHT / 2),
+        };
+      }
       if (parseAssetNodeKey(nodeKey)) {
         return {
           x: pos.x + (side === "out" ? CARD_WIDTH : 0),
@@ -3929,8 +4199,66 @@ export function CinemaFlowLlmCanvas(props: {
     [getNodePos],
   );
 
+  const [connecting, setConnecting] = useState<{
+    fromKey: string;
+    kind: "frame" | "video" | "character";
+    outSide: "right" | "bottom";
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+    startClientX: number;
+    startClientY: number;
+  } | null>(null);
+  const [hoveredInPort, setHoveredInPort] = useState<string | null>(null);
+
+  const tryAddCharacterEdge = useCallback(
+    (fromKey: string, toKey: string, outSide?: "right" | "bottom") => {
+      const normalizedFrom = normalizeCharacterNodeKey(fromKey);
+      if (
+        outSide === "bottom" ||
+        !isValidCharacterTargetKey(toKey, {
+          sceneCount: scenesRef.current.length,
+          assetCount: assetsRef.current.length,
+          isIngredients,
+        })
+      ) {
+        toast(tNow("cf.edgeIncompatible"));
+        return;
+      }
+      const current = characterEdgesRef.current;
+      if (current.some((e) => e.from === normalizedFrom && e.to === toKey)) {
+        toast(tNow("cf.edgeAlreadyExists"));
+        return;
+      }
+      const nextCharEdges = [...current, { id: newUuid(), from: normalizedFrom, to: toKey }];
+      setCharacterEdges(nextCharEdges);
+      const charCount = resolveCharacterRefPathsForTarget(
+        charactersRef.current,
+        nextCharEdges,
+        toKey,
+        assetsRef.current,
+      ).length;
+      if (isVideoNodeKey(toKey) && charCount + (isIngredients ? 1 : 2) > MAX_VIDEO_REF_PATHS) {
+        toast(tNow("cf.edgeMaxRefsWarn", { max: MAX_VIDEO_REF_PATHS }));
+      } else if (
+        (isFrameNodeKey(toKey) || isAssetNodeKey(toKey) || toKey === "root" || isBranchNodeKey(toKey)) &&
+        charCount > MAX_IMAGE_REF_PATHS
+      ) {
+        toast(tNow("cf.edgeMaxRefsWarn", { max: MAX_IMAGE_REF_PATHS }));
+      }
+    },
+    [isIngredients],
+  );
+
   const handleMouseDownCanvas = (e: ReactMouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
+    if (target.closest("[data-port-out]") || target.closest("[data-port-in]")) {
+      return;
+    }
+    if (pendingConnectFrom) {
+      setPendingConnectFrom(null);
+    }
     const dragHandle = target.closest("[data-drag-node]") as HTMLElement | null;
     if (dragHandle) {
       const nodeKey = dragHandle.getAttribute("data-drag-node");
@@ -4033,6 +4361,30 @@ export function CinemaFlowLlmCanvas(props: {
   };
 
   const handleMouseMoveCanvas = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (connecting && containerRef.current) {
+      const rect = containerRef.current.getBoundingClientRect();
+      const worldX = (e.clientX - rect.left - transform.x) / transform.zoom;
+      const worldY = (e.clientY - rect.top - transform.y) / transform.zoom;
+      setConnecting((prev) => (prev ? { ...prev, curX: worldX, curY: worldY } : prev));
+      const el = document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-port-in]");
+      const candidateTo = el?.getAttribute("data-port-in") ?? null;
+      const isCompatible =
+        candidateTo !== null &&
+        candidateTo !== connecting.fromKey &&
+        (connecting.kind === "character"
+          ? isValidCharacterTargetKey(candidateTo, {
+              sceneCount: scenesRef.current.length,
+              assetCount: assetsRef.current.length,
+              isIngredients,
+            })
+          : connecting.outSide === "bottom"
+            ? isReleaseNodeKey(candidateTo) || isTimelineNodeKey(candidateTo)
+            : connecting.kind === "video"
+              ? isVideoNodeKey(candidateTo)
+              : isFrameNodeKey(candidateTo));
+      setHoveredInPort(isCompatible ? candidateTo : null);
+      return;
+    }
     if (activeDragNodeRef.current) {
       const { nodeKey, startClientX, startClientY, startNodeX, startNodeY } =
         activeDragNodeRef.current;
@@ -4058,7 +4410,35 @@ export function CinemaFlowLlmCanvas(props: {
     }
   };
 
-  const handleMouseUpCanvas = () => {
+  const handleMouseUpCanvas = (e?: ReactMouseEvent<HTMLDivElement>) => {
+    if (connecting) {
+      let toKey: string | null = null;
+      if (e) {
+        const direct = (e.target as HTMLElement | null)?.closest("[data-port-in]");
+        const atPoint = document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-port-in]");
+        toKey = (direct ?? atPoint)?.getAttribute("data-port-in") ?? null;
+      }
+      if (toKey) {
+        if (isCharacterNodeKey(connecting.fromKey)) {
+          tryAddCharacterEdge(connecting.fromKey, toKey, connecting.outSide);
+        }
+        setPendingConnectFrom(null);
+      } else if (
+        e &&
+        Math.hypot(e.clientX - connecting.startClientX, e.clientY - connecting.startClientY) < 6
+      ) {
+        setPendingConnectOutSide(connecting.outSide);
+        setPendingConnectFrom((prev) =>
+          prev === connecting.fromKey && pendingConnectOutSide === connecting.outSide
+            ? null
+            : connecting.fromKey,
+        );
+      } else {
+        setPendingConnectFrom(null);
+      }
+      setConnecting(null);
+      setHoveredInPort(null);
+    }
     isPanningRef.current = false;
     activeDragNodeRef.current = null;
   };
@@ -4091,7 +4471,7 @@ export function CinemaFlowLlmCanvas(props: {
     x2: number,
     y2: number,
     vertical = false,
-  ): { d: string } => {
+  ): { d: string; midX: number; midY: number } => {
     let cx1: number;
     let cy1: number;
     let cx2: number;
@@ -4128,8 +4508,12 @@ export function CinemaFlowLlmCanvas(props: {
       cy2 = y2;
     }
 
+    const midX = 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2;
+    const midY = 0.125 * y1 + 0.375 * cy1 + 0.375 * cy2 + 0.125 * y2;
     return {
       d: `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`,
+      midX,
+      midY,
     };
   };
 
@@ -4169,8 +4553,57 @@ export function CinemaFlowLlmCanvas(props: {
 
   const rootPos = nodePositions.root ?? getFallbackNodePos("root");
   const imgCfgPos = nodePositions.config ?? getFallbackNodePos("config");
-  const charPos = nodePositions.character ?? getFallbackNodePos("character");
   const vidCfgPos = nodePositions.config_video ?? getFallbackNodePos("config_video");
+
+  const editableCharacterEdgeGeoms = useMemo(() => {
+    const charMap = new Map(characters.map((c) => [c.id, c]));
+    return characterEdges
+      .filter((edge) => {
+        if (!charMap.has(normalizeCharacterNodeKey(edge.from))) return false;
+        return isValidCharacterTargetKey(edge.to, {
+          sceneCount: scenes.length,
+          assetCount: assets.length,
+          isIngredients,
+        });
+      })
+      .map((edge) => {
+        const fromId = normalizeCharacterNodeKey(edge.from);
+        const fromChar = charMap.get(fromId);
+        const p1 = getPortWorldPos(fromId, "out");
+        const p2 = getPortWorldPos(edge.to, "in");
+        let geom: { d: string; midX: number; midY: number };
+        if (edge.to === "root") {
+          const cx1 = p1.x + Math.max(55, Math.abs(p2.x - p1.x) * 0.45);
+          const cy1 = p1.y;
+          const cx2 = p2.x;
+          const cy2 = p2.y - Math.max(55, Math.abs(p2.y - p1.y) * 0.45);
+          geom = {
+            d: `M ${p1.x} ${p1.y} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${p2.x} ${p2.y}`,
+            midX: 0.125 * p1.x + 0.375 * cx1 + 0.375 * cx2 + 0.125 * p2.x,
+            midY: 0.125 * p1.y + 0.375 * cy1 + 0.375 * cy2 + 0.125 * p2.y,
+          };
+        } else {
+          geom = computeBezierWithMidpoint(p1.x, p1.y, p2.x, p2.y);
+        }
+        const toAssetIdx = parseAssetNodeKey(edge.to);
+        const toBranch = parseBranchNodeKey(edge.to);
+        const toLabel =
+          edge.to === "root"
+            ? t("cf.rootTitle")
+            : toAssetIdx !== null
+              ? assets[toAssetIdx.index]?.nameVi ?? edge.to
+              : toBranch !== null
+                ? `${scenes[toBranch.index]?.plan.id ?? `S${String(toBranch.index + 1).padStart(2, "0")}`} Branch`
+                : formatNodeLabel(edge.to, scenes, assets, isIngredients);
+        return {
+          edge,
+          ...geom,
+          p1,
+          fromLabel: fromChar?.nameVi ?? fromId,
+          toLabel,
+        };
+      });
+  }, [assets, characterEdges, characters, getPortWorldPos, isIngredients, scenes, t]);
 
   const svgDimensions = useMemo(() => {
     let maxX = scenes.length * (CARD_WIDTH + COL_GAP) + 1600;
@@ -4585,6 +5018,97 @@ export function CinemaFlowLlmCanvas(props: {
   const [pendingConnectFrom, setPendingConnectFrom] = useState<string | null>(null);
   const [pendingConnectOutSide, setPendingConnectOutSide] = useState<"right" | "bottom">("right");
 
+  useEffect(() => {
+    if (!connecting && !pendingConnectFrom) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setConnecting(null);
+        setPendingConnectFrom(null);
+        setHoveredInPort(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [connecting, pendingConnectFrom]);
+
+  const handleCharacterOutputPortMouseDown = useCallback(
+    (e: ReactMouseEvent<HTMLButtonElement>, charId: string) => {
+      if (managerRunning) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const startPos = getPortWorldPos(charId, "out");
+      setConnecting({
+        fromKey: charId,
+        kind: "character",
+        outSide: "right",
+        startX: startPos.x,
+        startY: startPos.y,
+        curX: startPos.x,
+        curY: startPos.y,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+      });
+    },
+    [getPortWorldPos, managerRunning],
+  );
+
+  const handleAddCharacter = useCallback(() => {
+    if (managerRunning) return;
+    const curChars = charactersRef.current;
+    const nextId = nextCharacterId(curChars);
+    const numMatch = /^character_(\d+)$/.exec(nextId);
+    const num = numMatch ? Number(numMatch[1]) + 1 : curChars.length + 1;
+    const newChar: CinemaFlowCharacterState = {
+      id: nextId,
+      nameVi: tNow("cf.characterDefaultName", { index: num }),
+      prompt: "",
+      images: [],
+    };
+    setNodePositions((prev) => {
+      const rootP = prev.root ?? { x: 450, y: 490 };
+      let nextX = rootP.x + (ROOT_WIDTH - CARD_WIDTH) / 2;
+      let nextY = Math.max(50, rootP.y - ROOT_HEIGHT - 80);
+      if (curChars.length > 0) {
+        let maxRight = Number.NEGATIVE_INFINITY;
+        let refY = nextY;
+        for (const c of curChars) {
+          const p = prev[c.id];
+          if (p && p.x >= maxRight) {
+            maxRight = p.x;
+            refY = p.y;
+          }
+        }
+        if (Number.isFinite(maxRight)) {
+          nextX = maxRight + CARD_WIDTH + COL_GAP;
+          nextY = refY;
+        }
+      }
+      return {
+        ...prev,
+        [nextId]: { x: nextX, y: nextY },
+      };
+    });
+    setCharacters((prev) => [...prev, newChar]);
+  }, [managerRunning]);
+
+  const handleDeleteCharacter = useCallback(
+    (charId: string) => {
+      if (managerRunning) return;
+      setCharacters((prev) => prev.filter((c) => c.id !== charId));
+      setCharacterEdges((prev) => prev.filter((e) => e.from !== charId));
+      setNodePositions((prev) => {
+        if (!(charId in prev)) return prev;
+        const next = { ...prev };
+        delete next[charId];
+        return next;
+      });
+      setPendingConnectFrom((prev) => (prev === charId ? null : prev));
+      setConnecting((prev) => (prev?.fromKey === charId ? null : prev));
+      setKocPickerCharId((prev) => (prev === charId ? null : prev));
+    },
+    [managerRunning],
+  );
+
   const handleAddAsset = useCallback(() => {
     const idx = assets.length;
     const newAsset: CinemaFlowAssetState = {
@@ -4595,7 +5119,8 @@ export function CinemaFlowLlmCanvas(props: {
       candidates: [],
       selected: null,
     };
-    const charPos = getNodePos("character");
+    const firstCharId = charactersRef.current[0]?.id ?? "character_0";
+    const charPos = getNodePos(firstCharId);
     setNodePositions((prev) => ({
       ...prev,
       [`asset_${idx}`]: {
@@ -4742,6 +5267,11 @@ export function CinemaFlowLlmCanvas(props: {
   const handleConnectAssetToTarget = useCallback(
     (targetKey: string) => {
       if (!pendingConnectFrom) return;
+      if (isCharacterNodeKey(pendingConnectFrom)) {
+        tryAddCharacterEdge(pendingConnectFrom, targetKey, pendingConnectOutSide);
+        setPendingConnectFrom(null);
+        return;
+      }
       if (isReleaseNodeKey(targetKey)) {
         if (!isVideoNodeKey(pendingConnectFrom) || pendingConnectOutSide !== "bottom") {
           toast(tNow("cf.edgeIncompatible"));
@@ -4790,7 +5320,7 @@ export function CinemaFlowLlmCanvas(props: {
       }
       setPendingConnectFrom(null);
     },
-    [pendingConnectFrom],
+    [pendingConnectFrom, pendingConnectOutSide, tryAddCharacterEdge],
   );
 
   return (
@@ -4873,10 +5403,20 @@ export function CinemaFlowLlmCanvas(props: {
                 )}
               </span>
             )}
+            {isDesk && deskQualityTier && (
+              <span className="cf-agent-pill desk-tier">
+                <span>{t("cf.deskTierBadge", { tier: deskQualityTier })}</span>
+              </span>
+            )}
             <span className="cf-agent-pill muse">
               <ImageIcon size={12} />
               <span>{t("cf.rotatingImgMuses", { count: imageMuses.length })}</span>
             </span>
+            {isDesk && deskQualityTier && (
+              <span className="cf-agent-pill desk-tier">
+                <span>{t("cf.deskTierBadge", { tier: deskQualityTier })}</span>
+              </span>
+            )}
             <span className="cf-agent-pill muse">
               <VideoIcon size={12} />
               <span>{t("cf.rotatingVidMuses", { count: videoMuses.length })}</span>
@@ -4892,14 +5432,24 @@ export function CinemaFlowLlmCanvas(props: {
         <div className="cf-topbar-right">
           <div className="cf-topbar-group">
             {!managerRunning && (
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                onClick={handleAddAsset}
-                title="Thêm node Tài sản"
-              >
-                + Tài sản
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={handleAddCharacter}
+                  title={t("cf.addCharacterTitle")}
+                >
+                  {t("cf.addCharacterBtn")}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={handleAddAsset}
+                  title="Thêm node Tài sản"
+                >
+                  + Tài sản
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -5112,17 +5662,6 @@ export function CinemaFlowLlmCanvas(props: {
                   />
                   <circle cx={cImgX} cy={cImgY} r={4} fill="var(--color-busy)" />
 
-                  {renderVerticalEdge(
-                    "char-root",
-                    charPos,
-                    rootPos,
-                    CARD_WIDTH,
-                    ROOT_HEIGHT,
-                    ROOT_WIDTH,
-                    "#ec4899",
-                    "pink",
-                  )}
-
                   <path
                     d={pathVid}
                     className="cf-flow-edge"
@@ -5138,34 +5677,6 @@ export function CinemaFlowLlmCanvas(props: {
 
             {assets.map((asset, idx) => {
               const assetPos = getNodePos(`asset_${idx}`);
-              if (asset.usesCharacterRef) {
-                const charCenterX = charPos.x + CARD_WIDTH / 2;
-                const assetCenterX = assetPos.x + CARD_WIDTH / 2;
-                const startOnLeft = assetCenterX <= charCenterX;
-                const x1 = charPos.x + (startOnLeft ? 0 : CARD_WIDTH);
-                const y1 = charPos.y + ROOT_HEIGHT * 0.55;
-                const x2 = assetCenterX;
-                const y2 = assetPos.y;
-                const cx1 = x1 + (startOnLeft ? -140 : 140);
-                const cy1 = y1 + (y2 - y1) * 0.25;
-                const cx2 = x2;
-                const cy2 = y2 - Math.max(60, (y2 - y1) * 0.35);
-                const d = `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`;
-                return (
-                  <g key={`ca-${asset.id}-${idx}`}>
-                    <path
-                      d={d}
-                      className="cf-flow-edge"
-                      fill="none"
-                      stroke="#ec4899"
-                      strokeWidth={2.2}
-                      strokeOpacity={0.85}
-                      markerEnd="url(#cf-arrow-pink)"
-                    />
-                    <circle cx={x1} cy={y1} r={3.5} fill="#ec4899" />
-                  </g>
-                );
-              }
               return renderVerticalEdge(
                 `ra-${asset.id}-${idx}`,
                 rootPos,
@@ -5177,6 +5688,21 @@ export function CinemaFlowLlmCanvas(props: {
                 "teal",
               );
             })}
+
+            {editableCharacterEdgeGeoms.map(({ edge, d, p1 }) => (
+              <g key={`char-edge-${edge.id}`}>
+                <path
+                  d={d}
+                  className="cf-flow-edge"
+                  fill="none"
+                  stroke="#ec4899"
+                  strokeWidth={2.4}
+                  strokeOpacity={0.9}
+                  markerEnd="url(#cf-arrow-pink)"
+                />
+                <circle cx={p1.x} cy={p1.y} r={3.5} fill="#ec4899" />
+              </g>
+            ))}
 
             {scenes.map((scene, idx) => {
               const branchPos = getNodePos(`branch_${idx}`);
@@ -5265,7 +5791,61 @@ export function CinemaFlowLlmCanvas(props: {
                 <circle cx={p1.x} cy={p1.y} r={3.5} fill={color} />
               </g>
             ))}
+
+            {connecting && (
+              <path
+                d={
+                  computeBezierWithMidpoint(
+                    connecting.startX,
+                    connecting.startY,
+                    connecting.curX,
+                    connecting.curY,
+                    connecting.outSide === "bottom",
+                  ).d
+                }
+                className="cf-flow-edge"
+                fill="none"
+                stroke={
+                  connecting.outSide === "bottom"
+                    ? "#38bdf8"
+                    : connecting.kind === "character"
+                      ? "#ec4899"
+                      : connecting.kind === "video"
+                        ? "#a855f7"
+                        : "var(--color-ok)"
+                }
+                strokeWidth={2.8}
+                markerEnd={
+                  connecting.outSide === "bottom"
+                    ? "url(#cf-arrow-sky)"
+                    : connecting.kind === "character"
+                      ? "url(#cf-arrow-pink)"
+                      : connecting.kind === "video"
+                        ? "url(#cf-arrow-purple)"
+                        : "url(#cf-arrow-ok)"
+                }
+              />
+            )}
           </svg>
+
+          {!managerRunning &&
+            editableCharacterEdgeGeoms.map(({ edge, midX, midY, fromLabel, toLabel }) => (
+              <button
+                key={`del-char-${edge.id}`}
+                type="button"
+                className="cf-edge-del-btn char nodrag"
+                style={{ left: midX, top: midY }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCharacterEdges((prev) => prev.filter((item) => item.id !== edge.id));
+                }}
+                aria-label={t("cf.deleteEdgeAria", { from: fromLabel, to: toLabel })}
+                title={t("cf.deleteEdgeAria", { from: fromLabel, to: toLabel })}
+              >
+                <XIcon size={10} />
+              </button>
+            ))}
 
           {editableVideoEdgeGeoms
             .filter(({ edge }) => isReleaseNodeKey(edge.to) || isTimelineNodeKey(edge.to))
@@ -5382,147 +5962,243 @@ export function CinemaFlowLlmCanvas(props: {
             </div>
           </div>
 
-          {/* 2. CHARACTER REFERENCE NODE */}
-          <div
-            className="cf-node cf-node-char"
-            style={{ left: charPos.x, top: charPos.y, width: CARD_WIDTH, minHeight: ROOT_HEIGHT }}
-          >
-            <div className="cf-node-head" data-drag-node="character">
-              <span className="cf-node-title">
-                <ImageIcon size={14} />
-                <span>{t("cf.charTitle")}</span>
-              </span>
-              <span className="cf-node-badge pink">{characterImages.length}/2</span>
-            </div>
-
-            <div className="cf-node-body nodrag">
-              <p className="cf-node-hint">{t("cf.charDesc")}</p>
-
-              <div className="cf-char-grid">
-                {characterImages.length === 0 ? (
-                  <div className="cf-char-empty">
-                    <ImageIcon size={22} />
-                    <span>{t("cf.charEmpty")}</span>
-                  </div>
-                ) : (
-                  characterImages.map((img, idx) => (
-                    <div
-                      key={img.id}
-                      className="cf-char-tile"
-                      onClick={() =>
-                        setPreviewMedia({
-                          file_path: img.file_path,
-                          type: "image",
-                          nodeKey: "characters",
-                          title: `Character #${idx + 1}`,
-                        })
-                      }
-                    >
-                      <ResourceThumbImage path={img.file_path} alt={`Character ${idx + 1}`} />
-                      <span className="cf-char-tag">NV #{idx + 1}</span>
-                      <div className="cf-char-tile-actions">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void downloadGatewayFile(img.file_path, `character_${idx + 1}.png`);
-                          }}
-                          title={t("res.download")}
-                          aria-label={t("res.download")}
-                        >
-                          <DownloadIcon size={12} />
-                        </button>
-                        {!managerRunning && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setCharacterImages((prev) => prev.filter((_, i) => i !== idx));
-                            }}
-                            disabled={llmImageBusy}
-                            title="Remove"
-                            aria-label="Remove"
-                          >
-                            <TrashIcon size={12} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))
+          {/* 2. CHARACTER REFERENCE NODES */}
+          {characters.map((char) => {
+            const cPos = getNodePos(char.id);
+            const isOutActive =
+              (connecting?.fromKey === char.id && connecting.outSide === "right") ||
+              (pendingConnectFrom === char.id && pendingConnectOutSide === "right");
+            const isCharGen = Boolean(charGeneratingMap[char.id]);
+            const isCharUp = uploadingCharId === char.id;
+            return (
+              <div
+                key={char.id}
+                className="cf-node cf-node-char"
+                style={{ left: cPos.x, top: cPos.y, width: CARD_WIDTH, minHeight: ROOT_HEIGHT }}
+              >
+                {!managerRunning && (
+                  <button
+                    type="button"
+                    className={`cf-port cf-port-out cf-port-char${isOutActive ? " active" : ""}`}
+                    style={{ top: PORT_OUT_Y_OFFSET }}
+                    data-port-out={char.id}
+                    onMouseDown={(e) => handleCharacterOutputPortMouseDown(e, char.id)}
+                    title={t("cf.charPortOutTitle")}
+                    aria-label={t("cf.charPortOutTitle")}
+                  />
                 )}
-              </div>
-
-              <div className="cf-field nowheel">
-                <label htmlFor="cf-character-prompt" className="cf-field-label">
-                  {t("cf.charPromptLabel")}
-                </label>
-                <textarea
-                  id="cf-character-prompt"
-                  rows={2}
-                  value={characterPrompt}
-                  placeholder={t("cf.charPromptPlaceholder")}
-                  disabled={managerRunning || llmImageBusy || charGenerating}
-                  onChange={(event) => setCharacterPrompt(event.target.value)}
-                />
-              </div>
-
-              {!managerRunning && (
-                <div className="cf-row-actions">
-                  <button
-                    type="button"
-                    className="btn btn-sm cf-flex-1"
-                    disabled={characterImages.length >= 2 || isUploadingChar || llmImageBusy || charGenerating || managerRunning}
-                    onClick={() => charFileInputRef.current?.click()}
-                  >
-                    <UploadIcon size={13} />
-                    <span>{isUploadingChar ? t("cf.charUploading") : t("cf.charUploadBtn")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-sm cf-flex-1"
-                    disabled={characterImages.length >= 2 || isUploadingChar || llmImageBusy || charGenerating || managerRunning}
-                    onClick={() => setKocPickerOpen(true)}
-                  >
-                    <UsersIcon size={13} />
-                    <span>{t("cf.charPickKocBtn")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm cf-flex-1"
-                    disabled={
-                      !characterPrompt.trim() ||
-                      characterImages.length >= 2 ||
-                      isUploadingChar ||
-                      llmImageBusy ||
-                      charGenerating ||
-                      managerRunning ||
-                      imageCount <= 0
-                    }
-                    onClick={() => void handleGenerateCharacterImages()}
-                  >
-                    <WandIcon size={12} />
-                    <span>{charGenerating ? t("cf.generatingImages") : t("cf.genImagesBtn", { count: imageCount })}</span>
-                  </button>
-                  {characterImages.length > 0 && (
+                <div className="cf-node-head" data-drag-node={char.id}>
+                  <span className="cf-node-title" style={{ flex: 1, minWidth: 0 }}>
+                    <ImageIcon size={14} />
+                    <input
+                      type="text"
+                      className="cf-char-title-input nodrag"
+                      value={char.nameVi}
+                      disabled={managerRunning}
+                      aria-label={t("cf.charTitle")}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setCharacters((prev) =>
+                          prev.map((c) => (c.id === char.id ? { ...c, nameVi: val } : c)),
+                        );
+                      }}
+                    />
+                  </span>
+                  <div className="cf-row-actions">
+                    <span className="cf-node-badge pink">{char.images.length}</span>
                     <button
                       type="button"
                       className="btn-ghost btn-sm"
-                      disabled={llmImageBusy || charGenerating}
-                      onClick={() => setCharacterImages([])}
+                      disabled={managerRunning}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteCharacter(char.id);
+                      }}
+                      title={t("cf.deleteCharacterTitle")}
+                      aria-label={t("cf.deleteCharacterTitle")}
                     >
-                      {t("cf.charClearAll")}
+                      ✕
                     </button>
+                  </div>
+                </div>
+
+                <div className="cf-node-body nodrag">
+                  <p className="cf-node-hint">{t("cf.charDesc")}</p>
+
+                  <div className="cf-char-grid nowheel">
+                    {char.images.length === 0 ? (
+                      <div className="cf-char-empty">
+                        <ImageIcon size={22} />
+                        <span>{t("cf.charEmpty")}</span>
+                      </div>
+                    ) : (
+                      char.images.map((img, idx) => (
+                        <div
+                          key={img.id}
+                          className="cf-char-tile"
+                          onClick={() =>
+                            setPreviewMedia({
+                              file_path: img.file_path,
+                              type: "image",
+                              nodeKey: char.id,
+                              title: `${char.nameVi} #${idx + 1}`,
+                            })
+                          }
+                        >
+                          <ResourceThumbImage
+                            path={img.file_path}
+                            alt={`${char.nameVi} ${idx + 1}`}
+                          />
+                          <span className="cf-char-tag">NV #{idx + 1}</span>
+                          <div className="cf-char-tile-actions">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void downloadGatewayFile(
+                                  img.file_path,
+                                  `${char.id}_${idx + 1}.png`,
+                                );
+                              }}
+                              title={t("res.download")}
+                              aria-label={t("res.download")}
+                            >
+                              <DownloadIcon size={12} />
+                            </button>
+                            {!managerRunning && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setCharacters((prev) =>
+                                    prev.map((c) =>
+                                      c.id === char.id
+                                        ? { ...c, images: c.images.filter((_, i) => i !== idx) }
+                                        : c,
+                                    ),
+                                  );
+                                }}
+                                disabled={llmImageBusy}
+                                title="Remove"
+                                aria-label="Remove"
+                              >
+                                <TrashIcon size={12} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="cf-field nowheel">
+                    <label htmlFor={`cf-character-prompt-${char.id}`} className="cf-field-label">
+                      {t("cf.charPromptLabel")}
+                    </label>
+                    <textarea
+                      id={`cf-character-prompt-${char.id}`}
+                      rows={2}
+                      value={char.prompt}
+                      placeholder={t("cf.charPromptPlaceholder")}
+                      disabled={managerRunning || llmImageBusy || isCharGen}
+                      onChange={(event) => {
+                        const val = event.target.value;
+                        setCharacters((prev) =>
+                          prev.map((c) => (c.id === char.id ? { ...c, prompt: val } : c)),
+                        );
+                      }}
+                    />
+                  </div>
+
+                  {!managerRunning && (
+                    <div className="cf-row-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm cf-flex-1"
+                        disabled={isCharUp || llmImageBusy || isCharGen || managerRunning}
+                        onClick={() => {
+                          charUploadTargetRef.current = char.id;
+                          charFileInputRef.current?.click();
+                        }}
+                      >
+                        <UploadIcon size={13} />
+                        <span>{isCharUp ? t("cf.charUploading") : t("cf.charUploadBtn")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm cf-flex-1"
+                        disabled={isCharUp || llmImageBusy || isCharGen || managerRunning}
+                        onClick={() => setKocPickerCharId(char.id)}
+                      >
+                        <UsersIcon size={13} />
+                        <span>{t("cf.charPickKocBtn")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm cf-flex-1"
+                        disabled={
+                          !char.prompt.trim() ||
+                          isCharUp ||
+                          llmImageBusy ||
+                          isCharGen ||
+                          managerRunning ||
+                          imageCount <= 0
+                        }
+                        onClick={() => void handleGenerateCharacterImages(char.id)}
+                      >
+                        <WandIcon size={12} />
+                        <span>
+                          {isCharGen
+                            ? t("cf.generatingImages")
+                            : t("cf.genImagesBtn", { count: imageCount })}
+                        </span>
+                      </button>
+                      {char.images.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm"
+                          disabled={llmImageBusy || isCharGen}
+                          onClick={() =>
+                            setCharacters((prev) =>
+                              prev.map((c) => (c.id === char.id ? { ...c, images: [] } : c)),
+                            )
+                          }
+                        >
+                          {t("cf.charClearAll")}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
-              )}
-            </div>
-          </div>
+              </div>
+            );
+          })}
 
           {/* 3. ROOT NODE */}
           <div
             className="cf-node cf-node-root"
             style={{ left: rootPos.x, top: rootPos.y, width: ROOT_WIDTH, minHeight: ROOT_HEIGHT }}
           >
+            {!managerRunning && (
+              <button
+                type="button"
+                className={`cf-port cf-port-in-top cf-port-char${
+                  (connecting && connecting.kind === "character") ||
+                  (pendingConnectFrom !== null && isCharacterNodeKey(pendingConnectFrom))
+                    ? " compatible"
+                    : ""
+                }${hoveredInPort === "root" ? " hovered" : ""}`}
+                data-port-in="root"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleConnectAssetToTarget("root");
+                }}
+                title={t("cf.charPortInRootTitle")}
+                aria-label={t("cf.charPortInRootTitle")}
+              />
+            )}
             <div className="cf-node-head" data-drag-node="root">
               <span className="cf-node-title">
                 <WandIcon size={15} />
@@ -5599,6 +6275,20 @@ export function CinemaFlowLlmCanvas(props: {
                 <div className="cf-field">
                   <strong>{t("studio.deskOperatorLabel")}</strong>
                   <span>{formatDeskOperator(project)}</span>
+                  {(deskQualityTier || deskQaMode) && (
+                    <div className="cf-desk-tier-row">
+                      {deskQualityTier && (
+                        <span className="cf-node-badge cyan">
+                          {t("cf.deskTierBadge", { tier: deskQualityTier })}
+                        </span>
+                      )}
+                      {deskQaMode && (
+                        <span className="cf-node-badge amber">
+                          {t("cf.deskQaBadge", { mode: deskQaMode })}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="cf-field">
@@ -5747,6 +6437,18 @@ export function CinemaFlowLlmCanvas(props: {
           {assets.map((asset, idx) => {
             const nodeKey = `asset_${idx}`;
             const pos = getNodePos(nodeKey);
+            const isCharInCompatible = Boolean(
+              !managerRunning &&
+                ((connecting && connecting.kind === "character") ||
+                  (pendingConnectFrom && isCharacterNodeKey(pendingConnectFrom))),
+            );
+            const isCharInHovered = hoveredInPort === nodeKey;
+            const scopedAssetChars = resolveScopedCharactersForTarget(
+              characters,
+              characterEdges,
+              nodeKey,
+              assets,
+            );
             const kindLabel =
               asset.kind === "product"
                 ? t("cf.assetKindProduct")
@@ -5761,6 +6463,21 @@ export function CinemaFlowLlmCanvas(props: {
                 className="cf-node cf-node-asset"
                 style={{ left: pos.x, top: pos.y, width: CARD_WIDTH, minHeight: ASSET_HEIGHT }}
               >
+                {!managerRunning && (
+                  <button
+                    type="button"
+                    className={`cf-port cf-port-in cf-port-char${isCharInCompatible ? " compatible" : ""}${isCharInHovered ? " hovered" : ""}`}
+                    style={{ top: PORT_IN_Y_OFFSET }}
+                    data-port-in={nodeKey}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleConnectAssetToTarget(nodeKey);
+                    }}
+                    title={t("cf.charPortInAssetTitle")}
+                    aria-label={t("cf.charPortInAssetTitle")}
+                  />
+                )}
                 <button
                   type="button"
                   className={`cf-port cf-port-out cf-port-asset${pendingConnectFrom === nodeKey ? " active" : ""}`}
@@ -5810,6 +6527,15 @@ export function CinemaFlowLlmCanvas(props: {
 
                 <div className="cf-node-body nodrag">
                   {renderNodeUpload(`asset_${idx}`)}
+                  {scopedAssetChars.length > 0 && (
+                    <div
+                      className="cf-dep-bar cf-dep-bar-char"
+                      title={scopedAssetChars.map((c) => c.nameVi).join(", ")}
+                    >
+                      <span>{t("cf.charScopedRef")}</span>
+                      <strong>{scopedAssetChars.map((c) => c.nameVi).join(", ")}</strong>
+                    </div>
+                  )}
                   {asset.usesCharacterRef && (
                     <div className="cf-dep-bar cf-dep-bar-char">
                       <span>{t("cf.assetUsesCharRef")}</span>
@@ -5986,20 +6712,29 @@ export function CinemaFlowLlmCanvas(props: {
               const isBottomOutActive = Boolean(
                 targetKey && pendingConnectFrom === targetKey && pendingConnectOutSide === "bottom",
               );
-              const isInCompatible = Boolean(
-                pendingConnectFrom &&
-                  targetKey &&
-                  (isAssetNodeKey(pendingConnectFrom) || pendingConnectOutSide !== "bottom"),
+              const isCharConnecting = Boolean(
+                !managerRunning &&
+                  ((connecting && connecting.kind === "character") ||
+                    (pendingConnectFrom && isCharacterNodeKey(pendingConnectFrom))),
               );
+              const isInCompatible = Boolean(
+                isCharConnecting ||
+                  (pendingConnectFrom &&
+                    targetKey &&
+                    (isAssetNodeKey(pendingConnectFrom) || pendingConnectOutSide !== "bottom")),
+              );
+              const isInHovered = Boolean(targetKey && hoveredInPort === targetKey);
               return (
                 <>
                   <span
-                    className={`cf-port cf-port-in cf-port-${portKind}${isInCompatible ? " compatible" : ""}`}
+                    className={`cf-port cf-port-in ${isCharConnecting ? "cf-port-char" : `cf-port-${portKind}`}${isInCompatible ? " compatible" : ""}${isInHovered ? " hovered" : ""}`}
+                    data-port-in={targetKey}
                     style={{
                       top: PORT_IN_Y_OFFSET,
                       pointerEvents: isInCompatible ? "auto" : "none",
                       cursor: isInCompatible ? "pointer" : "default",
                     }}
+                    onMouseDown={isInCompatible ? (e) => e.stopPropagation() : undefined}
                     onClick={
                       isInCompatible && targetKey
                         ? (e) => {
@@ -6113,6 +6848,22 @@ export function CinemaFlowLlmCanvas(props: {
                       <span>{t("cf.dependsOn")}</span>
                       <strong>{status.predecessorLabel}</strong>
                     </div>
+                    {(() => {
+                      const scopedChars = resolveScopedCharactersForTarget(
+                        characters,
+                        characterEdges,
+                        nodeKey,
+                        assets,
+                      );
+                      if (scopedChars.length === 0) return null;
+                      const names = scopedChars.map((c) => c.nameVi).join(", ");
+                      return (
+                        <div className="cf-dep-bar cf-dep-bar-char" title={names}>
+                          <span>{t("cf.charScopedRef")}</span>
+                          <strong>{names}</strong>
+                        </div>
+                      );
+                    })()}
 
                     <div className="cf-frame-stage">
                       {frame.selected ? (
@@ -6262,37 +7013,78 @@ export function CinemaFlowLlmCanvas(props: {
             return (
               <Fragment key={`${scene.plan.id}-${idx}`}>
                 {/* Tier 1: Branch */}
-                <div
-                  className="cf-node cf-node-branch"
-                  style={{
-                    left: branchPos.x,
-                    top: branchPos.y,
-                    width: CARD_WIDTH,
-                    minHeight: BRANCH_HEIGHT,
-                  }}
-                >
-                  <div className="cf-node-head" data-drag-node={`branch_${idx}`}>
-                    <span className="cf-node-badge amber">
-                      {scene.plan.id} · {t("cf.colLabel", { index: idx + 1 })}
-                    </span>
-                    <span className={`cf-role-pill role-${scene.plan.role}`}>
-                      {scene.plan.role}
-                    </span>
-                  </div>
-                  <div className="cf-node-body nodrag">
-                    <h4 className="cf-branch-title" title={scene.plan.nameVi}>
-                      {scene.plan.nameVi}
-                    </h4>
-                    <div className="cf-branch-meta">
-                      <p title={scene.plan.stateChange}>
-                        <strong>{t("cf.stateChangeLabel")}</strong> {scene.plan.stateChange}
-                      </p>
-                      <p title={scene.plan.scaleAnchorDesc}>
-                        <strong>{t("cf.scaleAnchorLabel")}</strong> {scene.plan.scaleAnchorDesc}
-                      </p>
+                {(() => {
+                  const branchKey = `branch_${idx}`;
+                  const isBranchInCompatible = Boolean(
+                    !managerRunning &&
+                      ((connecting && connecting.kind === "character") ||
+                        (pendingConnectFrom && isCharacterNodeKey(pendingConnectFrom))),
+                  );
+                  const isBranchHovered = hoveredInPort === branchKey;
+                  const branchChars = resolveScopedCharactersForTarget(
+                    characters,
+                    characterEdges,
+                    branchKey,
+                    assets,
+                  );
+                  return (
+                    <div
+                      className="cf-node cf-node-branch"
+                      style={{
+                        left: branchPos.x,
+                        top: branchPos.y,
+                        width: CARD_WIDTH,
+                        minHeight: BRANCH_HEIGHT,
+                      }}
+                    >
+                      {!managerRunning && (
+                        <button
+                          type="button"
+                          className={`cf-port cf-port-in cf-port-char${isBranchInCompatible ? " compatible" : ""}${isBranchHovered ? " hovered" : ""}`}
+                          style={{ top: Math.round(BRANCH_HEIGHT / 2) }}
+                          data-port-in={branchKey}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleConnectAssetToTarget(branchKey);
+                          }}
+                          title={t("cf.charPortInBranchTitle")}
+                          aria-label={t("cf.charPortInBranchTitle")}
+                        />
+                      )}
+                      <div className="cf-node-head" data-drag-node={branchKey}>
+                        <span className="cf-node-badge amber">
+                          {scene.plan.id} · {t("cf.colLabel", { index: idx + 1 })}
+                        </span>
+                        <span className={`cf-role-pill role-${scene.plan.role}`}>
+                          {scene.plan.role}
+                        </span>
+                      </div>
+                      <div className="cf-node-body nodrag">
+                        <h4 className="cf-branch-title" title={scene.plan.nameVi}>
+                          {scene.plan.nameVi}
+                        </h4>
+                        {branchChars.length > 0 && (
+                          <div
+                            className="cf-dep-bar cf-dep-bar-char"
+                            title={branchChars.map((c) => c.nameVi).join(", ")}
+                          >
+                            <span>{t("cf.charScopedRef")}</span>
+                            <strong>{branchChars.map((c) => c.nameVi).join(", ")}</strong>
+                          </div>
+                        )}
+                        <div className="cf-branch-meta">
+                          <p title={scene.plan.stateChange}>
+                            <strong>{t("cf.stateChangeLabel")}</strong> {scene.plan.stateChange}
+                          </p>
+                          <p title={scene.plan.scaleAnchorDesc}>
+                            <strong>{t("cf.scaleAnchorLabel")}</strong> {scene.plan.scaleAnchorDesc}
+                          </p>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
+                  );
+                })()}
 
                 {/* Tier 2: START Frame */}
                 {renderFrameNode("start", startPos, startStatus)}
@@ -6345,6 +7137,22 @@ export function CinemaFlowLlmCanvas(props: {
                       </div>
 
                       <div className="cf-node-body nodrag">
+                        {(() => {
+                          const vidChars = resolveScopedCharactersForTarget(
+                            characters,
+                            characterEdges,
+                            `video_${idx}`,
+                            assets,
+                          );
+                          if (vidChars.length === 0) return null;
+                          const names = vidChars.map((c) => c.nameVi).join(", ");
+                          return (
+                            <div className="cf-dep-bar cf-dep-bar-char" title={names}>
+                              <span>{t("cf.charScopedRef")}</span>
+                              <strong>{names}</strong>
+                            </div>
+                          );
+                        })()}
                         {vidStatus.refLabels.length > 0 && (
                           <div
                             className="cf-dep-bar cf-dep-bar-video"
@@ -6589,7 +7397,18 @@ export function CinemaFlowLlmCanvas(props: {
           previousNodeOpen={previousNodeOpen}
           onTogglePreviousNode={() => setPreviousNodeOpen((cur) => !cur)}
           previewObjective={previewObjective}
-          hasCharacterReference={characterImages.some((image) => Boolean(image.file_path?.trim()))}
+          hasCharacterReference={(() => {
+            const nk = activePreview.nodeKey;
+            if (!nk) return false;
+            if (nk === "characters" || nk === "character") {
+              return characters.some((c) => c.images.some((img) => Boolean(img.file_path?.trim())));
+            }
+            if (isCharacterNodeKey(nk)) {
+              const targetChar = characters.find((c) => c.id === normalizeCharacterNodeKey(nk));
+              return Boolean(targetChar?.images.some((img) => Boolean(img.file_path?.trim())));
+            }
+            return resolveCharacterRefPathsForTarget(characters, characterEdges, nk, assets).length > 0;
+          })()}
           onNavigate={navigatePreview}
           onClose={closePreview}
           actions={
@@ -6744,16 +7563,28 @@ export function CinemaFlowLlmCanvas(props: {
       )}
 
       <KocPickerModal
-        open={kocPickerOpen && !managerRunning}
-        maxSelect={Math.max(0, 2 - characterImages.length)}
-        onClose={() => setKocPickerOpen(false)}
+        open={kocPickerCharId !== null && !managerRunning}
+        maxSelect={20}
+        onClose={() => setKocPickerCharId(null)}
         onConfirm={(refs) => {
-          if (managerRunningRef.current) {
-            setKocPickerOpen(false);
-            return;
+          const targetId = kocPickerCharId;
+          if (!managerRunningRef.current && targetId) {
+            setCharacters((prev) =>
+              prev.map((c) => {
+                if (c.id !== targetId) return c;
+                const seen = new Set(c.images.map((img) => img.file_path));
+                const merged = [...c.images];
+                for (const r of refs) {
+                  if (!seen.has(r.file_path)) {
+                    seen.add(r.file_path);
+                    merged.push(r);
+                  }
+                }
+                return { ...c, images: merged };
+              }),
+            );
           }
-          setCharacterImages((prev) => [...prev, ...refs].slice(0, 2));
-          setKocPickerOpen(false);
+          setKocPickerCharId(null);
         }}
       />
       <CalendarTransferModal
