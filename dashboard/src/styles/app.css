@@ -674,6 +674,9 @@ body:has(#app-view) { position: fixed; inset: 0; width: 100%; }
   flex-direction: column;
   padding: var(--space-md) var(--space-lg) var(--space-md);
 }
+.main:has(> .studio-canvas-mode) {
+  padding: var(--space-sm) var(--space-md);
+}
 .room-pane, .overview-pane {
   position: relative;
   display: flex;
@@ -3533,6 +3536,7 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 /* ---- Responsive: Tablet & Small Desktop (<= 1099px) ---- */
 @media (max-width: 1099px) {
   .main { padding: var(--space-sm) var(--space-md); }
+  .main:has(> .studio-canvas-mode) { padding: var(--space-xs) var(--space-sm); }
   .kpi-grid,
   .admin-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
@@ -3584,6 +3588,12 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   /* Notch / home-indicator safe areas (viewport-fit=cover) */
   .mobile-topbar { height: calc(3.25rem + env(safe-area-inset-top)); padding-top: env(safe-area-inset-top); }
   .main { padding: var(--space-xs) calc(var(--space-xs) + env(safe-area-inset-right)) calc(var(--space-sm) + env(safe-area-inset-bottom)) calc(var(--space-xs) + env(safe-area-inset-left)); }
+  .main:has(> .studio-canvas-mode) {
+    padding: var(--space-2xs)
+      calc(var(--space-2xs) + env(safe-area-inset-right))
+      calc(var(--space-xs) + env(safe-area-inset-bottom))
+      calc(var(--space-2xs) + env(safe-area-inset-left));
+  }
   .rail { padding-top: calc(var(--space-sm) + env(safe-area-inset-top)); padding-bottom: calc(var(--space-sm) + env(safe-area-inset-bottom)); }
   .inspector-body { padding-bottom: calc(var(--space-sm) + env(safe-area-inset-bottom)); }
 

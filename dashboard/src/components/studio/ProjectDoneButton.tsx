@@ -12,6 +12,7 @@ export interface ProjectDoneButtonProps {
   onError?: (err: string) => void;
   className?: string;
   size?: "sm" | "md";
+  confirmChange?: boolean;
 }
 
 /** Shared toggle button to mark a CinemaFlow project Done (hiding it from 3D Office) or reopen it. */
@@ -21,6 +22,7 @@ export function ProjectDoneButton({
   onError,
   className,
   size = "sm",
+  confirmChange = false,
 }: ProjectDoneButtonProps) {
   const { t } = useLang();
   const [saving, setSaving] = useState(false);
@@ -30,6 +32,9 @@ export function ProjectDoneButton({
 
   async function handleToggle() {
     if (saving) return;
+    if (confirmChange && !window.confirm(t(isDone ? "studio.confirmReopenProject" : "studio.confirmMarkDone", {
+      name: project.name,
+    }))) return;
     setSaving(true);
     setInlineError("");
     const nextStatus: ToolProjectStatus = isDone ? "active" : "done";
@@ -74,6 +79,7 @@ export function ProjectDoneButton({
       className={classes}
       disabled={saving}
       aria-pressed={isDone}
+      aria-label={isDone ? t("studio.reopenProject") : t("studio.markDone")}
       title={inlineError || defaultTitle}
       onClick={() => void handleToggle()}
     >

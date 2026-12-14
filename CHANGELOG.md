@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Compact Canvas header
+
+- Restored the compact header in manual and automatic Canvas, with character creation in the Add node menu and zoom, fit, and totals in the viewport. Kept Desk quality and controller status visible.
+- Deploy the rebuilt dashboard and sync the Vite dev worktree to the same commit. No backend or database migration is required.
+
 ## [Unreleased] - 2026-12-14 (`codex/desk-revise-scene`)
 
 ### Added
