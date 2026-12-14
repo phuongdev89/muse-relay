@@ -150,6 +150,43 @@ paths:
         content:
           application/json:
             schema: {$ref: '#/components/schemas/PutStoryboard'}
+  /projects/{project_id}/scenes/{sceneId}:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    - name: sceneId
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: ^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$
+    patch:
+      operationId: reviseScene
+      description: Sửa một cảnh đang hoạt động theo revision lạc quan, giữ nguyên các cảnh, ID, thứ tự, job và selection khác.
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReviseSceneResponse'}
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '400':
+          $ref: '#/components/responses/400'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReviseSceneRequest'}
   /projects/{project_id}/jobs:
     parameters:
     - name: project_id
@@ -1038,6 +1075,111 @@ components:
       required:
       - expected_revision
       - scenes
+    SceneRevisionField:
+      type: string
+      enum:
+      - start_prompt
+      - end_prompt
+      - video_prompt
+      - duration_seconds
+      - continuity_notes
+      - reference_asset_ids
+    SceneRetryNode:
+      type: string
+      enum:
+      - start
+      - end
+      - video
+    ReviseSceneRequest:
+      type: object
+      description: Cần gửi expected_revision cùng ít nhất một trường sửa đổi hợp lệ (clear_references=false đơn lẻ bị từ chối với 400 empty_scene_revision).
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+        start_prompt:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        end_prompt:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        video_prompt:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        duration_seconds:
+          type: integer
+          minimum: 4
+          maximum: 10
+        continuity_notes:
+          type: string
+          maxLength: 4000
+          description: Chuỗi rỗng xóa editorialTrimNotes về "".
+        reference_asset_ids:
+          type: array
+          maxItems: 5
+          items:
+            type: string
+            format: uuid
+          description: Thay thế toàn bộ reference asset của cảnh ([] xóa hết). Không kết hợp với clear_references=true, add_reference_asset_ids hoặc remove_reference_asset_ids.
+        add_reference_asset_ids:
+          type: array
+          maxItems: 5
+          items:
+            type: string
+            format: uuid
+          description: Thêm reference asset vào cuối danh sách hiện tại (khử trùng, giữ thứ tự). Không trùng với remove_reference_asset_ids.
+        remove_reference_asset_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: Gỡ các reference asset khỏi danh sách hiện tại (UUID không có trong cảnh là no-op).
+        clear_references:
+          type: boolean
+          description: Khi true sẽ xóa toàn bộ reference asset của cảnh. Không kết hợp với reference_asset_ids, add_reference_asset_ids hoặc remove_reference_asset_ids.
+      required:
+      - expected_revision
+    ReviseSceneResponse:
+      type: object
+      properties:
+        project: {$ref: '#/components/schemas/Project'}
+        project_id:
+          type: string
+          format: uuid
+        scene_id:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$
+        storyboard_revision:
+          type: integer
+          minimum: 0
+        state_revision:
+          type: integer
+          minimum: 0
+        total_duration_seconds:
+          type: integer
+          minimum: 4
+        changed_fields:
+          type: array
+          items: {$ref: '#/components/schemas/SceneRevisionField'}
+        nodes_to_retry:
+          type: array
+          items: {$ref: '#/components/schemas/SceneRetryNode'}
+        updated_at:
+          type: string
+          format: date-time
+      required:
+      - project
+      - project_id
+      - scene_id
+      - storyboard_revision
+      - state_revision
+      - total_duration_seconds
+      - changed_fields
+      - nodes_to_retry
+      - updated_at
     CreateJob:
       type: object
       properties:

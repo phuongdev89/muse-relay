@@ -26,6 +26,7 @@ import {
   listDeskStudioJobs,
   parseStudioOrchestrator,
   patchDeskStudioProject,
+  reviseDeskStudioScene,
   saveDeskStudioStoryboard,
   selectDeskStudioFrame,
   stopActiveDeskJobsForNode,
@@ -107,6 +108,31 @@ export function mountDeskStudio(router: Router): void {
     }).immediate();
     sendStudioUpdate(project);
     res.json({ project });
+  }));
+
+  router.patch("/projects/:id/scenes/:sceneId", handleStudioRoute((req, res) => {
+    const projectId = String(req.params.id);
+    const sceneId = String(req.params.sceneId);
+    const { ownerId } = deskPrincipal(req);
+    const result = db.transaction(() => {
+      const revised = reviseDeskStudioScene(projectId, ownerId, sceneId, req.body);
+      deskAudit(req, "scene.revise", `${revised.project.id}:${revised.scene_id}`);
+      return revised;
+    }).immediate();
+    if (result.changed_fields.length > 0) {
+      sendStudioUpdate(result.project);
+    }
+    res.json({
+      project: result.project,
+      project_id: result.project.id,
+      scene_id: result.scene_id,
+      storyboard_revision: result.project.state_revision,
+      state_revision: result.project.state_revision,
+      total_duration_seconds: result.total_duration_seconds,
+      changed_fields: result.changed_fields,
+      nodes_to_retry: result.nodes_to_retry,
+      updated_at: result.project.updated_at,
+    });
   }));
 
   router.post("/projects/:id/manager", async (req, res, next) => {

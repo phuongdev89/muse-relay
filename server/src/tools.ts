@@ -6094,6 +6094,535 @@ export const saveDeskStudioStoryboard = db.transaction(
   },
 );
 
+export type DeskSceneRevisionField =
+  | "start_prompt"
+  | "end_prompt"
+  | "video_prompt"
+  | "duration_seconds"
+  | "continuity_notes"
+  | "reference_asset_ids";
+
+export interface ReviseDeskStudioSceneResult {
+  project: ToolProjectRecord;
+  scene_id: string;
+  changed_fields: DeskSceneRevisionField[];
+  nodes_to_retry: Array<"start" | "end" | "video">;
+  total_duration_seconds: number;
+}
+
+const SCENE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
+
+function parseRevisePromptText(value: unknown, field: string): string {
+  if (typeof value !== "string") {
+    throw new StudioError(400, "invalid_scene_text", `${field} must be a non-empty string`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_PROMPT_CHARS) {
+    throw new StudioError(
+      400,
+      "invalid_scene_text",
+      `${field} must be 1-${MAX_PROMPT_CHARS} non-whitespace characters`,
+    );
+  }
+  return trimmed;
+}
+
+function dedupeStrings(items: unknown[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    if (typeof item === "string" && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function parseValidatedReferenceAssetList(rawList: unknown, sceneId: string): string[] {
+  if (!Array.isArray(rawList)) {
+    throw new StudioError(
+      400,
+      "invalid_reference_asset_ids",
+      "reference_asset_ids must be an array of asset UUIDs",
+      { scene_id: sceneId },
+    );
+  }
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const id of rawList) {
+    if (typeof id !== "string" || !UUID_RE.test(id)) {
+      throw new StudioError(
+        400,
+        "invalid_asset_id",
+        "Each reference asset ID must be a valid UUID",
+        { asset_id: id, scene_id: sceneId },
+      );
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      clean.push(id);
+    }
+  }
+  return clean;
+}
+
+function stringArraysEqual(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+function computeStoryboardTotalDuration(
+  scenes: unknown[],
+  storyboardScenes: unknown[],
+): number {
+  return scenes.reduce<number>((sum, scene, index) => {
+    const plan =
+      isRecord(scene) && isRecord(scene.plan)
+        ? scene.plan
+        : isRecord(storyboardScenes[index])
+          ? storyboardScenes[index]
+          : null;
+    const duration =
+      plan && typeof plan.durationSeconds === "number" && Number.isFinite(plan.durationSeconds)
+        ? plan.durationSeconds
+        : 8;
+    return sum + duration;
+  }, 0);
+}
+
+const reviseDeskStudioSceneTx = db.transaction(
+  (projectId: string, ownerId: string, sceneId: string, raw: unknown): ReviseDeskStudioSceneResult => {
+    if (!isRecord(raw)) throw new StudioError(400, "invalid_body");
+    if (typeof sceneId !== "string" || !SCENE_ID_RE.test(sceneId)) {
+      throw new StudioError(400, "invalid_scene_id");
+    }
+    if (
+      typeof raw.expected_revision !== "number" ||
+      !Number.isSafeInteger(raw.expected_revision) ||
+      raw.expected_revision < 0
+    ) {
+      throw new StudioError(400, "invalid_expected_revision");
+    }
+
+    const hasStartPrompt = raw.start_prompt !== undefined;
+    const nextStartPrompt = hasStartPrompt ? parseRevisePromptText(raw.start_prompt, "start_prompt") : undefined;
+
+    const hasEndPrompt = raw.end_prompt !== undefined;
+    const nextEndPrompt = hasEndPrompt ? parseRevisePromptText(raw.end_prompt, "end_prompt") : undefined;
+
+    const hasVideoPrompt = raw.video_prompt !== undefined;
+    const nextVideoPrompt = hasVideoPrompt ? parseRevisePromptText(raw.video_prompt, "video_prompt") : undefined;
+
+    const hasDurationSeconds = raw.duration_seconds !== undefined;
+    let nextDurationSeconds: number | undefined;
+    if (hasDurationSeconds) {
+      if (
+        typeof raw.duration_seconds !== "number" ||
+        !Number.isInteger(raw.duration_seconds) ||
+        raw.duration_seconds < 4 ||
+        raw.duration_seconds > 10
+      ) {
+        throw new StudioError(
+          400,
+          "invalid_duration_seconds",
+          "duration_seconds must be an integer between 4 and 10",
+        );
+      }
+      nextDurationSeconds = raw.duration_seconds;
+    }
+
+    const hasContinuityNotes = raw.continuity_notes !== undefined;
+    let nextContinuityNotes: string | undefined;
+    if (hasContinuityNotes) {
+      if (typeof raw.continuity_notes !== "string") {
+        throw new StudioError(400, "invalid_scene_text", "continuity_notes must be a string");
+      }
+      const trimmed = raw.continuity_notes.trim();
+      if (trimmed.length > MAX_PROMPT_CHARS) {
+        throw new StudioError(
+          400,
+          "invalid_scene_text",
+          `continuity_notes must be <= ${MAX_PROMPT_CHARS} characters`,
+        );
+      }
+      nextContinuityNotes = trimmed;
+    }
+
+    if (raw.clear_references !== undefined && typeof raw.clear_references !== "boolean") {
+      throw new StudioError(400, "invalid_clear_references", "clear_references must be a boolean");
+    }
+    const hasClearRefs = raw.clear_references === true;
+    const hasReplaceRefs = raw.reference_asset_ids !== undefined;
+    const hasAddRefs = raw.add_reference_asset_ids !== undefined;
+    const hasRemoveRefs = raw.remove_reference_asset_ids !== undefined;
+    const refsTouched = hasReplaceRefs || hasClearRefs || hasAddRefs || hasRemoveRefs;
+
+    if (
+      !hasStartPrompt &&
+      !hasEndPrompt &&
+      !hasVideoPrompt &&
+      !hasDurationSeconds &&
+      !hasContinuityNotes &&
+      !refsTouched
+    ) {
+      throw new StudioError(
+        400,
+        "empty_scene_revision",
+        "At least one mutable scene field must be supplied",
+      );
+    }
+
+    if (hasReplaceRefs && (hasClearRefs || hasAddRefs || hasRemoveRefs)) {
+      throw new StudioError(
+        400,
+        "conflicting_reference_operations",
+        "reference_asset_ids cannot be combined with clear_references, add_reference_asset_ids, or remove_reference_asset_ids",
+      );
+    }
+    if (hasClearRefs && (hasAddRefs || hasRemoveRefs)) {
+      throw new StudioError(
+        400,
+        "conflicting_reference_operations",
+        "clear_references cannot be combined with add_reference_asset_ids or remove_reference_asset_ids",
+      );
+    }
+
+    const replaceRefs = hasReplaceRefs
+      ? parseValidatedReferenceAssetList(raw.reference_asset_ids, sceneId)
+      : undefined;
+    const addRefs = hasAddRefs
+      ? parseValidatedReferenceAssetList(raw.add_reference_asset_ids, sceneId)
+      : undefined;
+    const removeRefs = hasRemoveRefs
+      ? parseValidatedReferenceAssetList(raw.remove_reference_asset_ids, sceneId)
+      : undefined;
+
+    if (addRefs && removeRefs) {
+      const removeSet = new Set(removeRefs);
+      const overlap = addRefs.filter((id) => removeSet.has(id));
+      if (overlap.length > 0) {
+        throw new StudioError(
+          400,
+          "conflicting_reference_operations",
+          "add_reference_asset_ids and remove_reference_asset_ids cannot overlap",
+          { asset_ids: overlap, scene_id: sceneId },
+        );
+      }
+    }
+
+    const project = getStudioProjectRow(projectId, ownerId);
+    if (project.state_revision !== raw.expected_revision) {
+      throw new StudioError(
+        409,
+        "revision_conflict",
+        `Expected revision ${raw.expected_revision}, current revision is ${project.state_revision}`,
+        {
+          expected_revision: raw.expected_revision,
+          current_revision: project.state_revision,
+        },
+      );
+    }
+
+    const previous = parseJsonObject(project.state_json);
+    const previousScenes = Array.isArray(previous.scenes) ? previous.scenes : [];
+    const sceneIndex = findStudioScene(previous, sceneId);
+    if (sceneIndex < 0) {
+      throw new StudioError(404, "scene_not_found", `Scene '${sceneId}' was not found`, {
+        scene_id: sceneId,
+      });
+    }
+
+    if (cinemaManagerHoldsProduction(projectId) || activeStudioImageRequests.has(projectId)) {
+      throw new StudioError(409, "production_busy", "Production is currently busy");
+    }
+    for (const nodeType of ["start", "end", "video"] as const) {
+      if (hasActiveNodeJob(projectId, ownerId, sceneIndex, nodeType, sceneId)) {
+        throw new StudioError(409, "scene_busy", "Active job exists for target scene", {
+          scene_id: sceneId,
+          node_type: nodeType,
+        });
+      }
+    }
+
+    const currentScene = isRecord(previousScenes[sceneIndex]) ? previousScenes[sceneIndex] : {};
+    const previousStoryboard = isRecord(previous.storyboard) ? previous.storyboard : {};
+    const previousStoryboardScenes = Array.isArray(previousStoryboard.scenes)
+      ? previousStoryboard.scenes
+      : [];
+    const previousPlan = isRecord(currentScene.plan)
+      ? currentScene.plan
+      : isRecord(previousStoryboardScenes[sceneIndex])
+        ? previousStoryboardScenes[sceneIndex]
+        : {};
+
+    const startFrame = isRecord(currentScene.startFrame) ? currentScene.startFrame : {};
+    const endFrame = isRecord(currentScene.endFrame) ? currentScene.endFrame : {};
+    const video = isRecord(currentScene.video) ? currentScene.video : {};
+
+    const prevStartPrompt =
+      (typeof startFrame.prompt === "string" && startFrame.prompt.trim()
+        ? startFrame.prompt.trim()
+        : undefined) ??
+      (typeof previousPlan.startPrompt === "string" ? previousPlan.startPrompt.trim() : "");
+    const prevEndPrompt =
+      (typeof endFrame.prompt === "string" && endFrame.prompt.trim()
+        ? endFrame.prompt.trim()
+        : undefined) ??
+      (typeof previousPlan.endPrompt === "string" ? previousPlan.endPrompt.trim() : "");
+    const prevVideoPrompt =
+      (typeof video.customVideoPrompt === "string" && video.customVideoPrompt.trim()
+        ? video.customVideoPrompt.trim()
+        : undefined) ??
+      (typeof previousPlan.videoPrompt === "string" ? previousPlan.videoPrompt.trim() : "");
+    const prevDurationSeconds =
+      typeof previousPlan.durationSeconds === "number" && Number.isInteger(previousPlan.durationSeconds)
+        ? previousPlan.durationSeconds
+        : 8;
+    const prevContinuityNotes =
+      typeof previousPlan.editorialTrimNotes === "string"
+        ? previousPlan.editorialTrimNotes.trim()
+        : "";
+    const prevRefs = Array.isArray(previousPlan.referenceAssetIds)
+      ? dedupeStrings(previousPlan.referenceAssetIds)
+      : [];
+
+    let nextRefs: string[] | undefined;
+    let enrichedStateForRefs: Record<string, unknown> | undefined;
+    if (refsTouched) {
+      // Register output assets of other scenes in the same project before lookup.
+      enrichedStateForRefs = enrichStateNodeAssetIds(projectId, ownerId, previous);
+      for (const id of replaceRefs ?? addRefs ?? []) {
+        if (!getDeskAsset(projectId, ownerId, id)) {
+          throw new StudioError(
+            404,
+            "asset_not_found",
+            "Referenced asset was not found in this project",
+            { asset_id: id, scene_id: sceneId },
+          );
+        }
+      }
+      if (replaceRefs !== undefined) {
+        nextRefs = replaceRefs;
+      } else if (hasClearRefs) {
+        nextRefs = [];
+      } else {
+        const removeSet = new Set(removeRefs ?? []);
+        const remaining = prevRefs.filter((id) => !removeSet.has(id));
+        const seen = new Set(remaining);
+        for (const id of addRefs ?? []) {
+          if (!seen.has(id)) {
+            seen.add(id);
+            remaining.push(id);
+          }
+        }
+        nextRefs = remaining;
+      }
+      const maxRefs = project.tool_id === "ingredients" ? 5 : 2;
+      nextRefs = validateDeskReferenceAssetIds({
+        projectId,
+        ownerId,
+        rawRefs: nextRefs,
+        maxRefs,
+        sceneId,
+      });
+    }
+
+    const changed_fields: DeskSceneRevisionField[] = [];
+    const retrySet = new Set<"start" | "end" | "video">();
+
+    if (hasStartPrompt && nextStartPrompt !== prevStartPrompt) {
+      changed_fields.push("start_prompt");
+      retrySet.add("start");
+      retrySet.add("end");
+      retrySet.add("video");
+    }
+    if (hasEndPrompt && nextEndPrompt !== prevEndPrompt) {
+      changed_fields.push("end_prompt");
+      retrySet.add("end");
+      retrySet.add("video");
+    }
+    if (hasVideoPrompt && nextVideoPrompt !== prevVideoPrompt) {
+      changed_fields.push("video_prompt");
+      retrySet.add("video");
+    }
+    if (hasDurationSeconds && nextDurationSeconds !== prevDurationSeconds) {
+      changed_fields.push("duration_seconds");
+      retrySet.add("video");
+    }
+    if (hasContinuityNotes && nextContinuityNotes !== prevContinuityNotes) {
+      changed_fields.push("continuity_notes");
+    }
+    if (refsTouched && nextRefs !== undefined && !stringArraysEqual(nextRefs, prevRefs)) {
+      changed_fields.push("reference_asset_ids");
+      if (project.tool_id === "ingredients") {
+        retrySet.add("video");
+      } else {
+        retrySet.add("start");
+        retrySet.add("end");
+        retrySet.add("video");
+      }
+    }
+
+    const nodes_to_retry = (["start", "end", "video"] as const).filter((node) =>
+      retrySet.has(node),
+    );
+
+    if (changed_fields.length === 0) {
+      return {
+        project: getStudioProject(projectId, ownerId),
+        scene_id: sceneId,
+        changed_fields: [],
+        nodes_to_retry: [],
+        total_duration_seconds: computeStoryboardTotalDuration(previousScenes, previousStoryboardScenes),
+      };
+    }
+
+    const changedSet = new Set<DeskSceneRevisionField>(changed_fields);
+    const updatedPlan: Record<string, unknown> = {
+      ...previousPlan,
+      ...(changedSet.has("start_prompt") ? { startPrompt: nextStartPrompt } : {}),
+      ...(changedSet.has("end_prompt") ? { endPrompt: nextEndPrompt } : {}),
+      ...(changedSet.has("video_prompt") ? { videoPrompt: nextVideoPrompt } : {}),
+      ...(changedSet.has("duration_seconds") ? { durationSeconds: nextDurationSeconds } : {}),
+      ...(changedSet.has("continuity_notes") ? { editorialTrimNotes: nextContinuityNotes } : {}),
+      ...(changedSet.has("reference_asset_ids") ? { referenceAssetIds: nextRefs } : {}),
+    };
+
+    const updatedScene: Record<string, unknown> = {
+      ...currentScene,
+      plan: updatedPlan,
+      ...(changedSet.has("start_prompt")
+        ? { startFrame: { ...startFrame, prompt: nextStartPrompt } }
+        : {}),
+      ...(changedSet.has("end_prompt")
+        ? { endFrame: { ...endFrame, prompt: nextEndPrompt } }
+        : {}),
+      ...(changedSet.has("video_prompt")
+        ? { video: { ...video, customVideoPrompt: nextVideoPrompt } }
+        : {}),
+    };
+
+    const nextScenes = [...previousScenes];
+    nextScenes[sceneIndex] = updatedScene;
+
+    const nextStoryboardScenes =
+      previousStoryboardScenes.length > sceneIndex
+        ? previousStoryboardScenes.map((item, idx) =>
+            idx === sceneIndex
+              ? isRecord(item)
+                ? { ...item, ...updatedPlan }
+                : updatedPlan
+              : item,
+          )
+        : nextScenes.map((scene) =>
+            isRecord(scene) && isRecord(scene.plan) ? scene.plan : {},
+          );
+
+    const totalDurationSeconds = computeStoryboardTotalDuration(nextScenes, nextStoryboardScenes);
+    const nextStoryboard: Record<string, unknown> = {
+      ...previousStoryboard,
+      totalDurationSeconds,
+      scenes: nextStoryboardScenes,
+    };
+
+    let nextDeskReferenceEdges: unknown[] | undefined;
+    if (changedSet.has("reference_asset_ids")) {
+      const sceneIndexes = new Map<string, number>();
+      nextScenes.forEach((_s, idx) => {
+        const sid = studioSceneIdAt(previous, idx);
+        if (sid) sceneIndexes.set(sid, idx);
+      });
+      const referenceSources = new Map<string, string>();
+      for (const job of listStudioJobRows(projectId, ownerId)) {
+        if (job.node_type !== "start" && job.node_type !== "end") continue;
+        const jobSceneId = job.scene_id ?? studioSceneIdAt(previous, job.scene_index);
+        const idx = jobSceneId ? sceneIndexes.get(jobSceneId) : undefined;
+        if (idx === undefined) continue;
+        for (const assetId of parseStringArray(job.result_asset_ids_json)) {
+          if (!referenceSources.has(assetId)) {
+            referenceSources.set(assetId, `${job.node_type}_${idx}`);
+          }
+        }
+      }
+      const enrichedScenes = Array.isArray(enrichedStateForRefs?.scenes)
+        ? enrichedStateForRefs.scenes
+        : [];
+      enrichedScenes.forEach((sc, idx) => {
+        if (!isRecord(sc)) return;
+        for (const [frameKey, nodeType] of [
+          ["startFrame", "start"],
+          ["endFrame", "end"],
+        ] as const) {
+          const frame = sc[frameKey];
+          if (!isRecord(frame) || !isRecord(frame.selected)) continue;
+          const assetId = nonEmptyString(frame.selected.asset_id);
+          if (assetId && !referenceSources.has(assetId)) {
+            referenceSources.set(assetId, `${nodeType}_${idx}`);
+          }
+        }
+      });
+
+      const targetTo = `video_${sceneIndex}`;
+      const existingEdges = Array.isArray(previous.deskReferenceEdges)
+        ? previous.deskReferenceEdges
+        : [];
+      const preservedEdges = existingEdges.filter(
+        (edge) => !(isRecord(edge) && edge.to === targetTo),
+      );
+      const addedTargetEdges = (nextRefs ?? []).map((assetId, position) => ({
+        assetId,
+        from: referenceSources.get(assetId) ?? "root",
+        to: targetTo,
+        position: position + 1,
+      }));
+      nextDeskReferenceEdges = [...preservedEdges, ...addedTargetEdges];
+    }
+
+    const nextState: Record<string, unknown> = {
+      ...previous,
+      scenes: nextScenes,
+      storyboard: nextStoryboard,
+      ...(nextDeskReferenceEdges !== undefined
+        ? { deskReferenceEdges: nextDeskReferenceEdges }
+        : {}),
+    };
+
+    const nextRevision = project.state_revision + 1;
+    updateProjectStateStmt.run(
+      JSON.stringify(nextState),
+      nextRevision,
+      new Date().toISOString(),
+      projectId,
+      ownerId,
+    );
+    db.prepare(
+      "UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?",
+    ).run(nextRevision, projectId, ownerId);
+    resetCinemaManagerProgress(projectId);
+
+    return {
+      project: getStudioProject(projectId, ownerId),
+      scene_id: sceneId,
+      changed_fields,
+      nodes_to_retry,
+      total_duration_seconds: totalDurationSeconds,
+    };
+  },
+);
+
+/**
+ * Revises mutable prompt/duration/notes/reference fields on a single Studio scene
+ * with optimistic revision locking and strict scene isolation.
+ */
+export function reviseDeskStudioScene(
+  projectId: string,
+  ownerId: string,
+  sceneId: string,
+  raw: unknown,
+): ReviseDeskStudioSceneResult {
+  return reviseDeskStudioSceneTx.immediate(projectId, ownerId, sceneId, raw);
+}
+
 function parseStringArray(raw: string): string[] {
   const result: unknown = JSON.parse(raw);
   return Array.isArray(result) ? result.filter((value): value is string => typeof value === "string") : [];
