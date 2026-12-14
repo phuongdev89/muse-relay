@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Desk Fast keyframe selection
+
+- Allow Desk to select a keyframe from a multi-image Fast batch with candidate review disabled, so video generation can proceed. Deploy the rebuilt Gateway. No database migration is required.
+
 ## [Unreleased] - Compact Canvas header
 
 - Restored the compact header in manual and automatic Canvas, with character creation in the Add node menu and zoom, fit, and totals in the viewport. Kept Desk quality and controller status visible.

@@ -453,3 +453,37 @@ test("Legacy selected node without selectedJobId can be replaced by a new review
     seed.cleanup();
   }
 });
+
+test("Fast Desk run selects keyframes from four results and auto-selects its video", async () => {
+  const { ownerId, projectId, cleanup } = seedDeskProjectTwoScenes();
+  const outputs: string[] = [];
+  try {
+    const keyframes: string[] = [];
+    for (const nodeType of ["start", "end"] as const) {
+      const batch = enqueueDeskStudioJob(projectId, ownerId, {
+        kind: "image", node_type: nodeType, scene_id: "scene-1", count: 4,
+        review_candidates: false, reference_asset_ids: keyframes,
+      });
+      batch.launch();
+      respondToPendingMessages(ownerId, await waitForPendingMessages(ownerId, 4), outputs, nodeType);
+      const job = await waitForJobStatus(projectId, ownerId, batch.jobId, "succeeded", 4);
+      const assetId = job.asset_ids[1]!;
+      selectDeskStudioFrame(projectId, ownerId, job.id, { asset_id: assetId });
+      const scene = getSceneState(projectId, ownerId);
+      assert.equal((nodeType === "start" ? scene.startFrame : scene.endFrame)?.selected?.asset_id, assetId);
+      keyframes.push(assetId);
+    }
+
+    const batch = enqueueDeskStudioJob(projectId, ownerId, {
+      kind: "video", node_type: "video", scene_id: "scene-1", count: 1,
+      review_candidates: false, video_mode: "frames", reference_asset_ids: keyframes,
+    });
+    batch.launch();
+    respondToPendingMessages(ownerId, await waitForPendingMessages(ownerId, 1), outputs, "fast-video");
+    const job = await waitForJobStatus(projectId, ownerId, batch.jobId, "succeeded", 1);
+    assert.equal(getSceneState(projectId, ownerId).video?.asset_id, job.asset_ids[0]);
+  } finally {
+    unlinkGatewayDiskFiles(outputs);
+    cleanup();
+  }
+});

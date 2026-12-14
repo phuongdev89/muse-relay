@@ -7439,6 +7439,13 @@ function listTargetJobsChronological(
   ).all(projectId, ownerId, sceneId, nodeType) as ToolGenerationJobDbRow[];
 }
 
+function supportsDeskCandidateSelection(job: ToolGenerationJobDbRow, launch: DeskLaunch): boolean {
+  return launch.reviewCandidates === true ||
+    (launch.qualityTier === "fast" && launch.qaMode === "none" &&
+      job.expected_count > 1 &&
+      (job.node_type === "start" || job.node_type === "end"));
+}
+
 function resolveNodeRoundJobs(
   targetJobsAsc: ToolGenerationJobDbRow[],
   selectedRoundSet: Set<string>,
@@ -7465,7 +7472,10 @@ function resolveNodeRoundJobs(
   }
   return targetJobsAsc
     .slice(roundStartIdx)
-    .filter((row) => Boolean(parseDeskLaunchSafe(row.desk_launch_json)?.reviewCandidates));
+    .filter((row) => {
+      const launch = parseDeskLaunchSafe(row.desk_launch_json);
+      return launch !== null && supportsDeskCandidateSelection(row, launch);
+    });
 }
 
 function clearFrameSelectionState(frameObj: unknown): Record<string, unknown> {
@@ -7595,7 +7605,7 @@ export const selectDeskStudioFrame = db.transaction(
     }
     const job = getStudioJobRow(projectId, ownerId, jobId);
     const launch = parseDeskLaunchSafe(job?.desk_launch_json);
-    if (!job || !launch?.reviewCandidates ||
+    if (!job || !launch || !supportsDeskCandidateSelection(job, launch) ||
         (job.status !== "done" && job.status !== "running") || !job.scene_id ||
         (job.node_type !== "start" && job.node_type !== "end" && job.node_type !== "video") ||
         !parseStringArray(job.result_asset_ids_json).includes(assetId)) {
