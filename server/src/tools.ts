@@ -7291,7 +7291,12 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   const explicitReferencePaths = assetIds
     .map((id) => resolveDeskAssetPath(projectId, ownerId, id))
     .filter((filePath): filePath is string => Boolean(filePath));
-  const scopedCharRefs = resolveCharacterRefsForTarget(
+  const skipCharacterRefs = raw.skip_character_references;
+  if (skipCharacterRefs !== undefined &&
+      (typeof skipCharacterRefs !== "boolean" || kind !== "video" || videoMode !== "frames")) {
+    throw new StudioError(400, "invalid_skip_character_references");
+  }
+  const scopedCharRefs = skipCharacterRefs === true ? [] : resolveCharacterRefsForTarget(
     state,
     targetKeyForSceneNode(sceneIndex, nodeType as "start" | "end" | "video"),
   ).filter((fp) => Boolean(getGatewayFileForOwner(fp, ownerId)));
@@ -7299,7 +7304,7 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   if (mergedRefs.length > maxRefs) {
     const message =
       kind === "video" && videoMode === "frames"
-        ? `Video in 'frames' mode accepts at most ${maxRefs} reference assets, but ${mergedRefs.length} references are required after including ${scopedCharRefs.length} scoped character reference(s). Unlink character references from video_${sceneIndex} or use 'ingredients' mode.`
+        ? `Video in 'frames' mode accepts at most ${maxRefs} reference assets, but ${mergedRefs.length} references are required after including ${scopedCharRefs.length} scoped character reference(s). Use skip_character_references for this frames job or use 'ingredients' mode.`
         : `Reference count (${mergedRefs.length}) exceeds max_reference_assets (${maxRefs}) after including ${scopedCharRefs.length} scoped character reference(s)`;
     throw new StudioError(400, "reference_asset_limit_exceeded", message, {
       max_reference_assets: maxRefs,

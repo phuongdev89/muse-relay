@@ -1220,6 +1220,9 @@ components:
         review_candidates:
           type: boolean
           description: Return generated candidates for explicit selection. Defaults to false when qa_mode=none and true when qa_mode=careful|strict.
+        skip_character_references:
+          type: boolean
+          description: Frames video only. When true, use the two selected keyframes without scoped character references for this job.
         keep_existing:
           type: boolean
           default: false
