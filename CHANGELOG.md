@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Canvas character references and Desk quality
+
+- Added multiple character nodes and reference inheritance by graph edge, plus a relay worker fallback for Desk media objectives.
+- Added Desk quality presets and worker coverage reporting. The interactive prompt requires the Desk client update. Video frames with two keyframes reject additional mandatory references.
+- No database migration is required. Rebuild the dashboard and backend and restart the backend service.
+
 ## [Unreleased] - 2026-12-13 (`feat/per-job-worker-spread`)
 
 ### Changed & Added
