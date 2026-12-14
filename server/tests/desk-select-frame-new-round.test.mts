@@ -474,10 +474,35 @@ test("Fast Desk run selects keyframes from four results and auto-selects its vid
       keyframes.push(assetId);
     }
 
-    const batch = enqueueDeskStudioJob(projectId, ownerId, {
+    const state = getStudioProject(projectId, ownerId).state as Record<string, unknown>;
+    const characterEdges = [{ id: "root-link", from: "character_0", to: "root" }];
+    db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(
+      JSON.stringify({
+        ...state,
+        characters: [{ id: "character_0", images: [{ file_path: outputs[0] }] }],
+        characterEdges,
+      }),
+      projectId,
+    );
+    const video = {
       kind: "video", node_type: "video", scene_id: "scene-1", count: 1,
       review_candidates: false, video_mode: "frames", reference_asset_ids: keyframes,
-    });
+    };
+    assert.throws(
+      () => enqueueDeskStudioJob(projectId, ownerId, video),
+      (err: unknown) => err instanceof StudioError && err.code === "reference_asset_limit_exceeded",
+    );
+    assert.throws(
+      () => enqueueDeskStudioJob(projectId, ownerId, {
+        ...video, skip_character_references: "true",
+      }),
+      (err: unknown) => err instanceof StudioError && err.code === "invalid_skip_character_references",
+    );
+    const batch = enqueueDeskStudioJob(projectId, ownerId, { ...video, skip_character_references: true });
+    assert.deepEqual(
+      (getStudioProject(projectId, ownerId).state as Record<string, unknown>).characterEdges,
+      characterEdges,
+    );
     batch.launch();
     respondToPendingMessages(ownerId, await waitForPendingMessages(ownerId, 1), outputs, "fast-video");
     const job = await waitForJobStatus(projectId, ownerId, batch.jobId, "succeeded", 1);

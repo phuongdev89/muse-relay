@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Desk frames keyframe-only retry
+
+- Allow an explicit per-job Desk frames retry to use the selected start and end keyframes without inherited character references. No migration required.
+
+
 ## [Unreleased] - Desk Fast keyframe selection
 
 - Allow Desk to select a keyframe from a multi-image Fast batch with candidate review disabled, so video generation can proceed. Deploy the rebuilt Gateway. No database migration is required.
