@@ -6,7 +6,7 @@ import { db } from "./db.js";
 import { attachDeskAsset, deskAssetDto, getDeskAsset, listDeskAssets, resolveDeskAssetPath } from "./deskAssetStore.js";
 import { deskAudit, deskCreate, DeskError, deskPrincipal } from "./deskAuth.js";
 import { relayEvents } from "./events.js";
-import { MAX_GATEWAY_FILE_BYTES, saveGatewayFile, streamGatewayFileToResponse } from "./files.js";
+import { MAX_GATEWAY_FILE_BYTES, saveGatewayFile, streamGatewayFileToResponse, unlinkGatewayDiskFiles } from "./files.js";
 import { validateRasterImage } from "./imageProviders.js";
 import { buildGroupRules, createRelayGroup, loadGroupRoster } from "./relay/groups.js";
 import { submitRelayMessageSync } from "./relay/queue.js";
@@ -300,51 +300,58 @@ export function mountDeskResources(router: Router): void {
         if (projRow.orchestrator !== "desk") throw new DeskError(409, "cinema_manager_controls_production");
       }
       const file = saveGatewayFile({ ownerId: ctx.ownerId, uploaderKind: "api", filename, mimeType: mime, buffer });
-      const id = attachDeskAsset(ctx.projectId, file.id, sceneId, kind);
-      const row = getDeskAsset(ctx.projectId, ctx.ownerId, id);
-      if (!row) throw new Error("asset_commit_failed");
+      try {
+        const id = attachDeskAsset(ctx.projectId, file.id, sceneId, kind);
+        const row = getDeskAsset(ctx.projectId, ctx.ownerId, id);
+        if (!row) throw new Error("asset_commit_failed");
 
-      if (!rawTargetKey) {
-        return { status: 201, body: deskAssetDto(row), resourceId: id };
-      }
-
-      if (isCharacterTarget) {
-        try {
-          const attached = attachDeskCharacterReference(ctx.projectId, ctx.ownerId, id, assetPrompt, rawTargetKey, false);
-          return {
-            status: 201,
-            body: { ...deskAssetDto(row), target_key: rawTargetKey, state_revision: attached.state_revision },
-            resourceId: id,
-          };
-        } catch (err) {
-          if (err instanceof StudioError) throw new DeskError(err.status, err.code, err.message, err.details);
-          throw err;
+        if (!rawTargetKey) {
+          return { status: 201, body: deskAssetDto(row), resourceId: id };
         }
-      }
 
-      const assetMeta: ApproveAssetMeta = {
-        ...(assetName ? { name: assetName } : {}),
-        ...(rawAssetNodeKind ? { kind: rawAssetNodeKind as ApproveAssetMeta["kind"] } : {}),
-        ...(assetPrompt !== undefined ? { prompt: assetPrompt } : {}),
-      };
-      const ok = approveCinemaResource({
-        projectId: ctx.projectId,
-        ownerId: ctx.ownerId,
-        targetKey: rawTargetKey,
-        filePath: `gw://${row.id}/${row.filename}`,
-        allowReplace: true,
-        ...(Object.keys(assetMeta).length > 0 ? { assetMeta } : {}),
-        sourceLabel: "Desk",
-        emitEvent: false,
-      });
-      if (!ok) throw new DeskError(409, "resource_no_longer_approvable");
-      const updated = db.prepare("SELECT state_revision FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
-        .get(ctx.projectId, ctx.ownerId) as { state_revision: number } | undefined;
-      return {
-        status: 201,
-        body: { ...deskAssetDto(row), target_key: rawTargetKey, state_revision: updated?.state_revision },
-        resourceId: id,
-      };
+        if (isCharacterTarget) {
+          try {
+            const attached = attachDeskCharacterReference(ctx.projectId, ctx.ownerId, id, assetPrompt, rawTargetKey, false);
+            return {
+              status: 201,
+              body: { ...deskAssetDto(row), target_key: rawTargetKey, state_revision: attached.state_revision },
+              resourceId: id,
+            };
+          } catch (err) {
+            if (err instanceof StudioError) throw new DeskError(err.status, err.code, err.message, err.details);
+            throw err;
+          }
+        }
+
+        const assetMeta: ApproveAssetMeta = {
+          ...(assetName ? { name: assetName } : {}),
+          ...(rawAssetNodeKind ? { kind: rawAssetNodeKind as ApproveAssetMeta["kind"] } : {}),
+          ...(assetPrompt !== undefined ? { prompt: assetPrompt } : {}),
+        };
+        const ok = approveCinemaResource({
+          projectId: ctx.projectId,
+          ownerId: ctx.ownerId,
+          targetKey: rawTargetKey,
+          filePath: `gw://${row.id}/${row.filename}`,
+          allowReplace: true,
+          ...(Object.keys(assetMeta).length > 0 ? { assetMeta } : {}),
+          sourceLabel: "Desk",
+          emitEvent: false,
+        });
+        if (!ok) throw new DeskError(409, "resource_no_longer_approvable");
+        const updated = db.prepare("SELECT state_revision FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+          .get(ctx.projectId, ctx.ownerId) as { state_revision: number } | undefined;
+        return {
+          status: 201,
+          body: { ...deskAssetDto(row), target_key: rawTargetKey, state_revision: updated?.state_revision },
+          resourceId: id,
+        };
+      } catch (err) {
+        if (!file.deduplicated && file.diskPath) {
+          unlinkGatewayDiskFiles([file.diskPath]);
+        }
+        throw err;
+      }
     });
     if (created) {
       const revRow = db.prepare("SELECT state_revision, updated_at FROM relay_tool_projects WHERE id = ? AND owner_id = ?")

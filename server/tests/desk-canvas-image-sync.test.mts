@@ -15,7 +15,8 @@ process.env.FREEZE_SUBMIT = "false";
 
 const { db, dbPath } = await import("../src/db.js");
 const { sha256Hex } = await import("../src/relay/crypto.js");
-const { saveGatewayFile } = await import("../src/files.js");
+const { getFilesRootDir, saveGatewayFile } = await import("../src/files.js");
+const { attachDeskAsset } = await import("../src/deskAssetStore.js");
 const { resolveCharacterGraph } = await import("../src/characterScope.js");
 const { hydrateCharactersAndEdges } = await import("../../dashboard/src/components/studio/canvasCharacters.ts");
 const {
@@ -758,4 +759,250 @@ test("5. Replacing already-selected 0:startFrame on ingredients Desk project upd
   );
   assert.equal(deletedUpper.status, 200, JSON.stringify(deletedUpper.body));
   assert.equal(deletedUpper.body.candidates.length, 0);
+});
+
+test("6. Current Agent Desk flow: upload without X-Target-Key only records relay_desk_assets; attach via /approve, /storyboard, and /character-reference without re-upload", async () => {
+  const { sessionToken, deskToken } = createOwnerAndDesk();
+  const created = await apiJson(
+    "/api/desk/v1/projects",
+    "POST",
+    deskToken,
+    { name: "Desk Split Upload Attach", orchestrator: "desk" },
+    { "idempotency-key": "create-split-flow" },
+  );
+  assert.equal(created.status, 201);
+  const projectId = created.body.project.id as string;
+
+  const assetUp = await uploadDeskBinary(projectId, deskToken, await makePng(11, 22, 33), {
+    filename: "prop-plain.png",
+    mime: "image/png",
+    idempotencyKey: "plain-prop-upload",
+  });
+  assert.equal(assetUp.status, 201);
+  const charUp = await uploadDeskBinary(projectId, deskToken, await makePng(44, 55, 66), {
+    filename: "hero-plain.png",
+    mime: "image/png",
+    idempotencyKey: "plain-hero-upload",
+  });
+  assert.equal(charUp.status, 201);
+
+  // Without X-Target-Key, state.assets and state.characters remain untouched
+  const beforeAttach = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  assert.equal(beforeAttach.status, 200);
+  assert.equal(beforeAttach.body.project.state.assets, undefined);
+  assert.equal(beforeAttach.body.project.state.characters, undefined);
+
+  // Attach via PUT /storyboard + POST /approve + POST /character-reference using asset_id
+  const sb = await apiJson(`/api/desk/v1/projects/${projectId}/storyboard`, "PUT", deskToken, {
+    expected_revision: beforeAttach.body.project.state_revision,
+    topic: "Split attach",
+    assets: [{ id: "asset_0", nameVi: "Đạo cụ", kind: "prop", prompt: "Prop", asset_id: assetUp.body.id }],
+    scenes: [{ id: "S01", startPrompt: "Scene 1", videoPrompt: "Video 1", durationSeconds: 5 }],
+  });
+  assert.equal(sb.status, 200, JSON.stringify(sb.body));
+  assert.equal(sb.body.project.state.assets[0].selected.file_path, assetUp.body.file_path);
+
+  const appAsset = await apiJson(`/api/desk/v1/projects/${projectId}/approve`, "POST", deskToken, {
+    target_key: "asset_0",
+    asset_id: assetUp.body.id,
+  });
+  assert.equal(appAsset.status, 200);
+
+  const appChar = await apiJson(`/api/desk/v1/projects/${projectId}/character-reference`, "POST", deskToken, {
+    asset_id: charUp.body.id,
+  });
+  assert.equal(appChar.status, 200);
+
+  const afterAttach = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  assert.equal(afterAttach.body.project.state.assets[0].selected.file_path, assetUp.body.file_path);
+  assert.equal(afterAttach.body.project.state.characters[0].images[0].file_path, charUp.body.file_path);
+  assert.equal(afterAttach.body.project.state.characterImages[0].file_path, charUp.body.file_path);
+});
+
+test("7. Pre-fix uploaded data: backfills legacy characterImages when characters[0].images is empty and re-attaches octet-stream PNG assets without re-upload", async () => {
+  const { ownerId, sessionToken, deskToken } = createOwnerAndDesk();
+  const created = await apiJson(
+    "/api/desk/v1/projects",
+    "POST",
+    deskToken,
+    { name: "Pre-fix Legacy Backfill", orchestrator: "desk" },
+    { "idempotency-key": "create-prefix-backfill" },
+  );
+  assert.equal(created.status, 201);
+  const projectId = created.body.project.id as string;
+
+  const old1File = saveGatewayFile({
+    ownerId,
+    uploaderKind: "api",
+    threadId: projectId,
+    filename: "old1.png",
+    mimeType: "image/png",
+    buffer: await makePng(100, 10, 10),
+  });
+  const old2File = saveGatewayFile({
+    ownerId,
+    uploaderKind: "api",
+    threadId: projectId,
+    filename: "old2.png",
+    mimeType: "image/png",
+    buffer: await makePng(10, 100, 10),
+  });
+  const oddMimeFile = saveGatewayFile({
+    ownerId,
+    uploaderKind: "api",
+    threadId: projectId,
+    filename: "odd-mime.png",
+    mimeType: "application/octet-stream",
+    buffer: await makePng(10, 10, 100),
+  });
+  // Force mime_type in DB to application/octet-stream (simulating pre-fix binary upload without X-Mime-Type)
+  db.prepare("UPDATE relay_files SET mime_type = 'application/octet-stream' WHERE id = ?").run(oddMimeFile.id);
+
+  const old1AssetId = attachDeskAsset(projectId, old1File.id, null, "reference");
+  const oddMimeAssetId = attachDeskAsset(projectId, oddMimeFile.id, null, "reference");
+
+  const preFixState = {
+    topicInput: "Pre-fix state",
+    sceneCount: 1,
+    characterPrompt: "Pre-fix hero",
+    characterImages: [
+      { id: old1AssetId, file_path: old1File.gwPath },
+      { id: randomUUID(), file_path: old2File.gwPath },
+    ],
+    characters: [
+      { id: "character_0", nameVi: "Nhân vật #1", prompt: "", images: [] },
+    ],
+    characterEdges: [
+      { id: "char-root-0", from: "character_0", to: "root" },
+    ],
+    scenes: [
+      { id: "S01", plan: { id: "S01", durationSeconds: 5, startPrompt: "S", endPrompt: "E", videoPrompt: "V" }, startFrame: {}, endFrame: {}, video: {} },
+    ],
+  };
+  db.prepare("UPDATE relay_tool_projects SET state_json = ?, state_revision = 5, desk_storyboard_revision = 5 WHERE id = ?")
+    .run(JSON.stringify(preFixState), projectId);
+
+  // GET + resolveCharacterGraph expose [old1, old2]
+  const loaded = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  assert.equal(loaded.status, 200);
+  assert.equal(loaded.body.project.state.characters[0].images.length, 2);
+  assert.equal(loaded.body.project.state.characters[0].images[0].file_path, old1File.gwPath);
+  assert.equal(loaded.body.project.state.characters[0].images[1].file_path, old2File.gwPath);
+  assert.equal(loaded.body.project.state.characters[0].prompt, "Pre-fix hero");
+  assert.equal(resolveCharacterGraph(preFixState).characters[0]!.images.length, 2);
+
+  // Re-attaching old1 preserves both [old1, old2] (never wipes old2!)
+  const reattachOld1 = await apiJson(`/api/desk/v1/projects/${projectId}/character-reference`, "POST", deskToken, {
+    asset_id: old1AssetId,
+  });
+  assert.equal(reattachOld1.status, 200, JSON.stringify(reattachOld1.body));
+  assert.equal(reattachOld1.body.candidates.length, 2);
+
+  // Adding a 3rd image returns 409 character_reference_limit and preserves [old1, old2]
+  const thirdBlocked = await apiJson(`/api/desk/v1/projects/${projectId}/character-reference`, "POST", deskToken, {
+    asset_id: oddMimeAssetId,
+  });
+  assert.equal(thirdBlocked.status, 409);
+  assert.equal(thirdBlocked.body.error, "character_reference_limit");
+
+  const afterLimit = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  assert.equal(afterLimit.body.project.state.characters[0].images.length, 2);
+  assert.equal(afterLimit.body.project.state.characterImages.length, 2);
+
+  // Pre-fix octet-stream PNG asset attaches to asset_0 without re-upload, and to character_0 after clearing 1 slot
+  const attachAsset0 = await apiJson(`/api/desk/v1/projects/${projectId}/approve`, "POST", deskToken, {
+    target_key: "asset_0",
+    asset_id: oddMimeAssetId,
+  });
+  assert.equal(attachAsset0.status, 200, JSON.stringify(attachAsset0.body));
+
+  const delOld1 = await apiJson(
+    `/api/desk/v1/projects/${projectId}/character-reference?asset_id=${old1AssetId}`,
+    "DELETE",
+    deskToken,
+  );
+  assert.equal(delOld1.status, 200);
+  assert.equal(delOld1.body.candidates.length, 1);
+
+  const attachOddChar = await apiJson(`/api/desk/v1/projects/${projectId}/character-reference`, "POST", deskToken, {
+    asset_id: oddMimeAssetId,
+  });
+  assert.equal(attachOddChar.status, 200, JSON.stringify(attachOddChar.body));
+  assert.equal(attachOddChar.body.candidates.length, 2);
+
+  const finalLoaded = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  assert.equal(finalLoaded.body.project.state.assets[0].selected.file_path, oddMimeFile.gwPath);
+  assert.equal(finalLoaded.body.project.state.characters[0].images[1].file_path, oddMimeFile.gwPath);
+});
+
+test("8. Failed POST /assets with X-Target-Key unlinks newly written disk files while preserving deduplicated committed files", async () => {
+  const { ownerId, deskToken } = createOwnerAndDesk();
+  const created = await apiJson(
+    "/api/desk/v1/projects",
+    "POST",
+    deskToken,
+    { name: "Orphan File Rollback", orchestrator: "desk" },
+    { "idempotency-key": "create-orphan-rollback" },
+  );
+  assert.equal(created.status, 201);
+  const projectId = created.body.project.id as string;
+
+  const ownerFilesDir = path.join(getFilesRootDir(), ownerId);
+  const listOwnerFiles = () => (fs.existsSync(ownerFilesDir) ? fs.readdirSync(ownerFilesDir).sort() : []);
+
+  // Case A: Failed asset_5 (sparse gap -> 409) with brand-new bytes leaves 0 files in DB & disk
+  const filesBeforeA = listOwnerFiles();
+  const dbCountBeforeA = (db.prepare("SELECT count(*) AS n FROM relay_files WHERE owner_id = ?").get(ownerId) as { n: number }).n;
+  const failSparse = await uploadDeskBinary(projectId, deskToken, await makePng(201, 202, 203), {
+    filename: "orphan-sparse.png",
+    mime: "image/png",
+    targetKey: "asset_5",
+    idempotencyKey: "fail-sparse-asset-5",
+  });
+  assert.equal(failSparse.status, 409);
+  assert.deepEqual(listOwnerFiles(), filesBeforeA);
+  assert.equal((db.prepare("SELECT count(*) AS n FROM relay_files WHERE owner_id = ?").get(ownerId) as { n: number }).n, dbCountBeforeA);
+
+  // Case B: Fill character_0 to limit (2 images), then 3rd X-Target-Key: character_0 -> 409 leaves 0 new files
+  const c1 = await uploadDeskBinary(projectId, deskToken, await makePng(11, 12, 13), {
+    filename: "c1.png",
+    mime: "image/png",
+    targetKey: "character_0",
+    idempotencyKey: "fill-c1",
+  });
+  assert.equal(c1.status, 201);
+  const c2 = await uploadDeskBinary(projectId, deskToken, await makePng(21, 22, 23), {
+    filename: "c2.png",
+    mime: "image/png",
+    targetKey: "character_0",
+    idempotencyKey: "fill-c2",
+  });
+  assert.equal(c2.status, 201);
+
+  const filesBeforeB = listOwnerFiles();
+  const dbCountBeforeB = (db.prepare("SELECT count(*) AS n FROM relay_files WHERE owner_id = ?").get(ownerId) as { n: number }).n;
+  const failLimit = await uploadDeskBinary(projectId, deskToken, await makePng(31, 32, 33), {
+    filename: "c3-orphan.png",
+    mime: "image/png",
+    targetKey: "character_0",
+    idempotencyKey: "fail-char-limit-3",
+  });
+  assert.equal(failLimit.status, 409);
+  assert.equal(failLimit.body.error, "character_reference_limit");
+  assert.deepEqual(listOwnerFiles(), filesBeforeB);
+  assert.equal((db.prepare("SELECT count(*) AS n FROM relay_files WHERE owner_id = ?").get(ownerId) as { n: number }).n, dbCountBeforeB);
+
+  // Case C: Deduplicated rollback (same bytes as c1.png) with X-Target-Key: asset_5 -> 409 MUST NOT delete committed c1.png
+  const committedBytes = await makePng(11, 12, 13);
+  const failDedup = await uploadDeskBinary(projectId, deskToken, committedBytes, {
+    filename: "c1-dup.png",
+    mime: "image/png",
+    targetKey: "asset_5",
+    idempotencyKey: "fail-dedup-rollback",
+  });
+  assert.equal(failDedup.status, 409);
+  assert.deepEqual(listOwnerFiles(), filesBeforeB);
+  for (const fname of filesBeforeB) {
+    assert.equal(fs.existsSync(path.join(ownerFilesDir, fname)), true);
+  }
 });

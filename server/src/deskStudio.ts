@@ -192,12 +192,36 @@ export function mountDeskStudio(router: Router): void {
       const projectId = String(req.params.id);
       const { ownerId } = deskPrincipal(req);
       if (input.asset_id !== undefined) {
+        const project = getStudioProject(projectId, ownerId);
+        if (project.orchestrator !== "desk") throw new DeskError(409, "cinema_manager_controls_production");
+        if (typeof input.asset_id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.asset_id.trim())) {
+          throw new DeskError(400, "invalid_asset_id");
+        }
+        const normalizedAssetId = input.asset_id.trim().toLowerCase();
+        const asset = getDeskAsset(projectId, ownerId, normalizedAssetId);
+        if (!asset) throw new DeskError(404, "asset_not_found");
+        if (asset.kind === "export") throw new DeskError(400, "invalid_character_image");
+        let validatedMime: string | undefined;
+        const rawMime = (asset.mime_type ?? "").toLowerCase();
+        if (!["image/png", "image/jpeg", "image/jpg", "image/webp"].includes(rawMime)) {
+          const gwPath = `gw://${asset.id}/${asset.filename}`;
+          const maxBytes = 20 * 1024 * 1024;
+          try {
+            const file = readGatewayFileBuffer(gwPath, maxBytes);
+            const raster = await validateRasterImage(file.buffer, maxBytes, 40_000_000);
+            validatedMime = raster.mimeType;
+          } catch {
+            throw new DeskError(400, "invalid_character_image");
+          }
+        }
         const result = attachDeskCharacterReference(
           projectId,
           ownerId,
-          input.asset_id,
+          normalizedAssetId,
           input.prompt,
           input.character_id,
+          true,
+          validatedMime,
         );
         deskAudit(req, "character_reference.attach", result.asset_id);
         res.json(result);

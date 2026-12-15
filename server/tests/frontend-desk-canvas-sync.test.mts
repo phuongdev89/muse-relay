@@ -189,3 +189,30 @@ test("mergeServerAddedCharacters merges Desk-attached character images while res
   const legacy = syncLegacyCharacterFields(hydrated.characters, hydrated.characterEdges);
   assert.ok(legacy.characterImages.some((i) => i.file_path === "gw://c0/desk-new.png"));
 });
+
+test("hydrateCharactersAndEdges backfills pre-fix characterImages/characterPrompt into empty character_0 only when character_0 -> root exists", () => {
+  const preFixState = {
+    characters: [{ id: "character_0", nameVi: "Nhân vật #1", prompt: "", images: [] }],
+    characterEdges: [{ id: "char-root-0", from: "character_0", to: "root" }],
+    characterImages: [
+      { id: "old1", file_path: "gw://legacy/1.png" },
+      { id: "old2", file_path: "gw://legacy/2.png" },
+    ],
+    characterPrompt: "Pre-fix Desk character prompt",
+  };
+
+  const backfilled = hydrateCharactersAndEdges(preFixState);
+  assert.equal(backfilled.characters.length, 1);
+  assert.deepEqual(
+    backfilled.characters[0]?.images.map((i) => i.file_path),
+    ["gw://legacy/1.png", "gw://legacy/2.png"],
+  );
+  assert.equal(backfilled.characters[0]?.prompt, "Pre-fix Desk character prompt");
+
+  const withoutRootEdge = hydrateCharactersAndEdges({
+    ...preFixState,
+    characterEdges: [],
+  });
+  assert.deepEqual(withoutRootEdge.characters[0]?.images, []);
+  assert.equal(withoutRootEdge.characters[0]?.prompt, "");
+});

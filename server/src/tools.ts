@@ -139,7 +139,7 @@ const MAX_SCENE_COUNT = 50;
 const MAX_ASSET_COUNT = 8;
 const MAX_MUSE_RECIPIENTS = 32;
 const MAX_PROMPT_CHARS = 4000;
-const CHARACTER_REFERENCE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const CHARACTER_REFERENCE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
 const MAX_MEDIA_OBJECTIVE_KEY_CHARS = 2048;
 const MAX_MEDIA_OBJECTIVE_CHARS = 2000;
 const MEDIA_OBJECTIVE_TIMEOUT_MS = 300_000;
@@ -577,8 +577,33 @@ function enrichStateNodeAssetIds(
   return changed ? { ...state, scenes: nextScenes } : state;
 }
 
+function withBackfilledLegacyCharacters(state: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(state.characters) || !Array.isArray(state.characterImages) || state.characterImages.length === 0) {
+    return state;
+  }
+  const { characters } = resolveCharacterGraph(state);
+  let changed = false;
+  const nextChars = state.characters.map((rawChar) => {
+    if (!isRecord(rawChar) || typeof rawChar.id !== "string") return rawChar;
+    const rawKey = toCharacterFromKey(rawChar.id);
+    if (!rawKey) return rawChar;
+    const rawImages = Array.isArray(rawChar.images) ? rawChar.images : [];
+    const resolved = characters.find((ch) => toCharacterFromKey(ch.id) === rawKey);
+    if (!resolved || rawImages.length > 0 || resolved.images.length === 0) return rawChar;
+    changed = true;
+    const rawPrompt = typeof rawChar.prompt === "string" ? rawChar.prompt.trim() : "";
+    return {
+      ...rawChar,
+      images: resolved.images,
+      ...(!rawPrompt && resolved.prompt ? { prompt: resolved.prompt } : {}),
+    };
+  });
+  return changed ? { ...state, characters: nextChars } : state;
+}
+
 function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
-  const state = enrichStateNodeAssetIds(row.id, row.owner_id, parseJsonObject(row.state_json));
+  const enriched = enrichStateNodeAssetIds(row.id, row.owner_id, parseJsonObject(row.state_json));
+  const state = withBackfilledLegacyCharacters(enriched);
   return {
     manager: cinemaManagerInfo(row.id),
     id: row.id,
@@ -6184,7 +6209,7 @@ export const saveDeskStudioStoryboard = db.transaction(
               asset_id: entry.asset_id,
             });
           }
-          if (!assetRow.mime_type || !CHARACTER_REFERENCE_MIME_TYPES.has(assetRow.mime_type) || assetRow.kind === "export") {
+          if (!assetRow.mime_type || !CHARACTER_REFERENCE_MIME_TYPES.has(assetRow.mime_type.toLowerCase()) || assetRow.kind === "export") {
             throw new StudioError(400, "invalid_asset_image");
           }
           const refObj = {
@@ -6202,7 +6227,7 @@ export const saveDeskStudioStoryboard = db.transaction(
           }
           const fp = entry.file_path.trim();
           const gwFile = getGatewayFileForOwner(fp, ownerId);
-          if (!gwFile || !gwFile.mime_type || !CHARACTER_REFERENCE_MIME_TYPES.has(gwFile.mime_type)) {
+          if (!gwFile || !gwFile.mime_type || !CHARACTER_REFERENCE_MIME_TYPES.has(gwFile.mime_type.toLowerCase())) {
             throw new StudioError(400, "invalid_asset_image");
           }
           const refObj = {
@@ -8509,7 +8534,7 @@ function defaultCharacterNameVi(fromKey: string): string {
 function readTargetCharacterState(
   state: Record<string, unknown>,
   fromKey: string,
-): { images: unknown[]; prompt: string; charIdx: number; isPrimary: boolean } {
+): { images: unknown[]; prompt: string; charIdx: number; rawImagesLength: number; isPrimary: boolean } {
   const isPrimary = isPrimaryDeskCharacter(state, fromKey);
   if (Array.isArray(state.characters)) {
     const charIdx = state.characters.findIndex(
@@ -8517,24 +8542,42 @@ function readTargetCharacterState(
     );
     if (charIdx >= 0) {
       const ch = state.characters[charIdx] as Record<string, unknown>;
+      const rawImages = Array.isArray(ch.images) ? ch.images : [];
+      let images = rawImages;
+      let prompt = typeof ch.prompt === "string" ? ch.prompt : "";
+      if (isPrimary && rawImages.length === 0 && readCharacterImages(state).length > 0) {
+        const { characters } = resolveCharacterGraph(state);
+        const resolved = characters.find((item) => toCharacterFromKey(item.id) === fromKey);
+        if (resolved && resolved.images.length > 0) {
+          images = resolved.images;
+          if (!prompt.trim() && resolved.prompt) {
+            prompt = resolved.prompt;
+          }
+        }
+      }
       return {
-        images: Array.isArray(ch.images) ? ch.images : [],
-        prompt: typeof ch.prompt === "string" ? ch.prompt : "",
+        images,
+        prompt,
         charIdx,
+        rawImagesLength: rawImages.length,
         isPrimary,
       };
     }
+    const fallbackImages = isPrimary ? readCharacterImages(state) : [];
     return {
-      images: isPrimary ? readCharacterImages(state) : [],
+      images: fallbackImages,
       prompt: isPrimary && typeof state.characterPrompt === "string" ? state.characterPrompt : "",
       charIdx: -1,
+      rawImagesLength: 0,
       isPrimary,
     };
   }
+  const fallbackImages = isPrimary ? readCharacterImages(state) : [];
   return {
-    images: isPrimary ? readCharacterImages(state) : [],
+    images: fallbackImages,
     prompt: isPrimary && typeof state.characterPrompt === "string" ? state.characterPrompt : "",
     charIdx: -1,
+    rawImagesLength: 0,
     isPrimary,
   };
 }
@@ -8604,13 +8647,14 @@ const appendCharacterReference = db.transaction(
     const project = getStudioProjectRow(projectId, ownerId);
     const state = parseJsonObject(project.state_json);
     const fromKey = resolveDeskTargetCharacterFromKey(state, characterId);
-    const { images, prompt: currentPrompt, charIdx, isPrimary } = readTargetCharacterState(state, fromKey);
+    const { images, prompt: currentPrompt, charIdx, rawImagesLength, isPrimary } = readTargetCharacterState(state, fromKey);
     const exists = images.some((image) =>
       (isRecord(image) ? image.file_path : image) === candidate.file_path,
     );
     const legacyOutOfSync = isPrimary && (
       !Array.isArray(state.characters) ||
       charIdx < 0 ||
+      rawImagesLength !== images.length ||
       readCharacterImages(state).length !== images.length ||
       (prompt !== undefined && state.characterPrompt !== prompt)
     );
@@ -8639,6 +8683,7 @@ export function attachDeskCharacterReference(
   prompt?: unknown,
   characterId?: unknown,
   emitEvent = true,
+  validatedMime?: string,
 ) {
   if (typeof assetId !== "string" || !UUID_RE.test(assetId.trim())) throw new StudioError(400, "invalid_asset_id");
   const normalizedAssetId = assetId.trim().toLowerCase();
@@ -8647,7 +8692,8 @@ export function attachDeskCharacterReference(
   if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
   const asset = getDeskAsset(projectId, ownerId, normalizedAssetId);
   if (!asset) throw new StudioError(404, "asset_not_found");
-  if (!asset.mime_type || !CHARACTER_REFERENCE_MIME_TYPES.has(asset.mime_type) || asset.kind === "export") {
+  const effectiveMime = (validatedMime ?? asset.mime_type ?? "").toLowerCase();
+  if (!effectiveMime || !CHARACTER_REFERENCE_MIME_TYPES.has(effectiveMime) || asset.kind === "export") {
     throw new StudioError(400, "invalid_character_image");
   }
   const candidate = { id: normalizedAssetId, file_path: `gw://${asset.id}/${asset.filename}` };
@@ -8666,10 +8712,11 @@ export function setDeskCharacterPrompt(projectId: string, ownerId: string, promp
     if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
     const state = parseJsonObject(project.state_json);
     const fromKey = resolveDeskTargetCharacterFromKey(state, characterId);
-    const { images: candidates, prompt: currentPrompt, charIdx, isPrimary } = readTargetCharacterState(state, fromKey);
+    const { images: candidates, prompt: currentPrompt, charIdx, rawImagesLength, isPrimary } = readTargetCharacterState(state, fromKey);
     const legacyOutOfSync = isPrimary && (
       !Array.isArray(state.characters) ||
       charIdx < 0 ||
+      rawImagesLength !== candidates.length ||
       state.characterPrompt !== normalizedPrompt
     );
     if (currentPrompt === normalizedPrompt && !legacyOutOfSync) {

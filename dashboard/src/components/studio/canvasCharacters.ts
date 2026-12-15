@@ -238,6 +238,21 @@ export function hydrateCharactersAndEdges(
         ? sanitizeCharacterEdgeList(r.characterEdges, validIds, opts)
         : [];
 
+  if (Array.isArray(r.characters) && legacyImages.length > 0) {
+    const primaryIdx = characters.findIndex((c) => c.id === "character_0");
+    const hasRootEdge =
+      !hasCharacterEdgesField ||
+      characterEdges.some((e) => e.from === "character_0" && e.to === "root");
+    if (primaryIdx >= 0 && hasRootEdge && characters[primaryIdx]!.images.length === 0) {
+      const primary = characters[primaryIdx]!;
+      characters[primaryIdx] = {
+        ...primary,
+        prompt: primary.prompt === "" && legacyPrompt ? legacyPrompt : primary.prompt,
+        images: legacyImages,
+      };
+    }
+  }
+
   let nodePositions: Record<string, CinemaFlowNodePosition> | undefined;
   if (r.nodePositions && typeof r.nodePositions === "object" && !Array.isArray(r.nodePositions)) {
     const parsed: Record<string, CinemaFlowNodePosition> = {};
