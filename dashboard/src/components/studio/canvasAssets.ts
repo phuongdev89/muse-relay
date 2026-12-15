@@ -122,3 +122,123 @@ export function remapAssetKeysAfterDelete(
 
   return { edges: nextEdges, nodePositions: nextPositions };
 }
+
+function toPersistedAsset(asset: CinemaFlowAssetState, deletedPaths: ReadonlySet<string>): CinemaFlowAssetState {
+  return {
+    id: asset.id,
+    nameVi: asset.nameVi,
+    kind: asset.kind,
+    prompt: asset.prompt,
+    ...(asset.usesCharacterRef !== undefined ? { usesCharacterRef: asset.usesCharacterRef } : {}),
+    candidates: asset.candidates.filter((c) => !deletedPaths.has(c.file_path)),
+    selected:
+      asset.selected && !deletedPaths.has(asset.selected.file_path) ? asset.selected : null,
+  };
+}
+
+/** Merges server-added asset selections, candidates, and trailing assets without overwriting local edits. */
+export function mergeServerAddedAssets(params: {
+  prevAssets: ReadonlyArray<CinemaFlowAssetState>;
+  sentAssets: ReadonlyArray<CinemaFlowAssetState>;
+  serverAssets: ReadonlyArray<CinemaFlowAssetState>;
+  deletedPaths: ReadonlySet<string>;
+  lastSavedAssets: ReadonlyArray<CinemaFlowAssetState>;
+}): {
+  assets: CinemaFlowAssetState[];
+  assetsChanged: boolean;
+  nextSavedAssets: CinemaFlowAssetState[];
+  savedAssetsChanged: boolean;
+} {
+  const { prevAssets, sentAssets, serverAssets, deletedPaths, lastSavedAssets } = params;
+  const nextAssets = prevAssets.map((a) => ({ ...a }));
+  const nextSavedAssets = lastSavedAssets.map((a) => ({ ...a }));
+  let assetsChanged = false;
+  let savedAssetsChanged = false;
+
+  const overlapCount = Math.min(nextAssets.length, serverAssets.length);
+  for (let i = 0; i < overlapCount; i++) {
+    const localAsset = nextAssets[i]!;
+    const srvAsset = serverAssets[i]!;
+    const sentAsset = sentAssets[i];
+    if (!sentAsset && localAsset.id !== srvAsset.id) continue;
+
+    const srvSel =
+      srvAsset.selected && !deletedPaths.has(srvAsset.selected.file_path)
+        ? srvAsset.selected
+        : null;
+    const addedSelected =
+      srvSel && sentAsset?.selected?.file_path !== srvSel.file_path ? srvSel : null;
+
+    const sentCandPaths = new Set((sentAsset?.candidates ?? []).map((c) => c.file_path));
+    const addedCands = srvAsset.candidates.filter(
+      (c) => !sentCandPaths.has(c.file_path) && !deletedPaths.has(c.file_path),
+    );
+
+    if (!addedSelected && addedCands.length === 0) continue;
+
+    const localSelectedDirty =
+      Boolean(localAsset.selected) &&
+      localAsset.selected?.file_path !== sentAsset?.selected?.file_path;
+
+    if (!localSelectedDirty) {
+      if (addedSelected) {
+        nextAssets[i] = {
+          ...localAsset,
+          selected: addedSelected,
+          candidates: [],
+          isGenerating: false,
+          error: null,
+        };
+        assetsChanged = true;
+      } else if (!localAsset.selected && addedCands.length > 0) {
+        const seen = new Set(localAsset.candidates.map((c) => c.file_path));
+        const mergedCands = [...localAsset.candidates];
+        for (const cand of addedCands) {
+          if (!seen.has(cand.file_path) && !deletedPaths.has(cand.file_path)) {
+            seen.add(cand.file_path);
+            mergedCands.push(cand);
+          }
+        }
+        if (mergedCands.length !== localAsset.candidates.length) {
+          nextAssets[i] = { ...localAsset, candidates: mergedCands, error: null };
+          assetsChanged = true;
+        }
+      }
+    }
+
+    const savedBase = nextSavedAssets[i];
+    if (savedBase) {
+      const mergedSaved = toPersistedAsset(
+        {
+          ...savedBase,
+          candidates: srvAsset.candidates,
+          selected: srvSel,
+        },
+        deletedPaths,
+      );
+      if (JSON.stringify(savedBase) !== JSON.stringify(mergedSaved)) {
+        nextSavedAssets[i] = mergedSaved;
+        savedAssetsChanged = true;
+      }
+    }
+  }
+
+  if (serverAssets.length > sentAssets.length && nextAssets.length <= sentAssets.length) {
+    for (let i = nextAssets.length; i < serverAssets.length; i++) {
+      const clean = toPersistedAsset(serverAssets[i]!, deletedPaths);
+      nextAssets.push(clean);
+      assetsChanged = true;
+      if (i >= nextSavedAssets.length) {
+        nextSavedAssets.push(clean);
+        savedAssetsChanged = true;
+      }
+    }
+  }
+
+  return {
+    assets: assetsChanged ? nextAssets : (prevAssets as CinemaFlowAssetState[]),
+    assetsChanged,
+    nextSavedAssets: savedAssetsChanged ? nextSavedAssets : (lastSavedAssets as CinemaFlowAssetState[]),
+    savedAssetsChanged,
+  };
+}

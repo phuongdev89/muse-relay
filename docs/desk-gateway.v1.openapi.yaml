@@ -360,6 +360,34 @@ paths:
           - reference
           - export
           default: reference
+      - name: X-Target-Key
+        in: header
+        required: false
+        schema:
+          type: string
+          description: Gắn ảnh trực tiếp vào node đích trên Canvas (`asset_<idx>`, `asset_new`, `<sceneIdx>:startFrame`, `<sceneIdx>:endFrame`, `character`, `character_<id>`).
+      - name: X-Asset-Name
+        in: header
+        required: false
+        schema:
+          type: string
+          maxLength: 120
+      - name: X-Asset-Node-Kind
+        in: header
+        required: false
+        schema:
+          type: string
+          enum:
+          - product
+          - prop
+          - setting
+          - other
+      - name: X-Asset-Prompt
+        in: header
+        required: false
+        schema:
+          type: string
+          maxLength: 4000
       - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
@@ -434,6 +462,123 @@ paths:
         required: false
         schema:
           type: string
+  /projects/{project_id}/approve:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      operationId: approveResource
+      description: Phê duyệt hoặc gắn ảnh vào node đích (`asset_<idx>`, `asset_new`, `<sceneIdx>:startFrame`, `<sceneIdx>:endFrame`, `<sceneIdx>:video`) theo `asset_id`, `file_path` hoặc `message_id`.
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: {type: boolean}
+                required: [ok]
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_key: {type: string}
+                asset_id: {type: string, format: uuid}
+                file_path: {type: string}
+                message_id: {type: string}
+                name: {type: string}
+                kind:
+                  type: string
+                  enum: [product, prop, setting, other]
+                prompt: {type: string}
+  /projects/{project_id}/character-reference:
+    parameters:
+    - name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+    post:
+      operationId: upsertCharacterReference
+      description: Gắn ảnh tham chiếu (`asset_id`), cập nhật prompt (`prompt_only: true`) hoặc tạo ảnh nhân vật cho node Nhân vật (`character_id` tùy chọn, mặc định `character_0`).
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                asset_id: {type: string, format: uuid}
+                prompt: {type: string}
+                prompt_only: {type: boolean}
+                character_id: {type: string}
+    delete:
+      operationId: deleteCharacterReference
+      parameters:
+      - name: asset_id
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
+      - name: character_id
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Thành công
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          $ref: '#/components/responses/400'
+        '401':
+          $ref: '#/components/responses/401'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/404'
+        '409':
+          $ref: '#/components/responses/409'
   /projects/{project_id}/groups:
     parameters:
     - name: project_id
@@ -1072,6 +1217,32 @@ components:
         topic:
           type: string
           maxLength: 4000
+        assets:
+          type: array
+          maxItems: 8
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              nameVi: {type: string}
+              name: {type: string}
+              kind:
+                type: string
+                enum: [product, prop, setting, other]
+              prompt: {type: string}
+              usesCharacterRef: {type: boolean}
+              uses_character_ref: {type: boolean}
+              asset_id: {type: string, format: uuid}
+              file_path: {type: string}
+        imageEdges:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              from: {type: string}
+              to: {type: string}
+            required: [from, to]
       required:
       - expected_revision
       - scenes
