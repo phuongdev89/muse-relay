@@ -25,6 +25,7 @@ import { CinemaFlowPreviewModal } from "../studio/CinemaFlowPreviewModal";
 import {
   MAX_IMAGE_REF_PATHS,
   MAX_VIDEO_REF_PATHS,
+  mergeServerAddedAssets,
   remapAssetKeysAfterDelete,
   resolveAssetImagePath,
   validateReferenceLimit,
@@ -34,6 +35,7 @@ import {
   isBranchNodeKey,
   isCharacterNodeKey,
   isValidCharacterTargetKey,
+  mergeServerAddedCharacters,
   migrateLegacyCharacterPositions,
   nextCharacterId,
   normalizeCharacterNodeKey,
@@ -1484,17 +1486,31 @@ function applyJobsToScenesAndSnapshot(params: {
 
 function mergeServerAddedResources(params: {
   prevScenes: CinemaFlowSceneState[];
+  prevAssets?: CinemaFlowAssetState[];
+  prevCharacters?: CinemaFlowCharacterState[];
   snapshotSent: CinemaFlowProjectState;
   serverState: CinemaFlowProjectState;
   deletedPaths: ReadonlySet<string>;
   lastSavedSnapshotObj: CinemaFlowProjectState;
 }): {
   scenes: CinemaFlowSceneState[];
+  assets: CinemaFlowAssetState[];
+  characters: CinemaFlowCharacterState[];
   scenesChanged: boolean;
+  assetsChanged: boolean;
+  charactersChanged: boolean;
   nextSavedSnapshotObj: CinemaFlowProjectState;
   savedSnapshotChanged: boolean;
 } {
-  const { prevScenes, snapshotSent, serverState, deletedPaths, lastSavedSnapshotObj } = params;
+  const {
+    prevScenes,
+    prevAssets,
+    prevCharacters,
+    snapshotSent,
+    serverState,
+    deletedPaths,
+    lastSavedSnapshotObj,
+  } = params;
   const count = Math.min(prevScenes.length, serverState.scenes.length);
   const nextScenes = prevScenes.map((s) => ({ ...s }));
   const nextSavedScenes = lastSavedSnapshotObj.scenes.map((s) => ({ ...s }));
@@ -1629,13 +1645,68 @@ function mergeServerAddedResources(params: {
     }
   }
 
+  const mergedAssets = prevAssets !== undefined
+    ? mergeServerAddedAssets({
+        prevAssets,
+        sentAssets: snapshotSent.assets ?? [],
+        serverAssets: serverState.assets ?? [],
+        deletedPaths,
+        lastSavedAssets: lastSavedSnapshotObj.assets ?? [],
+      })
+    : {
+        assets: [],
+        assetsChanged: false,
+        nextSavedAssets: lastSavedSnapshotObj.assets ?? [],
+        savedAssetsChanged: false,
+      };
+  const mergedChars = prevCharacters !== undefined
+    ? mergeServerAddedCharacters({
+        prevCharacters,
+        sentCharacters: snapshotSent.characters ?? [],
+        serverCharacters: serverState.characters ?? [],
+        deletedPaths,
+        lastSavedCharacters: lastSavedSnapshotObj.characters ?? [],
+      })
+    : {
+        characters: [],
+        charactersChanged: false,
+        nextSavedCharacters: lastSavedSnapshotObj.characters ?? [],
+        savedCharactersChanged: false,
+      };
+
+  const anySavedChanged =
+    savedSnapshotChanged || mergedAssets.savedAssetsChanged || mergedChars.savedCharactersChanged;
+  let nextSavedSnapshotObj = lastSavedSnapshotObj;
+  if (anySavedChanged) {
+    const legacyChar = mergedChars.savedCharactersChanged
+      ? syncLegacyCharacterFields(
+          mergedChars.nextSavedCharacters,
+          lastSavedSnapshotObj.characterEdges ?? [],
+        )
+      : null;
+    nextSavedSnapshotObj = {
+      ...lastSavedSnapshotObj,
+      ...(savedSnapshotChanged ? { scenes: nextSavedScenes } : {}),
+      ...(mergedAssets.savedAssetsChanged ? { assets: mergedAssets.nextSavedAssets } : {}),
+      ...(mergedChars.savedCharactersChanged
+        ? {
+            characters: mergedChars.nextSavedCharacters,
+            characterPrompt: legacyChar!.characterPrompt,
+            characterImages: legacyChar!.characterImages,
+          }
+        : {}),
+    };
+  }
+
   return {
     scenes: scenesChanged ? nextScenes : prevScenes,
+    assets: mergedAssets.assets,
+    characters: mergedChars.characters,
     scenesChanged,
-    nextSavedSnapshotObj: savedSnapshotChanged
-      ? { ...lastSavedSnapshotObj, scenes: nextSavedScenes }
-      : lastSavedSnapshotObj,
-    savedSnapshotChanged,
+    assetsChanged: mergedAssets.assetsChanged,
+    charactersChanged: mergedChars.charactersChanged,
+    nextSavedSnapshotObj,
+    savedSnapshotChanged: anySavedChanged,
   };
 }
 
@@ -1981,6 +2052,8 @@ export function CinemaFlowLlmCanvas(props: {
   const deletedCandidatePathsRef = useRef<Set<string>>(new Set());
 
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "dirty" | "error">("saved");
+  const saveStatusRef = useRef<"saved" | "saving" | "dirty" | "error">(saveStatus);
+  saveStatusRef.current = saveStatus;
   const initialSavedSnapshot = useMemo(
     () =>
       buildPersistableSnapshot({
@@ -2846,6 +2919,8 @@ export function CinemaFlowLlmCanvas(props: {
   const onProjectUpdatedRef = useRef(props.onProjectUpdated);
   onProjectUpdatedRef.current = props.onProjectUpdated;
 
+  const applyServerProjectSnapshotRef = useRef<(fresh: ToolProject) => void>(() => {});
+
   const saveSnapshotNow = useCallback(
     (
       snapshotObj: CinemaFlowProjectState,
@@ -2857,6 +2932,7 @@ export function CinemaFlowLlmCanvas(props: {
           return { project: null, error: null };
         }
         setSaveStatus("saving");
+        saveStatusRef.current = "saving";
         const res = await updateToolProject(targetProjectId, {
           state: snapshotObj,
           ...(deletedCandidatePathsRef.current.size > 0
@@ -2870,8 +2946,153 @@ export function CinemaFlowLlmCanvas(props: {
         if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) {
           return { project: null, error: null };
         }
+        if (res.error === "revision_conflict") {
+          const latest = await getToolProject(targetProjectId);
+          if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) {
+            return { project: null, error: null };
+          }
+          const fresh = latest.project;
+          if (
+            !fresh ||
+            (typeof fresh.state_revision === "number" &&
+              typeof stateRevisionRef.current === "number" &&
+              fresh.state_revision < stateRevisionRef.current)
+          ) {
+            setSaveStatus("error");
+            saveStatusRef.current = "error";
+            return { project: null, error: res.error };
+          }
+          if (jsonStr === lastSavedSnapshotRef.current) {
+            applyServerProjectSnapshotRef.current(fresh);
+            setManager(fresh.manager);
+            return { project: fresh, error: null };
+          }
+
+          const serverState = hydrateState(fresh.state, isIngredients);
+          const merged = mergeServerAddedResources({
+            prevScenes: snapshotObj.scenes,
+            prevAssets: snapshotObj.assets ?? [],
+            prevCharacters: snapshotObj.characters ?? [],
+            snapshotSent: lastSavedSnapshotObjRef.current,
+            serverState,
+            deletedPaths: deletedCandidatePathsRef.current,
+            lastSavedSnapshotObj: snapshotObj,
+          });
+          const adoptServerScenes =
+            snapshotObj.scenes.length === 0 && serverState.scenes.length > 0;
+          const reconciledPositions = {
+            ...serverState.nodePositions,
+            ...snapshotObj.nodePositions,
+          };
+          const reconciledObj = buildPersistableSnapshot({
+            ...merged.nextSavedSnapshotObj,
+            ...(adoptServerScenes
+              ? {
+                  scenes: serverState.scenes,
+                  storyboard: serverState.storyboard ?? snapshotObj.storyboard,
+                  imageEdges: serverState.imageEdges ?? snapshotObj.imageEdges,
+                  videoEdges: serverState.videoEdges ?? snapshotObj.videoEdges,
+                }
+              : {
+                  scenes: merged.scenes,
+                }),
+            assets: merged.assets,
+            characters: merged.characters,
+            nodePositions: reconciledPositions,
+            ...(snapshotObj.release == null && serverState.release
+              ? { release: serverState.release }
+              : {}),
+            ...(snapshotObj.timelinePreview == null && serverState.timelinePreview
+              ? { timelinePreview: serverState.timelinePreview }
+              : {}),
+            ...(snapshotObj.deskQualityTier === lastSavedSnapshotObjRef.current.deskQualityTier &&
+            serverState.deskQualityTier !== undefined
+              ? { deskQualityTier: serverState.deskQualityTier }
+              : {}),
+            ...(snapshotObj.deskQaMode === lastSavedSnapshotObjRef.current.deskQaMode &&
+            serverState.deskQaMode !== undefined
+              ? { deskQaMode: serverState.deskQaMode }
+              : {}),
+          });
+
+          syncProjectCursor(fresh.updated_at, fresh.state_revision);
+          const retryRes = await updateToolProject(targetProjectId, {
+            state: reconciledObj,
+            ...(deletedCandidatePathsRef.current.size > 0
+              ? { deleted_candidate_paths: Array.from(deletedCandidatePathsRef.current) }
+              : {}),
+            ...(fresh.updated_at ? { base_updated_at: fresh.updated_at } : {}),
+            ...(typeof fresh.state_revision === "number"
+              ? { base_state_revision: fresh.state_revision }
+              : {}),
+          });
+          if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) {
+            return { project: null, error: null };
+          }
+          if (retryRes.error || !retryRes.project) {
+            setSaveStatus("error");
+            saveStatusRef.current = "error";
+            return { project: null, error: retryRes.error || tNow("api.failed") };
+          }
+          syncProjectCursor(retryRes.project.updated_at, retryRes.project.state_revision);
+
+          if (adoptServerScenes && scenesRef.current.length === 0) {
+            scenesRef.current = reconciledObj.scenes;
+            setScenes(reconciledObj.scenes);
+            if (reconciledObj.storyboard) setStoryboard(reconciledObj.storyboard);
+            if (reconciledObj.imageEdges) setImageEdges(reconciledObj.imageEdges);
+            if (reconciledObj.videoEdges) setVideoEdges(reconciledObj.videoEdges);
+            nodePositionsRef.current = reconciledObj.nodePositions;
+            setNodePositions(reconciledObj.nodePositions);
+          }
+          if (reconciledObj.release && !snapshotObj.release) {
+            setReleaseNode(reconciledObj.release);
+          }
+          if (reconciledObj.timelinePreview && !snapshotObj.timelinePreview) {
+            setTimelinePreviewNode(reconciledObj.timelinePreview);
+          }
+
+          let nextSavedObj = reconciledObj;
+          let nextSavedJson = JSON.stringify(reconciledObj);
+          if (retryRes.project.state) {
+            const retryServerState = hydrateState(retryRes.project.state, isIngredients);
+            const postMerged = mergeServerAddedResources({
+              prevScenes: scenesRef.current,
+              prevAssets: assetsRef.current,
+              prevCharacters: charactersRef.current,
+              snapshotSent: snapshotObj,
+              serverState: retryServerState,
+              deletedPaths: deletedCandidatePathsRef.current,
+              lastSavedSnapshotObj: reconciledObj,
+            });
+            if (postMerged.savedSnapshotChanged) {
+              nextSavedObj = postMerged.nextSavedSnapshotObj;
+              nextSavedJson = JSON.stringify(nextSavedObj);
+            }
+            if (postMerged.scenesChanged) {
+              scenesRef.current = postMerged.scenes;
+              setScenes(postMerged.scenes);
+            }
+            if (postMerged.assetsChanged) {
+              assetsRef.current = postMerged.assets;
+              setAssets(postMerged.assets);
+            }
+            if (postMerged.charactersChanged) {
+              charactersRef.current = postMerged.characters;
+              setCharacters(postMerged.characters);
+            }
+          }
+
+          lastSavedSnapshotObjRef.current = nextSavedObj;
+          lastSavedSnapshotRef.current = nextSavedJson;
+          setSaveStatus("saved");
+          saveStatusRef.current = "saved";
+          onProjectUpdatedRef.current(retryRes.project);
+          return { project: retryRes.project, error: null };
+        }
         if (res.error || !res.project) {
           setSaveStatus("error");
+          saveStatusRef.current = "error";
           return { project: null, error: res.error || tNow("api.failed") };
         }
         syncProjectCursor(res.project.updated_at, res.project.state_revision);
@@ -2882,6 +3103,8 @@ export function CinemaFlowLlmCanvas(props: {
           const serverState = hydrateState(res.project.state, isIngredients);
           const merged = mergeServerAddedResources({
             prevScenes: scenesRef.current,
+            prevAssets: assetsRef.current,
+            prevCharacters: charactersRef.current,
             snapshotSent: snapshotObj,
             serverState,
             deletedPaths: deletedCandidatePathsRef.current,
@@ -2895,11 +3118,20 @@ export function CinemaFlowLlmCanvas(props: {
             scenesRef.current = merged.scenes;
             setScenes(merged.scenes);
           }
+          if (merged.assetsChanged) {
+            assetsRef.current = merged.assets;
+            setAssets(merged.assets);
+          }
+          if (merged.charactersChanged) {
+            charactersRef.current = merged.characters;
+            setCharacters(merged.characters);
+          }
         }
 
         lastSavedSnapshotObjRef.current = nextSavedObj;
         lastSavedSnapshotRef.current = nextSavedJson;
         setSaveStatus("saved");
+        saveStatusRef.current = "saved";
         onProjectUpdatedRef.current(res.project);
         return { project: res.project, error: null };
       };
@@ -2910,7 +3142,7 @@ export function CinemaFlowLlmCanvas(props: {
       );
       return queued;
     },
-    [project.id, syncProjectCursor],
+    [isIngredients, project.id, syncProjectCursor],
   );
 
   const applyJobBatch = useCallback(
@@ -3188,13 +3420,37 @@ export function CinemaFlowLlmCanvas(props: {
         setNodePositions(mergedPositions);
       }
 
+      const prevRevision = stateRevisionRef.current;
+      const prevUpdatedAt = projectUpdatedAtRef.current;
+      const nextTimeout = clampManagerTimeout(
+        next.managerTimeoutSeconds,
+        DEFAULT_MANAGER_TIMEOUT_SECONDS,
+      );
+      const nextQaPassScore = clampQaPassScore(
+        next.qaPassScore,
+        DEFAULT_QA_PASS_SCORE,
+      );
       const baselinePositions = managerRunningRef.current
         ? next.nodePositions
         : mergedPositions;
       const snapshot = buildPersistableSnapshot({
         ...persistableSnapshotRef.current,
+        ...(isDesk
+          ? {
+              topicInput: next.topicInput,
+              sceneCount: next.sceneCount,
+            }
+          : {}),
+        aspectRatio: next.aspectRatio,
+        genCountPerNode: next.genCountPerNode,
+        videoAspectRatio: next.videoAspectRatio ?? "9:16",
+        videoGenCountPerNode: next.videoGenCountPerNode ?? 1,
+        defaultVideoDuration: next.defaultVideoDuration,
+        managerTimeoutSeconds: nextTimeout,
+        qaPassScore: nextQaPassScore,
         deskQualityTier: next.deskQualityTier,
         deskQaMode: next.deskQaMode,
+        imageAgentId: next.imageAgentId,
         characterPrompt: next.characterPrompt,
         characterImages: next.characterImages,
         characters: next.characters ?? [],
@@ -3205,12 +3461,24 @@ export function CinemaFlowLlmCanvas(props: {
         nodePositions: baselinePositions,
         imageEdges: next.imageEdges ?? persistableSnapshotRef.current.imageEdges,
         videoEdges: next.videoEdges ?? persistableSnapshotRef.current.videoEdges,
+        release: next.release ?? null,
+        timelinePreview: next.timelinePreview ?? null,
       });
       const baselineJson = JSON.stringify(snapshot);
       lastSavedSnapshotRef.current = baselineJson;
       lastSavedSnapshotObjRef.current = snapshot;
       assetsRef.current = nextAssets;
       setAssets(nextAssets);
+      setAspectRatio(next.aspectRatio);
+      setGenCountPerNode(next.genCountPerNode);
+      setVideoAspectRatio(next.videoAspectRatio ?? "9:16");
+      setVideoGenCountPerNode(next.videoGenCountPerNode ?? 1);
+      setDefaultVideoDuration(next.defaultVideoDuration);
+      setManagerTimeoutSeconds(nextTimeout);
+      setTimeoutDraft(String(nextTimeout));
+      setQaPassScore(nextQaPassScore);
+      setQaPassScoreDraft(String(nextQaPassScore));
+      setImageAgentId(next.imageAgentId);
       setDeskQualityTier(next.deskQualityTier);
       setDeskQaMode(next.deskQaMode);
       charactersRef.current = next.characters ?? [];
@@ -3232,13 +3500,19 @@ export function CinemaFlowLlmCanvas(props: {
       const hasLocalPositionDiff =
         managerRunningRef.current &&
         JSON.stringify(mergedPositions) !== JSON.stringify(baselinePositions);
-      setSaveStatus(hasLocalPositionDiff ? "dirty" : "saved");
+      const nextStatus = hasLocalPositionDiff ? "dirty" : "saved";
+      setSaveStatus(nextStatus);
+      saveStatusRef.current = nextStatus;
       if (fresh.active_jobs && fresh.active_jobs.length > 0) {
         applyJobBatch(fresh.active_jobs, fresh);
       }
+      if (fresh.state_revision !== prevRevision || fresh.updated_at !== prevUpdatedAt) {
+        onProjectUpdatedRef.current(fresh);
+      }
     },
-    [applyJobBatch, syncProjectCursor],
+    [applyJobBatch, isDesk, isIngredients, syncProjectCursor],
   );
+  applyServerProjectSnapshotRef.current = applyServerProjectSnapshot;
 
   useEffect(() => {
     const targetProjectId = project.id;
@@ -3273,13 +3547,47 @@ export function CinemaFlowLlmCanvas(props: {
           }
           const dirty = serializedSnapshotRef.current !== lastSavedSnapshotRef.current;
           const hasNewerRevision =
-            !dirty &&
             fresh.state_revision !== undefined &&
             (stateRevisionRef.current === undefined ||
               fresh.state_revision > stateRevisionRef.current);
 
-          if (!isStaleRevision && (wasRunning || nowRunning || hasNewerRevision)) {
+          if (
+            !isStaleRevision &&
+            (wasRunning || nowRunning || (hasNewerRevision && (!dirty || saveStatusRef.current === "error")))
+          ) {
             applyServerProjectSnapshot(fresh);
+          } else if (
+            !isStaleRevision &&
+            hasNewerRevision &&
+            dirty &&
+            !managerRunningRef.current &&
+            fresh.state
+          ) {
+            const serverState = hydrateState(fresh.state, isIngredients);
+            const merged = mergeServerAddedResources({
+              prevScenes: scenesRef.current,
+              prevAssets: assetsRef.current,
+              prevCharacters: charactersRef.current,
+              snapshotSent: lastSavedSnapshotObjRef.current,
+              serverState,
+              deletedPaths: deletedCandidatePathsRef.current,
+              lastSavedSnapshotObj: lastSavedSnapshotObjRef.current,
+            });
+            if (merged.scenesChanged) {
+              scenesRef.current = merged.scenes;
+              setScenes(merged.scenes);
+            }
+            if (merged.assetsChanged) {
+              assetsRef.current = merged.assets;
+              setAssets(merged.assets);
+            }
+            if (merged.charactersChanged) {
+              charactersRef.current = merged.characters;
+              setCharacters(merged.characters);
+            }
+            if (merged.scenesChanged || merged.assetsChanged || merged.charactersChanged) {
+              onProjectUpdatedRef.current(fresh);
+            }
           }
           setManager(fresh.manager);
           if (wasRunning || nowRunning) {
@@ -4757,6 +5065,25 @@ export function CinemaFlowLlmCanvas(props: {
           return;
         }
         path = upload.file_path;
+        if (!managerRunningRef.current && serializedSnapshotRef.current !== lastSavedSnapshotRef.current) {
+          const flushed = await saveSnapshotNow(
+            persistableSnapshotRef.current,
+            serializedSnapshotRef.current,
+          );
+          if (!isMountedRef.current || activeProjectIdRef.current !== targetProject) return;
+          if (flushed.error) {
+            if (flushed.error === "revision_conflict") {
+              const { project: fresh } = await getToolProject(targetProject);
+              if (!isMountedRef.current || activeProjectIdRef.current !== targetProject) return;
+              if (fresh && (fresh.state_revision ?? 0) >= (stateRevisionRef.current ?? 0)) {
+                applyServerProjectSnapshot(fresh);
+                setManager(fresh.manager);
+              }
+            }
+            toast(t("common.errorPrefix", { err: flushed.error }));
+            return;
+          }
+        }
       }
       const result = await approveCinemaResource(targetProject, targetKey, path, typeof file !== "string");
       if (!isMountedRef.current || activeProjectIdRef.current !== targetProject) return;
@@ -4768,46 +5095,116 @@ export function CinemaFlowLlmCanvas(props: {
       setCandidateModal(null);
       if (assetMatch) {
         const idx = Number(assetMatch[1]);
-        setAssets((prev) =>
-          prev.map((asset, i) => {
-            if (i !== idx) return asset;
-            const picked =
-              asset.candidates.find((c) => c.file_path === path) ??
-              ({ id: `approved_${idx}`, file_path: path } satisfies CinemaFlowMediaRef);
-            return { ...asset, selected: picked, candidates: [], isGenerating: false, error: null };
-          }),
-        );
+        const nextAssets = assetsRef.current.map((asset, i) => {
+          if (i !== idx) return asset;
+          const picked =
+            asset.candidates.find((c) => c.file_path === path) ??
+            ({ id: `approved_${idx}`, file_path: path } satisfies CinemaFlowMediaRef);
+          return { ...asset, selected: picked, candidates: [], isGenerating: false, error: null };
+        });
+        assetsRef.current = nextAssets;
+        setAssets(nextAssets);
+        const picked = nextAssets[idx]?.selected ?? null;
+        if (picked) {
+          const prevSaved = lastSavedSnapshotObjRef.current;
+          const nextSaved: CinemaFlowProjectState = {
+            ...prevSaved,
+            assets: (prevSaved.assets ?? []).map((asset, i) =>
+              i === idx ? { ...asset, selected: picked, candidates: [] } : asset,
+            ),
+          };
+          const nextSavedJson = JSON.stringify(nextSaved);
+          lastSavedSnapshotObjRef.current = nextSaved;
+          lastSavedSnapshotRef.current = nextSavedJson;
+          const nextLiveSnap = buildPersistableSnapshot({
+            ...persistableSnapshotRef.current,
+            assets: nextAssets,
+          });
+          if (JSON.stringify(nextLiveSnap) === nextSavedJson) {
+            setSaveStatus("saved");
+            saveStatusRef.current = "saved";
+          }
+        }
       } else if (sceneMatch) {
         const idx = Number(sceneMatch[1]);
         const node = sceneMatch[2] as "startFrame" | "endFrame" | "video";
-        setScenes((prev) =>
-          prev.map((scene, i) => {
-            if (i !== idx) return scene;
-            if (node === "video") {
-              const picked = scene.video.candidates?.find((c) => c.file_path === path);
-              return {
-                ...scene,
-                video: {
-                  ...scene.video,
-                  file_path: path,
-                  muse_recipient: picked?.muse_recipient ?? scene.video.muse_recipient,
-                  muse_name: picked?.muse_name ?? scene.video.muse_name,
-                  candidates: [],
-                  isRendering: false,
-                  error: null,
-                },
-              };
-            }
-            const base = scene[node];
-            const picked =
-              base.candidates.find((c) => c.file_path === path) ??
-              ({ id: `approved_${idx}_${node}`, file_path: path } satisfies CinemaFlowMediaRef);
+        const nextScenes = scenesRef.current.map((scene, i) => {
+          if (i !== idx) return scene;
+          if (node === "video") {
+            const picked = scene.video.candidates?.find((c) => c.file_path === path);
             return {
               ...scene,
-              [node]: { ...base, selected: picked, candidates: [], isGenerating: false, error: null },
+              video: {
+                ...scene.video,
+                file_path: path,
+                muse_recipient: picked?.muse_recipient ?? scene.video.muse_recipient,
+                muse_name: picked?.muse_name ?? scene.video.muse_name,
+                candidates: [],
+                isRendering: false,
+                error: null,
+              },
             };
-          }),
-        );
+          }
+          const base = scene[node];
+          const picked =
+            base.candidates.find((c) => c.file_path === path) ??
+            ({ id: `approved_${idx}_${node}`, file_path: path } satisfies CinemaFlowMediaRef);
+          return {
+            ...scene,
+            [node]: {
+              ...base,
+              selected: picked,
+              ...(node === "startFrame" && base.selectedImages !== undefined
+                ? { selectedImages: [picked] }
+                : {}),
+              candidates: [],
+              isGenerating: false,
+              error: null,
+            },
+          };
+        });
+        scenesRef.current = nextScenes;
+        setScenes(nextScenes);
+        const updatedScene = nextScenes[idx];
+        if (updatedScene) {
+          const prevSaved = lastSavedSnapshotObjRef.current;
+          const nextSaved: CinemaFlowProjectState = {
+            ...prevSaved,
+            scenes: prevSaved.scenes.map((scene, i) => {
+              if (i !== idx) return scene;
+              if (node === "video") {
+                return {
+                  ...scene,
+                  video: {
+                    ...toPersistedVideo(updatedScene.video, scene.plan.videoPrompt),
+                    customVideoPrompt: scene.video.customVideoPrompt ?? scene.plan.videoPrompt,
+                  },
+                };
+              }
+              return {
+                ...scene,
+                [node]: {
+                  ...toPersistedFrame(updatedScene[node]),
+                  prompt: scene[node].prompt,
+                  ...(node === "startFrame"
+                    ? { isExactVisualReuse: Boolean(updatedScene.startFrame.isExactVisualReuse) }
+                    : {}),
+                },
+              };
+            }),
+          };
+          const nextSavedJson = JSON.stringify(nextSaved);
+          lastSavedSnapshotObjRef.current = nextSaved;
+          lastSavedSnapshotRef.current = nextSavedJson;
+          const nextLiveSnap = buildPersistableSnapshot({
+            ...persistableSnapshotRef.current,
+            scenes: nextScenes,
+          });
+          if (JSON.stringify(nextLiveSnap) === nextSavedJson) {
+            setSaveStatus("saved");
+            saveStatusRef.current = "saved";
+          }
+        }
       }
       if (wasActive) {
         toast(t("cf.earlyApprovedToast"));
@@ -4818,6 +5215,7 @@ export function CinemaFlowLlmCanvas(props: {
       if ((fresh.state_revision ?? 0) < (stateRevisionRef.current ?? 0)) return;
       applyServerProjectSnapshot(fresh);
       setManager(fresh.manager);
+      onProjectUpdatedRef.current(fresh);
       window.dispatchEvent(new Event("cinemaflow:conversation-updated"));
     } finally {
       setApprovingNode(null);

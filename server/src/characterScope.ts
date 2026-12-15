@@ -139,6 +139,24 @@ export function resolveCharacterGraph(state: Record<string, unknown>): {
     };
   }
 
+  const edges: CharacterEdge[] = [];
+  if (hasEdgesArray) {
+    const seen = new Set<string>();
+    for (const rawEdge of state.characterEdges as unknown[]) {
+      if (!isObj(rawEdge)) continue;
+      const from = normalizeCharacterFromKey(rawEdge.from);
+      const to = normalizeCharacterTargetKey(rawEdge.to);
+      if (!from || !to) continue;
+      const pairKey = `${from}->${to}`;
+      if (seen.has(pairKey)) continue;
+      seen.add(pairKey);
+      const id = typeof rawEdge.id === "string" && rawEdge.id.trim()
+        ? rawEdge.id.trim()
+        : `char-edge-${from}-${to}`;
+      edges.push({ id, from, to });
+    }
+  }
+
   const characters: CharacterDefinition[] = [];
   if (hasCharactersArray) {
     for (const rawChar of state.characters as unknown[]) {
@@ -156,27 +174,21 @@ export function resolveCharacterGraph(state: Record<string, unknown>): {
         images: normalizeCharacterImages(rawChar.images),
       });
     }
+    const legacy = hydrateLegacyCharacterZero(state);
+    if (legacy && legacy.images.length > 0 && characters.length > 0) {
+      const primary = characters.find((ch) => toCharacterFromKey(ch.id) === "character_0") ?? characters[0]!;
+      const primaryFromKey = toCharacterFromKey(primary.id) ?? "character_0";
+      const hasRootEdge = !hasEdgesArray || edges.some((e) => e.from === primaryFromKey && e.to === "root");
+      if (primary.images.length === 0 && hasRootEdge) {
+        primary.images = legacy.images;
+        if (!primary.prompt && legacy.prompt) {
+          primary.prompt = legacy.prompt;
+        }
+      }
+    }
   } else {
     const legacy = hydrateLegacyCharacterZero(state);
     if (legacy) characters.push(legacy);
-  }
-
-  const edges: CharacterEdge[] = [];
-  if (hasEdgesArray) {
-    const seen = new Set<string>();
-    for (const rawEdge of state.characterEdges as unknown[]) {
-      if (!isObj(rawEdge)) continue;
-      const from = normalizeCharacterFromKey(rawEdge.from);
-      const to = normalizeCharacterTargetKey(rawEdge.to);
-      if (!from || !to) continue;
-      const pairKey = `${from}->${to}`;
-      if (seen.has(pairKey)) continue;
-      seen.add(pairKey);
-      const id = typeof rawEdge.id === "string" && rawEdge.id.trim()
-        ? rawEdge.id.trim()
-        : `char-edge-${from}-${to}`;
-      edges.push({ id, from, to });
-    }
   }
 
   return { characters, edges, legacyHydrated: false };

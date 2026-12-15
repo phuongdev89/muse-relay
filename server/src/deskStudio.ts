@@ -1,16 +1,21 @@
 import type { Request, Response, Router } from "express";
 import { db } from "./db.js";
+import { getDeskAsset } from "./deskAssetStore.js";
 import { deskAudit, deskCreate, DeskError, deskOperatorFromRequest, deskPrincipal } from "./deskAuth.js";
 import { relayEvents } from "./events.js";
+import { getGatewayFileForOwner, readGatewayFileBuffer } from "./files.js";
+import { validateRasterImage } from "./imageProviders.js";
 import { ensureStudioWorkspace } from "./studioWorkspace.js";
 import {
   approveCinemaResource,
   cinemaManagerInfo,
   configureCinemaManager,
   evaluateCinemaDependencies,
+  parseTargetSpecFromNodeKey,
   rejectCinemaResource,
   retryCinemaNode,
   startCinemaManager,
+  type ApproveAssetMeta,
 } from "./cinemaManager.js";
 import {
   attachDeskCharacterReference,
@@ -187,11 +192,41 @@ export function mountDeskStudio(router: Router): void {
       const projectId = String(req.params.id);
       const { ownerId } = deskPrincipal(req);
       if (input.asset_id !== undefined) {
-        const result = attachDeskCharacterReference(projectId, ownerId, input.asset_id, input.prompt);
+        const project = getStudioProject(projectId, ownerId);
+        if (project.orchestrator !== "desk") throw new DeskError(409, "cinema_manager_controls_production");
+        if (typeof input.asset_id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.asset_id.trim())) {
+          throw new DeskError(400, "invalid_asset_id");
+        }
+        const normalizedAssetId = input.asset_id.trim().toLowerCase();
+        const asset = getDeskAsset(projectId, ownerId, normalizedAssetId);
+        if (!asset) throw new DeskError(404, "asset_not_found");
+        if (asset.kind === "export") throw new DeskError(400, "invalid_character_image");
+        let validatedMime: string | undefined;
+        const rawMime = (asset.mime_type ?? "").toLowerCase();
+        if (!["image/png", "image/jpeg", "image/jpg", "image/webp"].includes(rawMime)) {
+          const gwPath = `gw://${asset.id}/${asset.filename}`;
+          const maxBytes = 20 * 1024 * 1024;
+          try {
+            const file = readGatewayFileBuffer(gwPath, maxBytes);
+            const raster = await validateRasterImage(file.buffer, maxBytes, 40_000_000);
+            validatedMime = raster.mimeType;
+          } catch {
+            throw new DeskError(400, "invalid_character_image");
+          }
+        }
+        const result = attachDeskCharacterReference(
+          projectId,
+          ownerId,
+          normalizedAssetId,
+          input.prompt,
+          input.character_id,
+          true,
+          validatedMime,
+        );
         deskAudit(req, "character_reference.attach", result.asset_id);
         res.json(result);
       } else if (input.prompt_only === true && typeof input.prompt === "string" && input.prompt.trim()) {
-        const result = setDeskCharacterPrompt(projectId, ownerId, input.prompt);
+        const result = setDeskCharacterPrompt(projectId, ownerId, input.prompt, input.character_id);
         deskAudit(req, "character_reference.prompt", projectId);
         res.json(result);
       } else if (typeof input.prompt === "string" && input.prompt.trim()) {
@@ -213,7 +248,8 @@ export function mountDeskStudio(router: Router): void {
     const projectId = String(req.params.id);
     const { ownerId } = deskPrincipal(req);
     const assetId = typeof req.query.asset_id === "string" ? req.query.asset_id : undefined;
-    const result = clearDeskCharacterReferences(projectId, ownerId, assetId);
+    const characterId = typeof req.query.character_id === "string" ? req.query.character_id : undefined;
+    const result = clearDeskCharacterReferences(projectId, ownerId, assetId, characterId);
     deskAudit(req, "character_reference.delete", assetId ?? projectId);
     res.json(result);
   }));
@@ -288,18 +324,129 @@ export function mountDeskStudio(router: Router): void {
     res.json(result);
   }));
 
-  router.post("/projects/:id/approve", handleStudioRoute((req, res) => {
+  router.post("/projects/:id/approve", handleStudioRoute(async (req, res) => {
     const projectId = String(req.params.id);
     const { ownerId } = deskPrincipal(req);
     const project = getStudioProject(projectId, ownerId);
     if (project.orchestrator !== "desk") throw new DeskError(409, "cinema_manager_controls_production");
-    const { target_key, file_path, message_id } = req.body ?? {};
+    const { target_key, file_path, message_id, asset_id, name, kind, prompt } = req.body ?? {};
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const VALID_ASSET_KINDS = new Set(["product", "prop", "setting", "other"]);
+
+    if (message_id !== undefined) {
+      if (typeof message_id !== "string" || !message_id.trim()) {
+        throw new DeskError(400, "invalid_resource_approval");
+      }
+      if (target_key !== undefined && (typeof target_key !== "string" || !parseTargetSpecFromNodeKey(target_key))) {
+        throw new DeskError(400, "invalid_target_key");
+      }
+      const ok = approveCinemaResource({
+        projectId,
+        ownerId,
+        messageId: message_id.trim(),
+        ...(typeof target_key === "string" ? { targetKey: target_key } : {}),
+      });
+      if (!ok) throw new DeskError(409, "resource_no_longer_approvable");
+      deskAudit(req, "resource.approve", projectId);
+      res.json({ ok: true });
+      return;
+    }
+
+    if (typeof target_key !== "string") {
+      throw new DeskError(400, "invalid_target_key");
+    }
+    const trimmedTargetKey = target_key.trim();
+    const isAssetNew = trimmedTargetKey === "asset_new";
+    const parsedTarget = isAssetNew ? null : parseTargetSpecFromNodeKey(trimmedTargetKey);
+    if (!isAssetNew && !parsedTarget) {
+      throw new DeskError(400, "invalid_target_key");
+    }
+    const isAssetTarget = isAssetNew || parsedTarget?.targetType === "asset";
+    const isVideoTarget = parsedTarget?.targetType === "scene" && parsedTarget.node === "video";
+
+    let resolvedFilePath: string;
+    let hasExplicitAssetId = false;
+    if (asset_id !== undefined && asset_id !== null) {
+      if (typeof asset_id !== "string" || !UUID_RE.test(asset_id)) {
+        throw new DeskError(400, "invalid_asset_id");
+      }
+      const asset = getDeskAsset(projectId, ownerId, asset_id.toLowerCase());
+      if (!asset) throw new DeskError(404, "asset_not_found");
+      const gwPath = `gw://${asset.id}/${asset.filename}`;
+      if (file_path !== undefined && file_path !== gwPath) {
+        throw new DeskError(400, "invalid_resource_approval");
+      }
+      resolvedFilePath = gwPath;
+      hasExplicitAssetId = true;
+    } else if (typeof file_path === "string" && file_path.trim()) {
+      resolvedFilePath = file_path.trim();
+    } else {
+      throw new DeskError(400, "invalid_resource_approval");
+    }
+
+    const assetMeta: ApproveAssetMeta = {};
+    if (name !== undefined) {
+      if (typeof name !== "string" || !name.trim()) throw new DeskError(400, "invalid_asset_name");
+      assetMeta.name = name.trim();
+    }
+    if (kind !== undefined) {
+      const normalizedKind = typeof kind === "string" ? kind.trim().toLowerCase() : "";
+      if (!VALID_ASSET_KINDS.has(normalizedKind)) throw new DeskError(400, "invalid_asset_kind");
+      assetMeta.kind = normalizedKind as ApproveAssetMeta["kind"];
+    }
+    if (prompt !== undefined) {
+      if (typeof prompt !== "string") throw new DeskError(400, "invalid_prompt");
+      assetMeta.prompt = prompt;
+    }
+
+    let matchesCandidate = false;
+    if (!isAssetNew && parsedTarget) {
+      const state = project.state as Record<string, any>;
+      const stateCands: unknown[] =
+        parsedTarget.targetType === "asset"
+          ? (Array.isArray(state.assets?.[parsedTarget.assetIndex]?.candidates) ? state.assets[parsedTarget.assetIndex].candidates : [])
+          : parsedTarget.node === "video"
+            ? (Array.isArray(state.scenes?.[parsedTarget.scene]?.video?.candidates) ? state.scenes[parsedTarget.scene].video.candidates : [])
+            : (Array.isArray(state.scenes?.[parsedTarget.scene]?.[parsedTarget.node]?.candidates) ? state.scenes[parsedTarget.scene][parsedTarget.node].candidates : []);
+      matchesCandidate = stateCands.some(
+        (c) => Boolean(c && typeof c === "object" && (c as Record<string, unknown>).file_path === resolvedFilePath),
+      );
+      if (!matchesCandidate) {
+        const manager = cinemaManagerInfo(projectId);
+        if (manager?.progress_json) {
+          try {
+            const parsedProgress = JSON.parse(manager.progress_json) as { nodes?: Record<string, { candidates?: Array<{ filePath?: string }> }> };
+            const nodeCands = parsedProgress.nodes?.[trimmedTargetKey]?.candidates ?? [];
+            matchesCandidate = nodeCands.some((c) => c.filePath === resolvedFilePath);
+          } catch {
+            // ignore malformed progress_json
+          }
+        }
+      }
+    }
+
+    if (!isVideoTarget && (hasExplicitAssetId || !matchesCandidate)) {
+      const errCode = isAssetTarget ? "invalid_asset_image" : "invalid_frame_upload";
+      if (!resolvedFilePath.startsWith("gw://") || !getGatewayFileForOwner(resolvedFilePath, ownerId)) {
+        throw new DeskError(400, errCode);
+      }
+      const maxBytes = 20 * 1024 * 1024;
+      try {
+        const file = readGatewayFileBuffer(resolvedFilePath, maxBytes);
+        await validateRasterImage(file.buffer, maxBytes, 40_000_000);
+      } catch {
+        throw new DeskError(400, errCode);
+      }
+    }
+
     const ok = approveCinemaResource({
       projectId,
       ownerId,
-      ...(typeof message_id === "string" ? { messageId: message_id } : {}),
-      ...(typeof target_key === "string" ? { targetKey: target_key } : {}),
-      ...(typeof file_path === "string" ? { filePath: file_path } : {}),
+      targetKey: trimmedTargetKey,
+      filePath: resolvedFilePath,
+      allowReplace: !isVideoTarget && (hasExplicitAssetId || !matchesCandidate),
+      ...(Object.keys(assetMeta).length > 0 ? { assetMeta } : {}),
+      sourceLabel: "Desk",
     });
     if (!ok) throw new DeskError(409, "resource_no_longer_approvable");
     deskAudit(req, "resource.approve", projectId);

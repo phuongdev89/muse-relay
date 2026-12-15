@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - Đồng bộ ảnh Agent Desk
+
+### Fixed
+
+- Sửa lỗi 409 khi tải ảnh thủ công lên node Tài sản trong project do Agent Desk điều hành.
+- Đồng bộ ảnh Agent Desk với node Tài sản và Nhân vật khi canvas đang mở và sau khi tải lại. Ảnh đã lưu có thể gắn lại qua `asset_id` mà không cần tải lại tệp.
+- Dọn tệp ảnh mới nếu thao tác gắn node bị rollback và giữ tệp đã được dùng lại qua deduplication.
+
 ## [Unreleased] - Desk frames keyframe-only retry
 
 - Allow an explicit per-job Desk frames retry to use the selected start and end keyframes without inherited character references. No migration required.

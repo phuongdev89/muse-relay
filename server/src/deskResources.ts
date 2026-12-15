@@ -1,13 +1,16 @@
 import { createHash } from "node:crypto";
 import express, { type Express, type Request, type Response, type Router } from "express";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
+import { approveCinemaResource, parseTargetSpecFromNodeKey, type ApproveAssetMeta } from "./cinemaManager.js";
 import { db } from "./db.js";
 import { attachDeskAsset, deskAssetDto, getDeskAsset, listDeskAssets, resolveDeskAssetPath } from "./deskAssetStore.js";
 import { deskAudit, deskCreate, DeskError, deskPrincipal } from "./deskAuth.js";
 import { relayEvents } from "./events.js";
-import { MAX_GATEWAY_FILE_BYTES, saveGatewayFile, streamGatewayFileToResponse } from "./files.js";
+import { MAX_GATEWAY_FILE_BYTES, saveGatewayFile, streamGatewayFileToResponse, unlinkGatewayDiskFiles } from "./files.js";
+import { validateRasterImage } from "./imageProviders.js";
 import { buildGroupRules, createRelayGroup, loadGroupRoster } from "./relay/groups.js";
 import { submitRelayMessageSync } from "./relay/queue.js";
+import { attachDeskCharacterReference, StudioError } from "./tools.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -217,12 +220,27 @@ const readRoutes = [
   ["/projects/:id/groups/:groupId/messages", groupHistory],
 ] as const;
 
+function decodeOptionalHeader(req: Request, name: string, maxLen: number, errorCode: string): string | undefined {
+  const raw = req.get(name);
+  if (raw === undefined) return undefined;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw).trim();
+  } catch {
+    throw new DeskError(400, errorCode);
+  }
+  if (/[\0\r\n]/.test(decoded) || decoded.length > maxLen) {
+    throw new DeskError(400, errorCode);
+  }
+  return decoded || undefined;
+}
+
 export function mountDeskResources(router: Router): void {
   for (const [path, handler] of readRoutes) {
     router.get(path, (req, res) => handler(projectContext(req, deskPrincipal(req).ownerId), req, res));
   }
 
-  router.post("/projects/:id/assets", express.raw({ type: "application/octet-stream", limit: MAX_GATEWAY_FILE_BYTES }), (req, res) => {
+  router.post("/projects/:id/assets", express.raw({ type: "application/octet-stream", limit: MAX_GATEWAY_FILE_BYTES }), async (req, res) => {
     const ctx = projectContext(req, deskPrincipal(req).ownerId);
     const buffer = req.body;
     if (!Buffer.isBuffer(buffer) || buffer.length < 1) throw new DeskError(400, "empty_or_invalid_body");
@@ -238,18 +256,108 @@ export function mountDeskResources(router: Router): void {
     const kind = req.get("X-Asset-Kind") ?? "reference";
     if (kind !== "export" && kind !== "reference") throw new DeskError(400, "invalid_asset_kind");
     const sceneId = req.get("X-Scene-Id") || null;
-    const mime = req.get("X-Mime-Type");
+    let mime = req.get("X-Mime-Type");
     const sha256 = createHash("sha256").update(buffer).digest("hex");
 
-    const created = deskCreate(req, res, "asset.upload", { sceneId, mime, kind, filename, sha256 }, () => {
+    const rawTargetKey = req.get("X-Target-Key")?.trim() || undefined;
+    const assetName = decodeOptionalHeader(req, "X-Asset-Name", 120, "invalid_asset_name");
+    const rawAssetNodeKind = req.get("X-Asset-Node-Kind")?.trim().toLowerCase() || undefined;
+    const assetPrompt = decodeOptionalHeader(req, "X-Asset-Prompt", 4000, "invalid_prompt");
+    const VALID_ASSET_NODE_KINDS = new Set(["product", "prop", "setting", "other"]);
+    if (rawAssetNodeKind !== undefined && !VALID_ASSET_NODE_KINDS.has(rawAssetNodeKind)) {
+      throw new DeskError(400, "invalid_asset_kind");
+    }
+
+    const isCharacterTarget = Boolean(
+      rawTargetKey && (rawTargetKey === "character" || /^character_[A-Za-z0-9_-]{1,64}$/.test(rawTargetKey)),
+    );
+    if (rawTargetKey) {
+      if (kind !== "reference") throw new DeskError(400, "invalid_asset_kind");
+      if (!isCharacterTarget && rawTargetKey !== "asset_new") {
+        const parsed = parseTargetSpecFromNodeKey(rawTargetKey);
+        if (!parsed || (parsed.targetType === "scene" && parsed.node === "video")) {
+          throw new DeskError(400, "invalid_target_key");
+        }
+      }
+      try {
+        const raster = await validateRasterImage(buffer, MAX_GATEWAY_FILE_BYTES, 40_000_000);
+        mime = raster.mimeType;
+      } catch {
+        throw new DeskError(400, isCharacterTarget ? "invalid_character_image" : "invalid_asset_image");
+      }
+    }
+
+    const fingerprintPayload = rawTargetKey
+      ? { sceneId, mime, kind, filename, sha256, targetKey: rawTargetKey, assetName, assetNodeKind: rawAssetNodeKind, assetPrompt }
+      : { sceneId, mime, kind, filename, sha256 };
+
+    const created = deskCreate(req, res, "asset.upload", fingerprintPayload, () => {
       if (sceneId && !sceneExists(ctx, sceneId)) throw new DeskError(404, "scene_not_found");
+      if (rawTargetKey) {
+        const projRow = db.prepare("SELECT orchestrator FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+          .get(ctx.projectId, ctx.ownerId) as { orchestrator?: string } | undefined;
+        if (!projRow) throw new DeskError(404, "project_not_found");
+        if (projRow.orchestrator !== "desk") throw new DeskError(409, "cinema_manager_controls_production");
+      }
       const file = saveGatewayFile({ ownerId: ctx.ownerId, uploaderKind: "api", filename, mimeType: mime, buffer });
-      const id = attachDeskAsset(ctx.projectId, file.id, sceneId, kind);
-      const row = getDeskAsset(ctx.projectId, ctx.ownerId, id);
-      if (!row) throw new Error("asset_commit_failed");
-      return { status: 201, body: deskAssetDto(row), resourceId: id };
+      try {
+        const id = attachDeskAsset(ctx.projectId, file.id, sceneId, kind);
+        const row = getDeskAsset(ctx.projectId, ctx.ownerId, id);
+        if (!row) throw new Error("asset_commit_failed");
+
+        if (!rawTargetKey) {
+          return { status: 201, body: deskAssetDto(row), resourceId: id };
+        }
+
+        if (isCharacterTarget) {
+          try {
+            const attached = attachDeskCharacterReference(ctx.projectId, ctx.ownerId, id, assetPrompt, rawTargetKey, false);
+            return {
+              status: 201,
+              body: { ...deskAssetDto(row), target_key: rawTargetKey, state_revision: attached.state_revision },
+              resourceId: id,
+            };
+          } catch (err) {
+            if (err instanceof StudioError) throw new DeskError(err.status, err.code, err.message, err.details);
+            throw err;
+          }
+        }
+
+        const assetMeta: ApproveAssetMeta = {
+          ...(assetName ? { name: assetName } : {}),
+          ...(rawAssetNodeKind ? { kind: rawAssetNodeKind as ApproveAssetMeta["kind"] } : {}),
+          ...(assetPrompt !== undefined ? { prompt: assetPrompt } : {}),
+        };
+        const ok = approveCinemaResource({
+          projectId: ctx.projectId,
+          ownerId: ctx.ownerId,
+          targetKey: rawTargetKey,
+          filePath: `gw://${row.id}/${row.filename}`,
+          allowReplace: true,
+          ...(Object.keys(assetMeta).length > 0 ? { assetMeta } : {}),
+          sourceLabel: "Desk",
+          emitEvent: false,
+        });
+        if (!ok) throw new DeskError(409, "resource_no_longer_approvable");
+        const updated = db.prepare("SELECT state_revision FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+          .get(ctx.projectId, ctx.ownerId) as { state_revision: number } | undefined;
+        return {
+          status: 201,
+          body: { ...deskAssetDto(row), target_key: rawTargetKey, state_revision: updated?.state_revision },
+          resourceId: id,
+        };
+      } catch (err) {
+        if (!file.deduplicated && file.diskPath) {
+          unlinkGatewayDiskFiles([file.diskPath]);
+        }
+        throw err;
+      }
     });
-    if (created) relayEvents.emitToolProjectUpdated(ctx.projectId);
+    if (created) {
+      const revRow = db.prepare("SELECT state_revision, updated_at FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+        .get(ctx.projectId, ctx.ownerId) as { state_revision: number; updated_at: string } | undefined;
+      relayEvents.emitToolProjectUpdated(ctx.projectId, revRow);
+    }
   });
 
   router.post("/projects/:id/groups", (req, res) => {

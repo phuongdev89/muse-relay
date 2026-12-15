@@ -238,6 +238,21 @@ export function hydrateCharactersAndEdges(
         ? sanitizeCharacterEdgeList(r.characterEdges, validIds, opts)
         : [];
 
+  if (Array.isArray(r.characters) && legacyImages.length > 0) {
+    const primaryIdx = characters.findIndex((c) => c.id === "character_0");
+    const hasRootEdge =
+      !hasCharacterEdgesField ||
+      characterEdges.some((e) => e.from === "character_0" && e.to === "root");
+    if (primaryIdx >= 0 && hasRootEdge && characters[primaryIdx]!.images.length === 0) {
+      const primary = characters[primaryIdx]!;
+      characters[primaryIdx] = {
+        ...primary,
+        prompt: primary.prompt === "" && legacyPrompt ? legacyPrompt : primary.prompt,
+        images: legacyImages,
+      };
+    }
+  }
+
   let nodePositions: Record<string, CinemaFlowNodePosition> | undefined;
   if (r.nodePositions && typeof r.nodePositions === "object" && !Array.isArray(r.nodePositions)) {
     const parsed: Record<string, CinemaFlowNodePosition> = {};
@@ -370,5 +385,111 @@ export function syncLegacyCharacterFields(
   return {
     characterPrompt: prompts.join("\n\n"),
     characterImages: images,
+  };
+}
+
+/** Merges server-added character nodes and images without reverting local unsaved deletions or edits. */
+export function mergeServerAddedCharacters(params: {
+  prevCharacters: ReadonlyArray<CinemaFlowCharacterState>;
+  sentCharacters: ReadonlyArray<CinemaFlowCharacterState>;
+  serverCharacters: ReadonlyArray<CinemaFlowCharacterState>;
+  deletedPaths: ReadonlySet<string>;
+  lastSavedCharacters: ReadonlyArray<CinemaFlowCharacterState>;
+}): {
+  characters: CinemaFlowCharacterState[];
+  charactersChanged: boolean;
+  nextSavedCharacters: CinemaFlowCharacterState[];
+  savedCharactersChanged: boolean;
+} {
+  const { prevCharacters, sentCharacters, serverCharacters, deletedPaths, lastSavedCharacters } = params;
+  const nextChars = prevCharacters.map((c) => ({ ...c }));
+  const nextSavedChars = lastSavedCharacters.map((c) => ({ ...c }));
+  let charactersChanged = false;
+  let savedCharactersChanged = false;
+
+  const sentById = new Map(sentCharacters.map((c) => [c.id, c]));
+  const localIdxById = new Map(nextChars.map((c, idx) => [c.id, idx]));
+  const savedIdxById = new Map(nextSavedChars.map((c, idx) => [c.id, idx]));
+
+  for (const srvChar of serverCharacters) {
+    const sentChar = sentById.get(srvChar.id);
+    const localIdx = localIdxById.get(srvChar.id);
+
+    if (localIdx !== undefined) {
+      const localChar = nextChars[localIdx]!;
+      const sentImgPaths = new Set((sentChar?.images ?? []).map((img) => img.file_path));
+      const addedImgs = srvChar.images.filter(
+        (img) => !sentImgPaths.has(img.file_path) && !deletedPaths.has(img.file_path),
+      );
+      const canAdoptPrompt = Boolean(
+        sentChar && srvChar.prompt !== sentChar.prompt && localChar.prompt === sentChar.prompt,
+      );
+      const canAdoptName = Boolean(
+        sentChar && srvChar.nameVi !== sentChar.nameVi && localChar.nameVi === sentChar.nameVi,
+      );
+
+      let mergedImgs = localChar.images;
+      if (addedImgs.length > 0) {
+        const seen = new Set(localChar.images.map((img) => img.file_path));
+        const nextImgs = [...localChar.images];
+        for (const img of addedImgs) {
+          if (!seen.has(img.file_path) && !deletedPaths.has(img.file_path)) {
+            seen.add(img.file_path);
+            nextImgs.push(img);
+          }
+        }
+        if (nextImgs.length !== localChar.images.length) {
+          mergedImgs = nextImgs;
+        }
+      }
+
+      if (mergedImgs !== localChar.images || canAdoptPrompt || canAdoptName) {
+        nextChars[localIdx] = {
+          ...localChar,
+          ...(canAdoptName ? { nameVi: srvChar.nameVi } : {}),
+          ...(canAdoptPrompt ? { prompt: srvChar.prompt } : {}),
+          images: mergedImgs,
+        };
+        charactersChanged = true;
+      }
+
+      const savedIdx = savedIdxById.get(srvChar.id);
+      if (savedIdx !== undefined) {
+        const savedBase = nextSavedChars[savedIdx]!;
+        const cleanSrvImgs = srvChar.images.filter((img) => !deletedPaths.has(img.file_path));
+        const mergedSaved: CinemaFlowCharacterState = {
+          ...savedBase,
+          ...(canAdoptName ? { nameVi: srvChar.nameVi } : {}),
+          ...(canAdoptPrompt ? { prompt: srvChar.prompt } : {}),
+          images: cleanSrvImgs,
+        };
+        if (JSON.stringify(savedBase) !== JSON.stringify(mergedSaved)) {
+          nextSavedChars[savedIdx] = mergedSaved;
+          savedCharactersChanged = true;
+        }
+      }
+    } else if (!sentChar) {
+      const cleanChar: CinemaFlowCharacterState = {
+        ...srvChar,
+        images: srvChar.images.filter((img) => !deletedPaths.has(img.file_path)),
+      };
+      nextChars.push(cleanChar);
+      localIdxById.set(cleanChar.id, nextChars.length - 1);
+      charactersChanged = true;
+      if (!savedIdxById.has(cleanChar.id)) {
+        nextSavedChars.push(cleanChar);
+        savedIdxById.set(cleanChar.id, nextSavedChars.length - 1);
+        savedCharactersChanged = true;
+      }
+    }
+  }
+
+  return {
+    characters: charactersChanged ? nextChars : (prevCharacters as CinemaFlowCharacterState[]),
+    charactersChanged,
+    nextSavedCharacters: savedCharactersChanged
+      ? nextSavedChars
+      : (lastSavedCharacters as CinemaFlowCharacterState[]),
+    savedCharactersChanged,
   };
 }

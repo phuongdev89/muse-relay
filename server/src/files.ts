@@ -75,6 +75,7 @@ export interface SavedGatewayFile {
   messageId?: string | null;
   claimId?: string | null;
   deduplicated?: boolean;
+  diskPath?: string;
 }
 
 export function getFilesRootDir(): string {
@@ -462,6 +463,7 @@ export function saveGatewayFile(opts: {
         messageId: messageId ?? existing.message_id ?? null,
         claimId: claimId ?? existing.claim_id ?? null,
         deduplicated: true,
+        diskPath: existing.disk_path,
       };
     }
 
@@ -521,6 +523,7 @@ export function saveGatewayFile(opts: {
       messageId,
       claimId,
       deduplicated: false,
+      diskPath: relPath,
     };
   });
 

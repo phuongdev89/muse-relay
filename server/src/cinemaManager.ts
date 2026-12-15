@@ -2156,6 +2156,7 @@ export function applyTargetWinner(
   winner: NodeCandidate,
   candidates: NodeCandidate[],
   isIngredients = false,
+  replaceSelectedImages = false,
 ): boolean {
   const mediaRefs = candidates.map(toMediaRef);
   if (target.targetType === "asset") {
@@ -2190,7 +2191,7 @@ export function applyTargetWinner(
     scene[target.node] = {
       ...(scene[target.node] ?? {}),
       selected: winnerRef,
-      ...(isIngredients && target.node === "startFrame" && existingImgs.length === 0
+      ...(isIngredients && target.node === "startFrame" && (replaceSelectedImages || existingImgs.length === 0)
         ? { selectedImages: [winnerRef] }
         : {}),
       candidates: mediaRefs,
@@ -5365,18 +5366,33 @@ export async function startCinemaManager(
   return { ok: true, manager: cinemaManagerInfo(projectId) };
 }
 
-function parseTargetSpecFromNodeKey(
+type DeskNodeJobStopper = (projectId: string, ownerId: string, sceneId: string, nodeType: string) => void;
+// Declared with `var` (and no initializer) because tools.ts and cinemaManager.ts share an ESM cycle
+// and tools.ts calls registerDeskNodeJobStopper at module evaluation time.
+var deskNodeJobStopper: DeskNodeJobStopper | undefined;
+
+export function registerDeskNodeJobStopper(handler: DeskNodeJobStopper): void {
+  deskNodeJobStopper = handler;
+}
+
+export function parseTargetSpecFromNodeKey(
   key: string,
 ): { targetType: "asset"; assetIndex: number } | { targetType: "scene"; scene: number; node: SceneNodeType } | null {
-  if (key.startsWith("asset_")) {
-    const idx = Number.parseInt(key.slice("asset_".length), 10);
-    return Number.isFinite(idx) && idx >= 0 ? { targetType: "asset", assetIndex: idx } : null;
+  const assetMatch = /^asset_(0|[1-9]\d*)$/.exec(key);
+  if (assetMatch) {
+    return { targetType: "asset", assetIndex: Number.parseInt(assetMatch[1]!, 10) };
   }
   const m = /^(\d+):(startFrame|endFrame|video)$/.exec(key);
   if (!m) return null;
   const scene = Number.parseInt(m[1]!, 10);
   const node = m[2] as SceneNodeType;
   return Number.isFinite(scene) && scene >= 0 ? { targetType: "scene", scene, node } : null;
+}
+
+export interface ApproveAssetMeta {
+  name?: string;
+  kind?: "product" | "prop" | "setting" | "other";
+  prompt?: string;
 }
 
 export function approveCinemaResource(opts: {
@@ -5386,18 +5402,31 @@ export function approveCinemaResource(opts: {
   targetKey?: string;
   filePath?: string;
   manualUpload?: boolean;
+  allowReplace?: boolean;
+  assetMeta?: ApproveAssetMeta;
+  sourceLabel?: string;
+  emitEvent?: boolean;
 }): boolean {
   const cancelled: string[] = [];
   const approval = db.transaction(() => {
-    const manager = cinemaManagerInfo(opts.projectId);
-    if (!manager?.enabled || manager.owner_id !== opts.ownerId) return null;
     const project = db.prepare(
-      "SELECT name, tool_id, state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?",
-    ).get(opts.projectId, opts.ownerId) as { name: string; tool_id?: string; state_json: string } | undefined;
+      "SELECT name, tool_id, orchestrator, state_json, state_revision FROM relay_tool_projects WHERE id = ? AND owner_id = ?",
+    ).get(opts.projectId, opts.ownerId) as {
+      name: string;
+      tool_id?: string;
+      orchestrator?: string;
+      state_json: string;
+      state_revision: number;
+    } | undefined;
     if (!project) return null;
+    const manager = cinemaManagerInfo(opts.projectId);
+    const isDesk = project.orchestrator === "desk";
+    const managerEnabled = Boolean(manager?.enabled && manager.owner_id === opts.ownerId);
+    if (!managerEnabled && !isDesk) return null;
 
     let paths = opts.filePath ? [opts.filePath] : [];
     if (opts.messageId) {
+      if (!manager?.conversation_id) return null;
       const quote = db.prepare(
         `SELECT file_paths FROM relay_openai_messages
          WHERE id = ? AND conversation_id = ? AND owner_id = ?
@@ -5407,18 +5436,23 @@ export function approveCinemaResource(opts: {
       paths = JSON.parse(quote.file_paths) as string[];
     }
     const state = JSON.parse(project.state_json) as Obj;
-    const progress = parseProgress(manager.progress_json);
+    const progress = parseProgress(manager?.progress_json);
+    const allowDirect = Boolean(opts.manualUpload || opts.allowReplace);
+    const effectiveTargetKey =
+      opts.targetKey === "asset_new" && allowDirect
+        ? `asset_${Array.isArray(state.assets) ? state.assets.length : 0}`
+        : opts.targetKey;
     const matches = Object.entries(progress.nodes).flatMap(([key, node]) =>
-      opts.targetKey && opts.targetKey !== key ? [] :
+      effectiveTargetKey && effectiveTargetKey !== key ? [] :
         (node.candidates ?? []).filter(candidate => paths.includes(candidate.filePath)).map(candidate => ({ key, candidate })),
     );
-    let match = opts.targetKey
+    let match = effectiveTargetKey
       ? matches[0]
       : matches.length === 1
         ? matches[0]
         : undefined;
-    if (!match && !opts.manualUpload && opts.targetKey && paths.length > 0) {
-      const targetSpec = parseTargetSpecFromNodeKey(opts.targetKey);
+    if (!match && !opts.manualUpload && effectiveTargetKey && paths.length > 0) {
+      const targetSpec = parseTargetSpecFromNodeKey(effectiveTargetKey);
       const stateCands: unknown[] = !targetSpec
         ? []
         : targetSpec.targetType === "asset"
@@ -5441,7 +5475,7 @@ export function approveCinemaResource(opts: {
       );
       if (ref) {
         match = {
-          key: opts.targetKey,
+          key: effectiveTargetKey,
           candidate: {
             id: typeof ref.id === "string" && ref.id.trim() ? ref.id : randomUUID(),
             filePath: String(ref.file_path),
@@ -5455,105 +5489,197 @@ export function approveCinemaResource(opts: {
         };
       }
     }
-    const key = opts.manualUpload ? opts.targetKey : match?.key;
+    const key = opts.manualUpload
+      ? effectiveTargetKey
+      : match?.key ?? (opts.allowReplace && !opts.messageId ? effectiveTargetKey : undefined);
     if (!key) return null;
     const target = parseTargetSpecFromNodeKey(key);
     if (!target) return null;
-    const approveIsIngredients = isIngredientsTool(project);
+    const approveIsIngredients = isIngredientsTool(project, state);
     const selected = target.targetType === "asset"
       ? isAssetSelected(state.assets?.[target.assetIndex])
       : isNodeSelected(state.scenes?.[target.scene], target.node, approveIsIngredients);
+    const canReplace = allowDirect && (target.targetType === "asset" || target.node !== "video");
 
     let winner: NodeCandidate;
     const existing = progress.nodes[key]?.candidates ?? [];
-    if (opts.manualUpload) {
+    const stateNodeCandidatesRaw: unknown[] =
+      target.targetType === "asset"
+        ? (Array.isArray(state.assets?.[target.assetIndex]?.candidates) ? state.assets[target.assetIndex].candidates : [])
+        : target.node === "video"
+          ? (Array.isArray(state.scenes?.[target.scene]?.video?.candidates) ? state.scenes[target.scene].video.candidates : [])
+          : (Array.isArray(state.scenes?.[target.scene]?.[target.node]?.candidates) ? state.scenes[target.scene][target.node].candidates : []);
+    const baseCandidates: NodeCandidate[] = existing.length > 0
+      ? existing
+      : stateNodeCandidatesRaw
+          .filter((c): c is Obj => Boolean(c && typeof c === "object" && typeof (c as Obj).file_path === "string"))
+          .map((c) => ({
+            id: typeof c.id === "string" && c.id.trim() ? c.id : randomUUID(),
+            filePath: String(c.file_path),
+            recipient: typeof c.muse_recipient === "string" ? c.muse_recipient : "",
+            museName: typeof c.muse_name === "string" && c.muse_name.trim() ? c.muse_name : "Upload",
+            createdAt: typeof c.created_at === "string" ? c.created_at : new Date().toISOString(),
+            approved: false,
+            score: 100,
+            reason: "",
+          }));
+
+    const isDirectFile = Boolean(opts.manualUpload || (!match && opts.allowReplace && !opts.messageId));
+    if (isDirectFile) {
       if ((target.targetType === "scene" && target.node === "video") || !opts.filePath) return null;
       if (!getGatewayFileForOwner(opts.filePath, opts.ownerId)) return null;
+      const isOwnerUpload = Boolean(opts.manualUpload);
       winner = {
         id: randomUUID(),
         filePath: opts.filePath,
         recipient: "",
-        museName: "Upload",
+        museName: opts.sourceLabel ?? (isOwnerUpload ? "Upload" : "Desk"),
         createdAt: new Date().toISOString(),
         approved: true,
         score: 100,
-        reason: "Owner upload",
+        reason: isOwnerUpload ? "Owner upload" : "Desk upload",
       };
     } else {
-      if (!match || selected) return null;
+      if (!match || (selected && !canReplace)) return null;
       winner = { ...match.candidate, approved: true };
     }
-    const candidates = opts.manualUpload
-      ? [...existing.filter(item => item.filePath !== winner.filePath), winner]
-      : existing.some(item => item.id === winner.id || item.filePath === winner.filePath)
-        ? existing.map(item => (item.id === winner.id || item.filePath === winner.filePath ? winner : item))
-        : [...existing, winner];
-    if (!applyTargetWinner(state, target, winner, candidates, approveIsIngredients)) return null;
-    if (opts.manualUpload && target.targetType === "scene") {
+
+    if (target.targetType === "asset" && allowDirect) {
+      if (!Array.isArray(state.assets)) state.assets = [];
+      if (target.assetIndex > state.assets.length) return null;
+      const validKinds = new Set(["product", "prop", "setting", "other"]);
+      const rawKind = typeof opts.assetMeta?.kind === "string" ? opts.assetMeta.kind.trim().toLowerCase() : "";
+      const metaKind = validKinds.has(rawKind) ? rawKind : undefined;
+      const metaName = typeof opts.assetMeta?.name === "string" && opts.assetMeta.name.trim()
+        ? opts.assetMeta.name.trim().slice(0, 120)
+        : undefined;
+      const metaPrompt = typeof opts.assetMeta?.prompt === "string"
+        ? opts.assetMeta.prompt.trim().slice(0, 4000)
+        : undefined;
+      if (target.assetIndex === state.assets.length) {
+        state.assets.push({
+          id: `asset_${target.assetIndex}`,
+          nameVi: metaName ?? `Tài sản ${target.assetIndex + 1}`,
+          kind: metaKind ?? "other",
+          prompt: metaPrompt ?? "",
+          candidates: [],
+          selected: null,
+        });
+      } else if (state.assets[target.assetIndex] && typeof state.assets[target.assetIndex] === "object") {
+        const existingAsset = state.assets[target.assetIndex] as Obj;
+        if (metaName) existingAsset.nameVi = metaName;
+        if (metaKind) existingAsset.kind = metaKind;
+        if (metaPrompt !== undefined && metaPrompt.length > 0) existingAsset.prompt = metaPrompt;
+      }
+    }
+
+    const candidates = isDirectFile
+      ? [...baseCandidates.filter(item => item.filePath !== winner.filePath), winner]
+      : baseCandidates.some(item => item.id === winner.id || item.filePath === winner.filePath)
+        ? baseCandidates.map(item => (item.id === winner.id || item.filePath === winner.filePath ? winner : item))
+        : [...baseCandidates, winner];
+    if (!applyTargetWinner(state, target, winner, candidates, approveIsIngredients, allowDirect)) return null;
+    if (isDirectFile && target.targetType === "scene") {
       state.scenes[target.scene][target.node].isExactVisualReuse = false;
     }
     const nextState = JSON.stringify(state);
     const now = new Date().toISOString();
-    const recipients = new Set<string>();
-    for (const job of Object.values(progress.jobs)) {
-      if (jobNodeKey(job) !== key) continue;
-      delete progress.jobs[job.id];
-      cancelled.push(job.id);
-      if (job.imageModel) {
-        db.prepare(
-          "UPDATE relay_image_jobs SET status = 'cancelled', stage = 'cancelled', updated_at = ? WHERE id = ? AND owner_id = ? AND status IN ('queued','running','persisting')",
-        ).run(now, job.id, opts.ownerId);
-      } else {
-        db.prepare(
-          "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status = 'pending'",
-        ).run(now, job.id, opts.ownerId);
-        if (
-          job.recipient &&
+    const stopsQueuedRef = { count: 0, total: 0 };
+    if (managerEnabled && manager) {
+      const recipients = new Set<string>();
+      for (const job of Object.values(progress.jobs)) {
+        if (jobNodeKey(job) !== key) continue;
+        delete progress.jobs[job.id];
+        cancelled.push(job.id);
+        if (job.imageModel) {
           db.prepare(
-            "SELECT 1 FROM relay_messages WHERE id = ? AND owner_id = ? AND status = 'processing'",
-          ).get(job.id, opts.ownerId)
-        ) {
-          recipients.add(job.recipient.toLowerCase());
+            "UPDATE relay_image_jobs SET status = 'cancelled', stage = 'cancelled', updated_at = ? WHERE id = ? AND owner_id = ? AND status IN ('queued','running','persisting')",
+          ).run(now, job.id, opts.ownerId);
+        } else {
+          db.prepare(
+            "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status = 'pending'",
+          ).run(now, job.id, opts.ownerId);
+          if (
+            job.recipient &&
+            db.prepare(
+              "SELECT 1 FROM relay_messages WHERE id = ? AND owner_id = ? AND status = 'processing'",
+            ).get(job.id, opts.ownerId)
+          ) {
+            recipients.add(job.recipient.toLowerCase());
+          }
         }
       }
-    }
-    for (const job of Object.values(progress.pendingQa)) {
-      if (jobNodeKey(job) === key) {
-        delete progress.pendingQa[job.id];
-        cancelled.push(job.id);
+      for (const job of Object.values(progress.pendingQa)) {
+        if (jobNodeKey(job) === key) {
+          delete progress.pendingQa[job.id];
+          cancelled.push(job.id);
+        }
       }
+
+      for (const recipient of recipients) {
+        const stop = insertMuseJobSync({
+          ownerId: opts.ownerId,
+          recipient,
+          action: "command",
+          params: { command: "stop", prompt: "/stop", thread_id: manager.conversation_id },
+        });
+        if (stop) stopsQueuedRef.count++;
+      }
+      stopsQueuedRef.total = recipients.size;
+
+      progress.nodes[key] = { attempts: 0 };
+      db.prepare(
+        "UPDATE relay_cinema_managers SET progress_json = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?",
+      ).run(JSON.stringify(progress), now, opts.projectId, opts.ownerId);
+      const label = target.targetType === "asset"
+        ? `Tài sản ${target.assetIndex + 1}`
+        : `${formatSceneLabel(target.scene)} (${target.node})`;
+      log(manager, `Owner đã duyệt thủ công ${label} (${winner.museName}). Đã xếp ${stopsQueuedRef.count}/${stopsQueuedRef.total} lệnh /stop.`, [winner.filePath]);
     }
 
-    let stopsQueued = 0;
-    for (const recipient of recipients) {
-      const stop = insertMuseJobSync({
-        ownerId: opts.ownerId,
-        recipient,
-        action: "command",
-        params: { command: "stop", prompt: "/stop", thread_id: manager.conversation_id },
-      });
-      if (stop) stopsQueued++;
+    const nextRevision = (typeof project.state_revision === "number" ? project.state_revision : 0) + 1;
+    db.prepare(
+      "UPDATE relay_tool_projects SET state_json = ?, state_revision = ?, updated_at = ? WHERE id = ? AND owner_id = ?",
+    ).run(nextState, nextRevision, now, opts.projectId, opts.ownerId);
+    if (isDesk) {
+      db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
+        .run(nextRevision, opts.projectId, opts.ownerId);
     }
 
-    progress.nodes[key] = { attempts: 0 };
-    db.prepare(
-      "UPDATE relay_tool_projects SET state_json = ?, state_revision = state_revision + 1, updated_at = ? WHERE id = ? AND owner_id = ?",
-    ).run(nextState, now, opts.projectId, opts.ownerId);
-    db.prepare(
-      "UPDATE relay_cinema_managers SET progress_json = ?, updated_at = ? WHERE project_id = ? AND owner_id = ?",
-    ).run(JSON.stringify(progress), now, opts.projectId, opts.ownerId);
-    const label = target.targetType === "asset"
-      ? `Tài sản ${target.assetIndex + 1}`
-      : `${formatSceneLabel(target.scene)} (${target.node})`;
-    log(manager, `Owner đã duyệt thủ công ${label} (${winner.museName}). Đã xếp ${stopsQueued}/${recipients.size} lệnh /stop.`, [winner.filePath]);
-    return { project, nextState };
+    const deskSceneId = isDesk && target.targetType === "scene" && typeof state.scenes?.[target.scene]?.plan?.id === "string"
+      ? String(state.scenes[target.scene].plan.id).trim()
+      : "";
+    const deskNodeType = target.targetType === "scene"
+      ? (target.node === "startFrame" ? "start" : target.node === "endFrame" ? "end" : "video")
+      : "";
+
+    return {
+      project,
+      nextState,
+      nextRevision,
+      now,
+      managerEnabled,
+      orchestrator: project.orchestrator ?? "cinema_manager",
+      deskSceneId,
+      deskNodeType,
+    };
   }).immediate();
 
   if (!approval) return false;
   for (const id of cancelled) cancelJobWaiter(id);
+  if (approval.deskSceneId && approval.deskNodeType) {
+    deskNodeJobStopper?.(opts.projectId, opts.ownerId, approval.deskSceneId, approval.deskNodeType);
+  }
   safeRecordOfficeApprovals(opts.ownerId, opts.projectId, approval.project.name, approval.project.state_json, approval.nextState);
-  relayEvents.emitToolProjectUpdated(opts.projectId);
-  scheduleCinemaManager(opts.projectId);
+  if (opts.emitEvent !== false) {
+    relayEvents.emitToolProjectUpdated(opts.projectId, {
+      state_revision: approval.nextRevision,
+      updated_at: approval.now,
+    });
+  }
+  if (approval.managerEnabled && approval.orchestrator === "cinema_manager") {
+    scheduleCinemaManager(opts.projectId);
+  }
   return true;
 }
 
