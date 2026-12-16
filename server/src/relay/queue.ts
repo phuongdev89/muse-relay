@@ -1039,6 +1039,7 @@ export function submitRelayMessageSync(
   ownerId: string,
   body: unknown,
   deferQueuedEvent?: (recipient: string, id: string) => void,
+  recordGroupOnly = false,
 ): { status: number; body: Record<string, unknown> } {
   if (isSubmitFrozen()) {
     return { status: 503, body: { error: "submit_frozen" } };
@@ -1384,7 +1385,7 @@ export function submitRelayMessageSync(
       }
 
       const members = fullRoster.filter((m) => m.kind !== "openai");
-      if (fullRoster.length < 1) {
+      if (fullRoster.length < 1 && !recordGroupOnly) {
         return { status: 400, body: { error: "group_has_no_members" } };
       }
 
@@ -1505,7 +1506,7 @@ export function submitRelayMessageSync(
         };
       }
 
-      const targets = parseMentionTargets(rawUtterance, members, null);
+      const targets = recordGroupOnly ? [] : parseMentionTargets(rawUtterance, members, null);
 
       const replyTo = validated.params["reply_to"] as ReplyToMeta | undefined;
       const formattedUtterance = prependReplyQuote(rawUtterance, replyTo);

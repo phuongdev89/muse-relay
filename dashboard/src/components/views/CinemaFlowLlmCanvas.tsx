@@ -1,4 +1,5 @@
 import { CanvasCandidateGrid } from "../studio/CanvasCandidateGrid";
+import { DeskProductionControls, type DeskCanvasProductionControls } from "../studio/DeskProductionControls";
 import {
   type CanvasPreviewMedia,
   appendCandidateToNode,
@@ -1952,6 +1953,7 @@ export function CinemaFlowLlmCanvas(props: {
   onBack: () => void;
   onEditAgents: () => void;
   onProjectUpdated: (updated: ToolProject) => void;
+  deskControls?: DeskCanvasProductionControls;
 }) {
   const { project, muses, openaiAgents, inspectorOpen, onToggleInspector, onBack, onEditAgents } =
     props;
@@ -1965,7 +1967,8 @@ export function CinemaFlowLlmCanvas(props: {
     setControllerRecipient(manager?.controller_recipient ?? "");
   }, [project.id, manager?.controller_recipient]);
   const [managerBusy, setManagerBusy] = useState(false);
-  const managerRunning = manager?.status === "running";
+  const deskRunning = props.deskControls?.status === "active";
+  const managerRunning = deskRunning || manager?.status === "running";
   const managerRunningRef = useRef(managerRunning);
   managerRunningRef.current = managerRunning;
   useEffect(() => {
@@ -3539,7 +3542,7 @@ export function CinemaFlowLlmCanvas(props: {
           if (!result.project) continue;
           const fresh = result.project;
           const wasRunning = managerRunningRef.current;
-          const nowRunning = fresh.manager?.status === "running";
+          const nowRunning = fresh.desk_production?.status === "active" || fresh.manager?.status === "running";
           const isStaleRevision =
             typeof fresh.state_revision === "number" &&
             typeof stateRevisionRef.current === "number" &&
@@ -4564,7 +4567,7 @@ export function CinemaFlowLlmCanvas(props: {
       setPendingConnectFrom(null);
     }
     const dragHandle = target.closest("[data-drag-node]") as HTMLElement | null;
-    if (dragHandle) {
+    if (dragHandle && !deskRunning) {
       const nodeKey = dragHandle.getAttribute("data-drag-node");
       if (nodeKey) {
         const cur = getNodePos(nodeKey);
@@ -4602,7 +4605,7 @@ export function CinemaFlowLlmCanvas(props: {
     const t0 = e.touches[0]!;
     const target = e.target as HTMLElement;
     const dragHandle = target.closest("[data-drag-node]") as HTMLElement | null;
-    if (dragHandle) {
+    if (dragHandle && !deskRunning) {
       const nodeKey = dragHandle.getAttribute("data-drag-node");
       if (nodeKey) {
         const cur = getNodePos(nodeKey);
@@ -5039,6 +5042,7 @@ export function CinemaFlowLlmCanvas(props: {
   );
 
   async function approveNodeResource(targetKey: string, file: File | string) {
+    if (deskRunning) return;
     const targetProject = project.id;
     const assetMatch = /^asset_(\d+)$/.exec(targetKey);
     const sceneMatch = /^(\d+):(startFrame|endFrame|video)$/.exec(targetKey);
@@ -5343,6 +5347,7 @@ export function CinemaFlowLlmCanvas(props: {
   }
 
   function renderNodeUpload(targetKey: string) {
+    if (deskRunning) return null;
     return (
       <CanvasImageUploadButton
         busy={approvingNode === targetKey}
@@ -5362,6 +5367,7 @@ export function CinemaFlowLlmCanvas(props: {
     : null;
   const canApproveCandidate =
     Boolean(candidateModal) &&
+    !deskRunning &&
     candidateTarget !== null &&
     approvingNode === null &&
     !deletingCandidate &&
@@ -5660,7 +5666,7 @@ export function CinemaFlowLlmCanvas(props: {
 
   const handleConnectAssetToTarget = useCallback(
     (targetKey: string) => {
-      if (!pendingConnectFrom) return;
+      if (deskRunning || !pendingConnectFrom) return;
       if (isCharacterNodeKey(pendingConnectFrom)) {
         tryAddCharacterEdge(pendingConnectFrom, targetKey, pendingConnectOutSide);
         setPendingConnectFrom(null);
@@ -5714,7 +5720,7 @@ export function CinemaFlowLlmCanvas(props: {
       }
       setPendingConnectFrom(null);
     },
-    [pendingConnectFrom, pendingConnectOutSide, tryAddCharacterEdge],
+    [deskRunning, pendingConnectFrom, pendingConnectOutSide, tryAddCharacterEdge],
   );
 
   return (
@@ -5755,15 +5761,16 @@ export function CinemaFlowLlmCanvas(props: {
         onToggleInspector={onToggleInspector}
         onAddCharacter={managerRunning ? undefined : handleAddCharacter}
         onAddAsset={managerRunning ? undefined : handleAddAsset}
-        onAddTimeline={timelinePreviewNode ? undefined : handleAddTimelinePreviewNode}
-        onAddRelease={releaseNode ? undefined : handleAddReleaseNode}
-        doneAction={<ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} confirmChange />}
+        onAddTimeline={deskRunning || timelinePreviewNode ? undefined : handleAddTimelinePreviewNode}
+        onAddRelease={deskRunning || releaseNode ? undefined : handleAddReleaseNode}
+        doneAction={deskRunning ? null : <ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} confirmChange />}
         agentName={isDesk
           ? formatDeskOperator(project)
           : manager?.active_controller_slot === 2 && secondaryControllerLabel
             ? secondaryControllerLabel
             : selectedController?.name ?? (assignedOpenai ? `${assignedOpenai.name} (${assignedOpenai.model})` : t("studio.missingAgent"))}
         isDesk={isDesk}
+        deskProductionStatus={props.deskControls?.status}
         deskQualityTier={deskQualityTier}
         imageWorkers={imageMuses.length}
         videoWorkers={videoMuses.length}
@@ -5804,7 +5811,7 @@ export function CinemaFlowLlmCanvas(props: {
           zoom={transform.zoom}
           onZoom={handleZoom}
           onFit={fitView}
-          onAutoArrange={handleAutoArrange}
+          onAutoArrange={deskRunning ? undefined : handleAutoArrange}
           stats={(scenes.length > 0 || assets.length > 0) && (
             <div className="cf-stats-pill">
               {assets.length > 0 && (
@@ -6080,7 +6087,7 @@ export function CinemaFlowLlmCanvas(props: {
               </button>
             ))}
 
-          {editableVideoEdgeGeoms
+          {!deskRunning && editableVideoEdgeGeoms
             .filter(({ edge }) => isReleaseNodeKey(edge.to) || isTimelineNodeKey(edge.to))
             .map(({ edge, midX, midY }) => (
               <button
@@ -6116,12 +6123,12 @@ export function CinemaFlowLlmCanvas(props: {
               isDownloadingZip={isDownloadingReleaseZip}
               isRefreshing={isRefreshingDeliveryNodes}
               refreshError={deliveryRefreshError}
-              onInputPortClick={() => handleConnectAssetToTarget(RELEASE_NODE_KEY)}
-              onConnectAllVideos={handleConnectAllVideosToRelease}
+              onInputPortClick={deskRunning ? undefined : () => handleConnectAssetToTarget(RELEASE_NODE_KEY)}
+              onConnectAllVideos={deskRunning ? undefined : handleConnectAllVideosToRelease}
               onDownloadZip={() => void handleDownloadReleaseZip()}
               onTransferToCalendar={() => setShowCalendarModal(true)}
               onRefresh={() => void handleRefreshDeliveryNodes()}
-              onDelete={handleDeleteReleaseNode}
+              onDelete={deskRunning ? undefined : handleDeleteReleaseNode}
             />
           )}
 
@@ -6141,10 +6148,10 @@ export function CinemaFlowLlmCanvas(props: {
               isRefreshing={isRefreshingDeliveryNodes}
               refreshError={deliveryRefreshError}
               refreshSignal={timelineRefreshSignal}
-              onInputPortClick={() => handleConnectAssetToTarget(TIMELINE_NODE_KEY)}
-              onConnectAllVideos={handleConnectAllVideosToTimeline}
+              onInputPortClick={deskRunning ? undefined : () => handleConnectAssetToTarget(TIMELINE_NODE_KEY)}
+              onConnectAllVideos={deskRunning ? undefined : handleConnectAllVideosToTimeline}
               onRefresh={() => void handleRefreshDeliveryNodes()}
-              onDelete={handleDeleteTimelinePreviewNode}
+              onDelete={deskRunning ? undefined : handleDeleteTimelinePreviewNode}
             />
           )}
 
@@ -6506,8 +6513,7 @@ export function CinemaFlowLlmCanvas(props: {
 
               {isDesk ? (
                 <div className="cf-field">
-                  <strong>{t("studio.deskOperatorLabel")}</strong>
-                  <span>{formatDeskOperator(project)}</span>
+                  {props.deskControls && <DeskProductionControls project={project} {...props.deskControls} />}
                   {(deskQualityTier || deskQaMode) && (
                     <div className="cf-desk-tier-row">
                       {deskQualityTier && (
@@ -6714,6 +6720,7 @@ export function CinemaFlowLlmCanvas(props: {
                 <button
                   type="button"
                   className={`cf-port cf-port-out cf-port-asset${pendingConnectFrom === nodeKey ? " active" : ""}`}
+                  disabled={deskRunning}
                   style={{ top: ASSET_OUT_Y_OFFSET }}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -6936,6 +6943,7 @@ export function CinemaFlowLlmCanvas(props: {
 
             const renderPassivePorts = (portKind: "frame" | "video", targetKey?: string) => {
               const canConnectDeliveryOut =
+                !deskRunning &&
                 portKind === "video" &&
                 (Boolean(releaseNode) || Boolean(timelinePreviewNode)) &&
                 Boolean(targetKey && isVideoNodeKey(targetKey));

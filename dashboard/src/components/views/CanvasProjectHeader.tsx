@@ -1,6 +1,8 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { deskProductionStatusLabels } from "../../lib/deskProduction";
 import { useLang } from "../../lib/i18n";
 import { findStudioTool } from "../../lib/studioTools";
+import type { DeskProductionStatus } from "../../types";
 import { BotIcon, ChevronLeftIcon, EditIcon, FileTextIcon, ImageIcon, LockIcon, PanelRightIcon, PlusIcon, VideoIcon } from "../common/Icons";
 
 function HeaderDropdown({ label, trigger, children }: {
@@ -67,6 +69,7 @@ interface CanvasProjectHeaderProps {
   doneAction: ReactNode;
   agentName: string;
   isDesk: boolean;
+  deskProductionStatus?: DeskProductionStatus;
   deskQualityTier?: "fast" | "balanced" | "strict" | null;
   imageWorkers: number;
   videoWorkers: number;
@@ -79,7 +82,7 @@ interface CanvasProjectHeaderProps {
 export function CanvasProjectHeader({
   projectName, toolId, saveStatus, inspectorOpen, onBack, onToggleInspector,
   onAddCharacter, onAddAsset, onAddTimeline, onAddRelease, doneAction,
-  agentName, isDesk, deskQualityTier, imageWorkers, videoWorkers, onEditAgents, onShowRules, onShowGuide, notice,
+  agentName, isDesk, deskProductionStatus, deskQualityTier, imageWorkers, videoWorkers, onEditAgents, onShowRules, onShowGuide, notice,
 }: CanvasProjectHeaderProps) {
   const { lang, t } = useLang();
   const vi = lang === "vi";
@@ -91,6 +94,7 @@ export function CanvasProjectHeader({
   }[saveStatus];
   const addLabel = vi ? "Thêm node" : "Add node";
   const { name: toolName, shortBadge } = findStudioTool(toolId);
+  const deskRunning = deskProductionStatus === "active";
 
   return (
     <header className="cf-topbar">
@@ -109,11 +113,12 @@ export function CanvasProjectHeader({
 
       <div className="cf-header-agents">
         <span className={`cf-agent-pill cf-header-controller${isDesk ? "" : " openai"}`}
-          title={isDesk ? `${agentName} · ${t("cf.deskLockedBadge")}` : agentName}>
-          {isDesk ? <LockIcon size={12} /> : <BotIcon size={12} />}
+          title={deskProductionStatus ? `${agentName} · ${t(deskProductionStatusLabels[deskProductionStatus])}` : agentName}>
+          {deskRunning ? <LockIcon size={12} /> : <BotIcon size={12} />}
           <span>{agentName}</span>
         </span>
         <button type="button" className="btn-ghost btn-sm cf-header-icon" onClick={onEditAgents}
+          disabled={deskRunning}
           title={t("cf.editAgents")} aria-label={t("cf.editAgents")}>
           <EditIcon size={14} />
         </button>
@@ -134,16 +139,18 @@ export function CanvasProjectHeader({
       </div>
 
       <div className="cf-topbar-right">
-        <HeaderDropdown label={addLabel} trigger={<><PlusIcon size={14} /><span>{addLabel}</span></>}>
-          {onAddCharacter && (
-            <button type="button" className="btn-ghost btn-sm" onClick={onAddCharacter} title={t("cf.addCharacterTitle")}>
-              {vi ? "Nhân vật" : "Character"}
-            </button>
-          )}
-          {onAddAsset && <button type="button" className="btn-ghost btn-sm" onClick={onAddAsset}>{vi ? "Tài sản" : "Asset"}</button>}
-          <button type="button" className="btn-ghost btn-sm" disabled={!onAddTimeline} onClick={onAddTimeline}>Timeline</button>
-          <button type="button" className="btn-ghost btn-sm" disabled={!onAddRelease} onClick={onAddRelease}>Release</button>
-        </HeaderDropdown>
+        {!deskRunning && (
+          <HeaderDropdown label={addLabel} trigger={<><PlusIcon size={14} /><span>{addLabel}</span></>}>
+            {onAddCharacter && (
+              <button type="button" className="btn-ghost btn-sm" onClick={onAddCharacter} title={t("cf.addCharacterTitle")}>
+                {vi ? "Nhân vật" : "Character"}
+              </button>
+            )}
+            {onAddAsset && <button type="button" className="btn-ghost btn-sm" onClick={onAddAsset}>{vi ? "Tài sản" : "Asset"}</button>}
+            <button type="button" className="btn-ghost btn-sm" disabled={!onAddTimeline} onClick={onAddTimeline}>Timeline</button>
+            <button type="button" className="btn-ghost btn-sm" disabled={!onAddRelease} onClick={onAddRelease}>Release</button>
+          </HeaderDropdown>
+        )}
         {doneAction}
         <button type="button" className="btn-ghost btn-sm cf-header-icon cf-header-rules" onClick={onShowRules}
           title={t("cf.knowledgeBtn")} aria-label={t("cf.knowledgeBtn")}>

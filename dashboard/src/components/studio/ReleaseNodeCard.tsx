@@ -69,12 +69,12 @@ export function ReleaseNodeCard(props: {
   isDownloadingZip: boolean;
   isRefreshing?: boolean;
   refreshError?: string | null;
-  onInputPortClick: (e: ReactMouseEvent<HTMLButtonElement>) => void;
-  onConnectAllVideos: () => void;
+  onInputPortClick?: (e: ReactMouseEvent<HTMLButtonElement>) => void;
+  onConnectAllVideos?: () => void;
   onDownloadZip: () => void;
   onTransferToCalendar: () => void;
   onRefresh?: () => void | Promise<void>;
-  onDelete: () => void;
+  onDelete?: () => void;
 }) {
   const {
     position,
@@ -113,10 +113,11 @@ export function ReleaseNodeCard(props: {
         type="button"
         className={`cf-port cf-port-in-top cf-port-release${isPortCompatible ? " compatible" : ""}${isPortHovered ? " hovered" : ""}`}
         data-port-in={RELEASE_NODE_KEY}
+        disabled={!onInputPortClick}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.stopPropagation();
-          onInputPortClick(e);
+          onInputPortClick?.(e);
         }}
         title="Nhận kết nối từ cổng dưới các node Video"
         aria-label="Cổng vào node Release"
@@ -147,19 +148,21 @@ export function ReleaseNodeCard(props: {
               <RefreshIcon size={12} className={isRefreshing ? "cf-spin" : undefined} />
             </button>
           )}
-          <button
-            type="button"
-            className="btn-ghost btn-xs cf-release-del-btn nodrag"
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              onDelete();
-            }}
-            title="Xóa node Release"
-            aria-label="Xóa node Release"
-          >
-            <TrashIcon size={12} />
-          </button>
+          {onDelete && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs cf-release-del-btn nodrag"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete();
+              }}
+              title="Xóa node Release"
+              aria-label="Xóa node Release"
+            >
+              <TrashIcon size={12} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -199,7 +202,7 @@ export function ReleaseNodeCard(props: {
           </div>
         )}
 
-        {unconnectedCount > 0 && (
+        {onConnectAllVideos && unconnectedCount > 0 && (
           <button
             type="button"
             className="btn-ghost btn-xs cf-full-btn"

@@ -946,6 +946,10 @@
   margin-top: 0.25rem;
 }
 
+.cf-desk-production .cf-field-row {
+  flex-wrap: wrap;
+}
+
 .cf-agent-pill.desk-tier {
   border-color: rgba(56, 189, 248, 0.35);
   color: #38bdf8;

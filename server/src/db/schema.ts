@@ -1,3 +1,4 @@
+import { migrateDeskProduction } from "./deskProduction.js";
 import { backfillDeskVideoRetries } from "./deskVideoRetry.js";
 import type Database from "better-sqlite3";
 
@@ -630,6 +631,7 @@ export function initSchema(db: Database.Database): void {
   `);
   db.exec("CREATE INDEX IF NOT EXISTS idx_owner_users_workspace ON owner_users(workspace_owner_id)");
 
+  migrateDeskProduction(db);
   ensureColumn(db, "relay_tool_projects", "desk_storyboard_revision", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "relay_tool_projects", "desk_agent_name", "TEXT");
   ensureColumn(db, "relay_tool_projects", "desk_agent_model", "TEXT");

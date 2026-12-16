@@ -1,3 +1,4 @@
+import { relayEvents } from "./events.js";
 import { randomUUID } from "node:crypto";
 import express, { type Express, type Request, type Response } from "express";
 import { getOwnerAuth, requireAdminAuth, requireOwnerAuth } from "./auth.js";
@@ -19,7 +20,8 @@ import {
   gcUnreferencedOwnerFiles,
   syncConversationFilesFromDb,
 } from "./fileGc.js";
-import { submitRelayMessage } from "./relay/index.js";
+import { submitRelayMessageSync } from "./relay/queue.js";
+import { deskProductionLocksOwner, isDeskProductionGroup, recordTrustedDeskOwnerMessage } from "./deskProduction.js";
 import { CINEMAFLOW_BAN_RE, createRelayGroup } from "./relay/groups.js";
 import {
   analyzeAndMergeOwnerMessageToRules,
@@ -305,6 +307,7 @@ interface ConversationDbRow {
   system_prompt: string | null;
   created_at: string;
   is_production?: number;
+  desk_production_group?: number;
   production_project_id?: string | null;
   production_tool_id?: string | null;
   production_manager_enabled?: number | null;
@@ -350,7 +353,13 @@ const CONVERSATION_SELECT_COLUMNS = `
     SELECT 1 FROM relay_cinema_managers m
     WHERE m.owner_id = relay_conversations.owner_id
       AND (m.conversation_id = relay_conversations.id OR m.group_id = relay_conversations.group_id)
-  ) AS is_production
+  ) AS is_production,
+  EXISTS(
+    SELECT 1 FROM relay_desk_production_sessions s
+    JOIN relay_tool_projects t ON t.id = s.project_id
+    WHERE s.group_id = relay_conversations.group_id AND t.owner_id = relay_conversations.owner_id
+      AND t.orchestrator = 'desk'
+  ) AS desk_production_group
 `;
 
 function mapConversationRow(row: ConversationDbRow) {
@@ -380,6 +389,7 @@ function mapConversationRow(row: ConversationDbRow) {
         : null,
     created_at: row.created_at,
     is_production: Boolean(productionProjectId || row.is_production),
+    desk_production_group: Boolean(row.desk_production_group),
     production_project_id: productionProjectId,
     production_tool_id: productionToolId,
     production_manager_enabled: Boolean(row.production_manager_enabled),
@@ -878,6 +888,10 @@ export function mountOwnerApi(app: Express): void {
           res.status(400).json({ error: "invalid_resource_approval" });
           return;
         }
+        if (deskProductionLocksOwner(verboseGroup.project_id)) {
+          res.status(409).json({ error: "desk_controls_production" });
+          return;
+        }
         const ok = approveCinemaResource({ projectId: verboseGroup.project_id, ownerId: auth.userId, messageId });
         res.status(ok ? 200 : 409).json(ok ? { ok } : { error: "resource_no_longer_approvable" });
         return;
@@ -888,7 +902,24 @@ export function mountOwnerApi(app: Express): void {
           conversationId: verboseGroup.conversation_id, request: req.body,
         });
       }
-      const result = await submitRelayMessage(auth.userId, req.body);
+      const groupId = typeof req.body?.group_id === "string" ? req.body.group_id : null;
+      const deskGroup = groupId !== null && isDeskProductionGroup(auth.userId, groupId);
+      const prompt = req.body?.params?.prompt;
+      const queued: Array<[string, string]> = [];
+      const result = db.transaction(() => {
+        const submitted = submitRelayMessageSync(
+          auth.userId, req.body, (recipient, id) => queued.push([recipient, id]),
+          deskGroup && req.body?.speaker === undefined,
+        );
+        const messageIds = submitted.body.message_ids;
+        if (deskGroup && auth.actorId === auth.userId && req.body?.speaker === undefined &&
+            submitted.status === 201 && typeof prompt === "string" && prompt.trim() &&
+            Array.isArray(messageIds) && typeof messageIds[0] === "string") {
+          recordTrustedDeskOwnerMessage(auth.userId, groupId, messageIds[0], prompt.trim());
+        }
+        return submitted;
+      }).immediate();
+      for (const [recipient, id] of queued) relayEvents.emitMessageQueued(recipient, id);
       if (verboseGroup) {
         appendProductionVerbose(verboseGroup.project_id, {
           ts: new Date().toISOString(), type: "group_submit_response",

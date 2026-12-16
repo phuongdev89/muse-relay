@@ -2,6 +2,7 @@ import express, { type Express, type NextFunction, type Request, type RequestHan
 import { randomBytes, randomUUID } from "node:crypto";
 import { sha256Hex } from "./apikeys.js";
 import { getOwnerAuth, requireAdminAuth } from "./auth.js";
+import { DeskProductionError } from "./deskProduction.js";
 import { db, insertUsageRow } from "./db.js";
 import { isMuseLive } from "./gateway.js";
 import { buildDeskQualityPresets } from "./productionSettings.js";
@@ -185,7 +186,9 @@ function deskRequestIdentity(req: Request, operation: string, payload: unknown) 
   if (!/^[!-~]{1,128}$/.test(key) || key.includes(",")) throw new DeskError(400, "invalid_idempotency_key");
   const projectId = typeof req.params.id === "string" ? req.params.id : "";
   const fingerprint = sha256Hex(canonicalJson(payload));
-  return { principal, projectId, fingerprint, args: [principal.id, operation, projectId, sha256Hex(key)] };
+  const messageId = projectId ? req.get("X-Desk-Owner-Message") : undefined;
+  const requestKey = messageId ? `owner-message:${messageId}:${fingerprint}` : key;
+  return { principal, projectId, fingerprint, args: [principal.id, operation, projectId, sha256Hex(requestKey)] };
 }
 
 function previousResponse(args: string[], fingerprint: string): { status: number; body: Record<string, unknown> } | undefined {
@@ -390,6 +393,10 @@ export function mountDeskCredentials(app: Express): void {
 
 export const handleDeskError: express.ErrorRequestHandler = (error, _req, res, next) => {
   if (res.headersSent) return next(error);
+  if (error instanceof DeskProductionError) {
+    res.status(error.status).json({ error: error.code });
+    return;
+  }
   if (error instanceof DeskError) {
     res.status(error.status).json({
       error: error.code,

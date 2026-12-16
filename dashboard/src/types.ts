@@ -115,7 +115,7 @@ export type BatchState = "pending" | "processing" | "done" | "failed";
 /** One rendered group utterance (a whole fan-out batch), not one DB row. */
 export interface GroupBubble {
   batchId: string;
-  kind: "owner" | "muse";
+  kind: "owner" | "muse" | "openai";
   name: string;
   time: string;
   state: BatchState;
@@ -194,6 +194,7 @@ export interface Conversation {
   production_project_id?: string | null;
   production_tool_id?: string | null;
   production_manager_enabled?: boolean;
+  desk_production_group?: boolean;
   production_manager_status?: string | null;
   created_at: string;
 }
@@ -509,9 +510,32 @@ export interface ToolProjectDeskOperator {
   model: string | null;
 }
 
+export type DeskProductionStatus =
+  | "idle"
+  | "active"
+  | "paused"
+  | "disconnected"
+  | "resume_pending"
+  | "stop_pending"
+  | "stopped";
+
+export type DeskProductionAction = "pause" | "resume" | "stop";
+
+export interface DeskProduction {
+  status: DeskProductionStatus;
+  connected: boolean;
+  expires_at: string | null;
+  command_sequence: number;
+  group_id: string | null;
+  session_id: string | null;
+  conversation_id: string | null;
+  chat_project_id: string | null;
+}
+
 export interface ToolProject {
   orchestrator?: ToolProjectOrchestrator;
   desk_operator?: ToolProjectDeskOperator | null;
+  desk_production?: DeskProduction;
   manager?: {
     enabled: number;
     status: string;

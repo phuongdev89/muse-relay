@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Điều khiển sản xuất Desk trên Canvas
+
+- Canvas hiển thị quyền điều hành của Desk và các nút Tạm dừng, Tiếp tục, Dừng hẳn tại node gốc. Khi quyền hết hạn hoặc được thu hồi, chủ dự án có thể thao tác thủ công.
+- Gateway duy trì phiên bằng ping–pong, lưu lệnh điều khiển đến khi Desk xác nhận và kiểm tra phiên trước khi nhận thao tác sản xuất. Các job đã phát tiếp tục theo luồng hiện có.
+- Desk nhận tin chủ dự án từ group chat gắn với project và phản hồi dưới danh tính Desk.
+- Triển khai Gateway và dashboard đã build cùng CLI Desk tương ứng. Gateway khởi tạo migration SQLite bổ sung khi khởi động. Sao lưu DB trước khi cập nhật dịch vụ.
+
 ## [Unreleased] - Canvas Timeline và phiên bản sidebar
 
 - Giữ tọa độ đã lưu của Timeline và các node khi mở lại Canvas thủ công hoặc tự động.
