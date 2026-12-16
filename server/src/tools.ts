@@ -4132,12 +4132,43 @@ function handleGetMediaObjective(req: Request, res: Response): void {
   res.json({ description: getMediaObjective(project.id, mediaKey) });
 }
 
+function formatMediaObjectiveChatText(html: string): string {
+  return html
+    .replace(/<\s*li\s*>/gi, "\n- ")
+    .replace(/<\s*\/\s*li\s*>/gi, "")
+    .replace(/<\s*\/\s*p\s*>/gi, "\n\n")
+    .replace(/<\s*(strong|mark)\s*>/gi, "**")
+    .replace(/<\s*\/\s*(strong|mark)\s*>/gi, "**")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function formatMediaObjectiveQuestion(
+  kind: "image" | "video",
+  language: "vi" | "en",
+  mediaKey: string,
+  prompt: string,
+  targetName: string,
+): string {
+  const header = language === "vi"
+    ? `Hỏi mục tiêu ${kind === "image" ? "ảnh" : "video"} (${mediaKey}) → ${targetName}`
+    : `Ask ${kind} objective (${mediaKey}) → ${targetName}`;
+  return `${header}\n\n${prompt}`;
+}
+
 async function dispatchMediaObjectiveToMuseWorker(
   project: ToolProjectDbRow,
   directive: string,
   input: Record<string, unknown>,
   signal: AbortSignal,
-): Promise<unknown> {
+  meta: { mediaKey: string; kind: "image" | "video"; language: "vi" | "en"; prompt: string },
+): Promise<{ value: unknown; targetName: string; targetRef: string }> {
   const configured = resolveConfiguredProjectMuses(project);
   const capable = configured.filter((muse) => muse.cap_chat === true);
   if (capable.length === 0) {
@@ -4166,8 +4197,14 @@ async function dispatchMediaObjectiveToMuseWorker(
     throw new StudioError(503, "no_live_muse", "No available agent slot for media objective generation");
   }
   const conversationManager = ensureCinemaManagerConversation(project.id, project.owner_id, false);
+  safeLogManualProduction({
+    projectId: project.id,
+    ownerId: project.owner_id,
+    content: formatMediaObjectiveQuestion(meta.kind, meta.language, meta.mediaKey, meta.prompt, chosen.name),
+    role: "owner",
+  });
   try {
-    return await askRelayController(
+    const value = await askRelayController(
       project,
       conversationManager,
       `Agent, ${directive}`,
@@ -4177,7 +4214,19 @@ async function dispatchMediaObjectiveToMuseWorker(
       chosen.recipient,
       { allowUnreportedQuota: true },
     );
+    return { value, targetName: chosen.name, targetRef: chosen.recipient };
   } catch (err) {
+    const reason = err instanceof Error && err.message === "agent_quota_unavailable"
+      ? "Các agent khả dụng đã hết hạn mức."
+      : err instanceof Error ? err.message : "media_objective_failed";
+    safeLogManualProduction({
+      projectId: project.id,
+      ownerId: project.owner_id,
+      content: `${meta.language === "vi" ? "Mục tiêu" : "Objective"} (${meta.mediaKey}): THẤT BẠI — ${reason}`,
+      role: "agent",
+      name: chosen.name,
+      agentRef: chosen.recipient,
+    });
     if (err instanceof Error && err.message === "agent_quota_unavailable") {
       throw new StudioError(409, "agent_quota_exhausted", "Các agent khả dụng đã hết hạn mức.");
     }
@@ -4187,6 +4236,7 @@ async function dispatchMediaObjectiveToMuseWorker(
 
 async function generateMediaObjective(
   project: ToolProjectDbRow,
+  mediaKey: string,
   kind: "image" | "video",
   language: "vi" | "en",
   prompt: string,
@@ -4209,15 +4259,48 @@ async function generateMediaObjective(
   const signal = AbortSignal.timeout(MEDIA_OBJECTIVE_TIMEOUT_MS);
   const manager = cinemaManagerInfo(project.id);
   const configuredAgentId = nonEmptyString(project.openai_agent_id);
+  const meta = { mediaKey, kind, language, prompt };
   let value: unknown;
+  let targetName: string;
+  let targetRef: string | null = null;
+  let errorAlreadyLogged = false;
+
   if (manager?.controller_recipient) {
-    value = await askRelayController(project, manager, `Agent, ${directive}`, input, [], signal);
+    const museRow = db
+      .prepare("SELECT name FROM relay_muses WHERE owner_id = ? AND LOWER(recipient) = ? LIMIT 1")
+      .get(project.owner_id, manager.controller_recipient.toLowerCase()) as { name: string } | undefined;
+    targetName = museRow?.name?.trim() || "Muse";
+    targetRef = manager.controller_recipient;
+    safeLogManualProduction({
+      projectId: project.id,
+      ownerId: project.owner_id,
+      content: formatMediaObjectiveQuestion(kind, language, mediaKey, prompt, targetName),
+      role: "owner",
+    });
+    try {
+      value = await askRelayController(project, manager, `Agent, ${directive}`, input, [], signal);
+    } catch (err) {
+      safeLogManualProduction({
+        projectId: project.id,
+        ownerId: project.owner_id,
+        content: `${language === "vi" ? "Mục tiêu" : "Objective"} (${mediaKey}): THẤT BẠI — ${err instanceof Error ? err.message : "media_objective_failed"}`,
+        role: "agent",
+        name: targetName,
+        agentRef: targetRef,
+      });
+      throw err;
+    }
   } else if (configuredAgentId) {
     const lookup = await fetchOpenAIAgentById(configuredAgentId, project.owner_id);
     const agent = lookup.row;
     if (!agent) {
       if (project.orchestrator === "desk") {
-        value = await dispatchMediaObjectiveToMuseWorker(project, directive, input, signal);
+        errorAlreadyLogged = true;
+        const dispatched = await dispatchMediaObjectiveToMuseWorker(project, directive, input, signal, meta);
+        value = dispatched.value;
+        targetName = dispatched.targetName;
+        targetRef = dispatched.targetRef;
+        errorAlreadyLogged = false;
       } else {
         throw new Error("openai_agent_not_found");
       }
@@ -4228,28 +4311,75 @@ async function generateMediaObjective(
       const apiKey = nonEmptyString(agent.api_key);
       const model = nonEmptyString(agent.model);
       if (!targetUrl || !apiKey || !model) throw new Error("incomplete_agent_config");
-      const result = await fetchOpenAIChatStreamed({
-        targetUrl,
-        apiKey,
-        model,
-        wireApi,
-        signal,
-        messages: [
-          { role: "system", content: directive },
-          { role: "user", content: JSON.stringify(input) },
-        ],
+      targetName = nonEmptyString(agent.name) ?? "LLM";
+      targetRef = configuredAgentId;
+      safeLogManualProduction({
+        projectId: project.id,
+        ownerId: project.owner_id,
+        content: formatMediaObjectiveQuestion(kind, language, mediaKey, prompt, targetName),
+        role: "owner",
       });
-      if (!result.ok) throw new Error(result.error);
-      const parsed = parseCompletionPayload(result.content);
-      if (parsed.ok) value = parsed.value;
+      try {
+        const result = await fetchOpenAIChatStreamed({
+          targetUrl,
+          apiKey,
+          model,
+          wireApi,
+          signal,
+          messages: [
+            { role: "system", content: directive },
+            { role: "user", content: JSON.stringify(input) },
+          ],
+        });
+        if (!result.ok) throw new Error(result.error);
+        const parsed = parseCompletionPayload(result.content);
+        if (parsed.ok) value = parsed.value;
+      } catch (err) {
+        safeLogManualProduction({
+          projectId: project.id,
+          ownerId: project.owner_id,
+          content: `${language === "vi" ? "Mục tiêu" : "Objective"} (${mediaKey}): THẤT BẠI — ${err instanceof Error ? err.message : "media_objective_failed"}`,
+          role: "agent",
+          name: targetName,
+          agentRef: targetRef,
+        });
+        throw err;
+      }
     }
   } else {
-    value = await dispatchMediaObjectiveToMuseWorker(project, directive, input, signal);
+    errorAlreadyLogged = true;
+    const dispatched = await dispatchMediaObjectiveToMuseWorker(project, directive, input, signal, meta);
+    value = dispatched.value;
+    targetName = dispatched.targetName;
+    targetRef = dispatched.targetRef;
+    errorAlreadyLogged = false;
   }
+
   const rawDescription = isRecord(value) ? nonEmptyString(value.description) : null;
   const description = rawDescription ? sanitizeObjectiveHtml(rawDescription) : "";
   if (!description || description.length > MAX_MEDIA_OBJECTIVE_CHARS) {
+    if (!errorAlreadyLogged) {
+      safeLogManualProduction({
+        projectId: project.id,
+        ownerId: project.owner_id,
+        content: `${language === "vi" ? "Mục tiêu" : "Objective"} (${mediaKey}): THẤT BẠI — invalid_media_objective`,
+        role: "agent",
+        name: targetName,
+        agentRef: targetRef,
+      });
+    }
     throw new Error("invalid_media_objective");
+  }
+  const chatText = formatMediaObjectiveChatText(description);
+  if (chatText) {
+    safeLogManualProduction({
+      projectId: project.id,
+      ownerId: project.owner_id,
+      content: chatText,
+      role: "agent",
+      name: targetName,
+      agentRef: targetRef,
+    });
   }
   return description;
 }
@@ -4283,6 +4413,7 @@ async function handleCreateMediaObjective(req: Request, res: Response): Promise<
   if (!pending) {
     const currentPending = generateMediaObjective(
       project,
+      mediaKey,
       kind,
       language,
       prompt,
