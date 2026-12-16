@@ -3,6 +3,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        VITE_BUILD_COMMIT: ${VITE_BUILD_COMMIT:-}
+        VITE_BUILD_COMMIT_DATE: ${VITE_BUILD_COMMIT_DATE:-}
     container_name: muse-relay
     restart: unless-stopped
     env_file:

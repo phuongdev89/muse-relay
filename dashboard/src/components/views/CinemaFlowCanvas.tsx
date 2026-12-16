@@ -658,8 +658,10 @@ function hydrateState(
     }
   }
   const migratedPositions = migrateLegacyCharacterPositions(nodePositions);
-  for (const key of Object.keys(nodePositions)) delete nodePositions[key];
-  Object.assign(nodePositions, migratedPositions);
+  if (migratedPositions !== nodePositions) {
+    for (const key of Object.keys(nodePositions)) delete nodePositions[key];
+    Object.assign(nodePositions, migratedPositions);
+  }
   if (!characters.some((c) => c.id === "character_0")) {
     delete nodePositions.character_0;
   }

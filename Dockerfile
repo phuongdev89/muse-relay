@@ -13,6 +13,8 @@ RUN npm --prefix server ci && npm --prefix dashboard ci
 COPY server ./server
 COPY dashboard ./dashboard
 
+ARG VITE_BUILD_COMMIT
+ARG VITE_BUILD_COMMIT_DATE
 RUN npm run build
 
 FROM node:22-alpine AS runner

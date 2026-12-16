@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Canvas Timeline và phiên bản sidebar
+
+- Giữ tọa độ đã lưu của Timeline và các node khi mở lại Canvas thủ công hoặc tự động.
+- Header sidebar hiển thị sáu ký tự đầu của commit đang chạy và ngày commit theo giờ Việt Nam.
+- Build lại dashboard từ commit triển khai. Với Docker, truyền `VITE_BUILD_COMMIT="$(git rev-parse HEAD)"` và `VITE_BUILD_COMMIT_DATE="$(git log -1 --format=%cI)"` vào môi trường khi build.
+
 ## [Unreleased] - Đồng bộ ảnh Agent Desk
 
 ### Fixed
