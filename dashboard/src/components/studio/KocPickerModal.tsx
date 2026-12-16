@@ -110,6 +110,7 @@ export function KocPickerModal({
         if (!confirming) onClose();
       }}
       labelledBy="koc-picker-title"
+      dialogClassName="koc-picker-dialog"
     >
       <h2 id="koc-picker-title">{t("cf.kocPickerTitle")}</h2>
       <p className="lead">{t("cf.kocPickerLead", { max: maxSelect })}</p>

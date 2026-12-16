@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Sửa vỡ layout modal Chọn KOC trên Canvas
+
+- Cố định chiều cao tối đa và hàng grid (`minmax(0, 1fr)`) cho modal [KocPickerModal.tsx](file:///mnt/d/AI/muse-relay/dashboard/src/components/studio/KocPickerModal.tsx), chống co ép thẻ KOC (`flex-shrink: 0`) và tràn ảnh đè lên thanh nút hành động. Không tác động DB.
+
 ## [Unreleased] - Hiển thị lượt hỏi mục tiêu ảnh/video lên khung chat
 
 - Khi mở ảnh/video chưa có mục tiêu và backend gọi LLM hoặc Muse để sinh mô tả mục tiêu, cả lượt hỏi của chủ dự án và lượt trả lời (hoặc lỗi) được ghi vào khung chat của project (`relay_openai_messages`). Không cần migration hay thay đổi schema DB.
