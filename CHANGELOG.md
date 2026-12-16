@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Hiển thị lượt hỏi mục tiêu ảnh/video lên khung chat
+
+- Khi mở ảnh/video chưa có mục tiêu và backend gọi LLM hoặc Muse để sinh mô tả mục tiêu, cả lượt hỏi của chủ dự án và lượt trả lời (hoặc lỗi) được ghi vào khung chat của project (`relay_openai_messages`). Không cần migration hay thay đổi schema DB.
+
 ## [Unreleased] - Điều khiển sản xuất Desk trên Canvas
 
 - Canvas hiển thị quyền điều hành của Desk và các nút Tạm dừng, Tiếp tục, Dừng hẳn tại node gốc. Khi quyền hết hạn hoặc được thu hồi, chủ dự án có thể thao tác thủ công.
