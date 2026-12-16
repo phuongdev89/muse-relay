@@ -1,4 +1,5 @@
 import { sha256HexPure } from "./sha256";
+import { parseDeskProduction } from "./deskProduction";
 import type {
   AgentKind,
   ImageAgentConfig,
@@ -14,6 +15,8 @@ import type {
   Conversation,
   ConversationMode,
   ConversationParticipant,
+  DeskProduction,
+  DeskProductionAction,
   FleetActivityItem,
   GroupBubble,
   GroupPost,
@@ -1162,7 +1165,7 @@ export async function fetchGroupThread(
     recipient: string;
     action?: string;
     status: string;
-    params: { prompt?: string; reference_file_paths?: unknown; reply_to?: unknown };
+    params: { prompt?: string; reference_file_paths?: unknown; reply_to?: unknown; desk_agent?: unknown };
   };
   const msgMap = new Map<string, MsgRow>(
     (msgs as MsgRow[])
@@ -1227,6 +1230,7 @@ export async function fetchGroupThread(
     if (!msg) continue;
     const result = resMap.get(p.message_id) ?? null;
     if (!result && msg.status !== "processing") continue;
+    const isDesk = p.from_kind === "openai" && msg.params?.desk_agent === true;
     const state: GroupBubble["state"] = result
       ? result.status === "failed"
         ? "failed"
@@ -1234,8 +1238,8 @@ export async function fetchGroupThread(
       : "processing";
     bubbles.push({
       batchId: p.message_id,
-      kind: "muse",
-      name: nameByRecipient.get(String(msg.recipient).toLowerCase()) ?? "Muse",
+      kind: isDesk ? "openai" : "muse",
+      name: isDesk ? p.from_name : nameByRecipient.get(String(msg.recipient).toLowerCase()) ?? "Muse",
       time: result?.created_at ?? p.created_at,
       state,
       text: result?.output?.text ?? "",
@@ -1716,6 +1720,7 @@ function normalizeConversation(row: Record<string, unknown>): Conversation {
         ? row.production_tool_id.trim()
         : null,
     production_manager_enabled: Boolean(row.production_manager_enabled),
+    desk_production_group: row.desk_production_group === true,
     production_manager_status:
       typeof row.production_manager_status === "string" &&
       row.production_manager_status.trim().length > 0
@@ -2463,6 +2468,7 @@ function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | 
         ? "cinema_manager"
         : undefined;
   const deskOperator = parseToolProjectDeskOperator(r.desk_operator);
+  const deskProduction = parseDeskProduction(r.desk_production);
   return {
     id: r.id,
     tool_id: typeof r.tool_id === "string" ? r.tool_id : "cinemaflow",
@@ -2471,6 +2477,7 @@ function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | 
     openai_agent_id: typeof r.openai_agent_id === "string" ? r.openai_agent_id : "",
     ...(orchestrator ? { orchestrator } : {}),
     ...(deskOperator !== undefined ? { desk_operator: deskOperator } : {}),
+    ...(deskProduction ? { desk_production: deskProduction } : {}),
     ...(manager ? { manager } : {}),
     muse_recipients: museRecipients,
     status: r.status === "done" ? "done" : "active",
@@ -2713,6 +2720,22 @@ export async function getToolProject(
   const project = parseToolProject(payload?.project ?? payload, payload?.active_jobs);
   if (!project) return { project: null, error: tNow("api.invalidJson") };
   return { project, error: null };
+}
+
+export async function controlDeskProduction(
+  projectId: string,
+  action: DeskProductionAction,
+  target: Pick<DeskProduction, "session_id" | "command_sequence">,
+): Promise<{ production: DeskProduction | undefined; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/production`,
+    {
+      method: "POST",
+      body: JSON.stringify({ action, session_id: target.session_id, command_sequence: target.command_sequence }),
+    },
+  );
+  const production = parseDeskProduction(payload?.production);
+  return { production, error: error ?? (production ? null : tNow("api.invalidJson")) };
 }
 
 export async function getToolMediaObjective(projectId: string, mediaKey: string, signal: AbortSignal) {

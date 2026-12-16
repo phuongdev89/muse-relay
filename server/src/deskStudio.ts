@@ -1,4 +1,5 @@
 import type { Request, Response, Router } from "express";
+import { guardDeskProductionWrite } from "./deskProductionRoutes.js";
 import { db } from "./db.js";
 import { getDeskAsset } from "./deskAssetStore.js";
 import { deskAudit, deskCreate, DeskError, deskOperatorFromRequest, deskPrincipal } from "./deskAuth.js";
@@ -214,6 +215,7 @@ export function mountDeskStudio(router: Router): void {
             throw new DeskError(400, "invalid_character_image");
           }
         }
+        guardDeskProductionWrite(req);
         const result = attachDeskCharacterReference(
           projectId,
           ownerId,
@@ -231,7 +233,7 @@ export function mountDeskStudio(router: Router): void {
         res.json(result);
       } else if (typeof input.prompt === "string" && input.prompt.trim()) {
         deskAudit(req, "character_reference.generate", projectId);
-        await generateDeskCharacterReference(req, res, projectId, ownerId);
+        await generateDeskCharacterReference(req, res, projectId, ownerId, () => guardDeskProductionWrite(req));
       } else {
         throw new DeskError(400, "invalid_character_reference_request");
       }
@@ -439,6 +441,7 @@ export function mountDeskStudio(router: Router): void {
       }
     }
 
+    guardDeskProductionWrite(req);
     const ok = approveCinemaResource({
       projectId,
       ownerId,

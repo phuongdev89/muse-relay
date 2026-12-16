@@ -1,4 +1,5 @@
 import { CanvasCandidateGrid, IngredientsMediaGallery } from "../studio/CanvasCandidateGrid";
+import { DeskProductionControls, type DeskCanvasProductionControls } from "../studio/DeskProductionControls";
 import {
   type CanvasPreviewMedia,
   appendCandidateToNode,
@@ -1578,6 +1579,7 @@ export function CinemaFlowCanvas(props: {
   onBack: () => void;
   onEditAgents: () => void;
   onProjectUpdated: (updated: ToolProject) => void;
+  deskControls?: DeskCanvasProductionControls;
 }) {
   const { project, muses, openaiAgents, inspectorOpen, onToggleInspector, onBack, onEditAgents } =
     props;
@@ -3270,6 +3272,14 @@ export function CinemaFlowCanvas(props: {
       if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
     }
     onBack();
+  };
+
+  const saveBeforeDeskResume = async () => {
+    await saveQueueRef.current;
+    if (!isMountedRef.current || activeProjectIdRef.current !== project.id) return t("api.failed");
+    if (serializedSnapshotRef.current === lastSavedSnapshotRef.current) return null;
+    const result = await saveSnapshotNow(persistableSnapshotRef.current, serializedSnapshotRef.current);
+    return result.project ? null : result.error ?? t("api.failed");
   };
 
   const handleRefreshDeliveryNodes = useCallback(async () => {
@@ -6491,6 +6501,7 @@ export function CinemaFlowCanvas(props: {
           ? formatDeskOperator(project)
           : selectedController?.name ?? (assignedOpenai ? `${assignedOpenai.name} (${assignedOpenai.model})` : t("studio.missingAgent"))}
         isDesk={isDesk}
+        deskProductionStatus={props.deskControls?.status}
         deskQualityTier={deskQualityTier}
         imageWorkers={imageMuses.length}
         videoWorkers={videoMuses.length}
@@ -7224,7 +7235,11 @@ export function CinemaFlowCanvas(props: {
 
               {planningError && <div className="cf-error-banner">{planningError}</div>}
 
-              {(manager?.enabled || (manager?.chat_project_id && manager?.conversation_id)) ? (
+              {props.deskControls && (
+                <DeskProductionControls project={project} beforeResume={saveBeforeDeskResume} {...props.deskControls} />
+              )}
+
+              {!isDesk && (manager?.enabled || (manager?.chat_project_id && manager?.conversation_id)) ? (
                 <div className="cf-field">
                   {manager?.enabled ? (
                     <button type="button" className="btn cf-full-btn" disabled={managerBusy || (!managerRunning && (!storyboard || saveStatus !== "saved"))}

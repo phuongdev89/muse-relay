@@ -38,6 +38,7 @@ import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { isSubmitFrozen } from "./env.js";
 import { attachDeskAsset, getDeskAsset, listDeskAssets, registerDeskOutputAsset, resolveDeskAssetPath } from "./deskAssetStore.js";
+import { deskProductionLocksOwner, readDeskProduction, type DeskProduction } from "./deskProduction.js";
 import type { DeskOperatorRequestInfo } from "./deskAuth.js";
 import { relayEvents } from "./events.js";
 import { listCinemaJobDtos } from "./cinemaJobs.js";
@@ -179,6 +180,7 @@ export interface ToolProjectSummary {
 }
 
 export interface ToolProjectRecord {
+  desk_production?: DeskProduction;
   manager?: ReturnType<typeof cinemaManagerInfo>;
   id: string;
   tool_id: string;
@@ -612,6 +614,7 @@ function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
     description: row.description,
     openai_agent_id: row.openai_agent_id,
     orchestrator: row.orchestrator,
+    ...(row.orchestrator === "desk" ? { desk_production: readDeskProduction(row.id) } : {}),
     desk_operator: rowToDeskOperator(row),
     muse_recipients: parseMuseRecipients(row.muse_recipients_json),
     state,
@@ -4312,6 +4315,20 @@ async function handleCreateMediaObjective(req: Request, res: Response): Promise<
   }
 }
 
+function rejectManualDeskProduction(
+  project: ToolProjectDbRow,
+  res: Response,
+  allowLegacyDesk = false,
+): boolean {
+  const legacyDeskLock =
+    !allowLegacyDesk &&
+    project.orchestrator === "desk" &&
+    readDeskProduction(project.id).status === "idle";
+  if (!legacyDeskLock && !deskProductionLocksOwner(project.id)) return false;
+  res.status(409).json({ error: "desk_controls_production" });
+  return true;
+}
+
 // ---- CinemaFlow storyboard generation ---------------------------------------
 
 async function handleProjectStoryboard(
@@ -4321,10 +4338,7 @@ async function handleProjectStoryboard(
   const auth = getOwnerAuth(req);
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
-  if (project.orchestrator === "desk") {
-    res.status(409).json({ error: "desk_controls_production" });
-    return;
-  }
+  if (rejectManualDeskProduction(project, res)) return;
 
   if (cinemaManagerInfo(project.id)?.status === "running") {
     res.status(409).json({ error: "Stop LLM production before changing storyboard" }); return;
@@ -4382,6 +4396,7 @@ async function handleProjectStoryboard(
       res.status(400).json({ error: "controller_unavailable" });
       return;
     }
+    if (rejectManualDeskProduction(project, res)) return;
     const abort = new AbortController();
     const sse = req.body.stream === true
       ? openSseStream(res, { onClientDisconnect: () => abort.abort() })
@@ -4456,6 +4471,7 @@ async function handleProjectStoryboard(
   const characterImageUrls = charRefsResult.urls;
 
   const studioPrefix = await buildStudioLlmPrefix(project.id, auth.userId);
+  if (rejectManualDeskProduction(project, res)) return;
   const directorDirective =
     "You are an expert creative video director and storyboard designer for CinemaFlow 2026-11-26. Output strictly valid JSON without markdown fences.";
   const systemPrompt = [studioPrefix, agentSystemPrompt, directorDirective]
@@ -5411,10 +5427,7 @@ export async function handleProjectGenerate(
   const auth = getOwnerAuth(req);
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
-  if (project.orchestrator === "desk") {
-    res.status(409).json({ error: "desk_controls_production" });
-    return;
-  }
+  if (rejectManualDeskProduction(project, res)) return;
   if (cinemaManagerInfo(project.id)?.status === "running") {
     res.status(409).json({ error: "Stop LLM production before manual generation" }); return;
   }
@@ -5550,6 +5563,10 @@ export async function handleProjectGenerate(
   } catch (error) {
     if (!(error instanceof StudioError)) throw error;
     res.status(error.status).json({ error: error.code, message: error.message });
+    return;
+  }
+  if (rejectManualDeskProduction(project, res)) {
+    assignment.inFlight.releaseAll();
     return;
   }
   const assignedMuses = assignment.assigned;
@@ -8958,7 +8975,7 @@ function finishGeneratedCharacterReference(
 }
 
 export async function generateDeskCharacterReference(
-  req: Request, res: Response, projectId: string, ownerId: string,
+  req: Request, res: Response, projectId: string, ownerId: string, checkProduction: () => void,
 ): Promise<void> {
   const project = getStudioProjectRow(projectId, ownerId);
   if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
@@ -8971,7 +8988,7 @@ export async function generateDeskCharacterReference(
   if (targetExistingCount >= 2) throw new StudioError(409, "character_reference_limit");
   if (req.body.agent_id !== undefined || resolveImageAgentForNode(ownerId, undefined, state.imageAgentId).ok) {
     const nodeKey = characterId !== undefined && characterId !== null && characterId !== "" ? targetFromKey : "character";
-    await generateWebLlmNodeImage({ ...req.body, node_key: nodeKey }, res, project, ownerId);
+    await generateWebLlmNodeImage({ ...req.body, node_key: nodeKey }, res, project, ownerId, checkProduction);
     return;
   }
 
@@ -8986,6 +9003,7 @@ export async function generateDeskCharacterReference(
   }
   let jobResults: Array<{ worker: MuseRow; result: GenerateJobResult }>;
   try {
+    checkProduction();
     const conversation = ensureCinemaManagerConversation(projectId, ownerId, false);
     const aspectRatio = typeof state.aspectRatio === "string" ? state.aspectRatio : "1:1";
     jobResults = await Promise.all(
@@ -9002,6 +9020,7 @@ export async function generateDeskCharacterReference(
   } finally {
     assignment.inFlight.releaseAll();
   }
+  checkProduction();
   const generated: Array<{ imageId: string; candidate: Record<string, unknown> }> = [];
   for (const { worker, result } of jobResults) {
     const filePath = result.file_paths[0];
@@ -9039,10 +9058,7 @@ async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<
   const auth = getOwnerAuth(req);
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
-  if (project.orchestrator === "desk" && !isCharacterNodeKey(req.body?.node_key)) {
-    res.status(409).json({ error: "desk_controls_production" });
-    return;
-  }
+  if (rejectManualDeskProduction(project, res, isCharacterNodeKey(req.body?.node_key))) return;
   if (cinemaManagerInfo(project.id)?.status === "running") {
     res.status(409).json({ error: "Stop LLM production before manual generation" });
     return;
@@ -9058,7 +9074,7 @@ async function handleGenerateLlmNodeImage(req: Request, res: Response): Promise<
 }
 
 async function generateWebLlmNodeImage(
-  body: unknown, res: Response, project: ToolProjectDbRow, ownerId: string,
+  body: unknown, res: Response, project: ToolProjectDbRow, ownerId: string, checkProduction?: () => void,
 ): Promise<void> {
 
   if (!isRecord(body)) {
@@ -9198,6 +9214,8 @@ async function generateWebLlmNodeImage(
       .filter(Boolean)
       .join("\n\n");
 
+    if (checkProduction) checkProduction();
+    else if (rejectManualDeskProduction(project, res, legacyCharacter || scopedCharId !== null)) return;
     const providerRes = await requestProviderImages({
       baseUrl: agent.base_url,
       apiKey: agent.api_key,
@@ -9231,6 +9249,7 @@ async function generateWebLlmNodeImage(
       return;
     }
 
+    checkProduction?.();
     const saved = saveGatewayFile({
       ownerId: ownerId,
       uploaderKind: "api",

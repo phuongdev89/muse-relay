@@ -316,8 +316,9 @@ export function ConversationRoom(props: {
   const oaiByRef = useMemo(() => new Map(openaiAgents.map((a) => [a.id, a])), [openaiAgents]);
 
   const imageAgents = useMemo(() => openaiAgents.filter(a => isImageAgent(a) && !a.archived_at && conversation.participants.some(p => p.kind === "openai" && p.ref === a.id)), [conversation.participants, openaiAgents]);
-  const hasChatParticipants = museParticipants.length + openaiParticipants.length > 0;
-  useEffect(() => { setImageMode(!hasChatParticipants); setImageSeed(null); setImageMembersOpen(false); }, [conversation.id]);
+  const deskGroup = Boolean(conversation.group_id && conversation.desk_production_group);
+  const hasChatParticipants = deskGroup || museParticipants.length + openaiParticipants.length > 0;
+  useEffect(() => { setImageMode(!hasChatParticipants); setImageSeed(null); setImageMembersOpen(false); }, [conversation.id, deskGroup]);
   const showImageComposer = imageAgents.length > 0 && (imageMode || !hasChatParticipants);
   useEffect(() => { if (imageAgents.length === 0) setImageMode(false); }, [imageAgents.length]);
   const mergeImageJobs = useCallback((jobs: ImageJob[]) => setImageJobs(previous => {
@@ -517,7 +518,7 @@ export function ConversationRoom(props: {
               }
               setGroupBubbles((prev) => mergeGroupBubbles(prev, bubbles));
               setGroupRules(rules);
-              if (conversation.mode === "muse_group" || conversation.mode === "mixed") {
+              if (deskGroup || conversation.mode === "muse_group" || conversation.mode === "mixed") {
                 setOptimisticSends((cur) =>
                   cur.filter((o) => {
                     if (o.status === "failed" || o.status === "sending") return true;
@@ -565,6 +566,7 @@ export function ConversationRoom(props: {
     conversation.id,
     conversation.group_id,
     conversation.mode,
+    deskGroup,
     singleMuseRef,
     usesGroupMuse,
     usesOpenAI,
@@ -754,7 +756,7 @@ export function ConversationRoom(props: {
     };
 
     // Pure single Muse mode
-    if (conversation.mode === "muse_single") {
+    if (conversation.mode === "muse_single" && !deskGroup) {
       const list: UnifiedItem[] = [];
       for (const it of museItems) {
         const st = ownerState(
@@ -877,7 +879,7 @@ export function ConversationRoom(props: {
     }
 
     // Pure Muse group mode (when no relay_openai_messages production logs exist)
-    if (conversation.mode === "muse_group" && openaiMsgs.length === 0) {
+    if ((deskGroup || conversation.mode === "muse_group") && openaiMsgs.length === 0) {
       const list: UnifiedItem[] = [];
       const hasMuseProcessingBubble = groupBubbles.some(
         (b) => b.kind === "muse" && b.state === "processing",
@@ -1146,7 +1148,7 @@ export function ConversationRoom(props: {
       }
     }
 
-    if (conversation.mode === "mixed" || conversation.mode === "muse_group") {
+    if (deskGroup || conversation.mode === "mixed" || conversation.mode === "muse_group") {
       if (usesSingleMuse) {
         for (const it of museItems) {
           const createdMs = new Date(it.message.created_at).getTime();
@@ -1306,6 +1308,7 @@ export function ConversationRoom(props: {
     return merged;
   }, [
     conversation.mode,
+    deskGroup,
     groupBubbles,
     groupMusesLabel,
     lang,
@@ -1974,14 +1977,15 @@ export function ConversationRoom(props: {
   const activeGroupMuseCount = museParticipants.filter((p) => museByRef.has(p.ref)).length;
   const anyMixedAlive =
     activeGroupMuseCount > 0 || openaiParticipants.some((p) => oaiByRef.has(p.ref));
-  const canAttach =
+  const canAttach = deskGroup || (
     conversation.mode === "muse_single"
       ? singleMuseAlive
       : conversation.mode === "muse_group"
         ? activeGroupMuseCount > 0
         : conversation.mode === "openai"
           ? true
-          : anyMixedAlive;
+          : anyMixedAlive
+  );
   const uploadThreadId = conversation.group_id ?? conversation.id;
 
   function markOptimisticFailed(tempId: string, convId: string, error: string) {
@@ -2085,7 +2089,7 @@ export function ConversationRoom(props: {
     const hasMuseTag = taggedMuses.length > 0;
 
     // 1. Pure single Muse mode (supports Chat, Image, Video + thread_id = conversation.id)
-    if (conversation.mode === "muse_single") {
+    if (conversation.mode === "muse_single" && !deskGroup) {
       if (!singleMuseRef) {
         markOptimisticFailed(tempId, convId, t("convRoom.noMuseErr"));
         return;
@@ -2142,13 +2146,13 @@ export function ConversationRoom(props: {
       return;
     }
 
-    // 2. Pure Muse group mode
-    if (conversation.mode === "muse_group") {
+    // Desk group messages go directly to the project group, including untagged text.
+    if (deskGroup || conversation.mode === "muse_group") {
       if (!conversation.group_id) {
         markOptimisticFailed(tempId, convId, t("convRoom.noGroupErr"));
         return;
       }
-      if (activeGroupMuseCount === 0) {
+      if (!deskGroup && activeGroupMuseCount === 0) {
         markOptimisticFailed(tempId, convId, t("convRoom.allGroupMusesDeletedErr"));
         return;
       }
@@ -3041,11 +3045,11 @@ export function ConversationRoom(props: {
       <Composer
         hidden={showImageComposer || !hasChatParticipants}
         compact={embedded}
-        slashCommands={conversation.mode === "muse_single"}
+        slashCommands={conversation.mode === "muse_single" && !deskGroup}
         placeholder={lang === "vi" ? "Nhắn tin…" : "Message…"}
         onSend={handleSend}
-        mediaModes={conversation.mode === "muse_single"}
-        hideThreadInput={conversation.mode === "muse_single"}
+        mediaModes={conversation.mode === "muse_single" && !deskGroup}
+        hideThreadInput={conversation.mode === "muse_single" && !deskGroup}
         allowAttachments={canAttach}
         files={attachedFiles}
         onFilesChange={setAttachedFiles}

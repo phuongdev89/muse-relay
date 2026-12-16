@@ -33,6 +33,7 @@ import {
   requireDeskProject,
   requireDeskProjectCreate,
 } from "./deskAuth.js";
+import { mountDeskProduction, mountOwnerDeskProduction } from "./deskProductionRoutes.js";
 import { mountDeskStudio, startDeskStudioJobs } from "./deskStudio.js";
 import { mountDeskResources, mountStudioResources } from "./deskResources.js";
 import { handleOpenAIChat, handleOpenAITest } from "./openai.js";
@@ -124,6 +125,7 @@ app.post(
 
 app.post("/api/openai/test", requireAdminAuth, jsonParser, handleOpenAITest);
 app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
+mountOwnerDeskProduction(app);
 mountTools(app);
 registerOfficeRoutes(app);
 mountCinemaManagers(app);
@@ -151,6 +153,7 @@ desk.get("/capabilities", deskCapabilities);
 desk.post("/projects", requireDeskProjectCreate);
 desk.use("/projects/:id", requireDeskProject);
 desk.use(express.json({ limit: "2mb" }));
+mountDeskProduction(desk);
 mountDeskStudio(desk);
 mountDeskResources(desk);
 desk.use(handleDeskError);

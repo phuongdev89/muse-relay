@@ -4,7 +4,9 @@ import {
   deleteToolProject,
   getToolProject,
   listToolProjects,
+  subscribeToolProjectEvents,
 } from "../../lib/api";
+import { deskProductionStatusLabels, getDeskProductionStatus } from "../../lib/deskProduction";
 import { fmtRelativeAge, fmtTime } from "../../lib/format";
 import { tNow, useLang } from "../../lib/i18n";
 import {
@@ -76,9 +78,12 @@ type ManagerTone = "running" | "paused" | "error" | "ready" | "done" | "manual";
 function resolveManagerStatus(
   proj: ToolProject,
   t: ReturnType<typeof useLang>["t"],
+  now: number,
 ): { label: string; tone: ManagerTone } {
   if (isDeskOrchestrated(proj)) {
-    return { label: t("studio.statusAutoDesk"), tone: "ready" };
+    const status = getDeskProductionStatus(proj.desk_production, now);
+    const tone = status === "active" ? "running" : status === "idle" ? "ready" : "paused";
+    return { label: t(deskProductionStatusLabels[status]), tone };
   }
   if (!proj.manager?.enabled) {
     return { label: t("studio.statusManual"), tone: "manual" };
@@ -229,6 +234,54 @@ export function StudioView(props: {
     activeProject && (!projectId || activeProject.id === projectId),
   );
 
+  const deskCanvasId =
+    canRenderActiveCanvas && activeProject && isDeskOrchestrated(activeProject)
+      ? activeProject.id
+      : null;
+  const deskStatus = getDeskProductionStatus(activeProject?.desk_production, now);
+  const refreshDeskCanvas = useCallback(async (id: string) => {
+    const { project: fresh } = await getToolProject(id);
+    const current = activeProjectRef.current;
+    if (!fresh || current?.id !== id || (projectIdRef.current && projectIdRef.current !== id)) return;
+    if ((fresh.state_revision ?? 0) < (current.state_revision ?? 0)) return;
+    const currentDesk = current.desk_production;
+    const freshDesk = fresh.desk_production;
+    if (
+      currentDesk && freshDesk && currentDesk.session_id === freshDesk.session_id &&
+      freshDesk.command_sequence < currentDesk.command_sequence
+    ) return;
+    activeProjectRef.current = fresh;
+    setActiveProject(fresh);
+  }, []);
+  useEffect(() => {
+    if (!deskCanvasId) return;
+    let refreshing = false;
+    let pending = false;
+    let cancelled = false;
+    const refresh = async () => {
+      if (refreshing) {
+        pending = true;
+        return;
+      }
+      refreshing = true;
+      try {
+        do {
+          pending = false;
+          await refreshDeskCanvas(deskCanvasId);
+        } while (pending && !cancelled);
+      } finally {
+        refreshing = false;
+      }
+    };
+    const unsubscribe = subscribeToolProjectEvents(deskCanvasId, { onUpdate: () => void refresh() });
+    const timer = window.setInterval(() => void refresh(), 5000);
+    return () => {
+      cancelled = true;
+      unsubscribe();
+      window.clearInterval(timer);
+    };
+  }, [deskCanvasId, refreshDeskCanvas]);
+
   const activeCanvasTitle =
     canRenderActiveCanvas && activeProject?.name?.trim()
       ? activeProject.name.trim()
@@ -242,7 +295,7 @@ export function StudioView(props: {
   }, [activeCanvasTitle, onCanvasTitleChange]);
 
   const hasRunningProject = useMemo(
-    () => projects.some((p) => p.manager?.status === "running"),
+    () => projects.some((p) => p.manager?.status === "running" || p.desk_production?.session_id),
     [projects],
   );
 
@@ -383,17 +436,17 @@ export function StudioView(props: {
     let active = 0;
     let done = 0;
     for (const p of projects) {
-      if (p.manager?.status === "running") running++;
+      if (isDeskOrchestrated(p) ? getDeskProductionStatus(p.desk_production, now) === "active" : p.manager?.status === "running") running++;
       if (p.status === "done") done++;
       else active++;
     }
     return { total: projects.length, running, active, done };
-  }, [projects]);
+  }, [projects, now]);
 
   const filteredProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return projects.filter((p) => {
-      if (filter === "running" && p.manager?.status !== "running") return false;
+      if (filter === "running" && resolveManagerStatus(p, t, now).tone !== "running") return false;
       if (filter === "active" && p.status === "done") return false;
       if (filter === "done" && p.status !== "done") return false;
       if (!q) return true;
@@ -404,7 +457,7 @@ export function StudioView(props: {
         summary.topic.toLowerCase().includes(q)
       );
     });
-  }, [projects, filter, searchQuery]);
+  }, [projects, filter, searchQuery, t, now]);
 
   const modalNode = modalState.open ? (
     <ToolProjectModal
@@ -426,12 +479,13 @@ export function StudioView(props: {
     }
     onManagerConversation?.({
       projectId: activeProject.id,
-      conversationId: activeProject.manager?.conversation_id ?? null,
+      conversationId: activeProject.desk_production?.conversation_id ?? activeProject.manager?.conversation_id ?? null,
     });
   }, [
     canRenderActiveCanvas,
     activeProject?.id,
     activeProject?.manager?.conversation_id,
+    activeProject?.desk_production?.conversation_id,
     onManagerConversation,
   ]);
 
@@ -453,7 +507,9 @@ export function StudioView(props: {
 
   if (canRenderActiveCanvas && activeProject) {
     const isDeskManaged = isDeskOrchestrated(activeProject);
-    const isAutoCanvas = Boolean(activeProject.manager?.enabled) || isDeskManaged;
+    const isAutoCanvas = isDeskManaged
+      ? deskStatus === "active" || deskStatus === "idle"
+      : Boolean(activeProject.manager?.enabled);
     const CanvasComponent = isAutoCanvas ? CinemaFlowLlmCanvas : CinemaFlowCanvas;
     return (
       <section className="studio-pane studio-canvas-mode" aria-label={tool.name}>
@@ -463,6 +519,10 @@ export function StudioView(props: {
           muses={muses}
           openaiAgents={openaiAgents}
           inspectorOpen={inspectorOpen}
+          deskControls={isDeskManaged ? {
+            status: deskStatus,
+            onRefresh: () => refreshDeskCanvas(activeProject.id),
+          } : undefined}
           onToggleInspector={onToggleInspector}
           onBack={() => {
             openRequestIdRef.current = null;
@@ -688,8 +748,8 @@ export function StudioView(props: {
               const isDone = proj.status === "done";
               const isDesk = isDeskOrchestrated(proj);
               const managerEnabled = Boolean(proj.manager?.enabled);
-              const managerStatus = resolveManagerStatus(proj, t);
-              const isRunning = proj.manager?.status === "running";
+              const managerStatus = resolveManagerStatus(proj, t, now);
+              const isRunning = managerStatus.tone === "running";
               const isBusy = busyProjectIds.has(proj.id);
               const startDisabled = !isRunning && summary.sceneCount === 0;
 

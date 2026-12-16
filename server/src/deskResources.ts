@@ -4,12 +4,14 @@ import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { approveCinemaResource, parseTargetSpecFromNodeKey, type ApproveAssetMeta } from "./cinemaManager.js";
 import { db } from "./db.js";
 import { attachDeskAsset, deskAssetDto, getDeskAsset, listDeskAssets, resolveDeskAssetPath } from "./deskAssetStore.js";
-import { deskAudit, deskCreate, DeskError, deskPrincipal } from "./deskAuth.js";
+import { deskAudit, deskCreate, DeskError, deskOperatorFromRequest, deskPrincipal } from "./deskAuth.js";
 import { relayEvents } from "./events.js";
 import { MAX_GATEWAY_FILE_BYTES, saveGatewayFile, streamGatewayFileToResponse, unlinkGatewayDiskFiles } from "./files.js";
 import { validateRasterImage } from "./imageProviders.js";
 import { buildGroupRules, createRelayGroup, loadGroupRoster } from "./relay/groups.js";
-import { submitRelayMessageSync } from "./relay/queue.js";
+import { storeDeskGroupMessage } from "./deskGroupMessages.js";
+import { deskGroupAuthor } from "./deskProduction.js";
+import { guardDeskProductionWrite } from "./deskProductionRoutes.js";
 import { attachDeskCharacterReference, StudioError } from "./tools.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -287,6 +289,7 @@ export function mountDeskResources(router: Router): void {
       }
     }
 
+    guardDeskProductionWrite(req);
     const fingerprintPayload = rawTargetKey
       ? { sceneId, mime, kind, filename, sha256, targetKey: rawTargetKey, assetName, assetNodeKind: rawAssetNodeKind, assetPrompt }
       : { sceneId, mime, kind, filename, sha256 };
@@ -400,8 +403,11 @@ export function mountDeskResources(router: Router): void {
   });
 
   router.post("/projects/:id/groups/:groupId/messages", (req, res) => {
-    const ctx = projectContext(req, deskPrincipal(req).ownerId);
+    const principal = deskPrincipal(req);
+    const ctx = projectContext(req, principal.ownerId);
     const groupId = requestId(req, "groupId");
+    const author = deskGroupAuthor(ctx.projectId, principal.id, req.get("X-Desk-Session"), groupId, req.get("X-Desk-Owner-Message"));
+    const operator = deskOperatorFromRequest(req);
     const queued: Array<[string, string]> = [];
     const created = deskCreate(req, res, `group.message.${groupId}`, req.body, () => {
       groupFor(ctx, groupId);
@@ -423,14 +429,13 @@ export function mountDeskResources(router: Router): void {
         )
       `).get(groupId, ctx.ownerId);
       if (foreignMember) throw new DeskError(409, "group_membership_invalid");
-      const result = submitRelayMessageSync(ctx.ownerId, {
-        group_id: groupId,
-        action: "chat",
-        params: { prompt: text, ...(paths.length ? { reference_file_paths: paths } : {}) },
-      }, (recipient, id) => queued.push([recipient, id]));
-      if (result.status !== 201) throw new DeskError(result.status, String(result.body.error ?? "group_submit_failed"));
-      const [resourceId] = result.body.message_ids as string[];
-      return { ...result, resourceId: resourceId ?? groupId };
+      const result = storeDeskGroupMessage({
+        groupId, ownerId: ctx.ownerId, credentialId: principal.id,
+        agentName: author?.agentName ?? (operator.agentName ?? operator.credentialName).slice(0, 64),
+        text, paths, dispatch: author?.dispatch ?? true,
+        onMessageQueued: (recipient, id) => queued.push([recipient, id]),
+      });
+      return { status: 201, body: result, resourceId: result.id };
     });
     if (!created) return;
     for (const [recipient, id] of queued) relayEvents.emitMessageQueued(recipient, id);

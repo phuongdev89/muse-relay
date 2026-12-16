@@ -32,10 +32,10 @@ export function TimelinePreviewNodeCard(props: {
   isRefreshing?: boolean;
   refreshError?: string | null;
   refreshSignal?: number;
-  onInputPortClick: (e: ReactMouseEvent<HTMLButtonElement>) => void;
-  onConnectAllVideos: () => void;
+  onInputPortClick?: (e: ReactMouseEvent<HTMLButtonElement>) => void;
+  onConnectAllVideos?: () => void;
   onRefresh?: () => void | Promise<void>;
-  onDelete: () => void;
+  onDelete?: () => void;
 }) {
   const {
     position,
@@ -618,10 +618,11 @@ export function TimelinePreviewNodeCard(props: {
         type="button"
         className={`cf-port cf-port-in-top cf-port-timeline${isPortCompatible ? " compatible" : ""}${isPortHovered ? " hovered" : ""}`}
         data-port-in={TIMELINE_NODE_KEY}
+        disabled={!onInputPortClick}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.stopPropagation();
-          onInputPortClick(e);
+          onInputPortClick?.(e);
         }}
         title="Nhận kết nối từ cổng dưới các node Video"
         aria-label="Cổng vào node Preview Timeline"
@@ -652,19 +653,21 @@ export function TimelinePreviewNodeCard(props: {
               <RefreshIcon size={12} className={isRefreshing ? "cf-spin" : undefined} />
             </button>
           )}
-          <button
-            type="button"
-            className="btn-ghost btn-xs cf-release-del-btn nodrag"
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              onDelete();
-            }}
-            title="Xóa node Preview Timeline"
-            aria-label="Xóa node Preview Timeline"
-          >
-            <TrashIcon size={12} />
-          </button>
+          {onDelete && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs cf-release-del-btn nodrag"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete();
+              }}
+              title="Xóa node Preview Timeline"
+              aria-label="Xóa node Preview Timeline"
+            >
+              <TrashIcon size={12} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -829,7 +832,7 @@ export function TimelinePreviewNodeCard(props: {
           </>
         )}
 
-        {unconnectedCount > 0 && (
+        {onConnectAllVideos && unconnectedCount > 0 && (
           <button
             type="button"
             className="btn-ghost btn-xs cf-full-btn"

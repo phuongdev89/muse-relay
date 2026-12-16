@@ -8,6 +8,116 @@ servers:
 security:
 - DeskCredential: []
 paths:
+  /projects/{project_id}/production/start:
+    post:
+      operationId: startProduction
+      description: Open a single Desk session using an idempotent launch identifier. The first lease lasts 30 seconds.
+      parameters:
+      - $ref: '#/components/parameters/ProductionProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [launch_id]
+              properties:
+                launch_id: {type: string, format: uuid}
+                group_id: {type: string, format: uuid, description: A group attached to this project. Defaults to its Canvas conversation.}
+      responses:
+        '200': {$ref: '#/components/responses/ProductionHeartbeat'}
+        '409': {$ref: '#/components/responses/409'}
+  /projects/{project_id}/production/heartbeat:
+    post:
+      operationId: heartbeatProduction
+      description: A valid challenge renews the lease and rotates the challenge. Omitting it reads the current session without renewing or acknowledging any command.
+      parameters:
+      - $ref: '#/components/parameters/ProductionProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id]
+              properties:
+                session_id: {type: string, format: uuid}
+                challenge: {type: string, format: uuid}
+                ack_command: {type: integer, minimum: 1}
+                resume_revision: {type: integer, minimum: 0, description: Latest Canvas revision read before acknowledging Resume.}
+      responses:
+        '200': {$ref: '#/components/responses/ProductionHeartbeat'}
+        '409': {$ref: '#/components/responses/409'}
+  /projects/{project_id}/production/control:
+    post:
+      operationId: pauseProductionFromOwnerMessage
+      description: Revoke production permission immediately after interpreting a claimed owner message as a pause.
+      parameters:
+      - $ref: '#/components/parameters/ProductionProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id, action, message_id]
+              properties:
+                session_id: {type: string, format: uuid}
+                action: {const: pause}
+                message_id: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Updated state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  production: {$ref: '#/components/schemas/DeskProductionState'}
+        '409': {$ref: '#/components/responses/409'}
+  /projects/{project_id}/production/messages/{message_id}/claim:
+    post:
+      operationId: claimProductionOwnerMessage
+      description: Claim the oldest unclaimed authenticated owner message once, before interpreting it.
+      parameters:
+      - $ref: '#/components/parameters/ProductionProjectId'
+      - $ref: '#/components/parameters/ProductionMessageId'
+      - $ref: '#/components/parameters/DeskSession'
+      responses:
+        '200':
+          description: Claimed message
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: {$ref: '#/components/schemas/ProductionOwnerMessage'}
+        '409': {$ref: '#/components/responses/409'}
+  /projects/{project_id}/production/messages/{message_id}/complete:
+    post:
+      operationId: completeProductionOwnerMessage
+      description: Complete a claimed message. An optional response is posted atomically under the session agent name.
+      parameters:
+      - $ref: '#/components/parameters/ProductionProjectId'
+      - $ref: '#/components/parameters/ProductionMessageId'
+      - $ref: '#/components/parameters/DeskSession'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: {type: string, minLength: 1, maxLength: 4000}
+      responses:
+        '200':
+          description: Completed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  complete: {const: true}
+        '409': {$ref: '#/components/responses/409'}
   /capabilities:
     get:
       operationId: getCapabilities
@@ -908,6 +1018,21 @@ components:
       type: http
       scheme: bearer
   parameters:
+    ProductionProjectId:
+      name: project_id
+      in: path
+      required: true
+      schema: {type: string}
+    ProductionMessageId:
+      name: message_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    DeskSession:
+      name: X-Desk-Session
+      in: header
+      required: true
+      schema: {type: string, format: uuid}
     IdempotencyKey:
       name: Idempotency-Key
       in: header
@@ -919,6 +1044,47 @@ components:
         pattern: ^[\x21-\x2b\x2d-\x7e]+$
       description: Giữ nguyên khóa và payload khi gửi lại cùng một thao tác.
   schemas:
+    DeskProductionState:
+      type: object
+      required: [status, connected, expires_at, command_sequence, group_id, session_id, conversation_id, chat_project_id]
+      properties:
+        status:
+          enum: [idle, active, paused, disconnected, resume_pending, stop_pending, stopped]
+        connected: {type: boolean}
+        expires_at: {type: [string, 'null'], format: date-time}
+        command_sequence: {type: integer, minimum: 0}
+        group_id: {type: [string, 'null'], format: uuid}
+        session_id: {type: [string, 'null'], format: uuid}
+        conversation_id: {type: [string, 'null'], format: uuid}
+        chat_project_id: {type: [string, 'null'], format: uuid}
+    ProductionOwnerMessage:
+      type: object
+      required: [id, group_id, text, created_at, can_produce]
+      properties:
+        id: {type: string, format: uuid}
+        group_id: {type: string, format: uuid}
+        text: {type: string}
+        created_at: {type: string, format: date-time}
+        can_produce: {type: boolean, description: The message arrived while production permission was active. Current authorization is checked again when applying an action.}
+    ProductionHeartbeat:
+      type: object
+      required: [production, session_id, challenge, commands, messages]
+      properties:
+        production: {$ref: '#/components/schemas/DeskProductionState'}
+        session_id: {type: string, format: uuid}
+        challenge: {type: [string, 'null'], format: uuid}
+        commands:
+          type: array
+          maxItems: 1
+          items:
+            type: object
+            required: [sequence, action]
+            properties:
+              sequence: {type: integer, minimum: 1}
+              action: {enum: [pause, resume, stop]}
+        messages:
+          type: array
+          items: {$ref: '#/components/schemas/ProductionOwnerMessage'}
     Error:
       type: object
       properties:
@@ -939,6 +1105,7 @@ components:
     Project:
       type: object
       properties:
+        desk_production: {$ref: '#/components/schemas/DeskProductionState'}
         id:
           type: string
           format: uuid
