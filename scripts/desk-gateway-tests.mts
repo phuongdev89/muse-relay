@@ -135,13 +135,13 @@ try {
     VALUES (?, ?, 'Fixture image fallback', 'http://127.0.0.1', 'fixture-image', 'fixture-key', 'image')
   `).run(imageAgentId, owner.id);
   fixture.close();
-  const draft = { name: "Desk acceptance", orchestrator: "desk" };
+  const draft = { name: "Desk acceptance", orchestrator: "desk", tool_id: "cinemaflow" };
   await request("POST", desk + "/projects", reader.token, 403, draft, "project-key");
   await request("POST", desk + "/projects", writer.token, 400, draft);
   const [first, second] = await Promise.all([
     request("POST", desk + "/projects", writer.token, 201, draft, "project-key"),
     request("POST", desk + "/projects", writer.token, 201, {
-      orchestrator: draft.orchestrator, name: draft.name,
+      orchestrator: draft.orchestrator, name: draft.name, tool_id: draft.tool_id,
     }, "project-key"),
   ]);
   assert.equal(first.project.id, second.project.id);
@@ -177,8 +177,8 @@ try {
   await request("PATCH", project + "/config", writer.token, 200, { video_count: 1 });
   const ingredients = await request("POST", desk + "/projects", writer.token, 201, {
     name: "Ingredients acceptance",
-    tool_id: "ingredients",
   }, "ingredients-project");
+  assert.equal(ingredients.project.tool_id, "ingredients");
   const ingredientProjects = await request("GET", "/api/tools/projects?tool_id=ingredients", admin);
   assert.deepEqual(ingredientProjects.projects.map((row: { id: string }) => row.id), [ingredients.project.id]);
   console.log("PASS concurrent creates share one Studio project and detect conflicting replay");

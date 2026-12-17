@@ -82,7 +82,7 @@ test("Desk enables Cinema Manager and exposes scoped, idempotent production star
   let projectId: string | undefined;
   try {
     const created = await request("/projects", {
-      name: "Manager startup regression", orchestrator: "cinema_manager", openai_agent_id: agentId, muse_recipients: [recipient],
+      name: "Manager startup regression", tool_id: "cinemaflow", orchestrator: "cinema_manager", openai_agent_id: agentId, muse_recipients: [recipient],
     });
     assert.equal(created.status, 201, JSON.stringify(created.body));
     projectId = created.body.project.id;

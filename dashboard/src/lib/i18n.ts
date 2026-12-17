@@ -1121,6 +1121,7 @@ const VI = {
   "studio.failoverTurnsLeft": "{count} lượt còn lại",
   "studio.fleetLabel": "Hạm đội sản xuất",
   "studio.noMusesAssigned": "Chưa gắn Muse",
+  "studio.fleetCount": "{count} Muse",
 
   // CinemaFlow Canvas
   "cf.backToProjects": "Lịch sử Project",
@@ -2516,6 +2517,7 @@ const EN: Record<I18nKey, string> = {
   "studio.failoverTurnsLeft": "{count} turns left",
   "studio.fleetLabel": "Production fleet",
   "studio.noMusesAssigned": "No Muses assigned",
+  "studio.fleetCount": "{count} Muse(s)",
 
   // CinemaFlow Canvas
   "cf.backToProjects": "Project History",

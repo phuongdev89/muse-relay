@@ -173,6 +173,7 @@ export interface ToolProjectSummary {
   muse_recipients: string[];
   topic: string;
   scene_count: number;
+  thumbnail_path: string | null;
   state_revision: number;
   status: ToolProjectStatus;
   created_at: string;
@@ -310,6 +311,8 @@ export interface CinemaFlowScenePlan {
   videoPrompt: string;
   scaleAnchorDesc: string;
   stateChange: string;
+  requiresExternalFirstLastFrame?: boolean;
+  externalServiceNote?: string;
 }
 
 export interface CinemaFlowStoryboard {
@@ -515,6 +518,81 @@ function extractSummaryFromState(state: Record<string, unknown>): {
   return { topic, scene_count: sceneCount };
 }
 
+function readMediaFilePath(raw: unknown): string | undefined {
+  if (typeof raw === "string") return nonEmptyString(raw);
+  if (isRecord(raw)) return nonEmptyString(raw.file_path);
+  return undefined;
+}
+
+function extractThumbnailPathFromState(
+  state: Record<string, unknown>,
+  ownerId: string,
+): string | null {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (raw: unknown) => {
+    const fp = readMediaFilePath(raw);
+    if (!fp || !fp.startsWith("gw://") || seen.has(fp)) return;
+    seen.add(fp);
+    candidates.push(fp);
+  };
+
+  if (Array.isArray(state.scenes)) {
+    for (const scene of state.scenes) {
+      if (!isRecord(scene)) continue;
+      if (isRecord(scene.startFrame)) {
+        pushCandidate(scene.startFrame.selected);
+        if (Array.isArray(scene.startFrame.selectedImages)) {
+          pushCandidate(scene.startFrame.selectedImages[0]);
+        }
+      }
+      if (isRecord(scene.endFrame)) {
+        pushCandidate(scene.endFrame.selected);
+      }
+    }
+  }
+  if (Array.isArray(state.assets)) {
+    for (const asset of state.assets) {
+      if (!isRecord(asset)) continue;
+      pushCandidate(asset.selected);
+    }
+  }
+  if (Array.isArray(state.characters)) {
+    for (const ch of state.characters) {
+      if (!isRecord(ch) || !Array.isArray(ch.images)) continue;
+      pushCandidate(ch.images[0]);
+    }
+  }
+  if (Array.isArray(state.characterImages)) {
+    pushCandidate(state.characterImages[0]);
+  }
+  if (Array.isArray(state.scenes)) {
+    for (const scene of state.scenes) {
+      if (!isRecord(scene)) continue;
+      if (isRecord(scene.startFrame) && Array.isArray(scene.startFrame.candidates)) {
+        pushCandidate(scene.startFrame.candidates[0]);
+      }
+      if (isRecord(scene.endFrame) && Array.isArray(scene.endFrame.candidates)) {
+        pushCandidate(scene.endFrame.candidates[0]);
+      }
+    }
+  }
+  if (Array.isArray(state.assets)) {
+    for (const asset of state.assets) {
+      if (!isRecord(asset) || !Array.isArray(asset.candidates)) continue;
+      pushCandidate(asset.candidates[0]);
+    }
+  }
+
+  for (const fp of candidates.slice(0, 12)) {
+    const file = getGatewayFileForOwner(fp, ownerId);
+    if (file && (file.mime_type || "").toLowerCase().startsWith("image/")) {
+      return fp;
+    }
+  }
+  return null;
+}
+
 function rowToDeskOperator(row: ToolProjectDbRow): DeskOperatorSummary | null {
   if (!row.desk_credential_id && !row.desk_agent_name && !row.desk_agent_model) {
     return null;
@@ -645,6 +723,7 @@ function rowToProjectSummary(row: ToolProjectDbRow): ToolProjectSummary {
     muse_recipients: parseMuseRecipients(row.muse_recipients_json),
     topic,
     scene_count,
+    thumbnail_path: extractThumbnailPathFromState(state, row.owner_id),
     state_revision:
       typeof row.state_revision === "number" && Number.isFinite(row.state_revision)
         ? row.state_revision
@@ -6201,6 +6280,13 @@ const deskScenePlan = (raw: unknown, index: number, total: number): CinemaFlowSc
     throw new StudioError(400, "invalid_duration_seconds");
   }
   const role = readText("role");
+  const rawExternal =
+    raw.requiresExternalFirstLastFrame ?? raw.requires_external_first_last_frame;
+  if (rawExternal !== undefined && typeof rawExternal !== "boolean") {
+    throw new StudioError(400, "invalid_requires_external_first_last_frame");
+  }
+  const externalServiceNote =
+    readText("externalServiceNote") || readText("external_service_note");
   return {
     id: raw.id,
     nameVi: readText("nameVi") || `Cảnh ${index + 1}`,
@@ -6212,6 +6298,8 @@ const deskScenePlan = (raw: unknown, index: number, total: number): CinemaFlowSc
     videoPrompt: readText("videoPrompt"),
     scaleAnchorDesc: readText("scaleAnchorDesc"),
     stateChange: readText("stateChange"),
+    ...(rawExternal === true ? { requiresExternalFirstLastFrame: true } : {}),
+    ...(externalServiceNote ? { externalServiceNote } : {}),
   };
 };
 

@@ -325,12 +325,104 @@ function buildMockCinemaFlowProject(): ToolProject {
   };
 }
 
+function buildMockIngredientsProjects(): ToolProject[] {
+  const now = Date.now();
+  return [
+    {
+      id: "ing-mock-1",
+      tool_id: "ingredients",
+      name: "Chiến dịch giới thiệu trà ô long mùa thu — bản mở rộng 40 giây cho kênh dọc",
+      description: "1 ảnh đầu + 2 ảnh giữ nhận diện nhân vật, mô tả trạng thái kết thúc trong prompt.",
+      openai_agent_id: "",
+      orchestrator: "desk",
+      desk_operator: {
+        credential_id: "cred-1",
+        credential_name: "muse-desk",
+        agent_name: "Antigravity",
+        model: "Gemini 4 Hydrogen",
+      },
+      desk_production: {
+        status: "active",
+        connected: true,
+        expires_at: new Date(now + 60_000).toISOString(),
+        command_sequence: 3,
+        group_id: null,
+        session_id: "sess-ing-1",
+        conversation_id: null,
+        chat_project_id: null,
+      },
+      muse_recipients: mockMuses.map((m) => m.recipient),
+      status: "active",
+      state: {},
+      topic: "Rót trà ô long ấm trong tiệm gỗ chiều thu, chuyển dần sang cận cảnh chén trà bốc khói",
+      scene_count: 5,
+      thumbnail_path: "gw://mock-thumb-ing-1/opening.png",
+      state_revision: 4,
+      created_at: new Date(now - 7200_000).toISOString(),
+      updated_at: new Date(now - 120_000).toISOString(),
+    },
+    {
+      id: "ing-mock-2",
+      tool_id: "ingredients",
+      name: "Review máy pha cà phê mini tại nhà",
+      description: "Chạy tự động theo nguyên liệu cảnh mở đầu.",
+      openai_agent_id: mockOpenAIAgents[0].id,
+      orchestrator: "cinema_manager",
+      manager: {
+        enabled: 1,
+        status: "running",
+        conversation_id: "conv-ing-mock-2",
+        group_id: "grp-ing-mock-2",
+        chat_project_id: "prj-ing-mock-2",
+        controller_recipient: null,
+        secondary_openai_agent_id: null,
+        secondary_controller_recipient: null,
+        active_controller_slot: 1,
+        secondary_turns_remaining: 0,
+      },
+      muse_recipients: mockMuses.slice(0, 2).map((m) => m.recipient),
+      status: "active",
+      state: {},
+      topic: "Chiết xuất espresso crema vàng óng trên bàn đá",
+      scene_count: 4,
+      thumbnail_path: "gw://mock-thumb-ing-2/hero.png",
+      state_revision: 2,
+      created_at: new Date(now - 86400_000).toISOString(),
+      updated_at: new Date(now - 600_000).toISOString(),
+    },
+    {
+      id: "ing-mock-3",
+      tool_id: "ingredients",
+      name: "Lookbook áo khoác linen tối giản",
+      description: "",
+      openai_agent_id: mockOpenAIAgents[0].id,
+      orchestrator: "cinema_manager",
+      manager: {
+        enabled: 0,
+        status: "idle",
+        conversation_id: "conv-ing-mock-3",
+        group_id: "grp-ing-mock-3",
+        chat_project_id: "prj-ing-mock-3",
+      },
+      muse_recipients: mockMuses.map((m) => m.recipient),
+      status: "done",
+      state: {},
+      topic: "Dạo bước dưới nắng sớm qua hành lang bê tông",
+      scene_count: 3,
+      thumbnail_path: null,
+      state_revision: 8,
+      created_at: new Date(now - 3 * 86400_000).toISOString(),
+      updated_at: new Date(now - 86400_000).toISOString(),
+    },
+  ];
+}
+
 /** Installs the fetch intercept covering the local owner + v1 gateway surface. */
 export function installMockHarness(): void {
   setAuthToken("mock-owner-token");
   let keys: ApiKeyRow[] = [...mockApiKeys];
   let mockMuseRows = [...mockMuses];
-  let mockToolProjects: ToolProject[] = [buildMockCinemaFlowProject()];
+  let mockToolProjects: ToolProject[] = [buildMockCinemaFlowProject(), ...buildMockIngredientsProjects()];
 
   // QA send log: every intercepted submit_message edge call lands here so the
   // Enter-repro script can assert "did the send actually happen" without a
@@ -821,7 +913,13 @@ export function installMockHarness(): void {
 
     // ---- Mock Tool Studio Projects (/api/tools/projects*) --------------------
     if (path === "/api/tools/projects") {
-      if (method === "GET") return respond({ projects: mockToolProjects });
+      if (method === "GET") {
+        const reqToolId = new URL(url, window.location.origin).searchParams.get("tool_id")?.trim();
+        const filtered = reqToolId
+          ? mockToolProjects.filter((p) => p.tool_id === reqToolId)
+          : mockToolProjects;
+        return respond({ projects: filtered });
+      }
       if (method === "POST") {
         let body: Record<string, unknown> = {};
         try {

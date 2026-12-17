@@ -2487,6 +2487,10 @@ function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | 
       typeof r.scene_count === "number" && Number.isFinite(r.scene_count)
         ? r.scene_count
         : undefined,
+    thumbnail_path:
+      typeof r.thumbnail_path === "string" && r.thumbnail_path.trim()
+        ? r.thumbnail_path.trim()
+        : null,
     ...(typeof r.state_revision === "number" && Number.isFinite(r.state_revision)
       ? { state_revision: r.state_revision }
       : {}),

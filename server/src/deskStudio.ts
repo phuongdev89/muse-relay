@@ -73,7 +73,16 @@ export function mountDeskStudio(router: Router): void {
       const body: unknown = req.body;
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new StudioError(400, "invalid_body");
       const input = body as Record<string, unknown>;
-      const toolId = input.tool_id === undefined || input.tool_id === null ? "cinemaflow" : input.tool_id;
+      let toolId: unknown = input.tool_id;
+      if (toolId === undefined || toolId === null) {
+        if (input.studio_type !== undefined && input.studio_type !== null) {
+          if (input.studio_type === "ingredients") toolId = "ingredients";
+          else if (input.studio_type === "start_end_frames") toolId = "cinemaflow";
+          else throw new StudioError(400, "invalid_studio_type");
+        } else {
+          toolId = "ingredients";
+        }
+      }
       const orchestrator = parseStudioOrchestrator(input.orchestrator, "desk");
       createdProject = createStudioProject(ownerId, {
         ...input,

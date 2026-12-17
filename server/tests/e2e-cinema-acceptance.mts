@@ -159,7 +159,7 @@ async function runMode(mode: "start_end" | "ingredients", baseUrl: string) {
       agentId,
       "--duration",
       "5",
-      ...(mode === "ingredients" ? ["--studio-type", "ingredients"] : []),
+      ...(mode === "start_end" ? ["--studio-type", "start_end_frames"] : []),
     ];
     const initRes = await runCli(initArgs, cliEnv);
     assert.equal(initRes.ok, true, `init failed: ${JSON.stringify(initRes)}`);
@@ -173,7 +173,17 @@ async function runMode(mode: "start_end" | "ingredients", baseUrl: string) {
       assert.equal(
         initFetchedProject?.tool_id,
         "ingredients",
-        `expected project.tool_id === "ingredients" after init, got ${String(initFetchedProject?.tool_id)}`,
+        `expected project.tool_id === "ingredients" by default after init, got ${String(initFetchedProject?.tool_id)}`,
+      );
+    }
+    if (mode === "start_end") {
+      const getInit = await httpJson(baseUrl, "GET", `/api/desk/v1/projects/${projectId}`, sessionToken);
+      assert.equal(getInit.status, 200);
+      const initFetchedProject = getInit.data.project as Record<string, unknown> | undefined;
+      assert.equal(
+        initFetchedProject?.tool_id,
+        "cinemaflow",
+        `expected explicit --studio-type start_end_frames -> tool_id === "cinemaflow", got ${String(initFetchedProject?.tool_id)}`,
       );
     }
 

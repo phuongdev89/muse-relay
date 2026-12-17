@@ -36,9 +36,10 @@ export function ResourceThumbImage(props: {
   alt: string;
   className?: string;
   fullRes?: boolean;
+  placeholder?: React.ReactNode;
   onDimensions?: (dims: MediaDimensions) => void;
 }) {
-  const { path, alt, className, fullRes = false, onDimensions } = props;
+  const { path, alt, className, fullRes = false, placeholder, onDimensions } = props;
   const [url, setUrl] = useState<string | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const onDimensionsRef = useRef(onDimensions);
@@ -64,6 +65,7 @@ export function ResourceThumbImage(props: {
   }, [url]);
 
   if (!url) {
+    if (placeholder !== undefined) return <>{placeholder}</>;
     return (
       <div className="cf-media-placeholder">
         <ImageIcon size={20} />
