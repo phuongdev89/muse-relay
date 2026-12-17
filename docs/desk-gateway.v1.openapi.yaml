@@ -1112,7 +1112,9 @@ components:
         tool_id:
           type: string
           enum:
+          - ingredients
           - cinemaflow
+          default: ingredients
         name:
           type: string
         description:
@@ -1292,6 +1294,19 @@ components:
           - 'null'
           maxLength: 500
         orchestrator: {$ref: '#/components/schemas/Orchestrator'}
+        tool_id:
+          type: string
+          enum:
+          - ingredients
+          - cinemaflow
+          default: ingredients
+          description: Mặc định là ingredients khi bỏ trống; chỉ định cinemaflow nếu muốn Start-End Frames.
+        studio_type:
+          type: string
+          enum:
+          - ingredients
+          - start_end_frames
+          description: Tùy chọn tương thích CLI; ánh xạ sang tool_id khi tool_id không được truyền.
         openai_agent_id:
           type: string
           format: uuid

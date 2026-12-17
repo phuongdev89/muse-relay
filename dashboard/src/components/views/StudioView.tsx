@@ -26,6 +26,7 @@ import {
   BotIcon,
   CheckIcon,
   EditIcon,
+  ImageIcon,
   LayersIcon,
   PanelRightIcon,
   PlayIcon,
@@ -34,12 +35,14 @@ import {
   SearchIcon,
   StopIcon,
   TrashIcon,
+  UsersIcon,
   WandIcon,
   XIcon,
 } from "../common/Icons";
 import { NavigationLink } from "../common/NavigationLink";
 import { ErrorMsg, Modal, toast } from "../common/ui";
 import { ToolProjectModal } from "../modals/ToolProjectModal";
+import { ResourceThumbImage } from "../studio/canvasMedia";
 import { ProjectDoneButton } from "../studio/ProjectDoneButton";
 import { CinemaFlowCanvas } from "./CinemaFlowCanvas";
 import { CinemaFlowLlmCanvas } from "./CinemaFlowLlmCanvas";
@@ -591,65 +594,31 @@ export function StudioView(props: {
 
       {projects.length > 0 && (
         <div className="studio-command-bar">
-          <div className="studio-stats-strip" role="group" aria-label={tool.name}>
-            <button
-              type="button"
-              className={`studio-stat-pill${filter === "all" ? " is-selected" : ""}`}
-              onClick={() => setFilter("all")}
-            >
-              <span className="studio-stat-label">{t("studio.statTotal")}</span>
-              <strong className="studio-stat-value">{stats.total}</strong>
-            </button>
-            <button
-              type="button"
-              className={`studio-stat-pill tone-running${stats.running > 0 ? " has-live" : ""}${filter === "running" ? " is-selected" : ""}`}
-              onClick={() => setFilter("running")}
-            >
-              <span className="studio-live-dot" aria-hidden="true" />
-              <span className="studio-stat-label">{t("studio.statRunning")}</span>
-              <strong className="studio-stat-value">{stats.running}</strong>
-            </button>
-            <button
-              type="button"
-              className={`studio-stat-pill tone-active${filter === "active" ? " is-selected" : ""}`}
-              onClick={() => setFilter("active")}
-            >
-              <span className="studio-stat-label">{t("studio.statActive")}</span>
-              <strong className="studio-stat-value">{stats.active}</strong>
-            </button>
-            <button
-              type="button"
-              className={`studio-stat-pill tone-done${filter === "done" ? " is-selected" : ""}`}
-              onClick={() => setFilter("done")}
-            >
-              <span className="studio-stat-label">{t("studio.statDone")}</span>
-              <strong className="studio-stat-value">{stats.done}</strong>
-            </button>
+          <div className="studio-stats-strip" role="tablist" aria-label={tool.name}>
+            {(
+              [
+                ["all", t("studio.filterAll"), stats.total, ""],
+                ["running", t("studio.filterRunning"), stats.running, "tone-running"],
+                ["active", t("studio.filterActive"), stats.active, "tone-active"],
+                ["done", t("studio.filterDone"), stats.done, "tone-done"],
+              ] as const
+            ).map(([key, label, count, tone]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={filter === key}
+                className={`studio-stat-pill${tone ? ` ${tone}` : ""}${key === "running" && stats.running > 0 ? " has-live" : ""}${filter === key ? " is-selected" : ""}`}
+                onClick={() => setFilter(key)}
+              >
+                {key === "running" && <span className="studio-live-dot" aria-hidden="true" />}
+                <span className="studio-stat-label">{label}</span>
+                <strong className="studio-stat-value">{count}</strong>
+              </button>
+            ))}
           </div>
 
           <div className="studio-toolbar-controls">
-            <div className="filter-pills" role="tablist" aria-label={t("studio.filterAll")}>
-              {(
-                [
-                  ["all", t("studio.filterAll")],
-                  ["running", t("studio.filterRunning")],
-                  ["active", t("studio.filterActive")],
-                  ["done", t("studio.filterDone")],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === key}
-                  className={`filter-pill${filter === key ? " on" : ""}`}
-                  onClick={() => setFilter(key)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
             <div className="studio-search-wrap">
               <SearchIcon size={14} className="studio-search-icon" />
               <input
@@ -806,6 +775,17 @@ export function StudioView(props: {
                       ? "is-paused"
                       : "";
 
+              const fleetNames = workerRecipients.map((rec) => {
+                const m = museMap.get(rec.toLowerCase());
+                const caps = [m?.cap_image ? t("studio.capImage") : null, m?.cap_video ? t("studio.capVideo") : null]
+                  .filter(Boolean)
+                  .join("/");
+                const nm = m ? m.name : rec.slice(0, 8);
+                return caps ? `${nm} (${caps})` : nm;
+              });
+              const fleetTooltip = fleetNames.length > 0 ? fleetNames.join(", ") : t("studio.noMusesAssigned");
+              const snippetText = summary.topic || proj.description?.trim() || "";
+
               return (
                 <article
                   key={proj.id}
@@ -813,116 +793,107 @@ export function StudioView(props: {
                 >
                   <div className="studio-card-accent" aria-hidden="true" />
 
-                  <div className="studio-project-card-head">
-                    <div className="studio-project-titles">
-                      <h3>{proj.name}</h3>
-                      {proj.description && (
-                        <p className="studio-project-desc">{proj.description}</p>
+                  <div className="studio-card-top">
+                    <div className="studio-card-thumb" aria-hidden="true">
+                      {proj.thumbnail_path ? (
+                        <ResourceThumbImage
+                          path={proj.thumbnail_path}
+                          alt={proj.name}
+                          className="studio-card-thumb-img"
+                          placeholder={
+                            <div className="studio-card-thumb-fallback">
+                              <ImageIcon size={17} />
+                            </div>
+                          }
+                        />
+                      ) : (
+                        <div className="studio-card-thumb-fallback">
+                          <WandIcon size={16} />
+                          <span className="studio-card-thumb-badge">{tool.shortBadge}</span>
+                        </div>
                       )}
                     </div>
-                    <div className="studio-project-badges">
-                      <span className={`studio-status-badge tone-${managerStatus.tone}`}>
-                        {managerStatus.tone === "running" && (
-                          <span className="studio-live-dot" aria-hidden="true" />
-                        )}
-                        <span>{managerStatus.label}</span>
-                      </span>
-                      {isDone && (
-                        <span className="studio-done-badge">
-                          <CheckIcon size={11} />
-                          <span>{t("studio.doneBadge")}</span>
-                        </span>
-                      )}
-                      <span className="studio-scene-badge">
-                        <LayersIcon size={11} />
-                        <span>
-                          {summary.sceneCount > 0
-                            ? t("studio.scenesBadge", { count: summary.sceneCount })
-                            : t("studio.noPlanYet")}
-                        </span>
-                      </span>
-                    </div>
-                  </div>
 
-                  {summary.topic && (
-                    <div className="studio-project-topic" title={summary.topic}>
-                      <span className="studio-topic-mark" aria-hidden="true" />
-                      <span className="studio-topic-text">{summary.topic}</span>
-                    </div>
-                  )}
-
-                  <div className="studio-project-fleet">
-                    <div className="studio-project-controllers">
-                      <span
-                        className={`studio-agent-pill openai${
-                          proj.manager?.active_controller_slot === 1 && isRunning
-                            ? " is-active-slot"
-                            : ""
-                        }`}
-                      >
-                        <BotIcon size={12} />
-                        <span>{primaryLabel}</span>
-                      </span>
-
-                      {!isDesk && hasSecondary && secondaryLabel && (
-                        <span
-                          className={`studio-agent-pill secondary${
-                            failoverSlot2Active ? " is-failover-active" : ""
-                          }`}
-                        >
-                          <span className="studio-backup-tag">
-                            {failoverSlot2Active
-                              ? t("studio.failoverActiveBadge")
-                              : t("studio.secondaryBadge")}
+                    <div className="studio-card-info">
+                      <div className="studio-project-card-head">
+                        <div className="studio-project-titles">
+                          <h3 title={proj.name}>{proj.name}</h3>
+                        </div>
+                        <div className="studio-project-badges">
+                          <span className={`studio-status-badge tone-${managerStatus.tone}`}>
+                            {managerStatus.tone === "running" && (
+                              <span className="studio-live-dot" aria-hidden="true" />
+                            )}
+                            <span>{managerStatus.label}</span>
                           </span>
-                          <span>{secondaryLabel}</span>
-                          {failoverSlot2Active && turnsRemaining > 0 && (
-                            <span className="studio-turns-tag">
-                              {t("studio.failoverTurnsLeft", { count: turnsRemaining })}
+                          {isDone && (
+                            <span className="studio-done-badge">
+                              <CheckIcon size={11} />
+                              <span>{t("studio.doneBadge")}</span>
                             </span>
                           )}
-                        </span>
-                      )}
-                    </div>
+                        </div>
+                      </div>
 
-                    <div className="studio-project-agents" aria-label={t("studio.fleetLabel")}>
-                      {workerRecipients.length === 0 ? (
-                        <span className="studio-no-muses">{t("studio.noMusesAssigned")}</span>
-                      ) : (
-                        workerRecipients.map((rec) => {
-                          const m = museMap.get(rec.toLowerCase());
-                          return (
-                            <span key={rec} className="studio-agent-pill muse">
-                              <span className="studio-muse-nm">
-                                {m ? m.name : rec.slice(0, 8)}
+                      <div className="studio-card-meta">
+                        <span className="studio-scene-badge">
+                          <LayersIcon size={11} />
+                          <span>
+                            {summary.sceneCount > 0
+                              ? t("studio.scenesBadge", { count: summary.sceneCount })
+                              : t("studio.noPlanYet")}
+                          </span>
+                        </span>
+
+                        <span
+                          className={`studio-agent-pill openai${
+                            proj.manager?.active_controller_slot === 1 && isRunning
+                              ? " is-active-slot"
+                              : ""
+                          }`}
+                          title={primaryLabel}
+                        >
+                          <BotIcon size={11} />
+                          <span className="studio-pill-truncate">{primaryLabel}</span>
+                        </span>
+
+                        {!isDesk && hasSecondary && secondaryLabel && failoverSlot2Active && (
+                          <span
+                            className="studio-agent-pill secondary is-failover-active"
+                            title={secondaryLabel}
+                          >
+                            <span className="studio-backup-tag">{t("studio.failoverActiveBadge")}</span>
+                            {turnsRemaining > 0 && (
+                              <span className="studio-turns-tag">
+                                {t("studio.failoverTurnsLeft", { count: turnsRemaining })}
                               </span>
-                              {m?.cap_image && (
-                                <span className="studio-cap-tag cap-image">
-                                  {t("studio.capImage")}
-                                </span>
-                              )}
-                              {m?.cap_video && (
-                                <span className="studio-cap-tag cap-video">
-                                  {t("studio.capVideo")}
-                                </span>
-                              )}
-                            </span>
-                          );
-                        })
+                            )}
+                          </span>
+                        )}
+
+                        <span
+                          className="studio-fleet-pill"
+                          title={fleetTooltip}
+                          aria-label={t("studio.fleetLabel")}
+                        >
+                          <UsersIcon size={11} />
+                          <span>
+                            {workerRecipients.length > 0
+                              ? t("studio.fleetCount", { count: workerRecipients.length })
+                              : t("studio.noMusesAssigned")}
+                          </span>
+                        </span>
+                      </div>
+
+                      {snippetText && (
+                        <p className="studio-card-snippet" title={snippetText}>
+                          {snippetText}
+                        </p>
                       )}
                     </div>
                   </div>
 
                   <div className="studio-project-foot">
-                    <span
-                      className="studio-project-time"
-                      title={stamp ? fmtTime(stamp, lang) : ""}
-                    >
-                      {stamp
-                        ? t("studio.updatedAt", { time: fmtRelativeAge(stamp, lang, now) })
-                        : ""}
-                    </span>
-
                     <div className="studio-project-actions">
                       <div className="studio-actions-primary">
                         <NavigationLink
@@ -960,9 +931,19 @@ export function StudioView(props: {
                       </div>
 
                       <div className="studio-actions-secondary">
+                        {stamp && (
+                          <span
+                            className="studio-project-time"
+                            title={fmtTime(stamp, lang)}
+                          >
+                            {fmtRelativeAge(stamp, lang, now)}
+                          </span>
+                        )}
                         <button
                           type="button"
                           className="btn-ghost btn-sm"
+                          title={t("studio.editProject")}
+                          aria-label={t("studio.editProject")}
                           onClick={() => setModalState({ open: true, project: proj })}
                         >
                           <EditIcon size={12} />
@@ -972,6 +953,8 @@ export function StudioView(props: {
                         <button
                           type="button"
                           className="btn-ghost btn-sm danger"
+                          title={t("studio.deleteProject")}
+                          aria-label={t("studio.deleteProject")}
                           onClick={() => {
                             setDeleteError("");
                             setDeleteTarget(proj);

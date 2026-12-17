@@ -710,6 +710,7 @@ test("5b. Dispatch ref limits: tools collectLlmNodeReferencePaths, enqueueDeskSt
     {
       name: `Ref Limits ${randomUUID()}`,
       orchestrator: "desk",
+      tool_id: "cinemaflow",
       muse_recipients: [worker.recipient],
     },
     { "idempotency-key": randomUUID() },

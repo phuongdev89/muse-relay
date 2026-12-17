@@ -559,6 +559,7 @@ export interface ToolProject {
   state: CinemaFlowProjectState | Record<string, unknown> | null;
   topic?: string;
   scene_count?: number;
+  thumbnail_path?: string | null;
   state_revision?: number;
   active_jobs?: ToolGenerationJob[];
   created_at: string;

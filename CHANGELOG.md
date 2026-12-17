@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Mặc định Desk Ingredients và gọn hóa dashboard Tool Studio
+
+- Mặc định tạo project Desk (`POST /api/desk/v1/projects`) sang chế độ `ingredients` khi không truyền `tool_id`/`studio_type` (vẫn tôn trọng lựa chọn tường minh `cinemaflow` hoặc `studio_type: "start_end_frames"`), đồng bộ tài liệu OpenAPI `docs/desk-gateway.v1.openapi.yaml` và hỗ trợ lưu cờ `requiresExternalFirstLastFrame` / `externalServiceNote` trên scene plan.
+- Bổ sung trường nhẹ `thumbnail_path` (kiểm tra quyền sở hữu media `gw://`, không trả full `scenes`) trong `GET /api/tools/projects` để hiển thị preview ảnh trên thẻ project.
+- Thiết kế lại giao diện danh sách project trên dashboard Tool Studio (`StudioView.tsx`, `StudioView.css`): gộp bộ lọc và thống kê vào một command bar, bổ sung thumbnail 4:3 (có fallback), tóm gọn thông tin controller/fleet/cảnh và thanh hành động responsive trên desktop/mobile. Không tác động schema DB và không cần migration.
+
 ## [Unreleased] - Sửa vỡ layout modal Chọn KOC trên Canvas
 
 - Cố định chiều cao tối đa và hàng grid (`minmax(0, 1fr)`) cho modal [KocPickerModal.tsx](file:///mnt/d/AI/muse-relay/dashboard/src/components/studio/KocPickerModal.tsx), chống co ép thẻ KOC (`flex-shrink: 0`) và tràn ảnh đè lên thanh nút hành động. Không tác động DB.
