@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - Bộ đếm lượt tạo ảnh/video theo agent Relay và instruction mở form bảo mật
+
+- Bổ sung bộ đếm bền vững `gen_image_count`, `gen_video_count`, `gen_counter_epoch` và `gen_counter_reset_at` trên `relay_muses` cùng bảng ledger `relay_agent_generation_attempts` (additive migration tự động trong `server/src/db/schema.ts`, không tác động schema `relay_messages`/`relay_results`, giữ nguyên thứ tự ưu tiên phân bổ lệnh và không mở rộng sang OpenAI provider).
+- Đếm mỗi attempt tạo `image`/`video` đã được agent `claim_message` đúng 1 lần (batch nhiều file vẫn tính 1 lượt, retry là attempt riêng; tính `done`, `timeout` và hủy sau claim; chỉ agent tự báo `failed` mới loại; hỗ trợ đối soát callback muộn và chống đếm trùng/âm số qua `gen_counter_epoch`).
+- Bổ sung API `POST /api/muses/:recipient/reset-counters` (`requireAdminAuth`, kiểm tra `owner_id`) và cập nhật `GET /api/muses`; hiển thị số lượt `Ảnh`/`Video` cùng nút `Reset` từng agent trên `AgentsAdminView` (cả chế độ Thẻ và Bảng, desktop/mobile), giữ nguyên lịch sử và hạn mức.
+- Cập nhật câu đầu tiên (dòng 1 tuyệt đối, trước tiêu đề) trong `dashboard/src/lib/instructions.ts` (`docs/AGENT_RELAY_GUIDE.md`, `docs/setup-guide.vi.md`) yêu cầu agent mở form bảo mật cho owner nhập `RELAY_TOKEN` vào Secure Vault trước khi tiếp tục.
+- Ghi chú triển khai: sao lưu SQLite trước khi chạy server bản mới để áp dụng cột và bảng mới an toàn.
+
 ## [Unreleased] - Mặc định Desk Ingredients và gọn hóa dashboard Tool Studio
 
 - Mặc định tạo project Desk (`POST /api/desk/v1/projects`) sang chế độ `ingredients` khi không truyền `tool_id`/`studio_type` (vẫn tôn trọng lựa chọn tường minh `cinemaflow` hoặc `studio_type: "start_end_frames"`), đồng bộ tài liệu OpenAPI `docs/desk-gateway.v1.openapi.yaml` và hỗ trợ lưu cờ `requiresExternalFirstLastFrame` / `externalServiceNote` trên scene plan.

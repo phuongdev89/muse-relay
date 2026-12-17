@@ -223,6 +223,10 @@ export function cleanupMuseLocalData(ownerId: string, recipient: string): void {
     db.prepare(
       "UPDATE relay_cinema_managers SET secondary_controller_recipient = NULL, updated_at = ? WHERE owner_id = ? AND LOWER(secondary_controller_recipient) = ?",
     ).run(nowIso, ownerId, normRec);
+
+    db.prepare(
+      "DELETE FROM relay_agent_generation_attempts WHERE owner_id = ? AND LOWER(recipient) = ?",
+    ).run(ownerId, normRec);
   });
   tx();
 }

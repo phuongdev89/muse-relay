@@ -84,8 +84,8 @@ Truy cập `http://localhost:5173` (dev) hoặc `http://localhost:3000` (product
 2. Nhập **Tên Muse** và chọn **Khả năng routing** (`chat`, `image`, `video`).
 3. Bấm **Tạo**. Wizard tạo `recipient` UUID + `RELAY_TOKEN` 64-hex, băm SHA-256 trên trình duyệt và lưu hash vào `relay_muses` qua `POST /api/muses`.
 4. Bước 2 hiển thị **hai khung tách biệt**:
-   - **Khung RELAY_TOKEN**: Sao chép token và dán vào **Secure Vault** của agent. Token chỉ hiện **đúng một lần** và không bao giờ nằm trong hướng dẫn.
-   - **Khung Hướng dẫn chuẩn**: Sao chép hoặc tải file `.md` gửi cho agent để dựng WebSocket (`/functions/v1/ws`), HTTP fallback (`claim_message`, `submit_result`), upload/download file `gw://` trên Gateway và cron watchdog.
+   - **Khung Hướng dẫn chuẩn**: Sao chép hoặc tải file `.md` gửi cho agent. Dòng đầu tiên của hướng dẫn yêu cầu agent mở form bảo mật trước để owner nhập `RELAY_TOKEN` vào **Secure Vault**, rồi mới tiếp tục dựng WebSocket (`/functions/v1/ws`), HTTP fallback (`claim_message`, `submit_result`), upload/download file `gw://` trên Gateway và cron watchdog.
+   - **Khung RELAY_TOKEN**: Sao chép token và dán vào form bảo mật để lưu vào **Secure Vault** của agent. Token chỉ hiện **đúng một lần** và không bao giờ nằm trong hướng dẫn.
 5. **Khóa `setup_done` ban đầu**: Trước khi agent kết nối WS hoặc gọi `claim_message` xác thực lần đầu (`setup_done = true`), thanh soạn tin trong phòng 1:1 sẽ bị khóa kèm banner chờ kết nối. Ngay khi kết nối, `setup_done = true` và `last_claim_at` tự mở khóa phòng.
 
 ### 4.2 Rotate token, Đổi tên, Xóa lịch sử & Xóa Muse

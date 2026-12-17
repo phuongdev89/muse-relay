@@ -53,6 +53,11 @@ import {
 } from "./validation.js";
 import { getRuntimeSetting } from "../runtimeSettings.js";
 import { recordProductionMessageExchange } from "../productionVerbose.js";
+import {
+  reconcileGenerationAgentSubmit,
+  reconcileGenerationSystemTermination,
+  recordGenerationAttemptClaim,
+} from "./generationCounters.js";
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -426,6 +431,15 @@ export function claimMessage(
 
       if (upd.changes === 0) continue;
 
+      recordGenerationAttemptClaim(db, {
+        messageId: candidate.id,
+        claimId,
+        ownerId: candidate.owner_id,
+        recipient: candidate.recipient,
+        action: candidate.action,
+        nowIso: claimedAt,
+      });
+
       return {
         ownerId: candidate.owner_id,
         message: {
@@ -620,97 +634,144 @@ export async function submitResult(
         }
       | undefined;
 
-    if (existingResult) {
-      if (
-        (existingResult.claim_id ?? "").toLowerCase() === result.claim_id &&
-        existingResult.payload_sha256 === payloadSha256
-      ) {
-        return {
-          status: 200,
-          body: {
-            ok: true,
-            message_id: result.message_id,
-            status: existingResult.status,
-          },
-          idempotentReplay: true,
-        };
-      }
-      return { status: 409, body: { error: "result_already_exists" } };
+    const nowIso = new Date().toISOString();
+    const hasExactAgentReplay =
+      existingResult !== undefined &&
+      (existingResult.claim_id ?? "").toLowerCase() === result.claim_id &&
+      existingResult.payload_sha256 === payloadSha256;
+
+    if (hasExactAgentReplay) {
+      reconcileGenerationAgentSubmit(db, {
+        messageId: result.message_id,
+        claimId: result.claim_id,
+        ownerId: message.owner_id,
+        recipient: muse.recipient,
+        status: result.status,
+        payloadSha256,
+        nowIso,
+      });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          message_id: result.message_id,
+          status: existingResult.status,
+        },
+        idempotentReplay: true,
+      };
     }
 
-    const outPaths = result.output["file_paths"];
-    if (Array.isArray(outPaths)) {
-      for (const p of outPaths) {
-        if (typeof p === "string") {
-          const check = verifyMuseOutputGatewayFile(p, {
-            ownerId: message.owner_id,
-            recipient: muse.recipient,
-            messageId: result.message_id,
-            claimId: result.claim_id,
-          });
-          if (!check.ok) {
-            const status =
-              check.code === "invalid_path" || check.code === "file_not_found"
-                ? 400
-                : 403;
-            return {
-              status,
-              body: { error: check.code, message: check.message },
-            };
+    const validateOutputsSecurity = (): {
+      status: number;
+      body: Record<string, unknown>;
+    } | null => {
+      const outPaths = result.output["file_paths"];
+      if (Array.isArray(outPaths)) {
+        for (const p of outPaths) {
+          if (typeof p === "string") {
+            const check = verifyMuseOutputGatewayFile(p, {
+              ownerId: message.owner_id,
+              recipient: muse.recipient,
+              messageId: result.message_id,
+              claimId: result.claim_id,
+            });
+            if (!check.ok) {
+              const status =
+                check.code === "invalid_path" || check.code === "file_not_found"
+                  ? 400
+                  : 403;
+              return {
+                status,
+                body: { error: check.code, message: check.message },
+              };
+            }
           }
         }
       }
+      return null;
+    };
+
+    const validateRequiredOutputs = (): {
+      status: number;
+      body: Record<string, unknown>;
+    } | null => {
+      if (result.status === "done" && message.action === "chat") {
+        const text = result.output["text"];
+        if (typeof text !== "string" || text.trim().length < 1) {
+          return { status: 400, body: { error: "chat result text is required" } };
+        }
+      }
+      if (result.status === "done" && message.action === "command") {
+        const text =
+          typeof result.output["text"] === "string"
+            ? result.output["text"].trim()
+            : "";
+        const notes =
+          typeof result.output["notes"] === "string"
+            ? result.output["notes"].trim()
+            : "";
+        if (!text && !notes) {
+          return {
+            status: 400,
+            body: { error: "command result output text or notes is required" },
+          };
+        }
+      }
+      if (
+        result.status === "done" &&
+        (message.action === "image" || message.action === "video")
+      ) {
+        const paths = result.output["file_paths"];
+        if (!Array.isArray(paths) || paths.length < 1) {
+          return {
+            status: 400,
+            body: { error: "media result file_paths is required" },
+          };
+        }
+      }
+      return null;
+    };
+
+    const tryLateReconcile = (): void => {
+      if (validateOutputsSecurity() !== null) return;
+      if (validateRequiredOutputs() !== null) return;
+      reconcileGenerationAgentSubmit(db, {
+        messageId: result.message_id,
+        claimId: result.claim_id,
+        ownerId: message.owner_id,
+        recipient: muse.recipient,
+        status: result.status,
+        payloadSha256,
+        nowIso,
+      });
+    };
+
+    if (existingResult) {
+      tryLateReconcile();
+      return { status: 409, body: { error: "result_already_exists" } };
     }
+
+    const secErr = validateOutputsSecurity();
+    if (secErr) return secErr;
 
     if (
       message.status !== "processing" ||
       (message.claim_id ?? "").toLowerCase() !== result.claim_id
     ) {
+      tryLateReconcile();
       return { status: 409, body: { error: "claim_mismatch" } };
     }
     if (
       message.claim_expires_at &&
       Date.parse(message.claim_expires_at) < Date.now()
     ) {
+      tryLateReconcile();
       return { status: 409, body: { error: "claim_expired" } };
     }
 
-    if (result.status === "done" && message.action === "chat") {
-      const text = result.output["text"];
-      if (typeof text !== "string" || text.trim().length < 1) {
-        return { status: 400, body: { error: "chat result text is required" } };
-      }
-    }
-    if (result.status === "done" && message.action === "command") {
-      const text =
-        typeof result.output["text"] === "string"
-          ? result.output["text"].trim()
-          : "";
-      const notes =
-        typeof result.output["notes"] === "string"
-          ? result.output["notes"].trim()
-          : "";
-      if (!text && !notes) {
-        return {
-          status: 400,
-          body: { error: "command result output text or notes is required" },
-        };
-      }
-    }
-    if (
-      result.status === "done" &&
-      (message.action === "image" || message.action === "video")
-    ) {
-      const paths = result.output["file_paths"];
-      if (!Array.isArray(paths) || paths.length < 1) {
-        return {
-          status: 400,
-          body: { error: "media result file_paths is required" },
-        };
-      }
-    }
+    const reqErr = validateRequiredOutputs();
+    if (reqErr) return reqErr;
 
-    const nowIso = new Date().toISOString();
     db.prepare(
       `INSERT INTO relay_results
          (id, message_id, owner_id, status, output, error, claim_id, payload_sha256, worker_chat_id, runner_id)
@@ -733,6 +794,16 @@ export async function submitResult(
        SET status = ?, completed_at = ?, claim_expires_at = NULL
        WHERE id = ? AND claim_id = ? AND status = 'processing'`,
     ).run(result.status, nowIso, result.message_id, result.claim_id);
+
+    reconcileGenerationAgentSubmit(db, {
+      messageId: result.message_id,
+      claimId: result.claim_id,
+      ownerId: message.owner_id,
+      recipient: muse.recipient,
+      status: result.status,
+      payloadSha256,
+      nowIso,
+    });
 
     // Best-effort telemetry update on relay_muses.
     let reportedVersion: string | null = null;
@@ -1763,16 +1834,25 @@ export function sweepExpiredLeases(): {
     // stop for five minutes. Never apply this policy to legacy silent clients
     // or messages that already recorded a terminal result.
     const silent = db.prepare(`
-      SELECT m.id, m.owner_id, m.recipient, m.action, m.params, m.nonce, m.expires_at_unix
+      SELECT m.id, m.owner_id, m.recipient, m.action, m.params, m.nonce, m.expires_at_unix, m.claim_id
       FROM relay_messages m
       JOIN relay_claim_progress p ON p.message_id=m.id AND p.claim_id=m.claim_id
       WHERE m.status='processing' AND p.at < ?
         AND NOT EXISTS (SELECT 1 FROM relay_results r WHERE r.message_id = m.id)
     `).all(new Date(nowMs - 5 * 60_000).toISOString()) as Array<{
       id: string; owner_id: string; recipient: string; action: string;
-      params: string; nonce: string; expires_at_unix: number;
+      params: string; nonce: string; expires_at_unix: number; claim_id: string | null;
     }>;
     for (const row of silent) {
+      if (row.claim_id) {
+        reconcileGenerationSystemTermination(db, {
+          messageId: row.id,
+          claimId: row.claim_id,
+          ownerId: row.owner_id,
+          outcome: "timeout",
+          nowIso,
+        });
+      }
       // A long-running job may have outlived its original queue envelope.
       // Re-sign a fresh pending window so recovery is actually claimable.
       if (row.expires_at_unix <= Math.floor(nowMs / 1000)) {
@@ -1824,6 +1904,12 @@ export function sweepExpiredLeases(): {
         )
         .run(nowIso, row.id);
       if (upd.changes > 0) {
+        reconcileGenerationSystemTermination(db, {
+          messageId: row.id,
+          ownerId: row.owner_id,
+          outcome: "timeout",
+          nowIso,
+        });
         db.prepare(
           `INSERT OR IGNORE INTO relay_results
              (id, message_id, owner_id, status, output, error)

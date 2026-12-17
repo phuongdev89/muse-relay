@@ -34,6 +34,9 @@ export const mockMuses: Muse[] = [
     last_claim_at: iso(40_000),
     last_result_at: iso(30_000),
     token_rotated_at: null,
+    gen_image_count: 14,
+    gen_video_count: 3,
+    gen_counter_reset_at: iso(12 * HOUR),
     created_at: iso(30 * 24 * HOUR),
   },
   {
@@ -48,6 +51,9 @@ export const mockMuses: Muse[] = [
     last_claim_at: iso(9 * MIN),
     last_result_at: iso(8 * MIN),
     token_rotated_at: null,
+    gen_image_count: 8,
+    gen_video_count: 5,
+    gen_counter_reset_at: null,
     created_at: iso(20 * 24 * HOUR),
   },
 ];

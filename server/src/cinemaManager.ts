@@ -33,6 +33,7 @@ import { fileURLToPath } from "node:url";
 import express, { type Express } from "express";
 import sharp from "sharp";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
+import { terminateRelayMessageWithGenerationCounter } from "./relay/generationCounters.js";
 import { db } from "./db.js";
 import { env, isSubmitFrozen } from "./env.js";
 import { relayEvents } from "./events.js";
@@ -205,7 +206,12 @@ function failProduction(m: Manager, progress: ManagerProgress, reason: string): 
   for (const job of Object.values(progress.jobs)) {
     if (job.imageModel) db.prepare("UPDATE relay_image_jobs SET status = 'cancelled', stage = 'cancelled', completed_at = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND status IN ('queued','running','persisting')").run(stamp, stamp, job.id, m.owner_id);
     else {
-      db.prepare("UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status IN ('pending','processing')").run(stamp, job.id, m.owner_id);
+      terminateRelayMessageWithGenerationCounter(db, {
+        messageId: job.id,
+        ownerId: m.owner_id,
+        outcome: "cancelled",
+        nowIso: stamp,
+      });
       insertMuseJobSync({ ownerId: m.owner_id, recipient: job.recipient, action: "command", params: {command: "stop", prompt: "/stop", thread_id: m.conversation_id} });
     }
   }
@@ -3712,7 +3718,7 @@ function dispatchNodeJob(opts: {
  * `roundTimeoutMs`, recording timed-out recipients so subsequent dispatches prefer
  * other agents.
  */
-function cutoffTimedOutRounds(opts: {
+export function cutoffTimedOutRounds(opts: {
   m: Manager;
   state: Obj;
   progress: ManagerProgress;
@@ -3744,13 +3750,16 @@ function cutoffTimedOutRounds(opts: {
     );
     const ignoredNames: string[] = [];
     for (const job of activeList) {
+      terminateRelayMessageWithGenerationCounter(db, {
+        messageId: job.id,
+        ownerId: m.owner_id,
+        outcome: "timeout",
+        nowIso,
+      });
       delete progress.jobs[job.id];
       cancelJobWaiter(job.id);
       timedOutSet.add(job.recipient.toLowerCase());
       ignoredNames.push(job.museName || job.recipient);
-      db.prepare(
-        "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status IN ('pending', 'processing')",
-      ).run(nowIso, job.id, m.owner_id);
     }
     progress.nodes[key] = {
       ...nodeState,
@@ -4509,11 +4518,15 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
           nowMs - Date.parse(message.created_at) >= jobWaitTimeoutMs;
 
         if (expired || timedOut) {
+          const termIso = new Date(nowMs).toISOString();
+          terminateRelayMessageWithGenerationCounter(db, {
+            messageId: job.id,
+            ownerId: freshMgr.owner_id,
+            outcome: "timeout",
+            nowIso: termIso,
+          });
           delete progress.jobs[job.id];
           cancelJobWaiter(job.id);
-          db.prepare(
-            "UPDATE relay_messages SET status = 'failed', completed_at = ? WHERE id = ? AND owner_id = ? AND status IN ('pending', 'processing')",
-          ).run(new Date(nowMs).toISOString(), job.id, freshMgr.owner_id);
           if (timedOut && !expired) {
             insertMuseJobSync({
               ownerId: freshMgr.owner_id,

@@ -32,6 +32,7 @@ import {
   targetKeyForSceneNode,
   toCharacterFromKey,
 } from "./characterScope.js";
+import { terminateRelayMessageWithGenerationCounter } from "./relay/generationCounters.js";
 import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
@@ -1152,8 +1153,14 @@ const stopPendingAgentsForGenerationJobs = db.transaction(
               },
             });
           }
-          const upd = failPendingMsgStmt.run(nowIso, meta.message_id, ownerId);
-          if (upd.changes > 0) {
+          const terminated = terminateRelayMessageWithGenerationCounter(db, {
+            messageId: meta.message_id,
+            ownerId,
+            outcome: "cancelled",
+            nowIso,
+            clearClaimExpires: true,
+          });
+          if (terminated) {
             clearMsgProgressStmt.run(meta.message_id);
             insertCancelledResultStmt.run(randomUUID(), meta.message_id, ownerId, nowIso);
             releasedSlot = true;
@@ -5351,14 +5358,17 @@ const DESK_SLOT_WAIT_TIMEOUT_MS = 15 * 60_000;
 const expireTimedOutRelayMessageTx = db.transaction(
   (messageId: string, ownerId: string, errorCode: string): boolean => {
     const nowIso = new Date().toISOString();
-    const upd = db
-      .prepare(
-        `UPDATE relay_messages
-         SET status = 'failed', completed_at = ?, claim_expires_at = NULL
-         WHERE id = ? AND owner_id = ? AND status IN ('pending', 'processing')`,
-      )
-      .run(nowIso, messageId, ownerId);
-    if (upd.changes === 0) return false;
+    const terminated = terminateRelayMessageWithGenerationCounter(db, {
+      messageId,
+      ownerId,
+      outcome:
+        errorCode === "slot_reassigned" || errorCode === "job_cancelled"
+          ? "cancelled"
+          : "timeout",
+      nowIso,
+      clearClaimExpires: true,
+    });
+    if (!terminated) return false;
     db.prepare("DELETE FROM relay_claim_progress WHERE message_id = ?").run(messageId);
     db.prepare(
       `INSERT OR IGNORE INTO relay_results (id, message_id, owner_id, status, output, error, created_at)
