@@ -712,6 +712,45 @@ export function initSchema(db: Database.Database): void {
   `);
 
   migrateLegacyColumnsAndJson(db);
+
+  ensureColumn(
+    db,
+    "relay_muses",
+    "gen_image_count",
+    "INTEGER NOT NULL DEFAULT 0 CHECK (gen_image_count >= 0)",
+  );
+  ensureColumn(
+    db,
+    "relay_muses",
+    "gen_video_count",
+    "INTEGER NOT NULL DEFAULT 0 CHECK (gen_video_count >= 0)",
+  );
+  ensureColumn(
+    db,
+    "relay_muses",
+    "gen_counter_epoch",
+    "INTEGER NOT NULL DEFAULT 0 CHECK (gen_counter_epoch >= 0)",
+  );
+  ensureColumn(db, "relay_muses", "gen_counter_reset_at", "TEXT");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS relay_agent_generation_attempts (
+      message_id TEXT NOT NULL,
+      claim_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      recipient TEXT NOT NULL,
+      media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video')),
+      counter_epoch INTEGER NOT NULL DEFAULT 0,
+      counted INTEGER NOT NULL DEFAULT 0 CHECK (counted IN (0, 1)),
+      outcome TEXT NOT NULL CHECK (outcome IN ('claimed', 'done', 'timeout', 'agent_failed', 'cancelled', 'system_failed')),
+      terminal_payload_sha256 TEXT,
+      claimed_at TEXT NOT NULL,
+      resolved_at TEXT,
+      PRIMARY KEY (message_id, claim_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_gen_attempts_owner_rec
+      ON relay_agent_generation_attempts(owner_id, recipient, counter_epoch);
+  `);
   db.exec(`
     UPDATE relay_projects AS project
     SET name = 'Start-End Frames'

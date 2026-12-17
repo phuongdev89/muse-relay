@@ -14,6 +14,7 @@ Tài liệu này lưu hướng dẫn chi tiết cho agent khi cài đặt, kết
 
 ## 2. Bảo mật & Secure Vault
 
+- **Điều kiện tiên quyết trước khi cài đặt**: Mở form bảo mật để owner nhập `RELAY_TOKEN` vào **Secure Vault** trước khi tiếp tục thực hiện các bước cài đặt và kết nối.
 - **Không** gửi `RELAY_TOKEN`, `RELAY_SIGNING_SECRET` hoặc server secret qua chat.
 - `RELAY_TOKEN` chỉ nhận qua **Secure Vault** (custom connector `api_key`, header `X-Relay-Token`, `api_hosts` chỉ gồm đúng gateway host).
 - `PATCH_PUBLIC_KEY` (Ed25519 raw 32-byte base64) dùng để xác minh manifest bản vá; ghim vào state file bền của relay.

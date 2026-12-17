@@ -340,6 +340,26 @@ export async function deleteMuse(recipient: string): Promise<string | null> {
   return error;
 }
 
+export async function resetMuseGenerationCounters(
+  recipient: string,
+): Promise<{ data: Muse | null; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/muses/${encodeURIComponent(recipient)}/reset-counters`,
+    { method: "POST" },
+  );
+  if (error) return { data: null, error };
+  const raw = payload?.data ?? payload;
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    Array.isArray(raw) ||
+    typeof (raw as Record<string, unknown>).recipient !== "string"
+  ) {
+    return { data: null, error: tNow("api.invalidJson") };
+  }
+  return { data: raw as Muse, error: null };
+}
+
 // ---- groups ----------------------------------------------------------------
 
 export async function createGroup(

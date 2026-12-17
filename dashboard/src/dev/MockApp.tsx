@@ -1272,6 +1272,21 @@ export function installMockHarness(): void {
     if (path === "/api/muses" && method === "GET") {
       return respond({ data: mockMuseRows });
     }
+    const resetCountersMatch = path.match(/^\/api\/muses\/([^/]+)\/reset-counters$/);
+    if (resetCountersMatch && method === "POST") {
+      const targetRec = decodeURIComponent(resetCountersMatch[1]).toLowerCase();
+      const idx = mockMuseRows.findIndex((m) => m.recipient.toLowerCase() === targetRec);
+      if (idx < 0) return respond({ error: "muse_not_found" }, 404);
+      const resetAt = new Date().toISOString();
+      const updated = {
+        ...mockMuseRows[idx],
+        gen_image_count: 0,
+        gen_video_count: 0,
+        gen_counter_reset_at: resetAt,
+      };
+      mockMuseRows[idx] = updated;
+      return respond({ ok: true, data: updated });
+    }
     if (path === "/api/openai-agents" && method === "GET") {
       return respond({ data: mockOpenAIAgents });
     }

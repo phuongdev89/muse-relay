@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchCommandStates,
   fetchUsageReports,
+  resetMuseGenerationCounters,
   sendUsageRequest,
   sendVersionRequest,
   testOpenAIAgentConnection,
@@ -130,12 +131,84 @@ export function AgentsAdminView(props: {
   const [optimisticCommands, setOptimisticCommands] = useState<
     Record<string, { phase: "submitting" | "pending"; sentAtMs: number }>
   >({});
+  const [resettingCounters, setResettingCounters] = useState<Record<string, boolean>>({});
+  const [counterResetErrors, setCounterResetErrors] = useState<Record<string, string>>({});
+  const [counterOverrides, setCounterOverrides] = useState<
+    Record<
+      string,
+      {
+        gen_image_count: number;
+        gen_video_count: number;
+        gen_counter_reset_at: string | null;
+      }
+    >
+  >({});
   const optimisticRef = useRef(optimisticCommands);
   optimisticRef.current = optimisticCommands;
   const submittingCommandsRef = useRef<Set<string>>(new Set());
   const prevActiveRef = useRef<Set<string>>(new Set());
   const onRefreshRef = useRef(props.onRefresh);
   onRefreshRef.current = props.onRefresh;
+
+  useEffect(() => {
+    setCounterOverrides({});
+  }, [muses]);
+
+  async function handleResetCounters(m: Muse) {
+    const recKey = m.recipient.toLowerCase();
+    if (resettingCounters[recKey]) return;
+    if (!window.confirm(t("agents.genCountersResetConfirm", { name: m.name }))) {
+      return;
+    }
+
+    setResettingCounters((cur) => ({ ...cur, [recKey]: true }));
+    setCounterResetErrors((cur) => {
+      if (!(recKey in cur)) return cur;
+      const next = { ...cur };
+      delete next[recKey];
+      return next;
+    });
+
+    const { data, error } = await resetMuseGenerationCounters(m.recipient);
+    setResettingCounters((cur) => {
+      const next = { ...cur };
+      delete next[recKey];
+      return next;
+    });
+
+    if (error || !data) {
+      const errMsg = t("agents.genCountersResetErr", {
+        err: error ?? "unknown_error",
+      });
+      setCounterResetErrors((cur) => ({ ...cur, [recKey]: errMsg }));
+      toast(errMsg);
+      return;
+    }
+
+    setCounterOverrides((cur) => ({
+      ...cur,
+      [recKey]: {
+        gen_image_count: data.gen_image_count ?? 0,
+        gen_video_count: data.gen_video_count ?? 0,
+        gen_counter_reset_at: data.gen_counter_reset_at ?? null,
+      },
+    }));
+    toast(t("agents.genCountersResetDone", { name: m.name }));
+    onRefreshRef.current();
+  }
+
+  function getMuseCounts(m: Muse): {
+    imageCount: number;
+    videoCount: number;
+    resetAt: string | null;
+  } {
+    const over = counterOverrides[m.recipient.toLowerCase()];
+    return {
+      imageCount: over ? over.gen_image_count : Number(m.gen_image_count ?? 0),
+      videoCount: over ? over.gen_video_count : Number(m.gen_video_count ?? 0),
+      resetAt: over ? over.gen_counter_reset_at : (m.gen_counter_reset_at ?? null),
+    };
+  }
 
   const loadUsage = useCallback(async () => {
     const { reports, error } = await fetchUsageReports();
@@ -518,7 +591,7 @@ export function AgentsAdminView(props: {
             <table className="agent-table">
               <thead>
                 <tr>
-                  {(["agents.tableName", "agents.tableStatus", "agents.tableDetails", "agents.metaProjects", "agents.metaLastConnection", "usage.title", "agents.tableActions"] as const).map((key) => (
+                  {(["agents.tableName", "agents.tableStatus", "agents.tableDetails", "agents.metaProjects", "agents.metaLastConnection", "agents.genCountersTitle", "usage.title", "agents.tableActions"] as const).map((key) => (
                     <th key={key} scope="col">{t(key)}</th>
                   ))}
                 </tr>
@@ -530,6 +603,10 @@ export function AgentsAdminView(props: {
                   const versionBusy = getCommandBusyState(m.recipient, "version");
                   const usageBusy = getCommandBusyState(m.recipient, "usage");
                   const activeCount = fleetSummary.get(m.recipient)?.activeCount ?? 0;
+                  const recKey = m.recipient.toLowerCase();
+                  const { imageCount, videoCount, resetAt } = getMuseCounts(m);
+                  const isResetting = Boolean(resettingCounters[recKey]);
+                  const resetError = counterResetErrors[recKey] ?? null;
                   return (
                     <tr key={`muse:${m.recipient}`}>
                       <th scope="row">
@@ -555,6 +632,43 @@ export function AgentsAdminView(props: {
                       <td>
                         {m.last_claim_at ? <time dateTime={m.last_claim_at} title={fmtFullTime(m.last_claim_at, lang)}>{fmtRelativeAge(m.last_claim_at, lang, now)}</time> : t("agents.neverConnected")}
                         {m.last_result_at && <span className="agent-table-secondary" title={fmtFullTime(m.last_result_at, lang)}>{t("agents.metaLastResult")} · {fmtRelativeAge(m.last_result_at, lang, now)}</span>}
+                      </td>
+                      <td className="agent-table-counters" title={t("agents.genCountersScope")}>
+                        <div className="agent-table-counters-inner">
+                          <div className="agent-counter-pills">
+                            <span className="agent-counter-pill" title={`${t("agents.genCountersImage")}: ${imageCount}`}>
+                              <ImageIcon size={12} />
+                              <span>{t("agents.genCountersImage")}</span>
+                              <strong>{imageCount}</strong>
+                            </span>
+                            <span className="agent-counter-pill" title={`${t("agents.genCountersVideo")}: ${videoCount}`}>
+                              <VideoIcon size={12} />
+                              <span>{t("agents.genCountersVideo")}</span>
+                              <strong>{videoCount}</strong>
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm agent-counter-reset-btn"
+                            disabled={isResetting}
+                            aria-busy={isResetting}
+                            aria-label={t("agents.genCountersResetAria", { name: m.name })}
+                            title={t("agents.genCountersScope")}
+                            onClick={() => void handleResetCounters(m)}
+                          >
+                            {isResetting ? t("agents.genCountersResetting") : t("agents.genCountersReset")}
+                          </button>
+                        </div>
+                        {resetAt && (
+                          <span className="agent-table-secondary" title={fmtFullTime(resetAt, lang)}>
+                            {t("agents.genCountersSinceReset", { time: fmtRelativeAge(resetAt, lang, now) })}
+                          </span>
+                        )}
+                        {resetError && (
+                          <span className="agent-counter-error" role="alert">
+                            {resetError}
+                          </span>
+                        )}
                       </td>
                       <td className="agent-table-usage">
                         <div className="agent-table-usage-inner">
@@ -643,6 +757,10 @@ export function AgentsAdminView(props: {
 
                     const versionBusy = getCommandBusyState(m.recipient, "version");
                     const usageBusy = getCommandBusyState(m.recipient, "usage");
+                    const recKey = m.recipient.toLowerCase();
+                    const { imageCount, videoCount, resetAt } = getMuseCounts(m);
+                    const isResetting = Boolean(resettingCounters[recKey]);
+                    const resetError = counterResetErrors[recKey] ?? null;
 
                     return (
                       <article
@@ -819,6 +937,58 @@ export function AgentsAdminView(props: {
                                 {fmtRelativeAge(m.last_result_at, lang, now)}
                               </span>
                             </div>
+                          )}
+                        </div>
+
+                        {/* Generation counters (Relay Image & Video attempts since enabled / reset) */}
+                        <div className="agent-counters-row">
+                          <div className="agent-usage-head">
+                            <span
+                              className="agent-usage-title"
+                              title={t("agents.genCountersScope")}
+                            >
+                              {t("agents.genCountersTitle")}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm agent-counter-reset-btn"
+                              disabled={isResetting}
+                              aria-busy={isResetting}
+                              aria-label={t("agents.genCountersResetAria", { name: m.name })}
+                              onClick={() => void handleResetCounters(m)}
+                            >
+                              {isResetting ? t("agents.genCountersResetting") : t("agents.genCountersReset")}
+                            </button>
+                          </div>
+                          <div className="agent-counter-pills">
+                            <span className="agent-counter-pill" title={`${t("agents.genCountersImage")}: ${imageCount}`}>
+                              <ImageIcon size={13} />
+                              <span>{t("agents.genCountersImage")}</span>
+                              <strong>{imageCount}</strong>
+                            </span>
+                            <span className="agent-counter-pill" title={`${t("agents.genCountersVideo")}: ${videoCount}`}>
+                              <VideoIcon size={13} />
+                              <span>{t("agents.genCountersVideo")}</span>
+                              <strong>{videoCount}</strong>
+                            </span>
+                          </div>
+                          <div className="agent-counter-meta">
+                            <span className="agent-counter-scope">{t("agents.genCountersScope")}</span>
+                            {resetAt && (
+                              <span
+                                className="agent-counter-reset-at"
+                                title={fmtFullTime(resetAt, lang)}
+                              >
+                                {t("agents.genCountersSinceReset", {
+                                  time: fmtRelativeAge(resetAt, lang, now),
+                                })}
+                              </span>
+                            )}
+                          </div>
+                          {resetError && (
+                            <p className="agent-counter-error" role="alert">
+                              {resetError}
+                            </p>
                           )}
                         </div>
 

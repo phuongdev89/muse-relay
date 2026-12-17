@@ -23,6 +23,9 @@ export interface Muse {
   relay_features?: Record<string, unknown> | string[] | null;
   relay_code_sha256?: string | null;
   version_checked_at?: string | null;
+  gen_image_count?: number;
+  gen_video_count?: number;
+  gen_counter_reset_at?: string | null;
   reported_status?: { status: string; at: string } | null;
   runner_progress?: {
     runner_id: string | null;

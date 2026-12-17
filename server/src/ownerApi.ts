@@ -21,6 +21,7 @@ import {
   syncConversationFilesFromDb,
 } from "./fileGc.js";
 import { submitRelayMessageSync } from "./relay/queue.js";
+import { resetMuseGenerationCounters } from "./relay/generationCounters.js";
 import { deskProductionLocksOwner, isDeskProductionGroup, recordTrustedDeskOwnerMessage } from "./deskProduction.js";
 import { CINEMAFLOW_BAN_RE, createRelayGroup } from "./relay/groups.js";
 import {
@@ -163,6 +164,9 @@ interface MuseDbRow {
   relay_features: string | null;
   relay_code_sha256: string | null;
   version_checked_at: string | null;
+  gen_image_count: number;
+  gen_video_count: number;
+  gen_counter_reset_at: string | null;
   created_at: string;
 }
 
@@ -186,6 +190,9 @@ function mapMuseRow(row: MuseDbRow) {
       : null,
     relay_code_sha256: row.relay_code_sha256,
     version_checked_at: row.version_checked_at,
+    gen_image_count: Number(row.gen_image_count ?? 0),
+    gen_video_count: Number(row.gen_video_count ?? 0),
+    gen_counter_reset_at: row.gen_counter_reset_at ?? null,
     created_at: row.created_at,
   };
 }
@@ -417,7 +424,8 @@ export function mountOwnerApi(app: Express): void {
                 cap_chat, cap_image, cap_video, setup_done,
                 first_connected_at, last_claim_at, last_result_at,
                 token_rotated_at, relay_version, patch_seq,
-                relay_features, relay_code_sha256, version_checked_at, created_at
+                relay_features, relay_code_sha256, version_checked_at,
+                gen_image_count, gen_video_count, gen_counter_reset_at, created_at
          FROM relay_muses
          WHERE owner_id = ?
          ORDER BY created_at ASC, id ASC`,
@@ -517,7 +525,8 @@ export function mountOwnerApi(app: Express): void {
                   cap_chat, cap_image, cap_video, setup_done,
                   first_connected_at, last_claim_at, last_result_at,
                   token_rotated_at, relay_version, patch_seq,
-                  relay_features, relay_code_sha256, version_checked_at, created_at
+                  relay_features, relay_code_sha256, version_checked_at,
+                  gen_image_count, gen_video_count, gen_counter_reset_at, created_at
            FROM relay_muses
            WHERE id = ?
            LIMIT 1`,
@@ -667,6 +676,47 @@ export function mountOwnerApi(app: Express): void {
         }
         res.status(500).json({ error: "rotate_token_failed" });
       }
+    },
+  );
+
+  app.post(
+    "/api/muses/:recipient/reset-counters",
+    requireAdminAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const recipient = paramStr(req.params.recipient).trim().toLowerCase();
+      if (!isValidRecipient(recipient)) {
+        res.status(400).json({ error: "invalid_recipient" });
+        return;
+      }
+
+      const resetResult = resetMuseGenerationCounters(db, {
+        ownerId: auth.userId,
+        recipient,
+      });
+      if (!resetResult) {
+        res.status(404).json({ error: "muse_not_found" });
+        return;
+      }
+
+      const updated = db
+        .prepare(
+          `SELECT recipient, name, email_owner,
+                  cap_chat, cap_image, cap_video, setup_done,
+                  first_connected_at, last_claim_at, last_result_at,
+                  token_rotated_at, relay_version, patch_seq,
+                  relay_features, relay_code_sha256, version_checked_at,
+                  gen_image_count, gen_video_count, gen_counter_reset_at, created_at
+           FROM relay_muses
+           WHERE LOWER(recipient) = ? AND owner_id = ?
+           LIMIT 1`,
+        )
+        .get(recipient, auth.userId) as MuseDbRow | undefined;
+
+      res.json({
+        ok: true,
+        data: updated ? mapMuseRow(updated) : resetResult,
+      });
     },
   );
 

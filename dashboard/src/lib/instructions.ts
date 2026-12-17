@@ -21,7 +21,9 @@ export function buildInstructions(opts: {
     ? patchPublicKey
     : "(chưa cấu hình trên server — kiểm tra PATCH_PUBLIC_KEY / data/owner_patch_public.pem trong .env rồi cập nhật sau)";
 
-  return `HƯỚNG DẪN KẾT NỐI RELAY (${opts.name})
+  return `Trước tiên, agent hãy mở form bảo mật để owner nhập RELAY_TOKEN vào Secure Vault; chỉ tiếp tục thực hiện các bước cài đặt và kết nối dưới đây sau khi hoàn tất bước này.
+
+HƯỚNG DẪN KẾT NỐI RELAY (${opts.name})
 
 1. TÀI LIỆU CHI TIẾT & HAI REPO LIÊN KẾT
 - Tài liệu chi tiết trong repo: \`docs/AGENT_RELAY_GUIDE.md\` (và \`docs/RELAY_GATEWAY.md\`, \`docs/GUIDE.md\` trong repo helper).
