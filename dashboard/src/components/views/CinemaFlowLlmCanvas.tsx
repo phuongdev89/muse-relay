@@ -4553,11 +4553,6 @@ export function CinemaFlowLlmCanvas(props: {
       ).length;
       if (isVideoNodeKey(toKey) && charCount + (isIngredients ? 1 : 2) > MAX_VIDEO_REF_PATHS) {
         toast(tNow("cf.edgeMaxRefsWarn", { max: MAX_VIDEO_REF_PATHS }));
-      } else if (
-        (isFrameNodeKey(toKey) || isAssetNodeKey(toKey) || toKey === "root" || isBranchNodeKey(toKey)) &&
-        charCount > MAX_IMAGE_REF_PATHS
-      ) {
-        toast(tNow("cf.edgeMaxRefsWarn", { max: MAX_IMAGE_REF_PATHS }));
       }
     },
     [isIngredients],
@@ -4972,14 +4967,19 @@ export function CinemaFlowLlmCanvas(props: {
     () =>
       videoEdges
         .filter((edge) => {
+          const fromAsset = parseAssetNodeKey(edge.from);
           const f = parseVideoNodeKey(edge.from);
-          if (!f || !scenes[f.index]) return false;
+          const validFrom = Boolean(
+            (fromAsset && assets[fromAsset.index]) || (f && scenes[f.index]),
+          );
+          if (!validFrom) return false;
           if (isReleaseNodeKey(edge.to)) return Boolean(releaseNode);
           if (isTimelineNodeKey(edge.to)) return Boolean(timelinePreviewNode);
           const tNode = parseVideoNodeKey(edge.to);
           return Boolean(tNode && scenes[tNode.index]);
         })
         .map((edge) => {
+          const fromAsset = parseAssetNodeKey(edge.from);
           const isTimeline = isTimelineNodeKey(edge.to);
           const isRelease = isReleaseNodeKey(edge.to);
           const isDelivery = isTimeline || isRelease;
@@ -4993,11 +4993,25 @@ export function CinemaFlowLlmCanvas(props: {
             midY: Math.round((p1.y + p2.y) / 2),
             p1,
             p2,
-            color: isTimeline ? "#38bdf8" : isRelease ? "#34d399" : "#a855f7",
-            arrowId: isTimeline ? "sky" : isRelease ? "emerald" : "purple",
+            color:
+              fromAsset !== null
+                ? "#14b8a6"
+                : isTimeline
+                  ? "#38bdf8"
+                  : isRelease
+                    ? "#34d399"
+                    : "#a855f7",
+            arrowId:
+              fromAsset !== null
+                ? "teal"
+                : isTimeline
+                  ? "sky"
+                  : isRelease
+                    ? "emerald"
+                    : "purple",
           };
         }),
-    [getPortWorldPos, releaseNode, scenes, timelinePreviewNode, videoEdges],
+    [assets, getPortWorldPos, releaseNode, scenes, timelinePreviewNode, videoEdges],
   );
 
   async function approveNodeResource(targetKey: string, file: File | string) {

@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Bỏ giới hạn cứng ảnh tham chiếu Muse (contact sheet >8 ảnh), hiển thị prompt giao việc và sửa nối cạnh tài sản
+
+- **Tham chiếu ảnh không giới hạn cho Muse & Contact Sheet >8 ảnh (`server/src/referenceContactSheet.ts`, `server/src/relay/validation.ts`, `server/src/tools.ts`, `server/src/cinemaManager.ts`, `dashboard/src/components/views/CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Bỏ giới hạn cứng 4 ảnh tham chiếu trên các luồng tạo ảnh Muse (giữ nguyên giới hạn của video và provider ảnh OpenAI); nâng ngưỡng `reference_file_paths` (`chat`, `image`, `reference_file_paths_by_recipient`) lên 8. Khi có `>8` ảnh tham chiếu cho job ảnh Muse, `prepareMuseImageReferences` dùng `sharp` ghép toàn bộ ảnh theo đúng thứ tự vào contact sheet có nhãn `#1..#N` + tên tệp và ánh xạ đầy đủ vào prompt (thất bại rõ ràng nếu thiếu/hỏng ảnh nguồn, không âm thầm bỏ ảnh).
+- **Hiển thị prompt thực giao cho agent trong chat project (`server/src/cinemaManager.ts`, `server/src/tools.ts`):** Cập nhật `formatGroupedDispatchContent` để hiển thị kèm `Prompt: <nội dung prompt>` thực tế trong tin `Giao việc <target> → @Agent...` mà không nhân bản tin hoặc phá vỡ gom nhóm batch `varyShot`.
+- **Sửa lỗi nối tài sản báo "Đường nối này đã tồn tại" nhưng không hiện cạnh (`dashboard/src/components/views/CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Cho phép `editableImageEdgeGeoms` (`CinemaFlowCanvas.tsx`) và `editableVideoEdgeGeoms` (cả 2 canvas) nhận cạnh xuất phát từ `asset_X` (`parseAssetNodeKey`), đồng thời bổ sung marker mũi tên `cf-arrow-teal` trong `CinemaFlowCanvas.tsx`.
+- **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A). Bổ sung test hồi quy `server/tests/references-chat-asset-edges.test.mts` và cập nhật `server/tests/project-dispatch-group.test.mts`, `server/tests/canvas-character-scope.test.mts`.
+
 ## [Unreleased] - Sửa lỗi chat với LLM điều khiển trong project sản xuất
 
 - **Đồng bộ `mode` hội thoại khi đổi controller (`server/src/tools.ts`, `server/src/db/schema.ts`):** Khi cập nhật controller của project sang OpenAI LLM (`updateProjectTx`), đồng bộ lại `relay_conversations.mode` sang `"mixed"` (hoặc `"openai"` / `"muse_group"` tùy danh sách `participants` sau cập nhật) thay vì chỉ cập nhật `participants` mà để kẹt `mode = 'muse_group'`. Bổ sung backfill idempotent `backfillMixedConversationModes` trong `initSchema` để tự sửa các phòng `muse_group` cũ đã có participant `kind = 'openai'`.

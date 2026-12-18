@@ -72,6 +72,7 @@ import {
 } from "./studioWorkspace.js";
 import { recordOfficeApprovalsFromStateDiff } from "./office.js";
 import { validateResourcePath } from "./resources.js";
+import { prepareMuseImageReferences } from "./referenceContactSheet.js";
 import {
   conformGatewayVideoDuration,
   extractGatewayFileIds,
@@ -5023,22 +5024,55 @@ async function runSingleMuseGenerationJob(opts: {
         };
       }
 
-      const jobPrompt =
-        kind === "image" && varyShot
-          ? injectShotVariation(prompt, ` (shot angle variation ${jobIndex + 1})`)
-          : prompt;
-
-      const effectiveRefs =
+      const rawEffectiveRefs =
         kind === "video" && opts.videoMode === "frames"
           ? resolvedRefs.slice(0, 2)
           : kind === "video" && opts.videoMode === "ingredients"
             ? resolvedRefs.slice(0, 5)
             : resolvedRefs;
 
+      let groupedPrompt = prompt;
+      let effectiveRefs = rawEffectiveRefs;
+      if (kind === "image" && rawEffectiveRefs.length > 8) {
+        try {
+          const prepared = await prepareMuseImageReferences({
+            ownerId,
+            refs: rawEffectiveRefs,
+            prompt,
+            threadId: conversationId,
+          });
+          groupedPrompt = prepared.prompt;
+          effectiveRefs = prepared.refs;
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          safeLogManualProduction({
+            projectId,
+            ownerId,
+            content: `Kết quả ${targetLabel} (${targetMuse.name}): THẤT BẠI — ${errMsg}`,
+            paths: [],
+            role: "agent",
+            name: targetMuse.name,
+            agentRef: targetMuse.recipient,
+          });
+          return {
+            index: jobIndex,
+            recipient: targetMuse.recipient,
+            muse_name: targetMuse.name,
+            file_paths: [],
+            error: errMsg,
+          };
+        }
+      }
+
+      const finalPrompt =
+        kind === "image" && varyShot
+          ? injectShotVariation(groupedPrompt, ` (shot angle variation ${jobIndex + 1})`)
+          : groupedPrompt;
+
       const jobParams: Record<string, unknown> =
         kind === "image"
           ? {
-              prompt: jobPrompt,
+              prompt: finalPrompt,
               aspect_ratio: aspectRatio,
               count: 1,
               thread_id: conversationId,
@@ -5047,7 +5081,7 @@ async function runSingleMuseGenerationJob(opts: {
                 : {}),
             }
           : {
-              prompt: jobPrompt,
+              prompt: finalPrompt,
               aspect_ratio: aspectRatio,
               duration_seconds: Math.max(5, durationSeconds),
               ...(opts.videoMode ? { video_mode: opts.videoMode } : {}),
@@ -5115,7 +5149,7 @@ async function runSingleMuseGenerationJob(opts: {
               kind,
               imageModel: false,
               targetLabel,
-              prompt,
+              prompt: groupedPrompt,
               aspectRatio,
               durationSeconds: kind === "video" ? Math.max(5, durationSeconds) : null,
               videoMode: kind === "video" ? (opts.videoMode ?? null) : null,
@@ -5805,7 +5839,7 @@ export async function handleProjectGenerate(
       ...referencePaths,
       ...scopedCharRefs.filter((fp) => !referencePaths.includes(fp)),
     ];
-    if (mergedRefs.length > maxRefs) {
+    if (Number.isFinite(maxRefs) && mergedRefs.length > maxRefs) {
       res.status(400).json({
         error: "too_many_references",
         message: `${kind} accepts at most ${maxRefs} reference_file_paths (including ${scopedCharRefs.length} scoped character references)`,
@@ -6371,7 +6405,7 @@ function validateDeskReferenceAssetIds(opts: {
       sceneMeta,
     );
   }
-  if (rawRefs.length > maxRefs) {
+  if (Number.isFinite(maxRefs) && rawRefs.length > maxRefs) {
     throw new StudioError(
       400,
       "reference_asset_limit_exceeded",
@@ -7780,7 +7814,7 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     throw new StudioError(409, "video_references_changed");
   }
   const rawAssetIds = approvedRefs ?? requestedRefs ?? [];
-  const maxRefs = kind === "image" ? 4 : videoMode === "frames" ? 2 : 5;
+  const maxRefs = kind === "image" ? Number.POSITIVE_INFINITY : videoMode === "frames" ? 2 : 5;
   const assetIds = validateDeskReferenceAssetIds({
     projectId,
     ownerId,
@@ -7843,7 +7877,7 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     targetKeyForSceneNode(sceneIndex, nodeType as "start" | "end" | "video"),
   ).filter((fp) => Boolean(getGatewayFileForOwner(fp, ownerId)));
   const mergedRefs = Array.from(new Set([...explicitReferencePaths, ...scopedCharRefs]));
-  if (mergedRefs.length > maxRefs) {
+  if (Number.isFinite(maxRefs) && mergedRefs.length > maxRefs) {
     const message =
       kind === "video" && videoMode === "frames"
         ? `Video in 'frames' mode accepts at most ${maxRefs} reference assets, but ${mergedRefs.length} references are required after including ${scopedCharRefs.length} scoped character reference(s). Use skip_character_references for this frames job or use 'ingredients' mode.`
