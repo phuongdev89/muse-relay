@@ -4,6 +4,7 @@ import { useHideMuseEmail } from "../../lib/useMuseEmailPreference";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   approveCinemaMessage,
+  askMessageProgress,
   callOpenAIChatCompletion,
   controlCinemaManager,
   listImageJobs,
@@ -22,6 +23,7 @@ import {
   sendMessage,
   sendUsageRequest,
   sendVersionRequest,
+  sendWatcherRequest,
   subscribeToolProjectEvents,
   updateConversationSystemPrompt,
   updateGroupRules,
@@ -36,6 +38,7 @@ import {
   mergeGroupBubbles,
   mergeMuseThreadItems,
   mergeOpenAIMessages,
+  mergeOrderedByKey,
   useChatThreadPolling,
   useReverseScrollRestore,
   useReplyScroll,
@@ -72,8 +75,10 @@ import type {
   GroupBubble,
   MessageParams,
   Muse,
+  MuseNotification,
   OpenAIAgent,
   OpenAIMessage,
+  ProgressEntry,
   Project,
   RelayMessageAction,
   ReplyToMeta,
@@ -108,6 +113,12 @@ import {
 } from "../chat/MessageBubble";
 import { ThreadHistoryBanner } from "../chat/ThreadHistoryBanner";
 import { UsageBar } from "../chat/UsageBar";
+import {
+  AskProgressControl,
+  NotifyKindBadge,
+  ProgressTimeline,
+  type ProgressProbeUiState,
+} from "../chat/ProgressBlock";
 import { ErrorMsg, Modal, toast } from "../common/ui";
 
 import { isImageAgent, useImageText } from "../../lib/imageAgents";
@@ -179,6 +190,9 @@ interface UnifiedItem {
   retryError?: string | null;
   attachedFileNames?: string[];
   isLlmAgent?: boolean;
+  progress?: ProgressEntry[];
+  notifyKind?: MuseNotification["kind"];
+  canAskProgress?: boolean;
 }
 
 export function ConversationRoom(props: {
@@ -245,6 +259,8 @@ export function ConversationRoom(props: {
   onThreadActivityRef.current = props.onThreadActivity;
 
   const [museItems, setMuseItems] = useState<ThreadItem[]>([]);
+  const [museNotifications, setMuseNotifications] = useState<MuseNotification[]>([]);
+  const [progressProbes, setProgressProbes] = useState<Record<string, ProgressProbeUiState>>({});
   const [groupBubbles, setGroupBubbles] = useState<GroupBubble[]>([]);
   const [groupRules, setGroupRules] = useState<string | null>(null);
   const [convSystemPrompt, setConvSystemPrompt] = useState<string | null>(
@@ -461,7 +477,7 @@ export function ConversationRoom(props: {
     if (usesSingleMuse && singleMuseRef) {
       tasks.push(
         fetchMuseThread(singleMuseRef, targetConvId).then(
-          ({ items, hasMore, nextCursor, error }) => {
+          ({ items, notifications, hasMore, nextCursor, error }) => {
             if (convIdRef.current !== targetConvId || roomEpochRef.current !== targetEpoch) return;
             if (error) errs.push(error);
             else {
@@ -471,6 +487,11 @@ export function ConversationRoom(props: {
                 setHasMoreMuse(hasMore && Boolean(nextCursor));
               }
               setMuseItems((prev) => mergeMuseThreadItems(prev, items));
+              if (notifications.length > 0) {
+                setMuseNotifications((prev) =>
+                  mergeOrderedByKey(prev, notifications, (n) => n.id, (n) => n.created_at),
+                );
+              }
               if (conversation.mode === "muse_single" || conversation.mode === "mixed") {
                 setOptimisticSends((cur) =>
                   cur.filter((o) => {
@@ -616,6 +637,8 @@ export function ConversationRoom(props: {
     loadingOlderRef.current = false;
     initialScrolledRef.current = false;
     setMuseItems([]);
+    setMuseNotifications([]);
+    setProgressProbes({});
     setGroupBubbles([]);
     setGroupRules(null);
     setRulesOpen(false);
@@ -797,6 +820,10 @@ export function ConversationRoom(props: {
         });
 
         if (!it.result && st === "processing") {
+          const latestProg =
+            it.progress && it.progress.length > 0
+              ? it.progress[it.progress.length - 1]
+              : undefined;
           list.push({
             id: `m-typing-${it.message.id}`,
             sortMs: createdMs + 1,
@@ -810,8 +837,18 @@ export function ConversationRoom(props: {
             text: "",
             isMarkdown: false,
             paths: [],
-            notes: null,
+            notes: latestProg
+              ? formatMuseVerboseNotes(
+                  latestProg.output?.notes,
+                  latestProg.worker_chat_id,
+                  latestProg.runner_id,
+                  latestProg.muse_id,
+                )
+              : null,
             errorText: null,
+            progress: it.progress,
+            messageId: it.message.id,
+            canAskProgress: true,
           });
         }
 
@@ -837,9 +874,11 @@ export function ConversationRoom(props: {
                 it.result.output?.notes,
                 it.result.worker_chat_id,
                 it.result.runner_id,
+                it.result.muse_id,
               ),
               errorText: errText,
               messageId: it.message.id,
+              progress: it.progress,
             });
           } else {
             const text = it.result.output?.text ?? "";
@@ -863,9 +902,11 @@ export function ConversationRoom(props: {
                 it.result.output?.notes,
                 it.result.worker_chat_id,
                 it.result.runner_id,
+                it.result.muse_id,
               ),
               errorText: null,
               messageId: it.message.id,
+              progress: it.progress,
               extraLine:
                 it.message.attempts > 1
                   ? t("museRoom.attemptNum", { n: it.message.attempts })
@@ -875,6 +916,29 @@ export function ConversationRoom(props: {
         }
       }
 
+      for (const n of museNotifications) {
+        list.push({
+          id: `m-notify-${n.id}`,
+          sortMs: new Date(n.created_at).getTime(),
+          side: "muse",
+          who: singleMuseName,
+          dotColor: participantColorMap.get(`muse:${singleMuseRef}`),
+          timeLabel: fmtTime(n.created_at, lang),
+          timeTitle: fmtFullTime(n.created_at, lang),
+          timeIso: n.created_at,
+          state: "done",
+          copyValue: n.text || undefined,
+          text: n.text,
+          isMarkdown: Boolean(n.text),
+          paths: extractGatewayPathsFromText(n.text),
+          notes: formatMuseVerboseNotes(null, n.worker_chat_id, n.runner_id, n.muse_id),
+          errorText: null,
+          messageId: n.id,
+          notifyKind: n.kind,
+        });
+      }
+
+      list.sort((a, b) => a.sortMs - b.sortMs || a.id.localeCompare(b.id));
       return appendOptimistic(list);
     }
 
@@ -892,6 +956,17 @@ export function ConversationRoom(props: {
           isOwner && b.state === "pending" ? t("convRoom.waitingGroup") : null;
         const sortMs = new Date(b.time).getTime();
 
+        const latestProg =
+          b.progress && b.progress.length > 0 ? b.progress[b.progress.length - 1] : undefined;
+        const groupMuseNotes =
+          isOwner
+            ? b.notes
+            : formatMuseVerboseNotes(
+                b.notes ?? latestProg?.output?.notes,
+                b.workerChatId ?? latestProg?.worker_chat_id,
+                b.runnerId ?? latestProg?.runner_id,
+                b.museId ?? latestProg?.muse_id,
+              );
         list.push({
           id: `grp-${b.batchId}`,
           sortMs,
@@ -913,10 +988,13 @@ export function ConversationRoom(props: {
           isMarkdown: !isOwner && Boolean(b.text),
           paths: [...new Set([...b.paths, ...extractGatewayPathsFromText(b.text)])],
           refPaths: b.refPaths,
-          notes: isOwner ? b.notes : formatMuseVerboseNotes(b.notes, b.workerChatId, b.runnerId),
+          notes: groupMuseNotes,
           errorText: failed && !b.text ? b.error ?? t("api.failed") : null,
           replyTo: b.replyTo ?? null,
           messageId: b.batchId,
+          progress: b.progress,
+          notifyKind: b.notifyKind,
+          canAskProgress: !isOwner && b.kind === "muse" && isMuseTyping,
         });
 
         if (isOwner && b.state === "processing" && !hasMuseProcessingBubble) {
@@ -998,6 +1076,10 @@ export function ConversationRoom(props: {
                 errorText = match.result.error;
               }
               if (!match.result && st === "processing") {
+                const latestProg =
+                  match.progress && match.progress.length > 0
+                    ? match.progress[match.progress.length - 1]
+                    : undefined;
                 pendingTypingItem = {
                   id: `mix-m-typing-${match.message.id}`,
                   sortMs: mMs + 1,
@@ -1011,8 +1093,18 @@ export function ConversationRoom(props: {
                   text: "",
                   isMarkdown: false,
                   paths: [],
-                  notes: null,
+                  notes: latestProg
+                    ? formatMuseVerboseNotes(
+                        latestProg.output?.notes,
+                        latestProg.worker_chat_id,
+                        latestProg.runner_id,
+                        latestProg.muse_id,
+                      )
+                    : null,
                   errorText: null,
+                  progress: match.progress,
+                  messageId: match.message.id,
+                  canAskProgress: true,
                 };
               }
             }
@@ -1187,6 +1279,10 @@ export function ConversationRoom(props: {
               messageId: it.message.id,
             });
             if (!it.result && st === "processing") {
+              const latestProg =
+                it.progress && it.progress.length > 0
+                  ? it.progress[it.progress.length - 1]
+                  : undefined;
               merged.push({
                 id: `mix-m-typing-${it.message.id}`,
                 sortMs: createdMs + 1,
@@ -1200,8 +1296,18 @@ export function ConversationRoom(props: {
                 text: "",
                 isMarkdown: false,
                 paths: [],
-                notes: null,
+                notes: latestProg
+                  ? formatMuseVerboseNotes(
+                      latestProg.output?.notes,
+                      latestProg.worker_chat_id,
+                      latestProg.runner_id,
+                      latestProg.muse_id,
+                    )
+                  : null,
                 errorText: null,
+                progress: it.progress,
+                messageId: it.message.id,
+                canAskProgress: true,
               });
             }
           }
@@ -1231,11 +1337,34 @@ export function ConversationRoom(props: {
                 it.result.output?.notes,
                 it.result.worker_chat_id,
                 it.result.runner_id,
+                it.result.muse_id,
               ),
               errorText: errText,
               messageId: it.message.id,
+              progress: it.progress,
             });
           }
+        }
+        for (const n of museNotifications) {
+          merged.push({
+            id: `mix-m-notify-${n.id}`,
+            sortMs: new Date(n.created_at).getTime(),
+            side: "muse",
+            who: singleMuseName,
+            dotColor: participantColorMap.get(`muse:${singleMuseRef}`),
+            timeLabel: fmtTime(n.created_at, lang),
+            timeTitle: fmtFullTime(n.created_at, lang),
+            timeIso: n.created_at,
+            state: "done",
+            copyValue: n.text || undefined,
+            text: n.text,
+            isMarkdown: Boolean(n.text),
+            paths: extractGatewayPathsFromText(n.text),
+            notes: formatMuseVerboseNotes(null, n.worker_chat_id, n.runner_id, n.muse_id),
+            errorText: null,
+            messageId: n.id,
+            notifyKind: n.kind,
+          });
         }
       } else if (usesGroupMuse) {
         for (const b of groupBubbles) {
@@ -1244,6 +1373,17 @@ export function ConversationRoom(props: {
           const failed = b.state === "failed";
           const isMuseTyping = !isOwner && b.state === "processing";
           const sortMs = new Date(b.time).getTime();
+          const latestProg =
+            b.progress && b.progress.length > 0 ? b.progress[b.progress.length - 1] : undefined;
+          const groupMuseNotes =
+            isOwner
+              ? b.notes
+              : formatMuseVerboseNotes(
+                  b.notes ?? latestProg?.output?.notes,
+                  b.workerChatId ?? latestProg?.worker_chat_id,
+                  b.runnerId ?? latestProg?.runner_id,
+                  b.museId ?? latestProg?.muse_id,
+                );
           merged.push({
             id: `mix-g-${b.batchId}`,
             sortMs,
@@ -1265,10 +1405,13 @@ export function ConversationRoom(props: {
             isMarkdown: !isOwner && Boolean(b.text),
             paths: [...new Set([...b.paths, ...extractGatewayPathsFromText(b.text)])],
             refPaths: b.refPaths,
-            notes: isOwner ? b.notes : formatMuseVerboseNotes(b.notes, b.workerChatId, b.runnerId),
+            notes: groupMuseNotes,
             errorText: failed && !b.text ? b.error ?? t("api.failed") : null,
             replyTo: b.replyTo ?? null,
             messageId: b.batchId,
+            progress: b.progress,
+            notifyKind: b.notifyKind,
+            canAskProgress: !isOwner && b.kind === "muse" && isMuseTyping,
           });
           if (isOwner && b.state === "processing" && !hasGroupMuseProcessingBubble) {
             merged.push({
@@ -1313,6 +1456,7 @@ export function ConversationRoom(props: {
     groupMusesLabel,
     lang,
     museItems,
+    museNotifications,
     oaiByRef,
     openaiMsgs,
     optimisticSends,
@@ -1376,6 +1520,7 @@ export function ConversationRoom(props: {
       | {
           kind: "muse";
           items: ThreadItem[];
+          notifications: MuseNotification[];
           hasMore: boolean;
           nextCursor: ThreadPageCursor | null;
           error: string | null;
@@ -1402,6 +1547,7 @@ export function ConversationRoom(props: {
           (r) => ({
             kind: "muse" as const,
             items: r.items,
+            notifications: r.notifications,
             hasMore: r.hasMore,
             nextCursor: r.nextCursor,
             error: r.error,
@@ -1449,7 +1595,7 @@ export function ConversationRoom(props: {
         continue;
       }
       if (r.kind === "muse") {
-        if (r.items.length > 0 || !r.hasMore) shouldCapture = true;
+        if (r.items.length > 0 || r.notifications.length > 0 || !r.hasMore) shouldCapture = true;
       } else if (r.kind === "group") {
         if (r.bubbles.length > 0 || !r.hasMore) shouldCapture = true;
       } else {
@@ -1466,6 +1612,11 @@ export function ConversationRoom(props: {
         setHasMoreMuse(r.hasMore && Boolean(r.nextCursor));
         if (r.items.length > 0) {
           setMuseItems((prev) => mergeMuseThreadItems(prev, r.items));
+        }
+        if (r.notifications.length > 0) {
+          setMuseNotifications((prev) =>
+            mergeOrderedByKey(prev, r.notifications, (n) => n.id, (n) => n.created_at),
+          );
         }
       } else if (r.kind === "group") {
         groupCursorRef.current = r.nextCursor;
@@ -2403,6 +2554,24 @@ export function ConversationRoom(props: {
     }
   }
 
+  const handleAskProgress = useCallback(
+    async (messageId: string) => {
+      if (progressProbes[messageId]?.loading) return;
+      const targetConvId = conversation.id;
+      const targetEpoch = roomEpochRef.current;
+      setProgressProbes((cur) => ({ ...cur, [messageId]: { loading: true } }));
+      const result = await askMessageProgress(messageId);
+      if (convIdRef.current !== targetConvId || roomEpochRef.current !== targetEpoch) {
+        return;
+      }
+      setProgressProbes((cur) => ({
+        ...cur,
+        [messageId]: { loading: false, result },
+      }));
+    },
+    [conversation.id, progressProbes],
+  );
+
   function handleSend(action: RelayMessageAction, params: MessageParams, files: File[]) {
     if (conversation.group_id && /cinemaflow/i.test(params.prompt ?? "")) {
       const errMsg = t("convRoom.cinemaFlowBannedErr");
@@ -2415,23 +2584,34 @@ export function ConversationRoom(props: {
     if (
       conversation.mode === "muse_single" &&
       singleMuseRef &&
-      action === "chat" &&
+      (action === "chat" || action === "command") &&
       files.length === 0 &&
-      (trimmedPrompt === "/usage" || trimmedPrompt === "/version")
+      (trimmedPrompt === "/usage" || trimmedPrompt === "/version" || trimmedPrompt === "/watcher")
     ) {
-      const isVersion = trimmedPrompt === "/version";
+      const cmd = trimmedPrompt.slice(1) as "usage" | "version" | "watcher";
       const targetConvId = conversation.id;
       const targetMuseRef = singleMuseRef;
       void (async () => {
-        const { error } = isVersion
-          ? await sendVersionRequest(targetMuseRef)
-          : await sendUsageRequest(targetMuseRef);
+        const { error } =
+          cmd === "version"
+            ? await sendVersionRequest(targetMuseRef)
+            : cmd === "watcher"
+              ? await sendWatcherRequest(targetMuseRef)
+              : await sendUsageRequest(targetMuseRef);
         if (convIdRef.current !== targetConvId) return;
         if (error) {
           toast(t("common.errorPrefix", { err: error }));
           return;
         }
-        toast(t(isVersion ? "version.sent" : "usage.sent"));
+        toast(
+          t(
+            cmd === "version"
+              ? "version.sent"
+              : cmd === "watcher"
+                ? "watcher.sent"
+                : "usage.sent",
+          ),
+        );
         window.setTimeout(() => {
           if (convIdRef.current === targetConvId) void load();
         }, 12_000);
@@ -2907,6 +3087,7 @@ export function ConversationRoom(props: {
               key={it.id}
               side={it.side}
               who={it.who}
+              headerBadge={it.notifyKind ? <NotifyKindBadge kind={it.notifyKind} /> : undefined}
               dotColor={it.dotColor}
               state={it.state}
               failed={it.failed}
@@ -2947,6 +3128,13 @@ export function ConversationRoom(props: {
               statusText={it.statusText}
             >
               {it.imageJob && <ImageJobContent job={it.imageJob} onReference={referenceImage} onRefresh={() => void refreshImageJobs()} onRegenerate={job => {setImageMode(true); setImageSeed({version: Date.now(), agentId: imageAgents.some(a => a.id === job.agent_id) ? job.agent_id : "", paths: job.reference_file_paths ?? [], prompt: job.prompt, options: job.options, replace: true});}}/>}
+              {!it.imageJob && (
+                <ProgressTimeline
+                  progress={it.progress}
+                  mentionNames={bubbleMentionNames}
+                  includeAll={showMentions}
+                />
+              )}
               {!it.imageJob && it.paths.length > 0 && <ResourceCards paths={it.paths} />}
               {it.refPaths && it.refPaths.length > 0 && (
                 <>
@@ -2959,15 +3147,24 @@ export function ConversationRoom(props: {
                   {pendingOpenAIText[it.id]}
                 </div>
               ) : it.isTyping ? (
-                <div
-                  className="body typing-dots"
-                  role="status"
-                  aria-label={it.typingAria ?? t("convRoom.museTypingAria")}
-                >
-                  <span />
-                  <span />
-                  <span />
-                </div>
+                <>
+                  <div
+                    className="body typing-dots"
+                    role="status"
+                    aria-label={it.typingAria ?? t("convRoom.museTypingAria")}
+                  >
+                    <span />
+                    <span />
+                    <span />
+                  </div>
+                  {it.canAskProgress && it.messageId && (
+                    <AskProgressControl
+                      messageId={it.messageId}
+                      probeState={progressProbes[it.messageId]}
+                      onAsk={(id) => void handleAskProgress(id)}
+                    />
+                  )}
+                </>
               ) : it.errorText ? (
                 <div className="body err">{it.errorText}</div>
               ) : it.text ? (

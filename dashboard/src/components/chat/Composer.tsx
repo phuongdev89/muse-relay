@@ -20,7 +20,7 @@ import { ErrorMsg } from "../common/ui";
 
 const MAX_PROMPT_LEN = 4000;
 const THREAD_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const SLASH_COMMANDS = ["usage", "version", "new", "stop"] as const;
+const SLASH_COMMANDS = ["usage", "version", "watcher", "new", "stop"] as const;
 type SlashCommand = (typeof SLASH_COMMANDS)[number];
 
 // One composer, three modes (default chat). Builds the exact params payload
@@ -30,7 +30,7 @@ export function Composer(props: {
   compact?: boolean;
   hidden?: boolean;
   onSend: (action: RelayMessageAction, params: MessageParams, files: File[]) => void | Promise<unknown>;
-  /** enables /usage, /version, /new, /stop slash-command autocomplete + action=command */
+  /** enables /usage, /version, /watcher, /new, /stop slash-command autocomplete + action=command */
   slashCommands?: boolean;
   /** image/video modes are disabled in group / openai / mixed rooms */
   mediaModes?: boolean;

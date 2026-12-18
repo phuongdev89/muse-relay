@@ -21,13 +21,14 @@ import {
 import { claimPatch, resolvePatchMuse, submitPatchResult } from "./patches.js";
 import {
   claimMessage,
+  recordMuseClientId,
   resolveMuse,
   submitResult,
   verifyActiveMessageClaim,
   type ResolvedMuse,
   type SubmitResultMeta,
 } from "./queue.js";
-import { normalizeResultMetaValue } from "./validation.js";
+import { normalizeResultMetaValue, parseMuseIdHeader } from "./validation.js";
 import { recordReportedStatus, reportProgress } from "./progress.js";
 
 const UUID_RE =
@@ -37,7 +38,7 @@ const SHA256_RE = /^[0-9a-f]{64}$/i;
 const RELAY_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
-    "authorization, apikey, content-type, x-client-info, x-relay-token, x-patch-token, x-relay-version, x-patch-seq, x-file-name, x-thread-id, x-mime-type, x-message-id, x-claim-id, x-content-sha256, x-worker-chat-id, x-runner-id, range",
+    "authorization, apikey, content-type, x-client-info, x-relay-token, x-patch-token, x-relay-version, x-patch-seq, x-file-name, x-thread-id, x-mime-type, x-message-id, x-claim-id, x-content-sha256, x-worker-chat-id, x-runner-id, x-muse-id, range",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
 };
 
@@ -151,6 +152,43 @@ export function parseResultMetaHeaders(headers: IncomingHttpHeaders): {
       readSingleHeader(headers, "x-runner-id"),
     ),
   };
+}
+
+export function parseMuseIdFromHeaders(
+  headers: IncomingHttpHeaders,
+): { ok: true; museId: string | null } | { ok: false; error: "invalid_muse_id" } {
+  return parseMuseIdHeader(readSingleHeader(headers, "x-muse-id"));
+}
+
+/**
+ * Emits a structured JSON relay log without ever touching credential headers
+ * (`X-Relay-Token`, `X-Patch-Token`, `Authorization`).
+ */
+export function logRelayEvent(
+  event: string,
+  fields: Record<string, unknown>,
+): void {
+  const safeFields: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(fields)) {
+    const lk = k.toLowerCase();
+    if (
+      lk.includes("token") ||
+      lk === "authorization" ||
+      lk === "apikey" ||
+      v === undefined
+    ) {
+      continue;
+    }
+    safeFields[k] = v;
+  }
+  console.info(
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      component: "relay",
+      event,
+      ...safeFields,
+    }),
+  );
 }
 
 function parseJsonBody(
@@ -280,6 +318,7 @@ function parseUploadBody(
 
 interface RelayAuthedRequest extends Request {
   relayMuse?: ResolvedMuse;
+  relayMuseId?: string | null;
 }
 
 /**
@@ -359,12 +398,19 @@ export function mountRelayRoutes(app: Express): void {
         sendUnauthorized(req, res);
         return;
       }
+      const parsedMuseId = parseMuseIdFromHeaders(req.headers);
+      if (!parsedMuseId.ok) {
+        sendJson(res, 400, { error: parsedMuseId.error });
+        return;
+      }
       (req as RelayAuthedRequest).relayMuse = muse;
+      (req as RelayAuthedRequest).relayMuseId = parsedMuseId.museId;
       next();
     },
     parseUploadBody,
     (req: Request, res: Response) => {
       const muse = (req as RelayAuthedRequest).relayMuse;
+      const museId = (req as RelayAuthedRequest).relayMuseId ?? null;
       if (!muse) {
         sendUnauthorized(req, res);
         return;
@@ -614,11 +660,22 @@ export function mountRelayRoutes(app: Express): void {
           threadId: effectiveThreadId,
           messageId,
           claimId,
+          museId,
           expectedSha256,
           filename,
           mimeType,
           buffer,
         });
+        recordMuseClientId(muse.id, museId);
+        if (museId) {
+          logRelayEvent("upload", {
+            recipient: muse.recipient,
+            muse_id: museId,
+            message_id: messageId,
+            claim_id: claimId,
+            file_id: saved.id,
+          });
+        }
         if (effectiveThreadId) {
           try {
             const convId = resolveConversationIdByThread(
@@ -695,12 +752,25 @@ export function mountRelayRoutes(app: Express): void {
         return;
       }
 
+      const parsedMuseId = parseMuseIdFromHeaders(req.headers);
+      if (!parsedMuseId.ok) {
+        sendJson(res, 400, { error: parsedMuseId.error });
+        return;
+      }
+
       const record = getGatewayFileById(fileId);
       if (!record) {
         sendJson(res, 404, { error: "file_not_found" });
         return;
       }
 
+      if (parsedMuseId.museId) {
+        logRelayEvent("file_download", {
+          file_id: fileId,
+          muse_id: parsedMuseId.museId,
+          auth: "signed_url",
+        });
+      }
       setCorsHeaders(res);
       streamGatewayFileToResponse(req, res, record);
       return;
@@ -709,6 +779,12 @@ export function mountRelayRoutes(app: Express): void {
     const muse = resolveMuse(readSingleHeader(req.headers, "x-relay-token"));
     if (!muse) {
       sendUnauthorized(req, res);
+      return;
+    }
+
+    const parsedMuseId = parseMuseIdFromHeaders(req.headers);
+    if (!parsedMuseId.ok) {
+      sendJson(res, 400, { error: parsedMuseId.error });
       return;
     }
 
@@ -722,6 +798,15 @@ export function mountRelayRoutes(app: Express): void {
       return;
     }
 
+    recordMuseClientId(muse.id, parsedMuseId.museId);
+    if (parsedMuseId.museId) {
+      logRelayEvent("file_download", {
+        recipient: muse.recipient,
+        file_id: fileId,
+        muse_id: parsedMuseId.museId,
+        auth: "relay_token",
+      });
+    }
     setCorsHeaders(res);
     streamGatewayFileToResponse(req, res, record);
   });
@@ -735,13 +820,28 @@ export function mountRelayRoutes(app: Express): void {
       sendUnauthorized(req, res);
       return;
     }
+    const parsedMuseId = parseMuseIdFromHeaders(req.headers);
+    if (!parsedMuseId.ok) {
+      sendJson(res, 400, { error: parsedMuseId.error });
+      return;
+    }
     const parsed = parseJsonBody(req);
     if (!parsed.ok) {
       sendJson(res, 400, { error: "invalid_json" });
       return;
     }
     try {
-      const result = reportProgress(muse, parsed.value, parseClaimHeaders(req.headers));
+      const result = reportProgress(muse, parsed.value, {
+        ...parseClaimHeaders(req.headers),
+        museId: parsedMuseId.museId,
+      });
+      if (parsedMuseId.museId) {
+        logRelayEvent("report_progress", {
+          recipient: muse.recipient,
+          muse_id: parsedMuseId.museId,
+          status: result.status,
+        });
+      }
       sendJson(res, result.status, result.body);
     } catch {
       sendJson(res, 500, { error: "internal_error" });
@@ -761,8 +861,17 @@ export function mountRelayRoutes(app: Express): void {
       return;
     }
 
+    const parsedMuseId = parseMuseIdFromHeaders(req.headers);
+    if (!parsedMuseId.ok) {
+      sendJson(res, 400, { error: parsedMuseId.error });
+      return;
+    }
+
     try {
-      const headers = parseClaimHeaders(req.headers);
+      const headers = {
+        ...parseClaimHeaders(req.headers),
+        museId: parsedMuseId.museId,
+      };
       const baseUrl = inferRequestBaseUrl(req);
       const parsedBody = parseJsonBody(req);
       const waitSeconds = parsedBody.ok ? parseWaitSeconds(parsedBody.value) : 0;
@@ -776,8 +885,23 @@ export function mountRelayRoutes(app: Express): void {
         waitSeconds,
         () => {
           const payload = claimMessage(muse, headers, baseUrl);
+          const hit =
+            payload["message"] !== null && payload["message"] !== undefined;
+          if (hit || parsedMuseId.museId) {
+            const msg = payload["message"] as
+              | { id?: string; claim_id?: string }
+              | null
+              | undefined;
+            logRelayEvent("claim_message", {
+              recipient: muse.recipient,
+              muse_id: parsedMuseId.museId,
+              hit,
+              message_id: msg?.id ?? null,
+              claim_id: msg?.claim_id ?? null,
+            });
+          }
           return {
-            hit: payload["message"] !== null && payload["message"] !== undefined,
+            hit,
             status: 200,
             body: payload,
           };
@@ -800,11 +924,29 @@ export function mountRelayRoutes(app: Express): void {
       return;
     }
 
+    const parsedMuseId = parseMuseIdFromHeaders(req.headers);
+    if (!parsedMuseId.ok) {
+      sendJson(res, 400, { error: parsedMuseId.error });
+      return;
+    }
+
     try {
-      const meta: SubmitResultMeta = parseResultMetaHeaders(req.headers);
+      const meta: SubmitResultMeta = {
+        ...parseResultMetaHeaders(req.headers),
+        museId: parsedMuseId.museId,
+      };
       const parsedBody = parseJsonBody(req);
       const bodyValue = parsedBody.ok ? parsedBody.value : null;
       const result = await submitResult(muse, bodyValue, meta);
+      if (parsedMuseId.museId || result.body?.status === "progress" || result.body?.status === "notify") {
+        logRelayEvent("submit_result", {
+          recipient: muse.recipient,
+          muse_id: parsedMuseId.museId,
+          http_status: result.status,
+          result_status: result.body?.status ?? null,
+          message_id: result.body?.message_id ?? null,
+        });
+      }
       sendJson(res, result.status, result.body);
     } catch (err) {
       const message = err instanceof Error ? err.message : "internal_error";
@@ -835,20 +977,35 @@ export function mountRelayRoutes(app: Express): void {
       return;
     }
 
+    const parsedMuseId = parseMuseIdFromHeaders(req.headers);
+    if (!parsedMuseId.ok) {
+      sendJson(res, 400, { error: parsedMuseId.error });
+      return;
+    }
+
     try {
       const claimHeaders = parseClaimHeaders(req.headers);
       const parsedBody = parseJsonBody(req);
       const waitSeconds = parsedBody.ok ? parseWaitSeconds(parsedBody.value) : 0;
+      recordMuseClientId(muse.id, parsedMuseId.museId);
 
       await handleLongPollClaim(
         res,
         waitSeconds,
         () => {
           const result = claimPatch(muse, claimHeaders);
+          const hit =
+            result.body["patch"] !== null &&
+            result.body["patch"] !== undefined;
+          if (parsedMuseId.museId) {
+            logRelayEvent("claim_patch", {
+              recipient: muse.recipient,
+              muse_id: parsedMuseId.museId,
+              hit,
+            });
+          }
           return {
-            hit:
-              result.body["patch"] !== null &&
-              result.body["patch"] !== undefined,
+            hit,
             status: result.status,
             body: result.body,
           };
@@ -874,6 +1031,12 @@ export function mountRelayRoutes(app: Express): void {
       return;
     }
 
+    const parsedMuseId = parseMuseIdFromHeaders(req.headers);
+    if (!parsedMuseId.ok) {
+      sendJson(res, 400, { error: parsedMuseId.error });
+      return;
+    }
+
     const parsedBody = parseJsonBody(req);
     if (!parsedBody.ok) {
       sendJson(res, 400, { error: "invalid_json" });
@@ -881,7 +1044,15 @@ export function mountRelayRoutes(app: Express): void {
     }
 
     try {
+      recordMuseClientId(muse.id, parsedMuseId.museId);
       const result = submitPatchResult(muse, parsedBody.value);
+      if (parsedMuseId.museId) {
+        logRelayEvent("submit_patch_result", {
+          recipient: muse.recipient,
+          muse_id: parsedMuseId.museId,
+          http_status: result.status,
+        });
+      }
       sendJson(res, result.status, result.body);
     } catch (err) {
       const message = err instanceof Error ? err.message : "unknown_error";

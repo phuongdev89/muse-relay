@@ -36,6 +36,7 @@ export {
   claimMessage,
   isRegisteredRecipient,
   listPendingMessageIdsForRecipient,
+  recordMuseClientId,
   resolveMuse,
   startLeaseSweeper,
   stopLeaseSweeper,
@@ -51,17 +52,21 @@ export { beginRelayShutdown, mountRelayRoutes } from "./routes.js";
 export { attachRelayWebSocket, closeRelayWebSockets } from "./ws.js";
 
 export {
+  NOTIFY_KINDS,
   compareSemver,
   isValidFilePath,
   isVersionAlreadySatisfied,
   normalizeResultMetaValue,
+  parseMuseIdHeader,
   parseReferenceFilePathsByRecipient,
   prependReplyQuote,
   validateParams,
   validatePatchManifest,
   validatePatchResultBody,
   validateResultBody,
+  type NotifyKind,
   type PatchDirection,
   type PatchManifest,
   type ReplyToMeta,
+  type ValidatedResultBody,
 } from "./validation.js";

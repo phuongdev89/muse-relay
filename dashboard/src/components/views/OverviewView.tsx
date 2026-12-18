@@ -21,8 +21,9 @@ import {
   type MuseFleetStatus,
 } from "../../lib/format";
 import { tNow, useLang, type I18nKey } from "../../lib/i18n";
-import type { Conversation, FleetActivityItem, Muse } from "../../types";
+import type { Conversation, FleetActivityItem, Muse, MuseNotification } from "../../types";
 import { BarChart, CHART_COLORS, HBarChart, LineChart, type ChartSeries } from "../common/charts";
+import { NotifyKindBadge } from "../chat/ProgressBlock";
 import {
   ActivityIcon,
   ChevronRightIcon,
@@ -338,6 +339,7 @@ export function OverviewView(props: {
   projectsCount: number;
   openaiCount: number;
   fleetItems: FleetActivityItem[];
+  fleetNotifications?: MuseNotification[];
   /** all project conversations — used to resolve an activity's thread_id back
    * to the exact conversation room (group posts carry group_id in thread_id). */
   conversations: Conversation[];
@@ -356,6 +358,7 @@ export function OverviewView(props: {
     projectsCount,
     openaiCount,
     fleetItems,
+    fleetNotifications = [],
     conversations,
     loading,
     error,
@@ -370,6 +373,7 @@ export function OverviewView(props: {
   // props.fleetItems is the live-polled first page (App refreshes it every
   // 10s); extraItems holds pages fetched beyond it via the sentinel observer.
   const [extraItems, setExtraItems] = useState<FleetActivityItem[]>([]);
+  const [extraNotifications, setExtraNotifications] = useState<MuseNotification[]>([]);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -386,19 +390,32 @@ export function OverviewView(props: {
     return merged;
   }, [fleetItems, extraItems]);
 
+  const accumulatedNotifications = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: MuseNotification[] = [];
+    for (const n of [...fleetNotifications, ...extraNotifications]) {
+      if (seen.has(n.id)) continue;
+      seen.add(n.id);
+      merged.push(n);
+    }
+    merged.sort((a, b) => b.created_at.localeCompare(a.created_at));
+    return merged;
+  }, [fleetNotifications, extraNotifications]);
+
   const loadMore = useCallback(async () => {
     if (loadingMore || !hasMore || loading) return;
     setLoadingMore(true);
     try {
-      const { items } = await fetchFleetActivity(
+      const { items, notifications } = await fetchFleetActivity(
         FLEET_ACTIVITY_PAGE_SIZE,
         accumulatedItems.length,
       );
-      if (items.length === 0) {
+      if (items.length === 0 && notifications.length === 0) {
         setHasMore(false);
         return;
       }
-      setExtraItems((cur) => [...cur, ...items]);
+      if (items.length > 0) setExtraItems((cur) => [...cur, ...items]);
+      if (notifications.length > 0) setExtraNotifications((cur) => [...cur, ...notifications]);
       if (items.length < FLEET_ACTIVITY_PAGE_SIZE) setHasMore(false);
     } finally {
       setLoadingMore(false);
@@ -462,19 +479,50 @@ export function OverviewView(props: {
     });
   }, [accumulatedItems, filter]);
 
+  const recentFeedEntries = useMemo(() => {
+    const entries: Array<
+      | { kind: "item"; sortAt: string; key: string; item: FleetActivityItem }
+      | { kind: "notify"; sortAt: string; key: string; notif: MuseNotification }
+    > = [];
+    for (const item of filteredActivity) {
+      entries.push({
+        kind: "item",
+        sortAt: item.message.created_at,
+        key: `item-${item.message.id}`,
+        item,
+      });
+    }
+    for (const n of accumulatedNotifications) {
+      if (filter === "all" || (filter === "error" && n.kind === "error_report")) {
+        entries.push({
+          kind: "notify",
+          sortAt: n.created_at,
+          key: `notify-${n.id}`,
+          notif: n,
+        });
+      }
+    }
+    entries.sort((a, b) => b.sortAt.localeCompare(a.sortAt));
+    return entries;
+  }, [accumulatedNotifications, filter, filteredActivity]);
+
   /** Group/conversation posts carry thread_id — route them to the exact room;
    * plain direct-channel activity falls back to the muse's direct channel. */
-  function openActivity(item: FleetActivityItem) {
-    if (item.threadId) {
+  function openThreadTarget(recipient: string, threadId: string | null) {
+    if (threadId) {
       const conv =
-        conversations.find((c) => c.id === item.threadId) ??
-        conversations.find((c) => c.group_id === item.threadId);
+        conversations.find((c) => c.id === threadId) ??
+        conversations.find((c) => c.group_id === threadId);
       if (conv) {
         props.onOpenConversation(conv.project_id, conv.id);
         return;
       }
     }
-    props.onOpenMuse(item.recipient);
+    props.onOpenMuse(recipient);
+  }
+
+  function openActivity(item: FleetActivityItem) {
+    openThreadTarget(item.recipient, item.threadId);
   }
 
   const showSkeleton = loading && fleetItems.length === 0 && !error;
@@ -602,8 +650,17 @@ export function OverviewView(props: {
                         </span>
                         <div className="fleet-name-wrap">
                           <span className="fleet-name">{m.name}</span>
-                          <span className="fleet-root">
-                            <code>{m.relay_version ? `v${m.relay_version}` : m.recipient.slice(0, 8)}</code>
+                          <span
+                            className="fleet-root"
+                            title={m.last_muse_id ? `X-Muse-Id: ${m.last_muse_id}` : undefined}
+                          >
+                            <code>
+                              {m.relay_version
+                                ? `v${m.relay_version}`
+                                : m.last_muse_id
+                                  ? m.last_muse_id.slice(0, 8)
+                                  : m.recipient.slice(0, 8)}
+                            </code>
                           </span>
                         </div>
                       </div>
@@ -690,13 +747,45 @@ export function OverviewView(props: {
                 </div>
               ))}
             </div>
-          ) : filteredActivity.length === 0 ? (
+          ) : recentFeedEntries.length === 0 ? (
             <div className="ov-empty-feed">
-              {accumulatedItems.length === 0 ? t("ov.emptyFeed") : t("ov.emptyFeedFiltered")}
+              {accumulatedItems.length === 0 && accumulatedNotifications.length === 0
+                ? t("ov.emptyFeed")
+                : t("ov.emptyFeedFiltered")}
             </div>
           ) : (
             <div className="activity-list">
-              {filteredActivity.map((item) => {
+              {recentFeedEntries.map((entry) => {
+                if (entry.kind === "notify") {
+                  const n = entry.notif;
+                  const muse = museByRecipient.get(n.recipient);
+                  return (
+                    <button
+                      key={entry.key}
+                      type="button"
+                      className="activity-row"
+                      title={n.muse_id ? `X-Muse-Id: ${n.muse_id}` : undefined}
+                      onClick={() => openThreadTarget(n.recipient, n.thread_id)}
+                    >
+                      <span className="activity-action-icon action-command">
+                        <ActionIcon action="command" />
+                      </span>
+                      <span className="activity-body">
+                        <span className="activity-top">
+                          <span className="activity-muse">{muse?.name ?? n.recipient.slice(0, 8)}</span>
+                          <NotifyKindBadge kind={n.kind} />
+                          <span className="activity-time">{fmtTimeWithAge(n.created_at, lang, now)}</span>
+                        </span>
+                        <span className="activity-prompt">{n.text || t("ov.noContent")}</span>
+                      </span>
+                      <span className="activity-right">
+                        <ChevronRightIcon size={14} className="activity-arrow" />
+                      </span>
+                    </button>
+                  );
+                }
+
+                const item = entry.item;
                 const muse = museByRecipient.get(item.recipient);
                 const st = ownerState(
                   item.message.status,
@@ -716,9 +805,10 @@ export function OverviewView(props: {
                         : null);
                 return (
                   <button
-                    key={item.message.id}
+                    key={entry.key}
                     type="button"
                     className="activity-row"
+                    title={item.result?.muse_id ? `X-Muse-Id: ${item.result.muse_id}` : undefined}
                     onClick={() => openActivity(item)}
                   >
                     <span className={`activity-action-icon action-${item.message.action}`}>
@@ -752,7 +842,7 @@ export function OverviewView(props: {
                   {loadingMore ? t("ov.loadingMore") : ""}
                 </div>
               )}
-              {!hasMore && accumulatedItems.length > 0 && (
+              {!hasMore && (accumulatedItems.length > 0 || accumulatedNotifications.length > 0) && (
                 <div className="activity-sentinel is-end">{t("ov.feedEnd")}</div>
               )}
             </div>

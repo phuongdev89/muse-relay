@@ -48,12 +48,15 @@ import {
   mockConversations,
   mockFleetItems,
   mockMuses,
+  mockNotifications,
   mockOpenAIAgents,
+  mockProgressByMessage,
   mockProjects,
   mockProjectAgents,
   mockRelaySummary,
   mockUsageReports,
   mockUsageSummary,
+  mockWatcherReports,
 } from "./fixtures";
 
 function mockHex(bytes: number): string {
@@ -1269,6 +1272,38 @@ export function installMockHarness(): void {
       });
     }
 
+    const askProgressMatch = path.match(/^\/api\/messages\/([^/]+)\/ask-progress$/);
+    if (askProgressMatch && method === "POST") {
+      const targetMsgId = decodeURIComponent(askProgressMatch[1]);
+      if (targetMsgId === "m-timeout") {
+        return respond({
+          ok: false,
+          timed_out: true,
+          target_message_id: targetMsgId,
+          message: "worker chưa phản hồi",
+        });
+      }
+      const progList = mockProgressByMessage[targetMsgId] ?? [];
+      const lastProg = progList[progList.length - 1];
+      return respond({
+        ok: true,
+        timed_out: false,
+        command_message_id: `cmd-prog-${mockHex(4)}`,
+        target_message_id: targetMsgId,
+        result_status: "done",
+        progress: {
+          message_id: targetMsgId,
+          state: "processing",
+          progress_seq: lastProg?.seq ?? 1,
+          last_progress_text:
+            lastProg?.output?.text ?? "Worker đang xử lý tác vụ, chưa có bước tiếp theo.",
+          last_progress_at: lastProg?.created_at ?? new Date().toISOString(),
+          claim_expires_at:
+            lastProg?.claim_expires_at ?? new Date(Date.now() + 25 * 60_000).toISOString(),
+        },
+      });
+    }
+
     if (path === "/api/muses" && method === "GET") {
       return respond({ data: mockMuseRows });
     }
@@ -1300,10 +1335,13 @@ export function installMockHarness(): void {
       return respond({ data: mockConversations });
     }
     if (path === "/api/fleet/activity" && method === "GET") {
-      return respond({ items: mockFleetItems });
+      return respond({ items: mockFleetItems, notifications: mockNotifications });
     }
     if (path === "/api/fleet/usage-reports" && method === "GET") {
       return respond({ rows: [] });
+    }
+    if (path === "/api/fleet/watcher-reports" && method === "GET") {
+      return respond({ rows: mockWatcherReports });
     }
     if (path === "/api/fleet/command-states" && method === "GET") {
       return respond({ rows: [] });
@@ -1370,18 +1408,56 @@ export function installMockHarness(): void {
       });
     }
 
-    if (/^\/api\/muses\/[^/]+\/thread$/.test(path) && method === "GET") {
-      return respond({ items: [] });
+    const museThreadMatch = path.match(/^\/api\/muses\/([^/]+)\/thread$/);
+    if (museThreadMatch && method === "GET") {
+      const targetRec = decodeURIComponent(museThreadMatch[1]).toLowerCase();
+      const threadIdParam = new URL(url, window.location.origin).searchParams.get("thread_id");
+      const items = mockFleetItems
+        .filter(
+          (it) =>
+            it.recipient.toLowerCase() === targetRec &&
+            (threadIdParam ? it.threadId === threadIdParam : !it.threadId),
+        )
+        .map((it) => ({
+          message: it.message,
+          result: it.result,
+          ...(mockProgressByMessage[it.message.id]
+            ? { progress: mockProgressByMessage[it.message.id] }
+            : {}),
+        }));
+      const notifications = mockNotifications.filter(
+        (n) =>
+          n.recipient.toLowerCase() === targetRec &&
+          (threadIdParam ? n.thread_id === threadIdParam : n.thread_id === null),
+      );
+      return respond({ items, notifications });
     }
 
-    if (/^\/api\/groups\/[^/]+\/thread$/.test(path) && method === "GET") {
+    const groupThreadMatch = path.match(/^\/api\/groups\/([^/]+)\/thread$/);
+    if (groupThreadMatch && method === "GET") {
+      const groupId = decodeURIComponent(groupThreadMatch[1]);
+      const groupItems = mockFleetItems.filter((it) => it.threadId === groupId);
+      const posts = groupItems.map((it, idx) => ({
+        message_id: it.message.id,
+        group_id: groupId,
+        from_kind: it.result ? "muse" : "owner",
+        from_name: it.result
+          ? mockMuseRows.find((m) => m.recipient === it.recipient)?.name ?? "Muse"
+          : "QA Owner",
+        turn: idx + 1,
+        batch_id: it.message.id,
+        created_at: it.message.created_at,
+      }));
+      const notifications = mockNotifications.filter((n) => n.thread_id === groupId);
       return respond({
-        posts: [],
+        posts,
         members: mockMuseRows.map((m) => ({ muse_recipient: m.recipient, name: m.name })),
         rules: null,
-        messages: [],
-        results: [],
+        messages: groupItems.map((it) => it.message),
+        results: groupItems.map((it) => it.result).filter(Boolean),
         muses: mockMuseRows.map((m) => ({ recipient: m.recipient, name: m.name })),
+        progress_by_message: mockProgressByMessage,
+        notifications,
       });
     }
 
@@ -1723,6 +1799,7 @@ export function MockApp() {
               projectsCount={mockProjects.length}
               openaiCount={mockOpenAIAgents.length}
               fleetItems={mockFleetItems}
+              fleetNotifications={mockNotifications}
               conversations={mockConversations}
               loading={false}
               error=""

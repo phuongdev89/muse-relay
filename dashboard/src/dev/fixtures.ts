@@ -6,11 +6,14 @@ import type {
   Conversation,
   FleetActivityItem,
   Muse,
+  MuseNotification,
   OpenAIAgent,
+  ProgressEntry,
   Project,
   ProjectAgent,
   RelayMessage,
   RelayResult,
+  WatcherReport,
 } from "../types";
 
 export const MOCK_PUBLIC_BASE_URL = "https://mock-relay.local";
@@ -37,6 +40,7 @@ export const mockMuses: Muse[] = [
     gen_image_count: 14,
     gen_video_count: 3,
     gen_counter_reset_at: iso(12 * HOUR),
+    last_muse_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     created_at: iso(30 * 24 * HOUR),
   },
   {
@@ -54,6 +58,7 @@ export const mockMuses: Muse[] = [
     gen_image_count: 8,
     gen_video_count: 5,
     gen_counter_reset_at: null,
+    last_muse_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
     created_at: iso(20 * 24 * HOUR),
   },
 ];
@@ -161,12 +166,16 @@ function fixtureResult(input: {
   ok: boolean;
   createdMsAgo: number;
   text: string;
+  museId?: string | null;
 }): RelayResult {
   return {
     message_id: input.messageId,
     status: input.ok ? "done" : "failed",
     output: input.ok ? { text: input.text } : {},
     error: input.ok ? null : "mock error: upstream timeout",
+    muse_id: input.museId ?? "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    worker_chat_id: "chat-mock-01",
+    runner_id: "runner-mock-01",
     created_at: iso(input.createdMsAgo),
   };
 }
@@ -277,6 +286,179 @@ export const mockFleetItems: FleetActivityItem[] = [
       createdMsAgo: 25 * HOUR,
       text: "",
     }),
+  },
+];
+
+export const mockProgressByMessage: Record<string, ProgressEntry[]> = {
+  "m-1": [
+    {
+      id: "prog-m1-1",
+      message_id: "m-1",
+      claim_id: "claim-m1",
+      seq: 1,
+      output: { text: "Đã đọc yêu cầu, đang tổng hợp lịch tuần." },
+      need_extend_lease: false,
+      muse_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      worker_chat_id: "chat-mock-01",
+      runner_id: "runner-mock-01",
+      claim_expires_at: new Date(NOW + 25 * MIN).toISOString(),
+      created_at: iso(4 * MIN),
+    },
+    {
+      id: "prog-m1-2",
+      message_id: "m-1",
+      claim_id: "claim-m1",
+      seq: 2,
+      output: { text: "Đang hoàn thiện 3 mục ưu tiên cho dàn ý scheduling." },
+      need_extend_lease: true,
+      muse_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      worker_chat_id: "chat-mock-01",
+      runner_id: "runner-mock-01",
+      claim_expires_at: new Date(NOW + 30 * MIN).toISOString(),
+      created_at: iso(2 * MIN),
+    },
+  ],
+  "m-3": [
+    {
+      id: "prog-m3-1",
+      message_id: "m-3",
+      claim_id: "claim-m3",
+      seq: 1,
+      output: { text: "Đang quét 12 thư chưa đọc trong inbox." },
+      need_extend_lease: false,
+      muse_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      worker_chat_id: "chat-mock-01",
+      runner_id: "runner-mock-01",
+      claim_expires_at: null,
+      created_at: iso(3.8 * HOUR),
+    },
+  ],
+  "m-g2": [
+    {
+      id: "prog-mg2-1",
+      message_id: "m-g2",
+      claim_id: "claim-mg2",
+      seq: 1,
+      output: { text: "Đang lên khung 5 phần cho kịch bản tuần 48." },
+      need_extend_lease: true,
+      muse_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      worker_chat_id: "chat-mock-02",
+      runner_id: "runner-mock-01",
+      claim_expires_at: null,
+      created_at: iso(75_000),
+    },
+  ],
+};
+
+export const mockNotifications: MuseNotification[] = [
+  {
+    id: "notif-1",
+    recipient: mockMuses[0].recipient,
+    thread_id: null,
+    kind: "notify",
+    text: "Đã đồng bộ xong bộ tài sản ảnh tuần 48 vào thư mục làm việc.",
+    dedup_key: "sync-week-48",
+    muse_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    worker_chat_id: "chat-mock-01",
+    runner_id: "runner-mock-01",
+    created_at: iso(12 * MIN),
+  },
+  {
+    id: "notif-2",
+    recipient: mockMuses[1].recipient,
+    thread_id: null,
+    kind: "error_report",
+    text: "Cảnh báo: worker render video gặp lỗi quota tạm thời ở lần thử trước.",
+    dedup_key: "err-quota-video",
+    muse_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    worker_chat_id: "chat-mock-03",
+    runner_id: "runner-mock-02",
+    created_at: iso(45 * MIN),
+  },
+  {
+    id: "notif-3",
+    recipient: mockMuses[0].recipient,
+    thread_id: "grp-1",
+    kind: "question",
+    text: "Chủ nhân muốn ưu tiên khung dọc 9:16 hay 4:5 cho loạt ảnh tuần 48 ạ?",
+    dedup_key: "q-aspect-week-48",
+    muse_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    worker_chat_id: "chat-mock-02",
+    runner_id: "runner-mock-01",
+    created_at: iso(50_000),
+  },
+];
+
+export const mockWatcherReports: Array<{
+  recipient: string;
+  result_created_at: string;
+  report: WatcherReport;
+}> = [
+  {
+    recipient: mockMuses[0].recipient,
+    result_created_at: iso(3 * MIN),
+    report: {
+      messages: {
+        total: 12,
+        "0_exception": 0,
+        "1_pending": 1,
+        "2_processing": 1,
+        "3_responded": 10,
+        "4_failed": 0,
+        inbox_held: 0,
+      },
+      runners: {
+        total: 2,
+        booting: 0,
+        idle: 1,
+        processing: 1,
+        stuck: 0,
+        gone: 0,
+        done: 0,
+      },
+      workers: {
+        total: 3,
+        booting: 0,
+        idle: 2,
+        processing: 1,
+        stuck: 0,
+        gone: 0,
+        done: 0,
+      },
+    },
+  },
+  {
+    recipient: mockMuses[1].recipient,
+    result_created_at: iso(15 * MIN),
+    report: {
+      messages: {
+        total: 6,
+        "0_exception": 0,
+        "1_pending": 0,
+        "2_processing": 0,
+        "3_responded": 5,
+        "4_failed": 1,
+        inbox_held: 1,
+      },
+      runners: {
+        total: 1,
+        booting: 0,
+        idle: 1,
+        processing: 0,
+        stuck: 0,
+        gone: 0,
+        done: 0,
+      },
+      workers: {
+        total: 2,
+        booting: 0,
+        idle: 1,
+        processing: 0,
+        stuck: 1,
+        gone: 0,
+        done: 0,
+      },
+    },
   },
 ];
 

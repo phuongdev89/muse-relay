@@ -6,13 +6,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchCommandStates,
   fetchUsageReports,
+  fetchWatcherReports,
   resetMuseGenerationCounters,
   sendUsageRequest,
   sendVersionRequest,
+  sendWatcherRequest,
   testOpenAIAgentConnection,
   type RelayCommandKind,
   type RelayCommandState,
   type UsageReport,
+  type WatcherReportEntry,
 } from "../../lib/api";
 import {
   fmtFullTime,
@@ -62,6 +65,109 @@ interface ConnectionTestState {
 function truncateUuid(uuid: string): string {
   if (uuid.length <= 14) return uuid;
   return `${uuid.slice(0, 8)}…${uuid.slice(-4)}`;
+}
+
+const WATCHER_MSG_KEYS = [
+  "0_exception",
+  "1_pending",
+  "2_processing",
+  "3_responded",
+  "4_failed",
+  "inbox_held",
+] as const;
+
+const WATCHER_STATE_KEYS = [
+  "booting",
+  "idle",
+  "processing",
+  "stuck",
+  "gone",
+  "done",
+] as const;
+
+function WatcherSummary({
+  entry,
+  compact = false,
+}: {
+  entry: WatcherReportEntry | null;
+  compact?: boolean;
+}) {
+  const { lang, t } = useLang();
+  if (!entry) {
+    return <span className="watcher-empty">{t("watcher.noData")}</span>;
+  }
+  const { report, resultAt } = entry;
+  const sections: Array<{
+    label: string;
+    total: number;
+    items: Array<{ key: string; count: number; warn: boolean; busy: boolean }>;
+  }> = [
+    {
+      label: t("watcher.messages"),
+      total: report.messages.total,
+      items: WATCHER_MSG_KEYS.map((k) => ({
+        key: k,
+        count: report.messages[k],
+        warn: k === "0_exception" || k === "4_failed" || k === "inbox_held",
+        busy: k === "2_processing" || k === "1_pending",
+      })),
+    },
+    {
+      label: t("watcher.runners"),
+      total: report.runners.total,
+      items: WATCHER_STATE_KEYS.map((k) => ({
+        key: k,
+        count: report.runners[k],
+        warn: k === "stuck" || k === "gone",
+        busy: k === "processing" || k === "booting",
+      })),
+    },
+    {
+      label: t("watcher.workers"),
+      total: report.workers.total,
+      items: WATCHER_STATE_KEYS.map((k) => ({
+        key: k,
+        count: report.workers[k],
+        warn: k === "stuck" || k === "gone",
+        busy: k === "processing" || k === "booting",
+      })),
+    },
+  ];
+
+  return (
+    <div
+      className={`watcher-summary${compact ? " is-compact" : ""}`}
+      title={resultAt ? fmtFullTime(resultAt, lang) : undefined}
+    >
+      {sections.map((sec) => {
+        const visibleItems = compact ? sec.items.filter((i) => i.count > 0) : sec.items;
+        return (
+          <div key={sec.label} className="watcher-section-row">
+            <span className="watcher-section-label">{sec.label}</span>
+            <span className="watcher-pill is-total">
+              {t("watcher.total", { total: sec.total })}
+            </span>
+            {visibleItems.map((it) => (
+              <span
+                key={it.key}
+                className={`watcher-pill${
+                  it.count > 0
+                    ? it.warn
+                      ? " is-warn"
+                      : it.busy
+                        ? " is-busy"
+                        : " is-nonzero"
+                    : " is-zero"
+                }`}
+              >
+                {it.key}: {it.count}
+              </span>
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export function AgentsAdminView(props: {
@@ -124,7 +230,9 @@ export function AgentsAdminView(props: {
 
   // v9 AI usage quota reports, keyed by lowercase muse recipient.
   const [usageReports, setUsageReports] = useState<Map<string, UsageReport>>(new Map());
-  // Latest /usage & /version command states per lowercase muse recipient.
+  // RELAY-210 /watcher reports, keyed by lowercase muse recipient.
+  const [watcherReports, setWatcherReports] = useState<Map<string, WatcherReportEntry>>(new Map());
+  // Latest /usage, /version & /watcher command states per lowercase muse recipient.
   const [commandStates, setCommandStates] = useState<
     Map<string, Partial<Record<RelayCommandKind, RelayCommandState>>>
   >(new Map());
@@ -215,6 +323,11 @@ export function AgentsAdminView(props: {
     if (!error) setUsageReports(reports);
   }, []);
 
+  const loadWatcher = useCallback(async () => {
+    const { reports, error } = await fetchWatcherReports();
+    if (!error) setWatcherReports(reports);
+  }, []);
+
   const loadCommandStates = useCallback(async () => {
     const { states, error } = await fetchCommandStates();
     if (error) return;
@@ -223,9 +336,10 @@ export function AgentsAdminView(props: {
     const nextActive = new Set<string>();
     let usageCompleted = false;
     let versionCompleted = false;
+    let watcherCompleted = false;
 
     for (const [recipientKey, cmds] of states.entries()) {
-      for (const cmd of ["usage", "version"] as const) {
+      for (const cmd of ["usage", "version", "watcher"] as const) {
         const st = cmds[cmd]?.status;
         const k = `${recipientKey}:${cmd}`;
         if (st === "pending" || st === "processing") {
@@ -233,6 +347,7 @@ export function AgentsAdminView(props: {
         } else if (prevActiveRef.current.has(k) && st === "done") {
           if (cmd === "usage") usageCompleted = true;
           if (cmd === "version") versionCompleted = true;
+          if (cmd === "watcher") watcherCompleted = true;
         }
       }
     }
@@ -252,6 +367,7 @@ export function AgentsAdminView(props: {
       if (confirmedNewDone && row?.status === "done") {
         if (c === "usage") usageCompleted = true;
         if (c === "version") versionCompleted = true;
+        if (c === "watcher") watcherCompleted = true;
       }
       if (confirmedActive || confirmedNewDone || timedOut) {
         toDrop.add(k);
@@ -275,7 +391,8 @@ export function AgentsAdminView(props: {
     prevActiveRef.current = nextActive;
     if (usageCompleted) void loadUsage();
     if (versionCompleted) onRefreshRef.current();
-  }, [loadUsage]);
+    if (watcherCompleted) void loadWatcher();
+  }, [loadUsage, loadWatcher]);
 
   const hasActiveCommand = useMemo(() => {
     if (Object.keys(optimisticCommands).length > 0) return true;
@@ -284,7 +401,9 @@ export function AgentsAdminView(props: {
         cmds.usage?.status === "pending" ||
         cmds.usage?.status === "processing" ||
         cmds.version?.status === "pending" ||
-        cmds.version?.status === "processing"
+        cmds.version?.status === "processing" ||
+        cmds.watcher?.status === "pending" ||
+        cmds.watcher?.status === "processing"
       ) {
         return true;
       }
@@ -294,17 +413,21 @@ export function AgentsAdminView(props: {
 
   useEffect(() => {
     void loadUsage();
+    void loadWatcher();
     void loadCommandStates();
-  }, [loadUsage, loadCommandStates]);
+  }, [loadUsage, loadWatcher, loadCommandStates]);
 
   useEffect(() => {
     const intervalMs = hasActiveCommand ? 3500 : 15000;
     const tmr = window.setInterval(() => {
       void loadCommandStates();
-      if (!hasActiveCommand) void loadUsage();
+      if (!hasActiveCommand) {
+        void loadUsage();
+        void loadWatcher();
+      }
     }, intervalMs);
     return () => window.clearInterval(tmr);
-  }, [hasActiveCommand, loadCommandStates, loadUsage]);
+  }, [hasActiveCommand, loadCommandStates, loadUsage, loadWatcher]);
 
   function getCommandBusyState(
     recipient: string,
@@ -334,7 +457,9 @@ export function AgentsAdminView(props: {
     const { error } =
       cmd === "usage"
         ? await sendUsageRequest(recipient)
-        : await sendVersionRequest(recipient);
+        : cmd === "watcher"
+          ? await sendWatcherRequest(recipient)
+          : await sendVersionRequest(recipient);
 
     submittingCommandsRef.current.delete(keyCmd);
 
@@ -352,7 +477,7 @@ export function AgentsAdminView(props: {
       ...cur,
       [keyCmd]: { phase: "pending", sentAtMs: Date.now() },
     }));
-    toast(t(cmd === "usage" ? "usage.sent" : "version.sent"));
+    toast(t(cmd === "usage" ? "usage.sent" : cmd === "watcher" ? "watcher.sent" : "version.sent"));
     void loadCommandStates();
   }
 
@@ -591,7 +716,7 @@ export function AgentsAdminView(props: {
             <table className="agent-table">
               <thead>
                 <tr>
-                  {(["agents.tableName", "agents.tableStatus", "agents.tableDetails", "agents.metaProjects", "agents.metaLastConnection", "agents.genCountersTitle", "usage.title", "agents.tableActions"] as const).map((key) => (
+                  {(["agents.tableName", "agents.tableStatus", "agents.tableDetails", "agents.metaProjects", "agents.metaLastConnection", "agents.genCountersTitle", "usage.title", "watcher.title", "agents.tableActions"] as const).map((key) => (
                     <th key={key} scope="col">{t(key)}</th>
                   ))}
                 </tr>
@@ -602,8 +727,10 @@ export function AgentsAdminView(props: {
                   const email = museEmailOf(m, hideMuseEmail);
                   const versionBusy = getCommandBusyState(m.recipient, "version");
                   const usageBusy = getCommandBusyState(m.recipient, "usage");
+                  const watcherBusy = getCommandBusyState(m.recipient, "watcher");
                   const activeCount = fleetSummary.get(m.recipient)?.activeCount ?? 0;
                   const recKey = m.recipient.toLowerCase();
+                  const watcherEntry = watcherReports.get(recKey) ?? null;
                   const { imageCount, videoCount, resetAt } = getMuseCounts(m);
                   const isResetting = Boolean(resettingCounters[recKey]);
                   const resetError = counterResetErrors[recKey] ?? null;
@@ -616,6 +743,13 @@ export function AgentsAdminView(props: {
                           <code title={m.recipient}>{truncateUuid(m.recipient)}</code>
                           <button type="button" className="btn-quiet btn-icon-copy" aria-label={t("agents.copyUuidAria", { name: m.name })} onClick={() => copyText(m.recipient, t("agents.copyUuidToast"))}><CopyIcon size={12} /></button>
                         </span>
+                        {m.last_muse_id && (
+                          <span className="agent-meta-copy-wrap">
+                            <span className="agent-table-secondary">{t("agents.metaMuseId")}:</span>
+                            <code title={m.last_muse_id}>{truncateUuid(m.last_muse_id)}</code>
+                            <button type="button" className="btn-quiet btn-icon-copy" aria-label={t("agents.copyMuseIdAria", { name: m.name })} onClick={() => copyText(m.last_muse_id!, t("agents.copyMuseIdToast"))}><CopyIcon size={12} /></button>
+                          </span>
+                        )}
                       </th>
                       <td>
                         <Chip state={conn.chipClass} label={conn.shortLabel} />
@@ -674,6 +808,22 @@ export function AgentsAdminView(props: {
                         <div className="agent-table-usage-inner">
                           <UsageBar report={usageReports.get(m.recipient.toLowerCase()) ?? null} />
                           <button type="button" className="btn-quiet btn-icon-copy" disabled={Boolean(usageBusy)} aria-busy={Boolean(usageBusy)} aria-label={`${t("usage.send")} — ${m.name}`} title={t(usageBusy === "processing" ? "usage.processing" : usageBusy ? "usage.lockedHint" : "usage.send")} onClick={() => void requestCommand(m.recipient, "usage")}><RefreshIcon size={13} /></button>
+                        </div>
+                      </td>
+                      <td className="agent-table-watcher">
+                        <div className="agent-table-usage-inner">
+                          <WatcherSummary entry={watcherEntry} compact />
+                          <button
+                            type="button"
+                            className={`btn-quiet btn-icon-copy${watcherBusy ? " is-busy" : ""}`}
+                            disabled={Boolean(watcherBusy)}
+                            aria-busy={Boolean(watcherBusy)}
+                            aria-label={`${t("watcher.check")} — ${m.name}`}
+                            title={t(watcherBusy === "processing" ? "watcher.processing" : watcherBusy ? "watcher.lockedHint" : "watcher.check")}
+                            onClick={() => void requestCommand(m.recipient, "watcher")}
+                          >
+                            <RefreshIcon size={13} />
+                          </button>
                         </div>
                       </td>
                       <td>
@@ -757,7 +907,9 @@ export function AgentsAdminView(props: {
 
                     const versionBusy = getCommandBusyState(m.recipient, "version");
                     const usageBusy = getCommandBusyState(m.recipient, "usage");
+                    const watcherBusy = getCommandBusyState(m.recipient, "watcher");
                     const recKey = m.recipient.toLowerCase();
+                    const watcherEntry = watcherReports.get(recKey) ?? null;
                     const { imageCount, videoCount, resetAt } = getMuseCounts(m);
                     const isResetting = Boolean(resettingCounters[recKey]);
                     const resetError = counterResetErrors[recKey] ?? null;
@@ -869,6 +1021,26 @@ export function AgentsAdminView(props: {
                                 </button>
                               </span>
                             </div>
+
+                            {m.last_muse_id && (
+                              <div className="agent-meta-pair">
+                                <span className="agent-meta-k">{t("agents.metaMuseId")}</span>
+                                <span className="agent-meta-copy-wrap">
+                                  <code className="agent-meta-code" title={m.last_muse_id}>
+                                    {truncateUuid(m.last_muse_id)}
+                                  </code>
+                                  <button
+                                    type="button"
+                                    className="btn-quiet btn-icon-copy"
+                                    aria-label={t("agents.copyMuseIdAria", { name: m.name })}
+                                    title={t("agents.copyMuseIdAria", { name: m.name })}
+                                    onClick={() => copyText(m.last_muse_id!, t("agents.copyMuseIdToast"))}
+                                  >
+                                    <CopyIcon size={12} />
+                                  </button>
+                                </span>
+                              </div>
+                            )}
 
                             <div className="agent-meta-pair">
                               <span className="agent-meta-k">{t("agents.metaProjects")}</span>
@@ -1017,6 +1189,31 @@ export function AgentsAdminView(props: {
                           <UsageBar
                             report={usageReports.get(m.recipient.toLowerCase()) ?? null}
                           />
+                        </div>
+
+                        {/* RELAY-210 /watcher report & trigger */}
+                        <div className="agent-watcher-row">
+                          <div className="agent-usage-head">
+                            <span className="agent-usage-title">{t("watcher.title")}</span>
+                            <button
+                              type="button"
+                              className={`btn-quiet btn-icon-copy agent-inline-refresh${watcherBusy ? " is-busy" : ""}`}
+                              disabled={Boolean(watcherBusy)}
+                              aria-busy={Boolean(watcherBusy)}
+                              onClick={() => void requestCommand(m.recipient, "watcher")}
+                              title={
+                                watcherBusy === "processing"
+                                  ? t("watcher.processing")
+                                  : watcherBusy
+                                    ? t("watcher.lockedHint")
+                                    : t("watcher.check")
+                              }
+                              aria-label={`${t("watcher.check")} — ${m.name}`}
+                            >
+                              <RefreshIcon size={13} />
+                            </button>
+                          </div>
+                          <WatcherSummary entry={watcherEntry} />
                         </div>
 
                         <div className="agent-card-actions">

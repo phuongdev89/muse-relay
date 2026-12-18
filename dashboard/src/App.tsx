@@ -33,6 +33,7 @@ import type {
   Conversation,
   FleetActivityItem,
   Muse,
+  MuseNotification,
   OpenAIAgent,
   Project,
   ProjectAgent,
@@ -96,6 +97,7 @@ export default function App() {
   projectsRef.current = projects;
 
   const [fleetItems, setFleetItems] = useState<FleetActivityItem[]>([]);
+  const [fleetNotifications, setFleetNotifications] = useState<MuseNotification[]>([]);
   const [fleetLoading, setFleetLoading] = useState(false);
   const [fleetError, setFleetError] = useState("");
   const [fleetUpdatedAt, setFleetUpdatedAt] = useState<Date | null>(null);
@@ -228,7 +230,7 @@ export default function App() {
   }, [activeStudioConvoId, loadConversations, loadProjects]);
 
   const loadFleet = useCallback(async () => {
-    const { items, error } = await fetchFleetActivity(FLEET_ACTIVITY_PAGE_SIZE);
+    const { items, notifications, error } = await fetchFleetActivity(FLEET_ACTIVITY_PAGE_SIZE);
     setFleetLoading(false);
     if (error) {
       setFleetError(error);
@@ -236,6 +238,7 @@ export default function App() {
     }
     setFleetError("");
     setFleetItems(items);
+    setFleetNotifications(notifications);
     setFleetUpdatedAt(new Date());
   }, []);
 
@@ -772,6 +775,7 @@ export default function App() {
                 projectsCount={projects.length}
                 openaiCount={openaiAgents.length}
                 fleetItems={fleetItems}
+                fleetNotifications={fleetNotifications}
                 loading={fleetLoading}
                 error={fleetError}
                 updatedAt={fleetUpdatedAt}

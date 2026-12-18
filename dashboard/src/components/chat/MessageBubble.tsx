@@ -119,6 +119,8 @@ export interface BubbleProps {
   /** sender dot color (group rooms); muse 1:1 rooms omit it */
   dotColor?: string;
   who?: string;
+  /** optional badge rendered inline in the bubble header (e.g. notify kind) */
+  headerBadge?: ReactNode;
   timeLabel?: string;
   /** full date + seconds + timezone shown on `.when` hover */
   timeTitle?: string;
@@ -255,13 +257,18 @@ export function MessageBubble(p: BubbleProps) {
 
   return (
     <div className={`bubble ${p.side}${p.failed ? " failed" : ""}`}>
-      {p.who !== undefined && (
+      {(p.who !== undefined || p.headerBadge) && (
         <div className="meta">
-          <i
-            className="who-dot"
-            style={{ background: p.dotColor ?? "var(--color-accent)" }}
-          />
-          <span className="who">{p.who}</span>
+          {p.who !== undefined && (
+            <>
+              <i
+                className="who-dot"
+                style={{ background: p.dotColor ?? "var(--color-accent)" }}
+              />
+              <span className="who">{p.who}</span>
+            </>
+          )}
+          {p.headerBadge}
         </div>
       )}
 

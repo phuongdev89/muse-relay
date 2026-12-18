@@ -56,6 +56,7 @@ export interface GatewayFileRecord {
   thread_id: string | null;
   message_id: string | null;
   claim_id: string | null;
+  muse_id: string | null;
   filename: string;
   mime_type: string;
   size_bytes: number;
@@ -394,6 +395,7 @@ export function saveGatewayFile(opts: {
   threadId?: string | null;
   messageId?: string | null;
   claimId?: string | null;
+  museId?: string | null;
   expectedSha256?: string | null;
   filename: string;
   mimeType?: string;
@@ -417,6 +419,10 @@ export function saveGatewayFile(opts: {
       : null;
   const messageId = opts.messageId ? opts.messageId.trim().toLowerCase() : null;
   const claimId = opts.claimId ? opts.claimId.trim().toLowerCase() : null;
+  const museId =
+    opts.museId && UUID_RE.test(opts.museId.trim())
+      ? opts.museId.trim().toLowerCase()
+      : null;
   const expectedSha256 = opts.expectedSha256
     ? opts.expectedSha256.trim().toLowerCase()
     : null;
@@ -430,7 +436,7 @@ export function saveGatewayFile(opts: {
   const persistTx = db.transaction((): SavedGatewayFile => {
     const existingRows = db
       .prepare(
-        `SELECT id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at
+        `SELECT id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, muse_id, filename, mime_type, size_bytes, sha256, disk_path, created_at
          FROM relay_files
          WHERE owner_id = ? AND sha256 = ?
          ORDER BY created_at ASC
@@ -483,8 +489,8 @@ export function saveGatewayFile(opts: {
     try {
       db.prepare(
         `INSERT INTO relay_files
-           (id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, muse_id, filename, mime_type, size_bytes, sha256, disk_path, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         id,
         ownerId,
@@ -493,6 +499,7 @@ export function saveGatewayFile(opts: {
         threadId,
         messageId,
         claimId,
+        museId,
         safeName,
         mimeType,
         opts.buffer.length,
@@ -535,7 +542,7 @@ export function getGatewayFileById(id: string): GatewayFileRecord | null {
   if (!UUID_RE.test(cleanId)) return null;
   const row = db
     .prepare(
-      `SELECT id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, filename, mime_type, size_bytes, sha256, disk_path, created_at
+      `SELECT id, owner_id, uploader_kind, recipient, thread_id, message_id, claim_id, muse_id, filename, mime_type, size_bytes, sha256, disk_path, created_at
        FROM relay_files
        WHERE id = ?
        LIMIT 1`,
