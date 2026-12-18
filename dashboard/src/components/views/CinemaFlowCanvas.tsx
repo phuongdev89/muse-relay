@@ -45,7 +45,12 @@ import {
   syncLegacyCharacterFields,
 } from "../studio/canvasCharacters";
 import { LlmImageGenerateAction } from "../studio/LlmImageGenerateAction";
-import { computeRootViewportTransform, useCandidateModalShortcuts } from "../studio/canvasViewport";
+import {
+  computeRootViewportTransform,
+  useCandidateModalShortcuts,
+  useCanvasTouchGestures,
+} from "../studio/canvasViewport";
+import { FlowGradientEdge } from "../studio/FlowGradientEdge";
 import {
   Fragment,
   useCallback,
@@ -6094,6 +6099,25 @@ export function CinemaFlowCanvas(props: {
     };
   };
 
+  const {
+    handleTouchStartCanvas,
+    handleTouchMoveCanvas,
+    handleTouchEndCanvas,
+  } = useCanvasTouchGestures({
+    containerRef,
+    transform,
+    setTransform,
+    getNodePos,
+    setNodePositions,
+    activeDragNodeRef,
+    isPanningRef,
+    panStartRef,
+    roundNodePos: true,
+    onClearPendingConnect: () => {
+      if (pendingConnectFrom) setPendingConnectFrom(null);
+    },
+  });
+
   const handleMouseMoveCanvas = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (connecting && containerRef.current) {
       const rect = containerRef.current.getBoundingClientRect();
@@ -6268,19 +6292,21 @@ export function CinemaFlowCanvas(props: {
     const dy = Math.max(30, Math.abs(y2 - y1) * 0.5);
     const d = `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
     return (
-      <g key={key}>
-        <path
-          d={d}
-          className={muted ? undefined : "cf-flow-edge"}
-          fill="none"
-          stroke={color}
-          strokeWidth={2.2}
-          strokeDasharray={muted ? "5 5" : undefined}
-          strokeOpacity={muted ? 0.55 : 0.85}
-          markerEnd={`url(#cf-arrow-${arrowId})`}
-        />
-        <circle cx={x1} cy={y1} r={3.5} fill={color} />
-      </g>
+      <FlowGradientEdge
+        key={key}
+        id={key}
+        d={d}
+        x1={x1}
+        y1={y1}
+        x2={x2}
+        y2={y2}
+        color={color}
+        strokeWidth={2.2}
+        strokeDasharray={muted ? "5 5" : undefined}
+        markerEnd={`url(#cf-arrow-${arrowId})`}
+        startDotRadius={3.5}
+        muted={muted}
+      />
     );
   };
 
@@ -6332,6 +6358,7 @@ export function CinemaFlowCanvas(props: {
           edge,
           ...geom,
           p1,
+          p2,
           fromLabel: fromChar?.nameVi ?? fromId,
           toLabel,
         };
@@ -6521,6 +6548,10 @@ export function CinemaFlowCanvas(props: {
         onMouseMove={handleMouseMoveCanvas}
         onMouseUp={handleMouseUpCanvas}
         onMouseLeave={() => handleMouseUpCanvas()}
+        onTouchStart={handleTouchStartCanvas}
+        onTouchMove={handleTouchMoveCanvas}
+        onTouchEnd={handleTouchEndCanvas}
+        onTouchCancel={handleTouchEndCanvas}
         onWheel={handleWheelCanvas}
       >
         <CanvasViewportControls
@@ -6596,43 +6627,49 @@ export function CinemaFlowCanvas(props: {
 
               return (
                 <g key="top-row-edges">
-                  <path
+                  <FlowGradientEdge
+                    id="top-img-cfg"
                     d={pathImg}
-                    className="cf-flow-edge"
-                    fill="none"
-                    stroke="var(--color-busy)"
+                    x1={cImgX}
+                    y1={cImgY}
+                    x2={rLeft}
+                    y2={rY1}
+                    color="var(--color-busy)"
                     strokeWidth={2.4}
                     markerEnd="url(#cf-arrow-busy)"
+                    startDotRadius={4}
                   />
-                  <circle cx={cImgX} cy={cImgY} r={4} fill="var(--color-busy)" />
-
-                  <path
+                  <FlowGradientEdge
+                    id="top-vid-cfg"
                     d={pathVid}
-                    className="cf-flow-edge"
-                    fill="none"
-                    stroke="#a855f7"
+                    x1={rRight}
+                    y1={rY1}
+                    x2={vCfgX}
+                    y2={vCfgY}
+                    color="#a855f7"
                     strokeWidth={2.4}
                     markerEnd="url(#cf-arrow-purple)"
+                    startDotRadius={4}
                   />
-                  <circle cx={rRight} cy={rY1} r={4} fill="#a855f7" />
                 </g>
               );
             })()}
 
             {/* Editable Character Reference Edges */}
-            {editableCharacterEdgeGeoms.map(({ edge, d, p1 }) => (
-              <g key={`char-edge-${edge.id}`}>
-                <path
-                  d={d}
-                  className="cf-flow-edge"
-                  fill="none"
-                  stroke="#ec4899"
-                  strokeWidth={2.4}
-                  strokeOpacity={0.9}
-                  markerEnd="url(#cf-arrow-pink)"
-                />
-                <circle cx={p1.x} cy={p1.y} r={3.5} fill="#ec4899" />
-              </g>
+            {editableCharacterEdgeGeoms.map(({ edge, d, p1, p2 }) => (
+              <FlowGradientEdge
+                key={`char-edge-${edge.id}`}
+                id={`char-edge-${edge.id}`}
+                d={d}
+                x1={p1.x}
+                y1={p1.y}
+                x2={p2.x}
+                y2={p2.y}
+                color="#ec4899"
+                strokeWidth={2.4}
+                markerEnd="url(#cf-arrow-pink)"
+                startDotRadius={3.5}
+              />
             ))}
 
             {/* Scene Structural Column Edges (Root -> Branch -> Start; End/Start -> Video) */}
@@ -6681,40 +6718,43 @@ export function CinemaFlowCanvas(props: {
             })}
 
             {/* Editable Image Reference Edges */}
-            {editableImageEdgeGeoms.map(({ edge, d, p1, color, arrowId }) => (
-              <g key={`img-edge-${edge.id}`}>
-                <path
-                  d={d}
-                  className="cf-flow-edge"
-                  fill="none"
-                  stroke={color}
-                  strokeWidth={2.6}
-                  strokeOpacity={0.9}
-                  markerEnd={`url(#cf-arrow-${arrowId})`}
-                />
-                <circle cx={p1.x} cy={p1.y} r={3.5} fill={color} />
-              </g>
+            {editableImageEdgeGeoms.map(({ edge, d, p1, p2, color, arrowId }) => (
+              <FlowGradientEdge
+                key={`img-edge-${edge.id}`}
+                id={`img-edge-${edge.id}`}
+                d={d}
+                x1={p1.x}
+                y1={p1.y}
+                x2={p2.x}
+                y2={p2.y}
+                color={color}
+                strokeWidth={2.6}
+                markerEnd={`url(#cf-arrow-${arrowId})`}
+                startDotRadius={3.5}
+              />
             ))}
 
             {/* Editable Video Reference Edges */}
-            {editableVideoEdgeGeoms.map(({ edge, d, p1, color, arrowId }) => (
-              <g key={`vid-edge-${edge.id}`}>
-                <path
-                  d={d}
-                  className="cf-flow-edge"
-                  fill="none"
-                  stroke={color}
-                  strokeWidth={2.6}
-                  strokeOpacity={0.9}
-                  markerEnd={`url(#cf-arrow-${arrowId})`}
-                />
-                <circle cx={p1.x} cy={p1.y} r={3.5} fill={color} />
-              </g>
+            {editableVideoEdgeGeoms.map(({ edge, d, p1, p2, color, arrowId }) => (
+              <FlowGradientEdge
+                key={`vid-edge-${edge.id}`}
+                id={`vid-edge-${edge.id}`}
+                d={d}
+                x1={p1.x}
+                y1={p1.y}
+                x2={p2.x}
+                y2={p2.y}
+                color={color}
+                strokeWidth={2.6}
+                markerEnd={`url(#cf-arrow-${arrowId})`}
+                startDotRadius={3.5}
+              />
             ))}
 
             {/* Live Drag-Preview Connection Curve */}
             {connecting && (
-              <path
+              <FlowGradientEdge
+                id="live-connecting"
                 d={
                   computeBezierWithMidpoint(
                     connecting.startX,
@@ -6724,9 +6764,11 @@ export function CinemaFlowCanvas(props: {
                     connecting.outSide === "bottom",
                   ).d
                 }
-                className="cf-flow-edge"
-                fill="none"
-                stroke={
+                x1={connecting.startX}
+                y1={connecting.startY}
+                x2={connecting.curX}
+                y2={connecting.curY}
+                color={
                   connecting.outSide === "bottom"
                     ? "#38bdf8"
                     : connecting.kind === "character"

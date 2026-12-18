@@ -1,4 +1,12 @@
-import { useEffect, useRef } from "react";
+import {
+  useEffect,
+  useRef,
+  type Dispatch,
+  type MutableRefObject,
+  type RefObject,
+  type SetStateAction,
+  type TouchEvent as ReactTouchEvent,
+} from "react";
 import type { CinemaFlowNodePosition } from "../../types";
 
 export interface RootViewportOptions {
@@ -119,4 +127,264 @@ export function useCandidateModalShortcuts(options: {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [options.open]);
+}
+
+export interface CanvasViewportTransform {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+export interface TouchPointLike {
+  clientX: number;
+  clientY: number;
+}
+
+export function getTouchDistance(t1: TouchPointLike, t2: TouchPointLike): number {
+  return Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+}
+
+export function getTouchMidpoint(t1: TouchPointLike, t2: TouchPointLike): TouchPointLike {
+  return {
+    clientX: (t1.clientX + t2.clientX) / 2,
+    clientY: (t1.clientY + t2.clientY) / 2,
+  };
+}
+
+/**
+ * Computes the next viewport transform during a two-finger pinch/pan gesture,
+ * keeping the initial world-space midpoint anchored under the current fingers.
+ */
+export function computePinchTransform(params: {
+  rectLeft: number;
+  rectTop: number;
+  midX: number;
+  midY: number;
+  dist: number;
+  startDist: number;
+  startZoom: number;
+  worldCenterX: number;
+  worldCenterY: number;
+  minZoom?: number;
+  maxZoom?: number;
+}): CanvasViewportTransform | null {
+  const {
+    rectLeft,
+    rectTop,
+    midX,
+    midY,
+    dist,
+    startDist,
+    startZoom,
+    worldCenterX,
+    worldCenterY,
+    minZoom = 0.2,
+    maxZoom = 1.8,
+  } = params;
+  if (startDist <= 0 || dist <= 0) return null;
+  const nextZoom = Math.min(
+    maxZoom,
+    Math.max(minZoom, +(startZoom * (dist / startDist)).toFixed(3)),
+  );
+  const localX = midX - rectLeft;
+  const localY = midY - rectTop;
+  return {
+    x: localX - worldCenterX * nextZoom,
+    y: localY - worldCenterY * nextZoom,
+    zoom: nextZoom,
+  };
+}
+
+/** Returns true when a touch target belongs to an interactive control or port. */
+export function isCanvasTouchBlockedTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest(
+      ".nodrag, button, a, textarea, input, select, [data-port-out], [data-port-in]",
+    ),
+  );
+}
+
+export interface UseCanvasTouchGesturesOptions {
+  containerRef: RefObject<HTMLDivElement | null>;
+  transform: CanvasViewportTransform;
+  setTransform: Dispatch<SetStateAction<CanvasViewportTransform>>;
+  getNodePos: (nodeKey: string) => CinemaFlowNodePosition;
+  setNodePositions: Dispatch<SetStateAction<Record<string, CinemaFlowNodePosition>>>;
+  activeDragNodeRef: MutableRefObject<{
+    nodeKey: string;
+    startClientX: number;
+    startClientY: number;
+    startNodeX: number;
+    startNodeY: number;
+  } | null>;
+  isPanningRef: MutableRefObject<boolean>;
+  panStartRef: MutableRefObject<{
+    clientX: number;
+    clientY: number;
+    startX: number;
+    startY: number;
+  }>;
+  canDragNodes?: boolean;
+  roundNodePos?: boolean;
+  onClearPendingConnect?: () => void;
+}
+
+/**
+ * Shared touch gesture handlers for CinemaFlow canvases:
+ * - 1-finger drag on `[data-drag-node]` moves the node
+ * - 1-finger drag on empty canvas or non-interactive card surface pans the viewport
+ * - 2-finger pinch/pan zooms around the midpoint and pans simultaneously
+ */
+export function useCanvasTouchGestures(options: UseCanvasTouchGesturesOptions) {
+  const {
+    containerRef,
+    transform,
+    setTransform,
+    getNodePos,
+    setNodePositions,
+    activeDragNodeRef,
+    isPanningRef,
+    panStartRef,
+    canDragNodes = true,
+    roundNodePos = false,
+    onClearPendingConnect,
+  } = options;
+
+  const transformRef = useRef(transform);
+  transformRef.current = transform;
+
+  const pinchStateRef = useRef<{
+    startDist: number;
+    startZoom: number;
+    worldCenterX: number;
+    worldCenterY: number;
+  } | null>(null);
+
+  const handleTouchStartCanvas = (e: ReactTouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      activeDragNodeRef.current = null;
+      isPanningRef.current = false;
+      const t0 = e.touches[0]!;
+      const t1 = e.touches[1]!;
+      const dist = getTouchDistance(t0, t1);
+      if (dist > 0 && containerRef.current) {
+        const rect = containerRef.current.getBoundingClientRect();
+        const mid = getTouchMidpoint(t0, t1);
+        const cur = transformRef.current;
+        pinchStateRef.current = {
+          startDist: dist,
+          startZoom: cur.zoom,
+          worldCenterX: (mid.clientX - rect.left - cur.x) / cur.zoom,
+          worldCenterY: (mid.clientY - rect.top - cur.y) / cur.zoom,
+        };
+      }
+      return;
+    }
+
+    if (e.touches.length !== 1) return;
+    pinchStateRef.current = null;
+    onClearPendingConnect?.();
+
+    const t0 = e.touches[0]!;
+    const target = e.target as HTMLElement | null;
+    if (isCanvasTouchBlockedTarget(target)) {
+      return;
+    }
+
+    const dragHandle = target?.closest("[data-drag-node]") as HTMLElement | null;
+    if (dragHandle && canDragNodes) {
+      const nodeKey = dragHandle.getAttribute("data-drag-node");
+      if (nodeKey) {
+        const cur = getNodePos(nodeKey);
+        activeDragNodeRef.current = {
+          nodeKey,
+          startClientX: t0.clientX,
+          startClientY: t0.clientY,
+          startNodeX: cur.x,
+          startNodeY: cur.y,
+        };
+      }
+      return;
+    }
+
+    isPanningRef.current = true;
+    panStartRef.current = {
+      clientX: t0.clientX,
+      clientY: t0.clientY,
+      startX: transformRef.current.x,
+      startY: transformRef.current.y,
+    };
+  };
+
+  const handleTouchMoveCanvas = (e: ReactTouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2 && pinchStateRef.current && containerRef.current) {
+      const t0 = e.touches[0]!;
+      const t1 = e.touches[1]!;
+      const dist = getTouchDistance(t0, t1);
+      const mid = getTouchMidpoint(t0, t1);
+      const rect = containerRef.current.getBoundingClientRect();
+      const next = computePinchTransform({
+        rectLeft: rect.left,
+        rectTop: rect.top,
+        midX: mid.clientX,
+        midY: mid.clientY,
+        dist,
+        startDist: pinchStateRef.current.startDist,
+        startZoom: pinchStateRef.current.startZoom,
+        worldCenterX: pinchStateRef.current.worldCenterX,
+        worldCenterY: pinchStateRef.current.worldCenterY,
+      });
+      if (next) {
+        setTransform(next);
+      }
+      return;
+    }
+
+    if (e.touches.length !== 1) return;
+    const t0 = e.touches[0]!;
+    if (activeDragNodeRef.current) {
+      const { nodeKey, startClientX, startClientY, startNodeX, startNodeY } =
+        activeDragNodeRef.current;
+      const zoom = transformRef.current.zoom;
+      const dx = (t0.clientX - startClientX) / zoom;
+      const dy = (t0.clientY - startClientY) / zoom;
+      setNodePositions((prev) => ({
+        ...prev,
+        [nodeKey]: {
+          x: roundNodePos ? Math.round(startNodeX + dx) : startNodeX + dx,
+          y: roundNodePos ? Math.round(startNodeY + dy) : startNodeY + dy,
+        },
+      }));
+      return;
+    }
+
+    if (!isPanningRef.current) return;
+    const dx = t0.clientX - panStartRef.current.clientX;
+    const dy = t0.clientY - panStartRef.current.clientY;
+    setTransform((prev) => ({
+      ...prev,
+      x: panStartRef.current.startX + dx,
+      y: panStartRef.current.startY + dy,
+    }));
+  };
+
+  const handleTouchEndCanvas = (e?: ReactTouchEvent<HTMLDivElement>) => {
+    if (!e || e.touches.length === 0) {
+      activeDragNodeRef.current = null;
+      isPanningRef.current = false;
+      pinchStateRef.current = null;
+      return;
+    }
+    if (e.touches.length < 2 && pinchStateRef.current) {
+      pinchStateRef.current = null;
+      isPanningRef.current = false;
+    }
+  };
+
+  return {
+    handleTouchStartCanvas,
+    handleTouchMoveCanvas,
+    handleTouchEndCanvas,
+  };
 }
