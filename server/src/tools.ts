@@ -55,6 +55,7 @@ import {
   harvestPausedManagerJobs,
   isCinemaManagerRunningOrWorking,
   logCinemaProjectMessage,
+  logGroupedProjectDispatch,
   pauseCinemaManagerForHandoff,
   resetCinemaManagerProgress,
   registerDeskNodeJobStopper,
@@ -4954,6 +4955,7 @@ async function runSingleMuseGenerationJob(opts: {
   videoMode?: "frames" | "ingredients";
   targetMuse: MuseRow;
   detachedJobId?: string | null;
+  batchToken?: string;
   signal?: AbortSignal;
   resumeMessageId?: string;
   onMessagePersisted?: () => void;
@@ -5076,16 +5078,32 @@ async function runSingleMuseGenerationJob(opts: {
 
       dispatchedJobId = job.id;
       if (!("reused" in job && job.reused)) {
-        safeLogManualProduction({
-          projectId,
-          ownerId,
-          content: `Giao việc ${targetLabel} → ${targetMuse.name}`,
-          paths: [],
-          role: "owner",
-          name: "Owner",
-          agentRef: null,
-          jobId: job.id,
-        });
+        try {
+          logGroupedProjectDispatch({
+            projectId,
+            ownerId,
+            role: "owner",
+            name: "Owner",
+            agentRef: null,
+            recipient: targetMuse.recipient,
+            assigneeName: targetMuse.name,
+            jobId: job.id,
+            context: {
+              scope: "studio_dispatch",
+              batchToken: opts.batchToken ?? (detachedJobId ? `job:${detachedJobId}` : `msg:${job.id}`),
+              kind,
+              imageModel: false,
+              targetLabel,
+              prompt,
+              aspectRatio,
+              durationSeconds: kind === "video" ? Math.max(5, durationSeconds) : null,
+              videoMode: kind === "video" ? (opts.videoMode ?? null) : null,
+              refs: effectiveRefs,
+            },
+          });
+        } catch {
+          // Best-effort logging must never interrupt manual production.
+        }
       }
     }
     const outcome = await pollMuseResult(dispatchedJobId, MUSE_JOB_TIMEOUT_MS, signal);
@@ -5840,6 +5858,7 @@ export async function handleProjectGenerate(
     if (target) assignment.inFlight.releaseAll();
   }
   const targetLabel = formatManualTargetLabel(target, kind);
+  const requestBatchToken = detachedJobId ? `job:${detachedJobId}` : `req:${randomUUID()}`;
   const captureSnapshot = () => {
     try {
       captureProductionConversation(companion.conversation_id, auth.userId);
@@ -5867,6 +5886,7 @@ export async function handleProjectGenerate(
       refPaths: referencePaths,
       targetMuse,
       detachedJobId,
+      batchToken: requestBatchToken,
       signal,
       ...(!detachedJobId
         ? { onMessagePersisted: () => assignment.inFlight.releaseRecipient(targetMuse.recipient) }
@@ -8393,7 +8413,7 @@ function scheduleDeskStudioJob(jobId: string): void {
             kind, prompt: spec.prompt, aspectRatio: spec.aspectRatio, durationSeconds: spec.durationSeconds,
             refPaths: launchReferencePaths,
             videoMode: spec.videoMode,
-            targetMuse: live ?? currentAgent, detachedJobId: jobId, signal: controller.signal, resumeMessageId: messageId,
+            targetMuse: live ?? currentAgent, detachedJobId: jobId, batchToken: `job:${jobId}`, signal: controller.signal, resumeMessageId: messageId,
           });
         }
 
@@ -9235,6 +9255,7 @@ export async function generateDeskCharacterReference(
     checkProduction();
     const conversation = ensureCinemaManagerConversation(projectId, ownerId, false);
     const aspectRatio = typeof state.aspectRatio === "string" ? state.aspectRatio : "1:1";
+    const charRefBatchToken = `req:${randomUUID()}`;
     jobResults = await Promise.all(
       workers.map((worker, idx) =>
         runSingleMuseGenerationJob({
@@ -9242,6 +9263,7 @@ export async function generateDeskCharacterReference(
           targetLabel: "Character reference", jobIndex: idx, varyShot: count > 1,
           kind: "image", prompt, aspectRatio, durationSeconds: 5,
           refPaths: [], targetMuse: worker,
+          batchToken: charRefBatchToken,
           onMessagePersisted: () => assignment.inFlight.releaseRecipient(worker.recipient),
         }).then((result) => ({ worker, result })),
       ),

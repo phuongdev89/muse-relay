@@ -402,16 +402,50 @@ export function mountProductionVerbose(app: Express): void {
         return;
       }
 
+      const dispatchLog = db
+        .prepare(
+          `SELECT job_ids_json
+           FROM relay_project_dispatch_logs
+           WHERE openai_message_id = ? AND conversation_id = ? AND owner_id = ?
+           LIMIT 1`,
+        )
+        .get(messageId, id, ownerId) as { job_ids_json: string } | undefined;
+      let groupedJobIds: string[] = [];
+      if (dispatchLog?.job_ids_json) {
+        try {
+          const parsed = JSON.parse(dispatchLog.job_ids_json) as unknown;
+          if (Array.isArray(parsed)) {
+            groupedJobIds = parsed.filter((v): v is string => typeof v === "string" && v.length > 0);
+          }
+        } catch {
+          groupedJobIds = [];
+        }
+      }
+
+      const idPlaceholders =
+        groupedJobIds.length > 0 ? groupedJobIds.map(() => "?").join(",") : null;
       const messages = db
         .prepare(
           `SELECT DISTINCT m.* FROM relay_messages m
            LEFT JOIN relay_group_posts gp ON gp.message_id = m.id AND gp.owner_id = m.owner_id
-           WHERE m.owner_id = ? AND (m.id = ? OR gp.batch_id = ?) AND
-             (gp.group_id = ? OR json_extract(m.params, '$.thread_id') IN (?, ?))`,
+           WHERE m.owner_id = ? AND (
+             m.id = ? OR gp.batch_id = ?
+             ${idPlaceholders ? `OR m.id IN (${idPlaceholders})` : ""}
+           ) AND (
+             gp.group_id = ? OR json_extract(m.params, '$.thread_id') IN (?, ?)
+             ${idPlaceholders ? `OR m.id IN (${idPlaceholders})` : ""}
+           )`,
         )
-        .all(ownerId, messageId, messageId, conversation.group_id, id, conversation.group_id) as Array<
-        Record<string, unknown>
-      >;
+        .all(
+          ownerId,
+          messageId,
+          messageId,
+          ...groupedJobIds,
+          conversation.group_id,
+          id,
+          conversation.group_id,
+          ...groupedJobIds,
+        ) as Array<Record<string, unknown>>;
 
       const chat = db
         .prepare(
@@ -423,7 +457,9 @@ export function mountProductionVerbose(app: Express): void {
         return;
       }
 
-      const ids = [messageId, ...messages.map((message) => String(message.id))];
+      const ids = Array.from(
+        new Set([messageId, ...groupedJobIds, ...messages.map((message) => String(message.id))]),
+      );
       const placeholders = ids.map(() => "?").join(",");
       const results = db
         .prepare(`SELECT * FROM relay_results WHERE owner_id = ? AND message_id IN (${placeholders})`)
@@ -444,7 +480,10 @@ export function mountProductionVerbose(app: Express): void {
         content: JSON.stringify(
           {
             message_id: messageId,
-            request: chat ?? messages,
+            request:
+              groupedJobIds.length > 0 && messages.length > 0
+                ? messages
+                : (chat ?? messages),
             response: results,
             exchanges,
           },

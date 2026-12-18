@@ -21,7 +21,7 @@ import {
 import { productionPolicy, qaFailureDecision } from "./productionSettings.js";
 import { enqueueProductionImage } from "./imageJobs.js";
 import { validateRasterImage } from "./imageProviders.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -1226,6 +1226,32 @@ function resolveControllingAgent(
   return lookupOpenAIControllerLabel(agentId, ownerId, "LLM");
 }
 
+function resolveMessageActorAttribution(
+  m: Manager,
+  role: "owner" | "agent",
+  name?: string,
+  agentRef?: string | null,
+  controllerSlot?: ControllerSlot,
+): { resolvedName: string; resolvedRef: string | null } {
+  if (role === "owner") {
+    return {
+      resolvedName: (name && name.trim()) || "Owner",
+      resolvedRef: agentRef ?? null,
+    };
+  }
+  if (name !== undefined) {
+    return {
+      resolvedName: name.trim() || "Agent",
+      resolvedRef: agentRef ?? null,
+    };
+  }
+  const resolved = resolveControllingAgent(m.project_id, m.owner_id, controllerSlot);
+  return {
+    resolvedName: resolved.agentName,
+    resolvedRef: resolved.agentRef,
+  };
+}
+
 function log(
   m: Manager,
   content: string,
@@ -1238,19 +1264,13 @@ function log(
   controllerSlot?: ControllerSlot,
 ): void {
   if (!projectExists(m.project_id)) return;
-  let resolvedName: string;
-  let resolvedRef: string | null;
-  if (role === "owner") {
-    resolvedName = (name && name.trim()) || "Owner";
-    resolvedRef = agentRef ?? null;
-  } else if (name !== undefined) {
-    resolvedName = name.trim() || "Agent";
-    resolvedRef = agentRef ?? null;
-  } else {
-    const resolved = resolveControllingAgent(m.project_id, m.owner_id, controllerSlot);
-    resolvedName = resolved.agentName;
-    resolvedRef = resolved.agentRef;
-  }
+  const { resolvedName, resolvedRef } = resolveMessageActorAttribution(
+    m,
+    role,
+    name,
+    agentRef,
+    controllerSlot,
+  );
   const messageId = randomUUID();
   db.prepare(
     `INSERT INTO relay_openai_messages
@@ -1280,6 +1300,237 @@ function log(
       messageId, related_message_id: jobId, request, response: response ?? null,
     });
   }
+}
+
+export interface ProjectDispatchContext {
+  scope: "cinema_manager" | "studio_dispatch";
+  projectId: string;
+  conversationId: string;
+  batchToken: string;
+  role: "owner" | "agent";
+  actorRef?: string | null;
+  kind: "image" | "video";
+  imageModel?: boolean;
+  targetLabel: string;
+  prompt: string;
+  aspectRatio?: string | null;
+  durationSeconds?: number | null;
+  videoMode?: "frames" | "ingredients" | null;
+  refs?: string[];
+  executionKind?: "muse";
+}
+
+interface GroupedDispatchAssignee {
+  recipient: string;
+  name: string;
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    return `{${Object.keys(rec)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/**
+ * Computes a collision-resistant dispatch batch key from explicit batch identity
+ * and immutable task context so unrelated rounds, prompts, refs, params, or threads
+ * never merge into the same chat assignment message.
+ */
+export function buildProjectDispatchKey(ctx: ProjectDispatchContext): string {
+  const normalizedRefs = (ctx.refs ?? [])
+    .map((r) => (typeof r === "string" ? r.trim() : ""))
+    .filter(Boolean);
+  return createHash("sha256")
+    .update(
+      canonicalJson({
+        scope: ctx.scope,
+        projectId: ctx.projectId,
+        conversationId: ctx.conversationId,
+        batchToken: ctx.batchToken,
+        role: ctx.role,
+        actorRef: ctx.actorRef ?? null,
+        kind: ctx.kind,
+        imageModel: Boolean(ctx.imageModel),
+        targetLabel: ctx.targetLabel,
+        prompt: ctx.prompt.trim(),
+        aspectRatio: ctx.aspectRatio ?? null,
+        durationSeconds: ctx.kind === "video" ? (ctx.durationSeconds ?? null) : null,
+        videoMode: ctx.kind === "video" ? (ctx.videoMode ?? null) : null,
+        refs: normalizedRefs,
+        executionKind: ctx.executionKind ?? "muse",
+      }),
+    )
+    .digest("hex");
+}
+
+function formatGroupedDispatchTag(rawName: string): string {
+  const cleaned = rawName.replace(/\s+/g, " ").trim() || "Agent";
+  return cleaned.startsWith("@") ? cleaned : `@${cleaned}`;
+}
+
+export function formatGroupedDispatchContent(
+  targetLabel: string,
+  assignees: ReadonlyArray<GroupedDispatchAssignee>,
+): string {
+  const tags = assignees.map((a) => formatGroupedDispatchTag(a.name));
+  return `Giao việc ${targetLabel} → ${tags.join(", ")}`;
+}
+
+function parseJsonArray<T>(raw: string | null | undefined): T[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Records or updates one grouped `Giao việc` companion chat message for a same-batch,
+ * same-context project dispatch while still linking every individual `relay_messages` job
+ * for verbose inspection and deduplicating repeated agent tags by recipient.
+ */
+export function logGroupedProjectDispatch(opts: {
+  projectId: string;
+  ownerId: string;
+  manager?: Manager;
+  role?: "owner" | "agent";
+  name?: string;
+  agentRef?: string | null;
+  controllerSlot?: ControllerSlot;
+  recipient: string;
+  assigneeName: string;
+  jobId: string;
+  context: Omit<ProjectDispatchContext, "projectId" | "conversationId" | "role" | "actorRef">;
+}): string | null {
+  if (!projectExists(opts.projectId)) return null;
+  const manager = opts.manager ?? ensureCinemaManagerConversation(opts.projectId, opts.ownerId, false);
+  const role = opts.role ?? "owner";
+  const { resolvedName, resolvedRef } = resolveMessageActorAttribution(
+    manager,
+    role,
+    opts.name,
+    opts.agentRef,
+    opts.controllerSlot,
+  );
+  const dispatchKey = buildProjectDispatchKey({
+    ...opts.context,
+    projectId: opts.projectId,
+    conversationId: manager.conversation_id,
+    role,
+    actorRef: resolvedRef,
+  });
+
+  const normRecipient = opts.recipient.trim().toLowerCase();
+  const displayName = opts.assigneeName.replace(/\s+/g, " ").trim() || normRecipient || "Agent";
+  const nowIso = new Date().toISOString();
+
+  const applyTx = () => {
+    const existing = db
+      .prepare(
+        `SELECT l.openai_message_id, l.assignees_json, l.job_ids_json
+         FROM relay_project_dispatch_logs l
+         JOIN relay_openai_messages m ON m.id = l.openai_message_id AND m.owner_id = l.owner_id
+         WHERE l.conversation_id = ? AND l.dispatch_key = ? AND l.owner_id = ?`,
+      )
+      .get(manager.conversation_id, dispatchKey, manager.owner_id) as
+      | { openai_message_id: string; assignees_json: string; job_ids_json: string }
+      | undefined;
+
+    if (!existing) {
+      db.prepare(
+        "DELETE FROM relay_project_dispatch_logs WHERE conversation_id = ? AND dispatch_key = ?",
+      ).run(manager.conversation_id, dispatchKey);
+
+      const messageId = randomUUID();
+      const assignees: GroupedDispatchAssignee[] = [{ recipient: normRecipient, name: displayName }];
+      const jobIds = [opts.jobId];
+      const content = formatGroupedDispatchContent(opts.context.targetLabel, assignees);
+
+      db.prepare(
+        `INSERT INTO relay_openai_messages
+         (id, conversation_id, owner_id, role, agent_ref, agent_name, content, file_paths, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?)`,
+      ).run(
+        messageId,
+        manager.conversation_id,
+        manager.owner_id,
+        role,
+        resolvedRef,
+        resolvedName.slice(0, 64),
+        content,
+        nowIso,
+      );
+
+      db.prepare(
+        `INSERT INTO relay_project_dispatch_logs
+         (dispatch_key, conversation_id, owner_id, openai_message_id, target_label, assignees_json, job_ids_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        dispatchKey,
+        manager.conversation_id,
+        manager.owner_id,
+        messageId,
+        opts.context.targetLabel,
+        JSON.stringify(assignees),
+        JSON.stringify(jobIds),
+        nowIso,
+      );
+      return messageId;
+    }
+
+    const assignees = parseJsonArray<GroupedDispatchAssignee>(existing.assignees_json);
+    if (!assignees.some((a) => String(a.recipient).trim().toLowerCase() === normRecipient)) {
+      assignees.push({ recipient: normRecipient, name: displayName });
+    }
+    const jobIds = parseJsonArray<string>(existing.job_ids_json);
+    if (!jobIds.includes(opts.jobId)) {
+      jobIds.push(opts.jobId);
+    }
+
+    const content = formatGroupedDispatchContent(opts.context.targetLabel, assignees);
+    db.prepare(
+      `UPDATE relay_openai_messages SET content = ? WHERE id = ? AND owner_id = ?`,
+    ).run(content, existing.openai_message_id, manager.owner_id);
+    db.prepare(
+      `UPDATE relay_project_dispatch_logs
+       SET assignees_json = ?, job_ids_json = ?, updated_at = ?
+       WHERE conversation_id = ? AND dispatch_key = ?`,
+    ).run(
+      JSON.stringify(assignees),
+      JSON.stringify(jobIds),
+      nowIso,
+      manager.conversation_id,
+      dispatchKey,
+    );
+    return existing.openai_message_id;
+  };
+
+  const messageId = db.inTransaction ? applyTx() : db.transaction(applyTx).immediate();
+
+  if (opts.jobId) {
+    const request = db.prepare("SELECT * FROM relay_messages WHERE id = ? AND owner_id = ?").get(opts.jobId, manager.owner_id);
+    const response = db.prepare("SELECT * FROM relay_results WHERE message_id = ? AND owner_id = ?").get(opts.jobId, manager.owner_id);
+    appendProductionVerbose(opts.projectId, {
+      ts: nowIso,
+      type: "job_message",
+      conversationId: manager.conversation_id,
+      messageId,
+      related_message_id: opts.jobId,
+      request,
+      response: response ?? null,
+    });
+  }
+  return messageId;
 }
 
 /**
@@ -3698,18 +3949,43 @@ function dispatchNodeJob(opts: {
 
   const key = jobNodeKey(activeJob);
   const prevNode = progress.nodes[key] ?? { attempts: 0 };
+  const roundStartedAt = prevNode.roundStartedAt ?? now;
   const roundSet = new Set((prevNode.roundRecipients ?? []).map((r) => r.toLowerCase()));
   roundSet.add(chosen.recipient.toLowerCase());
   progress.nodes[key] = {
     ...prevNode,
     dispatchedInRound: (prevNode.dispatchedInRound ?? 0) + 1,
-    roundStartedAt: prevNode.roundStartedAt ?? now,
+    roundStartedAt,
     roundRecipients: Array.from(roundSet),
   };
 
   busyRecipients.add(chosen.recipient.toLowerCase());
-  log(m, `Giao việc ${formatJobTargetLabel(state, activeJob)} → ${chosen.name}`,
-    [], "agent", undefined, undefined, undefined, activeJob.id);
+  const targetLabel = formatJobTargetLabel(state, activeJob);
+  const effectiveAspectRatio =
+    node.kind === "video"
+      ? String(state.videoAspectRatio || state.aspectRatio || "")
+      : String(state.aspectRatio || "");
+  logGroupedProjectDispatch({
+    projectId: m.project_id,
+    ownerId: m.owner_id,
+    manager: m,
+    role: "agent",
+    recipient: chosen.recipient,
+    assigneeName: chosen.name,
+    jobId: activeJob.id,
+    context: {
+      scope: "cinema_manager",
+      batchToken: `mgr:${m.project_id}:${progress.epoch}:${key}:${prevNode.attempts ?? 0}:${roundStartedAt}`,
+      kind: node.kind,
+      imageModel: false,
+      targetLabel,
+      prompt,
+      aspectRatio: effectiveAspectRatio || null,
+      durationSeconds: node.kind === "video" ? (durationSeconds === 4 ? 5 : durationSeconds) : null,
+      videoMode: node.kind === "video" ? (isIngredients ? "ingredients" : "frames") : null,
+      refs,
+    },
+  });
   return activeJob;
 }
 

@@ -845,10 +845,11 @@ export function buildGroupContext(opts: {
           `SELECT agent_name, content, created_at
            FROM relay_openai_messages
            WHERE conversation_id = ? AND role = 'agent' AND status = 'done' AND execution_kind = 'chat'
+             AND id NOT IN (SELECT openai_message_id FROM relay_project_dispatch_logs WHERE conversation_id = ?)
            ORDER BY created_at ASC
            LIMIT 400`,
         )
-        .all(conv.id) as Array<{
+        .all(conv.id, conv.id) as Array<{
         agent_name: string;
         content: string;
         created_at: string;

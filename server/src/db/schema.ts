@@ -795,6 +795,20 @@ export function initSchema(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_relay_gen_attempts_owner_rec
       ON relay_agent_generation_attempts(owner_id, recipient, counter_epoch);
+
+    CREATE TABLE IF NOT EXISTS relay_project_dispatch_logs (
+      dispatch_key TEXT NOT NULL,
+      conversation_id TEXT NOT NULL REFERENCES relay_conversations(id) ON DELETE CASCADE,
+      owner_id TEXT NOT NULL,
+      openai_message_id TEXT NOT NULL REFERENCES relay_openai_messages(id) ON DELETE CASCADE,
+      target_label TEXT NOT NULL,
+      assignees_json TEXT NOT NULL DEFAULT '[]',
+      job_ids_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (conversation_id, dispatch_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_project_dispatch_logs_oai_msg
+      ON relay_project_dispatch_logs(openai_message_id);
   `);
   migrateGenerationAttemptsTable(db);
   db.exec(`
