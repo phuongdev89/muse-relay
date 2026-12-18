@@ -1324,6 +1324,7 @@ export interface ProjectDispatchContext {
 interface GroupedDispatchAssignee {
   recipient: string;
   name: string;
+  prompt?: string;
 }
 
 function canonicalJson(value: unknown): string {
@@ -1385,6 +1386,16 @@ export function formatGroupedDispatchContent(
   const tags = assignees.map((a) => formatGroupedDispatchTag(a.name));
   const header = `Giao việc ${targetLabel} → ${tags.join(", ")}`;
   const cleanPrompt = typeof prompt === "string" ? prompt.trim() : "";
+  const hasPerAssigneePrompt = assignees.some(
+    (a) => typeof a.prompt === "string" && a.prompt.trim().length > 0 && a.prompt.trim() !== cleanPrompt,
+  );
+  if (hasPerAssigneePrompt) {
+    const lines = assignees.map((a) => {
+      const p = (a.prompt ?? cleanPrompt).trim();
+      return `- ${formatGroupedDispatchTag(a.name)}: ${p}`;
+    });
+    return `${header}\n\nPrompt:\n${lines.join("\n")}`;
+  }
   return cleanPrompt ? `${header}\n\nPrompt: ${cleanPrompt}` : header;
 }
 
@@ -1413,6 +1424,7 @@ export function logGroupedProjectDispatch(opts: {
   controllerSlot?: ControllerSlot;
   recipient: string;
   assigneeName: string;
+  assigneePrompt?: string;
   jobId: string;
   context: Omit<ProjectDispatchContext, "projectId" | "conversationId" | "role" | "actorRef">;
 }): string | null {
@@ -1456,7 +1468,14 @@ export function logGroupedProjectDispatch(opts: {
       ).run(manager.conversation_id, dispatchKey);
 
       const messageId = randomUUID();
-      const assignees: GroupedDispatchAssignee[] = [{ recipient: normRecipient, name: displayName }];
+      const cleanAssigneePrompt = typeof opts.assigneePrompt === "string" ? opts.assigneePrompt.trim() : "";
+      const assignees: GroupedDispatchAssignee[] = [
+        {
+          recipient: normRecipient,
+          name: displayName,
+          ...(cleanAssigneePrompt ? { prompt: cleanAssigneePrompt } : {}),
+        },
+      ];
       const jobIds = [opts.jobId];
       const content = formatGroupedDispatchContent(
         opts.context.targetLabel,
@@ -1497,8 +1516,18 @@ export function logGroupedProjectDispatch(opts: {
     }
 
     const assignees = parseJsonArray<GroupedDispatchAssignee>(existing.assignees_json);
-    if (!assignees.some((a) => String(a.recipient).trim().toLowerCase() === normRecipient)) {
-      assignees.push({ recipient: normRecipient, name: displayName });
+    const cleanAssigneePrompt = typeof opts.assigneePrompt === "string" ? opts.assigneePrompt.trim() : "";
+    const existingAssignee = assignees.find(
+      (a) => String(a.recipient).trim().toLowerCase() === normRecipient,
+    );
+    if (!existingAssignee) {
+      assignees.push({
+        recipient: normRecipient,
+        name: displayName,
+        ...(cleanAssigneePrompt ? { prompt: cleanAssigneePrompt } : {}),
+      });
+    } else if (cleanAssigneePrompt && !existingAssignee.prompt) {
+      existingAssignee.prompt = cleanAssigneePrompt;
     }
     const jobIds = parseJsonArray<string>(existing.job_ids_json);
     if (!jobIds.includes(opts.jobId)) {

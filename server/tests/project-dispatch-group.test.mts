@@ -440,7 +440,7 @@ test("2. Desk Studio x10 with 5 repeated agents deduplicates @tags and preserves
     .replace("Giao việc S01/startFrame → ", "")
     .split(", ")
     .map((s) => s.trim());
-  assert.ok(giaoViecRows[0]!.content.includes("Prompt: "), "grouped Giao việc message must include actual prompt");
+  assert.ok(giaoViecRows[0]!.content.includes("Prompt:"), "grouped Giao việc message must include actual prompt");
   assert.equal(tags.length, 5, "duplicate agents deduplicated to 5 unique tags");
   assert.equal(new Set(tags).size, 5);
   for (const m of muses) {

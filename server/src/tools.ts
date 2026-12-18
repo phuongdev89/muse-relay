@@ -5142,6 +5142,7 @@ async function runSingleMuseGenerationJob(opts: {
             agentRef: null,
             recipient: targetMuse.recipient,
             assigneeName: targetMuse.name,
+            ...(finalPrompt !== groupedPrompt ? { assigneePrompt: finalPrompt } : {}),
             jobId: job.id,
             context: {
               scope: "studio_dispatch",
@@ -5792,7 +5793,7 @@ export async function handleProjectGenerate(
     durationSeconds = req.body.duration_seconds;
   }
 
-  const maxRefs = kind === "image" ? 4 : 5;
+  const maxRefs = kind === "image" ? Number.POSITIVE_INFINITY : 5;
   const referencePaths: string[] = [];
   if (
     req.body.reference_file_paths !== undefined &&
@@ -5802,7 +5803,7 @@ export async function handleProjectGenerate(
       res.status(400).json({ error: "invalid_reference_file_paths" });
       return;
     }
-    if (req.body.reference_file_paths.length > maxRefs) {
+    if (Number.isFinite(maxRefs) && req.body.reference_file_paths.length > maxRefs) {
       res.status(400).json({
         error: "too_many_references",
         message: `${kind} accepts at most ${maxRefs} reference_file_paths`,
@@ -8376,8 +8377,8 @@ function scheduleDeskStudioJob(jobId: string): void {
         ...(spec.characterReferencePaths ?? []).filter((filePath) => Boolean(getGatewayFileForOwner(filePath, ownerId))),
       ]),
     ];
-    const maxLaunchRefs = kind === "image" ? 4 : spec.videoMode === "frames" ? 2 : 5;
-    if (launchReferencePaths.length > maxLaunchRefs) {
+    const maxLaunchRefs = kind === "image" ? Number.POSITIVE_INFINITY : spec.videoMode === "frames" ? 2 : 5;
+    if (Number.isFinite(maxLaunchRefs) && launchReferencePaths.length > maxLaunchRefs) {
       finalizeGenJobRowStmt.run(
         "failed",
         "[]",
