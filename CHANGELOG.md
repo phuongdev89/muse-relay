@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Gộp tin giao việc trùng nội dung trong project
+
+- **Khóa nhóm & bảng ánh xạ (`server/src/db/schema.ts`, `server/src/cinemaManager.ts`):** Bổ sung bảng cộng thêm `relay_project_dispatch_logs` và hàm `buildProjectDispatchKey` / `logGroupedProjectDispatch` gom các tin `Giao việc <target> → @Agent1, @Agent2, ...` cùng nội dung và ngữ cảnh (`scope`, `projectId`, `conversationId`, `batchToken`, `role`, `actorRef`, `kind`, `imageModel`, `targetLabel`, `prompt`, `aspectRatio`, `durationSeconds`, `videoMode`, `refs`) trong cùng đợt thành **1 tin duy nhất** trên chat dự án, khử trùng tag theo `recipient` nhưng vẫn giữ nguyên toàn bộ `relay_messages`, `claim`, `candidate`, bộ đếm và chính sách phân bổ/cap riêng cho từng agent.
+- **Tích hợp các đường giao việc (`server/src/cinemaManager.ts`, `server/src/tools.ts`, `server/src/productionVerbose.ts`, `server/src/relay/groups.ts`):** Áp dụng đồng bộ cho Cinema Manager (`dispatchNodeJob`), Canvas tạo thủ công (`handleProjectGenerate`), Desk Studio API (`enqueueDeskStudioJob`/`scheduleDeskStudioJob` gồm cả cấp phát bất đồng bộ và failover retry) và `generateDeskCharacterReference`. Mở rộng endpoint `/api/conversations/:id/messages/:messageId/verbose` để hiển thị đủ toàn bộ `request`/`response`/`exchanges` của mọi job gắn với tin gộp, đồng thời loại tin giao việc gộp khỏi `group.history` gửi xuống từng agent để giữ nguyên tắc biệt lập Muse Handbook.
+- **Kiểm thử:** Thêm bộ kiểm thử cô lập `server/tests/project-dispatch-group.test.mts` phủ luồng x15 cùng nội dung, lặp agent khử trùng tag, tách biệt khi khác prompt/refs/params/kind/target/project/đợt, failover retry, Cinema Manager round/retry và bảo mật `group.history`.
+
 ## [Unreleased] - Relay Gateway 2.1.0 (Multi-submit `progress`, Proactive `notify`, `X-Muse-Id`, `/progress`, `/watcher`)
 
 - **Schema & Additive Migration (`server/src/db/schema.ts`, `server/src/db.ts`):** Giữ nguyên toàn bộ cột/ràng buộc đóng băng của `relay_messages` và `relay_results`; bổ sung cột nullable qua `ensureColumn` (`relay_muses.last_muse_id`, `relay_messages.claim_muse_id`, `relay_results.muse_id`, `relay_files.muse_id`) cùng 2 bảng cộng thêm `relay_message_progress` và `relay_muse_notifications` (và index tra cứu theo `seq`, `dedup_key`, `thread_id`); dọn dữ liệu trong `cleanupMuseLocalData`.
