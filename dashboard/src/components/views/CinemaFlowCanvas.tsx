@@ -2052,7 +2052,9 @@ export function CinemaFlowCanvas(props: {
   const previewObjective = activePreview
     ? canvasPreviewObjective(activePreview, scenes, assets, characters)
     : null;
-  const imageGallery = activePreview?.type === "image" ? previewImageGallery(previewImages, activePreview) : null;
+  const imageGallery = activePreview?.type === "image"
+    ? previewImageGallery(previewImages, activePreview, { wrap: !isIngredients })
+    : null;
   const videoGallery = activePreview?.type === "video" ? previewVideoGallery(previewVideos, activePreview) : null;
   const activeGallery = imageGallery ?? videoGallery;
   const unapprovedImageNodeKey = getUnapprovedImageNodeKey(activePreview, scenes);
@@ -8581,6 +8583,7 @@ export function CinemaFlowCanvas(props: {
           activePreview={activePreview}
           activeGallery={activeGallery}
           isImageGallery={Boolean(imageGallery)}
+          isIngredients={isIngredients}
           fallbackAspectRatio={activePreview.type === "video" ? videoAspectRatio : aspectRatio}
           previousFramePreview={previousFramePreview}
           previousNodeOpen={previousNodeOpen}

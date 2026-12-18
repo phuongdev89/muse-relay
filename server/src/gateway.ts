@@ -75,7 +75,7 @@ const RATE_LIMIT_PER_MINUTE = 120;
 const MUSE_CHAT_TIMEOUT_MS = 300_000;
 const MUSE_IMAGE_TIMEOUT_MS = 300_000;
 const RESULT_WAIT_FALLBACK_MS = 5_000;
-const PROMPT_MAX_CHARS = 4000;
+const PROMPT_MAX_CHARS = 6000;
 const IMAGE_MAX_FILE_BYTES = 20 * 1024 * 1024;
 // Budget for a source image uploaded to /v1/images/edits (matches the 10 MB
 // per-file limit the endpoint documents; generation's IMAGE_MAX_FILE_BYTES
@@ -3002,7 +3002,7 @@ const OPENAPI_DOCUMENT = {
               },
             },
             description:
-              "The last user message's text becomes the muse prompt (max 4000 chars).",
+              "The last user message's text becomes the muse prompt (max 6000 chars).",
           },
           stream: {
             type: "boolean",
@@ -3054,7 +3054,7 @@ const OPENAPI_DOCUMENT = {
         required: ["model", "prompt"],
         properties: {
           model: { type: "string", description: "Muse with cap_image." },
-          prompt: { type: "string", maxLength: 4000 },
+          prompt: { type: "string", maxLength: 6000 },
           n: { type: "integer", minimum: 1, maximum: 4, default: 1 },
           size: {
             type: "string",
@@ -3105,7 +3105,7 @@ const OPENAPI_DOCUMENT = {
               "NOT supported — always rejected with 400 mask_not_supported " +
               "(muse image jobs have no mask concept).",
           },
-          prompt: { type: "string", maxLength: 4000 },
+          prompt: { type: "string", maxLength: 6000 },
           model: { type: "string", description: "Muse with cap_image." },
           n: { type: "integer", minimum: 1, maximum: 4, default: 1 },
           size: {
@@ -3126,7 +3126,7 @@ const OPENAPI_DOCUMENT = {
         required: ["model", "prompt"],
         properties: {
           model: { type: "string", description: "Muse with cap_video." },
-          prompt: { type: "string", maxLength: 4000 },
+          prompt: { type: "string", maxLength: 6000 },
           seconds: { type: "integer", minimum: 5, maximum: 10, default: 8 },
           size: {
             type: "string",
@@ -3271,7 +3271,7 @@ const OPENAPI_DOCUMENT = {
         type: "object",
         required: ["content"],
         properties: {
-          content: { type: "string", minLength: 1, maxLength: 4000 },
+          content: { type: "string", minLength: 1, maxLength: 6000 },
           owner_name: {
             type: "string",
             maxLength: 64,
@@ -3340,7 +3340,7 @@ const OPENAPI_DOCUMENT = {
               "up to 2 references — muse video-reference accepts at most 2. Files are stored " +
               "in Gateway storage and passed as references.",
           },
-          prompt: { type: "string", maxLength: 4000 },
+          prompt: { type: "string", maxLength: 6000 },
           model: { type: "string", description: "Muse with cap_video." },
           seconds: { type: "integer", minimum: 5, maximum: 10, default: 8 },
           size: { type: "string", enum: ["720x1280", "1280x720"], default: "720x1280" },

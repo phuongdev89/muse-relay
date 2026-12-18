@@ -18,7 +18,7 @@ import {
 } from "../common/Icons";
 import { ErrorMsg } from "../common/ui";
 
-const MAX_PROMPT_LEN = 4000;
+const MAX_PROMPT_LEN = 6000;
 const THREAD_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SLASH_COMMANDS = ["usage", "version", "watcher", "new", "stop"] as const;
 type SlashCommand = (typeof SLASH_COMMANDS)[number];
@@ -423,7 +423,7 @@ export function Composer(props: {
 
   const charCount = prompt.length;
   const charState =
-    charCount > MAX_PROMPT_LEN ? "over" : charCount > 3600 ? "warn" : "";
+    charCount > MAX_PROMPT_LEN ? "over" : charCount > 5400 ? "warn" : "";
 
   const allModeTabs: { value: ActionMode; label: string; icon: JSX.Element }[] = [
     { value: "chat", label: t("composer.tabChat"), icon: <MessageIcon size={13} /> },

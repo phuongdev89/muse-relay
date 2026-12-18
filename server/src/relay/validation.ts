@@ -105,8 +105,8 @@ function readPrompt(params: Record<string, unknown>): string {
   const prompt = params["prompt"];
   if (typeof prompt !== "string") throw new Error("prompt must be a string");
   const trimmed = prompt.trim();
-  if (trimmed.length < 1 || trimmed.length > 4000) {
-    throw new Error("prompt must be 1-4000 characters");
+  if (trimmed.length < 1 || trimmed.length > 6000) {
+    throw new Error("prompt must be 1-6000 characters");
   }
   return trimmed;
 }

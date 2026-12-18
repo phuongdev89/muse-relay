@@ -2701,7 +2701,7 @@ function applyDynamicPromptEdits(params: {
     if (!raw || typeof raw !== "object") continue;
     const item = raw as Obj;
     const targetType = item.targetType === "asset" ? "asset" : "scene";
-    const prompt = typeof item.prompt === "string" ? item.prompt.trim().slice(0, 4000) : "";
+    const prompt = typeof item.prompt === "string" ? item.prompt.trim().slice(0, 6000) : "";
     if (!prompt || TOPOLOGY_LEAK_RE.test(prompt)) continue;
     const reasonVi = typeof item.reason_vi === "string" ? item.reason_vi.trim().slice(0, 120) : "";
 
@@ -2849,7 +2849,7 @@ async function processQaJob(
     const score = normalizeQaScore(review.score, review.approved);
     const rawRevised =
       typeof review.revised_prompt === "string" && review.revised_prompt.trim()
-        ? review.revised_prompt.trim().slice(0, 4000)
+        ? review.revised_prompt.trim().slice(0, 6000)
         : "";
     const revisedPrompt =
       (!review.approved || score < getQaPassScore(state)) && rawRevised && !TOPOLOGY_LEAK_RE.test(rawRevised)
@@ -3266,7 +3266,7 @@ async function reconcileCharacterPrompts(
         ) {
           sceneObj.startFrame = {
             ...(sceneObj.startFrame ?? {}),
-            prompt: entry.startPrompt.trim().slice(0, 4000),
+            prompt: entry.startPrompt.trim().slice(0, 6000),
           };
           stateUpdated = true;
         }
@@ -3279,7 +3279,7 @@ async function reconcileCharacterPrompts(
         ) {
           sceneObj.endFrame = {
             ...(sceneObj.endFrame ?? {}),
-            prompt: entry.endPrompt.trim().slice(0, 4000),
+            prompt: entry.endPrompt.trim().slice(0, 6000),
           };
           stateUpdated = true;
         }
@@ -3292,7 +3292,7 @@ async function reconcileCharacterPrompts(
         ) {
           sceneObj.video = {
             ...(sceneObj.video ?? {}),
-            customVideoPrompt: entry.videoPrompt.trim().slice(0, 4000),
+            customVideoPrompt: entry.videoPrompt.trim().slice(0, 6000),
           };
           stateUpdated = true;
         }
@@ -3318,7 +3318,7 @@ async function reconcileCharacterPrompts(
             entry.prompt.trim() &&
             !TOPOLOGY_LEAK_RE.test(entry.prompt)
           ) {
-            assetObj.prompt = entry.prompt.trim().slice(0, 4000);
+            assetObj.prompt = entry.prompt.trim().slice(0, 6000);
             stateUpdated = true;
             reconciledAssetCount++;
           }
@@ -3386,7 +3386,7 @@ function buildDispatchPrompt(
     const nodeState = progress.nodes[key];
     const asset = Array.isArray(state.assets) ? state.assets[target.assetIndex] : undefined;
     const rawPrompt = nodeState?.revision ? nodeState.revision : asset?.prompt;
-    const prompt = typeof rawPrompt === "string" ? rawPrompt.trim().slice(0, 4000) : "";
+    const prompt = typeof rawPrompt === "string" ? rawPrompt.trim().slice(0, 6000) : "";
     if (!prompt) {
       throw new Error(`empty_production_prompt_asset_${target.assetIndex}`);
     }
@@ -3398,7 +3398,7 @@ function buildDispatchPrompt(
       targetKeyForAsset(target.assetIndex),
     ).length > 0;
     if (hasCharRefs && !prompt.startsWith(CHAR_REF_LOCK_PREFIX)) {
-      return `${CHAR_REF_LOCK_PREFIX}${prompt}`.slice(0, 4000);
+      return `${CHAR_REF_LOCK_PREFIX}${prompt}`.slice(0, 6000);
     }
     return prompt;
   }
@@ -3411,7 +3411,7 @@ function buildDispatchPrompt(
     : target.node === "video"
       ? scene.video?.customVideoPrompt || scene.plan?.videoPrompt
       : scene[target.node]?.prompt;
-  const prompt = typeof rawPrompt === "string" ? rawPrompt.trim().slice(0, 4000) : "";
+  const prompt = typeof rawPrompt === "string" ? rawPrompt.trim().slice(0, 6000) : "";
   if (!prompt) {
     throw new Error(`empty_production_prompt_${formatSceneLabel(target.scene)}_${target.node}`);
   }
@@ -3423,7 +3423,7 @@ function buildDispatchPrompt(
     targetKeyForSceneNode(target.scene, target.node),
   ).length > 0;
   if (hasCharRefs && !prompt.startsWith(CHAR_REF_LOCK_PREFIX)) {
-    return `${CHAR_REF_LOCK_PREFIX}${prompt}`.slice(0, 4000);
+    return `${CHAR_REF_LOCK_PREFIX}${prompt}`.slice(0, 6000);
   }
   return prompt;
 }
@@ -4345,11 +4345,11 @@ function finalizeCompletedRounds(opts: {
     const fallbackPrompt = nodeState.revision ?? t.defaultPrompt;
     const cleanFallback =
       typeof fallbackPrompt === "string" && !TOPOLOGY_LEAK_RE.test(fallbackPrompt)
-        ? fallbackPrompt.trim().slice(0, 4000)
+        ? fallbackPrompt.trim().slice(0, 6000)
         : undefined;
     const nextRevision =
       bestRejected?.revisedPrompt && !TOPOLOGY_LEAK_RE.test(bestRejected.revisedPrompt)
-        ? bestRejected.revisedPrompt.trim().slice(0, 4000)
+        ? bestRejected.revisedPrompt.trim().slice(0, 6000)
         : cleanFallback;
 
     if (attempts >= productionPolicy(state).maxQaFails) {
@@ -5246,7 +5246,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
       );
       if (ac.signal.aborted || !projectExists(m.project_id)) return;
       const prompt = typeof revised.revised_prompt === "string" ? revised.revised_prompt.trim() : "";
-      if (!prompt || prompt === job.prompt.trim() || prompt.length > 4000 || TOPOLOGY_LEAK_RE.test(prompt)) {
+      if (!prompt || prompt === job.prompt.trim() || prompt.length > 6000 || TOPOLOGY_LEAK_RE.test(prompt)) {
         throw new Error("safety_prompt_revision_required");
       }
       db.transaction(() => {
@@ -5907,7 +5907,7 @@ export function approveCinemaResource(opts: {
         ? opts.assetMeta.name.trim().slice(0, 120)
         : undefined;
       const metaPrompt = typeof opts.assetMeta?.prompt === "string"
-        ? opts.assetMeta.prompt.trim().slice(0, 4000)
+        ? opts.assetMeta.prompt.trim().slice(0, 6000)
         : undefined;
       if (target.assetIndex === state.assets.length) {
         state.assets.push({

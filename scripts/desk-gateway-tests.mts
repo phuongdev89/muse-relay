@@ -181,6 +181,10 @@ try {
   assert.equal(ingredients.project.tool_id, "ingredients");
   const ingredientProjects = await request("GET", "/api/tools/projects?tool_id=ingredients", admin);
   assert.deepEqual(ingredientProjects.projects.map((row: { id: string }) => row.id), [ingredients.project.id]);
+  const deskList = await request("GET", desk + "/projects", writer.token);
+  assert.ok(deskList.projects.some((row: { id: string }) => row.id === first.project.id));
+  const deskIngredientsList = await request("GET", desk + "/projects?tool_id=ingredients", writer.token);
+  assert.deepEqual(deskIngredientsList.projects.map((row: { id: string }) => row.id), [ingredients.project.id]);
   console.log("PASS concurrent creates share one Studio project and detect conflicting replay");
 
   await request("GET", project, reader.token, 404);
@@ -197,8 +201,9 @@ try {
   console.log("PASS project grants, read/write separation and revocation");
 
   const sceneId = "scene-one";
+  const currentRev = (await request("GET", project, writer.token)).project.state_revision;
   const board = {
-    expected_revision: first.project.state_revision,
+    expected_revision: currentRev,
     scenes: [{
       id: sceneId, nameVi: "Scene one", role: "hook", durationSeconds: 5,
       startPrompt: "A blue square", videoPrompt: "A blue square moves slowly",
@@ -207,6 +212,26 @@ try {
   await request("PUT", project + "/storyboard", writer.token, 200, board);
   await request("PUT", project + "/storyboard", writer.token, 409, board);
   console.log("PASS storyboard revision detects stale writes");
+
+  // 6000-char Vietnamese prompt acceptance and 6001-char rejection
+  const latestAfterBoard = await request("GET", project, writer.token);
+  const viPrompt6000 = "á".repeat(6000);
+  await request("PUT", project + "/storyboard", writer.token, 200, {
+    expected_revision: latestAfterBoard.project.state_revision,
+    scenes: [{
+      id: sceneId, nameVi: "Scene one", role: "hook", durationSeconds: 5,
+      startPrompt: viPrompt6000, videoPrompt: "A blue square moves slowly",
+    }],
+  });
+  const latestAfter6000 = await request("GET", project, writer.token);
+  await request("PUT", project + "/storyboard", writer.token, 400, {
+    expected_revision: latestAfter6000.project.state_revision,
+    scenes: [{
+      id: sceneId, nameVi: "Scene one", role: "hook", durationSeconds: 5,
+      startPrompt: "á".repeat(6001), videoPrompt: "A blue square moves slowly",
+    }],
+  });
+  console.log("PASS 6000-char Vietnamese prompt accepted and 6001-char rejected");
 
   const other = await request("POST", desk + "/projects", writer.token, 201, { ...draft, name: "Other" }, "other-project");
   const otherProject = `${desk}/projects/${other.project.id}`;

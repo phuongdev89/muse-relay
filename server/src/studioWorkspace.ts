@@ -22,7 +22,7 @@ export const TOPOLOGY_LEAK_RE = /\b(muses?|bots?|siblings?|fleet)\b|@all/i;
 
 const STUDIO_PROJECTS_ROOT = path.join(path.dirname(dbPath), "studio-projects");
 const ANALYZE_DEDUP_TTL_MS = 5_000;
-const MAX_PROMPT_CHARS = 4000;
+const MAX_PROMPT_CHARS = 6000;
 
 const projectLocks = new Map<string, Promise<void>>();
 const recentAnalyses = new Map<

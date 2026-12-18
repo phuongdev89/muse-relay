@@ -142,7 +142,7 @@ const MIN_SCENE_COUNT = 2;
 const MAX_SCENE_COUNT = 50;
 const MAX_ASSET_COUNT = 8;
 const MAX_MUSE_RECIPIENTS = 32;
-const MAX_PROMPT_CHARS = 4000;
+const MAX_PROMPT_CHARS = 6000;
 const CHARACTER_REFERENCE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
 const MAX_MEDIA_OBJECTIVE_KEY_CHARS = 2048;
 const MAX_MEDIA_OBJECTIVE_CHARS = 2000;
@@ -6209,6 +6209,18 @@ export function readDeskProjectConfig(
   };
 }
 
+export function listDeskStudioProjects(ownerId: string, toolId?: string): ToolProjectSummary[] {
+  if (toolId !== undefined) {
+    if (toolId !== "cinemaflow" && toolId !== "ingredients") {
+      throw new StudioError(400, "invalid_tool_id");
+    }
+    const rows = selectProjectsByOwnerToolStmt.all(ownerId, toolId) as ToolProjectDbRow[];
+    return rows.map(rowToProjectSummary);
+  }
+  const rows = selectProjectsByOwnerStmt.all(ownerId) as ToolProjectDbRow[];
+  return rows.map(rowToProjectSummary);
+}
+
 export function getStudioProject(projectId: string, ownerId: string): ToolProjectRecord {
   harvestPausedManagerJobs(projectId, ownerId);
   return rowToProjectRecord(getStudioProjectRow(projectId, ownerId));
@@ -6294,6 +6306,9 @@ export const patchDeskStudioProject = db.transaction(
     if (!isRecord(raw)) throw new StudioError(400, "invalid_body");
     const current = getStudioProjectRow(projectId, ownerId);
     const orchestrator = parseStudioOrchestrator(raw.orchestrator, current.orchestrator);
+    if (orchestrator === "desk" && current.orchestrator !== "desk" && isCinemaManagerRunningOrWorking(projectId)) {
+      throw new StudioError(409, "production_busy");
+    }
     const name = raw.name === undefined ? current.name : nonEmptyString(raw.name);
     if (!name || name.length > 80) throw new StudioError(400, "invalid_name");
     const description = raw.description === undefined ? current.description : raw.description;

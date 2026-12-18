@@ -1945,7 +1945,7 @@ export function ConversationRoom(props: {
       fanoutSentIdsRef.current.add(pendingMessageId);
     }
     // Mirror the edge's truncateUtterance(3800): submit_message enforces the
-    // 1-4000 prompt constraint and would reject the whole fan-out otherwise.
+    // 1-6000 prompt constraint and would reject the whole fan-out otherwise.
     const truncated = reply.length > 3800 ? `${reply.slice(0, 3800)}…` : reply;
     const { error } = await sendGroupMessage({
       groupId,
