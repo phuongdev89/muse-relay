@@ -44,12 +44,14 @@ import {
 import {
   isVersionAlreadySatisfied,
   normalizeResultMetaValue,
+  parseMuseIdHeader,
   parseReferenceFilePathsByRecipient,
   prependReplyQuote,
   validateParams,
   validateResultBody,
   type PatchDirection,
   type ReplyToMeta,
+  type ValidatedResultBody,
 } from "./validation.js";
 import { getRuntimeSetting } from "../runtimeSettings.js";
 import { recordProductionMessageExchange } from "../productionVerbose.js";
@@ -70,7 +72,11 @@ export interface ResolvedMuse {
   lastClaimAt: string | null;
   relayVersion: string | null;
   patchSeq: number | null;
+  lastMuseId: string | null;
 }
+
+const PROGRESS_LEASE_SECONDS = 1800;
+const NOTIFY_DEDUP_WINDOW_MS = 7 * 86_400_000;
 
 const lastHeartbeatWriteMs = new Map<string, number>();
 let leaseSweeperTimer: ReturnType<typeof setInterval> | null = null;
@@ -102,7 +108,7 @@ export function resolveMuse(token: string | undefined | null): ResolvedMuse | nu
   const tokenHash = sha256Hex(token);
   const row = db
     .prepare(
-      `SELECT id, owner_id, recipient, name, setup_done, last_claim_at, relay_version, patch_seq
+      `SELECT id, owner_id, recipient, name, setup_done, last_claim_at, relay_version, patch_seq, last_muse_id
        FROM relay_muses
        WHERE token_hash = ?
        LIMIT 1`,
@@ -117,6 +123,7 @@ export function resolveMuse(token: string | undefined | null): ResolvedMuse | nu
         last_claim_at: string | null;
         relay_version: string | null;
         patch_seq: number | null;
+        last_muse_id: string | null;
       }
     | undefined;
   if (!row) return null;
@@ -132,7 +139,28 @@ export function resolveMuse(token: string | undefined | null): ResolvedMuse | nu
       typeof row.patch_seq === "number" && Number.isInteger(row.patch_seq)
         ? row.patch_seq
         : null,
+    lastMuseId: typeof row.last_muse_id === "string" ? row.last_muse_id : null,
   };
+}
+
+/**
+ * Best-effort update of `relay_muses.last_muse_id` when an authenticated
+ * request or WebSocket handshake carries a valid `X-Muse-Id`.
+ */
+export function recordMuseClientId(
+  museRowId: string,
+  clientMuseId: string | null | undefined,
+): void {
+  if (!clientMuseId) return;
+  try {
+    db.prepare(
+      `UPDATE relay_muses
+       SET last_muse_id = ?
+       WHERE id = ? AND (last_muse_id IS NULL OR last_muse_id != ?)`,
+    ).run(clientMuseId, museRowId, clientMuseId);
+  } catch (err) {
+    console.error("[relay] last_muse_id update failed:", err);
+  }
 }
 
 /** Returns true when `recipient` corresponds to a registered Muse in `relay_muses`. */
@@ -208,18 +236,22 @@ export function recordClaimHeartbeat(
   headerVersion: string | null,
   headerPatchSeq: number | null,
   forceWrite: boolean,
+  headerMuseId: string | null = null,
 ): void {
   const nowMs = Date.now();
   const versionChanged =
     headerVersion !== null && headerVersion !== muse.relayVersion;
   const seqChanged =
     headerPatchSeq !== null && headerPatchSeq !== muse.patchSeq;
+  const museIdChanged =
+    headerMuseId !== null && headerMuseId !== muse.lastMuseId;
   const mustWriteNow =
     forceWrite ||
     !muse.setupDone ||
     muse.lastClaimAt === null ||
     versionChanged ||
-    seqChanged;
+    seqChanged ||
+    museIdChanged;
   const lastWritten = lastHeartbeatWriteMs.get(muse.id) ?? 0;
 
   if (!mustWriteNow && nowMs - lastWritten < getRuntimeSetting("HEARTBEAT_THROTTLE_MS")) {
@@ -243,11 +275,18 @@ export function recordClaimHeartbeat(
         args.push(nowIso);
       }
     }
+    if (headerMuseId !== null) {
+      sets.push("last_muse_id = ?");
+      args.push(headerMuseId);
+    }
 
     args.push(muse.id);
     db.prepare(`UPDATE relay_muses SET ${sets.join(", ")} WHERE id = ?`).run(
       ...args,
     );
+    if (headerMuseId !== null) {
+      muse.lastMuseId = headerMuseId;
+    }
     lastHeartbeatWriteMs.set(muse.id, nowMs);
 
     if (versionChanged && headerVersion !== null) {
@@ -346,11 +385,16 @@ export function listPendingMessageIdsForRecipient(recipient: string): string[] {
  */
 export function claimMessage(
   muse: ResolvedMuse,
-  headers: { relayVersion: string | null; patchSeq: number | null },
+  headers: {
+    relayVersion: string | null;
+    patchSeq: number | null;
+    museId?: string | null;
+  },
   baseUrl?: string,
 ): Record<string, unknown> {
   const ownerAllowlist = getAllowedOwnerId();
   const nowUnix = Math.floor(Date.now() / 1000);
+  const claimMuseId = headers.museId ?? null;
 
   const claimTx = db.transaction(() => {
     const sql = ownerAllowlist
@@ -424,11 +468,12 @@ export function claimMessage(
                claim_id = ?,
                claim_expires_at = ?,
                claimed_at = ?,
+               claim_muse_id = ?,
                attempts = attempts + 1
            WHERE id = ? AND status = 'pending' AND claim_id IS NULL
              AND NOT EXISTS (SELECT 1 FROM relay_results r WHERE r.message_id = relay_messages.id)`,
         )
-        .run(claimId, claimExpiresAt, claimedAt, candidate.id);
+        .run(claimId, claimExpiresAt, claimedAt, claimMuseId, candidate.id);
 
       if (upd.changes === 0) continue;
 
@@ -467,6 +512,7 @@ export function claimMessage(
     headers.relayVersion,
     headers.patchSeq,
     claimed !== null,
+    claimMuseId,
   );
 
   if (!claimed) {
@@ -508,7 +554,12 @@ export function claimMessage(
     message: claimed.message,
     ...(groupContext ? { group: groupContext } : {}),
   };
-  recordProductionMessageExchange(claimed.message.id, claimed.ownerId, "claim_response", response);
+  recordProductionMessageExchange(
+    claimed.message.id,
+    claimed.ownerId,
+    "claim_response",
+    claimMuseId ? { ...response, muse_id: claimMuseId } : response,
+  );
   return response;
 }
 
@@ -571,12 +622,461 @@ export function verifyActiveMessageClaim(
 export interface SubmitResultMeta {
   workerChatId?: string | null;
   runnerId?: string | null;
+  museId?: string | null;
+}
+
+function validateOutputGatewayFiles(
+  output: Record<string, unknown>,
+  expected: {
+    ownerId: string;
+    recipient: string;
+    messageId: string;
+    claimId: string;
+  },
+): { status: number; body: Record<string, unknown> } | null {
+  const outPaths = output["file_paths"];
+  if (!Array.isArray(outPaths)) return null;
+  for (const p of outPaths) {
+    if (typeof p !== "string") continue;
+    const check = verifyMuseOutputGatewayFile(p, expected);
+    if (!check.ok) {
+      const status =
+        check.code === "invalid_path" || check.code === "file_not_found"
+          ? 400
+          : 403;
+      return {
+        status,
+        body: { error: check.code, message: check.message },
+      };
+    }
+  }
+  return null;
+}
+
+function submitMessageProgress(
+  muse: ResolvedMuse,
+  result: Extract<ValidatedResultBody, { status: "progress" }>,
+  meta: {
+    workerChatId: string | null;
+    runnerId: string | null;
+    museId: string | null;
+  },
+): { status: number; body: Record<string, unknown> } {
+  const payloadSha256 = sha256Hex(
+    stableStringify({
+      message_id: result.message_id,
+      claim_id: result.claim_id,
+      status: "progress",
+      seq: result.seq,
+      need_extend_lease: result.need_extend_lease,
+      output: result.output,
+    }),
+  );
+
+  const tx = db.transaction((): { status: number; body: Record<string, unknown> } => {
+    const receivedAtMs = Date.now();
+    const receivedAtIso = new Date(receivedAtMs).toISOString();
+
+    const message = db
+      .prepare(
+        `SELECT id, owner_id, recipient, params, status, claim_id, claim_expires_at, claim_muse_id
+         FROM relay_messages
+         WHERE id = ?`,
+      )
+      .get(result.message_id) as
+      | {
+          id: string;
+          owner_id: string;
+          recipient: string;
+          params: string;
+          status: string;
+          claim_id: string | null;
+          claim_expires_at: string | null;
+          claim_muse_id: string | null;
+        }
+      | undefined;
+
+    if (!message) {
+      return {
+        status: 404,
+        body: { error: "message_not_found" } as Record<string, unknown>,
+      };
+    }
+    if (String(message.recipient).toLowerCase() !== muse.recipient) {
+      return { status: 403, body: { error: "recipient_mismatch" } };
+    }
+
+    const existingResult = db
+      .prepare("SELECT 1 FROM relay_results WHERE message_id = ? LIMIT 1")
+      .get(result.message_id);
+    if (existingResult) {
+      return { status: 409, body: { error: "result_already_exists" } };
+    }
+
+    if (
+      message.status !== "processing" ||
+      (message.claim_id ?? "").toLowerCase() !== result.claim_id
+    ) {
+      return { status: 409, body: { error: "claim_mismatch" } };
+    }
+
+    const claimedMuseId =
+      typeof message.claim_muse_id === "string" && message.claim_muse_id.trim()
+        ? message.claim_muse_id.trim().toLowerCase()
+        : null;
+    if (claimedMuseId !== (meta.museId ?? null)) {
+      return { status: 403, body: { error: "muse_id_mismatch" } };
+    }
+
+    const expMs = message.claim_expires_at
+      ? Date.parse(message.claim_expires_at)
+      : NaN;
+    if (Number.isFinite(expMs) && expMs < receivedAtMs) {
+      return { status: 409, body: { error: "claim_expired" } };
+    }
+
+    const secErr = validateOutputGatewayFiles(result.output, {
+      ownerId: message.owner_id,
+      recipient: muse.recipient,
+      messageId: result.message_id,
+      claimId: result.claim_id,
+    });
+    if (secErr) return secErr;
+
+    const existingSeq = db
+      .prepare(
+        `SELECT id
+         FROM relay_message_progress
+         WHERE message_id = ? AND claim_id = ? AND seq = ?
+         LIMIT 1`,
+      )
+      .get(result.message_id, result.claim_id, result.seq) as
+      | { id: string }
+      | undefined;
+
+    if (existingSeq) {
+      if (meta.museId) {
+        recordMuseClientId(muse.id, meta.museId);
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          message_id: result.message_id,
+          claim_id: result.claim_id,
+          status: "progress",
+          seq: result.seq,
+          duplicate: true,
+          claim_expires_at: message.claim_expires_at ?? null,
+        },
+      };
+    }
+
+    const nextClaimExpiresAt = result.need_extend_lease
+      ? new Date(receivedAtMs + PROGRESS_LEASE_SECONDS * 1000).toISOString()
+      : (message.claim_expires_at ?? null);
+
+    if (result.need_extend_lease) {
+      db.prepare(
+        `UPDATE relay_messages
+         SET claim_expires_at = ?
+         WHERE id = ? AND claim_id = ? AND status = 'processing'`,
+      ).run(nextClaimExpiresAt, result.message_id, result.claim_id);
+    }
+
+    db.prepare(
+      `UPDATE relay_claim_progress
+       SET at = ?
+       WHERE message_id = ? AND claim_id = ?`,
+    ).run(receivedAtIso, result.message_id, result.claim_id);
+
+    db.prepare(
+      `INSERT INTO relay_message_progress
+         (id, message_id, claim_id, owner_id, recipient, seq, output, need_extend_lease, payload_sha256, muse_id, worker_chat_id, runner_id, claim_expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      randomUUID(),
+      result.message_id,
+      result.claim_id,
+      message.owner_id,
+      muse.recipient,
+      result.seq,
+      JSON.stringify(result.output),
+      result.need_extend_lease ? 1 : 0,
+      payloadSha256,
+      meta.museId,
+      meta.workerChatId,
+      meta.runnerId,
+      nextClaimExpiresAt,
+      receivedAtIso,
+    );
+
+    if (meta.museId) {
+      recordMuseClientId(muse.id, meta.museId);
+    }
+
+    try {
+      const msgParams = safeJsonParseObject(message.params);
+      let threadId =
+        typeof msgParams?.thread_id === "string" && msgParams.thread_id.trim()
+          ? msgParams.thread_id.trim()
+          : null;
+      if (!threadId) {
+        const gp = db
+          .prepare(
+            "SELECT group_id FROM relay_group_posts WHERE message_id = ? AND owner_id = ? LIMIT 1",
+          )
+          .get(result.message_id, message.owner_id) as
+          | { group_id: string }
+          | undefined;
+        if (gp?.group_id) threadId = gp.group_id;
+      }
+      const convId = resolveConversationIdByThread(message.owner_id, threadId);
+      if (convId) {
+        linkGatewayFilesToConversation(message.owner_id, convId, result.output);
+      }
+    } catch {
+      // Best-effort conversation file linking; never break progress submit.
+    }
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        message_id: result.message_id,
+        claim_id: result.claim_id,
+        status: "progress",
+        seq: result.seq,
+        claim_expires_at: nextClaimExpiresAt,
+      },
+    };
+  });
+
+  const outcome = tx.immediate();
+  recordProductionMessageExchange(
+    result.message_id,
+    muse.ownerId,
+    "submit_progress_exchange",
+    {
+      request: result,
+      meta,
+      response: outcome,
+    },
+  );
+  return outcome;
+}
+
+function isMuseThreadMember(
+  ownerId: string,
+  recipient: string,
+  threadId: string,
+): boolean {
+  const normOwner = ownerId.trim().toLowerCase();
+  const normRecipient = recipient.trim().toLowerCase();
+
+  const groupRow = db
+    .prepare("SELECT id, owner_id FROM relay_groups WHERE id = ? LIMIT 1")
+    .get(threadId) as { id: string; owner_id: string } | undefined;
+  if (groupRow) {
+    if (String(groupRow.owner_id).toLowerCase() !== normOwner) {
+      return false;
+    }
+    const member = db
+      .prepare(
+        `SELECT 1
+         FROM relay_group_members
+         WHERE group_id = ? AND LOWER(muse_recipient) = ?
+         LIMIT 1`,
+      )
+      .get(groupRow.id, normRecipient);
+    return Boolean(member);
+  }
+
+  const convRow = db
+    .prepare(
+      `SELECT id, owner_id, group_id, participants
+       FROM relay_conversations
+       WHERE id = ?
+       LIMIT 1`,
+    )
+    .get(threadId) as
+    | {
+        id: string;
+        owner_id: string;
+        group_id: string | null;
+        participants: string;
+      }
+    | undefined;
+  if (convRow) {
+    if (String(convRow.owner_id).toLowerCase() !== normOwner) {
+      return false;
+    }
+    let participantMatch = false;
+    try {
+      const parsed = JSON.parse(convRow.participants) as unknown;
+      if (Array.isArray(parsed)) {
+        participantMatch = parsed.some(
+          (p) =>
+            typeof p === "object" &&
+            p !== null &&
+            (p as { kind?: unknown }).kind === "muse" &&
+            typeof (p as { ref?: unknown }).ref === "string" &&
+            (p as { ref: string }).ref.trim().toLowerCase() === normRecipient,
+        );
+      }
+    } catch {
+      // ignore malformed participants JSON
+    }
+    if (participantMatch) return true;
+    if (convRow.group_id) {
+      const groupMember = db
+        .prepare(
+          `SELECT 1
+           FROM relay_group_members
+           WHERE group_id = ? AND LOWER(muse_recipient) = ?
+           LIMIT 1`,
+        )
+        .get(convRow.group_id, normRecipient);
+      return Boolean(groupMember);
+    }
+    return false;
+  }
+
+  return true;
+}
+
+function submitMuseNotify(
+  muse: ResolvedMuse,
+  result: Extract<ValidatedResultBody, { status: "notify" }>,
+  meta: {
+    workerChatId: string | null;
+    runnerId: string | null;
+    museId: string | null;
+  },
+): { status: number; body: Record<string, unknown> } {
+  const tx = db.transaction((): { status: number; body: Record<string, unknown> } => {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    if (result.recipient.toLowerCase() !== muse.recipient) {
+      return {
+        status: 403,
+        body: { error: "recipient_mismatch" } as Record<string, unknown>,
+      };
+    }
+
+    if (
+      result.thread_id !== null &&
+      !isMuseThreadMember(muse.ownerId, muse.recipient, result.thread_id)
+    ) {
+      return { status: 403, body: { error: "thread_forbidden" } };
+    }
+
+    const existingById = db
+      .prepare(
+        `SELECT id, owner_id, recipient, dedup_key
+         FROM relay_muse_notifications
+         WHERE id = ?
+         LIMIT 1`,
+      )
+      .get(result.message_id) as
+      | {
+          id: string;
+          owner_id: string;
+          recipient: string;
+          dedup_key: string;
+        }
+      | undefined;
+
+    if (existingById) {
+      if (
+        String(existingById.owner_id).toLowerCase() ===
+          muse.ownerId.toLowerCase() &&
+        String(existingById.recipient).toLowerCase() === muse.recipient &&
+        existingById.dedup_key === result.dedup_key
+      ) {
+        if (meta.museId) recordMuseClientId(muse.id, meta.museId);
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            message_id: existingById.id,
+            status: "notify",
+            duplicate: true,
+          },
+        };
+      }
+      return { status: 409, body: { error: "message_id_already_exists" } };
+    }
+
+    const cutoffMs = nowMs - NOTIFY_DEDUP_WINDOW_MS;
+    const existingDedup = db
+      .prepare(
+        `SELECT id
+         FROM relay_muse_notifications
+         WHERE owner_id = ? AND LOWER(recipient) = ? AND dedup_key = ? AND created_at_ms > ?
+         ORDER BY created_at_ms DESC
+         LIMIT 1`,
+      )
+      .get(muse.ownerId, muse.recipient, result.dedup_key, cutoffMs) as
+      | { id: string }
+      | undefined;
+
+    if (existingDedup) {
+      if (meta.museId) recordMuseClientId(muse.id, meta.museId);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          message_id: existingDedup.id,
+          status: "notify",
+          duplicate: true,
+        },
+      };
+    }
+
+    db.prepare(
+      `INSERT INTO relay_muse_notifications
+         (id, owner_id, recipient, thread_id, kind, text, dedup_key, muse_id, worker_chat_id, runner_id, created_at, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      result.message_id,
+      muse.ownerId,
+      muse.recipient,
+      result.thread_id,
+      result.kind,
+      result.text,
+      result.dedup_key,
+      meta.museId,
+      meta.workerChatId,
+      meta.runnerId,
+      nowIso,
+      nowMs,
+    );
+
+    if (meta.museId) {
+      recordMuseClientId(muse.id, meta.museId);
+    }
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        message_id: result.message_id,
+        status: "notify",
+        duplicate: false,
+      },
+    };
+  });
+
+  return tx.immediate();
 }
 
 /**
  * Records a Muse's `submit_result` atomically with idempotent replay support,
- * wakes SSE/sync waiters via `relayEvents`, and triggers best-effort group
- * mention routing + Gateway resource bridge.
+ * multi-submit `progress`, proactive `notify`, wakes SSE/sync waiters via
+ * `relayEvents`, and triggers best-effort group mention routing + Gateway
+ * resource bridge.
  */
 export async function submitResult(
   muse: ResolvedMuse,
@@ -584,8 +1084,30 @@ export async function submitResult(
   meta?: SubmitResultMeta,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const result = validateResultBody(body);
+  const parsedMuseId = parseMuseIdHeader(meta?.museId);
+  if (!parsedMuseId.ok) {
+    throw new Error("muse_id must be a valid UUID");
+  }
+  const museId = parsedMuseId.museId;
   const workerChatId = normalizeResultMetaValue(meta?.workerChatId);
   const runnerId = normalizeResultMetaValue(meta?.runnerId);
+
+  if (result.status === "progress") {
+    return submitMessageProgress(muse, result, {
+      workerChatId,
+      runnerId,
+      museId,
+    });
+  }
+
+  if (result.status === "notify") {
+    return submitMuseNotify(muse, result, {
+      workerChatId,
+      runnerId,
+      museId,
+    });
+  }
+
   const payloadSha256 = sha256Hex(
     stableStringify({
       message_id: result.message_id,
@@ -600,7 +1122,22 @@ export async function submitResult(
     ? result.output["file_paths"].filter((p): p is string => typeof p === "string")
     : [];
 
-  const tx = db.transaction(() => {
+  type SubmitFinalOutcome =
+    | {
+        status: number;
+        body: Record<string, unknown>;
+        idempotentReplay?: true;
+      }
+    | {
+        status: 200;
+        body: Record<string, unknown>;
+        idempotentReplay: false;
+        messageAction: string;
+        messageOwnerId: string;
+        reportedVersion: string | null;
+      };
+
+  const tx = db.transaction((): SubmitFinalOutcome => {
     const message = db
       .prepare(
         `SELECT id, owner_id, recipient, action, params, status, claim_id, claim_expires_at, claimed_at
@@ -649,6 +1186,9 @@ export async function submitResult(
       existingResult.payload_sha256 === payloadSha256;
 
     if (hasExactAgentReplay) {
+      if (museId) {
+        recordMuseClientId(muse.id, museId);
+      }
       reconcileGenerationAgentSubmit(db, {
         messageId: result.message_id,
         claimId: result.claim_id,
@@ -673,35 +1213,13 @@ export async function submitResult(
       };
     }
 
-    const validateOutputsSecurity = (): {
-      status: number;
-      body: Record<string, unknown>;
-    } | null => {
-      const outPaths = result.output["file_paths"];
-      if (Array.isArray(outPaths)) {
-        for (const p of outPaths) {
-          if (typeof p === "string") {
-            const check = verifyMuseOutputGatewayFile(p, {
-              ownerId: message.owner_id,
-              recipient: muse.recipient,
-              messageId: result.message_id,
-              claimId: result.claim_id,
-            });
-            if (!check.ok) {
-              const status =
-                check.code === "invalid_path" || check.code === "file_not_found"
-                  ? 400
-                  : 403;
-              return {
-                status,
-                body: { error: check.code, message: check.message },
-              };
-            }
-          }
-        }
-      }
-      return null;
-    };
+    const validateOutputsSecurity = () =>
+      validateOutputGatewayFiles(result.output, {
+        ownerId: message.owner_id,
+        recipient: muse.recipient,
+        messageId: result.message_id,
+        claimId: result.claim_id,
+      });
 
     const validateRequiredOutputs = (): {
       status: number;
@@ -790,8 +1308,8 @@ export async function submitResult(
 
     db.prepare(
       `INSERT INTO relay_results
-         (id, message_id, owner_id, status, output, error, claim_id, payload_sha256, worker_chat_id, runner_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, message_id, owner_id, status, output, error, claim_id, payload_sha256, worker_chat_id, runner_id, muse_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       randomUUID(),
       result.message_id,
@@ -803,6 +1321,7 @@ export async function submitResult(
       payloadSha256,
       workerChatId,
       runnerId,
+      museId,
     );
 
     db.prepare(
@@ -830,12 +1349,19 @@ export async function submitResult(
     try {
       const msgParams = safeJsonParseObject(message.params) ?? {};
       const isConnectionCheck = message.action === "command" &&
-        (msgParams["command"] === "version" || msgParams["command"] === "usage");
+        (msgParams["command"] === "version" ||
+          msgParams["command"] === "usage" ||
+          msgParams["command"] === "watcher" ||
+          msgParams["command"] === "progress");
       const sets = [isConnectionCheck
         ? "last_claim_at = MAX(COALESCE(last_claim_at, ?), ?)"
         : "last_result_at = ?"];
       const args: unknown[] = [nowIso];
       if (isConnectionCheck) args.push(nowIso);
+      if (museId) {
+        sets.push("last_muse_id = ?");
+        args.push(museId);
+      }
 
       if (
         result.status === "done" &&
@@ -954,10 +1480,10 @@ export async function submitResult(
 
   const outcome = tx.immediate();
   recordProductionMessageExchange(result.message_id, muse.ownerId, "submit_result_exchange", {
-    request: result, meta: { workerChatId, runnerId },
+    request: result, meta: { workerChatId, runnerId, museId },
     response: { status: outcome.status, body: outcome.body },
   });
-  if (outcome.status !== 200 || outcome.idempotentReplay) {
+  if (outcome.status !== 200 || outcome.idempotentReplay !== false) {
     return { status: outcome.status, body: outcome.body };
   }
 
@@ -1888,7 +2414,7 @@ export function sweepExpiredLeases(): {
       }
       db.prepare(`
         UPDATE relay_messages SET status='pending', claim_id=NULL,
-          claim_expires_at=NULL, claimed_at=NULL WHERE id=? AND status='processing'
+          claim_expires_at=NULL, claimed_at=NULL, claim_muse_id=NULL WHERE id=? AND status='processing'
       `).run(row.id);
       db.prepare("DELETE FROM relay_claim_progress WHERE message_id=?").run(row.id);
       reclaimed.push(row);

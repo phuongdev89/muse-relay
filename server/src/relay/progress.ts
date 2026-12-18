@@ -49,7 +49,7 @@ export function latestRunnerProgress(ownerId: string, recipient: string) {
 export function reportProgress(
   muse: ResolvedMuse,
   body: unknown,
-  headers: { relayVersion: string | null; patchSeq: number | null },
+  headers: { relayVersion: string | null; patchSeq: number | null; museId?: string | null },
 ): { status: number; body: Record<string, unknown> } {
   const invalid = () => ({ status: 400, body: { error: "invalid_progress" } });
   if (!body || typeof body !== "object" || Array.isArray(body)) return invalid();
@@ -173,9 +173,18 @@ export function reportProgress(
     db.prepare(`
       UPDATE relay_muses SET relay_version=COALESCE(?, relay_version),
         patch_seq=COALESCE(?, patch_seq),
-        version_checked_at=CASE WHEN ? IS NOT NULL OR ? IS NOT NULL THEN ? ELSE version_checked_at END
+        version_checked_at=CASE WHEN ? IS NOT NULL OR ? IS NOT NULL THEN ? ELSE version_checked_at END,
+        last_muse_id=COALESCE(?, last_muse_id)
       WHERE id=?
-    `).run(headers.relayVersion, headers.patchSeq, headers.relayVersion, headers.patchSeq, at, muse.id);
+    `).run(
+      headers.relayVersion,
+      headers.patchSeq,
+      headers.relayVersion,
+      headers.patchSeq,
+      at,
+      headers.museId ?? null,
+      muse.id,
+    );
     recordReportedStatus(muse.id, b);
     return { status: 200, body: { ok: true, stage, at } };
   }).immediate();

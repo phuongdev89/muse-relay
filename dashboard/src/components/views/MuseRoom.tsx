@@ -2,16 +2,19 @@ import { fmtRelativeAge } from "../../lib/format";
 import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
+  askMessageProgress,
   fetchMuseThread,
   sendMessage,
   sendUsageRequest,
   sendVersionRequest,
+  sendWatcherRequest,
   uploadGatewayFile,
   type ThreadPageCursor,
   type UsageReport,
 } from "../../lib/api";
 import {
   mergeMuseThreadItems,
+  mergeOrderedByKey,
   useChatThreadPolling,
   useReverseScrollRestore,
   useReplyScroll,
@@ -35,9 +38,22 @@ import {
 } from "../../lib/format";
 import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
-import type { MessageParams, Muse, RelayMessageAction, ReplyToMeta, ThreadItem } from "../../types";
+import type {
+  MessageParams,
+  Muse,
+  MuseNotification,
+  RelayMessageAction,
+  ReplyToMeta,
+  ThreadItem,
+} from "../../types";
 import { Composer } from "../chat/Composer";
 import { ThreadHistoryBanner } from "../chat/ThreadHistoryBanner";
+import {
+  AskProgressControl,
+  NotifyKindBadge,
+  ProgressTimeline,
+  type ProgressProbeUiState,
+} from "../chat/ProgressBlock";
 import {
   ArrowDownIcon,
   KeyIcon,
@@ -49,7 +65,7 @@ import {
 } from "../common/Icons";
 import { MarqueeText } from "../common/MarqueeText";
 import { MarkdownBody } from "../chat/MarkdownBody";
-import { MessageBubble, ResourceCards, UrlPreviews } from "../chat/MessageBubble";
+import { extractGatewayPathsFromText, MessageBubble, ResourceCards, UrlPreviews } from "../chat/MessageBubble";
 import { UsageBar } from "../chat/UsageBar";
 import { capsToAllowedModes } from "../common/CapsPicker";
 import { MuseManageMenu } from "../modals/MuseManage";
@@ -94,6 +110,8 @@ export function MuseRoom(props: {
   );
 
   const [items, setItems] = useState<ThreadItem[]>([]);
+  const [notifications, setNotifications] = useState<MuseNotification[]>([]);
+  const [progressProbes, setProgressProbes] = useState<Record<string, ProgressProbeUiState>>({});
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [hasMore, setHasMore] = useState(false);
@@ -122,7 +140,7 @@ export function MuseRoom(props: {
 
   const { captureBeforePrepend, hasPendingRestore } = useReverseScrollRestore(
     threadRef,
-    items.length,
+    items.length + notifications.length,
   );
 
   const scrollToBottom = useCallback((smooth = false) => {
@@ -142,8 +160,13 @@ export function MuseRoom(props: {
   const load = useCallback(async () => {
     const targetRecipient = muse.recipient;
     const targetEpoch = roomEpochRef.current;
-    const { items: fresh, hasMore: freshHasMore, nextCursor, error } =
-      await fetchMuseThread(targetRecipient);
+    const {
+      items: fresh,
+      notifications: freshNotifs,
+      hasMore: freshHasMore,
+      nextCursor,
+      error,
+    } = await fetchMuseThread(targetRecipient);
     if (recipientRef.current !== targetRecipient || roomEpochRef.current !== targetEpoch) {
       return;
     }
@@ -159,6 +182,9 @@ export function MuseRoom(props: {
       setHasMore(freshHasMore && Boolean(nextCursor));
     }
     setItems((prev) => mergeMuseThreadItems(prev, fresh));
+    setNotifications((prev) =>
+      mergeOrderedByKey(prev, freshNotifs, (n) => n.id, (n) => n.created_at),
+    );
     setUpdatedAt(new Date());
     setPending((cur) =>
       cur.filter((o) => {
@@ -183,8 +209,13 @@ export function MuseRoom(props: {
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     setOlderError("");
-    const { items: older, hasMore: olderHasMore, nextCursor, error } =
-      await fetchMuseThread(targetRecipient, undefined, { cursor: cursorRef.current });
+    const {
+      items: older,
+      notifications: olderNotifs,
+      hasMore: olderHasMore,
+      nextCursor,
+      error,
+    } = await fetchMuseThread(targetRecipient, undefined, { cursor: cursorRef.current });
     if (recipientRef.current !== targetRecipient || roomEpochRef.current !== targetEpoch) {
       loadingOlderRef.current = false;
       return;
@@ -197,9 +228,14 @@ export function MuseRoom(props: {
     }
     cursorRef.current = nextCursor;
     setHasMore(olderHasMore && Boolean(nextCursor));
-    if (older.length > 0) {
+    if (older.length > 0 || olderNotifs.length > 0) {
       captureBeforePrepend();
-      setItems((prev) => mergeMuseThreadItems(prev, older));
+      if (older.length > 0) setItems((prev) => mergeMuseThreadItems(prev, older));
+      if (olderNotifs.length > 0) {
+        setNotifications((prev) =>
+          mergeOrderedByKey(prev, olderNotifs, (n) => n.id, (n) => n.created_at),
+        );
+      }
     }
   }, [captureBeforePrepend, loading, muse.recipient]);
 
@@ -211,6 +247,8 @@ export function MuseRoom(props: {
     loadingOlderRef.current = false;
     initialScrolledRef.current = false;
     setItems([]);
+    setNotifications([]);
+    setProgressProbes({});
     setPending([]);
     setAttachedFiles([]);
     setReplyTo(null);
@@ -252,7 +290,7 @@ export function MuseRoom(props: {
     } else {
       initialScrolledRef.current = true;
     }
-  }, [items.length, pending.length, loading, muse.recipient, scrollToBottom, hasPendingRestore]);
+  }, [items.length, notifications.length, pending.length, loading, muse.recipient, scrollToBottom, hasPendingRestore]);
 
   // Typing indicator tracking: the processing flip doesn't change items.length,
   // so the effect above never fires on it. Force-scroll when the muse starts
@@ -412,22 +450,55 @@ export function MuseRoom(props: {
     setReplyFocusTick((n) => n + 1);
   }
 
+  const handleAskProgress = useCallback(
+    async (messageId: string) => {
+      if (progressProbes[messageId]?.loading) return;
+      const targetRecipient = muse.recipient;
+      const targetEpoch = roomEpochRef.current;
+      setProgressProbes((cur) => ({ ...cur, [messageId]: { loading: true } }));
+      const result = await askMessageProgress(messageId);
+      if (recipientRef.current !== targetRecipient || roomEpochRef.current !== targetEpoch) {
+        return;
+      }
+      setProgressProbes((cur) => ({
+        ...cur,
+        [messageId]: { loading: false, result },
+      }));
+    },
+    [muse.recipient, progressProbes],
+  );
+
   function handleSend(action: RelayMessageAction, params: MessageParams, files: File[]) {
     const trimmedPrompt = (params.prompt ?? "").trim();
-    if ((action === "chat" || action === "command") && files.length === 0 && (trimmedPrompt === "/usage" || trimmedPrompt === "/version")) {
-      const isVersion = trimmedPrompt === "/version";
+    if (
+      (action === "chat" || action === "command") &&
+      files.length === 0 &&
+      (trimmedPrompt === "/usage" || trimmedPrompt === "/version" || trimmedPrompt === "/watcher")
+    ) {
+      const cmd = trimmedPrompt.slice(1) as "usage" | "version" | "watcher";
       const targetRecipient = muse.recipient;
       void (async () => {
-        const { error } = isVersion
-          ? await sendVersionRequest(targetRecipient)
-          : await sendUsageRequest(targetRecipient);
+        const { error } =
+          cmd === "version"
+            ? await sendVersionRequest(targetRecipient)
+            : cmd === "watcher"
+              ? await sendWatcherRequest(targetRecipient)
+              : await sendUsageRequest(targetRecipient);
         if (recipientRef.current !== targetRecipient) return;
         if (error) {
           toast(t("common.errorPrefix", { err: error }));
           return;
         }
-        toast(t(isVersion ? "version.sent" : "usage.sent"));
-        if (!isVersion) {
+        toast(
+          t(
+            cmd === "version"
+              ? "version.sent"
+              : cmd === "watcher"
+                ? "watcher.sent"
+                : "usage.sent",
+          ),
+        );
+        if (cmd === "usage") {
           window.setTimeout(() => {
             if (recipientRef.current === targetRecipient) props.onRefreshUsage?.();
           }, 12_000);
@@ -494,8 +565,34 @@ export function MuseRoom(props: {
     return null;
   };
 
-  const showSkeleton = loading && items.length === 0 && pending.length === 0 && !loadError;
-  const hasContent = items.length > 0 || pending.length > 0;
+  const timelineEntries = useMemo(() => {
+    const rows: Array<
+      | { kind: "exchange"; sortMs: number; key: string; item: ThreadItem }
+      | { kind: "notify"; sortMs: number; key: string; notif: MuseNotification }
+    > = [];
+    for (const it of items) {
+      rows.push({
+        kind: "exchange",
+        sortMs: new Date(it.message.created_at).getTime(),
+        key: it.message.id,
+        item: it,
+      });
+    }
+    for (const n of notifications) {
+      rows.push({
+        kind: "notify",
+        sortMs: new Date(n.created_at).getTime(),
+        key: `notify-${n.id}`,
+        notif: n,
+      });
+    }
+    rows.sort((a, b) => a.sortMs - b.sortMs || a.key.localeCompare(b.key));
+    return rows;
+  }, [items, notifications]);
+
+  const showSkeleton =
+    loading && items.length === 0 && notifications.length === 0 && pending.length === 0 && !loadError;
+  const hasContent = items.length > 0 || notifications.length > 0 || pending.length > 0;
   const conn = museConnectionInfo(muse, lang, now);
   const isLocked = !conn.setupDone;
 
@@ -639,26 +736,74 @@ export function MuseRoom(props: {
             </div>
           )}
 
-          {!loading && items.length === 0 && pending.length === 0 && !loadError && (
+          {!loading && items.length === 0 && notifications.length === 0 && pending.length === 0 && !loadError && (
             <div className="thread-empty">
               {t("museRoom.empty", { name: muse.name })}
             </div>
           )}
 
           <ThreadHistoryBanner
-            visible={items.length > 0}
+            visible={items.length > 0 || notifications.length > 0}
             loadingOlder={loadingOlder}
             olderError={olderError}
             hasMore={hasMore}
             onLoadOlder={() => void loadOlder()}
           />
 
-          {items.map((it) => {
+          {timelineEntries.map((entry) => {
+            if (entry.kind === "notify") {
+              const n = entry.notif;
+              const notifPaths = extractGatewayPathsFromText(n.text);
+              const verboseNotes = formatMuseVerboseNotes(
+                null,
+                n.worker_chat_id,
+                n.runner_id,
+                n.muse_id,
+              );
+              return (
+                <div key={entry.key} className="exchange">
+                  <MessageBubble
+                    side="muse"
+                    who={muse.name}
+                    headerBadge={<NotifyKindBadge kind={n.kind} />}
+                    state="done"
+                    timeLabel={fmtTime(n.created_at, lang)}
+                    timeTitle={fmtFullTime(n.created_at, lang)}
+                    timeIso={n.created_at}
+                    copyValue={n.text || undefined}
+                    notes={verboseNotes}
+                    onReply={() => startReply(muse.name, n.text, n.id, notifPaths.length)}
+                  >
+                    {notifPaths.length > 0 && <ResourceCards paths={notifPaths} />}
+                    {n.text && (
+                      <>
+                        <MarkdownBody text={n.text} />
+                        <UrlPreviews text={n.text} />
+                      </>
+                    )}
+                  </MessageBubble>
+                </div>
+              );
+            }
+
+            const it = entry.item;
             const st = ownerState(it.message.status, it.message.expires_at, it.message.claim_expires_at);
             const summary = paramsSummary(it.message.action, it.message.params, lang);
             const promptText = stripReplyPrefix(stripResourceInputNote(it.message.params.prompt ?? ""));
             const refPaths = it.message.params.reference_file_paths ?? [];
             const ownerReplyTo = it.message.params.reply_to ?? null;
+            const latestProg =
+              it.progress && it.progress.length > 0
+                ? it.progress[it.progress.length - 1]
+                : undefined;
+            const procNotes = latestProg
+              ? formatMuseVerboseNotes(
+                  latestProg.output?.notes,
+                  latestProg.worker_chat_id,
+                  latestProg.runner_id,
+                  latestProg.muse_id,
+                )
+              : null;
             return (
               <div key={it.message.id} className="exchange">
                 <MessageBubble
@@ -686,7 +831,9 @@ export function MuseRoom(props: {
                     who={muse.name}
                     dotColor="var(--color-busy)"
                     state="processing"
+                    notes={procNotes}
                   >
+                    <ProgressTimeline progress={it.progress} />
                     <div
                       className="body typing-dots"
                       role="status"
@@ -696,6 +843,11 @@ export function MuseRoom(props: {
                       <span />
                       <span />
                     </div>
+                    <AskProgressControl
+                      messageId={it.message.id}
+                      probeState={progressProbes[it.message.id]}
+                      onAsk={(id) => void handleAskProgress(id)}
+                    />
                   </MessageBubble>
                 )}
                 {it.result && (
@@ -831,6 +983,7 @@ function MuseReply(props: {
     r.output?.notes,
     r.worker_chat_id,
     r.runner_id,
+    r.muse_id,
   );
   if (r.status === "failed") {
     const errText = r.error || t("api.failed");
@@ -846,6 +999,7 @@ function MuseReply(props: {
         notes={verboseNotes}
         onReply={() => props.onReply(errText, 0)}
       >
+        <ProgressTimeline progress={props.item.progress} />
         <div className="body err">{errText}</div>
       </MessageBubble>
     );
@@ -864,6 +1018,7 @@ function MuseReply(props: {
       onReply={() => props.onReply(text, paths.length)}
       footer={paths.length > 0 ? t("museRoom.attachedFiles", { count: paths.length }) : null}
     >
+      <ProgressTimeline progress={props.item.progress} />
       <ResourceCards paths={paths} />
       {text && (
         <>

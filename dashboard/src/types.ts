@@ -27,6 +27,7 @@ export interface Muse {
   gen_video_count?: number;
   gen_counter_reset_at?: string | null;
   reported_status?: { status: string; at: string } | null;
+  last_muse_id?: string | null;
   runner_progress?: {
     runner_id: string | null;
     stage: "booting" | "idle" | "processing" | "done" | "stuck" | "sleeping";
@@ -81,15 +82,93 @@ export interface RelayResult {
   status: "done" | "failed";
   output: ResultOutput;
   error: string | null;
+  muse_id?: string | null;
   worker_chat_id?: string | null;
   runner_id?: string | null;
   created_at: string;
+}
+
+export interface ProgressEntry {
+  id: string;
+  message_id: string;
+  claim_id: string;
+  seq: number;
+  output: ResultOutput;
+  need_extend_lease: boolean;
+  muse_id?: string | null;
+  worker_chat_id?: string | null;
+  runner_id?: string | null;
+  claim_expires_at?: string | null;
+  created_at: string;
+}
+
+export interface MuseNotification {
+  id: string;
+  recipient: string;
+  thread_id: string | null;
+  kind: "notify" | "error_report" | "question";
+  text: string;
+  dedup_key: string;
+  muse_id?: string | null;
+  worker_chat_id?: string | null;
+  runner_id?: string | null;
+  created_at: string;
+}
+
+export interface WatcherReport {
+  messages: {
+    total: number;
+    "0_exception": number;
+    "1_pending": number;
+    "2_processing": number;
+    "3_responded": number;
+    "4_failed": number;
+    inbox_held: number;
+  };
+  runners: {
+    total: number;
+    booting: number;
+    idle: number;
+    processing: number;
+    stuck: number;
+    gone: number;
+    done: number;
+  };
+  workers: {
+    total: number;
+    booting: number;
+    idle: number;
+    processing: number;
+    stuck: number;
+    gone: number;
+    done: number;
+  };
+}
+
+export interface WorkerProgressProbe {
+  ok: boolean;
+  timed_out: boolean;
+  command_message_id?: string;
+  target_message_id?: string;
+  result_status?: string;
+  progress?: {
+    message_id: string;
+    state: "processing" | "stuck" | "done" | "failed" | "not_found";
+    progress_seq: number | null;
+    last_progress_text: string | null;
+    last_progress_at: string | null;
+    claim_expires_at: string | null;
+  } | null;
+  raw_text?: string;
+  error?: string | null;
+  message?: string | null;
 }
 
 /** One owner request + its muse response (if any) — the chat thread unit. */
 export interface ThreadItem {
   message: RelayMessage;
   result: RelayResult | null;
+  progress?: ProgressEntry[];
 }
 
 /** Fleet-wide activity entry used by Overview & Sidebar live statuses. */
@@ -130,10 +209,13 @@ export interface GroupBubble {
    * via /api/resources/temp-link. Empty for owner utterances. */
   refPaths: string[];
   notes: string | null;
+  museId?: string | null;
   workerChatId?: string | null;
   runnerId?: string | null;
   error: string | null;
   replyTo?: ReplyToMeta | null;
+  progress?: ProgressEntry[];
+  notifyKind?: "notify" | "error_report" | "question";
 }
 
 // ---- v7: OpenAI Compatible Agents, Projects & Conversations ----------------

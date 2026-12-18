@@ -4549,6 +4549,13 @@ html.mobile-pwa select {
   min-width: 0;
 }
 
+.agent-meta-copy-wrap .agent-table-secondary,
+.agent-meta-copy-wrap code {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  margin-top: 0;
+}
+
 .agent-meta-copy-wrap .btn-icon-copy {
   border-radius: 6px;
   padding: 2px;
@@ -6388,3 +6395,290 @@ html.mobile-pwa select {
 .rail-foot .theme-opt { padding: 0.25rem 0.4rem; }
 .rail-foot .lang-toggle { padding: 2px; }
 .rail-foot .lang-opt { padding: 0.22rem 0.4rem; }
+
+/* ---- RELAY-210: progress timeline, ask-progress probe, notify kinds, watcher ---- */
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
+.progress-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  width: 100%;
+  max-width: 100%;
+  margin-bottom: 0.4rem;
+}
+
+.progress-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 10px;
+  background: var(--color-paper-3);
+  border: 1px solid var(--color-rule);
+  border-left: 3px solid var(--color-busy);
+  min-width: 0;
+}
+
+.progress-entry-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  font-size: var(--text-xs);
+}
+
+.progress-seq-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.42rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-busy-bg);
+  color: var(--color-busy);
+  font: 600 0.6875rem var(--font-mono);
+}
+
+.progress-lease-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.42rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-ok-bg);
+  color: var(--color-ok);
+  font: 600 0.6875rem var(--font-body);
+}
+
+.progress-time {
+  margin-left: auto;
+  color: var(--color-ink-3);
+  font-size: 0.6875rem;
+  white-space: nowrap;
+}
+
+.progress-entry-body {
+  font-size: var(--text-sm);
+  color: var(--color-ink);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ask-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.4rem;
+  margin-top: 0.4rem;
+  max-width: 100%;
+}
+
+.ask-progress-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: var(--text-xs);
+}
+
+.progress-probe-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  width: 100%;
+  max-width: 32rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 10px;
+  background: var(--color-paper-3);
+  border: 1px solid var(--color-rule-strong);
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+}
+
+.progress-probe-banner.is-timeout {
+  border-color: var(--color-wait);
+  background: var(--color-wait-bg);
+  color: var(--color-wait);
+}
+
+.progress-probe-banner.is-error,
+.progress-probe-banner.state-stuck,
+.progress-probe-banner.state-failed {
+  border-color: var(--color-bad);
+  background: var(--color-bad-bg);
+}
+
+.progress-probe-banner.state-done {
+  border-color: var(--color-ok);
+  background: var(--color-ok-bg);
+}
+
+.progress-probe-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.progress-probe-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.45rem;
+  border-radius: var(--radius-pill);
+  font-weight: 600;
+  background: var(--color-paper-2);
+  color: var(--color-ink);
+}
+
+.progress-probe-state.state-processing {
+  background: var(--color-busy-bg);
+  color: var(--color-busy);
+}
+
+.progress-probe-state.state-stuck,
+.progress-probe-state.state-failed {
+  background: var(--color-bad-bg);
+  color: var(--color-bad);
+}
+
+.progress-probe-state.state-done {
+  background: var(--color-ok-bg);
+  color: var(--color-ok);
+}
+
+.progress-probe-state.state-not_found {
+  background: var(--color-wait-bg);
+  color: var(--color-wait);
+}
+
+.progress-probe-meta {
+  color: var(--color-ink-3);
+  font-size: 0.6875rem;
+}
+
+.progress-probe-text,
+.progress-probe-msg {
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.progress-probe-banner.is-timeout .progress-probe-msg {
+  color: var(--color-wait);
+  font-weight: 600;
+}
+
+.notify-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.45rem;
+  border-radius: var(--radius-pill);
+  font: 600 0.6875rem var(--font-body);
+  letter-spacing: 0.01em;
+}
+
+.notify-kind-badge.kind-notify {
+  background: var(--color-busy-bg);
+  color: var(--color-busy);
+}
+
+.notify-kind-badge.kind-error_report {
+  background: var(--color-bad-bg);
+  color: var(--color-bad);
+}
+
+.notify-kind-badge.kind-question {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-strong);
+}
+
+.agent-watcher-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--color-rule);
+  min-width: 0;
+}
+
+.agent-table-watcher {
+  min-width: 210px;
+}
+
+.watcher-empty {
+  font-size: var(--text-xs);
+  color: var(--color-ink-3);
+}
+
+.watcher-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.watcher-section-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  font-size: 0.6875rem;
+}
+
+.watcher-section-label {
+  font-weight: 600;
+  color: var(--color-ink-2);
+  min-width: 56px;
+}
+
+.watcher-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.06rem 0.36rem;
+  border-radius: 6px;
+  border: 1px solid var(--color-rule);
+  background: var(--color-paper-2);
+  color: var(--color-ink-3);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  line-height: 1.3;
+}
+
+.watcher-pill.is-total {
+  font-weight: 600;
+  color: var(--color-ink);
+  background: var(--color-paper-3);
+}
+
+.watcher-pill.is-nonzero {
+  color: var(--color-ok);
+  border-color: rgba(52, 211, 153, 0.35);
+  background: var(--color-ok-bg);
+}
+
+.watcher-pill.is-busy {
+  color: var(--color-busy);
+  border-color: rgba(56, 189, 248, 0.35);
+  background: var(--color-busy-bg);
+}
+
+.watcher-pill.is-warn {
+  color: var(--color-bad);
+  border-color: rgba(251, 113, 133, 0.4);
+  background: var(--color-bad-bg);
+}
+
+.watcher-pill.is-zero {
+  opacity: 0.55;
+}
+
+@media (max-width: 768px) {
+  .progress-entry {
+    padding: 0.45rem 0.55rem;
+  }
+  .progress-probe-banner {
+    max-width: 100%;
+  }
+  .watcher-section-label {
+    min-width: 48px;
+  }
+}

@@ -732,6 +732,51 @@ export function initSchema(db: Database.Database): void {
     "INTEGER NOT NULL DEFAULT 0 CHECK (gen_counter_epoch >= 0)",
   );
   ensureColumn(db, "relay_muses", "gen_counter_reset_at", "TEXT");
+  ensureColumn(db, "relay_muses", "last_muse_id", "TEXT");
+  ensureColumn(db, "relay_messages", "claim_muse_id", "TEXT");
+  ensureColumn(db, "relay_results", "muse_id", "TEXT");
+  ensureColumn(db, "relay_files", "muse_id", "TEXT");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS relay_message_progress (
+      id TEXT PRIMARY KEY,
+      message_id TEXT NOT NULL REFERENCES relay_messages(id) ON DELETE CASCADE,
+      claim_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      recipient TEXT NOT NULL,
+      seq INTEGER NOT NULL CHECK (seq >= 1),
+      output TEXT NOT NULL DEFAULT '{"file_paths":[],"notes":null,"text":null}',
+      need_extend_lease INTEGER NOT NULL DEFAULT 0 CHECK (need_extend_lease IN (0, 1)),
+      payload_sha256 TEXT NOT NULL,
+      muse_id TEXT,
+      worker_chat_id TEXT,
+      runner_id TEXT,
+      claim_expires_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      UNIQUE (message_id, claim_id, seq)
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_message_progress_msg_seq
+      ON relay_message_progress(message_id, seq ASC, created_at ASC);
+
+    CREATE TABLE IF NOT EXISTS relay_muse_notifications (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      recipient TEXT NOT NULL,
+      thread_id TEXT,
+      kind TEXT NOT NULL CHECK (kind IN ('notify', 'error_report', 'question')),
+      text TEXT NOT NULL,
+      dedup_key TEXT NOT NULL,
+      muse_id TEXT,
+      worker_chat_id TEXT,
+      runner_id TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      created_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_muse_notifications_dedup
+      ON relay_muse_notifications(owner_id, recipient, dedup_key, created_at_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_relay_muse_notifications_thread
+      ON relay_muse_notifications(owner_id, recipient, thread_id, created_at DESC);
+  `);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS relay_agent_generation_attempts (

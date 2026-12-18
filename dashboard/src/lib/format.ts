@@ -51,17 +51,20 @@ export function fmtFullTime(iso: string, lang: Lang = getStoredLang()): string {
   return d.toLocaleString(intlLocale(lang), FULL_TIME_OPTS);
 }
 
-/** Formats Muse verbose block with optional X-Worker-Chat-Id / X-Runner-Id headers and notes. */
+/** Formats Muse verbose block with optional X-Muse-Id / X-Worker-Chat-Id / X-Runner-Id headers and notes. */
 export function formatMuseVerboseNotes(
   notes?: string | null,
   workerChatId?: string | null,
   runnerId?: string | null,
+  museId?: string | null,
 ): string | null {
   const metaLines: string[] = [];
+  const trimmedMuseId = typeof museId === "string" ? museId.trim() : "";
   const trimmedChatId = typeof workerChatId === "string" ? workerChatId.trim() : "";
   const trimmedRunnerId = typeof runnerId === "string" ? runnerId.trim() : "";
   const trimmedNotes = typeof notes === "string" ? notes.trim() : "";
 
+  if (trimmedMuseId) metaLines.push(`X-Muse-Id: ${trimmedMuseId}`);
   if (trimmedChatId) metaLines.push(`X-Worker-Chat-Id: ${trimmedChatId}`);
   if (trimmedRunnerId) metaLines.push(`X-Runner-Id: ${trimmedRunnerId}`);
 

@@ -10,6 +10,39 @@ const SHA256_RE = /^[0-9a-f]{64}$/i;
 const SAFE_REL_PATH_RE = /^[A-Za-z0-9._/-]{1,200}$/;
 const SAFE_IDENT_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const MAX_RESULT_META_LENGTH = 256;
+const PROGRESS_COMMAND_RE =
+  /^\/progress\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+export type NotifyKind = "notify" | "error_report" | "question";
+export const NOTIFY_KINDS: readonly NotifyKind[] = [
+  "notify",
+  "error_report",
+  "question",
+];
+
+/**
+ * Parses and validates optional `X-Muse-Id` metadata.
+ * Missing or blank values normalize to `null` for backwards compatibility;
+ * non-empty invalid UUID strings fail closed with `"invalid_muse_id"`.
+ */
+export function parseMuseIdHeader(
+  raw: unknown,
+): { ok: true; museId: string | null } | { ok: false; error: "invalid_muse_id" } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, museId: null };
+  }
+  if (typeof raw !== "string") {
+    return { ok: false, error: "invalid_muse_id" };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, museId: null };
+  }
+  if (!LOOSE_UUID_RE.test(trimmed)) {
+    return { ok: false, error: "invalid_muse_id" };
+  }
+  return { ok: true, museId: trimmed.toLowerCase() };
+}
 
 /**
  * Best-effort normalizer for optional result metadata (`X-Worker-Chat-Id`,
@@ -285,13 +318,37 @@ export function validateParams(
 
   if (action === "command") {
     rejectUnknownKeys(params, ["command", "prompt", "thread_id"]);
-    const command = readCommand(params, ["usage", "version", "stop", "new"]);
-    if (!command) throw new Error("command must be 'usage', 'version', 'stop', or 'new'");
-    const expectedPrompt = `/${command}`;
-    const prompt =
-      params["prompt"] === undefined ? expectedPrompt : readPrompt(params);
-    if (prompt !== expectedPrompt) {
-      throw new Error(`prompt must be '${expectedPrompt}'`);
+    const command = readCommand(params, [
+      "usage",
+      "version",
+      "stop",
+      "new",
+      "watcher",
+      "progress",
+    ]);
+    if (!command) {
+      throw new Error(
+        "command must be 'usage', 'version', 'stop', 'new', 'watcher', or 'progress'",
+      );
+    }
+    let prompt: string;
+    if (command === "progress") {
+      if (params["prompt"] === undefined) {
+        throw new Error("prompt must be '/progress <uuid>'");
+      }
+      const rawPrompt = readPrompt(params);
+      const match = PROGRESS_COMMAND_RE.exec(rawPrompt);
+      if (!match || !match[1]) {
+        throw new Error("prompt must be '/progress <uuid>'");
+      }
+      prompt = `/progress ${match[1].toLowerCase()}`;
+    } else {
+      const expectedPrompt = `/${command}`;
+      prompt =
+        params["prompt"] === undefined ? expectedPrompt : readPrompt(params);
+      if (prompt !== expectedPrompt) {
+        throw new Error(`prompt must be '${expectedPrompt}'`);
+      }
     }
     return {
       action,
@@ -466,43 +523,39 @@ export function prependReplyQuote(
   return `[Replying to ${replyTo.sender}: "${replyTo.excerpt}"]\n${prompt}`;
 }
 
-/**
- * Validates a `submit_result` request body against `gw://` gateway file path
- * syntax. Ownership and claim binding are checked atomically inside `submitResult`.
- */
-export function validateResultBody(body: unknown): {
-  message_id: string;
-  claim_id: string;
-  status: "done" | "failed";
-  output: Record<string, unknown>;
-  error: string | null;
+export type ValidatedResultBody =
+  | {
+      message_id: string;
+      claim_id: string;
+      status: "done" | "failed";
+      output: Record<string, unknown>;
+      error: string | null;
+    }
+  | {
+      message_id: string;
+      claim_id: string;
+      status: "progress";
+      seq: number;
+      need_extend_lease: boolean;
+      output: Record<string, unknown>;
+    }
+  | {
+      message_id: string;
+      claim_id: null;
+      status: "notify";
+      recipient: string;
+      thread_id: string | null;
+      kind: NotifyKind;
+      text: string;
+      dedup_key: string;
+    };
+
+function parseResultOutput(rawOutputInput: unknown): {
+  file_paths: string[];
+  notes: string | null;
+  text: string | null;
 } {
-  if (!isRecord(body)) throw new Error("body must be an object");
-  rejectUnknownKeys(body, [
-    "message_id",
-    "claim_id",
-    "status",
-    "output",
-    "error",
-    "error_code",
-  ]);
-
-  const rawMessageId = body["message_id"];
-  const rawClaimId = body["claim_id"];
-  const status = body["status"];
-  if (typeof rawMessageId !== "string" || rawMessageId.trim().length < 1) {
-    throw new Error("message_id is required");
-  }
-  if (typeof rawClaimId !== "string" || rawClaimId.trim().length < 1) {
-    throw new Error("claim_id is required");
-  }
-  const messageId = rawMessageId.trim().toLowerCase();
-  const claimId = rawClaimId.trim().toLowerCase();
-  if (status !== "done" && status !== "failed") {
-    throw new Error("status must be 'done' or 'failed'");
-  }
-
-  const rawOutput = body["output"] ?? {};
+  const rawOutput = rawOutputInput ?? {};
   if (!isRecord(rawOutput)) throw new Error("output must be an object");
   rejectUnknownKeys(rawOutput, ["file_paths", "notes", "text"]);
   const rawPaths = rawOutput["file_paths"] ?? [];
@@ -526,6 +579,153 @@ export function validateResultBody(body: unknown): {
   if (text !== null && (typeof text !== "string" || text.length > 8000)) {
     throw new Error("output.text must be a string of at most 8000 characters");
   }
+  return { file_paths: filePaths, notes, text };
+}
+
+/**
+ * Validates a `submit_result` request body for final (`done`/`failed`),
+ * multi-submit (`progress`), or proactive (`notify`) deliveries.
+ * Ownership and claim binding are checked atomically inside `submitResult`.
+ */
+export function validateResultBody(body: unknown): ValidatedResultBody {
+  if (!isRecord(body)) throw new Error("body must be an object");
+
+  const status = body["status"];
+  if (
+    status !== "done" &&
+    status !== "failed" &&
+    status !== "progress" &&
+    status !== "notify"
+  ) {
+    throw new Error(
+      "status must be 'done', 'failed', 'progress', or 'notify'",
+    );
+  }
+
+  const rawMessageId = body["message_id"];
+  if (typeof rawMessageId !== "string" || rawMessageId.trim().length < 1) {
+    throw new Error("message_id is required");
+  }
+  const messageId = rawMessageId.trim().toLowerCase();
+
+  if (status === "notify") {
+    rejectUnknownKeys(body, [
+      "message_id",
+      "claim_id",
+      "status",
+      "recipient",
+      "thread_id",
+      "kind",
+      "text",
+      "dedup_key",
+    ]);
+    if (!LOOSE_UUID_RE.test(messageId)) {
+      throw new Error("message_id must be a valid UUID");
+    }
+    const rawClaimId = body["claim_id"];
+    if (rawClaimId !== undefined && rawClaimId !== null) {
+      throw new Error("claim_id must be null when status is 'notify'");
+    }
+    const rawRecipient = body["recipient"];
+    if (
+      typeof rawRecipient !== "string" ||
+      rawRecipient.trim().length < 1 ||
+      rawRecipient.trim().length > 128
+    ) {
+      throw new Error("recipient is required");
+    }
+    const rawKind = body["kind"];
+    if (
+      typeof rawKind !== "string" ||
+      !NOTIFY_KINDS.includes(rawKind as NotifyKind)
+    ) {
+      throw new Error("kind must be 'notify', 'error_report', or 'question'");
+    }
+    const rawText = body["text"];
+    if (
+      typeof rawText !== "string" ||
+      rawText.trim().length < 1 ||
+      rawText.length > 8000
+    ) {
+      throw new Error(
+        "text must be a non-empty string of at most 8000 characters",
+      );
+    }
+    const rawDedupKey = body["dedup_key"];
+    if (
+      typeof rawDedupKey !== "string" ||
+      /[\u0000-\u001f\u007f]/.test(rawDedupKey) ||
+      rawDedupKey.trim().length < 1 ||
+      rawDedupKey.trim().length > 256
+    ) {
+      throw new Error(
+        "dedup_key must be a non-empty string of at most 256 characters without control characters",
+      );
+    }
+    return {
+      message_id: messageId,
+      claim_id: null,
+      status: "notify",
+      recipient: rawRecipient.trim().toLowerCase(),
+      thread_id: readThreadId(body),
+      kind: rawKind as NotifyKind,
+      text: rawText.trim(),
+      dedup_key: rawDedupKey.trim(),
+    };
+  }
+
+  const rawClaimId = body["claim_id"];
+  if (typeof rawClaimId !== "string" || rawClaimId.trim().length < 1) {
+    throw new Error("claim_id is required");
+  }
+  const claimId = rawClaimId.trim().toLowerCase();
+
+  if (status === "progress") {
+    rejectUnknownKeys(body, [
+      "message_id",
+      "claim_id",
+      "status",
+      "seq",
+      "need_extend_lease",
+      "output",
+    ]);
+    if (!LOOSE_UUID_RE.test(messageId)) {
+      throw new Error("message_id must be a valid UUID");
+    }
+    if (!LOOSE_UUID_RE.test(claimId)) {
+      throw new Error("claim_id must be a valid UUID");
+    }
+    const rawSeq = body["seq"];
+    if (
+      typeof rawSeq !== "number" ||
+      !Number.isInteger(rawSeq) ||
+      rawSeq < 1
+    ) {
+      throw new Error("seq must be an integer >= 1");
+    }
+    const rawExtend = body["need_extend_lease"];
+    if (rawExtend !== undefined && typeof rawExtend !== "boolean") {
+      throw new Error("need_extend_lease must be a boolean");
+    }
+    return {
+      message_id: messageId,
+      claim_id: claimId,
+      status: "progress",
+      seq: rawSeq,
+      need_extend_lease: rawExtend ?? false,
+      output: parseResultOutput(body["output"]),
+    };
+  }
+
+  rejectUnknownKeys(body, [
+    "message_id",
+    "claim_id",
+    "status",
+    "output",
+    "error",
+    "error_code",
+  ]);
+  const output = parseResultOutput(body["output"]);
 
   const rawError = body["error"];
   if (
@@ -557,7 +757,7 @@ export function validateResultBody(body: unknown): {
     message_id: messageId,
     claim_id: claimId,
     status,
-    output: { file_paths: filePaths, notes, text },
+    output,
     error,
   };
 }

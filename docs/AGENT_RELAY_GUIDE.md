@@ -22,14 +22,22 @@ Tài liệu này lưu hướng dẫn chi tiết cho agent khi cài đặt, kết
 ## 3. Giao thức kết nối lai (WS chuông thuần + HTTP claim/submit)
 
 - Mọi request tới gateway host gửi kèm `User-Agent: AgentRelayGateway/<RELAY_VERSION>` và tắt HTTP redirect cho request mang credential.
+- Header định danh ổn định trên mọi HTTP request (`claim_message`, `submit_result`, `report_progress`, `upload`, `files/:id`, `claim_patch`, `submit_patch_result`) và WebSocket handshake: `X-Muse-Id` (UUID v4 ổn định do client quản lý trong `.env` `RELAY_MUSE_ID`, fallback `state.json`), đi cùng `X-Worker-Chat-Id`, `X-Runner-Id`. `X-Muse-Id` không phải secret; `X-Relay-Token` vẫn là credential xác thực chính.
 - **WebSocket** (`GET wss://<host>/functions/v1/ws`):
-  - Headers: `x-relay-token`, `X-Relay-Version`, `X-Patch-Seq`, `User-Agent`.
+  - Headers: `x-relay-token`, `X-Relay-Version`, `X-Patch-Seq`, `X-Muse-Id`, `X-Worker-Chat-Id`, `X-Runner-Id`, `User-Agent`.
   - Frame `message_available` / `patch_available` chỉ là chuông báo; claim nguyên tử chỉ thực hiện qua HTTP `POST /functions/v1/claim_message` hoặc `/functions/v1/claim_patch`.
+  - Frame `submit_result` qua WS hỗ trợ trường optional `muse_id` (UUID), `worker_chat_id`, `runner_id`.
   - Gửi `ping` JSON mỗi 75s kèm `relay_version`, `patch_seq`, `status` (`Live` | `Sleep`); trả native pong cho native ping (30s).
-- **HTTP Claim / Submit**:
+- **HTTP Claim / Submit / Progress / Notify**:
   - `POST /functions/v1/claim_message` (`{}` hoặc `{"wait_seconds": 20}`).
   - `POST /functions/v1/report_progress` (bắt buộc khi chạy task `stage="processing"`, gửi kèm `media_types: ["image"|"video"]` ngay khi agent thực sự khởi chạy công cụ tạo ảnh/video; không gửi khi chỉ phân tích file đính kèm hay dựng ảnh preview `.webp`).
-  - `POST /functions/v1/submit_result` kèm `X-Worker-Chat-Id`, `X-Runner-Id`.
+  - `POST /functions/v1/submit_result`:
+    - **Final (`done` / `failed`)**: đóng claim, giải phóng lease. Submit thêm sau final trả `409 result_already_exists`.
+    - **Multi-submit `progress`**: `{message_id, claim_id, status:"progress", seq:1.., need_extend_lease?:boolean, output:{file_paths:[], notes:null, text:"..."}}`. Bắt buộc khớp `X-Muse-Id` đã claim (`403 muse_id_mismatch`). `need_extend_lease=true` reset `claim_expires_at = server_received_at + 1800s` (cố định, không cộng dồn); `false`/vắng giữ hạn cũ. Retry cùng `(message_id, claim_id, seq)` trả `200 duplicate:true` không tạo bản trùng và không gia hạn thêm.
+    - **Proactive `notify`**: `{message_id:<UUID client sinh>, claim_id:null, status:"notify", recipient, thread_id:null|id, kind:"notify"|"error_report"|"question", text, dedup_key}`. Dedupe `dedup_key` 7 ngày (`200 duplicate:true`). Client tự giới hạn tối đa 5 tin/ngày/recipient.
+  - **Command `/progress <message_id>` & `/watcher`**:
+    - `/progress <message_id>`: trả `done` với JSON `{message_id, state, progress_seq, last_progress_text, last_progress_at, claim_expires_at}` (`state` thuộc `processing|stuck|done|failed|not_found`), không đóng hay gia hạn tin gốc.
+    - `/watcher`: trả `done` với JSON đúng 3 thuộc tính `messages`, `runners`, `workers` (mỗi thuộc tính có `total` và các trạng thái trực tiếp, không `by_state`, không thêm trường).
   - Upload tài nguyên `gw://` qua `POST /functions/v1/upload` (bắt buộc `X-Message-Id`, `X-Claim-Id`, khuyến nghị `X-Content-Sha256`).
 
 ## 4. Kênh vá bảo trì Ed25519

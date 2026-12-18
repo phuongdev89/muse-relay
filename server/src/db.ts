@@ -227,6 +227,14 @@ export function cleanupMuseLocalData(ownerId: string, recipient: string): void {
     db.prepare(
       "DELETE FROM relay_agent_generation_attempts WHERE owner_id = ? AND LOWER(recipient) = ?",
     ).run(ownerId, normRec);
+
+    db.prepare(
+      "DELETE FROM relay_muse_notifications WHERE owner_id = ? AND LOWER(recipient) = ?",
+    ).run(ownerId, normRec);
+
+    db.prepare(
+      "DELETE FROM relay_message_progress WHERE owner_id = ? AND LOWER(recipient) = ?",
+    ).run(ownerId, normRec);
   });
   tx();
 }

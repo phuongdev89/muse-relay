@@ -26,6 +26,7 @@ import type {
   MigrationOverview,
   MigrationSyncSummary,
   Muse,
+  MuseNotification,
   OfficeMember,
   OfficeRoomSnapshot,
   OfficeTask,
@@ -34,6 +35,7 @@ import type {
   OpenAIMessage,
   OpenAIWireApi,
   PatchDirection,
+  ProgressEntry,
   Project,
   ProjectAgent,
   RelayMessageAction,
@@ -48,6 +50,8 @@ import type {
   ToolProjectDeskOperator,
   ToolProjectOrchestrator,
   ToolProjectStatus,
+  WatcherReport,
+  WorkerProgressProbe,
 } from "../types";
 import { MAX_UPLOAD_BYTES, stripReplyPrefix } from "./resources";
 import { ownerState, type OwnerState } from "./format";
@@ -830,6 +834,7 @@ export async function fetchMuseThread(
   opts?: { limit?: number; cursor?: ThreadPageCursor | null },
 ): Promise<{
   items: ThreadItem[];
+  notifications: MuseNotification[];
   hasMore: boolean;
   nextCursor: ThreadPageCursor | null;
   error: string | null;
@@ -838,10 +843,13 @@ export async function fetchMuseThread(
   const { payload, error } = await gatewayRequest(
     `/api/muses/${encodeURIComponent(recipient)}/thread${qs}`,
   );
-  if (error) return { items: [], hasMore: false, nextCursor: null, error };
+  if (error) return { items: [], notifications: [], hasMore: false, nextCursor: null, error };
   const items = Array.isArray(payload?.items) ? (payload.items as ThreadItem[]) : [];
+  const notifications = Array.isArray(payload?.notifications)
+    ? (payload.notifications as MuseNotification[])
+    : [];
   const { hasMore, nextCursor } = parseThreadPageMeta(payload);
-  return { items, hasMore, nextCursor, error: null };
+  return { items, notifications, hasMore, nextCursor, error: null };
 }
 
 /** Page size for the Overview "Recent activity" infinite scroll feed. */
@@ -852,6 +860,7 @@ export async function fetchFleetActivity(
   offset = 0,
 ): Promise<{
   items: FleetActivityItem[];
+  notifications: MuseNotification[];
   error: string | null;
 }> {
   const qs = new URLSearchParams({
@@ -859,9 +868,12 @@ export async function fetchFleetActivity(
     offset: String(offset),
   });
   const { payload, error } = await gatewayRequest(`/api/fleet/activity?${qs.toString()}`);
-  if (error) return { items: [], error };
+  if (error) return { items: [], notifications: [], error };
   const items = Array.isArray(payload?.items) ? (payload.items as FleetActivityItem[]) : [];
-  return { items, error: null };
+  const notifications = Array.isArray(payload?.notifications)
+    ? (payload.notifications as MuseNotification[])
+    : [];
+  return { items, notifications, error: null };
 }
 
 // ---- v9: AI usage quota reports ---------------------------------------------
@@ -1013,7 +1025,7 @@ export async function fetchUsageReports(): Promise<{
   }
 }
 
-export type RelayCommandKind = "usage" | "version";
+export type RelayCommandKind = "usage" | "version" | "watcher";
 
 export interface RelayCommandState {
   command: RelayCommandKind;
@@ -1021,7 +1033,7 @@ export interface RelayCommandState {
   createdAt: string;
 }
 
-/** Latest `usage` and `version` command row per lowercase muse recipient.
+/** Latest `usage`, `version`, and `watcher` command row per lowercase muse recipient.
  * Used to disable re-sending until the previous command is done/failed (or
  * expired so an offline muse never permanently locks the control). */
 export async function fetchCommandStates(): Promise<{
@@ -1047,7 +1059,7 @@ export async function fetchCommandStates(): Promise<{
       const recipient = typeof row.recipient === "string" ? row.recipient.toLowerCase() : "";
       if (!recipient) continue;
       const cmdRaw = row.params?.command;
-      if (cmdRaw !== "usage" && cmdRaw !== "version") continue;
+      if (cmdRaw !== "usage" && cmdRaw !== "version" && cmdRaw !== "watcher") continue;
       let entry = states.get(recipient);
       if (!entry) {
         entry = {};
@@ -1087,6 +1099,148 @@ export async function sendVersionRequest(recipient: string) {
     action: "command",
     params: { command: "version", prompt: "/version" },
   });
+}
+
+export async function sendWatcherRequest(recipient: string) {
+  return sendMessage({
+    recipient,
+    action: "command",
+    params: { command: "watcher", prompt: "/watcher" },
+  });
+}
+
+export async function askMessageProgress(messageId: string): Promise<WorkerProgressProbe> {
+  const { payload, error } = await gatewayRequest(
+    `/api/messages/${encodeURIComponent(messageId)}/ask-progress`,
+    { method: "POST" },
+  );
+  if (payload && typeof payload === "object" && "timed_out" in payload) {
+    return payload as unknown as WorkerProgressProbe;
+  }
+  if (error) {
+    return { ok: false, timed_out: false, error };
+  }
+  if (!payload || typeof payload !== "object") {
+    return { ok: false, timed_out: false, error: tNow("api.invalidJson") };
+  }
+  return payload as unknown as WorkerProgressProbe;
+}
+
+export interface WatcherReportEntry {
+  report: WatcherReport;
+  resultAt: string;
+}
+
+function asObj(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function toWatcherReport(raw: unknown): WatcherReport | null {
+  const obj = asObj(raw);
+  if (!obj) return null;
+  const msgs = asObj(obj.messages);
+  const runners = asObj(obj.runners);
+  const workers = asObj(obj.workers);
+  if (!msgs || !runners || !workers) return null;
+  return {
+    messages: {
+      total: numOr(msgs.total, 0),
+      "0_exception": numOr(msgs["0_exception"], 0),
+      "1_pending": numOr(msgs["1_pending"], 0),
+      "2_processing": numOr(msgs["2_processing"], 0),
+      "3_responded": numOr(msgs["3_responded"], 0),
+      "4_failed": numOr(msgs["4_failed"], 0),
+      inbox_held: numOr(msgs.inbox_held, 0),
+    },
+    runners: {
+      total: numOr(runners.total, 0),
+      booting: numOr(runners.booting, 0),
+      idle: numOr(runners.idle, 0),
+      processing: numOr(runners.processing, 0),
+      stuck: numOr(runners.stuck, 0),
+      gone: numOr(runners.gone, 0),
+      done: numOr(runners.done, 0),
+    },
+    workers: {
+      total: numOr(workers.total, 0),
+      booting: numOr(workers.booting, 0),
+      idle: numOr(workers.idle, 0),
+      processing: numOr(workers.processing, 0),
+      stuck: numOr(workers.stuck, 0),
+      gone: numOr(workers.gone, 0),
+      done: numOr(workers.done, 0),
+    },
+  };
+}
+
+function parseWatcherJson(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(trimmed.slice(start, end + 1)) as unknown;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+export async function fetchWatcherReports(): Promise<{
+  reports: Map<string, WatcherReportEntry>;
+  error: string | null;
+}> {
+  const reports = new Map<string, WatcherReportEntry>();
+  try {
+    const { payload, error } = await gatewayRequest("/api/fleet/watcher-reports");
+    if (error) return { reports, error };
+    const rows = Array.isArray(payload?.rows)
+      ? (payload.rows as Array<{
+          recipient?: unknown;
+          created_at?: unknown;
+          result_created_at?: unknown;
+          report?: unknown;
+          output?: { notes?: string | null; text?: string | null } | null;
+        }>)
+      : [];
+    for (const r of rows) {
+      if (!r || typeof r !== "object") continue;
+      const recipient = typeof r.recipient === "string" ? r.recipient : "";
+      if (!recipient) continue;
+      const resultAt =
+        typeof r.result_created_at === "string" && r.result_created_at
+          ? r.result_created_at
+          : typeof r.created_at === "string"
+            ? r.created_at
+            : "";
+      const parsed =
+        toWatcherReport(r.report) ??
+        toWatcherReport(parseWatcherJson(r.output?.text ?? "")) ??
+        toWatcherReport(parseWatcherJson(r.output?.notes ?? ""));
+      if (!parsed) continue;
+      const key = recipient.toLowerCase();
+      const prev = reports.get(key);
+      const thisMs = new Date(resultAt).getTime();
+      const prevMs = prev ? new Date(prev.resultAt).getTime() : NaN;
+      if (!prev || (Number.isFinite(thisMs) && (!Number.isFinite(prevMs) || thisMs > prevMs))) {
+        reports.set(key, { report: parsed, resultAt });
+      }
+    }
+    return { reports, error: null };
+  } catch (err) {
+    return {
+      reports,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 function parseReplyTo(raw: unknown): ReplyToMeta | null {
@@ -1166,17 +1320,23 @@ export async function fetchGroupThread(
   const museRows = Array.isArray(payload.muses)
     ? (payload.muses as Array<{ recipient: string; name: string }>)
     : [];
+  const rawProgressByMsg = asObj(payload.progress_by_message);
+  const notifications = Array.isArray(payload.notifications)
+    ? (payload.notifications as MuseNotification[])
+    : [];
 
   const nameByRecipient = new Map<string, string>();
   for (const m of memberRows) {
     nameByRecipient.set(String(m.muse_recipient).toLowerCase(), String(m.name));
   }
-  if (postRows.length === 0) return { bubbles: [], rules, hasMore, nextCursor, error: null };
-
   // Registry names fill gaps for members removed after they replied.
   for (const m of museRows) {
     const key = String(m.recipient).toLowerCase();
     if (!nameByRecipient.has(key)) nameByRecipient.set(key, String(m.name));
+  }
+
+  if (postRows.length === 0 && notifications.length === 0) {
+    return { bubbles: [], rules, hasMore, nextCursor, error: null };
   }
 
   // Group bubbles only need a narrow slice of each message row.
@@ -1256,6 +1416,12 @@ export async function fetchGroupThread(
         ? "failed"
         : "done"
       : "processing";
+    const rawProgress = rawProgressByMsg?.[p.message_id];
+    const progress = Array.isArray(rawProgress)
+      ? [...(rawProgress as ProgressEntry[])].sort((a, b) => a.seq - b.seq)
+      : undefined;
+    const latestProgressMuseId =
+      progress && progress.length > 0 ? progress[progress.length - 1]?.muse_id ?? null : null;
     bubbles.push({
       batchId: p.message_id,
       kind: isDesk ? "openai" : "muse",
@@ -1266,9 +1432,30 @@ export async function fetchGroupThread(
       paths: result?.output?.file_paths ?? [],
       refPaths: readRefPaths(msg.params),
       notes: result?.output?.notes ?? null,
+      museId: result?.muse_id ?? latestProgressMuseId ?? null,
       workerChatId: result?.worker_chat_id ?? null,
       runnerId: result?.runner_id ?? null,
       error: state === "failed" ? result?.error ?? tNow("api.failed") : null,
+      ...(progress && progress.length > 0 ? { progress } : {}),
+    });
+  }
+
+  for (const n of notifications) {
+    bubbles.push({
+      batchId: `notify-${n.id}`,
+      kind: "muse",
+      name: nameByRecipient.get(String(n.recipient).toLowerCase()) ?? "Muse",
+      time: n.created_at,
+      state: "done",
+      text: n.text,
+      paths: [],
+      refPaths: [],
+      notes: null,
+      museId: n.muse_id ?? null,
+      workerChatId: n.worker_chat_id ?? null,
+      runnerId: n.runner_id ?? null,
+      error: null,
+      notifyKind: n.kind,
     });
   }
 

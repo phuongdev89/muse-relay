@@ -16,12 +16,14 @@ import {
 } from "./queue.js";
 import {
   isRelayShuttingDown,
+  logRelayEvent,
   parseClaimHeaders,
+  parseMuseIdFromHeaders,
   parseResultMetaHeaders,
   readSingleHeader,
   recordAuthFailureAndCheckLimit,
 } from "./routes.js";
-import { normalizeResultMetaValue } from "./validation.js";
+import { normalizeResultMetaValue, parseMuseIdHeader } from "./validation.js";
 import { recordReportedStatus } from "./progress.js";
 
 const WS_PATH = "/functions/v1/ws";
@@ -34,6 +36,7 @@ interface SocketState {
   isAlive: boolean;
   token: string;
   recipient: string;
+  museId: string | null;
   claimHeaders: { relayVersion: string | null; patchSeq: number | null };
   resultMeta: { workerChatId: string | null; runnerId: string | null };
   cleanup: () => void;
@@ -118,6 +121,7 @@ function recordPingTelemetry(
     state.claimHeaders.relayVersion,
     state.claimHeaders.patchSeq,
     false,
+    state.museId,
   );
   try {
     recordReportedStatus(muse.id, frame);
@@ -242,14 +246,45 @@ async function handleClientFrame(
     delete bodyObj.id;
     const frameWorkerChatId = normalizeResultMetaValue(bodyObj.worker_chat_id);
     const frameRunnerId = normalizeResultMetaValue(bodyObj.runner_id);
+    let frameMuseId: string | null = state.museId;
+    if ("muse_id" in bodyObj) {
+      const parsedFrameMuseId = parseMuseIdHeader(bodyObj.muse_id);
+      if (!parsedFrameMuseId.ok) {
+        safeSendJson(
+          state.ws,
+          withId({
+            type: "submit_result_ack",
+            status: 400,
+            body: { error: parsedFrameMuseId.error },
+          }),
+        );
+        return;
+      }
+      frameMuseId = parsedFrameMuseId.museId;
+    }
     delete bodyObj.worker_chat_id;
     delete bodyObj.runner_id;
+    delete bodyObj.muse_id;
     const meta = {
       workerChatId: frameWorkerChatId ?? state.resultMeta.workerChatId,
       runnerId: frameRunnerId ?? state.resultMeta.runnerId,
+      museId: frameMuseId,
     };
     try {
       const res = await submitResult(freshMuse, bodyObj, meta);
+      if (
+        frameMuseId ||
+        res.body?.status === "progress" ||
+        res.body?.status === "notify"
+      ) {
+        logRelayEvent("ws_submit_result", {
+          recipient: freshMuse.recipient,
+          muse_id: frameMuseId,
+          http_status: res.status,
+          result_status: res.body?.status ?? null,
+          message_id: res.body?.message_id ?? null,
+        });
+      }
       safeSendJson(
         state.ws,
         withId({
@@ -396,6 +431,12 @@ export function attachRelayWebSocket(server: HttpServer): void {
       return;
     }
 
+    const parsedMuseId = parseMuseIdFromHeaders(req.headers);
+    if (!parsedMuseId.ok) {
+      writeUpgradeHttpError(socket, 400, "Bad Request", parsedMuseId.error);
+      return;
+    }
+
     wss.handleUpgrade(req, socket, head, (ws) => {
       const claimHeaders = parseClaimHeaders(req.headers);
       const resultMeta = parseResultMetaHeaders(req.headers);
@@ -405,6 +446,7 @@ export function attachRelayWebSocket(server: HttpServer): void {
         isAlive: true,
         token,
         recipient: muse.recipient,
+        museId: parsedMuseId.museId,
         claimHeaders,
         resultMeta,
         cleanup: () => {},
@@ -487,7 +529,14 @@ export function attachRelayWebSocket(server: HttpServer): void {
         claimHeaders.relayVersion,
         claimHeaders.patchSeq,
         false,
+        parsedMuseId.museId,
       );
+      if (parsedMuseId.museId) {
+        logRelayEvent("ws_connect", {
+          recipient: muse.recipient,
+          muse_id: parsedMuseId.museId,
+        });
+      }
 
       // Ring bells for any pending messages/patches without claiming them.
       sendPendingBellsOnConnect(state);

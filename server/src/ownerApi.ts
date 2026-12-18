@@ -167,6 +167,7 @@ interface MuseDbRow {
   gen_image_count: number;
   gen_video_count: number;
   gen_counter_reset_at: string | null;
+  last_muse_id: string | null;
   created_at: string;
 }
 
@@ -193,6 +194,7 @@ function mapMuseRow(row: MuseDbRow) {
     gen_image_count: Number(row.gen_image_count ?? 0),
     gen_video_count: Number(row.gen_video_count ?? 0),
     gen_counter_reset_at: row.gen_counter_reset_at ?? null,
+    last_muse_id: row.last_muse_id ?? null,
     created_at: row.created_at,
   };
 }
@@ -207,6 +209,7 @@ interface RelayMessageDbRow {
   created_at: string;
   expires_at: string | null;
   claim_expires_at: string | null;
+  claim_muse_id?: string | null;
 }
 
 interface RelayResultDbRow {
@@ -216,6 +219,7 @@ interface RelayResultDbRow {
   error: string | null;
   worker_chat_id: string | null;
   runner_id: string | null;
+  muse_id: string | null;
   created_at: string;
 }
 
@@ -230,6 +234,7 @@ function mapRelayMessage(row: RelayMessageDbRow) {
     created_at: row.created_at,
     expires_at: row.expires_at,
     claim_expires_at: row.claim_expires_at,
+    claim_muse_id: row.claim_muse_id ?? null,
   };
 }
 
@@ -241,6 +246,7 @@ function mapRelayResult(row: RelayResultDbRow) {
     error: row.error,
     worker_chat_id: row.worker_chat_id ?? null,
     runner_id: row.runner_id ?? null,
+    muse_id: row.muse_id ?? null,
     created_at: row.created_at,
   };
 }
@@ -253,7 +259,7 @@ function fetchResultsByMessageIds(
   const placeholders = messageIds.map(() => "?").join(",");
   const rows = db
     .prepare(
-      `SELECT message_id, status, output, error, worker_chat_id, runner_id, created_at
+      `SELECT message_id, status, output, error, worker_chat_id, runner_id, muse_id, created_at
        FROM relay_results
        WHERE message_id IN (${placeholders})`,
     )
@@ -262,6 +268,186 @@ function fetchResultsByMessageIds(
     byMessage.set(r.message_id, mapRelayResult(r));
   }
   return byMessage;
+}
+
+interface RelayProgressDbRow {
+  id: string;
+  message_id: string;
+  claim_id: string;
+  seq: number;
+  output: string;
+  need_extend_lease: number;
+  muse_id: string | null;
+  worker_chat_id: string | null;
+  runner_id: string | null;
+  claim_expires_at: string | null;
+  created_at: string;
+}
+
+function mapRelayProgress(row: RelayProgressDbRow) {
+  return {
+    id: row.id,
+    message_id: row.message_id,
+    claim_id: row.claim_id,
+    seq: row.seq,
+    output: parseJsonObject(row.output),
+    need_extend_lease: Boolean(row.need_extend_lease),
+    muse_id: row.muse_id ?? null,
+    worker_chat_id: row.worker_chat_id ?? null,
+    runner_id: row.runner_id ?? null,
+    claim_expires_at: row.claim_expires_at ?? null,
+    created_at: row.created_at,
+  };
+}
+
+function fetchProgressByMessageIds(
+  messageIds: string[],
+): Map<string, ReturnType<typeof mapRelayProgress>[]> {
+  const byMessage = new Map<string, ReturnType<typeof mapRelayProgress>[]>();
+  if (messageIds.length === 0) return byMessage;
+  const placeholders = messageIds.map(() => "?").join(",");
+  const rows = db
+    .prepare(
+      `SELECT id, message_id, claim_id, seq, output, need_extend_lease,
+              muse_id, worker_chat_id, runner_id, claim_expires_at, created_at
+       FROM relay_message_progress
+       WHERE message_id IN (${placeholders})
+       ORDER BY seq ASC, created_at ASC`,
+    )
+    .all(...messageIds) as RelayProgressDbRow[];
+  for (const r of rows) {
+    const list = byMessage.get(r.message_id) ?? [];
+    list.push(mapRelayProgress(r));
+    byMessage.set(r.message_id, list);
+  }
+  return byMessage;
+}
+
+interface MuseNotificationDbRow {
+  id: string;
+  recipient: string;
+  thread_id: string | null;
+  kind: string;
+  text: string;
+  dedup_key: string;
+  muse_id: string | null;
+  worker_chat_id: string | null;
+  runner_id: string | null;
+  created_at: string;
+  created_at_ms: number;
+}
+
+function mapMuseNotification(row: MuseNotificationDbRow) {
+  return {
+    id: row.id,
+    recipient: row.recipient,
+    thread_id: row.thread_id ?? null,
+    kind: row.kind,
+    text: row.text,
+    dedup_key: row.dedup_key,
+    muse_id: row.muse_id ?? null,
+    worker_chat_id: row.worker_chat_id ?? null,
+    runner_id: row.runner_id ?? null,
+    created_at: row.created_at,
+    created_at_ms: row.created_at_ms,
+  };
+}
+
+const PROGRESS_QUERY_STATES = new Set([
+  "processing",
+  "stuck",
+  "done",
+  "failed",
+  "not_found",
+]);
+
+function parseStrictProgressCommandPayload(rawText: string): {
+  message_id: string;
+  state: "processing" | "stuck" | "done" | "failed" | "not_found";
+  progress_seq: number | null;
+  last_progress_text: string | null;
+  last_progress_at: string | null;
+  claim_expires_at: string | null;
+} | null {
+  if (!rawText) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const state = typeof obj.state === "string" ? obj.state.trim() : "";
+  if (!PROGRESS_QUERY_STATES.has(state)) {
+    return null;
+  }
+  const msgId = typeof obj.message_id === "string" ? obj.message_id.trim() : "";
+  if (!msgId) return null;
+  const seqRaw = obj.progress_seq;
+  const progressSeq =
+    typeof seqRaw === "number" && Number.isInteger(seqRaw) && seqRaw >= 0
+      ? seqRaw
+      : null;
+  return {
+    message_id: msgId,
+    state: state as "processing" | "stuck" | "done" | "failed" | "not_found",
+    progress_seq: progressSeq,
+    last_progress_text:
+      typeof obj.last_progress_text === "string" ? obj.last_progress_text : null,
+    last_progress_at:
+      typeof obj.last_progress_at === "string" ? obj.last_progress_at : null,
+    claim_expires_at:
+      typeof obj.claim_expires_at === "string" ? obj.claim_expires_at : null,
+  };
+}
+
+function sanitizeWatcherSection(
+  raw: unknown,
+): Record<string, number> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.total !== "number" ||
+    !Number.isInteger(obj.total) ||
+    obj.total < 0
+  ) {
+    return null;
+  }
+  const out: Record<string, number> = { total: obj.total };
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "total" || k === "by_state") continue;
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(k)) continue;
+    if (typeof v === "number" && Number.isInteger(v) && v >= 0) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function parseStrictWatcherReport(rawText: string): {
+  messages: Record<string, number>;
+  runners: Record<string, number>;
+  workers: Record<string, number>;
+} | null {
+  if (!rawText) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const messages = sanitizeWatcherSection(obj.messages);
+  const runners = sanitizeWatcherSection(obj.runners);
+  const workers = sanitizeWatcherSection(obj.workers);
+  if (!messages || !runners || !workers) return null;
+  return { messages, runners, workers };
 }
 
 interface OpenAIMessageDbRow {
@@ -425,7 +611,8 @@ export function mountOwnerApi(app: Express): void {
                 first_connected_at, last_claim_at, last_result_at,
                 token_rotated_at, relay_version, patch_seq,
                 relay_features, relay_code_sha256, version_checked_at,
-                gen_image_count, gen_video_count, gen_counter_reset_at, created_at
+                gen_image_count, gen_video_count, gen_counter_reset_at,
+                last_muse_id, created_at
          FROM relay_muses
          WHERE owner_id = ?
          ORDER BY created_at ASC, id ASC`,
@@ -526,7 +713,8 @@ export function mountOwnerApi(app: Express): void {
                   first_connected_at, last_claim_at, last_result_at,
                   token_rotated_at, relay_version, patch_seq,
                   relay_features, relay_code_sha256, version_checked_at,
-                  gen_image_count, gen_video_count, gen_counter_reset_at, created_at
+                  gen_image_count, gen_video_count, gen_counter_reset_at,
+                  last_muse_id, created_at
            FROM relay_muses
            WHERE id = ?
            LIMIT 1`,
@@ -706,7 +894,8 @@ export function mountOwnerApi(app: Express): void {
                   first_connected_at, last_claim_at, last_result_at,
                   token_rotated_at, relay_version, patch_seq,
                   relay_features, relay_code_sha256, version_checked_at,
-                  gen_image_count, gen_video_count, gen_counter_reset_at, created_at
+                  gen_image_count, gen_video_count, gen_counter_reset_at,
+                  last_muse_id, created_at
            FROM relay_muses
            WHERE LOWER(recipient) = ? AND owner_id = ?
            LIMIT 1`,
@@ -883,7 +1072,7 @@ export function mountOwnerApi(app: Express): void {
       const rawRows = threadId
         ? (db
             .prepare(
-              `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at
+              `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at, claim_muse_id
                FROM relay_messages
                WHERE owner_id = ? AND LOWER(recipient) = ? AND action != 'command'
                  AND json_extract(params, '$.thread_id') = ?${beforeFilter.sql}
@@ -893,7 +1082,7 @@ export function mountOwnerApi(app: Express): void {
             .all(auth.userId, recipient, threadId, ...beforeFilter.params, limit + 1) as RelayMessageDbRow[])
         : (db
             .prepare(
-              `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at
+              `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at, claim_muse_id
                FROM relay_messages
                WHERE owner_id = ? AND LOWER(recipient) = ? AND action != 'command'
                  AND json_extract(params, '$.thread_id') IS NULL${beforeFilter.sql}
@@ -905,16 +1094,39 @@ export function mountOwnerApi(app: Express): void {
       const hasMore = rawRows.length > limit;
       const rowsDesc = hasMore ? rawRows.slice(0, limit) : rawRows;
       const rowsAsc = [...rowsDesc].reverse();
-      const byMessage = fetchResultsByMessageIds(rowsAsc.map((r) => r.id));
+      const messageIds = rowsAsc.map((r) => r.id);
+      const byMessage = fetchResultsByMessageIds(messageIds);
+      const progressByMessage = fetchProgressByMessageIds(messageIds);
       const items = rowsAsc.map((m) => ({
         message: mapRelayMessage(m),
         result: byMessage.get(m.id) ?? null,
+        progress: progressByMessage.get(m.id) ?? [],
       }));
+      const rawNotifications = threadId
+        ? (db
+            .prepare(
+              `SELECT id, recipient, thread_id, kind, text, dedup_key, muse_id, worker_chat_id, runner_id, created_at, created_at_ms
+               FROM relay_muse_notifications
+               WHERE owner_id = ? AND LOWER(recipient) = ? AND thread_id = ?
+               ORDER BY created_at ASC, id ASC
+               LIMIT 200`,
+            )
+            .all(auth.userId, recipient, threadId) as MuseNotificationDbRow[])
+        : (db
+            .prepare(
+              `SELECT id, recipient, thread_id, kind, text, dedup_key, muse_id, worker_chat_id, runner_id, created_at, created_at_ms
+               FROM relay_muse_notifications
+               WHERE owner_id = ? AND LOWER(recipient) = ? AND thread_id IS NULL
+               ORDER BY created_at ASC, id ASC
+               LIMIT 200`,
+            )
+            .all(auth.userId, recipient) as MuseNotificationDbRow[]);
+      const notifications = rawNotifications.map(mapMuseNotification);
       const nextCursor =
         hasMore && rowsAsc.length > 0
           ? { before: rowsAsc[0]!.created_at, before_id: rowsAsc[0]!.id }
           : null;
-      res.json({ items, has_more: hasMore, next_cursor: nextCursor });
+      res.json({ items, notifications, has_more: hasMore, next_cursor: nextCursor });
     },
   );
 
@@ -1033,7 +1245,7 @@ export function mountOwnerApi(app: Express): void {
 
       const rows = db
         .prepare(
-          `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at
+          `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at, claim_muse_id
            FROM relay_messages
            WHERE owner_id = ?
            ORDER BY created_at DESC
@@ -1041,7 +1253,9 @@ export function mountOwnerApi(app: Express): void {
         )
         .all(auth.userId, limit, offset) as RelayMessageDbRow[];
 
-      const byMessage = fetchResultsByMessageIds(rows.map((r) => r.id));
+      const messageIds = rows.map((r) => r.id);
+      const byMessage = fetchResultsByMessageIds(messageIds);
+      const progressByMessage = fetchProgressByMessageIds(messageIds);
       const items = rows.map((m) => {
         const message = mapRelayMessage(m);
         const tid = message.params.thread_id;
@@ -1050,9 +1264,19 @@ export function mountOwnerApi(app: Express): void {
           threadId: typeof tid === "string" && tid.length > 0 ? tid : null,
           message,
           result: byMessage.get(m.id) ?? null,
+          progress: progressByMessage.get(m.id) ?? [],
         };
       });
-      res.json({ items });
+      const rawNotifications = db
+        .prepare(
+          `SELECT id, recipient, thread_id, kind, text, dedup_key, muse_id, worker_chat_id, runner_id, created_at, created_at_ms
+           FROM relay_muse_notifications
+           WHERE owner_id = ?
+           ORDER BY created_at DESC, id DESC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(auth.userId, limit, offset) as MuseNotificationDbRow[];
+      res.json({ items, notifications: rawNotifications.map(mapMuseNotification) });
     },
   );
 
@@ -1142,6 +1366,211 @@ export function mountOwnerApi(app: Express): void {
         expires_at: r.expires_at,
         claim_expires_at: r.claim_expires_at,
       }));
+      res.json({ rows });
+    },
+  );
+
+  app.post(
+    "/api/messages/:id/ask-progress",
+    requireOwnerAuth,
+    jsonParser,
+    async (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const targetMessageId = paramStr(req.params.id).trim().toLowerCase();
+      if (!UUID_RE.test(targetMessageId)) {
+        res.status(400).json({ error: "invalid_message_id" });
+        return;
+      }
+
+      const body = (req.body ?? {}) as { timeout_ms?: unknown };
+      let waitMs = 30_000;
+      if (body.timeout_ms !== undefined) {
+        if (typeof body.timeout_ms !== "number" || !Number.isFinite(body.timeout_ms)) {
+          res.status(400).json({ error: "invalid_timeout_ms" });
+          return;
+        }
+        waitMs = Math.min(30_000, Math.max(100, Math.floor(body.timeout_ms)));
+      }
+
+      const msgRow = db
+        .prepare(
+          `SELECT id, recipient, status
+           FROM relay_messages
+           WHERE id = ? AND owner_id = ?
+           LIMIT 1`,
+        )
+        .get(targetMessageId, auth.userId) as
+        | { id: string; recipient: string; status: string }
+        | undefined;
+
+      if (!msgRow) {
+        res.status(404).json({ error: "message_not_found" });
+        return;
+      }
+      if (msgRow.status !== "processing") {
+        res.status(409).json({ error: "message_not_processing" });
+        return;
+      }
+
+      const submitted = submitRelayMessageSync(auth.userId, {
+        recipient: msgRow.recipient,
+        action: "command",
+        params: {
+          command: "progress",
+          prompt: `/progress ${msgRow.id.toLowerCase()}`,
+        },
+      });
+      if (submitted.status !== 201 || typeof submitted.body.message_id !== "string") {
+        res.status(submitted.status).json(submitted.body);
+        return;
+      }
+      const commandId = submitted.body.message_id;
+
+      const ac = new AbortController();
+      const onResClose = () => {
+        if (!res.writableEnded) {
+          ac.abort();
+        }
+      };
+      res.on("close", onResClose);
+
+      try {
+        await relayEvents.waitForMessageResult(commandId, waitMs, ac.signal);
+      } finally {
+        res.removeListener("close", onResClose);
+      }
+
+      if (res.writableEnded) return;
+
+      const resultRow = db
+        .prepare(
+          `SELECT status, output, error
+           FROM relay_results
+           WHERE message_id = ?
+           LIMIT 1`,
+        )
+        .get(commandId) as
+        | { status: string; output: string; error: string | null }
+        | undefined;
+
+      if (!resultRow) {
+        res.json({
+          ok: false,
+          timed_out: true,
+          command_message_id: commandId,
+          target_message_id: msgRow.id,
+          error: "worker_no_response",
+          message: "worker chưa phản hồi",
+        });
+        return;
+      }
+
+      if (resultRow.status === "failed") {
+        res.json({
+          ok: false,
+          timed_out: false,
+          command_message_id: commandId,
+          target_message_id: msgRow.id,
+          result_status: "failed",
+          error: resultRow.error ?? "command_failed",
+        });
+        return;
+      }
+
+      const outputObj = parseJsonObject(resultRow.output);
+      const rawText =
+        typeof outputObj.text === "string" && outputObj.text.trim()
+          ? outputObj.text.trim()
+          : typeof outputObj.notes === "string"
+            ? outputObj.notes.trim()
+            : "";
+      const progress = parseStrictProgressCommandPayload(rawText);
+      if (!progress) {
+        res.json({
+          ok: false,
+          timed_out: false,
+          command_message_id: commandId,
+          target_message_id: msgRow.id,
+          result_status: "done",
+          error: "invalid_progress_payload",
+          raw_text: rawText,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        timed_out: false,
+        command_message_id: commandId,
+        target_message_id: msgRow.id,
+        result_status: "done",
+        progress,
+        raw_text: rawText,
+      });
+    },
+  );
+
+  app.get(
+    "/api/fleet/watcher-reports",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const joinedRows = db
+        .prepare(
+          `SELECT m.id AS message_id, m.recipient, m.created_at AS message_created_at,
+                  r.output, r.created_at AS created_at
+           FROM relay_messages m
+           JOIN relay_results r ON r.message_id = m.id
+           WHERE m.owner_id = ?
+             AND m.action = 'command'
+             AND json_extract(m.params, '$.command') = 'watcher'
+             AND r.status = 'done'
+           ORDER BY r.created_at DESC, m.created_at DESC
+           LIMIT 200`,
+        )
+        .all(auth.userId) as Array<{
+        message_id: string;
+        recipient: string;
+        message_created_at: string;
+        output: string;
+        created_at: string;
+      }>;
+
+      const seenRecipients = new Set<string>();
+      const rows: Array<{
+        recipient: string;
+        message_id: string;
+        message_created_at: string;
+        created_at: string;
+        report: {
+          messages: Record<string, number>;
+          runners: Record<string, number>;
+          workers: Record<string, number>;
+        };
+      }> = [];
+
+      for (const r of joinedRows) {
+        const normRec = r.recipient.trim().toLowerCase();
+        if (seenRecipients.has(normRec)) continue;
+        const outputObj = parseJsonObject(r.output);
+        const rawText =
+          typeof outputObj.text === "string" && outputObj.text.trim()
+            ? outputObj.text.trim()
+            : typeof outputObj.notes === "string"
+              ? outputObj.notes.trim()
+              : "";
+        const report = parseStrictWatcherReport(rawText);
+        if (!report) continue;
+        seenRecipients.add(normRec);
+        rows.push({
+          recipient: normRec,
+          message_id: r.message_id,
+          message_created_at: r.message_created_at,
+          created_at: r.created_at,
+          report,
+        });
+      }
+
       res.json({ rows });
     },
   );
@@ -1378,15 +1807,20 @@ export function mountOwnerApi(app: Express): void {
         action: string;
         status: string;
         params: Record<string, unknown>;
+        claim_muse_id: string | null;
         created_at: string;
       }> = [];
       let results: Array<ReturnType<typeof mapRelayResult>> = [];
+      const progressByMessageObj: Record<
+        string,
+        ReturnType<typeof mapRelayProgress>[]
+      > = {};
 
       if (ids.length > 0) {
         const placeholders = ids.map(() => "?").join(",");
         const rawMsgs = db
           .prepare(
-            `SELECT id, recipient, action, status, params, created_at
+            `SELECT id, recipient, action, status, params, claim_muse_id, created_at
              FROM relay_messages
              WHERE owner_id = ? AND id IN (${placeholders})`,
           )
@@ -1396,6 +1830,7 @@ export function mountOwnerApi(app: Express): void {
           action: string;
           status: string;
           params: string;
+          claim_muse_id: string | null;
           created_at: string;
         }>;
         messages = rawMsgs.map((m) => ({
@@ -1404,18 +1839,41 @@ export function mountOwnerApi(app: Express): void {
           action: m.action,
           status: m.status,
           params: parseJsonObject(m.params),
+          claim_muse_id: m.claim_muse_id ?? null,
           created_at: m.created_at,
         }));
 
         const rawResults = db
           .prepare(
-            `SELECT message_id, status, output, error, worker_chat_id, runner_id, created_at
+            `SELECT message_id, status, output, error, worker_chat_id, runner_id, muse_id, created_at
              FROM relay_results
              WHERE message_id IN (${placeholders})`,
           )
           .all(...ids) as RelayResultDbRow[];
         results = rawResults.map(mapRelayResult);
+
+        const progressByMessage = fetchProgressByMessageIds(ids);
+        for (const id of ids) {
+          progressByMessageObj[id] = progressByMessage.get(id) ?? [];
+        }
       }
+
+      const boundConvs = db
+        .prepare(
+          "SELECT id FROM relay_conversations WHERE group_id = ? AND owner_id = ?",
+        )
+        .all(groupId, auth.userId) as Array<{ id: string }>;
+      const threadIds = [groupId, ...boundConvs.map((c) => c.id)];
+      const threadPlaceholders = threadIds.map(() => "?").join(",");
+      const rawNotifications = db
+        .prepare(
+          `SELECT id, recipient, thread_id, kind, text, dedup_key, muse_id, worker_chat_id, runner_id, created_at, created_at_ms
+           FROM relay_muse_notifications
+           WHERE owner_id = ? AND thread_id IN (${threadPlaceholders})
+           ORDER BY created_at ASC, id ASC
+           LIMIT 200`,
+        )
+        .all(auth.userId, ...threadIds) as MuseNotificationDbRow[];
 
       res.json({
         posts,
@@ -1423,6 +1881,8 @@ export function mountOwnerApi(app: Express): void {
         rules,
         messages,
         results,
+        progress_by_message: progressByMessageObj,
+        notifications: rawNotifications.map(mapMuseNotification),
         muses,
         has_more: hasMore,
         next_cursor: nextCursor,
