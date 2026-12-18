@@ -28,6 +28,7 @@ Tài liệu này lưu hướng dẫn chi tiết cho agent khi cài đặt, kết
   - Gửi `ping` JSON mỗi 75s kèm `relay_version`, `patch_seq`, `status` (`Live` | `Sleep`); trả native pong cho native ping (30s).
 - **HTTP Claim / Submit**:
   - `POST /functions/v1/claim_message` (`{}` hoặc `{"wait_seconds": 20}`).
+  - `POST /functions/v1/report_progress` (bắt buộc khi chạy task `stage="processing"`, gửi kèm `media_types: ["image"|"video"]` ngay khi agent thực sự khởi chạy công cụ tạo ảnh/video; không gửi khi chỉ phân tích file đính kèm hay dựng ảnh preview `.webp`).
   - `POST /functions/v1/submit_result` kèm `X-Worker-Chat-Id`, `X-Runner-Id`.
   - Upload tài nguyên `gw://` qua `POST /functions/v1/upload` (bắt buộc `X-Message-Id`, `X-Claim-Id`, khuyến nghị `X-Content-Sha256`).
 

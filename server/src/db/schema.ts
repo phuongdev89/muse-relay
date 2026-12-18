@@ -742,15 +742,16 @@ export function initSchema(db: Database.Database): void {
       media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video')),
       counter_epoch INTEGER NOT NULL DEFAULT 0,
       counted INTEGER NOT NULL DEFAULT 0 CHECK (counted IN (0, 1)),
-      outcome TEXT NOT NULL CHECK (outcome IN ('claimed', 'done', 'timeout', 'agent_failed', 'cancelled', 'system_failed')),
+      outcome TEXT NOT NULL CHECK (outcome IN ('claimed', 'done', 'timeout', 'agent_failed', 'cancelled', 'system_failed', 'excluded')),
       terminal_payload_sha256 TEXT,
       claimed_at TEXT NOT NULL,
       resolved_at TEXT,
-      PRIMARY KEY (message_id, claim_id)
+      PRIMARY KEY (message_id, claim_id, media_type)
     );
     CREATE INDEX IF NOT EXISTS idx_relay_gen_attempts_owner_rec
       ON relay_agent_generation_attempts(owner_id, recipient, counter_epoch);
   `);
+  migrateGenerationAttemptsTable(db);
   db.exec(`
     UPDATE relay_projects AS project
     SET name = 'Start-End Frames'
@@ -1416,6 +1417,83 @@ export function backfillConversationFiles(db: Database.Database): void {
     runBackfill();
   } else {
     db.transaction(runBackfill).immediate();
+  }
+}
+
+/**
+ * Rebuilds `relay_agent_generation_attempts` atomically when an older schema
+ * still uses `PRIMARY KEY (message_id, claim_id)` or lacks `'excluded'`,
+ * preserving all rows, counts, epochs, outcomes, hashes, and timestamps.
+ */
+function migrateGenerationAttemptsTable(db: Database.Database): void {
+  const columns = db
+    .prepare("PRAGMA table_info('relay_agent_generation_attempts')")
+    .all() as Array<{ name: string; pk: number }>;
+  const pkCols = columns
+    .filter((c) => Number(c.pk) > 0)
+    .sort((a, b) => Number(a.pk) - Number(b.pk))
+    .map((c) => c.name);
+  const meta = db
+    .prepare(
+      `SELECT sql FROM sqlite_master
+       WHERE type = 'table' AND name = 'relay_agent_generation_attempts'
+       LIMIT 1`,
+    )
+    .get() as { sql?: string } | undefined;
+  const hasExcludedOutcome = typeof meta?.sql === "string" && meta.sql.includes("'excluded'");
+  if (pkCols.join(",") === "message_id,claim_id,media_type" && hasExcludedOutcome) {
+    return;
+  }
+
+  const runMigration = () => {
+    const before = db
+      .prepare("SELECT COUNT(*) AS n FROM relay_agent_generation_attempts")
+      .get() as { n: number };
+
+    db.exec(`
+      DROP TABLE IF EXISTS relay_agent_generation_attempts_new;
+      CREATE TABLE relay_agent_generation_attempts_new (
+        message_id TEXT NOT NULL,
+        claim_id TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        media_type TEXT NOT NULL CHECK (media_type IN ('image', 'video')),
+        counter_epoch INTEGER NOT NULL DEFAULT 0,
+        counted INTEGER NOT NULL DEFAULT 0 CHECK (counted IN (0, 1)),
+        outcome TEXT NOT NULL CHECK (outcome IN ('claimed', 'done', 'timeout', 'agent_failed', 'cancelled', 'system_failed', 'excluded')),
+        terminal_payload_sha256 TEXT,
+        claimed_at TEXT NOT NULL,
+        resolved_at TEXT,
+        PRIMARY KEY (message_id, claim_id, media_type)
+      );
+      INSERT INTO relay_agent_generation_attempts_new
+        (message_id, claim_id, owner_id, recipient, media_type, counter_epoch,
+         counted, outcome, terminal_payload_sha256, claimed_at, resolved_at)
+      SELECT
+        message_id, claim_id, owner_id, recipient, media_type, counter_epoch,
+        counted, outcome, terminal_payload_sha256, claimed_at, resolved_at
+      FROM relay_agent_generation_attempts;
+    `);
+
+    const after = db
+      .prepare("SELECT COUNT(*) AS n FROM relay_agent_generation_attempts_new")
+      .get() as { n: number };
+    if (after.n !== before.n) {
+      throw new Error(`generation_attempts_migration_count_mismatch:${before.n}:${after.n}`);
+    }
+
+    db.exec(`
+      DROP TABLE relay_agent_generation_attempts;
+      ALTER TABLE relay_agent_generation_attempts_new RENAME TO relay_agent_generation_attempts;
+      CREATE INDEX IF NOT EXISTS idx_relay_gen_attempts_owner_rec
+        ON relay_agent_generation_attempts(owner_id, recipient, counter_epoch);
+    `);
+  };
+
+  if (db.inTransaction) {
+    runMigration();
+  } else {
+    db.transaction(runMigration).immediate();
   }
 }
 

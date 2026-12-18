@@ -40,6 +40,7 @@ All HTTP and WebSocket endpoints sit behind **one single host** (`<GATEWAY_HOST>
 
 - `GET  wss://<GATEWAY_HOST>/functions/v1/ws` — Bidirectional WebSocket gateway
 - `POST https://<GATEWAY_HOST>/functions/v1/claim_message` — Claim next message (`{}` or `{"wait_seconds": 0..25}`)
+- `POST https://<GATEWAY_HOST>/functions/v1/report_progress` — Report runner/claim progress (`media_types?: ("image" | "video")[]` when `stage === "processing"` actually starts media generation; see [relay-progress-v2.0.3.md](relay-progress-v2.0.3.md))
 - `POST https://<GATEWAY_HOST>/functions/v1/submit_result` — Submit `done` / `failed` task output
 - `POST https://<GATEWAY_HOST>/functions/v1/claim_patch` — Claim next Ed25519 patch (`{}` or `{"wait_seconds": 0..25}`)
 - `POST https://<GATEWAY_HOST>/functions/v1/submit_patch_result` — Submit `applied` / `failed` patch outcome

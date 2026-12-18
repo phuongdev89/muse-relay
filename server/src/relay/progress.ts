@@ -1,6 +1,10 @@
 import { db } from "../db.js";
 import type { ResolvedMuse } from "./queue.js";
 import { getRuntimeSetting } from "../runtimeSettings.js";
+import {
+  recordChatGenerationMediaStarts,
+  type GenerationMediaType,
+} from "./generationCounters.js";
 
 export const PROGRESS_STAGES = [
   "booting", "idle", "processing", "done", "stuck", "sleeping",
@@ -81,13 +85,32 @@ export function reportProgress(
     ((b.message_ids ?? []) as string[]).map(id => id.toLowerCase()),
   )];
 
+  let mediaTypes: GenerationMediaType[] = [];
+  if (b.media_types !== undefined && b.media_types !== null) {
+    if (stage !== "processing" || !Array.isArray(b.media_types) || b.media_types.length > 4) {
+      return invalid();
+    }
+    const seen = new Set<GenerationMediaType>();
+    for (const item of b.media_types) {
+      if (item !== "image" && item !== "video") return invalid();
+      seen.add(item);
+    }
+    mediaTypes = [...seen];
+  }
+
   return db.transaction(() => {
+    let claimRow: { status: string; action: string } | undefined;
     if (claimId) {
-      const match = db.prepare(`
-        SELECT 1 FROM relay_messages
+      claimRow = db.prepare(`
+        SELECT status, action FROM relay_messages
         WHERE id = ? AND claim_id = ? AND owner_id = ? AND LOWER(recipient) = ?
-      `).get(messageId, claimId, muse.ownerId, muse.recipient);
-      if (!match) return { status: 409, body: { error: "claim_mismatch" } };
+      `).get(messageId, claimId, muse.ownerId, muse.recipient) as
+        | { status: string; action: string }
+        | undefined;
+      if (!claimRow) return { status: 409, body: { error: "claim_mismatch" } };
+      if (mediaTypes.length > 0 && claimRow.status !== "processing") {
+        return { status: 409, body: { error: "claim_mismatch" } };
+      }
     }
     // A watcher may report several stalled messages, but only its own active
     // claims may receive a heartbeat. Validate the entire report before writing.
@@ -129,6 +152,23 @@ export function reportProgress(
     };
     if (messageId && claimId) stampAndRenew(messageId, claimId);
     for (const row of watched) stampAndRenew(row.id, row.claim_id);
+    if (
+      messageId &&
+      claimId &&
+      claimRow &&
+      claimRow.status === "processing" &&
+      mediaTypes.length > 0
+    ) {
+      recordChatGenerationMediaStarts(db, {
+        messageId,
+        claimId,
+        ownerId: muse.ownerId,
+        recipient: muse.recipient,
+        messageAction: claimRow.action,
+        mediaTypes,
+        nowIso: at,
+      });
+    }
     // Accept version 2.0.3 / seq 7 just like earlier valid version headers.
     db.prepare(`
       UPDATE relay_muses SET relay_version=COALESCE(?, relay_version),

@@ -175,6 +175,34 @@ function readUsageCommand(params: Record<string, unknown>): string | undefined {
   return readCommand(params, ["usage"]);
 }
 
+function readOptionalUuidField(params: Record<string, unknown>, fieldName: string): string | undefined {
+  const raw = params[fieldName];
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") {
+    throw new Error(`${fieldName} must be a string`);
+  }
+  const clean = raw.trim().toLowerCase();
+  if (!LOOSE_UUID_RE.test(clean)) {
+    throw new Error(`${fieldName} must be a valid UUID`);
+  }
+  return clean;
+}
+
+function readParentCorrelation(params: Record<string, unknown>): {
+  parent_message_id?: string;
+  parent_claim_id?: string;
+} {
+  const parentMessageId = readOptionalUuidField(params, "parent_message_id");
+  const parentClaimId = readOptionalUuidField(params, "parent_claim_id");
+  if (parentClaimId && !parentMessageId) {
+    throw new Error("parent_claim_id requires parent_message_id");
+  }
+  return {
+    ...(parentMessageId ? { parent_message_id: parentMessageId } : {}),
+    ...(parentClaimId ? { parent_claim_id: parentClaimId } : {}),
+  };
+}
+
 function readReferenceFilePaths(
   params: Record<string, unknown>,
   maxItems: number,
@@ -288,11 +316,14 @@ export function validateParams(
       "reference_file_paths",
       "command",
       "reply_to",
+      "parent_message_id",
+      "parent_claim_id",
     ]);
     const resourceType = readResourceType(params);
     const filePaths = readReferenceFilePaths(params, 4);
     const command = readUsageCommand(params);
     const replyTo = readReplyTo(params);
+    const parentCorrelation = readParentCorrelation(params);
     return {
       action,
       params: {
@@ -313,6 +344,7 @@ export function validateParams(
         ...(filePaths ? { reference_file_paths: filePaths } : {}),
         ...(command ? { command } : {}),
         ...(replyTo ? { reply_to: replyTo } : {}),
+        ...parentCorrelation,
       },
     };
   }
@@ -325,9 +357,12 @@ export function validateParams(
       "reference_file_paths",
       "thread_id",
       "reply_to",
+      "parent_message_id",
+      "parent_claim_id",
     ]);
     const filePaths = readReferenceFilePaths(params, 4);
     const replyTo = readReplyTo(params);
+    const parentCorrelation = readParentCorrelation(params);
     return {
       action,
       params: {
@@ -341,6 +376,7 @@ export function validateParams(
         count: readIntInRange(params, "count", 1, 1, 4),
         ...(filePaths ? { reference_file_paths: filePaths } : {}),
         ...(replyTo ? { reply_to: replyTo } : {}),
+        ...parentCorrelation,
       },
     };
   }
@@ -354,6 +390,8 @@ export function validateParams(
       "reference_file_paths",
       "thread_id",
       "reply_to",
+      "parent_message_id",
+      "parent_claim_id",
     ]);
     const rawVideoMode = params.video_mode;
     if (
@@ -366,6 +404,7 @@ export function validateParams(
     const videoMode = rawVideoMode ?? "ingredients";
     const filePaths = readReferenceFilePaths(params, videoMode === "frames" ? 2 : 5);
     const replyTo = readReplyTo(params);
+    const parentCorrelation = readParentCorrelation(params);
     return {
       action,
       params: {
@@ -376,6 +415,7 @@ export function validateParams(
         ...(rawVideoMode !== undefined ? { video_mode: rawVideoMode } : {}),
         ...(filePaths ? { reference_file_paths: filePaths } : {}),
         ...(replyTo ? { reply_to: replyTo } : {}),
+        ...parentCorrelation,
       },
     };
   }

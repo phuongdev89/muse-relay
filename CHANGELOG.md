@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - Ghi nhận lượt tạo ảnh/video qua cửa chat vào bộ đếm agent
+
+- Cho phép `relay_agent_generation_attempts` theo dõi riêng theo từng `(message_id, claim_id, media_type)` (`image` và/hoặc `video`), với migration cộng thêm và nguyên tử trong `server/src/db/schema.ts` bảo toàn đầy đủ lượt đếm, epoch, hash và lịch sử đã có.
+- Bổ sung trường optional canonical `media_types?: ("image" | "video")[]` trên `POST /functions/v1/report_progress` (`stage = "processing"`, khớp đúng claim đang chạy) để agent khai báo khi thực sự khởi chạy công cụ tạo ảnh/video qua luồng `action = "chat"` (1:1 chat, group chat, Gateway `/v1/chat/*`), hỗ trợ 1 lượt chat tạo cả `1 image + 1 video`, đồng thời tính cả `timeout`/`cancelled` sau claim và loại khi `agent_failed` hoặc sau `reset`.
+- Không suy đoán lượt tạo từ MIME file upload, preview `.webp` dựng cục bộ hay `params.resource_type` của tệp đính kèm/phân tích; bổ sung tương quan/provenance chống đếm đôi job con (`params.parent_message_id` + optional `params.parent_claim_id`, kiểm tra đúng cửa sổ thời gian/claim cha và chỉ tính job con thực sự có attempt generation, cùng kiểm tra file nguồn trên `relay_files` trong cửa sổ claim).
+- Cập nhật tài liệu hợp đồng trong repo (`docs/relay-progress-v2.0.3.md`, `docs/protocol-v2.0.0.md`, `docs/AGENT_RELAY_GUIDE.md`) và hoàn thiện phần client trên nhánh riêng của `muse-relay-helper` (`production-update --stage generating --media-types ...`, `report-progress --media-types ...`, `watcher-tick` đồng bộ `production.media_types`); chưa gửi bản vá live cho agent hay deploy.
+- Ghi chú triển khai: sao lưu SQLite (`data/relay.db`) trước khi khởi động bản server chứa migration nâng PK `(message_id, claim_id, media_type)` và phát hành bản cập nhật `muse-relay-helper` cho các agent live sau khi nghiệm thu.
+
 ## [Unreleased] - Bộ đếm lượt tạo ảnh/video theo agent Relay và instruction mở form bảo mật
 
 - Bổ sung bộ đếm bền vững `gen_image_count`, `gen_video_count`, `gen_counter_epoch` và `gen_counter_reset_at` trên `relay_muses` cùng bảng ledger `relay_agent_generation_attempts` (additive migration tự động trong `server/src/db/schema.ts`, không tác động schema `relay_messages`/`relay_results`, giữ nguyên thứ tự ưu tiên phân bổ lệnh và không mở rộng sang OpenAI provider).
