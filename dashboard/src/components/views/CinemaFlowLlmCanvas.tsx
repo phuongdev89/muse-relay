@@ -46,7 +46,12 @@ import {
   syncLegacyCharacterFields,
 } from "../studio/canvasCharacters";
 import { LlmImageGenerateAction } from "../studio/LlmImageGenerateAction";
-import { computeRootViewportTransform, useCandidateModalShortcuts } from "../studio/canvasViewport";
+import {
+  computeRootViewportTransform,
+  useCandidateModalShortcuts,
+  useCanvasTouchGestures,
+} from "../studio/canvasViewport";
+import { FlowGradientEdge } from "../studio/FlowGradientEdge";
 import {
   Fragment,
   useCallback,
@@ -4600,72 +4605,21 @@ export function CinemaFlowLlmCanvas(props: {
     };
   };
 
-  const handleTouchStartCanvas = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 1) return;
-    const t0 = e.touches[0]!;
-    const target = e.target as HTMLElement;
-    const dragHandle = target.closest("[data-drag-node]") as HTMLElement | null;
-    if (dragHandle && !deskRunning) {
-      const nodeKey = dragHandle.getAttribute("data-drag-node");
-      if (nodeKey) {
-        const cur = getNodePos(nodeKey);
-        activeDragNodeRef.current = {
-          nodeKey,
-          startClientX: t0.clientX,
-          startClientY: t0.clientY,
-          startNodeX: cur.x,
-          startNodeY: cur.y,
-        };
-      }
-      return;
-    }
-    if (
-      target.closest(".nodrag") ||
-      target.closest("button") ||
-      target.closest("a") ||
-      target.closest("textarea") ||
-      target.closest("input") ||
-      target.closest("select")
-    ) {
-      return;
-    }
-    isPanningRef.current = true;
-    panStartRef.current = {
-      clientX: t0.clientX,
-      clientY: t0.clientY,
-      startX: transform.x,
-      startY: transform.y,
-    };
-  };
-
-  const handleTouchMoveCanvas = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 1) return;
-    const t0 = e.touches[0]!;
-    if (activeDragNodeRef.current) {
-      const { nodeKey, startClientX, startClientY, startNodeX, startNodeY } =
-        activeDragNodeRef.current;
-      const dx = (t0.clientX - startClientX) / transform.zoom;
-      const dy = (t0.clientY - startClientY) / transform.zoom;
-      setNodePositions((prev) => ({
-        ...prev,
-        [nodeKey]: { x: startNodeX + dx, y: startNodeY + dy },
-      }));
-      return;
-    }
-    if (!isPanningRef.current) return;
-    const dx = t0.clientX - panStartRef.current.clientX;
-    const dy = t0.clientY - panStartRef.current.clientY;
-    setTransform((prev) => ({
-      ...prev,
-      x: panStartRef.current.startX + dx,
-      y: panStartRef.current.startY + dy,
-    }));
-  };
-
-  const handleTouchEndCanvas = () => {
-    activeDragNodeRef.current = null;
-    isPanningRef.current = false;
-  };
+  const {
+    handleTouchStartCanvas,
+    handleTouchMoveCanvas,
+    handleTouchEndCanvas,
+  } = useCanvasTouchGestures({
+    containerRef,
+    transform,
+    setTransform,
+    getNodePos,
+    setNodePositions,
+    activeDragNodeRef,
+    isPanningRef,
+    panStartRef,
+    canDragNodes: !deskRunning,
+  });
 
   const handleMouseMoveCanvas = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (connecting && containerRef.current) {
@@ -4842,19 +4796,21 @@ export function CinemaFlowLlmCanvas(props: {
     const dy = Math.max(30, Math.abs(y2 - y1) * 0.5);
     const d = `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
     return (
-      <g key={key}>
-        <path
-          d={d}
-          className={muted ? undefined : "cf-flow-edge"}
-          fill="none"
-          stroke={color}
-          strokeWidth={2.2}
-          strokeDasharray={muted ? "5 5" : undefined}
-          strokeOpacity={muted ? 0.55 : 0.85}
-          markerEnd={`url(#cf-arrow-${arrowId})`}
-        />
-        <circle cx={x1} cy={y1} r={3.5} fill={color} />
-      </g>
+      <FlowGradientEdge
+        key={key}
+        id={key}
+        d={d}
+        x1={x1}
+        y1={y1}
+        x2={x2}
+        y2={y2}
+        color={color}
+        strokeWidth={2.2}
+        strokeDasharray={muted ? "5 5" : undefined}
+        markerEnd={`url(#cf-arrow-${arrowId})`}
+        startDotRadius={3.5}
+        muted={muted}
+      />
     );
   };
 
@@ -4906,6 +4862,7 @@ export function CinemaFlowLlmCanvas(props: {
           edge,
           ...geom,
           p1,
+          p2,
           fromLabel: fromChar?.nameVi ?? fromId,
           toLabel,
         };
@@ -4944,7 +4901,7 @@ export function CinemaFlowLlmCanvas(props: {
       const source = isIngredients && frame?.type === "end" ? `start_${frame.index}` : from;
       const start = getPortWorldPos(source, "out");
       const end = getPortWorldPos(to, "in");
-      return [{ assetId, to, position, d: computeBezierWithMidpoint(start.x, start.y, end.x, end.y).d }];
+      return [{ assetId, to, position, start, end, d: computeBezierWithMidpoint(start.x, start.y, end.x, end.y).d }];
     });
   }, [getPortWorldPos, isIngredients, project.state, scenes]);
 
@@ -5003,6 +4960,7 @@ export function CinemaFlowLlmCanvas(props: {
             edge,
             d,
             p1,
+            p2,
             color,
             arrowId,
           };
@@ -5034,6 +4992,7 @@ export function CinemaFlowLlmCanvas(props: {
             midX: Math.round((p1.x + p2.x) / 2),
             midY: Math.round((p1.y + p2.y) / 2),
             p1,
+            p2,
             color: isTimeline ? "#38bdf8" : isRelease ? "#34d399" : "#a855f7",
             arrowId: isTimeline ? "sky" : isRelease ? "emerald" : "purple",
           };
@@ -5892,25 +5851,30 @@ export function CinemaFlowLlmCanvas(props: {
 
               return (
                 <g key="top-row-edges">
-                  <path
+                  <FlowGradientEdge
+                    id="top-img-cfg"
                     d={pathImg}
-                    className="cf-flow-edge"
-                    fill="none"
-                    stroke="var(--color-busy)"
+                    x1={cImgX}
+                    y1={cImgY}
+                    x2={rLeft}
+                    y2={rY1}
+                    color="var(--color-busy)"
                     strokeWidth={2.4}
                     markerEnd="url(#cf-arrow-busy)"
+                    startDotRadius={4}
                   />
-                  <circle cx={cImgX} cy={cImgY} r={4} fill="var(--color-busy)" />
-
-                  <path
+                  <FlowGradientEdge
+                    id="top-vid-cfg"
                     d={pathVid}
-                    className="cf-flow-edge"
-                    fill="none"
-                    stroke="#a855f7"
+                    x1={vCfgX}
+                    y1={vCfgY}
+                    x2={rRight}
+                    y2={rY1}
+                    color="#a855f7"
                     strokeWidth={2.4}
                     markerEnd="url(#cf-arrow-purple)"
+                    startDotRadius={4}
                   />
-                  <circle cx={vCfgX} cy={vCfgY} r={4} fill="#a855f7" />
                 </g>
               );
             })()}
@@ -5929,19 +5893,20 @@ export function CinemaFlowLlmCanvas(props: {
               );
             })}
 
-            {editableCharacterEdgeGeoms.map(({ edge, d, p1 }) => (
-              <g key={`char-edge-${edge.id}`}>
-                <path
-                  d={d}
-                  className="cf-flow-edge"
-                  fill="none"
-                  stroke="#ec4899"
-                  strokeWidth={2.4}
-                  strokeOpacity={0.9}
-                  markerEnd="url(#cf-arrow-pink)"
-                />
-                <circle cx={p1.x} cy={p1.y} r={3.5} fill="#ec4899" />
-              </g>
+            {editableCharacterEdgeGeoms.map(({ edge, d, p1, p2 }) => (
+              <FlowGradientEdge
+                key={`char-edge-${edge.id}`}
+                id={`char-edge-${edge.id}`}
+                d={d}
+                x1={p1.x}
+                y1={p1.y}
+                x2={p2.x}
+                y2={p2.y}
+                color="#ec4899"
+                strokeWidth={2.4}
+                markerEnd="url(#cf-arrow-pink)"
+                startDotRadius={3.5}
+              />
             ))}
 
             {scenes.map((scene, idx) => {
@@ -5988,52 +5953,57 @@ export function CinemaFlowLlmCanvas(props: {
               );
             })}
 
-            {deskReferenceEdgeGeoms.map(({ assetId, to, position, d }) => (
-              <path
+            {deskReferenceEdgeGeoms.map(({ assetId, to, position, start, end, d }) => (
+              <FlowGradientEdge
                 key={`desk-reference-${to}-${assetId}`}
+                id={`desk-ref-${to}-${assetId}`}
                 d={d}
-                className="cf-flow-edge"
-                fill="none"
-                stroke="#a855f7"
+                x1={start.x}
+                y1={start.y}
+                x2={end.x}
+                y2={end.y}
+                color="#a855f7"
                 strokeWidth={2.4}
                 strokeDasharray="5 4"
                 markerEnd="url(#cf-arrow-purple)"
-              >
-                <title>{`Video reference ${position}`}</title>
-              </path>
+                title={`Video reference ${position}`}
+              />
             ))}
-            {editableImageEdgeGeoms.map(({ edge, d, p1, color, arrowId }) => (
-              <g key={`img-edge-${edge.id}`}>
-                <path
-                  d={d}
-                  className="cf-flow-edge"
-                  fill="none"
-                  stroke={color}
-                  strokeWidth={2.6}
-                  strokeOpacity={0.9}
-                  markerEnd={`url(#cf-arrow-${arrowId})`}
-                />
-                <circle cx={p1.x} cy={p1.y} r={3.5} fill={color} />
-              </g>
+            {editableImageEdgeGeoms.map(({ edge, d, p1, p2, color, arrowId }) => (
+              <FlowGradientEdge
+                key={`img-edge-${edge.id}`}
+                id={`img-edge-${edge.id}`}
+                d={d}
+                x1={p1.x}
+                y1={p1.y}
+                x2={p2.x}
+                y2={p2.y}
+                color={color}
+                strokeWidth={2.6}
+                markerEnd={`url(#cf-arrow-${arrowId})`}
+                startDotRadius={3.5}
+              />
             ))}
 
-            {editableVideoEdgeGeoms.map(({ edge, d, p1, color, arrowId }) => (
-              <g key={`vid-edge-${edge.id}`}>
-                <path
-                  d={d}
-                  className="cf-flow-edge"
-                  fill="none"
-                  stroke={color}
-                  strokeWidth={2.6}
-                  strokeOpacity={0.9}
-                  markerEnd={`url(#cf-arrow-${arrowId})`}
-                />
-                <circle cx={p1.x} cy={p1.y} r={3.5} fill={color} />
-              </g>
+            {editableVideoEdgeGeoms.map(({ edge, d, p1, p2, color, arrowId }) => (
+              <FlowGradientEdge
+                key={`vid-edge-${edge.id}`}
+                id={`vid-edge-${edge.id}`}
+                d={d}
+                x1={p1.x}
+                y1={p1.y}
+                x2={p2.x}
+                y2={p2.y}
+                color={color}
+                strokeWidth={2.6}
+                markerEnd={`url(#cf-arrow-${arrowId})`}
+                startDotRadius={3.5}
+              />
             ))}
 
             {connecting && (
-              <path
+              <FlowGradientEdge
+                id="live-connecting"
                 d={
                   computeBezierWithMidpoint(
                     connecting.startX,
@@ -6043,9 +6013,11 @@ export function CinemaFlowLlmCanvas(props: {
                     connecting.outSide === "bottom",
                   ).d
                 }
-                className="cf-flow-edge"
-                fill="none"
-                stroke={
+                x1={connecting.startX}
+                y1={connecting.startY}
+                x2={connecting.curX}
+                y2={connecting.curY}
+                color={
                   connecting.outSide === "bottom"
                     ? "#38bdf8"
                     : connecting.kind === "character"

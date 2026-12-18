@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Hỗ trợ cảm ứng 1/2 ngón và đường nối gradient tĩnh trên Canvas
+
+- **Cảm ứng di chuyển & thu phóng Canvas (`dashboard/src/components/studio/canvasViewport.ts`, `CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Bổ sung hook dùng chung `useCanvasTouchGestures` (cùng `computePinchTransform`, `getTouchDistance`, `getTouchMidpoint`) hỗ trợ vuốt 1 ngón để pan canvas hoặc kéo node (`[data-drag-node]`) và thao tác 2 ngón để pan + pinch-zoom quanh tâm ngón tay trên điện thoại/máy tính bảng cho cả `CinemaFlowCanvas` và `CinemaFlowLlmCanvas`.
+- **Đường nối gradient tĩnh không animation (`dashboard/src/components/studio/FlowGradientEdge.tsx`, `CinemaFlowCanvas.css`):** Gỡ bỏ `cf-flow-edge` / `@keyframes cfFlowDash` (chạy 60fps+ gây giật máy yếu) và thay toàn bộ đường nối SVG trên cả 2 canvas bằng `FlowGradientEdge` dùng `<linearGradient gradientUnits="userSpaceOnUse">` chuyển từ nhạt ở điểm nguồn sang đậm ở điểm đích, giữ nguyên chấm tròn nguồn và mũi tên đích.
+- **DB & Migration:** Không áp dụng (chỉ thay đổi giao diện frontend `dashboard/`, không tác động DB).
+
 ## [Unreleased] - Gộp tin giao việc trùng nội dung trong project
 
 - **Khóa nhóm & bảng ánh xạ (`server/src/db/schema.ts`, `server/src/cinemaManager.ts`):** Bổ sung bảng cộng thêm `relay_project_dispatch_logs` và hàm `buildProjectDispatchKey` / `logGroupedProjectDispatch` gom các tin `Giao việc <target> → @Agent1, @Agent2, ...` cùng nội dung và ngữ cảnh (`scope`, `projectId`, `conversationId`, `batchToken`, `role`, `actorRef`, `kind`, `imageModel`, `targetLabel`, `prompt`, `aspectRatio`, `durationSeconds`, `videoMode`, `refs`) trong cùng đợt thành **1 tin duy nhất** trên chat dự án, khử trùng tag theo `recipient` nhưng vẫn giữ nguyên toàn bộ `relay_messages`, `claim`, `candidate`, bộ đếm và chính sách phân bổ/cap riêng cho từng agent.
