@@ -2269,7 +2269,9 @@ export function CinemaFlowLlmCanvas(props: {
   const previewObjective = activePreview
     ? canvasPreviewObjective(activePreview, scenes, assets, characters)
     : null;
-  const imageGallery = activePreview?.type === "image" ? previewImageGallery(previewImages, activePreview) : null;
+  const imageGallery = activePreview?.type === "image"
+    ? previewImageGallery(previewImages, activePreview, { wrap: !isIngredients })
+    : null;
   const videoGallery = activePreview?.type === "video" ? previewVideoGallery(previewVideos, activePreview) : null;
   const activeGallery = imageGallery ?? videoGallery;
   const unapprovedImageNodeKey = getUnapprovedImageNodeKey(activePreview, scenes, assets);
@@ -5222,7 +5224,7 @@ export function CinemaFlowLlmCanvas(props: {
     } else {
       const frameKey = target.frameType === "end" ? "endFrame" : "startFrame";
       const f = snapshot.scenes[target.sceneIndex]?.[frameKey];
-      isApproved = Boolean(f?.selected?.file_path);
+      isApproved = !(isIngredients && target.frameType === "start") && Boolean(f?.selected?.file_path);
       candidates = f?.candidates;
     }
     if (isApproved) return;
@@ -5284,7 +5286,7 @@ export function CinemaFlowLlmCanvas(props: {
         return;
       }
       applyServerProjectSnapshot(saved);
-      const savedState = hydrateState(saved.state);
+      const savedState = hydrateState(saved.state, isIngredients);
       const remaining =
         target.kind === "asset"
           ? savedState.assets?.[target.assetIndex]?.candidates
@@ -5351,7 +5353,8 @@ export function CinemaFlowLlmCanvas(props: {
         ? assets[candidateModal.assetIndex]?.selected?.file_path
         : candidateModal.kind === "video"
           ? scenes[candidateModal.sceneIndex]?.video.file_path
-          : scenes[candidateModal.sceneIndex]?.[
+          : !(isIngredients && candidateModal.frameType === "start") &&
+            scenes[candidateModal.sceneIndex]?.[
               candidateModal.frameType === "end" ? "endFrame" : "startFrame"
             ].selected?.file_path),
   );
@@ -7591,6 +7594,7 @@ export function CinemaFlowLlmCanvas(props: {
           activePreview={activePreview}
           activeGallery={activeGallery}
           isImageGallery={Boolean(imageGallery)}
+          isIngredients={isIngredients}
           fallbackAspectRatio={activePreview.type === "video" ? videoAspectRatio : aspectRatio}
           previousFramePreview={previousFramePreview}
           previousNodeOpen={previousNodeOpen}

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {canvasPreviewImages,canvasPreviewVideos,candidateIndexAfterDeletion,previewImageGallery,previewVideoGallery,canvasFrameCandidatePreviews,canvasVideoCandidatePreviews,canvasAssetCandidatePreviews,canvasPreviewObjective,getPreviousFrameNodePreview,detectMediaOrientation,parseAspectRatioDimensions,computePreviewStageFrame,computeNodeCandidateProgress,filterDeletedMediaRefs} from '../dashboard/src/components/studio/canvasPreview.js';
+import {canvasPreviewImages,canvasPreviewVideos,candidateIndexAfterDeletion,getPreviewNeighborLabel,previewImageGallery,previewVideoGallery,canvasFrameCandidatePreviews,canvasVideoCandidatePreviews,canvasAssetCandidatePreviews,canvasPreviewObjective,getPreviousFrameNodePreview,detectMediaOrientation,parseAspectRatioDimensions,computePreviewStageFrame,computeNodeCandidateProgress,filterDeletedMediaRefs} from '../dashboard/src/components/studio/canvasPreview.js';
 const image=(file_path:string)=>({id:file_path,file_path});
 const remaining=[image('before'),image('after'),image('last')] as any[];
 assert.equal(candidateIndexAfterDeletion(remaining,1),1,'deleting the middle opens the following image');
@@ -216,6 +216,33 @@ try{
  for(const seconds of [4,5,10])assert.equal(validateParams('video',{prompt:'Test',duration_seconds:seconds}).params.duration_seconds,seconds);
  for(const seconds of [3,11,4.5])assert.throws(()=>validateParams('video',{prompt:'Test',duration_seconds:seconds}));
  assert.equal(validateParams('chat',{prompt:'Test',duration_seconds:4}).params.duration_seconds,4);
+
+ // Ingredients non-wrapping gallery & neighbor labels
+ const ingScenes:any[]=[
+  {plan:{id:'S01'},startFrame:{selected:null,selectedImages:[],candidates:[image('s1_a'),image('s1_b')]},endFrame:{selected:null,candidates:[]},video:{file_path:null,candidates:[]}},
+  {plan:{id:'S02'},startFrame:{selected:null,selectedImages:[],candidates:[image('s2_a')]},endFrame:{selected:null,candidates:[]},video:{file_path:null,candidates:[]}},
+ ];
+ const ingItems=canvasPreviewImages([],ingScenes,[],{isIngredients:true});
+ assert.equal(ingItems.length,3);
+ const ingFirst=previewImageGallery(ingItems,ingItems[0]!,{wrap:false});
+ assert.equal(ingFirst.previous,undefined,'Ingredients first image has no previous (no wrap)');
+ assert.equal(ingFirst.next?.file_path,'s1_b');
+ assert.equal(getPreviewNeighborLabel(ingFirst.next!,ingItems[0]!),ingItems[1]!.title,'same node shows image name');
+ const ingMid=previewImageGallery(ingItems,ingItems[1]!,{wrap:false});
+ assert.equal(ingMid.previous?.file_path,'s1_a');
+ assert.equal(ingMid.next?.file_path,'s2_a');
+ assert.equal(getPreviewNeighborLabel(ingMid.next!,ingItems[1]!),'S02_IMAGES','different node shows full node name');
+ const ingLast=previewImageGallery(ingItems,ingItems[2]!,{wrap:false});
+ assert.equal(ingLast.next,undefined,'Ingredients last image has no next (no wrap)');
+ const ingSingle=previewImageGallery([ingItems[0]!],ingItems[0]!,{wrap:false});
+ assert.equal(ingSingle.previous,undefined);
+ assert.equal(ingSingle.next,undefined);
+
+ // 6000-char Vietnamese prompt validation
+ const viUnit='á';
+ assert.equal(validateParams('chat',{prompt:viUnit.repeat(5999)}).params.prompt.length,5999);
+ assert.equal(validateParams('chat',{prompt:viUnit.repeat(6000)}).params.prompt.length,6000);
+ assert.throws(()=>validateParams('chat',{prompt:viUnit.repeat(6001)}));
  const {db}=await import('../server/src/db.js');db.close();
  console.log('PASS: incomplete shots, gallery wrap, candidate indices, video exclusion, and 4–10 second relay validation');
 }finally{await rm(dir,{recursive:true,force:true});}

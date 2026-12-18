@@ -264,7 +264,7 @@ export function mountDeskResources(router: Router): void {
     const rawTargetKey = req.get("X-Target-Key")?.trim() || undefined;
     const assetName = decodeOptionalHeader(req, "X-Asset-Name", 120, "invalid_asset_name");
     const rawAssetNodeKind = req.get("X-Asset-Node-Kind")?.trim().toLowerCase() || undefined;
-    const assetPrompt = decodeOptionalHeader(req, "X-Asset-Prompt", 4000, "invalid_prompt");
+    const assetPrompt = decodeOptionalHeader(req, "X-Asset-Prompt", 6000, "invalid_prompt");
     const VALID_ASSET_NODE_KINDS = new Set(["product", "prop", "setting", "other"]);
     if (rawAssetNodeKind !== undefined && !VALID_ASSET_NODE_KINDS.has(rawAssetNodeKind)) {
       throw new DeskError(400, "invalid_asset_kind");
@@ -413,7 +413,7 @@ export function mountDeskResources(router: Router): void {
       groupFor(ctx, groupId);
       const body = jsonRecord(req.body);
       const text = typeof body.text === "string" ? body.text.trim() : "";
-      if (!text || text.length > 4000 || /gw:\/\//i.test(text)) throw new DeskError(400, "invalid_group_message");
+      if (!text || text.length > 6000 || /gw:\/\//i.test(text)) throw new DeskError(400, "invalid_group_message");
       const refs = body.reference_asset_ids ?? [];
       if (!Array.isArray(refs) || refs.length > 4) throw new DeskError(400, "invalid_asset_references");
       const paths = refs.map((id: unknown) => {

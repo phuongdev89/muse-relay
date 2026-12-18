@@ -136,7 +136,9 @@ function buildPreviewGallery(
   items: CanvasPreviewMedia[],
   current: CanvasPreviewMedia,
   mediaType: "image" | "video",
+  opts?: { wrap?: boolean },
 ) {
+  const wrap = opts?.wrap ?? true;
   const matches = (item: CanvasPreviewMedia) => item.file_path === current.file_path &&
     (current.nodeKey === undefined || item.nodeKey === current.nodeKey);
   let index = items.findIndex(item => matches(item) && item.title === current.title);
@@ -158,15 +160,39 @@ function buildPreviewGallery(
     groups.set(key, node);
   });
   const nodes = [...groups.values()];
+  const previous = wrap
+    ? (gallery.length > 1 ? gallery[(index + gallery.length - 1) % gallery.length] : undefined)
+    : (index > 0 ? gallery[index - 1] : undefined);
+  const next = wrap
+    ? (gallery.length > 1 ? gallery[(index + 1) % gallery.length] : undefined)
+    : (index >= 0 && index < gallery.length - 1 ? gallery[index + 1] : undefined);
   return {
     items: gallery, index, nodes, activeKey, imageIndex, imageCount: activeKey ? groups.get(activeKey)?.count : 0,
-    previous: gallery.length > 1 ? gallery[(index + gallery.length - 1) % gallery.length] : undefined,
-    next: gallery.length > 1 ? gallery[(index + 1) % gallery.length] : undefined,
+    previous,
+    next,
   };
 }
 
-export function previewImageGallery(items: CanvasPreviewMedia[], current: CanvasPreviewMedia) {
-  return buildPreviewGallery(items, current, "image");
+export function previewImageGallery(
+  items: CanvasPreviewMedia[],
+  current: CanvasPreviewMedia,
+  opts?: { wrap?: boolean },
+) {
+  return buildPreviewGallery(items, current, "image", opts);
+}
+
+/**
+ * Returns the full display label for an adjacent Ingredients preview item:
+ * image title when sharing the same node, or full node name when from another node.
+ */
+export function getPreviewNeighborLabel(
+  neighbor: CanvasPreviewMedia,
+  current: CanvasPreviewMedia,
+): string {
+  const isSameNode = Boolean(
+    neighbor.nodeKey && current.nodeKey && neighbor.nodeKey === current.nodeKey,
+  );
+  return isSameNode ? neighbor.title : (neighbor.nodeLabel ?? neighbor.title);
 }
 
 export function previewVideoGallery(items: CanvasPreviewMedia[], current: CanvasPreviewMedia) {

@@ -433,7 +433,7 @@ function KocEditorModal({
         <textarea
           id="koc-persona-input"
           rows={4}
-          maxLength={4000}
+          maxLength={6000}
           value={persona}
           placeholder={t("kocs.personaPlaceholder")}
           onChange={(e) => setPersona(e.target.value)}

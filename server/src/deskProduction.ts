@@ -337,7 +337,7 @@ export const completeDeskOwnerMessage = db.transaction((input: {
   const message = checkClaimedMessage(session, input.messageId);
   if (message.completed_ms !== null) return;
   if (input.text !== undefined) {
-    if (typeof input.text !== "string" || !input.text.trim() || input.text.length > 4000) {
+    if (typeof input.text !== "string" || !input.text.trim() || input.text.length > 6000) {
       throw new DeskProductionError(400, "invalid_group_message");
     }
     input.reply(message.group_id, session.agent_name, input.text.trim());

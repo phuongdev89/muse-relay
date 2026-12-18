@@ -1950,7 +1950,7 @@ export function submitRelayMessageSync(
         if (!rawParamsObj || rawParamsObj["prompt"] === undefined) {
           paramsInput = {
             ...(rawParamsObj ?? {}),
-            prompt: structuredValidation.combinedContent.slice(0, 4000),
+            prompt: structuredValidation.combinedContent.slice(0, 6000),
           };
         }
       }
@@ -2292,7 +2292,7 @@ export function submitRelayMessageSync(
         singleReplyTo,
       );
       validated.params["prompt"] =
-        quoted.length > 4000 ? `${quoted.slice(0, 3999)}…` : quoted;
+        quoted.length > 6000 ? `${quoted.slice(0, 5999)}…` : quoted;
     }
 
     const id = randomUUID();

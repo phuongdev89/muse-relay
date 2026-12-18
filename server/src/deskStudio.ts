@@ -28,6 +28,7 @@ import {
   generateDeskCharacterReference,
   getDeskStudioJob,
   getStudioProject,
+  listDeskStudioProjects,
   readDeskProjectConfig,
   listDeskStudioJobs,
   parseStudioOrchestrator,
@@ -66,6 +67,14 @@ function handleStudioRoute(handler: (req: Request, res: Response) => void | Prom
 }
 
 export function mountDeskStudio(router: Router): void {
+  router.get("/projects", handleStudioRoute((req, res) => {
+    const { ownerId } = deskPrincipal(req);
+    const rawToolId = typeof req.query.tool_id === "string" ? req.query.tool_id.trim() : undefined;
+    const projects = listDeskStudioProjects(ownerId, rawToolId || undefined);
+    deskAudit(req, "project.list", rawToolId || ownerId);
+    res.json({ projects });
+  }));
+
   router.post("/projects", handleStudioRoute((req, res) => {
     const { ownerId } = deskPrincipal(req);
     let createdProject: ToolProjectRecord | undefined;

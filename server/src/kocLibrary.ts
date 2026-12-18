@@ -14,7 +14,7 @@ const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const MAX_KOC_NAME_CHARS = 80;
-const MAX_KOC_PERSONA_CHARS = 4000;
+const MAX_KOC_PERSONA_CHARS = 6000;
 const MAX_KOC_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_KOC_IMAGE_PIXELS = 40_000_000;
 const MAX_MATERIALIZE_IMAGES = 4;
