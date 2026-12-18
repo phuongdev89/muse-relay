@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Sửa lỗi chat với LLM điều khiển trong project sản xuất
+
+- **Đồng bộ `mode` hội thoại khi đổi controller (`server/src/tools.ts`, `server/src/db/schema.ts`):** Khi cập nhật controller của project sang OpenAI LLM (`updateProjectTx`), đồng bộ lại `relay_conversations.mode` sang `"mixed"` (hoặc `"openai"` / `"muse_group"` tùy danh sách `participants` sau cập nhật) thay vì chỉ cập nhật `participants` mà để kẹt `mode = 'muse_group'`. Bổ sung backfill idempotent `backfillMixedConversationModes` trong `initSchema` để tự sửa các phòng `muse_group` cũ đã có participant `kind = 'openai'`.
+- **Roster `@mention`, chip & định tuyến gửi tin (`dashboard/src/lib/conversationRouting.ts`, `dashboard/src/components/views/ConversationRoom.tsx`):** Đưa non-image OpenAI LLM controller vào `composerMentionNames` (hiển thị chip & gợi ý `@Tên`) trong phòng `mixed`/`muse_group`, tắt `requireMention` bắt buộc tag Muse khi phòng có OpenAI LLM controller hoặc đang ở chế độ Desk, và định tuyến tin nhắn không tag Muse (hoặc chỉ tag `@<LLM>`) trực tiếp tới `dispatchOpenAI` mà không rơi vào nhánh `muse_group` hay gọi `@all`.
+- **Kiểm thử & Backup DB:** Backup `data/relay.db` tại `data/backups/relay-pre-llm-chat-fix-20261218-231200.db` (`PRAGMA integrity_check = ok`). Bổ sung bộ test hồi quy `server/tests/project-llm-controller-chat.test.mts`.
+
 ## [Unreleased] - Hỗ trợ cảm ứng 1/2 ngón và đường nối gradient tĩnh trên Canvas
 
 - **Cảm ứng di chuyển & thu phóng Canvas (`dashboard/src/components/studio/canvasViewport.ts`, `CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Bổ sung hook dùng chung `useCanvasTouchGestures` (cùng `computePinchTransform`, `getTouchDistance`, `getTouchMidpoint`) hỗ trợ vuốt 1 ngón để pan canvas hoặc kéo node (`[data-drag-node]`) và thao tác 2 ngón để pan + pinch-zoom quanh tâm ngón tay trên điện thoại/máy tính bảng cho cả `CinemaFlowCanvas` và `CinemaFlowLlmCanvas`.

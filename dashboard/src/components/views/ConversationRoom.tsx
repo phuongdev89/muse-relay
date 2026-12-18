@@ -68,6 +68,12 @@ import {
   GROUP_TURN_LIMIT,
 } from "../../lib/groupRules";
 import { parseMentionSpans, splitAgentBadgeSegments } from "../../lib/mentions";
+import {
+  buildComposerMentionNames,
+  resolveConvSendRoute,
+  selectOpenAITargets,
+  shouldRequireMention,
+} from "../../lib/conversationRouting";
 import type {
   Conversation,
   ConversationMode,
@@ -380,9 +386,15 @@ export function ConversationRoom(props: {
   const showMentions =
     museParticipants.length > 0 &&
     (conversation.mode === "muse_group" || conversation.mode === "mixed");
-  const composerMentionNames = showMentions
-    ? museParticipants.map((p) => p.name)
-    : undefined;
+  const composerMentionNames = useMemo(
+    () =>
+      buildComposerMentionNames({
+        mode: conversation.mode,
+        museParticipants,
+        openaiParticipants,
+      }),
+    [conversation.mode, museParticipants, openaiParticipants],
+  );
   const bubbleMentionNames = useMemo(() => {
     const seen = new Set<string>();
     const names: string[] = [];
@@ -1752,12 +1764,13 @@ export function ConversationRoom(props: {
     activeReplyTo?: ReplyToMeta,
     ownerMessageId?: string,
   ) {
-    const targets = openaiParticipants.map((p) => ({
+    const allTargets = openaiParticipants.map((p) => ({
       reqId: newUuid(),
       ref: p.ref,
       name: oaiByRef.get(p.ref)?.name ?? p.name,
       agent: oaiByRef.get(p.ref) ?? null,
     }));
+    const targets = selectOpenAITargets(allTargets, rawPrompt, parseMentionSpans);
 
     const nowIso = new Date().toISOString();
     setInflightOai((cur) => [
@@ -2239,8 +2252,15 @@ export function ConversationRoom(props: {
         );
     const hasMuseTag = taggedMuses.length > 0;
 
+    const route = resolveConvSendRoute({
+      mode: conversation.mode,
+      deskGroup,
+      hasMuseTag,
+      openaiParticipantCount: openaiParticipants.length,
+    });
+
     // 1. Pure single Muse mode (supports Chat, Image, Video + thread_id = conversation.id)
-    if (conversation.mode === "muse_single" && !deskGroup) {
+    if (route === "muse_single") {
       if (!singleMuseRef) {
         markOptimisticFailed(tempId, convId, t("convRoom.noMuseErr"));
         return;
@@ -2298,7 +2318,7 @@ export function ConversationRoom(props: {
     }
 
     // Desk group messages go directly to the project group, including untagged text.
-    if (deskGroup || conversation.mode === "muse_group") {
+    if (route === "group") {
       if (!conversation.group_id) {
         markOptimisticFailed(tempId, convId, t("convRoom.noGroupErr"));
         return;
@@ -2353,7 +2373,7 @@ export function ConversationRoom(props: {
     }
 
     // 3. Mixed mode when Muse(s) are explicitly @tagged: send ONLY to tagged Muse(s)
-    if (conversation.mode === "mixed" && hasMuseTag) {
+    if (route === "mixed_muse") {
       if (conversation.group_id) {
         let byRecipient: Record<string, string[]> | undefined;
         if (files.length > 0) {
@@ -2473,7 +2493,11 @@ export function ConversationRoom(props: {
     forceScrollRef.current = true;
 
     // Record-only group post so Muses see the owner message & attachments in group.history
-    if (conversation.mode === "mixed" && conversation.group_id) {
+    if (
+      (conversation.mode === "mixed" ||
+        (conversation.mode === "muse_group" && openaiParticipants.length > 0)) &&
+      conversation.group_id
+    ) {
       if (activeGroupMuseCount === 0) {
         toast(t("convRoom.skipDeletedGroup"));
       } else {
@@ -3255,7 +3279,11 @@ export function ConversationRoom(props: {
         // (v8 mention rules) — block it in the composer with an inline error
         // and keep the text. Mixed rooms without a @tag still dispatch to the
         // OpenAI side (owner bubble appears), so they keep sending.
-        requireMention={conversation.mode === "muse_group"}
+        requireMention={shouldRequireMention({
+          mode: conversation.mode,
+          deskGroup,
+          openaiParticipantCount: openaiParticipants.length,
+        })}
         replyTo={replyTo}
         onCancelReply={() => {
           setReplyTo(null);

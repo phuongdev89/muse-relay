@@ -3447,7 +3447,20 @@ function didStoryboardContentChange(
   );
 }
 
-const updateProjectTx = db.transaction(
+function resolveConversationModeFromParticipants(
+  participants: Array<{ kind?: string }>,
+  currentMode: string,
+  hasGroup: boolean,
+): string {
+  const hasOpenai = participants.some((p) => p.kind === "openai");
+  const museCount = participants.filter((p) => p.kind === "muse").length;
+  if (hasOpenai && museCount > 0) return "mixed";
+  if (museCount > 0) return hasGroup || museCount > 1 ? "muse_group" : "muse_single";
+  if (hasOpenai) return "openai";
+  return currentMode;
+}
+
+export const updateProjectTx = db.transaction(
   (opts: {
     projectId: string;
     ownerId: string;
@@ -3556,8 +3569,10 @@ const updateProjectTx = db.transaction(
       const refreshedManager = cinemaManagerInfo(opts.projectId);
       if (controllerChanged && refreshedManager?.conversation_id) {
         const convRow = db
-          .prepare("SELECT participants FROM relay_conversations WHERE id = ? AND owner_id = ?")
-          .get(refreshedManager.conversation_id, opts.ownerId) as { participants: string } | undefined;
+          .prepare("SELECT mode, group_id, participants FROM relay_conversations WHERE id = ? AND owner_id = ?")
+          .get(refreshedManager.conversation_id, opts.ownerId) as
+          | { mode: string; group_id: string | null; participants: string }
+          | undefined;
         if (convRow) {
           let participants: Array<{ kind: string; ref: string; name: string }> = [];
           try {
@@ -3616,7 +3631,13 @@ const updateProjectTx = db.transaction(
               participants.unshift({ kind: "muse", ref: museRow.recipient, name: museRow.name });
             }
           }
-          db.prepare("UPDATE relay_conversations SET participants = ? WHERE id = ? AND owner_id = ?").run(
+          const nextConvMode = resolveConversationModeFromParticipants(
+            participants,
+            convRow.mode,
+            Boolean(convRow.group_id),
+          );
+          db.prepare("UPDATE relay_conversations SET mode = ?, participants = ? WHERE id = ? AND owner_id = ?").run(
+            nextConvMode,
             JSON.stringify(participants),
             refreshedManager.conversation_id,
             opts.ownerId,
