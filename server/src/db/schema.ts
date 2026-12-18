@@ -823,6 +823,7 @@ export function initSchema(db: Database.Database): void {
       );
   `);
   backfillConversationFiles(db);
+  backfillMixedConversationModes(db);
   backfillDeskVideoRetries(db);
 }
 
@@ -1553,6 +1554,31 @@ function migrateGenerationAttemptsTable(db: Database.Database): void {
     runMigration();
   } else {
     db.transaction(runMigration).immediate();
+  }
+}
+
+function backfillMixedConversationModes(db: Database.Database): void {
+  const rows = db
+    .prepare(
+      `SELECT id, mode, participants
+       FROM relay_conversations
+       WHERE mode = 'muse_group' AND participants LIKE '%"openai"%'`,
+    )
+    .all() as Array<{ id: string; mode: string; participants: string }>;
+  if (rows.length === 0) return;
+
+  const updateStmt = db.prepare("UPDATE relay_conversations SET mode = ? WHERE id = ?");
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.participants) as Array<{ kind?: string }>;
+      if (!Array.isArray(parsed)) continue;
+      const hasOpenai = parsed.some((p) => p?.kind === "openai");
+      if (!hasOpenai) continue;
+      const hasMuse = parsed.some((p) => p?.kind === "muse");
+      updateStmt.run(hasMuse ? "mixed" : "openai", row.id);
+    } catch {
+      // Ignore malformed participants JSON.
+    }
   }
 }
 
