@@ -26,6 +26,8 @@ import {
   MAX_VIDEO_REF_PATHS,
   isAssetNodeKey,
   parseAssetNodeKey,
+  isRenderableImageEdge,
+  isRenderableVideoEdge,
   remapAssetKeysAfterDelete,
   resolveAssetImagePath,
   sanitizeAssetList,
@@ -6345,17 +6347,13 @@ export function CinemaFlowCanvas(props: {
   const editableImageEdgeGeoms = useMemo(
     () =>
       imageEdges
-        .filter((edge) => {
-          const fromAsset = parseAssetNodeKey(edge.from);
-          const f = parseFrameNodeKey(edge.from);
-          const tNode = parseFrameNodeKey(edge.to);
-          if (!tNode || !scenes[tNode.index]) return false;
-          if (isIngredients && tNode.type !== "start") return false;
-          return Boolean(
-            (fromAsset !== null && assets[fromAsset]) ||
-              (f && (!isIngredients || f.type === "start") && scenes[f.index]),
-          );
-        })
+        .filter((edge) =>
+          isRenderableImageEdge(edge, {
+            assetCount: assets.length,
+            sceneCount: scenes.length,
+            isIngredients,
+          }),
+        )
         .map((edge) => {
           const fromAsset = parseAssetNodeKey(edge.from);
           const f = parseFrameNodeKey(edge.from);
@@ -6408,18 +6406,14 @@ export function CinemaFlowCanvas(props: {
   const editableVideoEdgeGeoms = useMemo(
     () =>
       videoEdges
-        .filter((edge) => {
-          const fromAsset = parseAssetNodeKey(edge.from);
-          const f = parseVideoNodeKey(edge.from);
-          const validFrom = Boolean(
-            (fromAsset !== null && assets[fromAsset]) || (f && scenes[f.index]),
-          );
-          if (!validFrom) return false;
-          if (isReleaseNodeKey(edge.to)) return Boolean(releaseNode);
-          if (isTimelineNodeKey(edge.to)) return Boolean(timelinePreviewNode);
-          const tNode = parseVideoNodeKey(edge.to);
-          return Boolean(tNode && scenes[tNode.index]);
-        })
+        .filter((edge) =>
+          isRenderableVideoEdge(edge, {
+            assetCount: assets.length,
+            sceneCount: scenes.length,
+            hasReleaseNode: Boolean(releaseNode),
+            hasTimelineNode: Boolean(timelinePreviewNode),
+          }),
+        )
         .map((edge) => {
           const fromAsset = parseAssetNodeKey(edge.from);
           const isTimeline = isTimelineNodeKey(edge.to);

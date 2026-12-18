@@ -242,3 +242,61 @@ export function mergeServerAddedAssets(params: {
     savedAssetsChanged,
   };
 }
+
+const FRAME_EDGE_KEY_RE = /^(\d+):(startFrame|endFrame)$/;
+const VIDEO_EDGE_KEY_RE = /^video_(\d+)$/;
+
+/** Returns true if an image edge (frame->frame or asset->frame) targets valid nodes. */
+export function isRenderableImageEdge(
+  edge: Pick<CinemaFlowEdge, "from" | "to">,
+  opts: {
+    assetCount: number;
+    sceneCount: number;
+    isIngredients?: boolean;
+  },
+): boolean {
+  const toMatch = FRAME_EDGE_KEY_RE.exec(edge.to);
+  if (!toMatch) return false;
+  const toIdx = Number.parseInt(toMatch[1]!, 10);
+  const toType = toMatch[2]!;
+  if (!(toIdx >= 0 && toIdx < opts.sceneCount)) return false;
+  if (opts.isIngredients && toType !== "startFrame") return false;
+
+  const fromAssetIdx = parseAssetNodeKey(edge.from);
+  if (fromAssetIdx !== null) {
+    return fromAssetIdx >= 0 && fromAssetIdx < opts.assetCount;
+  }
+  const fromMatch = FRAME_EDGE_KEY_RE.exec(edge.from);
+  if (!fromMatch) return false;
+  const fromIdx = Number.parseInt(fromMatch[1]!, 10);
+  const fromType = fromMatch[2]!;
+  if (!(fromIdx >= 0 && fromIdx < opts.sceneCount)) return false;
+  if (opts.isIngredients && fromType !== "startFrame") return false;
+  return true;
+}
+
+/** Returns true if a video edge (video->video, asset->video, video->release/timeline) targets valid nodes. */
+export function isRenderableVideoEdge(
+  edge: Pick<CinemaFlowEdge, "from" | "to">,
+  opts: {
+    assetCount: number;
+    sceneCount: number;
+    hasReleaseNode?: boolean;
+    hasTimelineNode?: boolean;
+  },
+): boolean {
+  const fromAssetIdx = parseAssetNodeKey(edge.from);
+  const fromVideoMatch = VIDEO_EDGE_KEY_RE.exec(edge.from);
+  const fromVideoIdx = fromVideoMatch ? Number.parseInt(fromVideoMatch[1]!, 10) : -1;
+  const validFrom =
+    (fromAssetIdx !== null && fromAssetIdx >= 0 && fromAssetIdx < opts.assetCount) ||
+    (fromVideoMatch !== null && fromVideoIdx >= 0 && fromVideoIdx < opts.sceneCount);
+  if (!validFrom) return false;
+
+  if (edge.to === "release") return Boolean(opts.hasReleaseNode);
+  if (edge.to === "timeline_preview") return Boolean(opts.hasTimelineNode);
+  const toVideoMatch = VIDEO_EDGE_KEY_RE.exec(edge.to);
+  if (!toVideoMatch) return false;
+  const toVideoIdx = Number.parseInt(toVideoMatch[1]!, 10);
+  return toVideoIdx >= 0 && toVideoIdx < opts.sceneCount;
+}
