@@ -19,6 +19,7 @@ import {
   targetKeyForSceneNode,
 } from "./characterScope.js";
 import { productionPolicy, qaFailureDecision } from "./productionSettings.js";
+import { prepareMuseImageReferences } from "./referenceContactSheet.js";
 import { enqueueProductionImage } from "./imageJobs.js";
 import { validateRasterImage } from "./imageProviders.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -1379,9 +1380,12 @@ function formatGroupedDispatchTag(rawName: string): string {
 export function formatGroupedDispatchContent(
   targetLabel: string,
   assignees: ReadonlyArray<GroupedDispatchAssignee>,
+  prompt?: string,
 ): string {
   const tags = assignees.map((a) => formatGroupedDispatchTag(a.name));
-  return `Giao việc ${targetLabel} → ${tags.join(", ")}`;
+  const header = `Giao việc ${targetLabel} → ${tags.join(", ")}`;
+  const cleanPrompt = typeof prompt === "string" ? prompt.trim() : "";
+  return cleanPrompt ? `${header}\n\nPrompt: ${cleanPrompt}` : header;
 }
 
 function parseJsonArray<T>(raw: string | null | undefined): T[] {
@@ -1454,7 +1458,11 @@ export function logGroupedProjectDispatch(opts: {
       const messageId = randomUUID();
       const assignees: GroupedDispatchAssignee[] = [{ recipient: normRecipient, name: displayName }];
       const jobIds = [opts.jobId];
-      const content = formatGroupedDispatchContent(opts.context.targetLabel, assignees);
+      const content = formatGroupedDispatchContent(
+        opts.context.targetLabel,
+        assignees,
+        opts.context.prompt,
+      );
 
       db.prepare(
         `INSERT INTO relay_openai_messages
@@ -1497,7 +1505,11 @@ export function logGroupedProjectDispatch(opts: {
       jobIds.push(opts.jobId);
     }
 
-    const content = formatGroupedDispatchContent(opts.context.targetLabel, assignees);
+    const content = formatGroupedDispatchContent(
+      opts.context.targetLabel,
+      assignees,
+      opts.context.prompt,
+    );
     db.prepare(
       `UPDATE relay_openai_messages SET content = ? WHERE id = ? AND owner_id = ?`,
     ).run(content, existing.openai_message_id, manager.owner_id);
@@ -3442,13 +3454,7 @@ function getIncomingEdgeRefs(
 
 function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): string[] {
   if (target.targetType === "asset") {
-    const charRefs = resolveCharacterRefsForTarget(state, targetKeyForAsset(target.assetIndex));
-    if (charRefs.length > 4) {
-      throw new Error(
-        `Vượt giới hạn tham chiếu ảnh (${charRefs.length}/4). Vui lòng ngắt bớt đường nối hoặc ảnh nhân vật.`,
-      );
-    }
-    return charRefs;
+    return resolveCharacterRefsForTarget(state, targetKeyForAsset(target.assetIndex));
   }
 
   const scene = state.scenes[target.scene];
@@ -3512,9 +3518,6 @@ function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): st
   for (const r of [...directFrameRefs, ...linkedAssetRefs, ...charRefs]) {
     if (!r || selectedSet.has(r)) continue;
     selectedSet.add(r);
-  }
-  if (selectedSet.size > 4) {
-    throw new Error(`Vượt giới hạn tham chiếu ảnh (${selectedSet.size}/4). Vui lòng ngắt bớt đường nối tài sản hoặc tham chiếu.`);
   }
 
   // Keep character refs first among chosen refs for consistent identity-anchor ordering,
@@ -3881,10 +3884,13 @@ function dispatchNodeJob(opts: {
   chosen: MuseRow;
   busyRecipients: Set<string>;
   isIngredients?: boolean;
+  precomputedImageRefs?: ReadonlyMap<string, { refs: string[]; prompt: string }>;
 }): ActiveJob {
-  const { m, state, progress, node, chosen, busyRecipients, isIngredients = false } = opts;
-  const prompt = buildDispatchPrompt(state, progress, node);
-  const refs = buildNodeRefs(state, node, isIngredients);
+  const { m, state, progress, node, chosen, busyRecipients, isIngredients = false, precomputedImageRefs } = opts;
+  const rnKey = node.targetType === "asset" ? assetNodeKey(node.assetIndex) : nodeKey(node.scene, node.node);
+  const precomputed = node.kind === "image" ? precomputedImageRefs?.get(rnKey) : undefined;
+  const prompt = precomputed?.prompt ?? buildDispatchPrompt(state, progress, node);
+  const refs = precomputed?.refs ?? buildNodeRefs(state, node, isIngredients);
   for (const ref of refs) {
     if (!getGatewayFileForOwner(ref, m.owner_id)) throw new Error("invalid_reference_file");
   }
@@ -4589,7 +4595,35 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
     let nextStateJsonForApproval: string | null = null;
     let projectNameForApproval = typeof initialTool.name === "string" ? initialTool.name : "";
 
-    db.transaction(() => {
+    const precomputedImageRefs = new Map<string, { refs: string[]; prompt: string }>();
+    try {
+      const preState = JSON.parse(initialTool.state_json) as Obj;
+      const preIsIngredients = isIngredientsTool(initialTool);
+      const preProgress = parseProgress(m.progress_json);
+      if (Array.isArray(preState.scenes)) {
+        for (const rn of collectReadyNodes(preState, preProgress, preIsIngredients)) {
+          if (rn.kind !== "image") continue;
+          const rnKey = rn.targetType === "asset" ? assetNodeKey(rn.assetIndex) : nodeKey(rn.scene, rn.node);
+          const rawRefs = buildNodeRefs(preState, rn, preIsIngredients);
+          if (rawRefs.length > 8) {
+            const rawPrompt = buildDispatchPrompt(preState, preProgress, rn);
+            precomputedImageRefs.set(
+              rnKey,
+              await prepareMuseImageReferences({
+                ownerId: m.owner_id,
+                refs: rawRefs,
+                prompt: rawPrompt,
+                threadId: m.conversation_id,
+              }),
+            );
+          }
+        }
+      }
+    } catch (err) {
+      postTxError = err instanceof Error ? err : new Error(String(err));
+    }
+
+    if (!postTxError) db.transaction(() => {
       const freshMgr = cinemaManagerInfo(m.project_id);
       if (!freshMgr || freshMgr.status !== "running" || !freshMgr.enabled) return;
       const tool = db
@@ -5120,6 +5154,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               chosen,
               busyRecipients,
               isIngredients,
+              precomputedImageRefs,
             });
             const chosenRec = chosen.recipient.toLowerCase();
             activeLoadMap.set(chosenRec, (activeLoadMap.get(chosenRec) ?? 0) + 1);

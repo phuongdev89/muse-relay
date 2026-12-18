@@ -2308,14 +2308,6 @@ export function CinemaFlowCanvas(props: {
       nodeKey,
       assetsRef.current,
     );
-    const refCheck = validateReferenceLimit(charRefs, MAX_IMAGE_REF_PATHS);
-    if (!refCheck.ok) {
-      setAssets((prev) =>
-        prev.map((a, i) => (i === idx ? { ...a, isGenerating: false, error: refCheck.message } : a)),
-      );
-      toast(refCheck.message);
-      return;
-    }
     const targetProjectId = project.id;
     setAssets((prev) => prev.map((a, i) => (i === idx ? { ...a, isGenerating: true, error: null } : a)));
     try {
@@ -2324,7 +2316,7 @@ export function CinemaFlowCanvas(props: {
         prompt,
         aspect_ratio: aspectRatio,
         count: imageCount,
-        ...(refCheck.refs.length > 0 ? { reference_file_paths: refCheck.refs } : {}),
+        ...(charRefs.length > 0 ? { reference_file_paths: charRefs } : {}),
       });
       if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
       if (res.error) {
@@ -3957,19 +3949,6 @@ export function CinemaFlowCanvas(props: {
           preRefs.push(refPath);
         }
       }
-      const refCheck = validateReferenceLimit(preRefs, MAX_IMAGE_REF_PATHS);
-      if (!refCheck.ok) {
-        const targetFrameKey = frameType === "start" ? "startFrame" : "endFrame";
-        setScenes((prev) =>
-          prev.map((s, idx) =>
-            idx === sceneIdx
-              ? { ...s, [targetFrameKey]: { ...s[targetFrameKey], isGenerating: false, error: refCheck.message } }
-              : s,
-          ),
-        );
-        toast(refCheck.message);
-        return [];
-      }
 
       cancelNodeJob("frame", frameKey);
       genAbortRef.current[frameKey]?.abort();
@@ -4070,7 +4049,7 @@ export function CinemaFlowCanvas(props: {
           aspect_ratio: aspectRatioRef.current,
           count,
           target: { scene_index: sceneIdx, node_type: frameType },
-          ...(refCheck.refs.length > 0 ? { reference_file_paths: refCheck.refs } : {}),
+          ...(preRefs.length > 0 ? { reference_file_paths: preRefs } : {}),
         },
         {
           signal: ctrl.signal,
@@ -5865,11 +5844,6 @@ export function CinemaFlowCanvas(props: {
         ).length;
         if (isVideoNodeKey(toKey) && charCount + (isIngredients ? 1 : 2) > MAX_VIDEO_REF_PATHS) {
           toast(tNow("cf.edgeMaxRefsWarn", { max: MAX_VIDEO_REF_PATHS }));
-        } else if (
-          (isFrameNodeKey(toKey) || isAssetNodeKey(toKey) || toKey === "root" || isBranchNodeKey(toKey)) &&
-          charCount > MAX_IMAGE_REF_PATHS
-        ) {
-          toast(tNow("cf.edgeMaxRefsWarn", { max: MAX_IMAGE_REF_PATHS }));
         }
         return;
       }
@@ -5902,16 +5876,6 @@ export function CinemaFlowCanvas(props: {
       if (canReach(toKey, fromKey, current)) {
         toast(tNow("cf.edgeCycle"));
         return;
-      }
-      const incomingCount = current.filter((e) => e.to === toKey).length + 1;
-      const scopedCharCount = resolveCharacterRefPathsForTarget(
-        charactersRef.current,
-        characterEdgesRef.current,
-        toKey,
-        assetsRef.current,
-      ).length;
-      if (incomingCount + scopedCharCount > MAX_IMAGE_REF_PATHS) {
-        toast(tNow("cf.edgeMaxRefsWarn", { max: MAX_IMAGE_REF_PATHS }));
       }
       setImageEdges((prev) => [...prev, { id: newUuid(), from: fromKey, to: toKey }]);
     } else {
@@ -6382,16 +6346,24 @@ export function CinemaFlowCanvas(props: {
     () =>
       imageEdges
         .filter((edge) => {
+          const fromAsset = parseAssetNodeKey(edge.from);
           const f = parseFrameNodeKey(edge.from);
           const tNode = parseFrameNodeKey(edge.to);
-          if (!f || !tNode) return false;
-          if (isIngredients && (f.type !== "start" || tNode.type !== "start")) return false;
-          return Boolean(scenes[f.index] && scenes[tNode.index]);
+          if (!tNode || !scenes[tNode.index]) return false;
+          if (isIngredients && tNode.type !== "start") return false;
+          return Boolean(
+            (fromAsset !== null && assets[fromAsset]) ||
+              (f && (!isIngredients || f.type === "start") && scenes[f.index]),
+          );
         })
         .map((edge) => {
+          const fromAsset = parseAssetNodeKey(edge.from);
+          const f = parseFrameNodeKey(edge.from);
+          const tNode = parseFrameNodeKey(edge.to);
           const fromPos = getNodePos(edge.from);
           const toPos = getNodePos(edge.to);
           const isDirectDownward =
+            Boolean(f) &&
             Math.abs(fromPos.x - toPos.x) < 120 &&
             toPos.y >= fromPos.y + FRAME_HEIGHT - 20;
 
@@ -6414,8 +6386,6 @@ export function CinemaFlowCanvas(props: {
             geom = computeBezierWithMidpoint(p1.x, p1.y, p2.x, p2.y);
           }
 
-          const f = parseFrameNodeKey(edge.from);
-          const tNode = parseFrameNodeKey(edge.to);
           const isSameColStartEnd =
             Boolean(f && tNode && f.index === tNode.index && f.type === "start" && tNode.type === "end");
           return {
@@ -6423,27 +6393,35 @@ export function CinemaFlowCanvas(props: {
             ...geom,
             p1,
             p2,
-            color: isSameColStartEnd ? "#a855f7" : "var(--color-ok)",
-            arrowId: isSameColStartEnd ? "purple" : "ok",
-            fromLabel: formatNodeLabel(edge.from, scenes, isIngredients),
+            color: fromAsset !== null ? "#14b8a6" : isSameColStartEnd ? "#a855f7" : "var(--color-ok)",
+            arrowId: fromAsset !== null ? "teal" : isSameColStartEnd ? "purple" : "ok",
+            fromLabel:
+              fromAsset !== null
+                ? assets[fromAsset]?.nameVi ?? edge.from
+                : formatNodeLabel(edge.from, scenes, isIngredients),
             toLabel: formatNodeLabel(edge.to, scenes, isIngredients),
           };
         }),
-    [getNodePos, getPortWorldPos, imageEdges, isIngredients, scenes],
+    [assets, getNodePos, getPortWorldPos, imageEdges, isIngredients, scenes],
   );
 
   const editableVideoEdgeGeoms = useMemo(
     () =>
       videoEdges
         .filter((edge) => {
+          const fromAsset = parseAssetNodeKey(edge.from);
           const f = parseVideoNodeKey(edge.from);
-          if (!f || !scenes[f.index]) return false;
+          const validFrom = Boolean(
+            (fromAsset !== null && assets[fromAsset]) || (f && scenes[f.index]),
+          );
+          if (!validFrom) return false;
           if (isReleaseNodeKey(edge.to)) return Boolean(releaseNode);
           if (isTimelineNodeKey(edge.to)) return Boolean(timelinePreviewNode);
           const tNode = parseVideoNodeKey(edge.to);
           return Boolean(tNode && scenes[tNode.index]);
         })
         .map((edge) => {
+          const fromAsset = parseAssetNodeKey(edge.from);
           const isTimeline = isTimelineNodeKey(edge.to);
           const isRelease = isReleaseNodeKey(edge.to);
           const isDelivery = isTimeline || isRelease;
@@ -6455,13 +6433,30 @@ export function CinemaFlowCanvas(props: {
             ...geom,
             p1,
             p2,
-            color: isTimeline ? "#38bdf8" : isRelease ? "#34d399" : "#a855f7",
-            arrowId: isTimeline ? "sky" : isRelease ? "emerald" : "purple",
-            fromLabel: formatNodeLabel(edge.from, scenes, isIngredients),
+            color:
+              fromAsset !== null
+                ? "#14b8a6"
+                : isTimeline
+                  ? "#38bdf8"
+                  : isRelease
+                    ? "#34d399"
+                    : "#a855f7",
+            arrowId:
+              fromAsset !== null
+                ? "teal"
+                : isTimeline
+                  ? "sky"
+                  : isRelease
+                    ? "emerald"
+                    : "purple",
+            fromLabel:
+              fromAsset !== null
+                ? assets[fromAsset]?.nameVi ?? edge.from
+                : formatNodeLabel(edge.from, scenes, isIngredients),
             toLabel: formatNodeLabel(edge.to, scenes, isIngredients),
           };
         }),
-    [getPortWorldPos, isIngredients, releaseNode, scenes, timelinePreviewNode, videoEdges],
+    [assets, getPortWorldPos, isIngredients, releaseNode, scenes, timelinePreviewNode, videoEdges],
   );
 
   const canBatchRenderAnyVideo = useMemo(
@@ -6592,6 +6587,7 @@ export function CinemaFlowCanvas(props: {
                 { id: "sky", color: "#38bdf8" },
                 { id: "emerald", color: "#34d399" },
                 { id: "ok", color: "var(--color-ok)" },
+                { id: "teal", color: "#14b8a6" },
                 { id: "pink", color: "#ec4899" },
                 { id: "muted", color: "var(--color-ink-3)" },
               ].map((m) => (

@@ -864,7 +864,7 @@ test("5b. Dispatch ref limits: tools collectLlmNodeReferencePaths, enqueueDeskSt
   // Restore desk orchestrator and test enqueueDeskStudioJob limits
   db.prepare("UPDATE relay_tool_projects SET orchestrator = 'desk' WHERE id = ?").run(projectId);
 
-  // Desk image > 4: 2 explicit + 3 scoped char = 5 -> 400 reference_asset_limit_exceeded
+  // Desk image > 4: 2 explicit + 3 scoped char = 5 -> accepted (no hard cap for Muse image references)
   const deskImgOver = await apiJson(
     `/api/desk/v1/projects/${projectId}/jobs`,
     "POST",
@@ -878,8 +878,8 @@ test("5b. Dispatch ref limits: tools collectLlmNodeReferencePaths, enqueueDeskSt
     },
     { "idempotency-key": randomUUID() },
   );
-  assert.equal(deskImgOver.status, 400, JSON.stringify(deskImgOver.body));
-  assert.equal(deskImgOver.body.error, "reference_asset_limit_exceeded");
+  assert.notEqual(deskImgOver.body?.error, "reference_asset_limit_exceeded", JSON.stringify(deskImgOver.body));
+  assert.ok(deskImgOver.status === 200 || deskImgOver.status === 202, JSON.stringify(deskImgOver.body));
 
   // Desk video frames > 2: 2 frame refs + 3 scoped char on video_0 = 5 -> 400 reference_asset_limit_exceeded
   const deskFramesOver = await apiJson(

@@ -377,7 +377,7 @@ export function validateParams(
       "parent_claim_id",
     ]);
     const resourceType = readResourceType(params);
-    const filePaths = readReferenceFilePaths(params, 4);
+    const filePaths = readReferenceFilePaths(params, 8);
     const command = readUsageCommand(params);
     const replyTo = readReplyTo(params);
     const parentCorrelation = readParentCorrelation(params);
@@ -417,7 +417,7 @@ export function validateParams(
       "parent_message_id",
       "parent_claim_id",
     ]);
-    const filePaths = readReferenceFilePaths(params, 4);
+    const filePaths = readReferenceFilePaths(params, 8);
     const replyTo = readReplyTo(params);
     const parentCorrelation = readParentCorrelation(params);
     return {
@@ -495,9 +495,9 @@ export function parseReferenceFilePathsByRecipient(
         "reference_file_paths_by_recipient keys must be UUIDs",
       );
     }
-    if (!Array.isArray(value) || value.length > 4) {
+    if (!Array.isArray(value) || value.length > 8) {
       throw new Error(
-        "reference_file_paths_by_recipient values must be arrays of at most 4 paths",
+        "reference_file_paths_by_recipient values must be arrays of at most 8 paths",
       );
     }
     const paths: string[] = [];
