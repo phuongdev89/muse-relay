@@ -273,6 +273,7 @@ interface CandidateMessageRow {
   expires_at_unix: number;
   signature: string;
   attempts: number;
+  created_at: string;
 }
 
 function buildReferenceSignedUrls(
@@ -353,13 +354,13 @@ export function claimMessage(
 
   const claimTx = db.transaction(() => {
     const sql = ownerAllowlist
-      ? `SELECT id, owner_id, recipient, action, params, nonce, expires_at_unix, signature, attempts
+      ? `SELECT id, owner_id, recipient, action, params, nonce, expires_at_unix, signature, attempts, created_at
          FROM relay_messages
          WHERE LOWER(recipient) = ? AND status = 'pending' AND claim_id IS NULL AND expires_at_unix > ? AND owner_id = ?
            AND NOT EXISTS (SELECT 1 FROM relay_results r WHERE r.message_id = relay_messages.id)
          ORDER BY created_at ASC
          LIMIT ?`
-      : `SELECT id, owner_id, recipient, action, params, nonce, expires_at_unix, signature, attempts
+      : `SELECT id, owner_id, recipient, action, params, nonce, expires_at_unix, signature, attempts, created_at
          FROM relay_messages
          WHERE LOWER(recipient) = ? AND status = 'pending' AND claim_id IS NULL AND expires_at_unix > ?
            AND NOT EXISTS (SELECT 1 FROM relay_results r WHERE r.message_id = relay_messages.id)
@@ -438,6 +439,8 @@ export function claimMessage(
         recipient: candidate.recipient,
         action: candidate.action,
         nowIso: claimedAt,
+        paramsJson: candidate.params,
+        messageCreatedAt: candidate.created_at,
       });
 
       return {
@@ -593,10 +596,14 @@ export async function submitResult(
     }),
   );
 
+  const outputFilePaths = Array.isArray(result.output["file_paths"])
+    ? result.output["file_paths"].filter((p): p is string => typeof p === "string")
+    : [];
+
   const tx = db.transaction(() => {
     const message = db
       .prepare(
-        `SELECT id, owner_id, recipient, action, params, status, claim_id, claim_expires_at
+        `SELECT id, owner_id, recipient, action, params, status, claim_id, claim_expires_at, claimed_at
          FROM relay_messages
          WHERE id = ?`,
       )
@@ -610,6 +617,7 @@ export async function submitResult(
           status: string;
           claim_id: string | null;
           claim_expires_at: string | null;
+          claimed_at: string | null;
         }
       | undefined;
 
@@ -649,6 +657,10 @@ export async function submitResult(
         status: result.status,
         payloadSha256,
         nowIso,
+        messageAction: message.action,
+        messageParamsJson: message.params,
+        messageClaimedAt: message.claimed_at,
+        outputFilePaths,
       });
       return {
         status: 200,
@@ -743,6 +755,10 @@ export async function submitResult(
         status: result.status,
         payloadSha256,
         nowIso,
+        messageAction: message.action,
+        messageParamsJson: message.params,
+        messageClaimedAt: message.claimed_at,
+        outputFilePaths,
       });
     };
 
@@ -803,6 +819,10 @@ export async function submitResult(
       status: result.status,
       payloadSha256,
       nowIso,
+      messageAction: message.action,
+      messageParamsJson: message.params,
+      messageClaimedAt: message.claimed_at,
+      outputFilePaths,
     });
 
     // Best-effort telemetry update on relay_muses.

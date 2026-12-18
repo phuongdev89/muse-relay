@@ -8,6 +8,7 @@
   "stage": "processing",
   "message_id": "message-uuid",
   "claim_id": "claim-uuid",
+  "media_types": ["image", "video"],
   "note": "optional, up to 200 Unicode characters"
 }
 ```
@@ -15,6 +16,7 @@
 - Stages: `booting`, `idle`, `processing`, `done`, `stuck`, `sleeping`.
 - `runner_id` is a nonempty string up to 256 characters. A `sleeping` report may set `runner_id` to `null` when no runner is alive and omit message and claim IDs.
 - `processing` requires `message_id` and `claim_id`. Other stages may omit both; supplied IDs must always be paired.
+- Optional `media_types` (accepted only when `stage` is `"processing"` with active `message_id` + `claim_id`, at most 4 array items, valid elements `"image"` and/or `"video"`): signals which media generation modalities the agent has **actually started executing** for this claimed turn (for example inside `action = "chat"`). Repeated calls with the same modality or both modalities in one turn idempotently record at most one `image` and/or one `video` attempt for that `(message_id, claim_id)`. Clients MUST emit `media_types` only when a real image/video generation tool starts — never when inspecting attachments, cropping/charting, or building fallback previews (such as a local `.webp` frame when video quota is exhausted). Legacy clients that do not send `media_types` remain compatible, though `action = "chat"` timeouts or completions without `media_types` cannot be safely distinguished from ordinary file uploads and are not guessed from MIME types or `resource_type`. If a chat wrapper delegates generation to a child `image`/`video` job (`params.parent_message_id = <chat message_id>` or returning the child's newly produced Gateway file during the active claim), the parent chat attempt is deduplicated so only the child execution counts.
 - Success: HTTP 200 `{"ok":true,"stage":"processing","at":"<server ISO timestamp>"}`. Repeated reports also return 200.
 - Unknown, replaced or foreign claims return HTTP 409 `{"error":"claim_mismatch"}`. The caller ignores this telemetry conflict without failing its job.
 - Invalid input returns 400. Missing/invalid token returns 401 (existing authentication flood protection applies).
@@ -40,6 +42,9 @@ Clients which never report progress keep their existing expiry behavior. The onl
 
 Owner `/api/muses` includes `runner_progress` (latest report, or null). The dashboard shows the report as activity from a wake cycle, with its stage and report time. Connection status uses the heartbeat recorded in `last_claim_at`.
 
-Verification: `node --import ./server/node_modules/tsx/dist/loader.mjs scripts/relay-progress-tests.mts` (real Express middleware and Node HTTP streams, isolated temporary database, no listening socket).
+Verification:
+- Standalone progress contract: `node --import ./server/node_modules/tsx/dist/loader.mjs scripts/relay-progress-tests.mts` (real Express middleware and Node HTTP streams, isolated temporary database, no listening socket).
+- Standalone chat media counter suite (no sibling repo required): `RELAY_OWNER_ID="" node --import ./server/node_modules/tsx/dist/loader.mjs --test server/tests/chat-media-counters.test.mts`.
+- Cross-repo `muse-relay-helper` E2E suite (fails explicitly if helper repo is missing; set `MUSE_RELAY_HELPER_DIR=/path/to/muse-relay-helper` when not adjacent): `RELAY_OWNER_ID="" node --import ./server/node_modules/tsx/dist/loader.mjs --test scripts/chat-media-helper-e2e-tests.mts`.
 
 New-agent onboarding instructions will be updated separately after the owner supplies the final patch prompt.

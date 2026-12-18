@@ -525,6 +525,50 @@ function estimateTokens(text: string): number {
   return Math.round(text.length / 4);
 }
 
+function readOptionalUuidField(
+  req: Request,
+  bodyKey: string,
+  headerName: string,
+): { ok: true; value?: string } | { ok: false } {
+  const rawBody =
+    req.body && typeof req.body === "object" && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)[bodyKey]
+      : undefined;
+  const rawHeader = req.headers[headerName];
+  const raw =
+    rawBody !== undefined && rawBody !== null
+      ? rawBody
+      : typeof rawHeader === "string"
+        ? rawHeader
+        : undefined;
+  if (raw === undefined || raw === null) return { ok: true };
+  if (typeof raw !== "string") return { ok: false };
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return { ok: true };
+  if (!UUID_RE.test(clean)) return { ok: false };
+  return { ok: true, value: clean };
+}
+
+function readOptionalParentCorrelation(
+  req: Request,
+): { ok: true; params: Record<string, string> } | { ok: false; code: string; message: string } {
+  const msg = readOptionalUuidField(req, "parent_message_id", "x-parent-message-id");
+  if (!msg.ok) {
+    return { ok: false, code: "invalid_parent_message_id", message: "'parent_message_id' must be a valid UUID." };
+  }
+  const claim = readOptionalUuidField(req, "parent_claim_id", "x-parent-claim-id");
+  if (!claim.ok) {
+    return { ok: false, code: "invalid_parent_claim_id", message: "'parent_claim_id' must be a valid UUID." };
+  }
+  if (claim.value && !msg.value) {
+    return { ok: false, code: "invalid_parent_claim_id", message: "'parent_claim_id' requires 'parent_message_id'." };
+  }
+  const params: Record<string, string> = {};
+  if (msg.value) params.parent_message_id = msg.value;
+  if (claim.value) params.parent_claim_id = claim.value;
+  return { ok: true, params };
+}
+
 function extractContentText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -1053,12 +1097,19 @@ async function handleImagesGenerations(
     return;
   }
 
+  const parentMsg = readOptionalParentCorrelation(req);
+  if (!parentMsg.ok) {
+    sendOpenAIError(res, entry, 400, parentMsg.code, parentMsg.message);
+    return;
+  }
+
   // Matches validateParams("image", ...) in ./relay/validation.ts.
   const params = {
     prompt,
     thread_id: null,
     aspect_ratio: SIZE_TO_ASPECT_RATIO[size] ?? "1:1",
     count,
+    ...parentMsg.params,
   };
   const job = await insertMuseJob({
     ownerId: key.owner_id,
@@ -1311,6 +1362,12 @@ async function handleImagesEdits(req: Request, res: Response): Promise<void> {
     return;
   }
 
+  const parentMsg = readOptionalParentCorrelation(req);
+  if (!parentMsg.ok) {
+    sendOpenAIError(res, entry, 400, parentMsg.code, parentMsg.message);
+    return;
+  }
+
   // Matches validateParams("image", ...) in ./relay/validation.ts
   // field-for-field (the payload is HMAC-signed, extras cannot be patched in
   // afterwards) — the uploaded source image rides in as reference_file_paths.
@@ -1320,6 +1377,7 @@ async function handleImagesEdits(req: Request, res: Response): Promise<void> {
     aspect_ratio: SIZE_TO_ASPECT_RATIO[size] ?? "1:1",
     count,
     reference_file_paths: [referencePath],
+    ...parentMsg.params,
   };
   const job = await insertMuseJob({
     ownerId: key.owner_id,
@@ -1466,12 +1524,19 @@ async function handleVideosGenerations(
     return;
   }
 
+  const parentMsg = readOptionalParentCorrelation(req);
+  if (!parentMsg.ok) {
+    sendOpenAIError(res, entry, 400, parentMsg.code, parentMsg.message);
+    return;
+  }
+
   // Matches validateParams("video", ...) in ./relay/validation.ts.
   const params = {
     prompt,
     thread_id: null,
     aspect_ratio: SIZE_TO_ASPECT_RATIO[size] ?? "9:16",
     duration_seconds: seconds,
+    ...parentMsg.params,
   };
   const job = await insertMuseJob({
     ownerId: key.owner_id,
@@ -2782,6 +2847,12 @@ async function handleVideosEdits(req: Request, res: Response): Promise<void> {
     }
   }
 
+  const parentMsg = readOptionalParentCorrelation(req);
+  if (!parentMsg.ok) {
+    sendOpenAIError(res, entry, 400, parentMsg.code, parentMsg.message);
+    return;
+  }
+
   // Matches validateParams("video", ...) — video reference accepts at most 2
   // paths, enforced above by multer's maxCount.
   const params = {
@@ -2790,6 +2861,7 @@ async function handleVideosEdits(req: Request, res: Response): Promise<void> {
     aspect_ratio: SIZE_TO_ASPECT_RATIO[size] ?? "9:16",
     duration_seconds: seconds,
     reference_file_paths: referencePaths,
+    ...parentMsg.params,
   };
   const job = await insertMuseJob({
     ownerId: key.owner_id,
