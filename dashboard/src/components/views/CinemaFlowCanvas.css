@@ -2979,13 +2979,14 @@ select.cf-llm-image-select {
 
 .cf-root-col-main .cf-root-io .cf-row-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 0.35rem;
 }
 
 .cf-root-col-main .cf-root-io .cf-row-actions > button {
-  flex: 1 1 0;
-  min-width: 78px;
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
 }
 
 .cf-node-asset .cf-node-head .cf-row-actions {
@@ -3003,18 +3004,25 @@ select.cf-llm-image-select {
 
 .cf-asset-actions {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: stretch;
   gap: 0.4rem;
   width: 100%;
 }
 
 .cf-asset-actions > .cf-asset-action-btn,
+.cf-asset-actions > label,
 .cf-asset-actions > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 100%;
   min-width: 0;
-  min-height: 2rem;
+  height: 2.125rem;
+  min-height: 2.125rem;
   padding: 0.34rem 0.65rem;
-  justify-content: center;
+  line-height: 1;
+  box-sizing: border-box;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
