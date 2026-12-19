@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Ẩn tạm nút Hỏi tiến độ và khôi phục đường nối giữa node ảnh Start và End
+
+- **Ẩn nút "Hỏi tiến độ" (`dashboard/src/components/chat/ProgressBlock.tsx`):** Tạm ẩn `AskProgressControl` (trả `null`) trong khung chat do worker/agent chưa hỗ trợ lệnh `/progress`.
+- **Đường nối Start ↔ End trên canvas (`dashboard/src/components/studio/canvasAssets.ts`):** Cập nhật `isRenderableImageEdge` để nhận cả định dạng key canvas (`start_i` / `end_i`) lẫn định dạng cũ (`i:startFrame` / `i:endFrame`), khôi phục đường nối `start_i -> end_i` và `end_{i-1} -> start_i` trên chế độ Start-End Frames.
+- **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A).
+
 ## [Unreleased] - Sửa độ rộng nút Gốc gia phả, chiều cao nút node Tài sản và timeout job theo cài đặt project
 
 - **Nút Gốc gia phả (`CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`, `CinemaFlowCanvas.css`):** Tăng `ROOT_WIDTH` từ `660` lên `760` và đặt `flex-wrap: nowrap; white-space: nowrap` cho `.cf-root-col-main .cf-root-io .cf-row-actions` để 3 nút `Import JSON`, `Export JSON`, `Mẫu JSON` nằm gọn trên một hàng không xuống dòng.

@@ -243,8 +243,27 @@ export function mergeServerAddedAssets(params: {
   };
 }
 
-const FRAME_EDGE_KEY_RE = /^(\d+):(startFrame|endFrame)$/;
+const LEGACY_FRAME_EDGE_KEY_RE = /^(\d+):(startFrame|endFrame)$/;
+const CANVAS_FRAME_EDGE_KEY_RE = /^(start|end)_(\d+)$/;
 const VIDEO_EDGE_KEY_RE = /^video_(\d+)$/;
+
+function parseFrameEdgeTarget(key: string): { index: number; type: "start" | "end" } | null {
+  const canvasMatch = CANVAS_FRAME_EDGE_KEY_RE.exec(key);
+  if (canvasMatch) {
+    return {
+      index: Number.parseInt(canvasMatch[2]!, 10),
+      type: canvasMatch[1] as "start" | "end",
+    };
+  }
+  const legacyMatch = LEGACY_FRAME_EDGE_KEY_RE.exec(key);
+  if (legacyMatch) {
+    return {
+      index: Number.parseInt(legacyMatch[1]!, 10),
+      type: legacyMatch[2] === "startFrame" ? "start" : "end",
+    };
+  }
+  return null;
+}
 
 /** Returns true if an image edge (frame->frame or asset->frame) targets valid nodes. */
 export function isRenderableImageEdge(
@@ -266,22 +285,18 @@ export function isRenderableImageEdge(
     }
   }
 
-  const toMatch = FRAME_EDGE_KEY_RE.exec(edge.to);
-  if (!toMatch) return false;
-  const toIdx = Number.parseInt(toMatch[1]!, 10);
-  const toType = toMatch[2]!;
-  if (!(toIdx >= 0 && toIdx < opts.sceneCount)) return false;
-  if (opts.isIngredients && toType !== "startFrame") return false;
+  const toParsed = parseFrameEdgeTarget(edge.to);
+  if (!toParsed) return false;
+  if (!(toParsed.index >= 0 && toParsed.index < opts.sceneCount)) return false;
+  if (opts.isIngredients && toParsed.type !== "start") return false;
 
   if (fromAssetIdx !== null) {
     return true;
   }
-  const fromMatch = FRAME_EDGE_KEY_RE.exec(edge.from);
-  if (!fromMatch) return false;
-  const fromIdx = Number.parseInt(fromMatch[1]!, 10);
-  const fromType = fromMatch[2]!;
-  if (!(fromIdx >= 0 && fromIdx < opts.sceneCount)) return false;
-  if (opts.isIngredients && fromType !== "startFrame") return false;
+  const fromParsed = parseFrameEdgeTarget(edge.from);
+  if (!fromParsed) return false;
+  if (!(fromParsed.index >= 0 && fromParsed.index < opts.sceneCount)) return false;
+  if (opts.isIngredients && fromParsed.type !== "start") return false;
   return true;
 }
 
