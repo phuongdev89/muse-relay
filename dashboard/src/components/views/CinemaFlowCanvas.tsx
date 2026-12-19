@@ -29,6 +29,7 @@ import {
 import { MediaObjective } from "../studio/MediaObjective";
 import {
   MAX_VIDEO_REF_PATHS,
+  buildCanvasExportPayload,
   isAssetNodeKey,
   parseAssetNodeKey,
   isRenderableImageEdge,
@@ -5673,6 +5674,8 @@ export function CinemaFlowCanvas(props: {
                 item.startPrompt ??
                   item.start_prompt ??
                   item.imagePromptStart ??
+                  item.imagePrompt ??
+                  item.image_prompt ??
                   item.prompt ??
                   "",
               );
@@ -5729,28 +5732,18 @@ export function CinemaFlowCanvas(props: {
   };
 
   const handleExportJson = () => {
-    if (scenes.length === 0 && characters.every((c) => c.images.length === 0)) {
+    if (scenes.length === 0 && characters.every((c) => c.images.length === 0) && assets.length === 0) {
       setJsonStatus({ type: "err", text: "No scenes to export yet." });
       return;
     }
-    const payload = {
-      format: "cinemaflow-canvas-v1",
-      canvas: persistableSnapshot,
+    const payload = buildCanvasExportPayload({
+      projectId: project.id,
       topic: topicInput || project.name,
-      sceneCount: scenes.length,
-      exportedAt: new Date().toISOString(),
-      scenes: scenes.map((s) => ({
-        id: s.plan.id,
-        nameVi: s.plan.nameVi,
-        role: s.plan.role,
-        durationSeconds: s.plan.durationSeconds,
-        startPrompt: s.startFrame.prompt,
-        endPrompt: s.endFrame.prompt,
-        videoPrompt: s.video.customVideoPrompt ?? s.plan.videoPrompt,
-        scaleAnchorDesc: s.plan.scaleAnchorDesc,
-        stateChange: s.plan.stateChange,
-      })),
-    };
+      isIngredients,
+      scenes,
+      assets,
+      canvas: persistableSnapshot,
+    });
     triggerJsonDownload(payload, `${project.name.replace(/[^a-zA-Z0-9_-]+/g, "_")}_canvas.json`);
     setJsonStatus({ type: "ok", text: `Exported ${scenes.length} scenes.` });
   };
