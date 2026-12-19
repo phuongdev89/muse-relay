@@ -255,6 +255,17 @@ export function isRenderableImageEdge(
     isIngredients?: boolean;
   },
 ): boolean {
+  const fromAssetIdx = parseAssetNodeKey(edge.from);
+  if (fromAssetIdx !== null) {
+    if (!(fromAssetIdx >= 0 && fromAssetIdx < opts.assetCount)) return false;
+    if (edge.to === "root") return true;
+    const branchMatch = /^branch_(\d+)$/.exec(edge.to);
+    if (branchMatch) {
+      const bIdx = Number.parseInt(branchMatch[1]!, 10);
+      return bIdx >= 0 && bIdx < opts.sceneCount;
+    }
+  }
+
   const toMatch = FRAME_EDGE_KEY_RE.exec(edge.to);
   if (!toMatch) return false;
   const toIdx = Number.parseInt(toMatch[1]!, 10);
@@ -262,9 +273,8 @@ export function isRenderableImageEdge(
   if (!(toIdx >= 0 && toIdx < opts.sceneCount)) return false;
   if (opts.isIngredients && toType !== "startFrame") return false;
 
-  const fromAssetIdx = parseAssetNodeKey(edge.from);
   if (fromAssetIdx !== null) {
-    return fromAssetIdx >= 0 && fromAssetIdx < opts.assetCount;
+    return true;
   }
   const fromMatch = FRAME_EDGE_KEY_RE.exec(edge.from);
   if (!fromMatch) return false;
@@ -299,4 +309,62 @@ export function isRenderableVideoEdge(
   if (!toVideoMatch) return false;
   const toVideoIdx = Number.parseInt(toVideoMatch[1]!, 10);
   return toVideoIdx >= 0 && toVideoIdx < opts.sceneCount;
+}
+
+/** Resolves asset items scoped to `targetKey` (`root`, `branch_i`, `start_i`, `end_i`, `video_i`). */
+export function resolveScopedAssetsForTarget(
+  assets: ReadonlyArray<CinemaFlowAssetState>,
+  imageEdges: ReadonlyArray<CinemaFlowEdge>,
+  videoEdges: ReadonlyArray<CinemaFlowEdge>,
+  targetKey: string,
+): Array<{ index: number; asset: CinemaFlowAssetState }> {
+  const scopes: string[] = [];
+  const branchMatch = /^branch_(\d+)$/.exec(targetKey);
+  const frameMatch = /^(start|end)_(\d+)$/.exec(targetKey);
+  const videoMatch = /^video_(\d+)$/.exec(targetKey);
+  if (targetKey === "root") {
+    scopes.push("root");
+  } else if (branchMatch) {
+    scopes.push("root", targetKey);
+  } else if (frameMatch) {
+    const idx = frameMatch[2]!;
+    const legacy = `${idx}:${frameMatch[1] === "start" ? "startFrame" : "endFrame"}`;
+    scopes.push("root", `branch_${idx}`, targetKey, legacy);
+  } else if (videoMatch) {
+    scopes.push("root", `branch_${videoMatch[1]}`, targetKey);
+  } else {
+    scopes.push(targetKey);
+  }
+
+  const allEdges = [...imageEdges, ...videoEdges];
+  const seen = new Set<number>();
+  const resolved: Array<{ index: number; asset: CinemaFlowAssetState }> = [];
+  for (const scopeTo of scopes) {
+    for (const edge of allEdges) {
+      if (edge.to !== scopeTo) continue;
+      const idx = parseAssetNodeKey(edge.from);
+      if (idx === null || idx < 0 || idx >= assets.length || seen.has(idx)) continue;
+      seen.add(idx);
+      resolved.push({ index: idx, asset: assets[idx]! });
+    }
+  }
+  return resolved;
+}
+
+export function resolveAssetRefPathsForTarget(
+  assets: ReadonlyArray<CinemaFlowAssetState>,
+  imageEdges: ReadonlyArray<CinemaFlowEdge>,
+  videoEdges: ReadonlyArray<CinemaFlowEdge>,
+  targetKey: string,
+): string[] {
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (const { asset } of resolveScopedAssetsForTarget(assets, imageEdges, videoEdges, targetKey)) {
+    const fp = resolveAssetImagePath(asset);
+    if (fp && !seen.has(fp)) {
+      seen.add(fp);
+      paths.push(fp);
+    }
+  }
+  return paths;
 }

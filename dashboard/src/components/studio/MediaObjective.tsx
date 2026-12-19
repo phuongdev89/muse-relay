@@ -4,12 +4,13 @@ import { useLang } from "../../lib/i18n";
 import { RefreshIcon } from "../common/Icons";
 import { sanitizeObjectiveHtml } from "./sanitizeObjectiveHtml";
 
-export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacterReference }: {
+export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacterReference, manualGen = false }: {
   projectId: string;
   mediaKey: string;
   prompt: string;
   kind: "image" | "video";
   hasCharacterReference: boolean;
+  manualGen?: boolean;
 }) {
   const { t, lang } = useLang();
   const [description, setDescription] = useState<string | null>(null);
@@ -65,6 +66,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
       setLoading(false);
 
       if (
+        !manualGen &&
         result.description === null &&
         !result.error &&
         prompt.trim() &&
@@ -81,7 +83,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
         request.current = null;
       }
     };
-  }, [mediaKey, projectId, prompt, runDescribe]);
+  }, [manualGen, mediaKey, projectId, prompt, runDescribe]);
 
   const sanitizedHtml = useMemo(
     () => (description ? sanitizeObjectiveHtml(description) : ""),
@@ -91,18 +93,25 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   const regenDisabled = !prompt.trim() || loading || asking;
 
   return (
-    <section className="cf-media-objective" aria-label={t(kind === "image" ? "cf.imageObjective" : "cf.videoObjective")}>
+    <section
+      className={`cf-media-objective${manualGen ? " is-compact-gen" : ""}`}
+      aria-label={t(kind === "image" ? "cf.imageObjective" : "cf.videoObjective")}
+    >
       <div className="cf-media-objective-header">
         <strong>{t(kind === "image" ? "cf.imageObjective" : "cf.videoObjective")}</strong>
         <button
-          className="btn-ghost btn-xs"
+          className={manualGen && !sanitizedHtml ? "btn-ghost btn-xs cf-obj-gen-btn" : "btn-ghost btn-xs"}
           type="button"
           disabled={regenDisabled}
           onClick={() => void runDescribe(true)}
           title={t("cf.regenObjective")}
-          aria-label={t("cf.regenObjective")}
+          aria-label={manualGen && !sanitizedHtml ? `Gen ${t(kind === "image" ? "cf.imageObjective" : "cf.videoObjective")}` : t("cf.regenObjective")}
         >
-          <RefreshIcon size={13} className={asking ? "cf-spin" : undefined} />
+          {manualGen && !sanitizedHtml ? (
+            <span>{asking ? "..." : "Gen"}</span>
+          ) : (
+            <RefreshIcon size={13} className={asking ? "cf-spin" : undefined} />
+          )}
         </button>
       </div>
       {sanitizedHtml && (
@@ -114,7 +123,12 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
       )}
       {loading && <p role="status">{t("cf.loadingObjective")}</p>}
       {!loading && asking && !sanitizedHtml && <p role="status">{t("cf.askingObjective")}</p>}
-      {!loading && !asking && !sanitizedHtml && !prompt.trim() && <p>{t("cf.noObjectivePrompt")}</p>}
+      {!loading && !asking && !sanitizedHtml && manualGen && (
+        <div className="cf-media-objective-empty">
+          <span>{prompt.trim() ? (lang === "vi" ? "Chưa có mục tiêu" : "No objective yet") : t("cf.noObjectivePrompt")}</span>
+        </div>
+      )}
+      {!loading && !asking && !sanitizedHtml && !manualGen && !prompt.trim() && <p>{t("cf.noObjectivePrompt")}</p>}
       {error && <p role="alert">{error}</p>}
     </section>
   );

@@ -45,8 +45,8 @@ export interface AutoArrangeParams {
 const DEFAULT_RECTS = {
   cardWidth: 320,
   timelineCardWidth: 420,
-  rootWidth: 420,
-  rootHeight: 360,
+  rootWidth: 660,
+  rootHeight: 420,
   configHeight: 280,
   assetHeight: 276,
   branchHeight: 156,
@@ -112,15 +112,7 @@ export function computeAutoArrangeLayout(
   const originY = defaults?.originY ?? DEFAULT_RECTS.originY;
 
   const charSize = resolveNodeSize(nodeSizes, "character", cardWidth, rootHeight);
-  const configSize = resolveNodeSize(nodeSizes, "config", cardWidth, DEFAULT_RECTS.configHeight);
   const rootSize = resolveNodeSize(nodeSizes, "root", rootWidth, rootHeight);
-  const configVideoSize = resolveNodeSize(
-    nodeSizes,
-    "config_video",
-    cardWidth,
-    DEFAULT_RECTS.configHeight,
-  );
-  const controlRowWidth = configSize.width + colGap + rootSize.width + colGap + configVideoSize.width;
 
   const assetSizes = Array.from({ length: Math.max(0, assetCount) }, (_, idx) =>
     resolveNodeSize(nodeSizes, `asset_${idx}`, cardWidth, assetHeight),
@@ -171,7 +163,7 @@ export function computeAutoArrangeLayout(
 
   const maxRowWidth = Math.max(
     charSize.width,
-    controlRowWidth,
+    rootSize.width,
     assetsRowWidth,
     totalScenesWidth,
     outputRowWidth,
@@ -179,38 +171,34 @@ export function computeAutoArrangeLayout(
   const centerX = originX + maxRowWidth / 2;
 
   const positions: Record<string, CinemaFlowNodePosition> = {};
+  let cursorY = originY;
 
-  // Tier 0: Character reference source node
-  positions.character = {
-    x: Math.round(centerX - charSize.width / 2),
-    y: originY,
-  };
-
-  // Tier 1: Image Config - Storyboard Root - Video Config
-  const tier1Y = originY + charSize.height + rowGap;
-  const controlStartX = Math.round(centerX - controlRowWidth / 2);
-  positions.config = { x: controlStartX, y: tier1Y };
-  positions.root = { x: controlStartX + configSize.width + colGap, y: tier1Y };
-  positions.config_video = {
-    x: controlStartX + configSize.width + colGap + rootSize.width + colGap,
-    y: tier1Y,
-  };
-  let bottomY =
-    tier1Y + Math.max(configSize.height, rootSize.height, configVideoSize.height);
-
-  // Tier 2: Asset reference nodes (when present)
+  // Tier 0: Asset reference nodes (above Character)
   if (assetSizes.length > 0) {
-    const tierAssetsY = bottomY + rowGap;
     let cursorX = Math.round(centerX - assetsRowWidth / 2);
     let maxAssetH = 0;
     for (let i = 0; i < assetSizes.length; i++) {
       const size = assetSizes[i]!;
-      positions[`asset_${i}`] = { x: cursorX, y: tierAssetsY };
+      positions[`asset_${i}`] = { x: cursorX, y: cursorY };
       cursorX += size.width + colGap;
       if (size.height > maxAssetH) maxAssetH = size.height;
     }
-    bottomY = tierAssetsY + maxAssetH;
+    cursorY += maxAssetH + rowGap;
   }
+
+  // Tier 1: Character reference source node
+  positions.character = {
+    x: Math.round(centerX - charSize.width / 2),
+    y: cursorY,
+  };
+  cursorY += charSize.height + rowGap;
+
+  // Tier 2: Storyboard Root (merged with Image & Video Config)
+  positions.root = {
+    x: Math.round(centerX - rootSize.width / 2),
+    y: cursorY,
+  };
+  let bottomY = cursorY + rootSize.height;
 
   // Tier 3..6: Scene columns in ascending scene order
   if (sceneCols.length > 0) {

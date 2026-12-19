@@ -404,6 +404,7 @@
   height: 5000px;
   pointer-events: none;
   overflow: visible;
+  z-index: 1;
 }
 
 /* Static flow edges (no continuous dash animation) */
@@ -419,12 +420,39 @@
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
   pointer-events: auto;
   cursor: crosshair;
-  z-index: 4;
+  z-index: 6;
   padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-ok);
   transition:
     transform var(--dur-fast) var(--ease-out),
     background var(--dur-fast) var(--ease-out),
     border-color var(--dur-fast) var(--ease-out);
+}
+
+.cf-port::after {
+  font-size: 9px;
+  line-height: 1;
+  font-weight: 700;
+  pointer-events: none;
+}
+
+.cf-port-in::after {
+  content: "▸";
+}
+
+.cf-port-out::after {
+  content: "▸";
+}
+
+.cf-port-in-top::after {
+  content: "▾";
+}
+
+.cf-port-out-bottom::after {
+  content: "▾";
 }
 
 .cf-port-in {
@@ -549,7 +577,7 @@
   box-shadow: var(--shadow-float);
   pointer-events: auto;
   cursor: pointer;
-  z-index: 6;
+  z-index: 2;
   padding: 0;
   transition:
     transform var(--dur-fast) var(--ease-out),
@@ -586,7 +614,7 @@
   display: flex;
   flex-direction: column;
   overflow: visible;
-  z-index: 2;
+  z-index: 4;
 }
 
 .cf-node-root {
@@ -2888,6 +2916,136 @@ select.cf-llm-image-select {
 .cf-ingredients-neighbor-label.is-empty {
   font-style: italic;
   color: var(--color-ink-3);
+}
+
+.cf-root-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.85rem;
+  align-items: start;
+}
+
+.cf-root-col-configs {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding-right: 0.75rem;
+  border-right: 1px solid var(--color-rule-strong);
+}
+
+.cf-root-config-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.cf-root-config-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.cf-root-col-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-width: 0;
+}
+
+.cf-branch-objectives {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-top: 0.5rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--color-rule-strong);
+}
+
+.cf-media-objective.is-compact-gen {
+  padding: 0.4rem 0.5rem;
+  border-radius: 8px;
+  border: 1px solid var(--color-rule-strong);
+  background: var(--color-paper-3);
+}
+
+.cf-media-objective-empty {
+  font-size: 0.7rem;
+  color: var(--color-ink-3);
+  font-style: italic;
+  padding: 0.25rem 0;
+}
+
+.cf-char-grid {
+  display: grid;
+  gap: 0.35rem;
+  width: 100%;
+}
+
+.cf-char-grid.count-1 {
+  grid-template-columns: 1fr;
+}
+
+.cf-char-grid.count-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.cf-char-grid.count-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.cf-char-grid.count-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.cf-char-tile {
+  position: relative;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--color-rule-strong);
+  background: var(--color-code-bg);
+  aspect-ratio: 1 / 1;
+}
+
+.cf-char-grid.count-1 .cf-char-tile {
+  aspect-ratio: 4 / 3;
+}
+
+.cf-char-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.cf-char-gallery .cf-cand-grid.count-1 {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.cf-char-gallery .cf-cand-grid.count-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.cf-char-gallery .cf-cand-grid.count-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.cf-char-gallery .cf-cand-grid.count-4 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+
+.cf-char-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex-wrap: wrap;
 }
 
 @media (max-width: 720px) {
