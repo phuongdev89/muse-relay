@@ -20,7 +20,10 @@ import {
   targetKeyForSceneNode,
 } from "./characterScope.js";
 import { productionPolicy, qaFailureDecision } from "./productionSettings.js";
-import { prepareMuseImageReferences } from "./referenceContactSheet.js";
+import {
+  MUSE_DIRECT_IMAGE_REF_LIMIT,
+  prepareMuseImageReferences,
+} from "./referenceContactSheet.js";
 import { enqueueProductionImage } from "./imageJobs.js";
 import { validateRasterImage } from "./imageProviders.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -4000,8 +4003,10 @@ function dispatchNodeJob(opts: {
   const { m, state, progress, node, chosen, busyRecipients, isIngredients = false, precomputedImageRefs } = opts;
   const rnKey = node.targetType === "asset" ? assetNodeKey(node.assetIndex) : nodeKey(node.scene, node.node);
   const precomputed = node.kind === "image" ? precomputedImageRefs?.get(rnKey) : undefined;
-  const prompt = precomputed?.prompt ?? buildDispatchPrompt(state, progress, node);
-  const refs = precomputed?.refs ?? buildNodeRefs(state, node, isIngredients);
+  const rawPrompt = buildDispatchPrompt(state, progress, node);
+  const rawRefs = buildNodeRefs(state, node, isIngredients);
+  const prompt = precomputed?.prompt ?? rawPrompt;
+  const refs = precomputed?.refs ?? rawRefs;
   for (const ref of refs) {
     if (!getGatewayFileForOwner(ref, m.owner_id)) throw new Error("invalid_reference_file");
   }
@@ -4096,11 +4101,11 @@ function dispatchNodeJob(opts: {
       kind: node.kind,
       imageModel: false,
       targetLabel,
-      prompt,
+      prompt: rawPrompt,
       aspectRatio: effectiveAspectRatio || null,
       durationSeconds: node.kind === "video" ? (durationSeconds === 4 ? 5 : durationSeconds) : null,
       videoMode: node.kind === "video" ? (isIngredients ? "ingredients" : "frames") : null,
-      refs,
+      refs: rawRefs,
     },
   });
   return activeJob;
@@ -4716,7 +4721,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
           if (rn.kind !== "image") continue;
           const rnKey = rn.targetType === "asset" ? assetNodeKey(rn.assetIndex) : nodeKey(rn.scene, rn.node);
           const rawRefs = buildNodeRefs(preState, rn, preIsIngredients);
-          if (rawRefs.length > 8) {
+          if (rawRefs.length > MUSE_DIRECT_IMAGE_REF_LIMIT) {
             const rawPrompt = buildDispatchPrompt(preState, preProgress, rn);
             precomputedImageRefs.set(
               rnKey,

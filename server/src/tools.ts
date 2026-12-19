@@ -73,7 +73,10 @@ import {
 } from "./studioWorkspace.js";
 import { recordOfficeApprovalsFromStateDiff } from "./office.js";
 import { validateResourcePath } from "./resources.js";
-import { prepareMuseImageReferences } from "./referenceContactSheet.js";
+import {
+  MUSE_DIRECT_IMAGE_REF_LIMIT,
+  prepareMuseImageReferences,
+} from "./referenceContactSheet.js";
 import {
   conformGatewayVideoDuration,
   extractGatewayFileIds,
@@ -5100,7 +5103,7 @@ async function runSingleMuseGenerationJob(opts: {
 
       let groupedPrompt = prompt;
       let effectiveRefs = rawEffectiveRefs;
-      if (kind === "image" && rawEffectiveRefs.length > 8) {
+      if (kind === "image" && rawEffectiveRefs.length > MUSE_DIRECT_IMAGE_REF_LIMIT) {
         try {
           const prepared = await prepareMuseImageReferences({
             ownerId,
@@ -5209,7 +5212,6 @@ async function runSingleMuseGenerationJob(opts: {
             agentRef: null,
             recipient: targetMuse.recipient,
             assigneeName: targetMuse.name,
-            ...(finalPrompt !== groupedPrompt ? { assigneePrompt: finalPrompt } : {}),
             jobId: job.id,
             context: {
               scope: "studio_dispatch",
@@ -5217,11 +5219,11 @@ async function runSingleMuseGenerationJob(opts: {
               kind,
               imageModel: false,
               targetLabel,
-              prompt: groupedPrompt,
+              prompt,
               aspectRatio,
               durationSeconds: kind === "video" ? Math.max(5, durationSeconds) : null,
               videoMode: kind === "video" ? (opts.videoMode ?? null) : null,
-              refs: effectiveRefs,
+              refs: refPaths,
             },
           });
         } catch {
@@ -8765,23 +8767,10 @@ function resolveImageAgentForNode(
 function collectLlmNodeReferencePaths(
   state: Record<string, unknown>,
   target: LlmNodeTarget,
-  maxRefs: number,
 ): string[] {
   const charRefs = resolveCharacterRefsForTarget(state, target.nodeKey);
 
   if (target.kind === "asset") {
-    if (charRefs.length > maxRefs) {
-      throw new StudioError(
-        400,
-        "reference_limit_exceeded",
-        `Reference count (${charRefs.length}) exceeds max_input_images (${maxRefs})`,
-        {
-          max_input_images: maxRefs,
-          received_count: charRefs.length,
-          node_key: target.nodeKey,
-        },
-      );
-    }
     return charRefs;
   }
 
@@ -8818,18 +8807,6 @@ function collectLlmNodeReferencePaths(
     if (refPath && !merged.includes(refPath)) {
       merged.push(refPath);
     }
-  }
-  if (merged.length > maxRefs) {
-    throw new StudioError(
-      400,
-      "reference_limit_exceeded",
-      `Reference count (${merged.length}) exceeds max_input_images (${maxRefs})`,
-      {
-        max_input_images: maxRefs,
-        received_count: merged.length,
-        node_key: target.nodeKey,
-      },
-    );
   }
   return merged;
 }
@@ -9550,9 +9527,19 @@ async function generateWebLlmNodeImage(
     const config = parseImageConfig(agent.image_config_json ?? {});
     getImageEndpoints(agent.base_url);
 
-    const candidateRefPaths = target
-      ? collectLlmNodeReferencePaths(state, target, config.max_input_images)
-      : [];
+    const rawCandidateRefPaths = target ? collectLlmNodeReferencePaths(state, target) : [];
+    let promptWithSheetMapping = prompt;
+    let candidateRefPaths = rawCandidateRefPaths;
+    if (rawCandidateRefPaths.length > config.max_input_images) {
+      const prepared = await prepareMuseImageReferences({
+        ownerId,
+        refs: rawCandidateRefPaths,
+        prompt,
+        limit: config.max_input_images,
+      });
+      promptWithSheetMapping = prepared.prompt;
+      candidateRefPaths = prepared.refs;
+    }
     const refs: ImageReference[] = [];
     for (const rawRefPath of candidateRefPaths) {
       if (refs.length >= config.max_input_images) break;
@@ -9611,7 +9598,7 @@ async function generateWebLlmNodeImage(
     }
     const options = validateImageOptions(config, rawOptions);
 
-    const effectivePrompt = [agent.system_prompt?.trim(), prompt]
+    const effectivePrompt = [agent.system_prompt?.trim(), promptWithSheetMapping]
       .filter(Boolean)
       .join("\n\n");
 
