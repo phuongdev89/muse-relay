@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - Chỉnh đường nối, cổng vào duy nhất ở node kịch bản và bố cục gốc gia phả / node tài sản
+
+- **Bỏ đường nối cũ từ `root` tới `config` / `config_video` (`CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Xóa `top-img-cfg` và `top-vid-cfg` khỏi lớp SVG trên cả hai canvas Studio (bao gồm khi mở project đã lưu), giữ nguyên toàn bộ cấu hình ảnh/video và các đường nối hợp lệ.
+- **Một cổng vào ở cạnh trên node kịch bản (`CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Đặt cổng vào duy nhất của `branch_i` ở cạnh trên (`cf-port-in-top`), cho phép cả nhân vật và tài sản cùng nối chung.
+- **Đường nối theo hướng cổng (`dashboard/src/components/studio/canvasEdgeGeom.ts`, `CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Bổ sung `computeDirectionalBezier` tính tiếp tuyến theo hướng cổng ra (`right`/`bottom`) và cổng vào (`left`/`top`), giảm uốn vòng ngược khi kéo node sang phía đối diện hoặc đổi zoom.
+- **Cân cột phải gốc gia phả & nhóm nút node tài sản (`CinemaFlowCanvas.css`):** Cân chiều cao `.cf-root-col-main` theo cột cấu hình bên trái (`.cf-root-grid { align-items: stretch }`), ghim `.cf-root-io` ở đáy với nút Import/Export/Sample tự co giãn, và căn đều nhóm nút của `.cf-node-asset`.
+- **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A). Bổ sung test `computeDirectionalBezier` trong `server/tests/studio-canvas-dispatch.test.mts`.
+
 ## [Unreleased] - Cải tiến ô mục tiêu ảnh/video trên node kịch bản Ingredients (chiều cao cố định, cuộn riêng, View modal, xác nhận Gen lại)
 
 - **Ô mục tiêu ảnh & video gọn, đồng nhất & cuộn riêng (`dashboard/src/components/studio/MediaObjective.tsx`, `dashboard/src/components/views/CinemaFlowCanvas.css`):** Đặt chiều cao cố định `124px` cho `.cf-media-objective.is-compact-gen`, header nút thao tác cố định, phần nội dung `.cf-media-objective-body.nowheel` cuộn dọc độc lập mà không kéo/zoom canvas.
