@@ -99,6 +99,34 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
       setError(result.error);
       setLoading(false);
 
+      if (result.pending) {
+        setAsking(true);
+        let latest = result;
+        while (latest.pending && !controller.signal.aborted) {
+          await new Promise<void>((resolve) => {
+            const timer = window.setTimeout(resolve, 1500);
+            controller.signal.addEventListener(
+              "abort",
+              () => {
+                window.clearTimeout(timer);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          if (controller.signal.aborted) return;
+          latest = await getToolMediaObjective(projectId, mediaKey, controller.signal);
+          if (controller.signal.aborted) return;
+          if (latest.description) {
+            setCachedObjective(projectId, mediaKey, latest.description);
+            setDescription(latest.description);
+          }
+          setError(latest.error);
+        }
+        setAsking(false);
+        return;
+      }
+
       if (
         !manualGen &&
         result.description === null &&
@@ -153,6 +181,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
               <button
                 className="btn-ghost btn-xs cf-obj-view-btn"
                 type="button"
+                onMouseDown={(e) => e.stopPropagation()}
                 onClick={() => setViewOpen(true)}
                 title={lang === "vi" ? `Xem toàn văn ${objectiveTitle}` : `View full ${objectiveTitle}`}
                 aria-label={lang === "vi" ? `Xem ${objectiveTitle}` : `View ${objectiveTitle}`}
@@ -165,6 +194,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
               className={manualGen ? "btn-ghost btn-xs cf-obj-gen-btn" : "btn-ghost btn-xs"}
               type="button"
               disabled={regenDisabled}
+              onMouseDown={(e) => e.stopPropagation()}
               onClick={handleGenClick}
               title={t("cf.regenObjective")}
               aria-label={manualGen && !sanitizedHtml ? `Gen ${objectiveTitle}` : t("cf.regenObjective")}
