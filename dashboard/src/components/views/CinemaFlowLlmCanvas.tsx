@@ -4295,7 +4295,6 @@ export function CinemaFlowLlmCanvas(props: {
       isIngredients,
       scenes,
       assets,
-      canvas: persistableSnapshot,
     });
     triggerJsonDownload(payload, `${project.name.replace(/[^a-zA-Z0-9_-]+/g, "_")}_canvas.json`);
     setJsonStatus({ type: "ok", text: `Exported ${scenes.length} scenes.` });

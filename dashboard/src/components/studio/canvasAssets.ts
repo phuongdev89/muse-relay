@@ -386,18 +386,17 @@ export function resolveAssetRefPathsForTarget(
   return paths;
 }
 
-/** Builds a clean, mode-aware JSON export payload (omitting startPrompt/endPrompt in ingredients mode and including image/video objectives). */
+/** Builds a clean, single-source-of-truth storyboard JSON export payload (omitting startPrompt/endPrompt in ingredients mode and including image/video objectives). */
 export function buildCanvasExportPayload(opts: {
   projectId: string;
   topic: string;
   isIngredients: boolean;
   scenes: ReadonlyArray<CinemaFlowSceneState>;
   assets: ReadonlyArray<CinemaFlowAssetState>;
-  canvas: unknown;
 }) {
-  const { projectId, topic, isIngredients, scenes, assets, canvas } = opts;
+  const { projectId, topic, isIngredients, scenes, assets } = opts;
   return {
-    format: "cinemaflow-canvas-v1",
+    format: "cinemaflow-storyboard-v1",
     mode: isIngredients ? "ingredients" : "frames",
     topic,
     sceneCount: scenes.length,
@@ -447,6 +446,5 @@ export function buildCanvasExportPayload(opts: {
         stateChange: s.plan.stateChange,
       };
     }),
-    canvas,
   };
 }
