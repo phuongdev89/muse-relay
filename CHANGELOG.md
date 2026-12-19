@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Gộp tin giao việc x8 (8 tag, 1 prompt) & tự đóng gói contact sheet khi vượt ngưỡng 4 ảnh tham chiếu
+
+- **Gộp tin giao việc x8 (`server/src/tools.ts`, `server/src/cinemaManager.ts`):** Khi tạo ảnh nhiều phương án (`varyShot`), `runSingleMuseGenerationJob` chỉ gắn hậu tố biến thể góc máy vào prompt gửi cho worker (`relay_messages`), không truyền làm `assigneePrompt` khác biệt sang `logGroupedProjectDispatch`; đồng thời dùng prompt gốc và `refPaths` gốc để `dispatchKey` gom đủ 8 tag vào 1 prompt duy nhất và giữ badge tên tài nguyên gốc.
+- **Ngưỡng 4 ảnh & đóng gói contact sheet (`server/src/referenceContactSheet.ts`, `server/src/tools.ts`, `server/src/cinemaManager.ts`, `CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Đặt ngưỡng đóng gói `MUSE_DIRECT_IMAGE_REF_LIMIT = 4` (khớp giới hạn transport worker/provider), bỏ chặn 4 ảnh trên UI Studio và `collectLlmNodeReferencePaths`; khi có từ 5 ảnh tham chiếu trở lên (cả luồng Muse, Manager lẫn OpenAI image agent), backend tự ghép toàn bộ ảnh theo đúng thứ tự thành 1–4 contact sheet JPEG có nhãn `#1..#N` và bảng ánh xạ trong prompt, giữ nguyên báo lỗi rõ ràng nếu ảnh nguồn thiếu/hỏng.
+- **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A). Bổ sung test x8 + ngưỡng 4/5/10 ảnh trong `server/tests/studio-canvas-dispatch.test.mts`.
+
 ## [Unreleased] - Sửa modal View mục tiêu, đồng bộ Gen qua F5 và nối nhân vật vào node kịch bản
 
 - **Modal View mục tiêu (`dashboard/src/components/common/ui.tsx`, `dashboard/src/components/studio/MediaObjective.tsx`):** Đưa `Modal` ra `document.body` qua `createPortal` để modal không bị kẹt trong stacking context/transform của `.cf-world` / `.cf-node-branch`, giúp bấm nút `View` (và hộp thoại xác nhận Gen lại) hiển thị đúng trên canvas; chặn `onMouseDown` lan ra canvas trên hai nút `View`/`Gen`.

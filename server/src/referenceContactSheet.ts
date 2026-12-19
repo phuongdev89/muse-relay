@@ -6,7 +6,7 @@ import {
   resolveSafeDiskPath,
 } from "./files.js";
 
-export const MUSE_DIRECT_IMAGE_REF_LIMIT = 8;
+export const MUSE_DIRECT_IMAGE_REF_LIMIT = 4;
 const MAX_SHEETS = 8;
 const DEFAULT_CELL_SIZE = 440;
 const LABEL_BAR_HEIGHT = 34;
@@ -43,9 +43,9 @@ export interface ContactSheetPreparedResult {
 }
 
 /**
- * Prepares Muse image references:
- * - <= 8 references: passes through unchanged.
- * - > 8 references: composites all source images in exact order into labeled
+ * Prepares Muse/provider image references:
+ * - <= limit references (default 4): passes through unchanged.
+ * - > limit references: composites all source images in exact order into labeled
  *   contact sheet JPEG(s) via `sharp`, persists them in `relay_files` for the
  *   owner, and appends a deterministic `#index -> source` mapping to `prompt`.
  * Never silently drops missing/corrupt sources; throws a descriptive error so
@@ -56,12 +56,17 @@ export async function prepareMuseImageReferences(opts: {
   refs: readonly string[];
   prompt: string;
   threadId?: string;
+  limit?: number;
 }): Promise<ContactSheetPreparedResult> {
+  const effectiveLimit =
+    typeof opts.limit === "number" && Number.isInteger(opts.limit) && opts.limit >= 1
+      ? opts.limit
+      : MUSE_DIRECT_IMAGE_REF_LIMIT;
   const cleanRefs = opts.refs
     .map((r) => (typeof r === "string" ? r.trim() : ""))
     .filter(Boolean);
 
-  if (cleanRefs.length <= MUSE_DIRECT_IMAGE_REF_LIMIT) {
+  if (cleanRefs.length <= effectiveLimit) {
     return {
       refs: cleanRefs,
       prompt: opts.prompt,
@@ -100,8 +105,9 @@ export async function prepareMuseImageReferences(opts: {
     });
   }
 
-  // Group into <= MAX_SHEETS sheets (default 9 per 3x3 sheet, expanding if > 72).
-  const perSheet = Math.max(9, Math.ceil(sources.length / MAX_SHEETS));
+  // Group into <= maxSheets sheets (default 9 per 3x3 sheet, expanding if > 9 * maxSheets).
+  const maxSheets = Math.max(1, Math.min(MAX_SHEETS, effectiveLimit));
+  const perSheet = Math.max(9, Math.ceil(sources.length / maxSheets));
   const chunks: Array<typeof sources> = [];
   for (let i = 0; i < sources.length; i += perSheet) {
     chunks.push(sources.slice(i, i + perSheet));

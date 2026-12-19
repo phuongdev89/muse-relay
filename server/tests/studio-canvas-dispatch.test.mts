@@ -208,3 +208,110 @@ test("isValidCharacterTargetKey accepts branch_0 alongside assets in both Ingred
     assert.equal(isValidCharacterTargetKey("unknown_0", { sceneCount: 2, assetCount: 1, isIngredients }), false);
   }
 });
+
+test("x8 dispatch groups 8 assignees with 1 prompt and preserves all 8 job ids; contact sheets pack 5 and 10 refs above threshold 4", async () => {
+  const { MUSE_DIRECT_IMAGE_REF_LIMIT, prepareMuseImageReferences } = await import("../src/referenceContactSheet.js");
+  const { saveGatewayFile } = await import("../src/files.js");
+  const { default: sharp } = await import("sharp");
+  assert.equal(MUSE_DIRECT_IMAGE_REF_LIMIT, 4);
+
+  const ownerId = randomUUID();
+  const projectId = randomUUID();
+  const now = new Date().toISOString();
+
+  // Create 10 real 64x64 JPEG files via sharp & saveGatewayFile
+  const refPaths: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const buf = await sharp({
+      create: { width: 64, height: 64, channels: 3, background: { r: 20 + i * 20, g: 80, b: 140 } },
+    })
+      .jpeg({ quality: 80 })
+      .toBuffer();
+    const saved = saveGatewayFile({
+      ownerId,
+      uploaderKind: "owner",
+      filename: `ref_${i + 1}.jpg`,
+      mimeType: "image/jpeg",
+      buffer: buf,
+    });
+    refPaths.push(saved.gwPath);
+  }
+
+  db.prepare(
+    `INSERT INTO relay_tool_projects (id, owner_id, tool_id, name, description, openai_agent_id, muse_recipients_json, state_json, orchestrator, created_at, updated_at)
+     VALUES (?, ?, 'ingredients', 'X8 Ref Test', '', '', '[]', ?, 'cinema_manager', ?, ?)`,
+  ).run(
+    projectId,
+    ownerId,
+    JSON.stringify({
+      characters: [{ id: "c1", nameVi: "Nhân vật A", images: [{ id: "i1", file_path: refPaths[0] }] }],
+      assets: [{ id: "a1", nameVi: "Đạo cụ B", selected: { id: "s1", file_path: refPaths[1] } }],
+      scenes: [],
+    }),
+    now,
+    now,
+  );
+
+  // 4 refs: pass through unchanged
+  const res4 = await prepareMuseImageReferences({ ownerId, refs: refPaths.slice(0, 4), prompt: "Test prompt" });
+  assert.equal(res4.contactSheetsCreated, 0);
+  assert.equal(res4.refs.length, 4);
+  assert.equal(res4.prompt, "Test prompt");
+
+  // 5 refs: packed into 1 contact sheet (<= 4 files) with all 5 sources mapped
+  const res5 = await prepareMuseImageReferences({ ownerId, refs: refPaths.slice(0, 5), prompt: "Test prompt" });
+  assert.equal(res5.contactSheetsCreated, 1);
+  assert.equal(res5.refs.length, 1);
+  for (let i = 1; i <= 5; i++) {
+    assert.ok(res5.prompt.includes(`#${i}=ref_${i}.jpg`), `5-ref sheet mapping includes #${i}`);
+  }
+
+  // 10 refs: packed into 2 contact sheets (<= 4 files) with all 10 sources mapped
+  const res10 = await prepareMuseImageReferences({ ownerId, refs: refPaths, prompt: "Test prompt" });
+  assert.equal(res10.contactSheetsCreated, 2);
+  assert.equal(res10.refs.length, 2);
+  for (let i = 1; i <= 10; i++) {
+    assert.ok(res10.prompt.includes(`#${i}=ref_${i}.jpg`), `10-ref sheet mapping includes #${i}`);
+  }
+
+  // Missing source fails closed
+  await assert.rejects(
+    () => prepareMuseImageReferences({ ownerId, refs: [...refPaths.slice(0, 4), "gw://missing/nope.png"], prompt: "Test" }),
+    /contact_sheet_source_missing/,
+  );
+
+  // x8 dispatch grouping keeps 8 tags, 1 prompt, original ref badges, and 8 job_ids
+  const x8MsgIds = new Set<string>();
+  for (let i = 0; i < 8; i++) {
+    const id = logGroupedProjectDispatch({
+      projectId,
+      ownerId,
+      recipient: `muse-${i + 1}`,
+      assigneeName: `m${i + 1}`,
+      jobId: `x8-job-${i + 1}`,
+      context: {
+        scope: "studio_dispatch",
+        batchToken: "batch-x8",
+        kind: "image",
+        imageModel: false,
+        targetLabel: "S01_START",
+        prompt: "A lantern at dusk",
+        aspectRatio: "9:16",
+        durationSeconds: null,
+        videoMode: null,
+        refs: refPaths.slice(0, 5),
+      },
+    });
+    assert.ok(id);
+    x8MsgIds.add(id!);
+  }
+  assert.equal(x8MsgIds.size, 1, "x8 dispatches share 1 chat message");
+  const x8MsgId = [...x8MsgIds][0]!;
+  const msgRow = db.prepare("SELECT content FROM relay_openai_messages WHERE id = ?").get(x8MsgId) as { content: string };
+  assert.ok(msgRow.content.includes("@m1 @m2 @m3 @m4 @m5 @m6 @m7 @m8"));
+  assert.equal(msgRow.content.match(/Prompt: A lantern at dusk/g)?.length, 1);
+  assert.ok(msgRow.content.includes("[[ref:Nhân vật A]]"));
+  assert.ok(msgRow.content.includes("[[ref:Đạo cụ B]]"));
+  const logRow = db.prepare("SELECT job_ids_json FROM relay_project_dispatch_logs WHERE openai_message_id = ?").get(x8MsgId) as { job_ids_json: string };
+  assert.equal(JSON.parse(logRow.job_ids_json).length, 8);
+});

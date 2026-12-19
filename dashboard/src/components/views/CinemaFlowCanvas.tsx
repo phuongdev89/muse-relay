@@ -28,7 +28,6 @@ import {
 } from "../studio/canvasEdgeGeom";
 import { MediaObjective } from "../studio/MediaObjective";
 import {
-  MAX_IMAGE_REF_PATHS,
   MAX_VIDEO_REF_PATHS,
   isAssetNodeKey,
   parseAssetNodeKey,
@@ -2535,26 +2534,6 @@ export function CinemaFlowCanvas(props: {
     const sceneIndex = Number(match[2]);
     const frameKey = frameType === "start" ? "startFrame" : "endFrame";
     const localNodePrompt = scenesRef.current[sceneIndex]?.[frameKey]?.prompt?.trim() ?? "";
-    const status = getFrameDependencyStatus(
-      sceneIndex,
-      frameType,
-      scenesRef.current,
-      imageEdgesRef.current,
-    );
-    const charRefs = resolveCharacterRefPathsForTarget(
-      charactersRef.current,
-      characterEdgesRef.current,
-      nodeKey,
-      assetsRef.current,
-    );
-    const combinedRefs = Array.from(new Set([...charRefs, ...status.refFilePaths].filter(Boolean)));
-    const selectedAgent = activeImageAgents.find((a) => a.id === agentId);
-    const agentLimit = selectedAgent?.image_config?.max_input_images ?? MAX_IMAGE_REF_PATHS;
-    const refCheck = validateReferenceLimit(combinedRefs, Math.max(1, agentLimit));
-    if (!refCheck.ok) {
-      toast(refCheck.message);
-      return;
-    }
     const targetProjectId = project.id;
 
     setLlmImageBusy(true);

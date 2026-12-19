@@ -30,12 +30,9 @@ import {
 } from "../studio/canvasEdgeGeom";
 import { MediaObjective } from "../studio/MediaObjective";
 import {
-  MAX_IMAGE_REF_PATHS,
   MAX_VIDEO_REF_PATHS,
   mergeServerAddedAssets,
   remapAssetKeysAfterDelete,
-  resolveAssetImagePath,
-  validateReferenceLimit,
 } from "../studio/canvasAssets";
 import {
   hydrateCharactersAndEdges,
@@ -2483,40 +2480,6 @@ export function CinemaFlowLlmCanvas(props: {
         ? (assetsRef.current[index]?.prompt?.trim() ?? "")
         : (scenesRef.current[index]?.[nodeKind === "start" ? "startFrame" : "endFrame"]?.prompt?.trim() ?? "");
 
-    const charRefs = resolveCharacterRefPathsForTarget(
-      charactersRef.current,
-      characterEdgesRef.current,
-      nodeKey,
-      assetsRef.current,
-    );
-    const edgeRefs: string[] = [];
-    if (nodeKind !== "asset") {
-      for (const edge of imageEdgesRef.current) {
-        if (edge.to !== nodeKey) continue;
-        const assetMatch = parseAssetNodeKey(edge.from);
-        if (assetMatch) {
-          const ap = resolveAssetImagePath(assetsRef.current[assetMatch.index]);
-          if (ap && !edgeRefs.includes(ap)) edgeRefs.push(ap);
-          continue;
-        }
-        const frameMatch = parseFrameNodeKey(edge.from);
-        if (frameMatch) {
-          const srcScene = scenesRef.current[frameMatch.index];
-          const srcFrame =
-            frameMatch.type === "start" ? srcScene?.startFrame : srcScene?.endFrame;
-          const fp = srcFrame?.selected?.file_path?.trim();
-          if (fp && !edgeRefs.includes(fp)) edgeRefs.push(fp);
-        }
-      }
-    }
-    const combinedRefs = Array.from(new Set([...charRefs, ...edgeRefs].filter(Boolean)));
-    const selectedAgent = activeImageAgents.find((a) => a.id === agentId);
-    const agentLimit = selectedAgent?.image_config?.max_input_images ?? MAX_IMAGE_REF_PATHS;
-    const refCheck = validateReferenceLimit(combinedRefs, Math.max(1, agentLimit));
-    if (!refCheck.ok) {
-      toast(refCheck.message);
-      return;
-    }
     const targetProjectId = project.id;
 
     setLlmImageBusy(true);
