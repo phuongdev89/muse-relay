@@ -30,6 +30,7 @@ import { MediaObjective } from "../studio/MediaObjective";
 import {
   MAX_VIDEO_REF_PATHS,
   buildCanvasExportPayload,
+  getSampleCanvasJsonData,
   isAssetNodeKey,
   parseAssetNodeKey,
   parseCanvasImportV2,
@@ -193,51 +194,6 @@ const WONDER_MINIS_KNOWLEDGE = {
       "Strict causal dependency: Hook S01 starts the story arc. Each subsequent scene S(n) naturally develops and builds upon the preceding scene S(n-1) to ensure flawless visual continuity across the entire production.",
   },
 };
-
-const SAMPLE_STORYBOARD_DATA = {
-  topic: "Golden artisan pancakes, culinary perfection",
-  sceneCount: 3,
-  scenes: [
-    {
-      id: "S01",
-      nameVi: "Gourmet pancake mở màn",
-      role: "hook",
-      durationSeconds: 5,
-      startPrompt:
-        "A masterfully prepared stack of golden fluffy pancakes on a modern ceramic plate, glistening butter melting on top, gourmet kitchen lighting",
-      endPrompt:
-        "Warm amber maple syrup drizzled lavishly over the stack, gentle steam rising gracefully into the air",
-      videoPrompt:
-        "Rich golden maple syrup cascades down over the warm fluffy pancake stack in slow motion, studio culinary lighting, smooth locked-off camera shot",
-    },
-    {
-      id: "S02",
-      nameVi: "Rót bột bánh vào chảo nóng",
-      role: "setup",
-      durationSeconds: 6,
-      startPrompt:
-        "Shimmering melted butter in a heavy-bottomed gourmet skillet, a stainless steel ladle pouring smooth creamy batter",
-      endPrompt:
-        "Three perfectly round golden pancakes cooking in the skillet, aerated bubbles forming across the surface",
-      videoPrompt:
-        "Smooth creamy batter streams down from ladle forming golden circular discs in sizzling pan, delicate steam rising, locked professional shot",
-    },
-    {
-      id: "S03",
-      nameVi: "Lật bánh vàng ruộm và thưởng thức",
-      role: "reward",
-      durationSeconds: 6,
-      startPrompt:
-        "A chef spatula sliding smoothly under the first pancake, golden-brown caramelized base revealed",
-      endPrompt:
-        "The plated stack garnished with fresh organic berries, a fork cutting an appetizing tender bite, ultimate culinary reward",
-      videoPrompt:
-        "Chef spatula flips pancake with effortless fluid flick showing golden toasted crust, slow motion plating with berries and syrup, cinematic quality",
-    },
-  ],
-};
-
-const SAMPLE_STORYBOARD_JSON = JSON.stringify(SAMPLE_STORYBOARD_DATA, null, 2);
 
 function clampDuration(raw: unknown, fallback = 8): number {
   const num = typeof raw === "number" && Number.isFinite(raw) ? Math.round(raw) : fallback;
@@ -8732,36 +8688,47 @@ export function CinemaFlowCanvas(props: {
         <Modal open wide onClose={() => setShowSampleModal(false)} labelledBy="cf-sample-title">
           <h2 id="cf-sample-title">{t("cf.sampleModalTitle")}</h2>
           <p className="lead">{t("cf.sampleModalDesc")}</p>
-          <pre className="cf-sample-pre">{SAMPLE_STORYBOARD_JSON}</pre>
-          <div className="actions">
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={() => {
-                void copyText(SAMPLE_STORYBOARD_JSON).then((ok) => {
-                  if (ok) {
-                    setCopiedSample(true);
-                    window.setTimeout(() => setCopiedSample(false), 1800);
-                  }
-                });
-              }}
-            >
-              <span>{copiedSample ? t("common.copied") : t("cf.copySampleBtn")}</span>
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() =>
-                triggerJsonDownload(SAMPLE_STORYBOARD_DATA, "storyboard_sample_prompts.json")
-              }
-            >
-              <DownloadIcon size={14} />
-              <span>{t("cf.downloadSampleBtn")}</span>
-            </button>
-            <button type="button" className="btn-ghost" onClick={() => setShowSampleModal(false)}>
-              {t("common.close")}
-            </button>
-          </div>
+          {(() => {
+            const sampleData = getSampleCanvasJsonData(isIngredients);
+            const sampleJson = JSON.stringify(sampleData, null, 2);
+            return (
+              <>
+                <pre className="cf-sample-pre">{sampleJson}</pre>
+                <div className="actions">
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => {
+                      void copyText(sampleJson).then((ok) => {
+                        if (ok) {
+                          setCopiedSample(true);
+                          window.setTimeout(() => setCopiedSample(false), 1800);
+                        }
+                      });
+                    }}
+                  >
+                    <span>{copiedSample ? t("common.copied") : t("cf.copySampleBtn")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() =>
+                      triggerJsonDownload(
+                        sampleData,
+                        isIngredients ? "ingredients_sample_v2.json" : "storyboard_sample_v2.json",
+                      )
+                    }
+                  >
+                    <DownloadIcon size={14} />
+                    <span>{t("cf.downloadSampleBtn")}</span>
+                  </button>
+                  <button type="button" className="btn-ghost" onClick={() => setShowSampleModal(false)}>
+                    {t("common.close")}
+                  </button>
+                </div>
+              </>
+            );
+          })()}
         </Modal>
       )}
 
