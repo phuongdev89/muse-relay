@@ -311,24 +311,26 @@ test("x8 dispatch groups 8 assignees with 1 prompt and preserves all 8 job ids; 
   assert.equal(resMultiNodes.contactSheetsCreated, 3);
   assert.equal(resMultiNodes.refs.length, 3);
 
-  // Overflow after grouping (1 char + 1 asset + 8 single-image nodes = 10 files > 8) -> packs loose nodes, keeps <= 8
-  const resOverflow = await prepareMuseImageReferences({
-    ownerId,
-    refs: refPaths.slice(0, 10),
-    prompt: "Overflow prompt",
-    groups: [
-      { groupId: "characters", kind: "character", label: "Characters", refs: [refPaths[0]!] },
-      { groupId: "assets", kind: "asset", label: "Assets", refs: [refPaths[1]!] },
-      ...refPaths.slice(2, 10).map((p, idx) => ({
-        groupId: `n_${idx}`,
-        kind: "node" as const,
-        label: `Node ${idx + 1}`,
-        refs: [p],
-      })),
-    ],
-  });
-  assert.ok(resOverflow.refs.length <= 8, "overflow packs loose nodes to stay within 8-file transport limit");
-  assert.equal(resOverflow.contactSheetsCreated, 3, "characters sheet + assets sheet + packed loose nodes sheet");
+  // Overflow after grouping (1 char + 1 asset + 8 single-image nodes = 10 units > 8) -> fails clearly without merging loose nodes
+  await assert.rejects(
+    () =>
+      prepareMuseImageReferences({
+        ownerId,
+        refs: refPaths.slice(0, 10),
+        prompt: "Overflow prompt",
+        groups: [
+          { groupId: "characters", kind: "character", label: "Characters", refs: [refPaths[0]!] },
+          { groupId: "assets", kind: "asset", label: "Assets", refs: [refPaths[1]!] },
+          ...refPaths.slice(2, 10).map((p, idx) => ({
+            groupId: `n_${idx}`,
+            kind: "node" as const,
+            label: `Node ${idx + 1}`,
+            refs: [p],
+          })),
+        ],
+      }),
+    /contact_sheet_exceeds_transport_limit:10>8/,
+  );
 
   // Missing source fails closed
   await assert.rejects(
