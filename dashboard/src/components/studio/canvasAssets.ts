@@ -4,7 +4,9 @@ import type {
   CinemaFlowEdge,
   CinemaFlowMediaRef,
   CinemaFlowNodePosition,
+  CinemaFlowSceneState,
 } from "../../types";
+import { getCachedObjective } from "./mediaObjectiveStore";
 
 export const MAX_IMAGE_REF_PATHS = 4;
 export const MAX_VIDEO_REF_PATHS = 5;
@@ -382,4 +384,69 @@ export function resolveAssetRefPathsForTarget(
     }
   }
   return paths;
+}
+
+/** Builds a clean, mode-aware JSON export payload (omitting startPrompt/endPrompt in ingredients mode and including image/video objectives). */
+export function buildCanvasExportPayload(opts: {
+  projectId: string;
+  topic: string;
+  isIngredients: boolean;
+  scenes: ReadonlyArray<CinemaFlowSceneState>;
+  assets: ReadonlyArray<CinemaFlowAssetState>;
+  canvas: unknown;
+}) {
+  const { projectId, topic, isIngredients, scenes, assets, canvas } = opts;
+  return {
+    format: "cinemaflow-canvas-v1",
+    mode: isIngredients ? "ingredients" : "frames",
+    topic,
+    sceneCount: scenes.length,
+    exportedAt: new Date().toISOString(),
+    ...(assets.length > 0
+      ? {
+          assets: assets.map((a) => ({
+            id: a.id,
+            nameVi: a.nameVi,
+            kind: a.kind,
+            prompt: a.prompt,
+            ...(a.usesCharacterRef !== undefined ? { usesCharacterRef: a.usesCharacterRef } : {}),
+          })),
+        }
+      : {}),
+    scenes: scenes.map((s) => {
+      const imageObjective =
+        getCachedObjective(projectId, JSON.stringify(["image", "start", s.plan.id])) ?? "";
+      const videoObjective =
+        getCachedObjective(projectId, JSON.stringify(["video", "video", s.plan.id])) ?? "";
+      const videoPrompt = s.video.customVideoPrompt ?? s.plan.videoPrompt;
+      if (isIngredients) {
+        return {
+          id: s.plan.id,
+          nameVi: s.plan.nameVi,
+          role: s.plan.role,
+          durationSeconds: s.plan.durationSeconds,
+          imageObjective,
+          imagePrompt: s.startFrame.prompt,
+          videoObjective,
+          videoPrompt,
+          scaleAnchorDesc: s.plan.scaleAnchorDesc,
+          stateChange: s.plan.stateChange,
+        };
+      }
+      return {
+        id: s.plan.id,
+        nameVi: s.plan.nameVi,
+        role: s.plan.role,
+        durationSeconds: s.plan.durationSeconds,
+        ...(imageObjective ? { imageObjective } : {}),
+        startPrompt: s.startFrame.prompt,
+        endPrompt: s.endFrame.prompt,
+        ...(videoObjective ? { videoObjective } : {}),
+        videoPrompt,
+        scaleAnchorDesc: s.plan.scaleAnchorDesc,
+        stateChange: s.plan.stateChange,
+      };
+    }),
+    canvas,
+  };
 }

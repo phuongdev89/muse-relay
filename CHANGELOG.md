@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Dọn gọn Export JSON cho Ingredients (bỏ startPrompt/endPrompt, thêm mục tiêu ảnh/video)
+
+- **Export JSON theo chế độ (`dashboard/src/components/studio/canvasAssets.ts`, `CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Tạo helper chung `buildCanvasExportPayload` đưa phần thông tin kịch bản (`format`, `mode`, `topic`, `sceneCount`, `exportedAt`, `assets`, `scenes`) lên đầu file và chuyển snapshot `canvas` xuống cuối, bỏ `imageEdges` trùng lặp. Với chế độ `ingredients`, `scenes` xuất `imageObjective`, `imagePrompt`, `videoObjective`, `videoPrompt` thay cho `startPrompt`/`endPrompt`; đồng thời hỗ trợ import lại các trường `imagePrompt`/`image_prompt`.
+- **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A).
+
 ## [Unreleased] - Ẩn tạm nút Hỏi tiến độ và khôi phục đường nối giữa node ảnh Start và End
 
 - **Ẩn nút "Hỏi tiến độ" (`dashboard/src/components/chat/ProgressBlock.tsx`):** Tạm ẩn `AskProgressControl` (trả `null`) trong khung chat do worker/agent chưa hỗ trợ lệnh `/progress`.
