@@ -286,28 +286,9 @@ export async function prepareMuseImageReferences(opts: {
       }
     }
 
-    // If grouped output still exceeds transport limit, pack loose single-image nodes together
-    // without mixing characters/assets or multi-image nodes.
-    let finalUnits = units;
-    if (finalUnits.length > effectiveLimit) {
-      const singleUnits = finalUnits.filter((u): u is Extract<OutputUnit, { kind: "single" }> => u.kind === "single");
-      const sheetUnits = finalUnits.filter((u) => u.kind === "sheet");
-      if (singleUnits.length > 1 && sheetUnits.length + 1 <= effectiveLimit) {
-        finalUnits = [
-          ...sheetUnits,
-          {
-            kind: "sheet",
-            label: "Nodes",
-            filename: "contact-sheet-nodes.jpg",
-            items: singleUnits.map((u) => u.item),
-          },
-        ];
-      }
-    }
-
-    if (finalUnits.length > effectiveLimit) {
+    if (units.length > effectiveLimit) {
       throw new Error(
-        `contact_sheet_exceeds_transport_limit:${finalUnits.length}>${effectiveLimit}`,
+        `contact_sheet_exceeds_transport_limit:${units.length}>${effectiveLimit}`,
       );
     }
 
@@ -315,7 +296,7 @@ export async function prepareMuseImageReferences(opts: {
     const mappingLines: string[] = [];
     let contactSheetsCreated = 0;
 
-    for (const unit of finalUnits) {
+    for (const unit of units) {
       if (unit.kind === "single") {
         outRefs.push(unit.item.gwPath);
         mappingLines.push(
