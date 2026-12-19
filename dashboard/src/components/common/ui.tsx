@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { tNow, useLang, type I18nKey } from "../../lib/i18n";
 
 // ---- toast -----------------------------------------------------------------
@@ -134,7 +135,7 @@ export function Modal(props: {
   const cls = ["dialog", "fade", wide ? "dialog-wide" : "", dialogClassName ?? ""]
     .filter(Boolean)
     .join(" ");
-  return (
+  const content = (
     <div
       className={overlayCls}
       role="dialog"
@@ -158,6 +159,7 @@ export function Modal(props: {
       {belowDialog}
     </div>
   );
+  return typeof document !== "undefined" ? createPortal(content, document.body) : content;
 }
 
 // ---- form bits -------------------------------------------------------------

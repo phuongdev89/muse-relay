@@ -197,3 +197,14 @@ test("root bottom output port centers edges to scene script nodes even when root
   const draggedAbove = computeDirectionalBezier(pOut.x, pOut.y, 120, 40, "bottom", "top");
   assert.ok(draggedAbove.d.startsWith("M 430 600 C 430 "), "dragged above still exits downward from root bottom port");
 });
+
+test("isValidCharacterTargetKey accepts branch_0 alongside assets in both Ingredients and Start-End Frames", async () => {
+  const { isValidCharacterTargetKey } = await import("../../dashboard/src/components/studio/canvasCharacters.ts");
+  for (const isIngredients of [true, false]) {
+    assert.equal(isValidCharacterTargetKey("branch_0", { sceneCount: 2, assetCount: 1, isIngredients }), true);
+    assert.equal(isValidCharacterTargetKey("root", { sceneCount: 2, assetCount: 1, isIngredients }), true);
+    assert.equal(isValidCharacterTargetKey("asset_0", { sceneCount: 2, assetCount: 1, isIngredients }), true);
+    assert.equal(isValidCharacterTargetKey("branch_5", { sceneCount: 2, assetCount: 1, isIngredients }), false);
+    assert.equal(isValidCharacterTargetKey("unknown_0", { sceneCount: 2, assetCount: 1, isIngredients }), false);
+  }
+});

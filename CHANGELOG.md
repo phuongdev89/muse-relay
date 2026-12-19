@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Sửa modal View mục tiêu, đồng bộ Gen qua F5 và nối nhân vật vào node kịch bản
+
+- **Modal View mục tiêu (`dashboard/src/components/common/ui.tsx`, `dashboard/src/components/studio/MediaObjective.tsx`):** Đưa `Modal` ra `document.body` qua `createPortal` để modal không bị kẹt trong stacking context/transform của `.cf-world` / `.cf-node-branch`, giúp bấm nút `View` (và hộp thoại xác nhận Gen lại) hiển thị đúng trên canvas; chặn `onMouseDown` lan ra canvas trên hai nút `View`/`Gen`.
+- **Đồng bộ Gen mục tiêu qua F5 (`server/src/tools.ts`, `dashboard/src/lib/api.ts`, `dashboard/src/components/studio/MediaObjective.tsx`):** `GET /api/tools/projects/:id/media-objective` trả thêm cờ `pending` từ `pendingMediaObjectives`; sau khi F5 trong lúc Gen đang chờ LLM, `MediaObjective` giữ trạng thái đang hỏi và tự poll `GET` mỗi 1,5 giây cho tới khi có kết quả đã lưu (cập nhật cả node kịch bản và preview qua `mediaObjectiveStore`) mà không gửi lại yêu cầu Gen mới.
+- **Nối nhân vật vào cổng trên node kịch bản (`CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Bỏ điều kiện `outSide === "bottom"` chặn nhầm sau khi cổng ra của node nhân vật đã chuyển xuống cạnh đáy (và đổi `handleCharacterOutputPortMouseDown` sang `outSide: "bottom"` ở `CinemaFlowLlmCanvas`), cho phép cả nhân vật và tài sản nối chung vào cổng trên của `branch_i` trên cả Ingredients và Start-End Frames.
+- **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A).
+
 ## [Unreleased] - Cổng ra gốc gia phả & sắp xếp lại nút node tài sản
 
 - **Cổng ra trên gốc gia phả (`CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`, `canvasEdgeGeom.ts`, `CinemaFlowCanvas.css`):** Bổ sung cổng ra có mũi tên `.cf-port-out-bottom.cf-port-root.cf-port-structural` ở cạnh đáy node `root`, đo chiều cao thực tế của `.cf-node-root` qua `ResizeObserver` và dùng `getBottomPortWorldPos` / `getTopPortWorldPos` + `computeDirectionalBezier(..., "bottom", "top")` để mọi đường `root -> branch_i` (và `root -> asset_i`) xuất phát đúng tâm cổng trên cả Ingredients và Start-End Frames (kể cả khi kéo node, zoom và auto arrange).

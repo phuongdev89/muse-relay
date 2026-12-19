@@ -4565,10 +4565,9 @@ export function CinemaFlowLlmCanvas(props: {
   const [hoveredInPort, setHoveredInPort] = useState<string | null>(null);
 
   const tryAddCharacterEdge = useCallback(
-    (fromKey: string, toKey: string, outSide?: "right" | "bottom") => {
+    (fromKey: string, toKey: string, _outSide?: "right" | "bottom") => {
       const normalizedFrom = normalizeCharacterNodeKey(fromKey);
       if (
-        outSide === "bottom" ||
         !isValidCharacterTargetKey(toKey, {
           sceneCount: scenesRef.current.length,
           assetCount: assetsRef.current.length,
@@ -5409,7 +5408,7 @@ export function CinemaFlowLlmCanvas(props: {
       setConnecting({
         fromKey: charId,
         kind: "character",
-        outSide: "right",
+        outSide: "bottom",
         startX: startPos.x,
         startY: startPos.y,
         curX: startPos.x,

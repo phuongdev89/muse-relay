@@ -5884,7 +5884,6 @@ export function CinemaFlowCanvas(props: {
       if (isCharacterNodeKey(fromKey)) {
         const normalizedFrom = normalizeCharacterNodeKey(fromKey);
         if (
-          outSide === "bottom" ||
           !isValidCharacterTargetKey(toKey, {
             sceneCount: scenesRef.current.length,
             assetCount: assetsRef.current.length,

@@ -2955,7 +2955,11 @@ export async function getToolMediaObjective(projectId: string, mediaKey: string,
     `/api/tools/projects/${encodeURIComponent(projectId)}/media-objective?${query}`,
     { signal },
   );
-  return { description: typeof payload?.description === "string" ? payload.description : null, error };
+  return {
+    description: typeof payload?.description === "string" ? payload.description : null,
+    pending: payload?.pending === true,
+    error,
+  };
 }
 
 export async function describeToolMediaObjective(

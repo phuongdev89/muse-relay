@@ -4299,7 +4299,11 @@ function handleGetMediaObjective(req: Request, res: Response): void {
     res.status(400).json({ error: "invalid_media_key" });
     return;
   }
-  res.json({ description: getMediaObjective(project.id, mediaKey) });
+  const key = `${project.id}:${mediaKey}`;
+  res.json({
+    description: getMediaObjective(project.id, mediaKey),
+    pending: pendingMediaObjectives.has(key),
+  });
 }
 
 function formatMediaObjectiveChatText(html: string): string {
