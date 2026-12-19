@@ -7200,7 +7200,7 @@ export function CinemaFlowLlmCanvas(props: {
                             <strong>{branchChars.map((c) => c.nameVi).join(", ")}</strong>
                           </div>
                         )}
-                        <div className="cf-branch-meta">
+                        <div className="cf-branch-meta nowheel">
                           <p title={scene.plan.stateChange}>
                             <strong>{t("cf.stateChangeLabel")}</strong> {scene.plan.stateChange}
                           </p>

@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Đồng bộ mục tiêu ảnh/video hai chiều giữa preview và node kịch bản, đổi tiêu đề và cuộn Biến chuyển / Thước đo
+
+- **Đồng bộ mục tiêu hai chiều (`dashboard/src/components/studio/mediaObjectiveStore.ts`, `MediaObjective.tsx`):** Bổ sung store cache + pub/sub theo cặp `projectId:mediaKey` giúp `MediaObjective` ở modal preview và node kịch bản (`branch_i`) tự cập nhật lẫn nhau ngay khi Gen hoặc Gen lại thành công mà không cần tải lại, đồng thời giữ cô lập ảnh/video và không ghi nhầm khi đổi cảnh/phương án lúc request đang chạy.
+- **Tiêu đề node kịch bản & cuộn Biến chuyển / Thước đo (`dashboard/src/lib/i18n.ts`, `CinemaFlowCanvas.css`, `CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Đổi tiêu đề hai ô mục tiêu trên node kịch bản thành `"Mục tiêu của ảnh"` và `"Mục tiêu của video"`; bỏ cắt dòng `.cf-branch-meta p` để hiển thị đầy đủ `Biến chuyển` và `Thước đo` với xuống dòng trong khung cuộn `.cf-branch-meta.nowheel` (`max-height: 120px`, không kéo canvas).
+- **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A). Bổ sung test đồng bộ hai chiều và cô lập cảnh/loại media trong `scripts/canvas-preview-tests.mts`.
+
 ## [Unreleased] - Chỉnh đường nối, cổng vào duy nhất ở node kịch bản và bố cục gốc gia phả / node tài sản
 
 - **Bỏ đường nối cũ từ `root` tới `config` / `config_video` (`CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Xóa `top-img-cfg` và `top-vid-cfg` khỏi lớp SVG trên cả hai canvas Studio (bao gồm khi mở project đã lưu), giữ nguyên toàn bộ cấu hình ảnh/video và các đường nối hợp lệ.
