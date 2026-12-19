@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { describeToolMediaObjective, getToolMediaObjective } from "../../lib/api";
 import { useLang } from "../../lib/i18n";
-import { RefreshIcon } from "../common/Icons";
+import { EyeIcon, RefreshIcon, XIcon } from "../common/Icons";
+import { Modal } from "../common/ui";
 import { sanitizeObjectiveHtml } from "./sanitizeObjectiveHtml";
+
+/** Returns true when regenerating an objective that already has content requires user confirmation. */
+export function shouldConfirmObjectiveRegen(hasContent: boolean): boolean {
+  return hasContent;
+}
 
 export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacterReference, manualGen = false }: {
   projectId: string;
@@ -17,6 +23,10 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [asking, setAsking] = useState(false);
+  const [viewOpen, setViewOpen] = useState(false);
+  const [confirmRegenOpen, setConfirmRegenOpen] = useState(false);
+  const viewTitleId = useId();
+  const confirmTitleId = useId();
   const request = useRef<AbortController | null>(null);
   const autoRequestedKey = useRef<string | null>(null);
 
@@ -91,45 +101,138 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   );
 
   const regenDisabled = !prompt.trim() || loading || asking;
+  const objectiveTitle = t(kind === "image" ? "cf.imageObjective" : "cf.videoObjective");
+
+  const handleGenClick = () => {
+    if (regenDisabled) return;
+    if (manualGen && shouldConfirmObjectiveRegen(Boolean(sanitizedHtml))) {
+      setConfirmRegenOpen(true);
+      return;
+    }
+    void runDescribe(true);
+  };
 
   return (
-    <section
-      className={`cf-media-objective${manualGen ? " is-compact-gen" : ""}`}
-      aria-label={t(kind === "image" ? "cf.imageObjective" : "cf.videoObjective")}
-    >
-      <div className="cf-media-objective-header">
-        <strong>{t(kind === "image" ? "cf.imageObjective" : "cf.videoObjective")}</strong>
-        <button
-          className={manualGen && !sanitizedHtml ? "btn-ghost btn-xs cf-obj-gen-btn" : "btn-ghost btn-xs"}
-          type="button"
-          disabled={regenDisabled}
-          onClick={() => void runDescribe(true)}
-          title={t("cf.regenObjective")}
-          aria-label={manualGen && !sanitizedHtml ? `Gen ${t(kind === "image" ? "cf.imageObjective" : "cf.videoObjective")}` : t("cf.regenObjective")}
-        >
-          {manualGen && !sanitizedHtml ? (
-            <span>{asking ? "..." : "Gen"}</span>
-          ) : (
-            <RefreshIcon size={13} className={asking ? "cf-spin" : undefined} />
-          )}
-        </button>
-      </div>
-      {sanitizedHtml && (
-        <div
-          className="cf-media-objective-body"
-          aria-live="polite"
-          dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
-        />
-      )}
-      {loading && <p role="status">{t("cf.loadingObjective")}</p>}
-      {!loading && asking && !sanitizedHtml && <p role="status">{t("cf.askingObjective")}</p>}
-      {!loading && !asking && !sanitizedHtml && manualGen && (
-        <div className="cf-media-objective-empty">
-          <span>{prompt.trim() ? (lang === "vi" ? "Chưa có mục tiêu" : "No objective yet") : t("cf.noObjectivePrompt")}</span>
+    <>
+      <section
+        className={`cf-media-objective${manualGen ? " is-compact-gen" : ""}`}
+        aria-label={objectiveTitle}
+      >
+        <div className="cf-media-objective-header">
+          <strong>{objectiveTitle}</strong>
+          <div className="cf-media-objective-actions">
+            {manualGen && sanitizedHtml && (
+              <button
+                className="btn-ghost btn-xs cf-obj-view-btn"
+                type="button"
+                onClick={() => setViewOpen(true)}
+                title={lang === "vi" ? `Xem toàn văn ${objectiveTitle}` : `View full ${objectiveTitle}`}
+                aria-label={lang === "vi" ? `Xem ${objectiveTitle}` : `View ${objectiveTitle}`}
+              >
+                <EyeIcon size={12} />
+                <span>View</span>
+              </button>
+            )}
+            <button
+              className={manualGen ? "btn-ghost btn-xs cf-obj-gen-btn" : "btn-ghost btn-xs"}
+              type="button"
+              disabled={regenDisabled}
+              onClick={handleGenClick}
+              title={t("cf.regenObjective")}
+              aria-label={manualGen && !sanitizedHtml ? `Gen ${objectiveTitle}` : t("cf.regenObjective")}
+            >
+              {manualGen && !sanitizedHtml ? (
+                <span>{asking ? "..." : "Gen"}</span>
+              ) : (
+                <RefreshIcon size={13} className={asking ? "cf-spin" : undefined} />
+              )}
+            </button>
+          </div>
         </div>
+        {sanitizedHtml && (
+          <div
+            className={`cf-media-objective-body${manualGen ? " nowheel" : ""}`}
+            aria-live="polite"
+            dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+          />
+        )}
+        {loading && <p role="status">{t("cf.loadingObjective")}</p>}
+        {!loading && asking && !sanitizedHtml && <p role="status">{t("cf.askingObjective")}</p>}
+        {!loading && !asking && !sanitizedHtml && manualGen && (
+          <div className="cf-media-objective-empty">
+            <span>{prompt.trim() ? (lang === "vi" ? "Chưa có mục tiêu" : "No objective yet") : t("cf.noObjectivePrompt")}</span>
+          </div>
+        )}
+        {!loading && !asking && !sanitizedHtml && !manualGen && !prompt.trim() && <p>{t("cf.noObjectivePrompt")}</p>}
+        {error && <p role="alert">{error}</p>}
+      </section>
+
+      {manualGen && (
+        <>
+          <Modal
+            open={viewOpen}
+            onClose={() => setViewOpen(false)}
+            labelledBy={viewTitleId}
+            dialogClassName="cf-objective-view-dialog"
+          >
+            <div className="cf-preview-head">
+              <h2 id={viewTitleId}>{objectiveTitle}</h2>
+              <button
+                type="button"
+                className="btn-ghost cf-preview-close"
+                onClick={() => setViewOpen(false)}
+                aria-label={t("common.close")}
+                title={t("common.close")}
+              >
+                <XIcon size={15} />
+              </button>
+            </div>
+            <div
+              className="cf-objective-view-body"
+              dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+            />
+            <div className="actions">
+              <button type="button" className="btn-ghost" onClick={() => setViewOpen(false)}>
+                {t("common.close")}
+              </button>
+            </div>
+          </Modal>
+
+          <Modal
+            open={confirmRegenOpen}
+            onClose={() => setConfirmRegenOpen(false)}
+            labelledBy={confirmTitleId}
+          >
+            <h2 id={confirmTitleId}>
+              {lang === "vi" ? `Tạo lại ${objectiveTitle}?` : `Regenerate ${objectiveTitle}?`}
+            </h2>
+            <p className="lead">
+              {lang === "vi"
+                ? "Mục tiêu hiện tại đã có nội dung. Anh có chắc muốn gửi yêu cầu tạo lại và ghi đè nội dung này không?"
+                : "This objective already has content. Send a request to regenerate and replace it?"}
+            </p>
+            <div className="actions">
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setConfirmRegenOpen(false)}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setConfirmRegenOpen(false);
+                  void runDescribe(true);
+                }}
+              >
+                {lang === "vi" ? "Xác nhận Gen lại" : "Confirm regenerate"}
+              </button>
+            </div>
+          </Modal>
+        </>
       )}
-      {!loading && !asking && !sanitizedHtml && !manualGen && !prompt.trim() && <p>{t("cf.noObjectivePrompt")}</p>}
-      {error && <p role="alert">{error}</p>}
-    </section>
+    </>
   );
 }
