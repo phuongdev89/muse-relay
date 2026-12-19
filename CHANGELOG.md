@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Ẩn node END và sửa đường nối IMAGES → VIDEO trên canvas Desk/LLM ở chế độ Ingredients
+
+- **`CinemaFlowLlmCanvas.tsx`:** Khi `isIngredients` là `true` (các project `ingredients` do `muse-desk` hoặc LLM Manager điều phối), ẩn node `END` (`{!isIngredients && renderFrameNode("end", ...)}`), đổi nhãn node ảnh thành `${scene.plan.id}_IMAGES`, và nối cạnh dọc `ev-${idx}` từ `startPos` → `videoPos` thay vì `endPos` → `videoPos`.
+- **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A).
+
 ## [Unreleased] - Định dạng Export/Import JSON `cinemaflow-canvas-v2` đầy đủ cấu hình project, node, path tài nguyên và đường nối
 
 - **Export/Import JSON `cinemaflow-canvas-v2` (`dashboard/src/components/studio/canvasAssets.ts`, `CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** `buildCanvasExportPayload` xuất cấu trúc `cinemaflow-canvas-v2` không trùng lặp prompt, gồm: `project` (cấu hình riêng của project: `aspectRatio`, `genCountPerNode`, `videoAspectRatio`, `videoGenCountPerNode`, `defaultVideoDuration`, `autoSequential`, `autoReuseImages`, `deskQualityTier`, `deskQaMode`, `imageAgentId`, `managerTimeoutSeconds`, `qaPassScore`, `maxQaFails`, `imageQaFailsBeforeFallback`), `nodes` (`characters`, `assets`, `scenes` kèm `image.objective`/`video.objective` và đầy đủ path tài nguyên `candidates`/`selected`/`selectedImages`/`file_path`, `release`, `timelinePreview`, `positions`, `referenceOrder`) và `edges` (`characterEdges`, `imageEdges`, `videoEdges`); riêng chế độ `ingredients` không còn `startPrompt`/`endPrompt`. Bổ sung `parseCanvasImportV2` để import lại toàn bộ cấu hình, node, path tài nguyên, mục tiêu và đường nối (vẫn tương thích `cinemaflow-canvas-v1` và JSON kịch bản đơn giản), và cập nhật modal **Mẫu JSON** (`getSampleCanvasJsonData`) theo đúng định dạng `cinemaflow-canvas-v2` của từng chế độ (`ingredients` / `frames`).

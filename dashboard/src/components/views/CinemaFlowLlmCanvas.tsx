@@ -5818,7 +5818,7 @@ export function CinemaFlowLlmCanvas(props: {
                   )}
                   {renderVerticalEdge(
                     `ev-${idx}`,
-                    endPos,
+                    isIngredients ? startPos : endPos,
                     videoPos,
                     CARD_WIDTH,
                     FRAME_HEIGHT,
@@ -6862,7 +6862,10 @@ export function CinemaFlowLlmCanvas(props: {
             ) => {
               const frame = frameType === "start" ? scene.startFrame : scene.endFrame;
               const nodeKey = `${frameType}_${idx}`;
-              const label = `${scene.plan.id}_${frameType.toUpperCase()}`;
+              const isIngNode = isIngredients && frameType === "start";
+              const label = isIngNode
+                ? `${scene.plan.id}_IMAGES`
+                : `${scene.plan.id}_${frameType.toUpperCase()}`;
               const frameProgress = computeNodeCandidateProgress({
                 readyCount: frame.candidates.length,
                 expectedTotal: frameTotalMap[nodeKey] ?? imageCount,
@@ -7168,11 +7171,11 @@ export function CinemaFlowLlmCanvas(props: {
                   );
                 })()}
 
-                {/* Tier 2: START Frame */}
+                {/* Tier 2: START / INGREDIENTS Frame */}
                 {renderFrameNode("start", startPos, startStatus)}
 
-                {/* Tier 3: END Frame */}
-                {renderFrameNode("end", endPos, endStatus)}
+                {/* Tier 3: END Frame (Start-End Frames only) */}
+                {!isIngredients && renderFrameNode("end", endPos, endStatus)}
 
                 {/* Tier 4: VIDEO */}
                 {(() => {
