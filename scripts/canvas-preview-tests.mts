@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {canvasPreviewImages,canvasPreviewVideos,candidateIndexAfterDeletion,getPreviewNeighborLabel,previewImageGallery,previewVideoGallery,canvasFrameCandidatePreviews,canvasVideoCandidatePreviews,canvasAssetCandidatePreviews,canvasPreviewObjective,getPreviousFrameNodePreview,detectMediaOrientation,parseAspectRatioDimensions,computePreviewStageFrame,computeNodeCandidateProgress,filterDeletedMediaRefs} from '../dashboard/src/components/studio/canvasPreview.js';
 import {shouldConfirmObjectiveRegen} from '../dashboard/src/components/studio/MediaObjective.js';
+import {clearObjectiveCacheForTests,getCachedObjective,setCachedObjective,subscribeObjective} from '../dashboard/src/components/studio/mediaObjectiveStore.js';
 const image=(file_path:string)=>({id:file_path,file_path});
 const remaining=[image('before'),image('after'),image('last')] as any[];
 assert.equal(candidateIndexAfterDeletion(remaining,1),1,'deleting the middle opens the following image');
@@ -246,6 +247,25 @@ try{
  assert.throws(()=>validateParams('chat',{prompt:viUnit.repeat(6001)}));
  assert.equal(shouldConfirmObjectiveRegen(false),false,'empty objective generates directly without confirmation');
  assert.equal(shouldConfirmObjectiveRegen(true),true,'populated objective requires confirmation before regenerating');
+
+ // Two-way objective sync store: preview <-> branch node, scene & media isolation
+ clearObjectiveCacheForTests();
+ const branchImgEvents:string[]=[];
+ const branchVidEvents:string[]=[];
+ const previewOtherSceneEvents:string[]=[];
+ const unsubImg=subscribeObjective('proj-1','["image","start","S01"]',(d)=>branchImgEvents.push(d));
+ const unsubVid=subscribeObjective('proj-1','["video","video","S01"]',(d)=>branchVidEvents.push(d));
+ const unsubOther=subscribeObjective('proj-1','["image","start","S02"]',(d)=>previewOtherSceneEvents.push(d));
+ // Preview finishes Gen for S01 image while user switched preview to S02
+ setCachedObjective('proj-1','["image","start","S01"]','Mục tiêu ảnh S01');
+ assert.deepEqual(branchImgEvents,['Mục tiêu ảnh S01'],'preview Gen updates S01 image box immediately');
+ assert.deepEqual(branchVidEvents,[],'S01 video box stays independent');
+ assert.deepEqual(previewOtherSceneEvents,[],'switched S02 scene is not polluted');
+ // Branch Regenerate updates preview cache
+ setCachedObjective('proj-1','["video","video","S01"]','Mục tiêu video S01 v2');
+ assert.deepEqual(branchVidEvents,['Mục tiêu video S01 v2']);
+ assert.equal(getCachedObjective('proj-1','["video","video","S01"]'),'Mục tiêu video S01 v2');
+ unsubImg();unsubVid();unsubOther();
  const {db}=await import('../server/src/db.js');db.close();
  console.log('PASS: incomplete shots, gallery wrap, candidate indices, video exclusion, and 4–10 second relay validation');
 }finally{await rm(dir,{recursive:true,force:true});}

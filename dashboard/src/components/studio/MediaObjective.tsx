@@ -3,6 +3,11 @@ import { describeToolMediaObjective, getToolMediaObjective } from "../../lib/api
 import { useLang } from "../../lib/i18n";
 import { EyeIcon, RefreshIcon, XIcon } from "../common/Icons";
 import { Modal } from "../common/ui";
+import {
+  getCachedObjective,
+  setCachedObjective,
+  subscribeObjective,
+} from "./mediaObjectiveStore";
 import { sanitizeObjectiveHtml } from "./sanitizeObjectiveHtml";
 
 /** Returns true when regenerating an objective that already has content requires user confirmation. */
@@ -19,9 +24,11 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   manualGen?: boolean;
 }) {
   const { t, lang } = useLang();
-  const [description, setDescription] = useState<string | null>(null);
+  const [description, setDescription] = useState<string | null>(
+    () => getCachedObjective(projectId, mediaKey) ?? null,
+  );
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => getCachedObjective(projectId, mediaKey) === undefined);
   const [asking, setAsking] = useState(false);
   const [viewOpen, setViewOpen] = useState(false);
   const [confirmRegenOpen, setConfirmRegenOpen] = useState(false);
@@ -33,6 +40,8 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   const runDescribe = useCallback(async (force: boolean, signal?: AbortSignal) => {
     const trimmedPrompt = prompt.trim();
     if (!trimmedPrompt) return;
+    const targetProjectId = projectId;
+    const targetMediaKey = mediaKey;
     let controller: AbortController | null = null;
     let activeSignal = signal;
     if (!activeSignal) {
@@ -43,14 +52,17 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
     }
     setAsking(true);
     setError(null);
-    const result = await describeToolMediaObjective(projectId, {
-      media_key: mediaKey,
+    const result = await describeToolMediaObjective(targetProjectId, {
+      media_key: targetMediaKey,
       prompt: trimmedPrompt,
       kind,
       language: lang,
       has_character_reference: hasCharacterReference,
       ...(force ? { force: true } : {}),
     }, activeSignal);
+    if (result.description) {
+      setCachedObjective(targetProjectId, targetMediaKey, result.description);
+    }
     if (activeSignal.aborted) return;
     if (result.description) {
       setDescription(result.description);
@@ -60,18 +72,30 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   }, [hasCharacterReference, kind, lang, mediaKey, projectId, prompt]);
 
   useEffect(() => {
+    return subscribeObjective(projectId, mediaKey, (nextDesc) => {
+      setDescription(nextDesc);
+      setError(null);
+      setLoading(false);
+    });
+  }, [mediaKey, projectId]);
+
+  useEffect(() => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     const compositeKey = `${projectId}:${mediaKey}`;
-    setDescription(null);
+    const cached = getCachedObjective(projectId, mediaKey);
+    setDescription(cached ?? null);
     setError(null);
-    setLoading(true);
+    setLoading(cached === undefined);
     setAsking(false);
 
     void getToolMediaObjective(projectId, mediaKey, controller.signal).then(async (result) => {
       if (controller.signal.aborted) return;
-      setDescription(result.description);
+      if (result.description) {
+        setCachedObjective(projectId, mediaKey, result.description);
+      }
+      setDescription(result.description ?? getCachedObjective(projectId, mediaKey) ?? null);
       setError(result.error);
       setLoading(false);
 
@@ -101,7 +125,11 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   );
 
   const regenDisabled = !prompt.trim() || loading || asking;
-  const objectiveTitle = t(kind === "image" ? "cf.imageObjective" : "cf.videoObjective");
+  const objectiveTitle = t(
+    manualGen
+      ? (kind === "image" ? "cf.branchImageObjective" : "cf.branchVideoObjective")
+      : (kind === "image" ? "cf.imageObjective" : "cf.videoObjective"),
+  );
 
   const handleGenClick = () => {
     if (regenDisabled) return;
