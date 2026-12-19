@@ -209,21 +209,22 @@ test("isValidCharacterTargetKey accepts branch_0 alongside assets in both Ingred
   }
 });
 
-test("x8 dispatch groups 8 assignees with 1 prompt and preserves all 8 job ids; contact sheets pack 5 and 10 refs above threshold 4", async () => {
+test("x8 dispatch groups 8 assignees with 1 prompt and preserves all 8 job ids; Muse image refs send 1-8 direct and >=9 grouped sheets", async () => {
   const { MUSE_DIRECT_IMAGE_REF_LIMIT, prepareMuseImageReferences } = await import("../src/referenceContactSheet.js");
+  const { validateParams } = await import("../src/relay/validation.js");
   const { saveGatewayFile } = await import("../src/files.js");
   const { default: sharp } = await import("sharp");
-  assert.equal(MUSE_DIRECT_IMAGE_REF_LIMIT, 4);
+  assert.equal(MUSE_DIRECT_IMAGE_REF_LIMIT, 8);
 
   const ownerId = randomUUID();
   const projectId = randomUUID();
   const now = new Date().toISOString();
 
-  // Create 10 real 64x64 JPEG files via sharp & saveGatewayFile
+  // Create 12 real 64x64 JPEG files via sharp & saveGatewayFile
   const refPaths: string[] = [];
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 12; i++) {
     const buf = await sharp({
-      create: { width: 64, height: 64, channels: 3, background: { r: 20 + i * 20, g: 80, b: 140 } },
+      create: { width: 64, height: 64, channels: 3, background: { r: 20 + i * 18, g: 80, b: 140 } },
     })
       .jpeg({ quality: 80 })
       .toBuffer();
@@ -245,38 +246,93 @@ test("x8 dispatch groups 8 assignees with 1 prompt and preserves all 8 job ids; 
     ownerId,
     JSON.stringify({
       characters: [{ id: "c1", nameVi: "Nhân vật A", images: [{ id: "i1", file_path: refPaths[0] }] }],
-      assets: [{ id: "a1", nameVi: "Đạo cụ B", selected: { id: "s1", file_path: refPaths[1] } }],
+      assets: [{ id: "a1", nameVi: "Đạo cụ B", selected: { id: "s1", file_path: refPaths[5] } }],
       scenes: [],
     }),
     now,
     now,
   );
 
-  // 4 refs: pass through unchanged
-  const res4 = await prepareMuseImageReferences({ ownerId, refs: refPaths.slice(0, 4), prompt: "Test prompt" });
-  assert.equal(res4.contactSheetsCreated, 0);
-  assert.equal(res4.refs.length, 4);
-  assert.equal(res4.prompt, "Test prompt");
-
-  // 5 refs: packed into 1 contact sheet (<= 4 files) with all 5 sources mapped
-  const res5 = await prepareMuseImageReferences({ ownerId, refs: refPaths.slice(0, 5), prompt: "Test prompt" });
-  assert.equal(res5.contactSheetsCreated, 1);
-  assert.equal(res5.refs.length, 1);
-  for (let i = 1; i <= 5; i++) {
-    assert.ok(res5.prompt.includes(`#${i}=ref_${i}.jpg`), `5-ref sheet mapping includes #${i}`);
+  // 1, 5, and 8 refs: pass through directly and pass validateParams("image", ...)
+  for (const count of [1, 5, 8]) {
+    const resDirect = await prepareMuseImageReferences({
+      ownerId,
+      refs: refPaths.slice(0, count),
+      prompt: "Test prompt",
+    });
+    assert.equal(resDirect.contactSheetsCreated, 0, `${count} refs sends directly`);
+    assert.equal(resDirect.refs.length, count);
+    assert.equal(resDirect.prompt, "Test prompt");
+    const validated = validateParams("image", {
+      prompt: resDirect.prompt,
+      reference_file_paths: resDirect.refs,
+    });
+    assert.equal((validated.params.reference_file_paths as string[]).length, count);
   }
 
-  // 10 refs: packed into 2 contact sheets (<= 4 files) with all 10 sources mapped
-  const res10 = await prepareMuseImageReferences({ ownerId, refs: refPaths, prompt: "Test prompt" });
-  assert.equal(res10.contactSheetsCreated, 2);
-  assert.equal(res10.refs.length, 2);
+  // 5 characters + 2 assets + 3 single-image nodes (= 10 > 8) -> 2 sheets + 3 loose images = 5 files
+  const resGrouped = await prepareMuseImageReferences({
+    ownerId,
+    refs: refPaths.slice(0, 10),
+    prompt: "Test prompt",
+    groups: [
+      { groupId: "characters", kind: "character", label: "Characters", refs: refPaths.slice(0, 5) },
+      { groupId: "assets", kind: "asset", label: "Assets", refs: refPaths.slice(5, 7) },
+      { groupId: "node_0", kind: "node", label: "S01 Start", refs: [refPaths[7]!] },
+      { groupId: "node_1", kind: "node", label: "S02 Start", refs: [refPaths[8]!] },
+      { groupId: "node_2", kind: "node", label: "S03 Start", refs: [refPaths[9]!] },
+    ],
+  });
+  assert.equal(resGrouped.contactSheetsCreated, 2);
+  assert.equal(resGrouped.refs.length, 5, "2 sheets + 3 loose images = 5 files");
+  assert.equal(resGrouped.refs[2], refPaths[7]);
+  assert.equal(resGrouped.refs[3], refPaths[8]);
+  assert.equal(resGrouped.refs[4], refPaths[9]);
   for (let i = 1; i <= 10; i++) {
-    assert.ok(res10.prompt.includes(`#${i}=ref_${i}.jpg`), `10-ref sheet mapping includes #${i}`);
+    assert.ok(resGrouped.prompt.includes(`#${i}=ref_${i}.jpg`), `grouped mapping includes #${i}`);
   }
+  const validatedGrouped = validateParams("image", {
+    prompt: resGrouped.prompt,
+    reference_file_paths: resGrouped.refs,
+  });
+  assert.equal((validatedGrouped.params.reference_file_paths as string[]).length, 5);
+
+  // Multiple multi-image nodes (2 chars + Node A 4 imgs + Node B 4 imgs = 10 > 8) -> 3 separate sheets
+  const resMultiNodes = await prepareMuseImageReferences({
+    ownerId,
+    refs: refPaths.slice(0, 10),
+    prompt: "Multi node prompt",
+    groups: [
+      { groupId: "characters", kind: "character", label: "Characters", refs: refPaths.slice(0, 2) },
+      { groupId: "node_a", kind: "node", label: "Node A", refs: refPaths.slice(2, 6) },
+      { groupId: "node_b", kind: "node", label: "Node B", refs: refPaths.slice(6, 10) },
+    ],
+  });
+  assert.equal(resMultiNodes.contactSheetsCreated, 3);
+  assert.equal(resMultiNodes.refs.length, 3);
+
+  // Overflow after grouping (1 char + 1 asset + 8 single-image nodes = 10 files > 8) -> packs loose nodes, keeps <= 8
+  const resOverflow = await prepareMuseImageReferences({
+    ownerId,
+    refs: refPaths.slice(0, 10),
+    prompt: "Overflow prompt",
+    groups: [
+      { groupId: "characters", kind: "character", label: "Characters", refs: [refPaths[0]!] },
+      { groupId: "assets", kind: "asset", label: "Assets", refs: [refPaths[1]!] },
+      ...refPaths.slice(2, 10).map((p, idx) => ({
+        groupId: `n_${idx}`,
+        kind: "node" as const,
+        label: `Node ${idx + 1}`,
+        refs: [p],
+      })),
+    ],
+  });
+  assert.ok(resOverflow.refs.length <= 8, "overflow packs loose nodes to stay within 8-file transport limit");
+  assert.equal(resOverflow.contactSheetsCreated, 3, "characters sheet + assets sheet + packed loose nodes sheet");
 
   // Missing source fails closed
   await assert.rejects(
-    () => prepareMuseImageReferences({ ownerId, refs: [...refPaths.slice(0, 4), "gw://missing/nope.png"], prompt: "Test" }),
+    () => prepareMuseImageReferences({ ownerId, refs: [...refPaths.slice(0, 8), "gw://missing/nope.png"], prompt: "Test" }),
     /contact_sheet_source_missing/,
   );
 
@@ -299,7 +355,7 @@ test("x8 dispatch groups 8 assignees with 1 prompt and preserves all 8 job ids; 
         aspectRatio: "9:16",
         durationSeconds: null,
         videoMode: null,
-        refs: refPaths.slice(0, 5),
+        refs: refPaths.slice(0, 10),
       },
     });
     assert.ok(id);
