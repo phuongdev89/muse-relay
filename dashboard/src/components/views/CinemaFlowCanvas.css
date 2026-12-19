@@ -497,6 +497,16 @@
   border-color: #ec4899;
 }
 
+.cf-port-root {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.cf-port-structural {
+  pointer-events: none;
+  cursor: default;
+}
+
 .cf-port:hover,
 .cf-port.active,
 .cf-port.hovered {
@@ -2978,17 +2988,43 @@ select.cf-llm-image-select {
   min-width: 78px;
 }
 
-.cf-node-asset .cf-row-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.35rem;
+.cf-node-asset .cf-node-head .cf-row-actions {
+  flex-shrink: 0;
+  gap: 0.25rem;
 }
 
-.cf-node-asset .cf-row-actions > label,
-.cf-node-asset .cf-row-actions > button {
-  flex: 1 1 0;
+.cf-node-asset .cf-node-head .cf-row-actions > button {
+  flex: 0 0 auto;
+  min-width: 1.75rem;
+  min-height: 1.75rem;
+  padding: 0.22rem 0.42rem;
   justify-content: center;
+}
+
+.cf-asset-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 0.4rem;
+  width: 100%;
+}
+
+.cf-asset-actions > .cf-asset-action-btn,
+.cf-asset-actions > button {
+  width: 100%;
+  min-width: 0;
+  min-height: 2rem;
+  padding: 0.34rem 0.65rem;
+  justify-content: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+
+.cf-asset-actions > .btn-ghost.cf-asset-action-btn,
+.cf-asset-actions > button.btn-ghost {
+  border-color: var(--color-rule);
 }
 
 .cf-branch-objectives {

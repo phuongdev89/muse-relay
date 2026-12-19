@@ -16,7 +16,11 @@ const {
   resolveAssetRefPathsForTarget,
 } = await import("../../dashboard/src/components/studio/canvasAssets.ts");
 const { computeAutoArrangeLayout } = await import("../../dashboard/src/lib/canvasArrange.ts");
-const { computeDirectionalBezier } = await import("../../dashboard/src/components/studio/canvasEdgeGeom.ts");
+const {
+  computeDirectionalBezier,
+  getBottomPortWorldPos,
+  getTopPortWorldPos,
+} = await import("../../dashboard/src/components/studio/canvasEdgeGeom.ts");
 
 test.after(async () => {
   await new Promise((r) => setTimeout(r, 120));
@@ -172,4 +176,24 @@ test("computeDirectionalBezier aligns with port directions and avoids exaggerate
 
   const reverse = computeDirectionalBezier(600, 300, 100, 300, "right", "left");
   assert.ok(Math.abs(reverse.midY - 300) <= 100, "reverse horizontal drag does not loop wildly");
+});
+
+test("root bottom output port centers edges to scene script nodes even when root grows or branch is dragged above", () => {
+  const rootPos = { x: 100, y: 80 };
+  const rootW = 660;
+  const rootMeasuredH = 520;
+  const branchPos = { x: 240, y: 740 };
+  const branchW = 300;
+
+  const pOut = getBottomPortWorldPos(rootPos, rootW, rootMeasuredH);
+  const pIn = getTopPortWorldPos(branchPos, branchW);
+  assert.deepEqual(pOut, { x: 430, y: 600 });
+  assert.deepEqual(pIn, { x: 390, y: 740 });
+
+  const geom = computeDirectionalBezier(pOut.x, pOut.y, pIn.x, pIn.y, "bottom", "top");
+  assert.ok(geom.d.startsWith("M 430 600 C 430 "), "root -> branch starts at exact bottom port center");
+  assert.ok(geom.d.endsWith(" 390 740"), "root -> branch ends at exact branch top port center");
+
+  const draggedAbove = computeDirectionalBezier(pOut.x, pOut.y, 120, 40, "bottom", "top");
+  assert.ok(draggedAbove.d.startsWith("M 430 600 C 430 "), "dragged above still exits downward from root bottom port");
 });

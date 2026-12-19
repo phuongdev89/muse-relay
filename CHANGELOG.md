@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Cổng ra gốc gia phả & sắp xếp lại nút node tài sản
+
+- **Cổng ra trên gốc gia phả (`CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`, `canvasEdgeGeom.ts`, `CinemaFlowCanvas.css`):** Bổ sung cổng ra có mũi tên `.cf-port-out-bottom.cf-port-root.cf-port-structural` ở cạnh đáy node `root`, đo chiều cao thực tế của `.cf-node-root` qua `ResizeObserver` và dùng `getBottomPortWorldPos` / `getTopPortWorldPos` + `computeDirectionalBezier(..., "bottom", "top")` để mọi đường `root -> branch_i` (và `root -> asset_i`) xuất phát đúng tâm cổng trên cả Ingredients và Start-End Frames (kể cả khi kéo node, zoom và auto arrange).
+- **Nhóm nút node tài sản (`CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`, `CinemaFlowCanvas.css`):** Tách `.cf-asset-actions` (grid `repeat(auto-fit, minmax(112px, 1fr))`, chiều cao & viền đồng nhất, tự xuống hàng khi node hẹp) khỏi `.cf-node-head .cf-row-actions` để nút xóa `✕` ở header không bị giãn và các nút thao tác tài sản gọn, cân đối hơn.
+- **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A). Bổ sung test tọa độ tâm cổng `root -> branch` trong `server/tests/studio-canvas-dispatch.test.mts`.
+
 ## [Unreleased] - Đồng bộ mục tiêu ảnh/video hai chiều giữa preview và node kịch bản, đổi tiêu đề và cuộn Biến chuyển / Thước đo
 
 - **Đồng bộ mục tiêu hai chiều (`dashboard/src/components/studio/mediaObjectiveStore.ts`, `MediaObjective.tsx`):** Bổ sung store cache + pub/sub theo cặp `projectId:mediaKey` giúp `MediaObjective` ở modal preview và node kịch bản (`branch_i`) tự cập nhật lẫn nhau ngay khi Gen hoặc Gen lại thành công mà không cần tải lại, đồng thời giữ cô lập ảnh/video và không ghi nhầm khi đổi cảnh/phương án lúc request đang chạy.

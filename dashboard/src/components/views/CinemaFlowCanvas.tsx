@@ -21,7 +21,11 @@ import { downloadGatewayFile, ResourceThumbImage, ResourceVideoPlayer } from "..
 import { downloadReleaseZipArchive, ReleaseNodeCard } from "../studio/ReleaseNodeCard";
 import { TimelinePreviewNodeCard } from "../studio/TimelinePreviewNodeCard";
 import { CinemaFlowPreviewModal } from "../studio/CinemaFlowPreviewModal";
-import { computeDirectionalBezier } from "../studio/canvasEdgeGeom";
+import {
+  computeDirectionalBezier,
+  getBottomPortWorldPos,
+  getTopPortWorldPos,
+} from "../studio/canvasEdgeGeom";
 import { MediaObjective } from "../studio/MediaObjective";
 import {
   MAX_IMAGE_REF_PATHS,
@@ -1952,6 +1956,23 @@ export function CinemaFlowCanvas(props: {
     zoom: 0.72,
   });
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const rootNodeRef = useRef<HTMLDivElement | null>(null);
+  const [rootMeasuredHeight, setRootMeasuredHeight] = useState<number>(ROOT_HEIGHT);
+  useEffect(() => {
+    const el = rootNodeRef.current;
+    if (!el) return;
+    const measure = () => {
+      const next = Math.round(el.offsetHeight);
+      if (next > 0) {
+        setRootMeasuredHeight((prev) => (prev === next ? prev : next));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [project.id]);
   const centeredProjectIdRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (hydratedProjectIdRef.current !== project.id) return;
@@ -5802,10 +5823,10 @@ export function CinemaFlowCanvas(props: {
     (nodeKey: string, side: "in" | "out", targetKey?: string): CinemaFlowNodePosition => {
       const pos = getNodePos(nodeKey);
       if (side === "in" && nodeKey === "root") {
-        return {
-          x: pos.x + Math.round(ROOT_WIDTH / 2),
-          y: pos.y,
-        };
+        return getTopPortWorldPos(pos, ROOT_WIDTH);
+      }
+      if (side === "out" && nodeKey === "root") {
+        return getBottomPortWorldPos(pos, ROOT_WIDTH, rootMeasuredHeight);
       }
       if (side === "in" && isBranchNodeKey(nodeKey)) {
         return {
@@ -5851,7 +5872,7 @@ export function CinemaFlowCanvas(props: {
         y: pos.y + (side === "out" ? PORT_OUT_Y_OFFSET : PORT_IN_Y_OFFSET),
       };
     },
-    [getNodePos],
+    [getNodePos, rootMeasuredHeight],
   );
 
   const tryAddEdge = useCallback(
@@ -6259,21 +6280,18 @@ export function CinemaFlowCanvas(props: {
     arrowId: string,
     muted = false,
   ) => {
-    const x1 = fromPos.x + fromW / 2;
-    const y1 = fromPos.y + fromH;
-    const x2 = toPos.x + toW / 2;
-    const y2 = toPos.y;
-    const dy = Math.max(30, Math.abs(y2 - y1) * 0.5);
-    const d = `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
+    const p1 = getBottomPortWorldPos(fromPos, fromW, fromH);
+    const p2 = getTopPortWorldPos(toPos, toW);
+    const { d } = computeDirectionalBezier(p1.x, p1.y, p2.x, p2.y, "bottom", "top");
     return (
       <FlowGradientEdge
         key={key}
         id={key}
         d={d}
-        x1={x1}
-        y1={y1}
-        x2={x2}
-        y2={y2}
+        x1={p1.x}
+        y1={p1.y}
+        x2={p2.x}
+        y2={p2.y}
         color={color}
         strokeWidth={2.2}
         strokeDasharray={muted ? "5 5" : undefined}
@@ -6630,7 +6648,7 @@ export function CinemaFlowCanvas(props: {
                     rootPos,
                     branchPos,
                     ROOT_WIDTH,
-                    ROOT_HEIGHT,
+                    rootMeasuredHeight,
                     CARD_WIDTH,
                     "var(--color-accent)",
                     "accent",
@@ -7045,9 +7063,14 @@ export function CinemaFlowCanvas(props: {
 
           {/* 3. ROOT NODE */}
           <div
+            ref={rootNodeRef}
             className="cf-node cf-node-root"
             style={{ left: rootPos.x, top: rootPos.y, width: ROOT_WIDTH, minHeight: ROOT_HEIGHT }}
           >
+            <span
+              className="cf-port cf-port-out-bottom cf-port-root cf-port-structural"
+              aria-hidden="true"
+            />
             <button
               type="button"
               className={`cf-port cf-port-in-top cf-port-char${
@@ -7484,9 +7507,13 @@ export function CinemaFlowCanvas(props: {
                       setAssets((prev) => prev.map((a, i) => (i === idx ? { ...a, prompt: val } : a)));
                     }}
                   />
-                  <div className="cf-row-actions">
-                    <label className="btn-ghost btn-sm" style={{ cursor: "pointer" }}>
-                      Tải ảnh lên
+                  <div className="cf-asset-actions">
+                    <label
+                      className="btn-ghost btn-sm cf-asset-action-btn"
+                      aria-label={t("cf.uploadFrameBtn")}
+                    >
+                      <UploadIcon size={12} />
+                      <span>Tải ảnh lên</span>
                       <input
                         type="file"
                         accept="image/*"
@@ -7522,11 +7549,13 @@ export function CinemaFlowCanvas(props: {
                     </label>
                     <button
                       type="button"
-                      className="btn btn-sm"
+                      className="btn btn-sm cf-asset-action-btn"
                       disabled={managerRunning || asset.isGenerating || !asset.prompt.trim()}
                       onClick={() => void handleGenerateAssetImages(idx)}
+                      aria-label={asset.isGenerating ? "Đang tạo..." : "Tạo ảnh"}
                     >
-                      {asset.isGenerating ? "Đang tạo..." : "Tạo ảnh"}
+                      <WandIcon size={12} />
+                      <span>{asset.isGenerating ? "Đang tạo..." : "Tạo ảnh"}</span>
                     </button>
                   </div>
                 </div>
