@@ -415,19 +415,35 @@ export function ConversationRoom(props: {
     return names.length > 0 ? names : undefined;
   }, [conversation.participants, museByRef, oaiByRef]);
   const renderBubbleText = (text: string) => {
-    const segments = splitAgentBadgeSegments(text, bubbleMentionNames, {
-      includeAll: showMentions,
+    const parts = text.split(/(\[\[ref:[^\]]+\]\])/g);
+    const nodes: import("react").ReactNode[] = [];
+    parts.forEach((part, partIdx) => {
+      const refMatch = /^\[\[ref:([^\]]+)\]\]$/.exec(part);
+      if (refMatch) {
+        nodes.push(
+          <span key={`ref-${partIdx}`} className="chat-ref-badge" title={refMatch[1]}>
+            {refMatch[1]}
+          </span>,
+        );
+        return;
+      }
+      if (!part) return;
+      const segments = splitAgentBadgeSegments(part, bubbleMentionNames, {
+        includeAll: showMentions,
+      });
+      segments.forEach((seg, i) => {
+        nodes.push(
+          seg.type === "mention" ? (
+            <span key={`m-${partIdx}-${i}`} className={`mention-badge${seg.all ? " is-all" : ""}`}>
+              {seg.text}
+            </span>
+          ) : (
+            <span key={`t-${partIdx}-${i}`}>{seg.text}</span>
+          ),
+        );
+      });
     });
-    if (segments.length === 1 && segments[0].type === "text") return text;
-    return segments.map((seg, i) =>
-      seg.type === "mention" ? (
-        <span key={i} className={`mention-badge${seg.all ? " is-all" : ""}`}>
-          {seg.text}
-        </span>
-      ) : (
-        <span key={i}>{seg.text}</span>
-      ),
-    );
+    return nodes;
   };
 
   const participantColorMap = useMemo(() => {

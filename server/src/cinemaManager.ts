@@ -14,6 +14,7 @@ import {
 export { parseTokenMagnitude, isNonGmailEmail } from "./productionQuota.js";
 import {
   buildScopedReconcilePlan,
+  resolveAssetRefsForTarget,
   resolveCharacterRefsForTarget,
   targetKeyForAsset,
   targetKeyForSceneNode,
@@ -1379,25 +1380,114 @@ function formatGroupedDispatchTag(rawName: string): string {
   return cleaned.startsWith("@") ? cleaned : `@${cleaned}`;
 }
 
+function resolveDispatchRefLabels(
+  projectId: string,
+  ownerId: string,
+  refs: ReadonlyArray<string>,
+): string[] {
+  if (!refs.length) return [];
+  const isRec = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+  const labelByPath = new Map<string, string>();
+  const row = db
+    .prepare("SELECT state_json FROM relay_tool_projects WHERE id = ? AND owner_id = ? LIMIT 1")
+    .get(projectId, ownerId) as { state_json?: string } | undefined;
+  if (row?.state_json) {
+    try {
+      const state = JSON.parse(row.state_json) as Obj;
+      if (Array.isArray(state.characters)) {
+        for (const ch of state.characters) {
+          if (!isRec(ch)) continue;
+          const name = typeof ch.nameVi === "string" && ch.nameVi.trim() ? ch.nameVi.trim() : "";
+          if (!name || !Array.isArray(ch.images)) continue;
+          for (const img of ch.images) {
+            if (isRec(img) && typeof img.file_path === "string" && img.file_path.trim()) {
+              labelByPath.set(img.file_path.trim(), name);
+            }
+          }
+        }
+      }
+      if (Array.isArray(state.assets)) {
+        for (const asset of state.assets) {
+          if (!isRec(asset)) continue;
+          const name = typeof asset.nameVi === "string" && asset.nameVi.trim() ? asset.nameVi.trim() : "";
+          if (!name) continue;
+          const addRef = (r: unknown) => {
+            if (isRec(r) && typeof r.file_path === "string" && r.file_path.trim()) {
+              labelByPath.set(r.file_path.trim(), name);
+            }
+          };
+          addRef(asset.selected);
+          if (Array.isArray(asset.candidates)) asset.candidates.forEach(addRef);
+        }
+      }
+      if (Array.isArray(state.scenes)) {
+        for (const sc of state.scenes) {
+          if (!isRec(sc)) continue;
+          const sceneId = isRec(sc.plan) && typeof sc.plan.id === "string" ? sc.plan.id.trim() : "";
+          const addFrame = (frame: unknown, suffix: string) => {
+            if (!isRec(frame)) return;
+            const lbl = sceneId ? `${sceneId}_${suffix}` : suffix;
+            if (isRec(frame.selected) && typeof frame.selected.file_path === "string" && frame.selected.file_path.trim()) {
+              labelByPath.set(frame.selected.file_path.trim(), lbl);
+            }
+            if (Array.isArray(frame.selectedImages)) {
+              for (const img of frame.selectedImages) {
+                if (isRec(img) && typeof img.file_path === "string" && img.file_path.trim()) {
+                  labelByPath.set(img.file_path.trim(), lbl);
+                }
+              }
+            }
+          };
+          addFrame(sc.startFrame, "START");
+          addFrame(sc.endFrame, "END");
+        }
+      }
+    } catch {
+      // ignore malformed state_json
+    }
+  }
+  return refs.map((ref) => {
+    const clean = ref.trim();
+    const mapped = labelByPath.get(clean);
+    if (mapped) return mapped;
+    const slash = clean.lastIndexOf("/");
+    return slash >= 0 ? clean.slice(slash + 1) : clean;
+  });
+}
+
 export function formatGroupedDispatchContent(
   targetLabel: string,
   assignees: ReadonlyArray<GroupedDispatchAssignee>,
   prompt?: string,
+  refLabels?: ReadonlyArray<string>,
 ): string {
-  const tags = assignees.map((a) => formatGroupedDispatchTag(a.name));
-  const header = `Giao việc ${targetLabel} → ${tags.join(", ")}`;
   const cleanPrompt = typeof prompt === "string" ? prompt.trim() : "";
-  const hasPerAssigneePrompt = assignees.some(
-    (a) => typeof a.prompt === "string" && a.prompt.trim().length > 0 && a.prompt.trim() !== cleanPrompt,
-  );
-  if (hasPerAssigneePrompt) {
-    const lines = assignees.map((a) => {
-      const p = (a.prompt ?? cleanPrompt).trim();
-      return `- ${formatGroupedDispatchTag(a.name)}: ${p}`;
-    });
-    return `${header}\n\nPrompt:\n${lines.join("\n")}`;
+  const groups = new Map<string, GroupedDispatchAssignee[]>();
+  for (const a of assignees) {
+    const eff = (typeof a.prompt === "string" && a.prompt.trim().length > 0 ? a.prompt : cleanPrompt).trim();
+    const list = groups.get(eff);
+    if (list) list.push(a);
+    else groups.set(eff, [a]);
   }
-  return cleanPrompt ? `${header}\n\nPrompt: ${cleanPrompt}` : header;
+
+  const refLine =
+    refLabels && refLabels.length > 0
+      ? `\nTham chiếu: ${refLabels.map((name) => `[[ref:${name.replace(/[\[\]]/g, "")}]]`).join(" ")}`
+      : "";
+
+  if (groups.size <= 1) {
+    const tags = assignees.map((a) => formatGroupedDispatchTag(a.name)).join(" ");
+    const header = `Giao việc ${targetLabel} → ${tags}`;
+    const body = cleanPrompt ? `${header}\n\nPrompt: ${cleanPrompt}` : header;
+    return `${body}${refLine}`;
+  }
+
+  const blocks: string[] = [];
+  for (const [groupPrompt, groupAssignees] of groups.entries()) {
+    const tags = groupAssignees.map((a) => formatGroupedDispatchTag(a.name)).join(" ");
+    blocks.push(groupPrompt ? `${tags}\nPrompt: ${groupPrompt}` : tags);
+  }
+  return `Giao việc ${targetLabel}\n\n${blocks.join("\n\n")}${refLine}`;
 }
 
 function parseJsonArray<T>(raw: string | null | undefined): T[] {
@@ -1451,6 +1541,8 @@ export function logGroupedProjectDispatch(opts: {
   const displayName = opts.assigneeName.replace(/\s+/g, " ").trim() || normRecipient || "Agent";
   const nowIso = new Date().toISOString();
 
+  const refLabels = resolveDispatchRefLabels(opts.projectId, opts.ownerId, opts.context.refs ?? []);
+
   const applyTx = () => {
     const existing = db
       .prepare(
@@ -1482,6 +1574,7 @@ export function logGroupedProjectDispatch(opts: {
         opts.context.targetLabel,
         assignees,
         opts.context.prompt,
+        refLabels,
       );
 
       db.prepare(
@@ -1539,6 +1632,7 @@ export function logGroupedProjectDispatch(opts: {
       opts.context.targetLabel,
       assignees,
       opts.context.prompt,
+      refLabels,
     );
     db.prepare(
       `UPDATE relay_openai_messages SET content = ? WHERE id = ? AND owner_id = ?`,
@@ -3498,29 +3592,10 @@ function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): st
     const baseRefs = isIngredients
       ? getIngredientImagePaths(scene)
       : [getSelectedFilePath(scene, "startFrame"), getSelectedFilePath(scene, "endFrame")].filter(Boolean);
-    const videoAssetRefs: string[] = [];
-    if (Array.isArray(state.videoEdges) && Array.isArray(state.assets)) {
-      const targetKey = `video_${target.scene}`;
-      for (const edge of state.videoEdges as Obj[]) {
-        if (!edge || typeof edge !== "object" || edge.to !== targetKey || typeof edge.from !== "string") continue;
-        const m = /^asset_(\d+)$/.exec(edge.from.trim());
-        if (!m) continue;
-        const assetIdx = Number.parseInt(m[1] ?? "", 10);
-        const asset = state.assets[assetIdx] as Obj | undefined;
-        const assetPath =
-          (asset?.selected && typeof (asset.selected as Obj).file_path === "string"
-            ? String((asset.selected as Obj).file_path).trim()
-            : "") ||
-          (Array.isArray(asset?.candidates) &&
-          asset.candidates[0] &&
-          typeof (asset.candidates[0] as Obj).file_path === "string"
-            ? String((asset.candidates[0] as Obj).file_path).trim()
-            : "");
-        if (assetPath && !videoAssetRefs.includes(assetPath)) {
-          videoAssetRefs.push(assetPath);
-        }
-      }
-    }
+    const videoAssetRefs = resolveAssetRefsForTarget(
+      state,
+      targetKeyForSceneNode(target.scene, "video"),
+    );
     const merged = Array.from(new Set([...baseRefs, ...videoAssetRefs, ...charRefs].filter(Boolean)));
     if (merged.length > 5) {
       throw new Error(
@@ -3544,7 +3619,11 @@ function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): st
       directFrameRefs.unshift(startPath);
     }
   }
-  const linkedAssetRefs = incoming.assetRefs;
+  const scopedAssetRefs = resolveAssetRefsForTarget(
+    state,
+    targetKeyForSceneNode(target.scene, target.node),
+  );
+  const linkedAssetRefs = Array.from(new Set([...incoming.assetRefs, ...scopedAssetRefs]));
 
   const selectedSet = new Set<string>();
   for (const r of [...directFrameRefs, ...linkedAssetRefs, ...charRefs]) {

@@ -265,6 +265,79 @@ export function resolveCharacterRefsForTarget(
   return merged;
 }
 
+/**
+ * Resolves asset reference image paths scoped to `targetKey` via `imageEdges` and `videoEdges`,
+ * supporting project-wide `"root"` edges, scene-level `"branch_N"` edges, and direct node edges.
+ */
+export function resolveAssetRefsForTarget(
+  state: Record<string, unknown>,
+  targetKey: string,
+  pathFilter?: (filePath: string) => boolean,
+): string[] {
+  const normalizedTarget = normalizeCharacterTargetKey(targetKey);
+  if (!normalizedTarget) return [];
+
+  const assets = Array.isArray(state.assets) ? state.assets : [];
+  if (assets.length === 0) return [];
+
+  const assetPathByFrom = new Map<string, string>();
+  for (let i = 0; i < assets.length; i++) {
+    const item = assets[i];
+    if (!isObj(item)) continue;
+    const sel = isObj(item.selected) && typeof item.selected.file_path === "string"
+      ? item.selected.file_path.trim()
+      : "";
+    const firstCand = Array.isArray(item.candidates) && isObj(item.candidates[0]) && typeof item.candidates[0].file_path === "string"
+      ? item.candidates[0].file_path.trim()
+      : "";
+    const fp = sel || firstCand;
+    if (!fp) continue;
+    if (pathFilter && !pathFilter(fp)) continue;
+    assetPathByFrom.set(`asset_${i}`, fp);
+  }
+  if (assetPathByFrom.size === 0) return [];
+
+  const allEdges: Array<{ from: string; to: string }> = [];
+  for (const key of ["imageEdges", "videoEdges"] as const) {
+    const raw = state[key];
+    if (!Array.isArray(raw)) continue;
+    for (const e of raw) {
+      if (!isObj(e) || typeof e.from !== "string" || typeof e.to !== "string") continue;
+      if (!/^asset_\d+$/.test(e.from)) continue;
+      allEdges.push({ from: e.from, to: e.to });
+    }
+  }
+  if (allEdges.length === 0) return [];
+
+  const scopes: string[] = [];
+  const branchMatch = /^branch_(\d+)$/.exec(normalizedTarget);
+  const frameMatch = /^(start|end)_(\d+)$/.exec(normalizedTarget);
+  const videoMatch = /^video_(\d+)$/.exec(normalizedTarget);
+  if (normalizedTarget === "root") {
+    scopes.push("root");
+  } else if (branchMatch) {
+    scopes.push("root", normalizedTarget);
+  } else if (frameMatch) {
+    const idx = frameMatch[2]!;
+    const legacy = `${idx}:${frameMatch[1] === "start" ? "startFrame" : "endFrame"}`;
+    scopes.push("root", `branch_${idx}`, normalizedTarget, legacy);
+  } else if (videoMatch) {
+    scopes.push("root", `branch_${videoMatch[1]}`, normalizedTarget);
+  } else {
+    scopes.push(normalizedTarget);
+  }
+
+  const merged: string[] = [];
+  for (const scopeTo of scopes) {
+    for (const edge of allEdges) {
+      if (edge.to !== scopeTo) continue;
+      const fp = assetPathByFrom.get(edge.from);
+      if (fp && !merged.includes(fp)) merged.push(fp);
+    }
+  }
+  return merged;
+}
+
 export interface ScopedReconcilePlan {
   allRefs: string[];
   sceneNodeRefs: Array<{

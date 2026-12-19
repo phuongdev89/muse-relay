@@ -23,6 +23,7 @@ import { downloadGatewayFile, ResourceThumbImage, ResourceVideoPlayer } from "..
 import { downloadReleaseZipArchive, ReleaseNodeCard } from "../studio/ReleaseNodeCard";
 import { TimelinePreviewNodeCard } from "../studio/TimelinePreviewNodeCard";
 import { CinemaFlowPreviewModal } from "../studio/CinemaFlowPreviewModal";
+import { MediaObjective } from "../studio/MediaObjective";
 import {
   MAX_IMAGE_REF_PATHS,
   MAX_VIDEO_REF_PATHS,
@@ -47,7 +48,6 @@ import {
 } from "../studio/canvasCharacters";
 import { LlmImageGenerateAction } from "../studio/LlmImageGenerateAction";
 import {
-  computeRootViewportTransform,
   useCandidateModalShortcuts,
   useCanvasTouchGestures,
 } from "../studio/canvasViewport";
@@ -159,10 +159,9 @@ import "./CinemaFlowCanvas.css";
 
 const CARD_WIDTH = 320;
 const TIMELINE_CARD_WIDTH = 420;
-const ROOT_WIDTH = 420;
+const ROOT_WIDTH = 660;
 const ROOT_HEIGHT = 360;
 const ASSET_HEIGHT = 276;
-const ASSET_OUT_Y_OFFSET = 190;
 const BRANCH_HEIGHT = 156;
 const FRAME_HEIGHT = 400;
 const VIDEO_HEIGHT = 480;
@@ -2174,30 +2173,36 @@ export function CinemaFlowLlmCanvas(props: {
     if (centeredProjectIdRef.current === project.id) return;
 
     let rafId: number | null = null;
-    const tryCenter = () => {
-      if (!containerRef.current) return;
-      const nextTransform = computeRootViewportTransform(
-        nodePositions,
-        computeInitialLayout(
-          scenesRef.current.length || sceneCount,
-          assetsRef.current.length,
-          isIngredients,
-        ),
-        containerRef.current,
-        { cardWidth: CARD_WIDTH, rootWidth: ROOT_WIDTH, rootHeight: ROOT_HEIGHT },
-      );
-      if (!nextTransform) {
-        rafId = window.requestAnimationFrame(tryCenter);
+    const tryFitOnOpen = () => {
+      const container = containerRef.current;
+      if (!container || container.clientWidth <= 0 || container.clientHeight <= 0) {
+        rafId = window.requestAnimationFrame(tryFitOnOpen);
         return;
       }
+      const numCols = Math.max(scenesRef.current.length, 1);
+      const totalContentWidth =
+        CARD_WIDTH * 2 + COL_GAP * 2 + numCols * CARD_WIDTH + (numCols - 1) * COL_GAP + 140;
+      const totalContentHeight =
+        scenesRef.current.length > 0 ? (isIngredients ? 2320 : 2860) : 1080;
+      const nextTransform = computeFitViewTransform({
+        containerWidth: container.clientWidth,
+        containerHeight: container.clientHeight,
+        nodePositions,
+        nodeSizes: measureCanvasNodeSizes(container),
+        fallbackWidth: totalContentWidth,
+        fallbackHeight: totalContentHeight,
+        defaultCardWidth: CARD_WIDTH,
+        timelineCardWidth: TIMELINE_CARD_WIDTH,
+        rootWidth: ROOT_WIDTH,
+      });
       centeredProjectIdRef.current = project.id;
       setTransform(nextTransform);
     };
-    tryCenter();
+    rafId = window.requestAnimationFrame(tryFitOnOpen);
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
-  }, [project.id, nodePositions, sceneCount]);
+  }, [project.id, nodePositions, sceneCount, isIngredients]);
   const isPanningRef = useRef(false);
   const panStartRef = useRef({ clientX: 0, clientY: 0, startX: 32, startY: 28 });
   const activeDragNodeRef = useRef<{
@@ -4477,10 +4482,21 @@ export function CinemaFlowLlmCanvas(props: {
           y: pos.y + Math.round(BRANCH_HEIGHT / 2),
         };
       }
+      if (side === "out" && (isCharacterNodeKey(nodeKey) || parseAssetNodeKey(nodeKey))) {
+        const fallbackH = parseAssetNodeKey(nodeKey) ? 276 : ROOT_HEIGHT;
+        const measuredH = containerRef.current
+          ? measureCanvasNodeSizes(containerRef.current)[nodeKey]?.height
+          : undefined;
+        const h = measuredH && measuredH > 80 ? measuredH : fallbackH;
+        return {
+          x: pos.x + Math.round(CARD_WIDTH / 2),
+          y: pos.y + h,
+        };
+      }
       if (parseAssetNodeKey(nodeKey)) {
         return {
-          x: pos.x + (side === "out" ? CARD_WIDTH : 0),
-          y: pos.y + (side === "out" ? ASSET_OUT_Y_OFFSET : PORT_IN_Y_OFFSET),
+          x: pos.x,
+          y: pos.y + PORT_IN_Y_OFFSET,
         };
       }
       if (
@@ -5687,7 +5703,7 @@ export function CinemaFlowLlmCanvas(props: {
             ? prev
             : [...prev, { id: newUuid(), from: pendingConnectFrom, to: targetKey }],
         );
-      } else if (isFrameNodeKey(targetKey)) {
+      } else if (isFrameNodeKey(targetKey) || (isAssetNodeKey(pendingConnectFrom) && (targetKey === "root" || isBranchNodeKey(targetKey)))) {
         setImageEdges((prev) =>
           prev.some((e) => e.from === pendingConnectFrom && e.to === targetKey)
             ? prev
@@ -6144,59 +6160,12 @@ export function CinemaFlowLlmCanvas(props: {
             />
           )}
 
-          {/* 1. IMAGE CONFIG NODE (autoSequential=true & autoReuseImages=false enforced invisibly) */}
-          <div
-            className="cf-node cf-node-config-img"
-            style={{ left: imgCfgPos.x, top: imgCfgPos.y, width: CARD_WIDTH }}
-          >
-            <div className="cf-node-head" data-drag-node="config">
-              <span className="cf-node-title">
-                <SlidersIcon size={14} />
-                <span>{t("cf.imgConfigTitle")}</span>
-              </span>
-              <span className="cf-node-badge cyan">
-                {imageMuses.length} Muse · {liveImageMuses.length} Live
-              </span>
-            </div>
-
-            <div className="cf-node-body nodrag">
-              {imageMuses.length === 0 && (
-                <div className="cf-warn-banner">{t("cf.noImgMuseWarn")}</div>
-              )}
-
-              <div className="cf-field">
-                <span className="cf-field-label">{t("cf.imgAspectLabel")}</span>
-                <div className="cf-seg-row">
-                  {ASPECT_RATIOS.map((ar) => (
-                    <button
-                      key={ar}
-                      type="button"
-                      className={`cf-seg-btn${aspectRatio === ar ? " active" : ""}`}
-                      disabled={managerRunning}
-                      onClick={() => setAspectRatio(ar)}
-                    >
-                      {ar}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <CanvasCountSlider
-                label={t("cf.imgCountLabel")}
-                value={imageCount}
-                max={imageMuses.length}
-                disabled={managerRunning}
-                onChange={setGenCountPerNode}
-              />
-            </div>
-          </div>
-
           {/* 2. CHARACTER REFERENCE NODES */}
           {characters.map((char) => {
             const cPos = getNodePos(char.id);
             const isOutActive =
-              (connecting?.fromKey === char.id && connecting.outSide === "right") ||
-              (pendingConnectFrom === char.id && pendingConnectOutSide === "right");
+              (connecting?.fromKey === char.id && connecting.outSide === "bottom") ||
+              (pendingConnectFrom === char.id && pendingConnectOutSide === "bottom");
             const isCharGen = Boolean(charGeneratingMap[char.id]);
             const isCharUp = uploadingCharId === char.id;
             return (
@@ -6208,8 +6177,7 @@ export function CinemaFlowLlmCanvas(props: {
                 {!managerRunning && (
                   <button
                     type="button"
-                    className={`cf-port cf-port-out cf-port-char${isOutActive ? " active" : ""}`}
-                    style={{ top: PORT_OUT_Y_OFFSET }}
+                    className={`cf-port cf-port-out-bottom cf-port-char${isOutActive ? " active" : ""}`}
                     data-port-out={char.id}
                     onMouseDown={(e) => handleCharacterOutputPortMouseDown(e, char.id)}
                     title={t("cf.charPortOutTitle")}
@@ -6341,18 +6309,19 @@ export function CinemaFlowLlmCanvas(props: {
                   </div>
 
                   {!managerRunning && (
-                    <div className="cf-row-actions">
+                    <div className="cf-char-toolbar">
                       <button
                         type="button"
-                        className="btn btn-sm cf-flex-1"
+                        className="btn-ghost btn-sm"
                         disabled={isCharUp || llmImageBusy || isCharGen || managerRunning}
+                        title={isCharUp ? t("cf.charUploading") : t("cf.charUploadBtn")}
+                        aria-label={isCharUp ? t("cf.charUploading") : t("cf.charUploadBtn")}
                         onClick={() => {
                           charUploadTargetRef.current = char.id;
                           charFileInputRef.current?.click();
                         }}
                       >
                         <UploadIcon size={13} />
-                        <span>{isCharUp ? t("cf.charUploading") : t("cf.charUploadBtn")}</span>
                       </button>
                       <button
                         type="button"
@@ -6413,8 +6382,8 @@ export function CinemaFlowLlmCanvas(props: {
               <button
                 type="button"
                 className={`cf-port cf-port-in-top cf-port-char${
-                  (connecting && connecting.kind === "character") ||
-                  (pendingConnectFrom !== null && isCharacterNodeKey(pendingConnectFrom))
+                  (connecting && (connecting.kind === "character" || isAssetNodeKey(connecting.fromKey))) ||
+                  (pendingConnectFrom !== null && (isCharacterNodeKey(pendingConnectFrom) || isAssetNodeKey(pendingConnectFrom)))
                     ? " compatible"
                     : ""
                 }${hoveredInPort === "root" ? " hovered" : ""}`}
@@ -6437,6 +6406,86 @@ export function CinemaFlowLlmCanvas(props: {
             </div>
 
             <div className="cf-node-body nodrag nowheel">
+              <div className="cf-root-grid">
+                <div className="cf-root-col-configs">
+                  <div className="cf-root-config-section">
+                    <div className="cf-root-config-head">
+                      <span className="cf-node-title">
+                        <SlidersIcon size={13} />
+                        <span>{t("cf.imgConfigTitle")}</span>
+                      </span>
+                      <span className="cf-node-badge cyan">
+                        {imageMuses.length} Muse · {liveImageMuses.length} Live
+                      </span>
+                    </div>
+                    {imageMuses.length === 0 && (
+                      <div className="cf-warn-banner">{t("cf.noImgMuseWarn")}</div>
+                    )}
+                    <div className="cf-field">
+                      <span className="cf-field-label">{t("cf.imgAspectLabel")}</span>
+                      <div className="cf-seg-row">
+                        {ASPECT_RATIOS.map((ar) => (
+                          <button
+                            key={ar}
+                            type="button"
+                            className={`cf-seg-btn${aspectRatio === ar ? " active" : ""}`}
+                            disabled={managerRunning}
+                            onClick={() => setAspectRatio(ar)}
+                          >
+                            {ar}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <CanvasCountSlider
+                      label={t("cf.imgCountLabel")}
+                      value={imageCount}
+                      max={imageMuses.length}
+                      disabled={managerRunning}
+                      onChange={setGenCountPerNode}
+                    />
+                  </div>
+
+                  <div className="cf-root-config-section">
+                    <div className="cf-root-config-head">
+                      <span className="cf-node-title">
+                        <VideoIcon size={13} />
+                        <span>{t("cf.vidConfigTitle")}</span>
+                      </span>
+                      <span className="cf-node-badge purple">
+                        {videoMuses.length} Muse · {liveVideoMuses.length} Live
+                      </span>
+                    </div>
+                    {videoMuses.length === 0 && (
+                      <div className="cf-warn-banner">{t("cf.noVidMuseWarn")}</div>
+                    )}
+                    <div className="cf-field">
+                      <span className="cf-field-label">{t("cf.vidAspectLabel")}</span>
+                      <div className="cf-seg-row">
+                        {ASPECT_RATIOS.map((ar) => (
+                          <button
+                            key={ar}
+                            type="button"
+                            className={`cf-seg-btn${videoAspectRatio === ar ? " active" : ""}`}
+                            disabled={managerRunning}
+                            onClick={() => setVideoAspectRatio(ar)}
+                          >
+                            {ar}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <CanvasCountSlider
+                      label={t("cf.vidCountLabel")}
+                      value={videoCount}
+                      max={videoMuses.length}
+                      disabled={managerRunning}
+                      onChange={setVideoGenCountPerNode}
+                    />
+                  </div>
+                </div>
+
+                <div className="cf-root-col-main">
               <div className="cf-field">
                 <label htmlFor="cf-topic-input" className="cf-field-label">
                   {t("cf.topicLabel")}
@@ -6610,67 +6659,16 @@ export function CinemaFlowLlmCanvas(props: {
                 {jsonStatus && (
                   <div className={`cf-status-msg ${jsonStatus.type}`}>{jsonStatus.text}</div>
                 )}
+                </div>
               </div>
             </div>
           </div>
-
-          {/* 4. VIDEO CONFIG NODE (No batch render button) */}
-          <div
-            className="cf-node cf-node-config-vid"
-            style={{ left: vidCfgPos.x, top: vidCfgPos.y, width: CARD_WIDTH }}
-          >
-            <div className="cf-node-head" data-drag-node="config_video">
-              <span className="cf-node-title">
-                <VideoIcon size={14} />
-                <span>{t("cf.vidConfigTitle")}</span>
-              </span>
-              <span className="cf-node-badge purple">
-                {videoMuses.length} Muse · {liveVideoMuses.length} Live
-              </span>
-            </div>
-
-            <div className="cf-node-body nodrag">
-              {videoMuses.length === 0 && (
-                <div className="cf-warn-banner">{t("cf.noVidMuseWarn")}</div>
-              )}
-
-              <div className="cf-field">
-                <span className="cf-field-label">{t("cf.vidAspectLabel")}</span>
-                <div className="cf-seg-row">
-                  {ASPECT_RATIOS.map((ar) => (
-                    <button
-                      key={ar}
-                      type="button"
-                      className={`cf-seg-btn${videoAspectRatio === ar ? " active" : ""}`}
-                      disabled={managerRunning}
-                      onClick={() => setVideoAspectRatio(ar)}
-                    >
-                      {ar}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <CanvasCountSlider
-                label={t("cf.vidCountLabel")}
-                value={videoCount}
-                max={videoMuses.length}
-                disabled={managerRunning}
-                onChange={setVideoGenCountPerNode}
-              />
-            </div>
           </div>
 
           {/* SHARED ASSET NODES (asset_0..asset_K) */}
           {assets.map((asset, idx) => {
             const nodeKey = `asset_${idx}`;
             const pos = getNodePos(nodeKey);
-            const isCharInCompatible = Boolean(
-              !managerRunning &&
-                ((connecting && connecting.kind === "character") ||
-                  (pendingConnectFrom && isCharacterNodeKey(pendingConnectFrom))),
-            );
-            const isCharInHovered = hoveredInPort === nodeKey;
             const scopedAssetChars = resolveScopedCharactersForTarget(
               characters,
               characterEdges,
@@ -6691,26 +6689,10 @@ export function CinemaFlowLlmCanvas(props: {
                 className="cf-node cf-node-asset"
                 style={{ left: pos.x, top: pos.y, width: CARD_WIDTH, minHeight: ASSET_HEIGHT }}
               >
-                {!managerRunning && (
-                  <button
-                    type="button"
-                    className={`cf-port cf-port-in cf-port-char${isCharInCompatible ? " compatible" : ""}${isCharInHovered ? " hovered" : ""}`}
-                    style={{ top: PORT_IN_Y_OFFSET }}
-                    data-port-in={nodeKey}
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleConnectAssetToTarget(nodeKey);
-                    }}
-                    title={t("cf.charPortInAssetTitle")}
-                    aria-label={t("cf.charPortInAssetTitle")}
-                  />
-                )}
                 <button
                   type="button"
-                  className={`cf-port cf-port-out cf-port-asset${pendingConnectFrom === nodeKey ? " active" : ""}`}
+                  className={`cf-port cf-port-out-bottom cf-port-asset${pendingConnectFrom === nodeKey ? " active" : ""}`}
                   disabled={deskRunning}
-                  style={{ top: ASSET_OUT_Y_OFFSET }}
                   onClick={(e) => {
                     e.stopPropagation();
                     setPendingConnectFrom((cur) => (cur === nodeKey ? null : nodeKey));
@@ -7247,8 +7229,8 @@ export function CinemaFlowLlmCanvas(props: {
                   const branchKey = `branch_${idx}`;
                   const isBranchInCompatible = Boolean(
                     !managerRunning &&
-                      ((connecting && connecting.kind === "character") ||
-                        (pendingConnectFrom && isCharacterNodeKey(pendingConnectFrom))),
+                      ((connecting && (connecting.kind === "character" || isAssetNodeKey(connecting.fromKey))) ||
+                        (pendingConnectFrom && (isCharacterNodeKey(pendingConnectFrom) || isAssetNodeKey(pendingConnectFrom)))),
                   );
                   const isBranchHovered = hoveredInPort === branchKey;
                   const branchChars = resolveScopedCharactersForTarget(
@@ -7311,6 +7293,26 @@ export function CinemaFlowLlmCanvas(props: {
                             <strong>{t("cf.scaleAnchorLabel")}</strong> {scene.plan.scaleAnchorDesc}
                           </p>
                         </div>
+                        {isIngredients && (
+                          <div className="cf-branch-objectives">
+                            <MediaObjective
+                              projectId={project.id}
+                              mediaKey={JSON.stringify(["image", "start", scene.plan.id])}
+                              prompt={scene.startFrame.prompt}
+                              kind="image"
+                              hasCharacterReference={resolveCharacterRefPathsForTarget(characters, characterEdges, `start_${idx}`, assets).length > 0}
+                              manualGen
+                            />
+                            <MediaObjective
+                              projectId={project.id}
+                              mediaKey={JSON.stringify(["video", "video", scene.plan.id])}
+                              prompt={scene.video.customVideoPrompt ?? scene.plan.videoPrompt}
+                              kind="video"
+                              hasCharacterReference={resolveCharacterRefPathsForTarget(characters, characterEdges, `video_${idx}`, assets).length > 0}
+                              manualGen
+                            />
+                          </div>
+                        )}
                       </div>
                     </div>
                   );

@@ -26,6 +26,7 @@ import {
   type DeskQualityTier,
 } from "./productionSettings.js";
 import {
+  resolveAssetRefsForTarget,
   resolveCharacterGraph,
   resolveCharacterRefsForTarget,
   resolveRootCharacterRefs,
@@ -5902,9 +5903,12 @@ export async function handleProjectGenerate(
     const targetKey = targetKeyForSceneNode(target.scene_index, target.node_type);
     const scopedCharRefs = resolveCharacterRefsForTarget(projectState, targetKey)
       .filter((fp) => Boolean(getGatewayFileForOwner(fp, auth.userId)));
+    const scopedAssetRefs = resolveAssetRefsForTarget(projectState, targetKey)
+      .filter((fp) => Boolean(getGatewayFileForOwner(fp, auth.userId)));
     const mergedRefs = [
       ...referencePaths,
       ...scopedCharRefs.filter((fp) => !referencePaths.includes(fp)),
+      ...scopedAssetRefs.filter((fp) => !referencePaths.includes(fp) && !scopedCharRefs.includes(fp)),
     ];
     if (Number.isFinite(maxRefs) && mergedRefs.length > maxRefs) {
       res.status(400).json({
@@ -7959,7 +7963,11 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     state,
     targetKeyForSceneNode(sceneIndex, nodeType as "start" | "end" | "video"),
   ).filter((fp) => Boolean(getGatewayFileForOwner(fp, ownerId)));
-  const mergedRefs = Array.from(new Set([...explicitReferencePaths, ...scopedCharRefs]));
+  const scopedAssetRefs = resolveAssetRefsForTarget(
+    state,
+    targetKeyForSceneNode(sceneIndex, nodeType as "start" | "end" | "video"),
+  ).filter((fp) => Boolean(getGatewayFileForOwner(fp, ownerId)));
+  const mergedRefs = Array.from(new Set([...explicitReferencePaths, ...scopedCharRefs, ...scopedAssetRefs]));
   if (Number.isFinite(maxRefs) && mergedRefs.length > maxRefs) {
     const message =
       kind === "video" && videoMode === "frames"
