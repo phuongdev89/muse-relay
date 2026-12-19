@@ -774,3 +774,183 @@ export function parseCanvasImportV2(
         : null,
   };
 }
+
+/** Returns a mode-aware sample cinemaflow-canvas-v2 JSON object for the Sample JSON modal. */
+export function getSampleCanvasJsonData(isIngredients: boolean) {
+  const sampleAssets = [
+    {
+      id: "asset_0",
+      nameVi: "Đĩa bánh pancake vàng ruộm",
+      kind: "product" as const,
+      prompt:
+        "9:16 vertical studio culinary hero shot of a tall stack of golden fluffy artisan pancakes on a ceramic plate, warm soft daylight",
+      usesCharacterRef: false,
+      candidates: [],
+      selected: null,
+    },
+  ];
+
+  const baseProject = {
+    name: "Golden Artisan Pancakes",
+    toolId: isIngredients ? "ingredients" : "cinemaflow",
+    topic: "Golden artisan pancakes, culinary perfection",
+    category: "creative",
+    sceneCount: 2,
+    aspectRatio: "9:16",
+    genCountPerNode: 1,
+    videoAspectRatio: "9:16",
+    videoGenCountPerNode: 1,
+    defaultVideoDuration: 5,
+    autoSequential: true,
+    autoReuseImages: false,
+  };
+
+  if (isIngredients) {
+    return {
+      format: "cinemaflow-canvas-v2",
+      mode: "ingredients",
+      project: baseProject,
+      nodes: {
+        characters: [],
+        assets: sampleAssets,
+        scenes: [
+          {
+            id: "S01",
+            nameVi: "Gourmet pancake mở màn",
+            role: "hook",
+            durationSeconds: 5,
+            scaleAnchorDesc: "Đĩa bánh 18cm đặt giữa bàn gỗ sáng",
+            stateChange: "Bơ tan nhẹ, siro óng ánh",
+            editorialTrimNotes: "",
+            image: {
+              objective: "Tạo khung hình nguyên liệu đĩa pancake vàng ruộm sắc nét",
+              prompt:
+                "A masterfully prepared stack of golden fluffy pancakes on a modern ceramic plate, glistening butter melting on top, gourmet kitchen lighting",
+              candidates: [],
+              selected: null,
+              selectedImages: [],
+            },
+            video: {
+              objective: "Chuyển động chậm rưới siro phong lên tháp bánh",
+              prompt:
+                "Rich golden maple syrup cascades down over the warm fluffy pancake stack in slow motion, studio culinary lighting, smooth locked-off camera shot",
+              file_path: null,
+              candidates: [],
+            },
+          },
+          {
+            id: "S02",
+            nameVi: "Thưởng thức bánh vàng ruộm",
+            role: "reward",
+            durationSeconds: 6,
+            scaleAnchorDesc: "Đĩa bánh kèm quả mọng và nĩa bạc",
+            stateChange: "Cắt miếng bánh mềm mịn, hơi ấm bốc lên",
+            editorialTrimNotes: "",
+            image: {
+              objective: "Tạo khung hình thành phẩm bánh phủ dâu tươi hấp dẫn",
+              prompt:
+                "The plated pancake stack garnished with fresh organic berries on clean marble tabletop, natural daylight",
+              candidates: [],
+              selected: null,
+              selectedImages: [],
+            },
+            video: {
+              objective: "Cảnh thưởng thức cận cảnh tạo cảm giác ngon miệng",
+              prompt:
+                "Slow motion fork cutting an appetizing tender bite of fluffy pancake with berries and syrup, cinematic culinary quality",
+              file_path: null,
+              candidates: [],
+            },
+          },
+        ],
+        release: null,
+        timelinePreview: null,
+        positions: {},
+      },
+      edges: {
+        characterEdges: [],
+        imageEdges: [{ id: "img-asset0-s0", from: "asset_0", to: "start_0" }],
+        videoEdges: [{ id: "vid-0-1", from: "video_0", to: "video_1" }],
+      },
+    };
+  }
+
+  return {
+    format: "cinemaflow-canvas-v2",
+    mode: "frames",
+    project: baseProject,
+    nodes: {
+      characters: [],
+      assets: sampleAssets,
+      scenes: [
+        {
+          id: "S01",
+          nameVi: "Gourmet pancake mở màn",
+          role: "hook",
+          durationSeconds: 5,
+          scaleAnchorDesc: "Đĩa bánh 18cm đặt giữa bàn gỗ sáng",
+          stateChange: "Từ đĩa bánh khô sang rưới đầy siro phong",
+          editorialTrimNotes: "",
+          startImage: {
+            prompt:
+              "A masterfully prepared stack of golden fluffy pancakes on a modern ceramic plate, glistening butter melting on top, gourmet kitchen lighting",
+            candidates: [],
+            selected: null,
+          },
+          endImage: {
+            prompt:
+              "Warm amber maple syrup drizzled lavishly over the stack, gentle steam rising gracefully into the air",
+            candidates: [],
+            selected: null,
+          },
+          video: {
+            prompt:
+              "Rich golden maple syrup cascades down over the warm fluffy pancake stack in slow motion, studio culinary lighting, smooth locked-off camera shot",
+            file_path: null,
+            candidates: [],
+          },
+        },
+        {
+          id: "S02",
+          nameVi: "Lật bánh vàng ruộm và thưởng thức",
+          role: "reward",
+          durationSeconds: 6,
+          scaleAnchorDesc: "Chảo gang 24cm và đĩa thành phẩm",
+          stateChange: "Từ mặt bánh trên chảo sang đĩa thành phẩm phủ quả mọng",
+          editorialTrimNotes: "",
+          startImage: {
+            prompt:
+              "A chef spatula sliding smoothly under the first pancake, golden-brown caramelized base revealed",
+            candidates: [],
+            selected: null,
+          },
+          endImage: {
+            prompt:
+              "The plated stack garnished with fresh organic berries, a fork cutting an appetizing tender bite, ultimate culinary reward",
+            candidates: [],
+            selected: null,
+          },
+          video: {
+            prompt:
+              "Chef spatula flips pancake with effortless fluid flick showing golden toasted crust, slow motion plating with berries and syrup, cinematic quality",
+            file_path: null,
+            candidates: [],
+          },
+        },
+      ],
+      release: null,
+      timelinePreview: null,
+      positions: {},
+    },
+    edges: {
+      characterEdges: [],
+      imageEdges: [
+        { id: "img-asset0-s0", from: "asset_0", to: "start_0" },
+        { id: "img-se-0", from: "start_0", to: "end_0" },
+        { id: "img-es-0-1", from: "end_0", to: "start_1" },
+        { id: "img-se-1", from: "start_1", to: "end_1" },
+      ],
+      videoEdges: [{ id: "vid-0-1", from: "video_0", to: "video_1" }],
+    },
+  };
+}
