@@ -3020,6 +3020,7 @@ select.cf-llm-image-select {
   min-width: 0;
   height: 2.125rem;
   min-height: 2.125rem;
+  margin: 0;
   padding: 0.34rem 0.65rem;
   line-height: 1;
   box-sizing: border-box;

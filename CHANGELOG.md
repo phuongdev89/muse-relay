@@ -3,7 +3,7 @@
 ## [Unreleased] - Sửa độ rộng nút Gốc gia phả, chiều cao nút node Tài sản và timeout job theo cài đặt project
 
 - **Nút Gốc gia phả (`CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`, `CinemaFlowCanvas.css`):** Tăng `ROOT_WIDTH` từ `660` lên `760` và đặt `flex-wrap: nowrap; white-space: nowrap` cho `.cf-root-col-main .cf-root-io .cf-row-actions` để 3 nút `Import JSON`, `Export JSON`, `Mẫu JSON` nằm gọn trên một hàng không xuống dòng.
-- **Nút node Tài sản (`CinemaFlowCanvas.css`):** Cố định lưới 2 cột đều nhau (`repeat(2, minmax(0, 1fr))`) và đồng bộ `height: 2.125rem; line-height: 1; display: inline-flex; align-items: center` cho cả `<label>` (`Tải ảnh lên`) và `<button>` (`Tạo ảnh`) trong `.cf-asset-actions`.
+- **Nút node Tài sản (`CinemaFlowCanvas.css`):** Cố định lưới 2 cột đều nhau (`repeat(2, minmax(0, 1fr))`) và đồng bộ `height: 2.125rem; margin: 0; line-height: 1; display: inline-flex; align-items: center` cho cả `<label>` (`Tải ảnh lên`, tránh bị lệch do `margin` mặc định của thẻ `label` trong `app.css`) và `<button>` (`Tạo ảnh`) trong `.cf-asset-actions`.
 - **Timeout job theo cài đặt project (`server/src/tools.ts`, `server/src/productionQuota.ts`):** Bỏ hằng số cứng `MUSE_JOB_TIMEOUT_MS = 300_000` trong `runSingleMuseGenerationJob`; thay bằng `getProjectJobTimeoutMs(projectId, ownerId)` đọc `productionPolicy(state).timeoutMs` (`managerTimeoutSeconds * 1000`, fallback `JOB_WAIT_TIMEOUT_MS`) để mọi lượt tạo ảnh/video thủ công, Studio và Desk đều tôn trọng timeout cấu hình trong project; đồng thời cập nhật mã lỗi động `job_timeout_<N>s` và regex phân loại `job_timeout_\d+s` trong `classifyDeskJobError` và `isRetryableInfraError`.
 - **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A).
 
