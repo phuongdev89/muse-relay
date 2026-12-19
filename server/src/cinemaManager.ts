@@ -1064,6 +1064,7 @@ export function buildCinemaManagerGroupRules(opts: {
   groupName: string;
   museMembers: GroupMemberLike[];
   openaiAgentName: string;
+  isIngredients?: boolean;
 }): string {
   const rawProjectName = opts.projectName.trim();
   const rawGroupName = opts.groupName.trim();
@@ -1080,7 +1081,7 @@ export function buildCinemaManagerGroupRules(opts: {
   const headerLines = [
     `PHÒNG SẢN XUẤT — Dự án "${projectLabel}".`,
     ...(desc ? [`Mô tả dự án: ${desc}`] : []),
-    `Vai trò: Bạn là agent thực thi sản xuất hình ảnh/video theo từng cảnh (startFrame, endFrame, video) dựa trên brief và file tham chiếu được giao; cộng tác viên API trực tiếp (${extName || "Điều phối viên"}) phụ trách điều phối storyboard, duyệt QA và phân công từng bước theo chỉ đạo của Owner.`,
+    `Vai trò: Bạn là agent thực thi sản xuất ${opts.isIngredients ? "từng ảnh phương án đơn lẻ và video" : "hình ảnh/video theo từng cảnh (startFrame, endFrame, video)"} dựa trên brief và file tham chiếu được giao; cộng tác viên API trực tiếp (${extName || "Điều phối viên"}) phụ trách điều phối storyboard, duyệt QA và phân công từng bước theo chỉ đạo của Owner.`,
     "- Thực hiện đúng prompt và thông số của từng lệnh giao việc; trả về kết quả file qua Gateway (gw://) theo đúng định dạng yêu cầu.",
     '- CẤM nhắc từ "CinemaFlow" trong tin nhắn hoặc prompt nhóm.',
   ];
@@ -1645,6 +1646,7 @@ export function configureCinemaManager(projectId: string, ownerId: string, enabl
             groupName: group.name,
             museMembers,
             openaiAgentName: String(agent?.name || agent?.model || "LLM").trim() || "LLM",
+            isIngredients: tool.tool_id === "ingredients",
           });
           db.prepare(
             "UPDATE relay_groups SET rules = ? WHERE id = ? AND owner_id = ? AND (rules IS NULL OR rules = '')",
@@ -1729,6 +1731,7 @@ export function ensureCinemaManagerConversation(
       groupName: title,
       museMembers,
       openaiAgentName,
+      isIngredients: tool.tool_id === "ingredients",
     });
     db.prepare("INSERT INTO relay_groups (id, owner_id, name, rules) VALUES (?, ?, ?, ?)").run(
       groupId,
@@ -4814,10 +4817,14 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             continue;
           }
 
+          const effectivePaths =
+            isIngredients && job.kind === "image"
+              ? output.paths.slice(0, 1)
+              : output.paths;
           log(
             freshMgr,
             `Kết quả ${targetLabel} (${job.museName})`,
-            output.paths,
+            effectivePaths,
             "agent",
             job.museName,
             job.recipient,
@@ -4828,14 +4835,20 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               state,
               progress,
               job,
-              output.paths[0]!,
+              effectivePaths[0]!,
               new Date(nowMs).toISOString(),
             )
           ) {
             harvestStateUpdated = true;
           }
           progress.pendingQa[job.id] = job;
-          qaToLaunch.push({ job, result });
+          qaToLaunch.push({
+            job,
+            result:
+              isIngredients && job.kind === "image" && output.paths.length > 1
+                ? { ...result, output: JSON.stringify({ file_paths: effectivePaths, notes: output.notes, text: output.text }) }
+                : result,
+          });
           continue;
         }
 

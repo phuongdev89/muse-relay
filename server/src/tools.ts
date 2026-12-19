@@ -1252,7 +1252,11 @@ const mergeGenerationResultTx = db.transaction(
     }
 
     const scene = { ...rawScene };
-    const newRefs = validPaths.map((filePath) => ({
+    const effectivePaths =
+      projRow.tool_id === "ingredients" && (target.node_type === "start" || target.node_type === "end")
+        ? validPaths.slice(0, 1)
+        : validPaths;
+    const newRefs = effectivePaths.map((filePath) => ({
       id: randomUUID(),
       file_path: filePath,
       muse_recipient: result.recipient,
@@ -2289,23 +2293,79 @@ function buildCinemaFlowDirectorPrompt(
   sceneCount: number,
   aspectRatio = "9:16",
   hasCharacterRefs = false,
+  isIngredients = false,
 ): string {
   const lastCode = `S${String(sceneCount).padStart(2, "0")}`;
   const dimensionHeader =
     ASPECT_DIMENSION_HEADERS[aspectRatio] ?? "9:16 vertical 1080x1920";
   const orientation = ASPECT_ORIENTATIONS[aspectRatio] ?? "vertical";
   const characterGuidance = hasCharacterRefs
-    ? "CRITICAL CHARACTER IDENTITY LOCK: Character reference image(s) are attached. Match the exact person's face, hair color/style, skin tone, age, and wardrobe from the attached character reference image(s) 100% faithfully across all startPrompt, endPrompt, videoPrompt, and any character-linked asset prompts. NEVER invent a conflicting ethnicity, hair color, or appearance."
+    ? isIngredients
+      ? "CRITICAL CHARACTER IDENTITY LOCK: Character reference image(s) are attached. Match the exact person's face, hair color/style, skin tone, age, and wardrobe from the attached character reference image(s) 100% faithfully across all startPrompt, videoPrompt, and any character-linked asset prompts. NEVER invent a conflicting ethnicity, hair color, or appearance."
+      : "CRITICAL CHARACTER IDENTITY LOCK: Character reference image(s) are attached. Match the exact person's face, hair color/style, skin tone, age, and wardrobe from the attached character reference image(s) 100% faithfully across all startPrompt, endPrompt, videoPrompt, and any character-linked asset prompts. NEVER invent a conflicting ethnicity, hair color, or appearance."
     : "Character adaptability note: No character reference image is attached. Avoid hardcoding narrow or overly rigid human ethnicity, hair color, or facial details unless explicitly required by the topic so subject descriptions stay adaptable if character reference images are added later.";
 
   const bodyRule =
     sceneCount <= 2
       ? '3. Two-scene structure: No middle body scenes — transition directly from S01 (role: "hook") to S02 (role: "reward").'
       : `3. Body scenes (S02 to S${String(sceneCount - 1).padStart(2, "0")}): Coherent story progression with clear visual transitions.`;
-  const nodeKeyExamples =
-    sceneCount <= 2
-      ? 'scene S01 = "start_0"/"end_0", S02 = "start_1"/"end_1"'
-      : `scene S01 = "start_0"/"end_0", S02 = "start_1"/"end_1", ..., ${lastCode} = "start_${sceneCount - 1}"/"end_${sceneCount - 1}"`;
+  const nodeKeyExamples = isIngredients
+    ? (sceneCount <= 2
+        ? 'scene S01 = "start_0", S02 = "start_1"'
+        : `scene S01 = "start_0", S02 = "start_1", ..., ${lastCode} = "start_${sceneCount - 1}"`)
+    : (sceneCount <= 2
+        ? 'scene S01 = "start_0"/"end_0", S02 = "start_1"/"end_1"'
+        : `scene S01 = "start_0"/"end_0", S02 = "start_1"/"end_1", ..., ${lastCode} = "start_${sceneCount - 1}"/"end_${sceneCount - 1}"`);
+
+  if (isIngredients) {
+    return `You are a world-class creative video director and storyboard architect for "CinemaFlow Ingredients 2026-11-26".
+You plan and design realistic cinematic video sequences in **Ingredients mode**: each scene has ONE single standalone reference/ingredient image node ("start_i") plus shared asset nodes ("asset_k"). NEVER design matched START/END pairs, NEVER request two images in startPrompt, and NEVER emit start_i -> end_i edges.
+
+${characterGuidance}
+
+User Reference Context & Shared Asset Budgeting (Pre-Production):
+- Node keys: ${nodeKeyExamples}; shared assets = "asset_0", "asset_1", ...
+- Keep shared assets concise and reusable across scenes.
+- ${bodyRule}
+- 1. Exact scene count: ${sceneCount} scenes (S01 to ${lastCode}).
+- Every startPrompt must describe ONE single photorealistic still image (never "matched pair of START and END", never "START FRAME ... END FRAME", never diptych/split screen). Leave "endPrompt" as "".
+- Keep every asset prompt, startPrompt, and videoPrompt vivid, complete, and strictly under 3000 characters. Inside JSON strings, escape newlines properly as \\n before Negative: (e.g., "...\\nNegative: ...").
+
+Topic to produce: "${topic}".
+Target aspect ratio: ${aspectRatio} (${dimensionHeader}).
+
+Return ONLY valid JSON (no markdown fences, no commentary) matching this structure:
+{
+  "category": "creative",
+  "assets": [
+    {
+      "id": "asset_0",
+      "nameVi": "Sản phẩm / đạo cụ / bối cảnh chung",
+      "kind": "product",
+      "usesCharacterRef": false,
+      "prompt": "${dimensionHeader}, studio product hero shot, ... No people in frame, no hands, no silhouette or reflection.\\nNegative: subtitles, captions, on-screen text, typography, numbers, watermark, logo, split screen, collage"
+    }
+  ],
+  "scenes": [
+    {
+      "id": "S01",
+      "nameVi": "Tên cảnh tiếng Việt ngắn gọn",
+      "role": "hook",
+      "durationSeconds": 5,
+      "editorialTrimNotes": "Ghi chú nhịp điệu và biên tập cảnh",
+      "startPrompt": "${dimensionHeader}, medium close-up, single standalone still frame in a realistic setting... (subject/identity lock or 'No people in frame, no hands, no silhouette or reflection.'), spatial foreground/background anchors, soft ~5400K daylight 3:1 key-to-fill.\\nNegative: subtitles, captions, on-screen text, typography, numbers, watermark, logo, split screen, collage, diptych, extra fingers, fused fingers, missing fingers, deformed hands, distorted face, morphed face, clone, duplicate person, <shot-specific physical failure bans>",
+      "endPrompt": "",
+      "videoPrompt": "${aspectRatio} ${orientation} MCU, locked tripod, soft ~5400K daylight. Within 0.0-3.5s, <continuous micro-beat physical action using the scene's ingredient visual references>. Within 3.5-5.0s, calm steady hold. Maintain exact actor identity, steady wardrobe, and natural five-finger hand anatomy; no face morphing, no speaking, no camera drift. SFX: <specific tactile sound>. Ambient noise: <quiet environment tone>.\\nNegative: subtitles, captions, on-screen text, dialogue, voiceover, speech, lip-sync, extra fingers, deformed hands, face morphing, camera shake, sudden zoom, split screen, <shot-specific motion failure bans>",
+      "scaleAnchorDesc": "Key visual anchor or focal subject establishing spatial continuity",
+      "stateChange": "Mô tả cụ thể sự biến chuyển hành động/trạng thái trong cảnh"
+    }
+  ],
+  "imageEdges": [
+    { "from": "asset_0", "to": "start_0" }
+  ],
+  "dependencyExplanation": "Giải thích cấu trúc tài sản dùng chung và luồng phụ thuộc của toàn bộ kịch bản Ingredients..."
+}`;
+  }
 
   return `You are a world-class creative video director and storyboard architect for "CinemaFlow 2026-11-26".
 You plan and design realistic cinematic video sequences for ANY topic, genre, or creative vision (cinematic narratives, commercial ads, DIY & craftsmanship, product showcases, culinary mastery, nature & travel, documentaries, etc.). Adapt cleanly to the given topic without hardcoding any unrelated character, brand, or setting.
@@ -4647,7 +4707,7 @@ async function handleProjectStoryboard(
       const response = await askRelayController(
         project, manager,
         "Agent, create the CinemaFlow storyboard specified in input.prompt. Follow the requested JSON schema and inspect the attached character references. Return the complete storyboard JSON.",
-        { prompt: buildCinemaFlowDirectorPrompt(topic, sceneCount, aspectRatio, characterRefs.urls.length > 0) },
+        { prompt: buildCinemaFlowDirectorPrompt(topic, sceneCount, aspectRatio, characterRefs.urls.length > 0, project.tool_id === "ingredients") },
         characterRefs.urls,
         abort.signal,
       );
@@ -4722,6 +4782,7 @@ async function handleProjectStoryboard(
     sceneCount,
     aspectRatio,
     characterImageUrls.length > 0,
+    project.tool_id === "ingredients",
   );
 
   const userContent =
@@ -4975,6 +5036,7 @@ async function runSingleMuseGenerationJob(opts: {
   durationSeconds: number;
   refPaths: string[];
   videoMode?: "frames" | "ingredients";
+  isIngredients?: boolean;
   targetMuse: MuseRow;
   detachedJobId?: string | null;
   batchToken?: string;
@@ -5207,8 +5269,12 @@ async function runSingleMuseGenerationJob(opts: {
     }
 
     const output = readResultOutput(outcome.output);
+    const rawPaths =
+      opts.isIngredients && kind === "image"
+        ? output.paths.slice(0, 1)
+        : output.paths;
     const paths: string[] = [];
-    for (const filePath of output.paths) {
+    for (const filePath of rawPaths) {
       paths.push(kind === "video" && durationSeconds === 4
         ? await conformGatewayVideoDuration(filePath, ownerId, durationSeconds, signal)
         : filePath);
@@ -5940,6 +6006,7 @@ export async function handleProjectGenerate(
       aspectRatio,
       durationSeconds,
       refPaths: referencePaths,
+      isIngredients: project.tool_id === "ingredients",
       targetMuse,
       detachedJobId,
       batchToken: requestBatchToken,

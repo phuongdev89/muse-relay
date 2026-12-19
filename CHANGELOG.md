@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Đảm bảo mỗi job ảnh Ingredients chỉ tạo và lưu 1 ảnh phương án
+
+- **Sửa prompt planner & quy tắc nhóm cho chế độ Ingredients (`server/src/tools.ts`, `server/src/cinemaManager.ts`):** Cập nhật `buildCinemaFlowDirectorPrompt` (thêm nhánh `isIngredients = true`, không sinh hướng dẫn cặp `START`/`END` hay `endPrompt`/`start_i -> end_i`) và `buildCinemaManagerGroupRules` (bỏ wording `startFrame, endFrame` khi `tool_id === "ingredients"`).
+- **Giới hạn 1 ảnh trả về mỗi job ở chế độ Ingredients (`server/src/tools.ts`, `server/src/cinemaManager.ts`):** Giữ `count: 1` trong payload gửi Muse và cắt `file_paths` về tối đa 1 ảnh mỗi job tại `runSingleMuseGenerationJob`, `saveDetachedJobResultTx` và `cinemaManager` harvest/QA khi `tool_id === "ingredients"` (giữ nguyên hành vi ở chế độ `Start-End Frames`).
+- **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A). Thêm test hồi quy `server/tests/ingredients-single-image.test.mts` kiểm chứng `x1`, `x4` qua `handleProjectGenerate` và `Start-End Frames`.
+
 ## [Unreleased] - Modal duyệt phương án Ingredients, giới hạn 6.000 ký tự và tiếp tục project từ Muse Desk
 
 - **Modal xem & xóa phương án ảnh Ingredients (`dashboard/src/components/studio/CinemaFlowPreviewModal.tsx`, `canvasPreview.ts`, `CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`, `CinemaFlowCanvas.css`):** Bổ sung chế độ carousel 3 ô cho canvas Ingredients: ảnh đang chọn ở giữa, hai ô bên cạnh nhỏ và mờ nhẹ hiển thị ảnh trước/sau theo thứ tự canvas (không quay vòng, giữ khung rỗng ở đầu/cuối dãy), hiển thị đầy đủ tên ảnh khi cùng node hoặc tên node khi khác node; hỗ trợ nút Delete và phím `Delete` để xóa phương án hiện tại (ưu tiên chuyển sang ảnh kế, rồi ảnh trước, hết ảnh thì đóng modal) và cho phép xóa phương án Ingredients ngay cả khi node đã có ảnh trong `selectedImages`.
