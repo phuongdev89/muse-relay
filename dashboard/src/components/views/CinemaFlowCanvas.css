@@ -2922,7 +2922,7 @@ select.cf-llm-image-select {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 0.85rem;
-  align-items: start;
+  align-items: stretch;
 }
 
 .cf-root-col-configs {
@@ -2954,6 +2954,36 @@ select.cf-llm-image-select {
   flex-direction: column;
   gap: 0.55rem;
   min-width: 0;
+  height: 100%;
+}
+
+.cf-root-col-main .cf-root-io {
+  margin-top: auto;
+  padding-top: 0.4rem;
+}
+
+.cf-root-col-main .cf-root-io .cf-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.cf-root-col-main .cf-root-io .cf-row-actions > button {
+  flex: 1 1 0;
+  min-width: 78px;
+}
+
+.cf-node-asset .cf-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.cf-node-asset .cf-row-actions > label,
+.cf-node-asset .cf-row-actions > button {
+  flex: 1 1 0;
+  justify-content: center;
 }
 
 .cf-branch-objectives {

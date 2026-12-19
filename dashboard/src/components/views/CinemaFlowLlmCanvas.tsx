@@ -23,6 +23,7 @@ import { downloadGatewayFile, ResourceThumbImage, ResourceVideoPlayer } from "..
 import { downloadReleaseZipArchive, ReleaseNodeCard } from "../studio/ReleaseNodeCard";
 import { TimelinePreviewNodeCard } from "../studio/TimelinePreviewNodeCard";
 import { CinemaFlowPreviewModal } from "../studio/CinemaFlowPreviewModal";
+import { computeDirectionalBezier } from "../studio/canvasEdgeGeom";
 import { MediaObjective } from "../studio/MediaObjective";
 import {
   MAX_IMAGE_REF_PATHS,
@@ -4478,8 +4479,8 @@ export function CinemaFlowLlmCanvas(props: {
       }
       if (side === "in" && isBranchNodeKey(nodeKey)) {
         return {
-          x: pos.x,
-          y: pos.y + Math.round(BRANCH_HEIGHT / 2),
+          x: pos.x + Math.round(CARD_WIDTH / 2),
+          y: pos.y,
         };
       }
       if (side === "out" && (isCharacterNodeKey(nodeKey) || parseAssetNodeKey(nodeKey))) {
@@ -4744,52 +4745,10 @@ export function CinemaFlowLlmCanvas(props: {
     y1: number,
     x2: number,
     y2: number,
-    vertical = false,
-  ): { d: string; midX: number; midY: number } => {
-    let cx1: number;
-    let cy1: number;
-    let cx2: number;
-    let cy2: number;
-
-    if (vertical) {
-      const dy = Math.max(48, Math.abs(y2 - y1) * 0.45);
-      cx1 = x1;
-      cy1 = y1 + dy;
-      cx2 = x2;
-      cy2 = y2 - dy;
-    } else if (Math.abs(x2 - x1) < 120 && Math.abs(y2 - y1) > 120) {
-      cx1 = x1 + 68;
-      cy1 = y1 + (y2 - y1) * 0.25;
-      cx2 = x2 - 68;
-      cy2 = y2 - (y2 - y1) * 0.25;
-    } else if (x2 < x1 - 40) {
-      const arc = Math.min(200, 75 + Math.abs(x1 - x2) * 0.08);
-      cx1 = x1 + 70;
-      cy1 = y1 - arc;
-      cx2 = x2 - 70;
-      cy2 = y2 - arc;
-    } else if (x2 - x1 > CARD_WIDTH + COL_GAP + 40) {
-      const arc = Math.min(200, 75 + (x2 - x1) * 0.08);
-      cx1 = x1 + 70;
-      cy1 = y1 + arc;
-      cx2 = x2 - 70;
-      cy2 = y2 + arc;
-    } else {
-      const dx = Math.max(45, Math.abs(x2 - x1) * 0.45);
-      cx1 = x1 + dx;
-      cy1 = y1;
-      cx2 = x2 - dx;
-      cy2 = y2;
-    }
-
-    const midX = 0.125 * x1 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x2;
-    const midY = 0.125 * y1 + 0.375 * cy1 + 0.375 * cy2 + 0.125 * y2;
-    return {
-      d: `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`,
-      midX,
-      midY,
-    };
-  };
+    outDir: "right" | "bottom" = "right",
+    inDir: "left" | "top" = "left",
+  ): { d: string; midX: number; midY: number } =>
+    computeDirectionalBezier(x1, y1, x2, y2, outDir, inDir);
 
   const renderVerticalEdge = (
     key: string,
@@ -4828,8 +4787,6 @@ export function CinemaFlowLlmCanvas(props: {
   };
 
   const rootPos = nodePositions.root ?? getFallbackNodePos("root");
-  const imgCfgPos = nodePositions.config ?? getFallbackNodePos("config");
-  const vidCfgPos = nodePositions.config_video ?? getFallbackNodePos("config_video");
 
   const editableCharacterEdgeGeoms = useMemo(() => {
     const charMap = new Map(characters.map((c) => [c.id, c]));
@@ -4847,20 +4804,8 @@ export function CinemaFlowLlmCanvas(props: {
         const fromChar = charMap.get(fromId);
         const p1 = getPortWorldPos(fromId, "out");
         const p2 = getPortWorldPos(edge.to, "in");
-        let geom: { d: string; midX: number; midY: number };
-        if (edge.to === "root") {
-          const cx1 = p1.x + Math.max(55, Math.abs(p2.x - p1.x) * 0.45);
-          const cy1 = p1.y;
-          const cx2 = p2.x;
-          const cy2 = p2.y - Math.max(55, Math.abs(p2.y - p1.y) * 0.45);
-          geom = {
-            d: `M ${p1.x} ${p1.y} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${p2.x} ${p2.y}`,
-            midX: 0.125 * p1.x + 0.375 * cx1 + 0.375 * cx2 + 0.125 * p2.x,
-            midY: 0.125 * p1.y + 0.375 * cy1 + 0.375 * cy2 + 0.125 * p2.y,
-          };
-        } else {
-          geom = computeBezierWithMidpoint(p1.x, p1.y, p2.x, p2.y);
-        }
+        const inDir = edge.to === "root" || isBranchNodeKey(edge.to) ? "top" : "left";
+        const geom = computeBezierWithMidpoint(p1.x, p1.y, p2.x, p2.y, "bottom", inDir);
         const toAssetIdx = parseAssetNodeKey(edge.to);
         const toBranch = parseBranchNodeKey(edge.to);
         const toLabel =
@@ -4928,7 +4873,12 @@ export function CinemaFlowLlmCanvas(props: {
           const validFrom = Boolean(
             (fromAsset && assets[fromAsset.index]) || (fromFrame && scenes[fromFrame.index]),
           );
-          return Boolean(validFrom && toFrame && scenes[toFrame.index]);
+          if (!validFrom) return false;
+          if (fromAsset && (edge.to === "root" || isBranchNodeKey(edge.to))) {
+            const branch = parseBranchNodeKey(edge.to);
+            return branch === null || branch.index < scenes.length;
+          }
+          return Boolean(toFrame && scenes[toFrame.index]);
         })
         .map((edge) => {
           const fromAsset = parseAssetNodeKey(edge.from);
@@ -4953,7 +4903,9 @@ export function CinemaFlowLlmCanvas(props: {
           } else {
             p1 = getPortWorldPos(edge.from, "out");
             p2 = getPortWorldPos(edge.to, "in");
-            d = computeBezierWithMidpoint(p1.x, p1.y, p2.x, p2.y).d;
+            const outDir = fromAsset ? "bottom" : "right";
+            const inDir = edge.to === "root" || isBranchNodeKey(edge.to) ? "top" : "left";
+            d = computeBezierWithMidpoint(p1.x, p1.y, p2.x, p2.y, outDir, inDir).d;
           }
 
           const isSameColStartEnd = Boolean(
@@ -5003,7 +4955,14 @@ export function CinemaFlowLlmCanvas(props: {
           const isDelivery = isTimeline || isRelease;
           const p1 = getPortWorldPos(edge.from, "out", edge.to);
           const p2 = getPortWorldPos(edge.to, "in");
-          const { d } = computeBezierWithMidpoint(p1.x, p1.y, p2.x, p2.y, isDelivery);
+          const { d } = computeBezierWithMidpoint(
+            p1.x,
+            p1.y,
+            p2.x,
+            p2.y,
+            fromAsset !== null || isDelivery ? "bottom" : "right",
+            isDelivery ? "top" : "left",
+          );
           return {
             edge,
             d,
@@ -5868,50 +5827,6 @@ export function CinemaFlowLlmCanvas(props: {
               ))}
             </defs>
 
-            {(() => {
-              const rLeft = rootPos.x;
-              const rRight = rootPos.x + ROOT_WIDTH;
-              const rY1 = rootPos.y + 120;
-              const cImgX = imgCfgPos.x + CARD_WIDTH;
-              const cImgY = imgCfgPos.y + 120;
-              const dx1 = Math.max(30, Math.abs(rLeft - cImgX) / 2);
-              const pathImg = `M ${cImgX} ${cImgY} C ${cImgX + dx1} ${cImgY}, ${rLeft - dx1} ${rY1}, ${rLeft} ${rY1}`;
-
-              const vCfgX = vidCfgPos.x;
-              const vCfgY = vidCfgPos.y + 120;
-              const dxVid = Math.max(30, Math.abs(vCfgX - rRight) / 2);
-              const pathVid = `M ${vCfgX} ${vCfgY} C ${vCfgX - dxVid} ${vCfgY}, ${rRight + dxVid} ${rY1}, ${rRight} ${rY1}`;
-
-              return (
-                <g key="top-row-edges">
-                  <FlowGradientEdge
-                    id="top-img-cfg"
-                    d={pathImg}
-                    x1={cImgX}
-                    y1={cImgY}
-                    x2={rLeft}
-                    y2={rY1}
-                    color="var(--color-busy)"
-                    strokeWidth={2.4}
-                    markerEnd="url(#cf-arrow-busy)"
-                    startDotRadius={4}
-                  />
-                  <FlowGradientEdge
-                    id="top-vid-cfg"
-                    d={pathVid}
-                    x1={vCfgX}
-                    y1={vCfgY}
-                    x2={rRight}
-                    y2={rY1}
-                    color="#a855f7"
-                    strokeWidth={2.4}
-                    markerEnd="url(#cf-arrow-purple)"
-                    startDotRadius={4}
-                  />
-                </g>
-              );
-            })()}
-
             {assets.map((asset, idx) => {
               const assetPos = getNodePos(`asset_${idx}`);
               return renderVerticalEdge(
@@ -6043,7 +5958,8 @@ export function CinemaFlowLlmCanvas(props: {
                     connecting.startY,
                     connecting.curX,
                     connecting.curY,
-                    connecting.outSide === "bottom",
+                    connecting.outSide,
+                    connecting.outSide === "bottom" && connecting.kind === "video" ? "top" : "left",
                   ).d
                 }
                 x1={connecting.startX}
@@ -7252,8 +7168,7 @@ export function CinemaFlowLlmCanvas(props: {
                       {!managerRunning && (
                         <button
                           type="button"
-                          className={`cf-port cf-port-in cf-port-char${isBranchInCompatible ? " compatible" : ""}${isBranchHovered ? " hovered" : ""}`}
-                          style={{ top: Math.round(BRANCH_HEIGHT / 2) }}
+                          className={`cf-port cf-port-in-top cf-port-char${isBranchInCompatible ? " compatible" : ""}${isBranchHovered ? " hovered" : ""}`}
                           data-port-in={branchKey}
                           onMouseDown={(e) => e.stopPropagation()}
                           onClick={(e) => {

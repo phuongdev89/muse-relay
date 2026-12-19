@@ -16,6 +16,7 @@ const {
   resolveAssetRefPathsForTarget,
 } = await import("../../dashboard/src/components/studio/canvasAssets.ts");
 const { computeAutoArrangeLayout } = await import("../../dashboard/src/lib/canvasArrange.ts");
+const { computeDirectionalBezier } = await import("../../dashboard/src/components/studio/canvasEdgeGeom.ts");
 
 test.after(async () => {
   await new Promise((r) => setTimeout(r, 120));
@@ -162,4 +163,13 @@ test("auto arrange places assets above character and character above root in bot
     assert.ok(pos.asset_0.y < pos.character.y, `asset_0 above character (isIngredients=${isIngredients})`);
     assert.ok(pos.character.y < pos.root.y, `character above root (isIngredients=${isIngredients})`);
   }
+});
+
+test("computeDirectionalBezier aligns with port directions and avoids exaggerated reverse loops", () => {
+  const down = computeDirectionalBezier(200, 100, 300, 350, "bottom", "top");
+  assert.ok(down.d.startsWith("M 200 100 C 200 "), "bottom port exits vertically downward");
+  assert.ok(down.midY > 100 && down.midY < 350);
+
+  const reverse = computeDirectionalBezier(600, 300, 100, 300, "right", "left");
+  assert.ok(Math.abs(reverse.midY - 300) <= 100, "reverse horizontal drag does not loop wildly");
 });
