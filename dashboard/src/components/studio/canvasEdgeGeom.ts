@@ -1,10 +1,33 @@
 export type PortOutDirection = "right" | "bottom";
 export type PortInDirection = "left" | "top";
 
+export interface CanvasPoint {
+  x: number;
+  y: number;
+}
+
 export interface DirectionalBezierGeom {
   d: string;
   midX: number;
   midY: number;
+}
+
+export function getBottomPortWorldPos(
+  pos: CanvasPoint,
+  width: number,
+  height: number,
+): CanvasPoint {
+  return {
+    x: pos.x + Math.round(width / 2),
+    y: pos.y + height,
+  };
+}
+
+export function getTopPortWorldPos(pos: CanvasPoint, width: number): CanvasPoint {
+  return {
+    x: pos.x + Math.round(width / 2),
+    y: pos.y,
+  };
 }
 
 /**
