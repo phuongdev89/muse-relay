@@ -166,7 +166,7 @@ import "./CinemaFlowCanvas.css";
 
 const CARD_WIDTH = 320;
 const TIMELINE_CARD_WIDTH = 420;
-const ROOT_WIDTH = 660;
+const ROOT_WIDTH = 760;
 const ROOT_HEIGHT = 360;
 const BRANCH_HEIGHT = 156;
 const FRAME_HEIGHT = 400;

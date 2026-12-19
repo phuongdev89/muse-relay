@@ -20,6 +20,7 @@ import {
   defaultQaModeForTier,
   normalizeDeskQaMode,
   normalizeDeskQualityTier,
+  productionPolicy,
   PRODUCTION_SETTING_KEYS,
   PROTECTED_PROJECT_STATE_KEYS,
   type DeskQaMode,
@@ -135,7 +136,6 @@ const SUPPORTED_ASPECT_RATIOS = new Set(["9:16", "16:9", "1:1", "4:5", "3:4"]);
 const SCENE_ROLES = new Set(["hook", "setup", "body", "reward"]);
 const ASSET_KINDS = new Set(["product", "prop", "setting", "other"]);
 
-const MUSE_JOB_TIMEOUT_MS = 300_000;
 const rawStoryboardTimeoutMs = Number(process.env.OPENAI_STORYBOARD_TIMEOUT_MS);
 const OPENAI_STORYBOARD_TIMEOUT_MS =
   Number.isFinite(rawStoryboardTimeoutMs) && rawStoryboardTimeoutMs >= 60_000
@@ -5032,6 +5032,12 @@ function safeLogManualProduction(opts: {
   }
 }
 
+function getProjectJobTimeoutMs(projectId: string, ownerId: string): number {
+  const row = selectProjectByIdOwnerStmt.get(projectId, ownerId) as ToolProjectDbRow | undefined;
+  const state = row ? parseJsonObject(row.state_json) : {};
+  return productionPolicy(state).timeoutMs;
+}
+
 async function runSingleMuseGenerationJob(opts: {
   ownerId: string;
   projectId: string;
@@ -5052,6 +5058,7 @@ async function runSingleMuseGenerationJob(opts: {
   batchToken?: string;
   signal?: AbortSignal;
   resumeMessageId?: string;
+  timeoutMs?: number;
   onMessagePersisted?: () => void;
 }): Promise<GenerateJobResult> {
   const {
@@ -5240,14 +5247,17 @@ async function runSingleMuseGenerationJob(opts: {
         }
       }
     }
-    const outcome = await pollMuseResult(dispatchedJobId, MUSE_JOB_TIMEOUT_MS, signal);
+    const jobTimeoutMs = opts.timeoutMs ?? getProjectJobTimeoutMs(projectId, ownerId);
+    const outcome = await pollMuseResult(dispatchedJobId, jobTimeoutMs, signal);
     if (outcome.kind === "timeout") {
-      expireTimedOutRelayMessageTx.immediate(dispatchedJobId, ownerId, "job_timeout_300s");
+      const timeoutSeconds = Math.max(1, Math.round(jobTimeoutMs / 1000));
+      const timeoutError = `job_timeout_${timeoutSeconds}s`;
+      expireTimedOutRelayMessageTx.immediate(dispatchedJobId, ownerId, timeoutError);
       recordWorkerInfraFailure(ownerId, targetMuse.recipient, Date.now(), undefined, dispatchedJobId);
       safeLogManualProduction({
         projectId,
         ownerId,
-        content: `Kết quả ${targetLabel} (${targetMuse.name}): QUÁ TIMEOUT`,
+        content: `Kết quả ${targetLabel} (${targetMuse.name}): QUÁ TIMEOUT (${timeoutSeconds}s)`,
         paths: [],
         role: "agent",
         name: targetMuse.name,
@@ -5259,7 +5269,7 @@ async function runSingleMuseGenerationJob(opts: {
         recipient: targetMuse.recipient,
         muse_name: targetMuse.name,
         file_paths: [],
-        error: "job_timeout_300s",
+        error: timeoutError,
       };
     }
     if (outcome.kind === "failed") {
@@ -7445,7 +7455,7 @@ export function classifyDeskJobError(rawError: string | null | undefined): Class
   }
 
   if (
-    /worker_timeout|job_timeout_300s|lease_expired|\btimeout\b|timed out|etimedout|deadline exceeded|504 gateway timeout/.test(
+    /worker_timeout|job_timeout_\d+s|lease_expired|\btimeout\b|timed out|etimedout|deadline exceeded|504 gateway timeout/.test(
       lower,
     )
   ) {

@@ -453,7 +453,7 @@ export function isRetryableWorkerError(rawError: string | null | undefined): boo
     /worker_quota_exceeded|agent_quota_unavailable|agent_quota_exhausted|quota_exceeded|quota exhausted|insufficient quota|rate_limit|rate limit|too many requests|\b429\b|credit_exhausted|out of credits/.test(
       lower,
     ) ||
-    /worker_timeout|job_timeout_300s|lease_expired|\btimeout\b|timed out|etimedout|deadline exceeded|504 gateway timeout/.test(
+    /worker_timeout|job_timeout_\d+s|lease_expired|\btimeout\b|timed out|etimedout|deadline exceeded|504 gateway timeout/.test(
       lower,
     ) ||
     /upstream_error|server_restarted|generation_worker_failed|muse_job_insert_failed|agent_unavailable|client_disconnected|econnreset|econnrefused|enotfound|\b502\b|\b503\b|\b500\b|internal server error|service unavailable|bad gateway|network error|fetch failed|\bupstream\b/.test(
