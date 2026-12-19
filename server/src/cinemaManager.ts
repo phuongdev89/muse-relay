@@ -23,6 +23,7 @@ import { productionPolicy, qaFailureDecision } from "./productionSettings.js";
 import {
   MUSE_DIRECT_IMAGE_REF_LIMIT,
   prepareMuseImageReferences,
+  type ReferenceSourceGroup,
 } from "./referenceContactSheet.js";
 import { enqueueProductionImage } from "./imageJobs.js";
 import { validateRasterImage } from "./imageProviders.js";
@@ -3581,6 +3582,45 @@ function getIncomingEdgeRefs(
   };
 }
 
+function buildNodeReferenceGroups(
+  state: Obj,
+  target: ReadyNode,
+  isIngredients = false,
+): ReferenceSourceGroup[] {
+  if (target.targetType === "asset") {
+    const charRefs = resolveCharacterRefsForTarget(state, targetKeyForAsset(target.assetIndex));
+    return charRefs.length > 0
+      ? [{ groupId: "characters", kind: "character", label: "Characters", refs: charRefs }]
+      : [];
+  }
+  if (target.node === "video") return [];
+  const targetKey = targetKeyForSceneNode(target.scene, target.node);
+  const charRefs = resolveCharacterRefsForTarget(state, targetKey);
+  const hasExplicitEdges = Array.isArray(state.imageEdges);
+  const incoming = getIncomingEdgeRefs(state, target.scene, target.node, isIngredients);
+  const directFrameRefs = [...incoming.sceneRefs];
+  if (!hasExplicitEdges && target.node === "endFrame") {
+    const startPath = getSelectedFilePath(state.scenes[target.scene], "startFrame");
+    if (startPath && !directFrameRefs.includes(startPath)) {
+      directFrameRefs.unshift(startPath);
+    }
+  }
+  const scopedAssetRefs = resolveAssetRefsForTarget(state, targetKey);
+  const linkedAssetRefs = Array.from(new Set([...incoming.assetRefs, ...scopedAssetRefs]));
+
+  const groups: ReferenceSourceGroup[] = [];
+  if (charRefs.length > 0) {
+    groups.push({ groupId: "characters", kind: "character", label: "Characters", refs: charRefs });
+  }
+  if (linkedAssetRefs.length > 0) {
+    groups.push({ groupId: "assets", kind: "asset", label: "Assets", refs: linkedAssetRefs });
+  }
+  directFrameRefs.forEach((fp, idx) => {
+    groups.push({ groupId: `node_${idx}`, kind: "node", label: `Node ${idx + 1}`, refs: [fp] });
+  });
+  return groups;
+}
+
 function buildNodeRefs(state: Obj, target: ReadyNode, isIngredients = false): string[] {
   if (target.targetType === "asset") {
     return resolveCharacterRefsForTarget(state, targetKeyForAsset(target.assetIndex));
@@ -4721,7 +4761,12 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
           if (rn.kind !== "image") continue;
           const rnKey = rn.targetType === "asset" ? assetNodeKey(rn.assetIndex) : nodeKey(rn.scene, rn.node);
           const rawRefs = buildNodeRefs(preState, rn, preIsIngredients);
-          if (rawRefs.length > MUSE_DIRECT_IMAGE_REF_LIMIT) {
+          const rawGroups = buildNodeReferenceGroups(preState, rn, preIsIngredients);
+          const totalGroupCount = rawGroups.reduce((n, g) => n + g.refs.length, 0);
+          if (
+            totalGroupCount > MUSE_DIRECT_IMAGE_REF_LIMIT ||
+            rawRefs.length > MUSE_DIRECT_IMAGE_REF_LIMIT
+          ) {
             const rawPrompt = buildDispatchPrompt(preState, preProgress, rn);
             precomputedImageRefs.set(
               rnKey,
@@ -4730,6 +4775,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
                 refs: rawRefs,
                 prompt: rawPrompt,
                 threadId: m.conversation_id,
+                groups: rawGroups,
               }),
             );
           }

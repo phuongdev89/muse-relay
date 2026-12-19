@@ -76,6 +76,7 @@ import { validateResourcePath } from "./resources.js";
 import {
   MUSE_DIRECT_IMAGE_REF_LIMIT,
   prepareMuseImageReferences,
+  type ReferenceSourceGroup,
 } from "./referenceContactSheet.js";
 import {
   conformGatewayVideoDuration,
@@ -5043,6 +5044,7 @@ async function runSingleMuseGenerationJob(opts: {
   aspectRatio: string;
   durationSeconds: number;
   refPaths: string[];
+  refGroups?: ReferenceSourceGroup[];
   videoMode?: "frames" | "ingredients";
   isIngredients?: boolean;
   targetMuse: MuseRow;
@@ -5103,13 +5105,20 @@ async function runSingleMuseGenerationJob(opts: {
 
       let groupedPrompt = prompt;
       let effectiveRefs = rawEffectiveRefs;
-      if (kind === "image" && rawEffectiveRefs.length > MUSE_DIRECT_IMAGE_REF_LIMIT) {
+      const totalGroupedCount =
+        opts.refGroups?.reduce((sum, g) => sum + g.refs.length, 0) ?? 0;
+      if (
+        kind === "image" &&
+        (totalGroupedCount > MUSE_DIRECT_IMAGE_REF_LIMIT ||
+          rawEffectiveRefs.length > MUSE_DIRECT_IMAGE_REF_LIMIT)
+      ) {
         try {
           const prepared = await prepareMuseImageReferences({
             ownerId,
             refs: rawEffectiveRefs,
             prompt,
             threadId: conversationId,
+            groups: opts.refGroups,
           });
           groupedPrompt = prepared.prompt;
           effectiveRefs = prepared.refs;
@@ -5904,6 +5913,7 @@ export async function handleProjectGenerate(
       }
     }
   }
+  const refGroups: ReferenceSourceGroup[] = [];
   if (target) {
     const projectState = parseJsonObject(project.state_json);
     const targetKey = targetKeyForSceneNode(target.scene_index, target.node_type);
@@ -5911,6 +5921,33 @@ export async function handleProjectGenerate(
       .filter((fp) => Boolean(getGatewayFileForOwner(fp, auth.userId)));
     const scopedAssetRefs = resolveAssetRefsForTarget(projectState, targetKey)
       .filter((fp) => Boolean(getGatewayFileForOwner(fp, auth.userId)));
+    const looseNodeRefs = referencePaths.filter(
+      (fp) => !scopedCharRefs.includes(fp) && !scopedAssetRefs.includes(fp),
+    );
+    if (scopedCharRefs.length > 0) {
+      refGroups.push({
+        groupId: "characters",
+        kind: "character",
+        label: "Characters",
+        refs: scopedCharRefs,
+      });
+    }
+    if (scopedAssetRefs.length > 0) {
+      refGroups.push({
+        groupId: "assets",
+        kind: "asset",
+        label: "Assets",
+        refs: scopedAssetRefs,
+      });
+    }
+    looseNodeRefs.forEach((fp, idx) => {
+      refGroups.push({
+        groupId: `node_${idx}`,
+        kind: "node",
+        label: `Node ${idx + 1}`,
+        refs: [fp],
+      });
+    });
     const mergedRefs = [
       ...referencePaths,
       ...scopedCharRefs.filter((fp) => !referencePaths.includes(fp)),
@@ -5925,6 +5962,15 @@ export async function handleProjectGenerate(
     }
     referencePaths.length = 0;
     referencePaths.push(...mergedRefs);
+  } else if (referencePaths.length > 0) {
+    referencePaths.forEach((fp, idx) => {
+      refGroups.push({
+        groupId: `node_${idx}`,
+        kind: "node",
+        label: `Node ${idx + 1}`,
+        refs: [fp],
+      });
+    });
   }
 
   let assignment: Awaited<ReturnType<typeof acquireGenerationMusesAsync>>;
@@ -6016,6 +6062,7 @@ export async function handleProjectGenerate(
       aspectRatio,
       durationSeconds,
       refPaths: referencePaths,
+      ...(refGroups.length > 0 ? { refGroups } : {}),
       isIngredients: project.tool_id === "ingredients",
       targetMuse,
       detachedJobId,
