@@ -3,6 +3,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {canvasPreviewImages,canvasPreviewVideos,candidateIndexAfterDeletion,getPreviewNeighborLabel,previewImageGallery,previewVideoGallery,canvasFrameCandidatePreviews,canvasVideoCandidatePreviews,canvasAssetCandidatePreviews,canvasPreviewObjective,getPreviousFrameNodePreview,detectMediaOrientation,parseAspectRatioDimensions,computePreviewStageFrame,computeNodeCandidateProgress,filterDeletedMediaRefs} from '../dashboard/src/components/studio/canvasPreview.js';
+import {shouldConfirmObjectiveRegen} from '../dashboard/src/components/studio/MediaObjective.js';
 const image=(file_path:string)=>({id:file_path,file_path});
 const remaining=[image('before'),image('after'),image('last')] as any[];
 assert.equal(candidateIndexAfterDeletion(remaining,1),1,'deleting the middle opens the following image');
@@ -243,6 +244,8 @@ try{
  assert.equal(validateParams('chat',{prompt:viUnit.repeat(5999)}).params.prompt.length,5999);
  assert.equal(validateParams('chat',{prompt:viUnit.repeat(6000)}).params.prompt.length,6000);
  assert.throws(()=>validateParams('chat',{prompt:viUnit.repeat(6001)}));
+ assert.equal(shouldConfirmObjectiveRegen(false),false,'empty objective generates directly without confirmation');
+ assert.equal(shouldConfirmObjectiveRegen(true),true,'populated objective requires confirmation before regenerating');
  const {db}=await import('../server/src/db.js');db.close();
  console.log('PASS: incomplete shots, gallery wrap, candidate indices, video exclusion, and 4–10 second relay validation');
 }finally{await rm(dir,{recursive:true,force:true});}

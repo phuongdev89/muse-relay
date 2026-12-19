@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Cải tiến ô mục tiêu ảnh/video trên node kịch bản Ingredients (chiều cao cố định, cuộn riêng, View modal, xác nhận Gen lại)
+
+- **Ô mục tiêu ảnh & video gọn, đồng nhất & cuộn riêng (`dashboard/src/components/studio/MediaObjective.tsx`, `dashboard/src/components/views/CinemaFlowCanvas.css`):** Đặt chiều cao cố định `124px` cho `.cf-media-objective.is-compact-gen`, header nút thao tác cố định, phần nội dung `.cf-media-objective-body.nowheel` cuộn dọc độc lập mà không kéo/zoom canvas.
+- **Nút View & xác nhận Gen lại (`dashboard/src/components/studio/MediaObjective.tsx`):** Bổ sung nút `View` khi ô có nội dung để mở modal lớn `.cf-objective-view-dialog` đọc toàn văn (giữ xuống dòng, cuộn khi dài, đóng bằng nút hoặc `Esc`); ô trống vẫn `Gen` trực tiếp, còn khi đã có nội dung thì bấm `Gen` lại sẽ mở modal xác nhận trước khi gửi yêu cầu.
+- **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A). Kiểm chứng `npm --prefix dashboard run typecheck`, `npm --prefix dashboard run build` và bổ sung test cho `MediaObjective` (`image` & `video`).
+
 ## [Unreleased] - Studio canvas: gộp chat giao việc & badge tham chiếu, 3 khung Ingredients, phạm vi tài sản, cổng/z-index, nhập cấu hình vào gốc & preview nhân vật
 
 - **Gộp tag/prompt & badge tham chiếu trong chat (`server/src/cinemaManager.ts`, `dashboard/src/components/views/ConversationRoom.tsx`, `dashboard/src/styles/app.css`):** `formatGroupedDispatchContent` gộp các người nhận có cùng prompt và tập tham chiếu thành một nhóm tag `@a @b @c @d @e` + một bản `Prompt:`, tách nhóm riêng khi khác prompt hoặc tham chiếu; `resolveDispatchRefLabels` + `.chat-ref-badge` hiển thị tên tài nguyên tham chiếu dạng badge, không hiển thị thumbnail trong nội dung chat (`file_paths: '[]'`).
