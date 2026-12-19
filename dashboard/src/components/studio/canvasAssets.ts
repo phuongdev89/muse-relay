@@ -1,12 +1,15 @@
 import type {
   CinemaFlowAssetKind,
   CinemaFlowAssetState,
+  CinemaFlowCharacterState,
   CinemaFlowEdge,
   CinemaFlowMediaRef,
   CinemaFlowNodePosition,
+  CinemaFlowProjectState,
   CinemaFlowSceneState,
+  CinemaFlowStoryboard,
 } from "../../types";
-import { getCachedObjective } from "./mediaObjectiveStore";
+import { getCachedObjective, setCachedObjective } from "./mediaObjectiveStore";
 
 export const MAX_IMAGE_REF_PATHS = 4;
 export const MAX_VIDEO_REF_PATHS = 5;
@@ -386,21 +389,310 @@ export function resolveAssetRefPathsForTarget(
   return paths;
 }
 
-/** Builds a clean, single-source-of-truth storyboard JSON export payload (omitting startPrompt/endPrompt in ingredients mode and including image/video objectives). */
+export interface CanvasExtraProjectSettings {
+  managerTimeoutSeconds?: number;
+  qaPassScore?: number;
+  maxQaFails?: number;
+  imageQaFailsBeforeFallback?: number;
+}
+
+/** Builds a complete, non-redundant cinemaflow-canvas-v2 JSON payload containing project config, all nodes (with objectives & resource paths), and all dependency edges. */
 export function buildCanvasExportPayload(opts: {
   projectId: string;
-  topic: string;
+  projectName: string;
+  toolId: string;
   isIngredients: boolean;
-  scenes: ReadonlyArray<CinemaFlowSceneState>;
-  assets: ReadonlyArray<CinemaFlowAssetState>;
+  snapshot: CinemaFlowProjectState;
+  extraSettings?: CanvasExtraProjectSettings;
 }) {
-  const { projectId, topic, isIngredients, scenes, assets } = opts;
+  const { projectId, projectName, toolId, isIngredients, snapshot, extraSettings } = opts;
+  const characters = snapshot.characters ?? [];
+  const assets = snapshot.assets ?? [];
+
   return {
-    format: "cinemaflow-storyboard-v1",
+    format: "cinemaflow-canvas-v2",
     mode: isIngredients ? "ingredients" : "frames",
-    topic,
-    sceneCount: scenes.length,
     exportedAt: new Date().toISOString(),
+    project: {
+      name: projectName,
+      toolId,
+      topic: snapshot.topicInput,
+      category: snapshot.storyboard?.category ?? "creative",
+      sceneCount: snapshot.sceneCount,
+      aspectRatio: snapshot.aspectRatio,
+      genCountPerNode: snapshot.genCountPerNode,
+      videoAspectRatio: snapshot.videoAspectRatio ?? "9:16",
+      videoGenCountPerNode: snapshot.videoGenCountPerNode ?? 1,
+      defaultVideoDuration: snapshot.defaultVideoDuration,
+      autoSequential: snapshot.autoSequential,
+      autoReuseImages: snapshot.autoReuseImages,
+      ...(snapshot.deskQualityTier !== undefined ? { deskQualityTier: snapshot.deskQualityTier } : {}),
+      ...(snapshot.deskQaMode !== undefined ? { deskQaMode: snapshot.deskQaMode } : {}),
+      ...(snapshot.imageAgentId !== undefined ? { imageAgentId: snapshot.imageAgentId } : {}),
+      ...(extraSettings?.managerTimeoutSeconds !== undefined
+        ? { managerTimeoutSeconds: extraSettings.managerTimeoutSeconds }
+        : snapshot.managerTimeoutSeconds !== undefined
+          ? { managerTimeoutSeconds: snapshot.managerTimeoutSeconds }
+          : {}),
+      ...(extraSettings?.qaPassScore !== undefined
+        ? { qaPassScore: extraSettings.qaPassScore }
+        : snapshot.qaPassScore !== undefined
+          ? { qaPassScore: snapshot.qaPassScore }
+          : {}),
+      ...(extraSettings?.maxQaFails !== undefined ? { maxQaFails: extraSettings.maxQaFails } : {}),
+      ...(extraSettings?.imageQaFailsBeforeFallback !== undefined
+        ? { imageQaFailsBeforeFallback: extraSettings.imageQaFailsBeforeFallback }
+        : {}),
+    },
+    nodes: {
+      characters: characters.map((c) => ({
+        id: c.id,
+        nameVi: c.nameVi,
+        prompt: c.prompt,
+        images: c.images,
+      })),
+      assets: assets.map((a) => ({
+        id: a.id,
+        nameVi: a.nameVi,
+        kind: a.kind,
+        prompt: a.prompt,
+        ...(a.usesCharacterRef !== undefined ? { usesCharacterRef: a.usesCharacterRef } : {}),
+        candidates: a.candidates,
+        selected: a.selected,
+      })),
+      scenes: snapshot.scenes.map((s) => {
+        const imageObjective =
+          getCachedObjective(projectId, JSON.stringify(["image", "start", s.plan.id])) ?? "";
+        const videoObjective =
+          getCachedObjective(projectId, JSON.stringify(["video", "video", s.plan.id])) ?? "";
+        const videoPrompt = s.video.customVideoPrompt ?? s.plan.videoPrompt;
+
+        const videoNode = {
+          ...(isIngredients || videoObjective ? { objective: videoObjective } : {}),
+          prompt: videoPrompt,
+          file_path: s.video.file_path,
+          candidates: s.video.candidates ?? [],
+          ...(s.video.muse_recipient ? { muse_recipient: s.video.muse_recipient } : {}),
+          ...(s.video.muse_name ? { muse_name: s.video.muse_name } : {}),
+          ...(s.video.lastRenderDuration != null
+            ? { lastRenderDuration: s.video.lastRenderDuration }
+            : {}),
+        };
+
+        if (isIngredients) {
+          return {
+            id: s.plan.id,
+            nameVi: s.plan.nameVi,
+            role: s.plan.role,
+            durationSeconds: s.plan.durationSeconds,
+            scaleAnchorDesc: s.plan.scaleAnchorDesc,
+            stateChange: s.plan.stateChange,
+            editorialTrimNotes: s.plan.editorialTrimNotes,
+            image: {
+              objective: imageObjective,
+              prompt: s.startFrame.prompt,
+              candidates: s.startFrame.candidates,
+              selected: s.startFrame.selected,
+              ...(s.startFrame.selectedImages !== undefined
+                ? { selectedImages: s.startFrame.selectedImages }
+                : {}),
+            },
+            video: videoNode,
+          };
+        }
+
+        return {
+          id: s.plan.id,
+          nameVi: s.plan.nameVi,
+          role: s.plan.role,
+          durationSeconds: s.plan.durationSeconds,
+          scaleAnchorDesc: s.plan.scaleAnchorDesc,
+          stateChange: s.plan.stateChange,
+          editorialTrimNotes: s.plan.editorialTrimNotes,
+          ...(s.plan.reusesStartFromSceneEnd ? { reusesStartFromSceneEnd: s.plan.reusesStartFromSceneEnd } : {}),
+          ...(s.plan.isMasterStart ? { isMasterStart: s.plan.isMasterStart } : {}),
+          startImage: {
+            ...(imageObjective ? { objective: imageObjective } : {}),
+            prompt: s.startFrame.prompt,
+            candidates: s.startFrame.candidates,
+            selected: s.startFrame.selected,
+            ...(s.startFrame.isExactVisualReuse ? { isExactVisualReuse: true } : {}),
+          },
+          endImage: {
+            prompt: s.endFrame.prompt,
+            candidates: s.endFrame.candidates,
+            selected: s.endFrame.selected,
+          },
+          video: videoNode,
+        };
+      }),
+      release: snapshot.release ?? null,
+      timelinePreview: snapshot.timelinePreview ?? null,
+      positions: snapshot.nodePositions,
+      ...(snapshot.referenceOrder ? { referenceOrder: snapshot.referenceOrder } : {}),
+    },
+    edges: {
+      characterEdges: snapshot.characterEdges ?? [],
+      imageEdges: snapshot.imageEdges ?? [],
+      videoEdges: snapshot.videoEdges ?? [],
+    },
+  };
+}
+
+/** Parses a cinemaflow-canvas-v2 JSON document back into CinemaFlowProjectState and seeds cached media objectives. */
+export function parseCanvasImportV2(
+  doc: unknown,
+  projectId: string,
+  fallbackIsIngredients: boolean,
+): CinemaFlowProjectState {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    throw new Error("Invalid CinemaFlow canvas v2 JSON.");
+  }
+  const root = doc as Record<string, unknown>;
+  const proj =
+    root.project && typeof root.project === "object" && !Array.isArray(root.project)
+      ? (root.project as Record<string, unknown>)
+      : {};
+  const nodes =
+    root.nodes && typeof root.nodes === "object" && !Array.isArray(root.nodes)
+      ? (root.nodes as Record<string, unknown>)
+      : null;
+  const edges =
+    root.edges && typeof root.edges === "object" && !Array.isArray(root.edges)
+      ? (root.edges as Record<string, unknown>)
+      : {};
+
+  if (!nodes || !Array.isArray(nodes.scenes) || nodes.scenes.length === 0) {
+    throw new Error("Invalid CinemaFlow canvas v2 JSON: missing nodes.scenes.");
+  }
+
+  const isIngredients =
+    root.mode === "ingredients" ? true : root.mode === "frames" ? false : fallbackIsIngredients;
+
+  const rawChars = Array.isArray(nodes.characters) ? nodes.characters : [];
+  const characters: CinemaFlowCharacterState[] = rawChars
+    .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+    .map((c, idx) => ({
+      id: typeof c.id === "string" && c.id.trim() ? c.id.trim() : `char_${idx + 1}`,
+      nameVi: typeof c.nameVi === "string" && c.nameVi.trim() ? c.nameVi.trim() : `Nhân vật ${idx + 1}`,
+      prompt: typeof c.prompt === "string" ? c.prompt : "",
+      images: Array.isArray(c.images) ? (c.images as CinemaFlowMediaRef[]) : [],
+    }));
+
+  const rawScenes = nodes.scenes;
+  const sanitizeRef = (item: unknown): CinemaFlowMediaRef | null => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.file_path !== "string" || !obj.file_path.trim()) return null;
+    return obj as unknown as CinemaFlowMediaRef;
+  };
+  const assets = sanitizeAssetList(nodes.assets, sanitizeRef);
+  const scenes: CinemaFlowSceneState[] = rawScenes.map((rawScene, idx) => {
+    const s = rawScene && typeof rawScene === "object" ? (rawScene as Record<string, unknown>) : {};
+    const id = typeof s.id === "string" && s.id.trim() ? s.id.trim() : `S${String(idx + 1).padStart(2, "0")}`;
+    const imgObj =
+      (s.image && typeof s.image === "object" ? (s.image as Record<string, unknown>) : null) ??
+      (s.startImage && typeof s.startImage === "object" ? (s.startImage as Record<string, unknown>) : null) ??
+      {};
+    const endObj =
+      s.endImage && typeof s.endImage === "object" ? (s.endImage as Record<string, unknown>) : {};
+    const vidObj =
+      s.video && typeof s.video === "object" ? (s.video as Record<string, unknown>) : {};
+
+    const startPrompt = typeof imgObj.prompt === "string" ? imgObj.prompt : "";
+    const endPrompt = isIngredients
+      ? ""
+      : typeof endObj.prompt === "string"
+        ? endObj.prompt
+        : startPrompt;
+    const videoPrompt = typeof vidObj.prompt === "string" ? vidObj.prompt : "";
+
+    if (typeof imgObj.objective === "string" && imgObj.objective.trim()) {
+      setCachedObjective(projectId, JSON.stringify(["image", "start", id]), imgObj.objective.trim());
+    }
+    if (typeof vidObj.objective === "string" && vidObj.objective.trim()) {
+      setCachedObjective(projectId, JSON.stringify(["video", "video", id]), vidObj.objective.trim());
+    }
+
+    const durationSeconds =
+      typeof s.durationSeconds === "number" && Number.isFinite(s.durationSeconds)
+        ? s.durationSeconds
+        : 5;
+
+    const rawRole = s.role;
+    const role =
+      rawRole === "hook" || rawRole === "setup" || rawRole === "body" || rawRole === "reward"
+        ? rawRole
+        : idx === 0
+          ? "hook"
+          : idx === rawScenes.length - 1
+            ? "reward"
+            : "body";
+
+    const selectedImages = Array.isArray(imgObj.selectedImages)
+      ? (imgObj.selectedImages as CinemaFlowMediaRef[])
+      : undefined;
+    const startSelected =
+      selectedImages !== undefined
+        ? (selectedImages[0] ?? null)
+        : imgObj.selected && typeof imgObj.selected === "object"
+          ? (imgObj.selected as CinemaFlowMediaRef)
+          : null;
+
+    return {
+      plan: {
+        id,
+        nameVi: typeof s.nameVi === "string" && s.nameVi.trim() ? s.nameVi.trim() : `Cảnh ${idx + 1}`,
+        role,
+        durationSeconds,
+        editorialTrimNotes: typeof s.editorialTrimNotes === "string" ? s.editorialTrimNotes : "",
+        startPrompt,
+        endPrompt,
+        videoPrompt,
+        ...(typeof s.reusesStartFromSceneEnd === "string"
+          ? { reusesStartFromSceneEnd: s.reusesStartFromSceneEnd }
+          : {}),
+        ...(typeof s.isMasterStart === "boolean" ? { isMasterStart: s.isMasterStart } : {}),
+        scaleAnchorDesc: typeof s.scaleAnchorDesc === "string" ? s.scaleAnchorDesc : "",
+        stateChange: typeof s.stateChange === "string" ? s.stateChange : "",
+      },
+      startFrame: {
+        prompt: startPrompt,
+        candidates: Array.isArray(imgObj.candidates) ? (imgObj.candidates as CinemaFlowMediaRef[]) : [],
+        selected: startSelected,
+        ...(selectedImages !== undefined ? { selectedImages } : {}),
+        isExactVisualReuse: Boolean(imgObj.isExactVisualReuse),
+      },
+      endFrame: {
+        prompt: endPrompt,
+        candidates: isIngredients
+          ? []
+          : Array.isArray(endObj.candidates)
+            ? (endObj.candidates as CinemaFlowMediaRef[])
+            : [],
+        selected:
+          !isIngredients && endObj.selected && typeof endObj.selected === "object"
+            ? (endObj.selected as CinemaFlowMediaRef)
+            : null,
+      },
+      video: {
+        file_path: typeof vidObj.file_path === "string" ? vidObj.file_path : null,
+        candidates: Array.isArray(vidObj.candidates) ? (vidObj.candidates as CinemaFlowMediaRef[]) : [],
+        ...(typeof vidObj.muse_recipient === "string" ? { muse_recipient: vidObj.muse_recipient } : {}),
+        ...(typeof vidObj.muse_name === "string" ? { muse_name: vidObj.muse_name } : {}),
+        ...(typeof vidObj.lastRenderDuration === "number"
+          ? { lastRenderDuration: vidObj.lastRenderDuration }
+          : {}),
+        customVideoPrompt: videoPrompt,
+      },
+    };
+  });
+
+  const topicInput = typeof proj.topic === "string" ? proj.topic : "";
+  const storyboard: CinemaFlowStoryboard = {
+    topic: topicInput,
+    category: typeof proj.category === "string" ? proj.category : "creative",
+    totalDurationSeconds: scenes.reduce((sum, s) => sum + s.plan.durationSeconds, 0),
     ...(assets.length > 0
       ? {
           assets: assets.map((a) => ({
@@ -412,39 +704,73 @@ export function buildCanvasExportPayload(opts: {
           })),
         }
       : {}),
-    scenes: scenes.map((s) => {
-      const imageObjective =
-        getCachedObjective(projectId, JSON.stringify(["image", "start", s.plan.id])) ?? "";
-      const videoObjective =
-        getCachedObjective(projectId, JSON.stringify(["video", "video", s.plan.id])) ?? "";
-      const videoPrompt = s.video.customVideoPrompt ?? s.plan.videoPrompt;
-      if (isIngredients) {
-        return {
-          id: s.plan.id,
-          nameVi: s.plan.nameVi,
-          role: s.plan.role,
-          durationSeconds: s.plan.durationSeconds,
-          imageObjective,
-          imagePrompt: s.startFrame.prompt,
-          videoObjective,
-          videoPrompt,
-          scaleAnchorDesc: s.plan.scaleAnchorDesc,
-          stateChange: s.plan.stateChange,
-        };
-      }
-      return {
-        id: s.plan.id,
-        nameVi: s.plan.nameVi,
-        role: s.plan.role,
-        durationSeconds: s.plan.durationSeconds,
-        ...(imageObjective ? { imageObjective } : {}),
-        startPrompt: s.startFrame.prompt,
-        endPrompt: s.endFrame.prompt,
-        ...(videoObjective ? { videoObjective } : {}),
-        videoPrompt,
-        scaleAnchorDesc: s.plan.scaleAnchorDesc,
-        stateChange: s.plan.stateChange,
-      };
-    }),
+    scenes: scenes.map((s) => s.plan),
+    dependencyExplanation: "Imported from cinemaflow-canvas-v2",
+  };
+
+  return {
+    version: "2026-11-26",
+    topicInput,
+    sceneCount:
+      typeof proj.sceneCount === "number" && Number.isFinite(proj.sceneCount)
+        ? proj.sceneCount
+        : scenes.length,
+    aspectRatio: typeof proj.aspectRatio === "string" ? proj.aspectRatio : "9:16",
+    genCountPerNode:
+      typeof proj.genCountPerNode === "number" && Number.isFinite(proj.genCountPerNode)
+        ? proj.genCountPerNode
+        : 1,
+    videoAspectRatio: typeof proj.videoAspectRatio === "string" ? proj.videoAspectRatio : "9:16",
+    videoGenCountPerNode:
+      typeof proj.videoGenCountPerNode === "number" && Number.isFinite(proj.videoGenCountPerNode)
+        ? proj.videoGenCountPerNode
+        : 1,
+    defaultVideoDuration:
+      typeof proj.defaultVideoDuration === "number" && Number.isFinite(proj.defaultVideoDuration)
+        ? proj.defaultVideoDuration
+        : 5,
+    autoSequential: typeof proj.autoSequential === "boolean" ? proj.autoSequential : true,
+    autoReuseImages: typeof proj.autoReuseImages === "boolean" ? proj.autoReuseImages : false,
+    ...(typeof proj.managerTimeoutSeconds === "number"
+      ? { managerTimeoutSeconds: proj.managerTimeoutSeconds }
+      : {}),
+    ...(typeof proj.qaPassScore === "number" ? { qaPassScore: proj.qaPassScore } : {}),
+    ...(proj.deskQualityTier === "fast" ||
+    proj.deskQualityTier === "balanced" ||
+    proj.deskQualityTier === "strict" ||
+    proj.deskQualityTier === null
+      ? { deskQualityTier: proj.deskQualityTier }
+      : {}),
+    ...(proj.deskQaMode === "none" || proj.deskQaMode === "careful" || proj.deskQaMode === "strict"
+      ? { deskQaMode: proj.deskQaMode }
+      : {}),
+    ...(proj.imageAgentId === null || typeof proj.imageAgentId === "string"
+      ? { imageAgentId: proj.imageAgentId }
+      : {}),
+    characterImages: [],
+    characters,
+    characterEdges: Array.isArray(edges.characterEdges)
+      ? (edges.characterEdges as CinemaFlowEdge[])
+      : [],
+    ...(assets.length > 0 ? { assets } : {}),
+    storyboard,
+    scenes,
+    nodePositions:
+      nodes.positions && typeof nodes.positions === "object" && !Array.isArray(nodes.positions)
+        ? (nodes.positions as Record<string, CinemaFlowNodePosition>)
+        : {},
+    imageEdges: Array.isArray(edges.imageEdges) ? (edges.imageEdges as CinemaFlowEdge[]) : [],
+    videoEdges: Array.isArray(edges.videoEdges) ? (edges.videoEdges as CinemaFlowEdge[]) : [],
+    ...(nodes.referenceOrder && typeof nodes.referenceOrder === "object"
+      ? { referenceOrder: nodes.referenceOrder as Record<string, string[]> }
+      : {}),
+    release:
+      nodes.release && typeof nodes.release === "object"
+        ? (nodes.release as CinemaFlowProjectState["release"])
+        : null,
+    timelinePreview:
+      nodes.timelinePreview && typeof nodes.timelinePreview === "object"
+        ? (nodes.timelinePreview as CinemaFlowProjectState["timelinePreview"])
+        : null,
   };
 }

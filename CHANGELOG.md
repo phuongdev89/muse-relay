@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased] - Dọn gọn Export JSON cho Ingredients (bỏ startPrompt/endPrompt, thêm mục tiêu ảnh/video)
+## [Unreleased] - Định dạng Export/Import JSON `cinemaflow-canvas-v2` đầy đủ cấu hình project, node, path tài nguyên và đường nối
 
-- **Export JSON theo chế độ (`dashboard/src/components/studio/canvasAssets.ts`, `CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** Tạo helper chung `buildCanvasExportPayload` xuất cấu trúc storyboard gọn (`format: "cinemaflow-storyboard-v1"`, `mode`, `topic`, `sceneCount`, `exportedAt`, `assets`, `scenes`), bỏ snapshot `canvas` nội bộ (vốn gây lặp prompt 3–4 lần và sót `startPrompt`/`endPrompt` rỗng). Với chế độ `ingredients`, `scenes` chỉ xuất `imageObjective`, `imagePrompt`, `videoObjective`, `videoPrompt`; đồng thời vẫn hỗ trợ import lại các trường `imagePrompt`/`image_prompt` lẫn backup cũ `cinemaflow-canvas-v1`.
+- **Export/Import JSON `cinemaflow-canvas-v2` (`dashboard/src/components/studio/canvasAssets.ts`, `CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`):** `buildCanvasExportPayload` xuất cấu trúc `cinemaflow-canvas-v2` không trùng lặp prompt, gồm: `project` (cấu hình riêng của project: `aspectRatio`, `genCountPerNode`, `videoAspectRatio`, `videoGenCountPerNode`, `defaultVideoDuration`, `autoSequential`, `autoReuseImages`, `deskQualityTier`, `deskQaMode`, `imageAgentId`, `managerTimeoutSeconds`, `qaPassScore`, `maxQaFails`, `imageQaFailsBeforeFallback`), `nodes` (`characters`, `assets`, `scenes` kèm `image.objective`/`video.objective` và đầy đủ path tài nguyên `candidates`/`selected`/`selectedImages`/`file_path`, `release`, `timelinePreview`, `positions`, `referenceOrder`) và `edges` (`characterEdges`, `imageEdges`, `videoEdges`); riêng chế độ `ingredients` không còn `startPrompt`/`endPrompt`. Bổ sung `parseCanvasImportV2` để import lại toàn bộ cấu hình, node, path tài nguyên, mục tiêu và đường nối (vẫn tương thích `cinemaflow-canvas-v1` và JSON kịch bản đơn giản).
 - **Kiểm thử & DB:** Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A).
 
 ## [Unreleased] - Ẩn tạm nút Hỏi tiến độ và khôi phục đường nối giữa node ảnh Start và End

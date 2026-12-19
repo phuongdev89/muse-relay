@@ -33,6 +33,7 @@ import {
   MAX_VIDEO_REF_PATHS,
   buildCanvasExportPayload,
   mergeServerAddedAssets,
+  parseCanvasImportV2,
   remapAssetKeysAfterDelete,
 } from "../studio/canvasAssets";
 import {
@@ -4207,12 +4208,36 @@ export function CinemaFlowLlmCanvas(props: {
       void (async () => {
         try {
           const document = JSON.parse(String(reader.result ?? ""));
-          if (document?.format === "cinemaflow-canvas-v1") {
-            const state = document.canvas;
-            if (!state || !Array.isArray(state.scenes) || !state.scenes.every(
-              (scene: unknown) => scene && typeof scene === "object" && "plan" in scene && "startFrame" in scene && "endFrame" in scene && "video" in scene,
-            )) throw new Error("Invalid CinemaFlow canvas backup");
-            if (!isMountedRef.current || activeProjectIdRef.current !== importProjectId || managerRunningRef.current) throw new Error("Stop production before importing a canvas backup");
+          if (
+            document?.format === "cinemaflow-canvas-v2" ||
+            document?.format === "cinemaflow-canvas-v1"
+          ) {
+            const state =
+              document.format === "cinemaflow-canvas-v2"
+                ? parseCanvasImportV2(document, importProjectId, isIngredients)
+                : document.canvas;
+            if (
+              !state ||
+              !Array.isArray(state.scenes) ||
+              !state.scenes.every(
+                (scene: unknown) =>
+                  scene &&
+                  typeof scene === "object" &&
+                  "plan" in scene &&
+                  "startFrame" in scene &&
+                  "endFrame" in scene &&
+                  "video" in scene,
+              )
+            ) {
+              throw new Error("Invalid CinemaFlow canvas backup");
+            }
+            if (
+              !isMountedRef.current ||
+              activeProjectIdRef.current !== importProjectId ||
+              managerRunningRef.current
+            ) {
+              throw new Error("Stop production before importing a canvas backup");
+            }
             const next = hydrateState(state);
             const snapshot = buildPersistableSnapshot(next);
             const saved = await saveSnapshotNow(snapshot, JSON.stringify(snapshot));
@@ -4289,12 +4314,21 @@ export function CinemaFlowLlmCanvas(props: {
       setJsonStatus({ type: "err", text: "No scenes to export yet." });
       return;
     }
+    const rawState = (project.state ?? {}) as Record<string, unknown>;
     const payload = buildCanvasExportPayload({
       projectId: project.id,
-      topic: topicInput || project.name,
+      projectName: project.name,
+      toolId: project.tool_id,
       isIngredients,
-      scenes,
-      assets,
+      snapshot: persistableSnapshot,
+      extraSettings: {
+        managerTimeoutSeconds,
+        qaPassScore,
+        ...(typeof rawState.maxQaFails === "number" ? { maxQaFails: rawState.maxQaFails } : {}),
+        ...(typeof rawState.imageQaFailsBeforeFallback === "number"
+          ? { imageQaFailsBeforeFallback: rawState.imageQaFailsBeforeFallback }
+          : {}),
+      },
     });
     triggerJsonDownload(payload, `${project.name.replace(/[^a-zA-Z0-9_-]+/g, "_")}_canvas.json`);
     setJsonStatus({ type: "ok", text: `Exported ${scenes.length} scenes.` });
