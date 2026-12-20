@@ -500,7 +500,7 @@ async function main(): Promise<void> {
       }
     });
 
-    await test("1c. Muse Handbook compliance & zero legacy refs in instructions.ts, groups.ts & v2.0.0 patch", () => {
+    await test("1c. Muse Handbook compliance & zero legacy refs in instructions.ts & groups.ts", () => {
       const instrText = fs.readFileSync(
         path.join(ROOT_DIR, "dashboard", "src", "lib", "instructions.ts"),
         "utf8",
@@ -509,27 +509,11 @@ async function main(): Promise<void> {
         path.join(ROOT_DIR, "server", "src", "relay", "groups.ts"),
         "utf8",
       );
-      const v2PatchText = fs.readFileSync(
-        path.join(ROOT_DIR, "docs", "patches", "v2.0.0", "muse.md"),
-        "utf8",
-      );
-
       assert.equal(
         /dropbox|supabase/i.test(instrText),
         false,
         "Found legacy dropbox/supabase reference in instructions.ts",
       );
-      assert.equal(
-        /dropbox|supabase/i.test(v2PatchText),
-        false,
-        "Found legacy dropbox/supabase reference in docs/patches/v2.0.0/muse.md",
-      );
-      assert.equal(
-        /\bmuse\b|\bbot\b|handbook|chapter|old relay|clean up your old/i.test(v2PatchText),
-        false,
-        "Found forbidden handbook/muse/bot wording in docs/patches/v2.0.0/muse.md",
-      );
-
       // Extract the template literal in buildInstructions
       const templateMatch = instrText.match(/return `([\s\S]*)`;\s*\}\s*$/);
       assert.ok(templateMatch, "Expected template literal in instructions.ts");

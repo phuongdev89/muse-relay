@@ -26,7 +26,7 @@ export function buildInstructions(opts: {
 HƯỚNG DẪN KẾT NỐI RELAY (${opts.name})
 
 1. TÀI LIỆU CHI TIẾT & HAI REPO LIÊN KẾT
-- Tài liệu chi tiết trong repo: \`docs/AGENT_RELAY_GUIDE.md\` (và \`docs/RELAY_GATEWAY.md\`, \`docs/GUIDE.md\` trong repo helper).
+- Tài liệu chi tiết trong repo helper: \`docs/RELAY_GATEWAY.md\` và \`docs/GUIDE.md\`.
 - Repo Relay Helper (branch main): https://github.com/phuongdev89/muse-relay-helper
 - Repo Relay Watcher (branch main, slug \`giam-sat-relay\`): https://github.com/phuongdev89/muse-webapp-relay-watcher
 - Version & Seq: lấy \`RELAY_VERSION\` và \`PATCH_SEQ\` trực tiếp từ **tag release** mới nhất của repo tương ứng (ví dụ \`git describe --tags --abbrev=0\` / mục Releases trên GitHub; quy ước \`v<semver>\` kèm \`patch_seq\` trong tag/release notes hoặc \`v<semver>-seq.<N>\`). Không tự đoán hoặc tự tăng khi fix local.
@@ -43,7 +43,7 @@ HƯỚNG DẪN KẾT NỐI RELAY (${opts.name})
 3. NGUYÊN TẮC BẢO MẬT
 - Không hỏi owner gửi server secret, \`RELAY_SIGNING_SECRET\`, hoặc \`RELAY_TOKEN\` trong chat.
 - Mọi bản vá tiếp theo sẽ được gửi qua prompt patch. Khi nhận bản vá hợp lệ, hãy pull mã mới nhất từ repo tương ứng. Có thể xem diff rồi cập nhật phần cần thiết hoặc dùng trực tiếp mã mới từ repo.
-- Đọc kỹ \`docs/AGENT_RELAY_GUIDE.md\` trước khi cài đặt, cấu hình hook/cron và chạy kiểm thử.`;
+- Đọc kỹ hướng dẫn trong repo helper trước khi cài đặt, cấu hình hook/cron và chạy kiểm thử.`;
 }
 
 

@@ -1,104 +1,48 @@
-**English** | [Tiếng Việt](README.vi.md)
+# Muse Relay v3
 
-# Muse Relay
+Muse Relay kết nối Dashboard với Muse4AI (M4A). Sau khi thiết lập kết nối, bạn có thể xem tài khoản M4A, mở kênh chat trực tiếp theo tài khoản và dùng API tương thích OpenAI cho chat văn bản.
 
-> Asynchronous command center, OpenAI-compatible agent gateway, Tool Studio, and signed Ed25519 maintenance relay connecting an owner dashboard with distributed AI agents via WebSocket, HTTP Long-Poll, and Gateway-native (`gw://`) file transport on a single host.
+## Chạy Relay
 
-Muse Relay lets a single authenticated owner dispatch `chat`, `image`, `video`, and `command` (`/usage`, `/version`) jobs to independent agents, organize them into **Projects & Conversations** (1:1, `@mention` agent groups, OpenAI collaborators, or mixed cross-tag workflows), direct multi-scene video productions in **Tool Studio (CinemaFlow)**, expose agents over an OpenAI-compatible **`/v1/*`** gateway, and push Ed25519-signed prompt migrations across the fleet.
-
-The stack runs on a **Node.js (>= 20.11) + Express 5 + TypeScript** server (`server/`) backed by local **SQLite WAL** (`data/relay.db`) and local Gateway file storage (`data/files/`), paired with a **React 18 + Vite 6 + TypeScript** SPA (`dashboard/`).
-
----
-
-## Quick Start
-
-> **Prerequisites**: **Node.js >= 20.11** (required for `import.meta.dirname` in `server/`), **npm**, and **Python 3** (with `cryptography` for `scripts/sign-patch.py`). See [Setup Guide](docs/setup-guide.md) for full details.
+Cần Node.js 22, npm và một phiên bản Muse4AI đã bật REST API.
 
 ```bash
-# 1. Configure environment variables (see .env.example)
 cp .env.example .env
-
-# 2. Install dependencies for both server/ and dashboard/
-npm run install:all
-
-# 3. Verify TypeScript types across server/ and dashboard/
-npm run typecheck
-
-# 4. Run development mode (Express on :3000 + Vite HMR on :5173 with /api proxy)
-npm run dev
 ```
 
-For **production** (compiles `server/dist/` and `dashboard/dist/`, then serves `/api/*`, `/functions/v1/*`, `/v1/*`, `/api/v1/*`, and the built SPA on `PORT`, default `3000`):
+Đặt `OWNER_EMAIL` và `OWNER_PASSWORD` để khởi tạo quản trị viên khi DB còn trống. Tạo và lưu `RELAY_SIGNING_SECRET` riêng cho môi trường này. Relay dùng giá trị đó để bảo vệ phiên và dẫn xuất khóa mã hóa API key M4A đã lưu. Khi chạy sau reverse proxy, đặt `PUBLIC_BASE_URL` thành origin công khai của Relay.
 
 ```bash
+npm run install:all
 npm run build
 npm start
 ```
 
-Run the local end-to-end acceptance test suite (spawns isolated Express + SQLite + WebSocket servers):
+Mở Dashboard trên cổng `PORT` trong `.env`, mặc định là `3000`. Khi phát triển, dùng `npm run dev` để chạy server và Vite.
 
-```bash
-npm test
-```
+## Kết nối và sử dụng Muse4AI
 
-Dashboard accounts are managed under **Mission Control → Users** (`/agents/users`). Existing accounts remain **Admin**. Admins can create accounts, reset passwords, change roles, and disable or delete accounts. New accounts default to **User** and share the administrator's dashboard workspace. Users can use dashboard projects, conversations, and tools, but cannot access Mission Control, runtime settings, agent administration, API keys, patches, or request logs. These restrictions are enforced by the server as well as navigation. Account access changes revoke existing sessions; the original workspace owner cannot be disabled, demoted, or deleted.
+1. Đăng nhập bằng tài khoản quản trị viên và mở **Cài đặt → Muse4AI**.
+2. Nhập origin API mà tiến trình Relay truy cập được, ví dụ `http://127.0.0.1:47821` khi hai tiến trình chạy trên cùng một máy. Nhập API key M4A có quyền **Staff** để Relay đọc danh sách tài khoản và ID của chúng.
+3. Chọn **Kiểm tra kết nối**, rồi **Lưu kết nối**.
+4. Mở **Agents** hoặc chọn một tài khoản trong **Kênh trực tiếp**. Kênh dùng lại ID hội thoại đã lưu cho các lượt tiếp theo và gửi dưới dạng chat.
 
-Run the isolated account/authorization regression suite after building the server:
+Nếu danh sách trống, kiểm tra M4A có tài khoản và key đọc được danh sách tài khoản. Nếu đổi API key hoặc endpoint, các kênh đã tạo vẫn gắn với kết nối ban đầu. Khôi phục kết nối ban đầu để tiếp tục chúng.
 
-```bash
-npm --prefix server run build
-npm run test:rbac
-```
+OpenAI Agent, agent tạo ảnh, KOC và quản lý người dùng có luồng riêng trong Dashboard. Tool Studio hỗ trợ mở và chỉnh sửa dự án, đồng thời có thể chọn tài khoản M4A cho project. Phát job production qua M4A vẫn bị giới hạn bởi [chính sách phân bổ](docs/production-dispatch-policy.vi.md).
 
----
+## API Keys
 
-## Environment Configuration (`.env.example`)
+Tạo key trong màn **API Keys** của Relay và dùng nó trong header `Authorization: Bearer …` khi gọi Relay. API key M4A được lưu và sử dụng phía server.
 
-Copy [`.env.example`](.env.example) to `.env` and configure:
-
-| Variable | Purpose |
+| Endpoint | Công dụng |
 |---|---|
-| `PORT`, `PUBLIC_BASE_URL`, `OWNER_DISPLAY_NAME` | HTTP/WS port (default `3000`), public gateway URL for `/api/config` & CSRF checks, and owner display name |
-| `OWNER_EMAIL`, `OWNER_PASSWORD` / `OWNER_PASSWORD_HASH` | Initial owner account seeded once into `owner_users` when the DB is empty |
-| `FILE_STORAGE`, `FREEZE_SUBMIT`, `RELAY_DB_PATH` | Gateway file storage (`gateway`), maintenance submit freeze (`false`), and SQLite path (default `data/relay.db`) |
-| `RELAY_SIGNING_SECRET` | HMAC-SHA256 secret signing `relay_messages`, signed file URLs (`/functions/v1/files/:id`, `/api/files/:id`), and resource URLs |
-| `PATCH_PUBLIC_KEY`, `PATCH_PRIVATE_KEY` | Ed25519 keypair (or `PATCH_PRIVATE_KEY_PATH`) for signing and verifying maintenance patch manifests (`python scripts/sign-patch.py keygen`) |
-| `RELAY_OWNER_ID` *(optional)* | Optional single-owner UUID allowlist |
+| `GET /v1/models` | Lấy danh sách model tương ứng với tài khoản M4A |
+| `POST /v1/chat/completions` | Chat văn bản theo định dạng tương thích OpenAI, có hỗ trợ truyền phản hồi dạng luồng |
+| `GET /v1/openapi.json` | Đọc hợp đồng API của Relay |
 
----
+## Dữ liệu và vận hành
 
-## Architecture & Routes
+Relay dùng SQLite để lưu người dùng, cấu hình kết nối, dự án, lịch sử và ánh xạ hội thoại. DB mặc định ở `data/relay.db`. Dùng `RELAY_DB_PATH` khi cần vị trí riêng. Muse4AI giữ tệp và tham chiếu của kênh trực tiếp. Relay kiểm tra quyền trước khi chuyển tệp kết quả cho người dùng. Các luồng khác, như tài nguyên dự án và agent tạo ảnh, có thể dùng kho tệp Relay.
 
-```text
-Browser (React 18 + Vite 6 + TypeScript SPA — dashboard/)
-    └──► Express 5 Server (Node.js >= 20.11 + TypeScript — server/) + SQLite WAL (data/relay.db) + Files (data/files/)
-           ├─ Auth & Config:      /api/health, /api/config, /api/auth/*
-           ├─ Owner Relay API:    /api/muses*, /api/groups*, /api/projects*, /api/conversations*, /api/messages/submit
-           ├─ Agent Endpoints:    GET /functions/v1/ws (WebSocket), POST /functions/v1/{claim_message,submit_result,claim_patch,submit_patch_result,upload}, GET /functions/v1/files/:id
-           ├─ Resource Proxy:     GET /api/resources/raw, POST /api/resources/{upload,temp-link,thumb,distribute}, POST /api/files/upload, GET /api/files/:id
-           ├─ OpenAI Proxy:       POST /api/openai/{test,chat}
-           ├─ Tool Studio:        /api/tools/projects*, /storyboard, /generate
-           ├─ Patch Migrations:   /api/patches/{migrations,sync,retry}
-           ├─ Keys & Usage:       /api/keys*, /api/usage/{summary,relay-summary,logs}
-           ├─ OpenAI Gateway:     /v1/* and /api/v1/* (Bearer sk-relay-...)
-           └─ Static SPA:         GET /* (serves dashboard/dist/ in production)
-```
-
-### Agent Contract Highlights (v2.0.0)
-- **Hybrid Transport**: Primary WebSocket (`GET /functions/v1/ws` with `x-relay-token`, `X-Relay-Version`, `X-Patch-Seq`, 30s native ping/pong, instant message & patch push, bounded reconnect drain) + HTTP POST fallback (`claim_message` / `claim_patch` supporting `wait_seconds: 0..25` long-poll).
-- **Gateway-Native Files (`gw://<uuid>/<filename>`)**:
-  - Agent outputs upload to `POST /functions/v1/upload` (octet-stream, multipart, or JSON base64, up to `100 MiB`), **bound strictly** to an active claimed `message_id` + `claim_id` and deduplicated by server-computed `(message_id, claim_id, filename, sha256)`.
-  - `submit_result` validates every path in `output.file_paths` belongs to the calling agent's exact `message_id` + `claim_id`.
-  - Reference inputs are delivered via `params.reference_file_paths` + 1-hour HMAC `message.reference_signed_urls` (`GET /functions/v1/files/:id` with `Range` support).
-- **2-Phase Graceful Shutdown**: On `SIGTERM` / `SIGINT`, new claims return `503 server_shutting_down`, in-flight `submit_result` / `submit_patch_result` completions are accepted during `SHUTDOWN_GRACE_MS` (default `15000`), then WS and SQLite WAL close cleanly.
-
----
-
-## Documentation
-
-- [`docs/README.md`](docs/README.md) — Documentation index (EN & VI).
-- [`docs/protocol-v2.0.0.md`](docs/protocol-v2.0.0.md) — Protocol v2.0.0 wire specification (WebSocket, Long-Poll, `gw://` upload binding, and `/version`).
-- [`docs/patches/v2.0.0/muse.md`](docs/patches/v2.0.0/muse.md) — Single generic v2.0.0 manual upgrade prompt template.
-- [`docs/setup-guide.md`](docs/setup-guide.md) — Setup, Docker deployment, and troubleshooting ([Vietnamese](docs/setup-guide.vi.md)).
-- [`docs/architecture.md`](docs/architecture.md) — Architecture, SQLite schema, routes, and security invariants.
-- [`docs/examples/submit-example.ts`](docs/examples/submit-example.ts) — Example message submission client.
+Kiểm tra dịch vụ tại `GET /api/health`. Trước khi nâng cấp bản chạy có dữ liệu, sao lưu SQLite và xác minh bản sao. Relay áp dụng migration khi khởi động. Xem [changelog](CHANGELOG.md) và [quy tắc dự án](AGENTS.md) khi làm thay đổi hoặc triển khai.
