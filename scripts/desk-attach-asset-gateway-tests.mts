@@ -179,6 +179,45 @@ try {
   assert.equal(okBody.target_key, "0:startFrame");
   assert.equal(okBody.state_revision, revAfterPut + 1);
 
+  // 3b. Retry same Idempotency-Key after commit with updated X-Expected-Revision -> 201 replay, same asset ID, no idempotency_conflict
+  const replayWithNewRev = await fetch(`${base}${projUrl}/assets`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${cred.token}`,
+      "Content-Type": "application/octet-stream",
+      "Idempotency-Key": "ok-1",
+      "X-File-Name": "s01.png",
+      "X-Asset-Kind": "reference",
+      "X-Mime-Type": "image/png",
+      "X-Scene-Id": "S01",
+      "X-Target-Key": "0:startFrame",
+      "X-Expected-Revision": String(okBody.state_revision),
+    },
+    body: pngBytes,
+  });
+  assert.equal(replayWithNewRev.status, 201);
+  const replayBody = (await replayWithNewRev.json()) as { id: string };
+  assert.equal(replayBody.id, okBody.id);
+
+  // 3c. Same Idempotency-Key with different content -> 409 idempotency_conflict
+  const conflictKey = await fetch(`${base}${projUrl}/assets`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${cred.token}`,
+      "Content-Type": "application/octet-stream",
+      "Idempotency-Key": "ok-1",
+      "X-File-Name": "different.png",
+      "X-Asset-Kind": "reference",
+      "X-Mime-Type": "image/png",
+      "X-Scene-Id": "S01",
+      "X-Target-Key": "0:startFrame",
+      "X-Expected-Revision": String(okBody.state_revision),
+    },
+    body: pngBytes,
+  });
+  assert.equal(conflictKey.status, 409);
+  assert.equal(((await conflictKey.json()) as { error?: string }).error, "idempotency_conflict");
+
   // 4. Reorder scenes [S01, S02] -> [S02, S01] and verify 0:startFrame now rejects S01 and accepts S02
   const reorder = (await reqJson("PUT", `${projUrl}/storyboard`, cred.token, 200, {
     expected_revision: okBody.state_revision,

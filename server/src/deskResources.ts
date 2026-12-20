@@ -310,7 +310,6 @@ export function mountDeskResources(router: Router): void {
           filename,
           sha256,
           targetKey: rawTargetKey,
-          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
           assetName,
           assetNodeKind: rawAssetNodeKind,
           assetPrompt,

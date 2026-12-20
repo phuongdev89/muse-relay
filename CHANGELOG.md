@@ -2,7 +2,7 @@
 
 ## [Unreleased] - Ràng buộc X-Scene-Id và X-Expected-Revision khi gắn asset theo X-Target-Key
 
-- **`server/src/deskResources.ts`:** Khi `POST /api/desk/v1/projects/:id/assets` nhận `X-Target-Key` cho cảnh (`<idx>:startFrame|endFrame`), xác thực `X-Scene-Id` khớp ID cảnh tại `<idx>` (trả `409 scene_target_mismatch` nếu lệch) và hỗ trợ `X-Expected-Revision` (trả `409 revision_conflict` nếu cũ).
+- **`server/src/deskResources.ts`:** Khi `POST /api/desk/v1/projects/:id/assets` nhận `X-Target-Key` cho cảnh (`<idx>:startFrame|endFrame`), xác thực `X-Scene-Id` khớp ID cảnh tại `<idx>` (trả `409 scene_target_mismatch` nếu lệch) và hỗ trợ `X-Expected-Revision` (trả `409 revision_conflict` nếu cũ), đồng thời không đưa `X-Expected-Revision` vào `fingerprintPayload` để replay idempotent sau khi đã commit không bị `409 idempotency_conflict`.
 - **Kiểm thử & DB:** Thêm test trong `scripts/desk-gateway-tests.mts`. Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A).
 
 ## [Unreleased] - Ẩn node END và sửa đường nối IMAGES → VIDEO trên canvas Desk/LLM ở chế độ Ingredients
