@@ -68,11 +68,12 @@ export function mergeAttachmentFiles(
   existing: File[],
   incoming: File[],
   maxFiles = MAX_ATTACH_FILES,
+  maxBytes = MAX_UPLOAD_BYTES,
 ): { files: File[]; rejectedLarge: File[]; overflowCount: number } {
   const valid: File[] = [];
   const rejectedLarge: File[] = [];
   for (const file of incoming) {
-    if (file.size < 1 || file.size > MAX_UPLOAD_BYTES) {
+    if (file.size < 1 || file.size > maxBytes) {
       rejectedLarge.push(file);
     } else {
       valid.push(file);
