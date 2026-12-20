@@ -12,10 +12,13 @@ import { getResourceTempLink } from "../../lib/api";
 import { computeBufferPriorityOrder, TimelineBlobCache } from "../../lib/timelineBuffer";
 import {
   buildTimelineSegments,
+  clampTimelineWidth,
   computeTimelineGlobalTime,
   formatTimelineTimecode,
   getConnectedTimelineVideos,
   resolveTimelinePosition,
+  TIMELINE_MAX_WIDTH,
+  TIMELINE_MIN_WIDTH,
   TIMELINE_NODE_KEY,
 } from "../../lib/timelinePreview";
 import type { CinemaFlowEdge, CinemaFlowNodePosition, CinemaFlowSceneState } from "../../types";
@@ -24,6 +27,7 @@ import { LinkIcon, PauseIcon, PlayIcon, RefreshIcon, TrashIcon, VideoIcon } from
 export function TimelinePreviewNodeCard(props: {
   position: CinemaFlowNodePosition;
   width: number;
+  zoom?: number;
   portInYOffset?: number;
   scenes: Pick<CinemaFlowSceneState, "plan" | "video">[];
   videoEdges: CinemaFlowEdge[];
@@ -36,10 +40,12 @@ export function TimelinePreviewNodeCard(props: {
   onConnectAllVideos?: () => void;
   onRefresh?: () => void | Promise<void>;
   onDelete?: () => void;
+  onResizeWidth?: (nextWidth: number) => void;
 }) {
   const {
     position,
     width,
+    zoom = 1,
     scenes,
     videoEdges,
     isPortCompatible,
@@ -51,6 +57,7 @@ export function TimelinePreviewNodeCard(props: {
     onConnectAllVideos,
     onRefresh,
     onDelete,
+    onResizeWidth,
   } = props;
 
   const connectedVideos = useMemo(
@@ -205,7 +212,9 @@ export function TimelinePreviewNodeCard(props: {
     const cache = blobCacheRef.current;
     if (!cache) return;
 
-    const segmentPaths = segments.map((s) => s.filePath);
+    const segmentPaths = segments
+      .filter((s) => !s.isGap && Boolean(s.filePath))
+      .map((s) => s.filePath);
     const validSet = new Set(segmentPaths);
     const pruned = cache.prune(validSet);
     if (pruned.length > 0) {
@@ -294,13 +303,16 @@ export function TimelinePreviewNodeCard(props: {
       });
   }, [activeSegmentIndex, bufferTick, segments, urlByPath]);
 
-  const activeBlobUrl = activeSegment ? (blobUrlByPath[activeSegment.filePath] ?? null) : null;
-  const activeRemoteUrl = activeSegment ? (urlByPath[activeSegment.filePath] ?? null) : null;
+  const activeBlobUrl =
+    activeSegment && !activeSegment.isGap ? (blobUrlByPath[activeSegment.filePath] ?? null) : null;
+  const activeRemoteUrl =
+    activeSegment && !activeSegment.isGap ? (urlByPath[activeSegment.filePath] ?? null) : null;
 
   // Keep current active clip src stable during active playback to avoid mid-stream reload;
   // prefer buffered blob: URL whenever switching clips or when not yet playing.
+  // Clear player source immediately when entering a gap segment.
   let activeUrl: string | null = null;
-  if (activeSegment) {
+  if (activeSegment && !activeSegment.isGap) {
     const locked = activeClipLockedSrcRef.current;
     if (activeBlobUrl) {
       if (
@@ -323,11 +335,32 @@ export function TimelinePreviewNodeCard(props: {
     activeClipLockedSrcRef.current = null;
   }
 
-  const activeErr = activeSegment ? (errByPath[activeSegment.filePath] ?? null) : null;
+  const activeErr =
+    activeSegment && !activeSegment.isGap ? (errByPath[activeSegment.filePath] ?? null) : null;
   const bufferedCount = useMemo(
-    () => segments.filter((s) => Boolean(blobUrlByPath[s.filePath])).length,
+    () => segments.filter((s) => !s.isGap && Boolean(blobUrlByPath[s.filePath])).length,
     [blobUrlByPath, segments],
   );
+
+  // Advance playhead smoothly across gap segments when playing
+  useEffect(() => {
+    if (!isPlaying || isScrubbing || !activeSegment?.isGap) return;
+    let lastTick = performance.now();
+    const id = window.setInterval(() => {
+      const now = performance.now();
+      const dt = Math.max(0, (now - lastTick) / 1000);
+      lastTick = now;
+      setGlobalTimeSec((prev) => {
+        const next = prev + dt;
+        if (next >= totalDurationSec) {
+          setIsPlaying(false);
+          return totalDurationSec;
+        }
+        return next;
+      });
+    }, 50);
+    return () => window.clearInterval(id);
+  }, [activeSegment?.isGap, isPlaying, isScrubbing, totalDurationSec]);
 
   const seekToGlobalTime = useCallback(
     (targetGlobalSec: number, shouldPlayOverride?: boolean) => {
@@ -336,6 +369,12 @@ export function TimelinePreviewNodeCard(props: {
 
       setGlobalTimeSec(nextResolved.clampedGlobalTimeSec);
       const nextShouldPlay = shouldPlayOverride ?? isPlaying;
+      if (nextResolved.segment.isGap) {
+        pendingSeekRef.current = null;
+        latestScrubTargetRef.current = null;
+        setIsFrameLoading(false);
+        return;
+      }
       const targetFilePath = nextResolved.segment.filePath;
       const targetLocalSec = nextResolved.localTimeSec;
       latestScrubTargetRef.current = {
@@ -345,7 +384,7 @@ export function TimelinePreviewNodeCard(props: {
       };
 
       const video = videoRef.current;
-      if (video && activeSegment?.filePath === targetFilePath && video.readyState >= 1) {
+      if (video && !activeSegment?.isGap && activeSegment?.filePath === targetFilePath && video.readyState >= 1) {
         pendingSeekRef.current = null;
         if (Math.abs(video.currentTime - targetLocalSec) > 0.02) {
           if (!video.seeking) {
@@ -396,7 +435,10 @@ export function TimelinePreviewNodeCard(props: {
     }
 
     const video = videoRef.current;
-    if (video && activeSegment && activeUrl && video.readyState >= 1) {
+    if (resolved?.segment.isGap) {
+      pendingSeekRef.current = null;
+      setIsFrameLoading(false);
+    } else if (video && activeSegment && activeUrl && video.readyState >= 1) {
       void video.play().catch(() => setIsPlaying(false));
     } else if (resolved) {
       pendingSeekRef.current = {
@@ -602,16 +644,46 @@ export function TimelinePreviewNodeCard(props: {
     [globalTimeSec, handleTogglePlay, seekToGlobalTime, segments.length, totalDurationSec],
   );
 
+  const resizeStartRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const handleResizePointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!onResizeWidth) return;
+      e.stopPropagation();
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      resizeStartRef.current = { startX: e.clientX, startWidth: width };
+    },
+    [onResizeWidth, width],
+  );
+  const handleResizePointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!resizeStartRef.current || !onResizeWidth) return;
+      e.stopPropagation();
+      const deltaCanvas = (e.clientX - resizeStartRef.current.startX) / Math.max(0.1, zoom);
+      const next = clampTimelineWidth(resizeStartRef.current.startWidth + deltaCanvas);
+      if (next !== undefined) onResizeWidth(next);
+    },
+    [onResizeWidth, zoom],
+  );
+  const handleResizePointerUp = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!resizeStartRef.current) return;
+    e.stopPropagation();
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    resizeStartRef.current = null;
+  }, []);
+
   const progressPct =
     totalDurationSec > 0 ? Math.min(100, Math.max(0, (globalTimeSec / totalDurationSec) * 100)) : 0;
 
   return (
     <div
-      className={`cf-node cf-node-timeline${segments.length > 0 ? " ready" : ""}`}
+      className={`cf-node cf-node-timeline${readyVideos.length > 0 ? " ready" : ""}`}
       style={{
         left: position.x,
         top: position.y,
-        width,
+        width: clampTimelineWidth(width) ?? width,
       }}
     >
       <button
@@ -686,27 +758,18 @@ export function TimelinePreviewNodeCard(props: {
           <div className="cf-release-empty">
             Nối các node video vào cổng bên trái để ghép timeline preview theo thứ tự từ 1 đến hết.
           </div>
-        ) : segments.length === 0 ? (
-          <div className="cf-timeline-waiting">
-            <div className="cf-timeline-waiting-title">
-              Chưa có clip nào render xong ({pendingVideos.length} đang chờ)
-            </div>
-            <div className="cf-timeline-pending-list nowheel">
-              {pendingVideos.map((item) => (
-                <span key={item.sceneIndex} className="cf-timeline-pending-pill">
-                  #{item.orderNumber} {item.shortLabel}
-                  {item.isRendering ? " · Đang render" : item.error ? " · Lỗi" : " · Chưa render"}
-                </span>
-              ))}
-            </div>
-          </div>
         ) : (
           <>
             <div className="cf-timeline-stage">
-              {activeErr ? (
+              {activeSegment?.isGap ? (
+                <div className="cf-timeline-stage-msg cf-timeline-stage-gap">
+                  Chưa có video — đang chờ chốt phương án
+                </div>
+              ) : activeErr ? (
                 <div className="cf-timeline-stage-msg">{activeErr}</div>
               ) : activeUrl ? (
                 <video
+                  key={activeSegment?.filePath}
                   ref={videoRef}
                   src={activeUrl}
                   playsInline
@@ -727,7 +790,7 @@ export function TimelinePreviewNodeCard(props: {
                   <span className="cf-timeline-clip-tag">
                     #{activeSegment.orderNumber} {activeSegment.nodeName}
                   </span>
-                  {(isFrameLoading || !activeUrl) && !activeErr && (
+                  {!activeSegment.isGap && (isFrameLoading || !activeUrl) && !activeErr && (
                     <span className="cf-timeline-loading-badge" role="status">
                       Đang tải khung hình...
                     </span>
@@ -752,10 +815,10 @@ export function TimelinePreviewNodeCard(props: {
               </span>
 
               <span
-                className={`cf-timeline-buffer-pill${bufferedCount === segments.length ? " ready" : ""}`}
+                className={`cf-timeline-buffer-pill${readyVideos.length > 0 && bufferedCount === readyVideos.length ? " ready" : ""}`}
                 title="Số clip đã tải trước vào bộ nhớ để tua mượt"
               >
-                Đệm {bufferedCount}/{segments.length}
+                Đệm {bufferedCount}/{readyVideos.length}
               </span>
 
               <span className="cf-timeline-clip-count">
@@ -782,13 +845,13 @@ export function TimelinePreviewNodeCard(props: {
                 {segments.map((seg, idx) => {
                   const widthPct = totalDurationSec > 0 ? (seg.durationSec / totalDurationSec) * 100 : 0;
                   const isActive = idx === activeSegmentIndex;
-                  const isBuffered = Boolean(blobUrlByPath[seg.filePath]);
+                  const isBuffered = !seg.isGap && Boolean(blobUrlByPath[seg.filePath]);
                   return (
                     <div
                       key={seg.sceneIndex}
-                      className={`cf-timeline-seg${isActive ? " active" : ""}${idx % 2 === 1 ? " alt" : ""}${isBuffered ? " buffered" : ""}`}
+                      className={`cf-timeline-seg${seg.isGap ? " gap" : ""}${isActive ? " active" : ""}${idx % 2 === 1 ? " alt" : ""}${isBuffered ? " buffered" : ""}`}
                       style={{ width: `${widthPct}%` }}
-                      title={`#${seg.orderNumber} ${seg.nodeName} (${seg.durationSec.toFixed(1)}s)${isBuffered ? " · Đã đệm" : ""}`}
+                      title={`#${seg.orderNumber} ${seg.nodeName} (${seg.durationSec.toFixed(1)}s)${seg.isGap ? " · Chờ chốt video" : isBuffered ? " · Đã đệm" : ""}`}
                     >
                       <span className="cf-timeline-seg-label">
                         {seg.orderNumber}.{seg.shortLabel}
@@ -843,6 +906,21 @@ export function TimelinePreviewNodeCard(props: {
           </button>
         )}
       </div>
+
+      {onResizeWidth && (
+        <div
+          className="cf-timeline-resize-handle nodrag"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Kéo để thay đổi kích thước Preview Timeline"
+          title={`Kéo để thay đổi kích thước (${TIMELINE_MIN_WIDTH}–${TIMELINE_MAX_WIDTH}px)`}
+          onMouseDown={(e) => e.stopPropagation()}
+          onPointerDown={handleResizePointerDown}
+          onPointerMove={handleResizePointerMove}
+          onPointerUp={handleResizePointerUp}
+          onPointerCancel={handleResizePointerUp}
+        />
+      )}
     </div>
   );
 }

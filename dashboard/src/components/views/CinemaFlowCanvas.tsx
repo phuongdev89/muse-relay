@@ -41,6 +41,7 @@ import {
   resolveAssetRefPathsForTarget,
   resolveScopedAssetsForTarget,
   sanitizeAssetList,
+  shouldSkipSequentialFrame,
   validateReferenceLimit,
 } from "../studio/canvasAssets";
 import {
@@ -106,6 +107,7 @@ import {
   resolveReleaseZipEntries,
 } from "../../lib/releaseZip";
 import {
+  clampTimelineWidth,
   computeTimelineNodePosition,
   isTimelineNodeKey,
   reconcileTimelineAfterStoryboardChange,
@@ -698,6 +700,9 @@ function hydrateState(
     ? {
         ...(typeof (r.timelinePreview as Record<string, unknown>).createdAt === "number"
           ? { createdAt: (r.timelinePreview as Record<string, unknown>).createdAt as number }
+          : {}),
+        ...(clampTimelineWidth((r.timelinePreview as Record<string, unknown>).width) !== undefined
+          ? { width: clampTimelineWidth((r.timelinePreview as Record<string, unknown>).width) }
           : {}),
       }
     : null;
@@ -4420,18 +4425,12 @@ export function CinemaFlowCanvas(props: {
           if (!scene) break;
           const frame = currentType === "start" ? scene.startFrame : scene.endFrame;
 
-          if (isIngredients) {
-            if (resolveIngredientImages(scene.startFrame).length > 0) {
+          if (shouldSkipSequentialFrame(frame, isIngredients && currentType === "start")) {
+            if (isIngredients || currentType === "end") {
               currentIdx += 1;
               currentType = "start";
-              continue;
-            }
-          } else if (resolveFrameSelected(frame)) {
-            if (currentType === "start") {
-              currentType = "end";
             } else {
-              currentIdx += 1;
-              currentType = "start";
+              currentType = "end";
             }
             continue;
           }
@@ -4545,6 +4544,7 @@ export function CinemaFlowCanvas(props: {
       autoReuseRef.current &&
       frameType === "end" &&
       sceneIdx + 1 >= 2 &&
+      !shouldSkipSequentialFrame(scenesRef.current[sceneIdx + 1]?.startFrame, false) &&
       imageEdgesRef.current.some(
         (e) => e.from === `end_${sceneIdx}` && e.to === `start_${sceneIdx + 1}`,
       );
@@ -5822,7 +5822,7 @@ export function CinemaFlowCanvas(props: {
       }
       if (side === "in" && isTimelineNodeKey(nodeKey)) {
         return {
-          x: pos.x + Math.round(TIMELINE_CARD_WIDTH / 2),
+          x: pos.x + Math.round((timelinePreviewNode?.width ?? TIMELINE_CARD_WIDTH) / 2),
           y: pos.y,
         };
       }
@@ -6800,7 +6800,8 @@ export function CinemaFlowCanvas(props: {
           {timelinePreviewNode && (
             <TimelinePreviewNodeCard
               position={getNodePos(TIMELINE_NODE_KEY)}
-              width={TIMELINE_CARD_WIDTH}
+              width={timelinePreviewNode.width ?? TIMELINE_CARD_WIDTH}
+              zoom={transform.zoom}
               portInYOffset={PORT_IN_Y_OFFSET}
               scenes={scenes}
               videoEdges={videoEdges}
@@ -6818,6 +6819,11 @@ export function CinemaFlowCanvas(props: {
               onConnectAllVideos={handleConnectAllVideosToTimeline}
               onRefresh={() => void handleRefreshDeliveryNodes()}
               onDelete={handleDeleteTimelinePreviewNode}
+              onResizeWidth={(nextWidth) =>
+                setTimelinePreviewNode((prev) =>
+                  prev ? { ...prev, width: nextWidth } : { createdAt: Date.now(), width: nextWidth },
+                )
+              }
             />
           )}
 

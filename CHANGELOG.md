@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Sửa gen tuần tự, loại agent fail theo lượt & nội dung, resize Timeline Preview và segment trống
+
+- **Gen tuần tự (`dashboard/src/components/studio/canvasAssets.ts`, `CinemaFlowCanvas.tsx`):** Bổ sung `shouldSkipSequentialFrame` để `runSequentialPipeline` và `autoReuse` bỏ qua các node đã có ảnh chốt, có candidate hợp lệ chưa chốt, hoặc đang gen dở, tránh gen đè khi chốt lại node trước đó.
+- **Loại agent fail (`server/src/db/schema.ts`, `server/src/productionQuota.ts`, `server/src/tools.ts`, `server/src/cinemaManager.ts`):** Thêm bảng `relay_project_agent_exclusions` (khởi tạo idempotent trong `initSchema`); khi agent trả `failed`/`timeout` với bất kỳ lý do nào, loại agent đó khỏi mọi retry của cùng nội dung (`contentHash`) và khỏi lượt cấp phát kế tiếp trong cùng project (`consecutive_blocked = 1`), chỉ cho phép nhận lại ở lượt sau nữa nếu nội dung khác.
+- **Resize Timeline & Segment trống (`dashboard/src/types.ts`, `dashboard/src/lib/timelinePreview.ts`, `TimelinePreviewNodeCard.tsx`, `CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx`, `CinemaFlowCanvas.css`):** Thêm tay nắm resize `.cf-timeline-resize-handle` lưu `timelinePreview.width` (`[300, 960]`, chia theo `transform.zoom`, không kéo di chuyển node); `buildTimelineSegments` giữ slot trống (`isGap: true`) theo thời lượng kế hoạch/mặc định cho mọi scene nối vào timeline, dọn `<video>` khỏi player khi scrub vào vùng trống và phát/tua mượt qua hai phía.
+- **Kiểm thử & DB:** Thêm `server/tests/phase2-sequential-retry-timeline.test.mts`, cập nhật `server/tests/desk-video-failover.test.mts`. Không cần migration tách rời (`CREATE TABLE IF NOT EXISTS` trong `initSchema`); chưa chạm DB production (Backup DB: không áp dụng).
+
 ## [Unreleased] - Sửa phân bổ agent không LLM qua scheduler & hỗ trợ Desk tạo ảnh/video theo `target_key` mục tiêu
 
 - **Không ghim `controller_recipient` khi project chạy không có LLM (`server/src/tools.ts`):** `generateMediaObjective` chỉ dùng `controller_recipient` hoặc `openai_agent_id` khi project thực sự ở chế độ có LLM (`orchestrator === "cinema_manager"` và `manager.enabled`), còn lại đi qua `dispatchMediaObjectiveToMuseWorker` -> `reserveMuseRoundRobinTx`.

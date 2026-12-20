@@ -1,11 +1,16 @@
 import {
   checkProductionQuotas,
+  clearProjectAgentConsecutiveBlock,
+  computeDispatchContentHash,
+  consumeProjectConsecutiveExclusions,
+  filterEligibleByProjectFailureExclusion,
   getActiveProductionLoadMap,
   getAgentUsageMetricsMap,
   hasProductionQuota,
   isNonGmailEmail,
   isWorkerInCooldown,
   MAX_ACTIVE_TASKS_PER_AGENT,
+  recordProjectAgentFailure,
   requireProductionQuota,
   sortByDispatchPolicy,
   type AgentUsageMetrics,
@@ -3803,6 +3808,9 @@ export function selectNextFreeAgent(opts: {
   excludedRecipients?: Set<string>;
   rejectedCounts?: Record<string, number>;
   nowMs?: number;
+  projectId?: string;
+  contentHash?: string;
+  consumeConsecutive?: boolean;
 }): MuseRow | undefined {
   const {
     capable,
@@ -3820,11 +3828,20 @@ export function selectNextFreeAgent(opts: {
     excludedRecipients,
     rejectedCounts,
     nowMs: providedNowMs,
+    projectId,
+    contentHash,
+    consumeConsecutive = true,
   } = opts;
   if (!capable.length) return undefined;
   const nowMs = providedNowMs ?? Date.now();
   const start = Number(cursors[kind] || 0);
   const preferredLower = preferredRecipient?.trim().toLowerCase();
+  const failureFilter = projectId
+    ? filterEligibleByProjectFailureExclusion(projectId, capable, contentHash)
+    : null;
+  const failureEligibleSet = failureFilter
+    ? new Set(failureFilter.eligible.map((m) => m.recipient.toLowerCase()))
+    : null;
   const candidates: Array<DispatchPolicyCandidate<{ muse: MuseRow; rrIndex: number }>> = [];
 
   for (let i = 0; i < capable.length; i++) {
@@ -3832,6 +3849,7 @@ export function selectNextFreeAgent(opts: {
     const candidate = capable[rrIndex]!;
     if (!isMuseLive(candidate, nowMs)) continue;
     const rec = candidate.recipient.toLowerCase();
+    if (failureEligibleSet && !failureEligibleSet.has(rec)) continue;
     if (excludedRecipients?.has(rec)) continue;
     if (timedOutRecipients?.has(rec)) continue;
     if (busyRecipients.has(rec)) continue;
@@ -3867,6 +3885,9 @@ export function selectNextFreeAgent(opts: {
     });
   }
 
+  if (projectId && consumeConsecutive && failureFilter && failureFilter.skippedConsecutive.length > 0) {
+    consumeProjectConsecutiveExclusions(projectId, failureFilter.skippedConsecutive);
+  }
   if (!candidates.length) return undefined;
 
   const picked = sortByDispatchPolicy(candidates)[0]!.item;
@@ -4903,10 +4924,17 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               ...prev,
               error: errReason.slice(0, 500),
             };
-            if (/timeout|timed[_ ]?out|expired/i.test(errReason)) {
+            if (!job.imageModel) {
+              recordProjectAgentFailure(
+                freshMgr.project_id,
+                job.recipient,
+                computeDispatchContentHash({ kind: job.kind, prompt: job.prompt, refPaths: job.refs }),
+              );
               progress.nodes[key]!.excludedRecipients = Array.from(new Set([
                 ...(prev.excludedRecipients ?? []), job.recipient.toLowerCase(),
               ]));
+            }
+            if (/timeout|timed[_ ]?out|expired/i.test(errReason)) {
               progress.nodes[key]!.timedOutRecipients = Array.from(new Set([
                 ...(prev.timedOutRecipients ?? []), job.recipient.toLowerCase(),
               ]));
@@ -4947,6 +4975,9 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             continue;
           }
 
+          if (!job.imageModel) {
+            clearProjectAgentConsecutiveBlock(freshMgr.project_id, job.recipient);
+          }
           const effectivePaths =
             isIngredients && job.kind === "image"
               ? output.paths.slice(0, 1)
@@ -5022,6 +5053,13 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             });
           }
           if (!isJobTargetSelected(state, job, isIngredients)) {
+            if (!job.imageModel) {
+              recordProjectAgentFailure(
+                freshMgr.project_id,
+                job.recipient,
+                computeDispatchContentHash({ kind: job.kind, prompt: job.prompt, refPaths: job.refs }),
+              );
+            }
             const key = jobNodeKey(job);
             const prev = progress.nodes[key] ?? { attempts: 0 };
             progress.nodes[key] = {
@@ -5292,6 +5330,11 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             }
           }
           let dispatchedInRound = nodeState.dispatchedInRound ?? 0;
+          const nodeContentHash = computeDispatchContentHash({
+            kind: rn.kind,
+            prompt: buildDispatchPrompt(state, progress, rn),
+            refPaths: buildNodeRefs(state, rn, isIngredients),
+          });
 
           while (dispatchedInRound < targetCount) {
             const usedInRound = new Set(
@@ -5316,6 +5359,9 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
               excludedRecipients: excludedSet,
               rejectedCounts: progress.nodes[key]?.rejectedCounts,
               nowMs,
+              projectId: freshMgr.project_id,
+              contentHash: nodeContentHash,
+              consumeConsecutive: false,
             });
             if (!chosen) break;
             const dispatched = dispatchNodeJob({
@@ -5332,6 +5378,14 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             activeLoadMap.set(chosenRec, (activeLoadMap.get(chosenRec) ?? 0) + 1);
             jobsToArm.push(dispatched.id);
             dispatchedInRound++;
+          }
+          const { skippedConsecutive: skippedForNode } = filterEligibleByProjectFailureExclusion(
+            freshMgr.project_id,
+            capableByKind[rn.kind],
+            nodeContentHash,
+          );
+          if (skippedForNode.length > 0) {
+            consumeProjectConsecutiveExclusions(freshMgr.project_id, skippedForNode);
           }
         }
 

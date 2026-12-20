@@ -108,6 +108,7 @@ import {
   resolveReleaseZipEntries,
 } from "../../lib/releaseZip";
 import {
+  clampTimelineWidth,
   computeTimelineNodePosition,
   isTimelineNodeKey,
   reconcileTimelineAfterStoryboardChange,
@@ -719,6 +720,9 @@ function hydrateState(
     ? {
         ...(typeof (r.timelinePreview as Record<string, unknown>).createdAt === "number"
           ? { createdAt: (r.timelinePreview as Record<string, unknown>).createdAt as number }
+          : {}),
+        ...(clampTimelineWidth((r.timelinePreview as Record<string, unknown>).width) !== undefined
+          ? { width: clampTimelineWidth((r.timelinePreview as Record<string, unknown>).width) }
           : {}),
       }
     : null;
@@ -5990,7 +5994,8 @@ export function CinemaFlowLlmCanvas(props: {
           {timelinePreviewNode && (
             <TimelinePreviewNodeCard
               position={getNodePos(TIMELINE_NODE_KEY)}
-              width={TIMELINE_CARD_WIDTH}
+              width={timelinePreviewNode.width ?? TIMELINE_CARD_WIDTH}
+              zoom={transform.zoom}
               portInYOffset={PORT_IN_Y_OFFSET}
               scenes={scenes}
               videoEdges={videoEdges}
@@ -6007,6 +6012,14 @@ export function CinemaFlowLlmCanvas(props: {
               onConnectAllVideos={deskRunning ? undefined : handleConnectAllVideosToTimeline}
               onRefresh={() => void handleRefreshDeliveryNodes()}
               onDelete={deskRunning ? undefined : handleDeleteTimelinePreviewNode}
+              onResizeWidth={
+                deskRunning
+                  ? undefined
+                  : (nextWidth) =>
+                      setTimelinePreviewNode((prev) =>
+                        prev ? { ...prev, width: nextWidth } : { createdAt: Date.now(), width: nextWidth },
+                      )
+              }
             />
           )}
 

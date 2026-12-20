@@ -525,6 +525,7 @@ export interface CinemaFlowReleaseState {
 
 export interface CinemaFlowTimelinePreviewState {
   createdAt?: number;
+  width?: number;
 }
 
 export interface CinemaFlowCharacterState {

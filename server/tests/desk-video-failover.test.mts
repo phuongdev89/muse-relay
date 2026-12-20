@@ -508,8 +508,9 @@ test("content_policy_rejected and invalid_input terminate immediately with retry
       reference_asset_ids: [seeded.startAssetId, seeded.endAssetId],
     });
     job2.launch();
-    await waitForJobMessage(seeded.ownerId, recA);
-    submitMockResultForLatestMessage(seeded.ownerId, recA, {
+    // Worker-A failed on this prompt in job1, so job2 routes to Worker-B
+    await waitForJobMessage(seeded.ownerId, recB);
+    submitMockResultForLatestMessage(seeded.ownerId, recB, {
       status: "failed",
       error: "invalid_input: unsupported aspect",
     });
@@ -1326,10 +1327,19 @@ test("Desk 6x6 survives two consecutive timeout waves with 3-task cap, cooldown 
     const scenes = Array.from({ length: 6 }, (_, idx) => ({
       ...baseScene,
       id: `wave-scene-${idx + 1}`,
-      plan: { ...baseScene!.plan, id: `wave-scene-${idx + 1}`, nameVi: `Wave ${idx + 1}` },
+      plan: {
+        ...baseScene!.plan,
+        id: `wave-scene-${idx + 1}`,
+        nameVi: `Wave ${idx + 1}`,
+        videoPrompt: `${baseScene!.plan.videoPrompt} · wave scene ${idx + 1}`,
+      },
+      video: {
+        ...baseScene!.video,
+        customVideoPrompt: `${baseScene!.plan.videoPrompt} · wave scene ${idx + 1}`,
+      },
     }));
     db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ? AND owner_id = ?").run(
-      JSON.stringify({ ...project.state, videoGenCountPerNode: 6, scenes, storyboard: { scenes: scenes.map((s) => s.plan) } }),
+      JSON.stringify({ ...project.state, videoGenCountPerNode: 5, scenes, storyboard: { scenes: scenes.map((s) => s.plan) } }),
       projectId,
       ownerId,
     );
@@ -1339,7 +1349,7 @@ test("Desk 6x6 survives two consecutive timeout waves with 3-task cap, cooldown 
         enqueueDeskStudioJob(projectId, ownerId, {
           kind: "video",
           scene_id: scene.id,
-          count: 6,
+          count: 5,
           review_candidates: true,
         }),
       ),
@@ -1412,19 +1422,14 @@ test("Desk 6x6 survives two consecutive timeout waves with 3-task cap, cooldown 
       assert.equal(staleRes.status, 409);
     };
 
-    // Wave 1 timeout -> wait through cooldown -> Wave 2 dispatches 30
-    await claimAndExpireWave();
-    await delay(1300);
-    assert.equal(await waitForPendingCount(30), 30);
-
-    // Wave 2 timeout -> wait through cooldown -> Wave 3 dispatches 30 + remaining 6 waiting tasks
+    // Wave 1 timeout -> wait through cooldown -> Wave 2 dispatches 30 to non-failed workers per scene
     await claimAndExpireWave();
     await delay(1300);
     assert.equal(await waitForPendingCount(30), 30);
 
     let completedTotal = 0;
     const finishDeadline = Date.now() + 8000;
-    while (completedTotal < 36 && Date.now() < finishDeadline) {
+    while (completedTotal < 30 && Date.now() < finishDeadline) {
       let progressed = false;
       for (const m of muses) {
         const resolved = resolveMuse(m.token)!;
@@ -1459,12 +1464,12 @@ test("Desk 6x6 survives two consecutive timeout waves with 3-task cap, cooldown 
       }
       if (!progressed) await delay(20);
     }
-    assert.equal(completedTotal, 36);
+    assert.equal(completedTotal, 30);
 
     const finalDtos = await Promise.all(jobs.map((j) => waitForJobTerminal(projectId, ownerId, j.jobId, 10_000)));
     for (const dto of finalDtos) {
       assert.equal(dto.status, "succeeded");
-      assert.equal(dto.candidates.length, 6);
+      assert.equal(dto.candidates.length, 5);
     }
   } finally {
     for (const j of jobs) {

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { db } from "./db.js";
 import { insertMuseJobSync, pollMuseResult, type MuseRow } from "./gateway.js";
 
@@ -547,4 +547,152 @@ export function getEarliestCooldownExpiryMs(
 export function clearWorkerCooldownsForTest(): void {
   workerCooldowns.clear();
   workerCooldownTtlOverrideForTest = null;
+}
+
+export interface ProjectAgentExclusionState {
+  failedHashes: Set<string>;
+  consecutiveBlocked: boolean;
+}
+
+/** Computes a deterministic content fingerprint for per-project failure exclusion. */
+export function computeDispatchContentHash(opts: {
+  kind: string;
+  prompt?: string;
+  refPaths?: readonly string[];
+}): string {
+  const normalized = JSON.stringify({
+    kind: opts.kind,
+    prompt: (opts.prompt ?? "").trim(),
+    refs: (opts.refPaths ?? []).map((p) => p.trim()).filter(Boolean),
+  });
+  return createHash("sha256").update(normalized).digest("hex");
+}
+
+const selectProjectExclusionsStmt = db.prepare(
+  `SELECT LOWER(recipient) AS recipient, failed_content_hashes_json, consecutive_blocked
+   FROM relay_project_agent_exclusions
+   WHERE project_id = ?`,
+);
+
+const selectSingleProjectExclusionStmt = db.prepare(
+  `SELECT failed_content_hashes_json, consecutive_blocked
+   FROM relay_project_agent_exclusions
+   WHERE project_id = ? AND recipient = ?`,
+);
+
+const upsertProjectExclusionStmt = db.prepare(
+  `INSERT INTO relay_project_agent_exclusions (
+     project_id, recipient, failed_content_hashes_json, consecutive_blocked, updated_at
+   ) VALUES (?, ?, ?, ?, ?)
+   ON CONFLICT(project_id, recipient) DO UPDATE SET
+     failed_content_hashes_json = excluded.failed_content_hashes_json,
+     consecutive_blocked = excluded.consecutive_blocked,
+     updated_at = excluded.updated_at`,
+);
+
+const clearConsecutiveBlockStmt = db.prepare(
+  `UPDATE relay_project_agent_exclusions
+   SET consecutive_blocked = 0, updated_at = ?
+   WHERE project_id = ? AND recipient = ? AND consecutive_blocked != 0`,
+);
+
+function parseFailedHashes(raw: unknown): string[] {
+  if (typeof raw !== "string") return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === "string" && x.length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Records an agent failure in `projectId`: excludes the agent from retrying
+ * `contentHash` and blocks it on the immediately following allocation turn.
+ */
+export function recordProjectAgentFailure(
+  projectId: string,
+  recipient: string,
+  contentHash: string,
+): void {
+  const rec = recipient.trim().toLowerCase();
+  if (!projectId || !rec) return;
+  const now = new Date().toISOString();
+  const existing = selectSingleProjectExclusionStmt.get(projectId, rec) as
+    | { failed_content_hashes_json: string; consecutive_blocked: number }
+    | undefined;
+  const hashes = parseFailedHashes(existing?.failed_content_hashes_json);
+  const nextSet = new Set(hashes);
+  if (contentHash) nextSet.add(contentHash);
+  const trimmed = Array.from(nextSet).slice(-64);
+  upsertProjectExclusionStmt.run(projectId, rec, JSON.stringify(trimmed), 1, now);
+}
+
+/** Clears the 1-turn consecutive block after an agent succeeds in `projectId`. */
+export function clearProjectAgentConsecutiveBlock(projectId: string, recipient: string): void {
+  const rec = recipient.trim().toLowerCase();
+  if (!projectId || !rec) return;
+  clearConsecutiveBlockStmt.run(new Date().toISOString(), projectId, rec);
+}
+
+/** Returns per-recipient exclusion state for `projectId`. */
+export function getProjectAgentExclusionsMap(
+  projectId: string,
+): Map<string, ProjectAgentExclusionState> {
+  const map = new Map<string, ProjectAgentExclusionState>();
+  if (!projectId) return map;
+  const rows = selectProjectExclusionsStmt.all(projectId) as Array<{
+    recipient: string;
+    failed_content_hashes_json: string;
+    consecutive_blocked: number;
+  }>;
+  for (const row of rows) {
+    map.set(row.recipient.toLowerCase(), {
+      failedHashes: new Set(parseFailedHashes(row.failed_content_hashes_json)),
+      consecutiveBlocked: row.consecutive_blocked === 1,
+    });
+  }
+  return map;
+}
+
+/** Clears `consecutive_blocked` for recipients that just sat out an allocation turn. */
+export function consumeProjectConsecutiveExclusions(
+  projectId: string,
+  recipients: Iterable<string>,
+): void {
+  if (!projectId) return;
+  const now = new Date().toISOString();
+  for (const r of recipients) {
+    const rec = r.trim().toLowerCase();
+    if (!rec) continue;
+    clearConsecutiveBlockStmt.run(now, projectId, rec);
+  }
+}
+
+/** Filters candidates by project-level same-content failure and consecutive-turn block. */
+export function filterEligibleByProjectFailureExclusion<T extends { recipient: string }>(
+  projectId: string,
+  candidates: T[],
+  contentHash?: string,
+): { eligible: T[]; skippedConsecutive: string[]; excludedForContent: string[] } {
+  const exclusions = getProjectAgentExclusionsMap(projectId);
+  const eligible: T[] = [];
+  const skippedConsecutive: string[] = [];
+  const excludedForContent: string[] = [];
+  for (const candidate of candidates) {
+    const rec = candidate.recipient.trim().toLowerCase();
+    const state = exclusions.get(rec);
+    if (state && contentHash && state.failedHashes.has(contentHash)) {
+      excludedForContent.push(rec);
+      continue;
+    }
+    if (state?.consecutiveBlocked) {
+      skippedConsecutive.push(rec);
+      continue;
+    }
+    eligible.push(candidate);
+  }
+  return { eligible, skippedConsecutive, excludedForContent };
 }

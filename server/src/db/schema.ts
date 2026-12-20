@@ -598,6 +598,15 @@ export function initSchema(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_relay_file_claims_file
       ON relay_file_claims(file_id);
+
+    CREATE TABLE IF NOT EXISTS relay_project_agent_exclusions (
+      project_id TEXT NOT NULL,
+      recipient TEXT NOT NULL,
+      failed_content_hashes_json TEXT NOT NULL DEFAULT '[]',
+      consecutive_blocked INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_blocked IN (0, 1)),
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (project_id, recipient)
+    );
   `);
 
   // Existing owner accounts retain administration and their existing workspace.
