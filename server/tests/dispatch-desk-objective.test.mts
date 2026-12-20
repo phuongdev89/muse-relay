@@ -1,0 +1,590 @@
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import express from "express";
+import sharp from "sharp";
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-dispatch-desk-obj-"));
+process.env.RELAY_DB_PATH = path.join(tmpDir, "test-relay.db");
+process.env.RELAY_SIGNING_SECRET = "dispatch-desk-objective-test-secret";
+process.env.FREEZE_SUBMIT = "false";
+process.env.RELAY_OWNER_ID = "";
+
+const { db } = await import("../src/db.js");
+const { sha256Hex } = await import("../src/relay/crypto.js");
+const { saveGatewayFile } = await import("../src/files.js");
+const {
+  clearInFlightDispatchReservationsForTest,
+  clearWorkerCooldownsForTest,
+} = await import("../src/productionQuota.js");
+const { claimMessage, resolveMuse, submitResult } = await import("../src/relay/queue.js");
+const {
+  deskCapabilities,
+  handleDeskError,
+  requireDeskCredential,
+  requireDeskProject,
+  requireDeskProjectCreate,
+} = await import("../src/deskAuth.js");
+const { mountDeskStudio } = await import("../src/deskStudio.js");
+const { mountTools, reserveMuseRoundRobinTx } = await import("../src/tools.js");
+const { stopCinemaManagers, waitForIdleCinemaManagersForTest } = await import(
+  "../src/cinemaManager.js"
+);
+
+const app = express();
+app.use(express.json({ limit: "2mb" }));
+mountTools(app);
+
+const deskRouter = express.Router();
+deskRouter.use(requireDeskCredential);
+deskRouter.get("/capabilities", deskCapabilities);
+deskRouter.post("/projects", requireDeskProjectCreate);
+deskRouter.use("/projects/:id", requireDeskProject);
+mountDeskStudio(deskRouter);
+deskRouter.use(handleDeskError);
+app.use("/api/desk/v1", deskRouter);
+
+const server = http.createServer(app);
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const port = (server.address() as { port: number }).port;
+const baseUrl = `http://127.0.0.1:${port}`;
+
+test.after(async () => {
+  stopCinemaManagers();
+  await waitForIdleCinemaManagersForTest();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  try {
+    db.close();
+  } catch {
+    // Ignore close errors.
+  }
+  await new Promise((r) => setTimeout(r, 80));
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+function createOwnerAndDesk() {
+  const ownerId = randomUUID();
+  const now = new Date().toISOString();
+  const sessionToken = randomBytes(24).toString("base64url");
+  const deskToken = `sk-desk-${randomBytes(32).toString("base64url")}`;
+  const credId = randomUUID();
+
+  db.prepare(
+    "INSERT INTO owner_users (id, email, password_hash, role, created_at, updated_at) VALUES (?, ?, 'unused', 'admin', ?, ?)",
+  ).run(ownerId, `${ownerId}@test.invalid`, now, now);
+  db.prepare(
+    "INSERT INTO owner_sessions (id, user_id, token_hash, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)",
+  ).run(
+    randomUUID(),
+    ownerId,
+    sha256Hex(sessionToken),
+    now,
+    new Date(Date.now() + 3600_000).toISOString(),
+    now,
+  );
+  db.prepare(
+    "INSERT INTO relay_desk_credentials (id, owner_id, issued_by, name, token_hash, can_create_projects, created_at) VALUES (?, ?, ?, 'test-desk', ?, 1, ?)",
+  ).run(credId, ownerId, ownerId, sha256Hex(deskToken), now);
+
+  return { ownerId, sessionToken, deskToken, credId };
+}
+
+function seedMuse(
+  ownerId: string,
+  opts: {
+    name: string;
+    email?: string;
+    capChat?: boolean;
+    capImage?: boolean;
+    capVideo?: boolean;
+    freePercent?: number;
+    additionalTokens?: number;
+  },
+) {
+  const recipient = randomUUID();
+  const token = randomUUID();
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO relay_muses (
+       id, owner_id, recipient, name, email_owner, token_hash, setup_done,
+       cap_chat, cap_image, cap_video, last_claim_at, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+  ).run(
+    randomUUID(),
+    ownerId,
+    recipient,
+    opts.name,
+    opts.email ?? `${opts.name.toLowerCase()}@gmail.com`,
+    sha256Hex(token),
+    opts.capChat === false ? 0 : 1,
+    opts.capImage === false ? 0 : 1,
+    opts.capVideo === false ? 0 : 1,
+    now,
+    now,
+  );
+  if (opts.freePercent !== undefined || opts.additionalTokens !== undefined) {
+    const msgId = `usage_${randomUUID()}`;
+    const futureUnix = Math.floor(Date.now() / 1000) + 3600;
+    db.prepare(
+      `INSERT INTO relay_messages (id, owner_id, recipient, action, params, nonce, signature, expires_at, expires_at_unix, status, claimed_at, created_at, completed_at)
+       VALUES (?, ?, ?, 'command', '{"command":"usage"}', ?, 'sig', '2099-01-01T00:00:00.000Z', ?, 'done', ?, ?, ?)`,
+    ).run(msgId, ownerId, recipient, randomUUID(), futureUnix, now, now, now);
+    db.prepare(
+      "INSERT INTO relay_results (id, message_id, owner_id, status, output, created_at) VALUES (?, ?, ?, 'done', ?, ?)",
+    ).run(
+      randomUUID(),
+      msgId,
+      ownerId,
+      JSON.stringify({
+        text: `<<<STATUS>>>${JSON.stringify({
+          weekly_remaining_percent: opts.freePercent ?? 100,
+          additional_tokens_remaining: String(opts.additionalTokens ?? 0),
+        })}<<<END_STATUS>>>`,
+      }),
+      now,
+    );
+  }
+  return { recipient, token, name: opts.name };
+}
+
+async function seedTestImage(ownerId: string, recipient: string, label: string, messageId?: string, claimId?: string) {
+  const pngBuffer = await sharp({
+    create: {
+      width: 64,
+      height: 64,
+      channels: 4,
+      background: { r: 24, g: 120, b: 210, alpha: 1 },
+    },
+  })
+    .png()
+    .toBuffer();
+  const saved = saveGatewayFile({
+    ownerId,
+    uploaderKind: "muse",
+    recipient,
+    messageId: messageId ?? `msg_${randomUUID()}`,
+    claimId: claimId ?? `claim_${randomUUID()}`,
+    threadId: null,
+    filename: `${label}.png`,
+    mimeType: "image/png",
+    buffer: pngBuffer,
+  });
+  return saved.gwPath;
+}
+
+function seedTestVideo(ownerId: string, recipient: string, label: string, messageId?: string, claimId?: string) {
+  const mp4Bytes = Buffer.from("00000018667479706d703432000000006d70343269736f6d", "hex");
+  const saved = saveGatewayFile({
+    ownerId,
+    uploaderKind: "muse",
+    recipient,
+    messageId: messageId ?? `msg_${randomUUID()}`,
+    claimId: claimId ?? `claim_${randomUUID()}`,
+    threadId: null,
+    filename: `${label}.mp4`,
+    mimeType: "video/mp4",
+    buffer: mp4Bytes,
+  });
+  return saved.gwPath;
+}
+
+async function apiJson(
+  route: string,
+  method: string,
+  token: string,
+  body?: unknown,
+  extraHeaders?: Record<string, string>,
+) {
+  const res = await fetch(`${baseUrl}${route}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+      ...extraHeaders,
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return {
+    status: res.status,
+    body: (await res.json()) as Record<string, any>,
+  };
+}
+
+async function claimNextMessage(workerToken: string) {
+  const muse = resolveMuse(workerToken);
+  assert.ok(muse, "Worker token must resolve");
+  for (let i = 0; i < 60; i++) {
+    const res = claimMessage(muse, { relayVersion: null, patchSeq: null }, baseUrl) as {
+      message: {
+        id: string;
+        claim_id: string;
+        recipient: string;
+        action: string;
+        params: Record<string, unknown>;
+      } | null;
+    };
+    if (res.message) return { muse, message: res.message };
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return null;
+}
+
+test("1. No-LLM project does not pin controller_recipient on media-objective and breaks ties randomly with controlled RNG", async () => {
+  clearWorkerCooldownsForTest();
+  clearInFlightDispatchReservationsForTest();
+  const { ownerId, sessionToken } = createOwnerAndDesk();
+
+  const agentA = seedMuse(ownerId, { name: "AgentA", email: "a@corp.invalid", freePercent: 80, additionalTokens: 100 });
+  const agentB = seedMuse(ownerId, { name: "AgentB", email: "b@corp.invalid", freePercent: 80, additionalTokens: 100 });
+  const agentC = seedMuse(ownerId, { name: "AgentC", email: "c@corp.invalid", freePercent: 80, additionalTokens: 100 });
+
+  // Create a cinema_manager project with a Muse controller, then switch to llm_managed: false (no LLM)
+  // without clearing controller_recipient explicitly — simulating the pinned-agent condition.
+  const created = await apiJson(
+    "/api/tools/projects",
+    "POST",
+    sessionToken,
+    {
+      tool_id: "cinemaflow",
+      name: `NoLLM Pin Repro ${randomUUID()}`,
+      muse_recipients: [agentA.recipient, agentB.recipient, agentC.recipient],
+      controller_recipient: agentA.recipient,
+      llm_managed: true,
+    },
+  );
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const projectId = created.body.project.id as string;
+
+  const patched = await apiJson(
+    `/api/tools/projects/${projectId}`,
+    "PATCH",
+    sessionToken,
+    { llm_managed: false },
+  );
+  assert.equal(patched.status, 200, JSON.stringify(patched.body));
+
+  // Verify controlled RNG tie-breaking in reserveMuseRoundRobinTx directly when P1-P5 tie
+  const capable = [agentB, agentC].map((a) => ({
+    recipient: a.recipient,
+    name: a.name,
+    email_owner: `${a.name.toLowerCase()}@corp.invalid`,
+    last_qa_score: null,
+  })) as Parameters<typeof reserveMuseRoundRobinTx>[3];
+
+  const origRandom = Math.random;
+  try {
+    const seq1 = [0.9, 0.1]; // agentC gets 0.1 -> wins
+    let idx = 0;
+    Math.random = () => seq1[idx++ % seq1.length]!;
+    const pick1 = reserveMuseRoundRobinTx(projectId, ownerId, "image", capable, 1);
+    assert.equal(pick1?.[0]?.recipient, agentC.recipient);
+
+    const seq2 = [0.1, 0.9]; // agentB gets 0.1 -> wins
+    idx = 0;
+    Math.random = () => seq2[idx++ % seq2.length]!;
+    const pick2 = reserveMuseRoundRobinTx(projectId, ownerId, "image", capable, 1);
+    assert.equal(pick2?.[0]?.recipient, agentB.recipient);
+  } finally {
+    Math.random = origRandom;
+  }
+
+  // Verify media-objective in no-LLM mode dispatches via scheduler (not pinned to agentA!)
+  try {
+    // Give agentC lowest random key so scheduler picks agentC instead of pinned controller agentA
+    const seq = [0.5, 0.1];
+    let idx = 0;
+    Math.random = () => seq[idx++ % seq.length]!;
+
+    const objReq = apiJson(
+      `/api/tools/projects/${projectId}/media-objective`,
+      "POST",
+      sessionToken,
+      { media_key: '["image","start",0]', prompt: "Sunlit rooftop", kind: "image", language: "en" },
+    );
+
+    const claimed = await claimNextMessage(agentC.token);
+    assert.ok(claimed, "Expected scheduler to dispatch to agentC instead of pinned agentA");
+    assert.equal(claimed.message.action, "chat");
+    await submitResult(claimed.muse, {
+      message_id: claimed.message.id,
+      claim_id: claimed.message.claim_id,
+      status: "done",
+      output: {
+        text: JSON.stringify({ description: "<p>A <mark>sunlit</mark> rooftop.</p>" }),
+        file_paths: [],
+      },
+    });
+    const objRes = await objReq;
+    assert.equal(objRes.status, 200);
+    assert.equal(objRes.body.description, "<p>A <mark>sunlit</mark> rooftop.</p>");
+  } finally {
+    Math.random = origRandom;
+  }
+
+  // Verify LLM-managed project (llm_managed: true) still routes media-objective to controller_recipient (agentA)
+  const reEnabled = await apiJson(
+    `/api/tools/projects/${projectId}`,
+    "PATCH",
+    sessionToken,
+    { llm_managed: true, controller_recipient: agentA.recipient },
+  );
+  assert.equal(reEnabled.status, 200);
+
+  const llmObjReq = apiJson(
+    `/api/tools/projects/${projectId}/media-objective`,
+    "POST",
+    sessionToken,
+    { media_key: '["video","video",0]', prompt: "Camera pans over city", kind: "video", language: "en" },
+  );
+  const claimedCtrl = await claimNextMessage(agentA.token);
+  assert.ok(claimedCtrl, "Expected LLM-managed project to route media-objective to controller agentA");
+  await submitResult(claimedCtrl.muse, {
+    message_id: claimedCtrl.message.id,
+    claim_id: claimedCtrl.message.claim_id,
+    status: "done",
+    output: {
+      text: JSON.stringify({ description: "<p>Camera <mark>pans</mark> over city.</p>" }),
+      file_paths: [],
+    },
+  });
+  const llmObjRes = await llmObjReq;
+  assert.equal(llmObjRes.status, 200);
+});
+
+test("2. Desk jobs support existing asset & scene target_key for image/video, validation, idempotency, failover, and selection", async () => {
+  clearWorkerCooldownsForTest();
+  clearInFlightDispatchReservationsForTest();
+  const { ownerId, sessionToken, deskToken } = createOwnerAndDesk();
+  const otherDesk = createOwnerAndDesk();
+
+  const w1 = seedMuse(ownerId, { name: "DeskW1", email: "w1@corp.invalid", freePercent: 90 });
+  const w2 = seedMuse(ownerId, { name: "DeskW2", email: "w2@corp.invalid", freePercent: 50 });
+
+  const created = await apiJson(
+    "/api/desk/v1/projects",
+    "POST",
+    deskToken,
+    {
+      name: `Desk Target Gen ${randomUUID()}`,
+      tool_id: "ingredients",
+      muse_recipients: [w1.recipient, w2.recipient],
+    },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(created.status, 201);
+  const projectId = created.body.project.id as string;
+
+  // Save storyboard with scene s1 + seed an existing asset_0 in state
+  const sb = await apiJson(
+    `/api/desk/v1/projects/${projectId}/storyboard`,
+    "PUT",
+    deskToken,
+    {
+      expected_revision: 0,
+      topic: "Lantern shop",
+      aspect_ratio: "9:16",
+      scenes: [
+        {
+          id: "s1",
+          nameVi: "Cảnh 1",
+          role: "hook",
+          durationSeconds: 6,
+          startPrompt: "Glowing lantern on wooden counter",
+          endPrompt: "",
+          videoPrompt: "Slow push-in toward glowing lantern",
+        },
+      ],
+    },
+  );
+  assert.equal(sb.status, 200, JSON.stringify(sb.body));
+
+  // Inject existing assets into state_json (asset_0 with prompt, asset_1 without prompt)
+  const projRow = db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(projectId) as { state_json: string };
+  const stateObj = JSON.parse(projRow.state_json) as Record<string, unknown>;
+  stateObj.assets = [
+    { id: "asset_0", nameVi: "Đèn lồng", kind: "prop", prompt: "Amber brass lantern", candidates: [] },
+    { id: "asset_1", nameVi: "Trống", kind: "prop", prompt: "", candidates: [] },
+  ];
+  db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(JSON.stringify(stateObj), projectId);
+
+  // Access control: another owner's desk credential is rejected
+  const unauthJob = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    otherDesk.deskToken,
+    { target_key: "asset_0", kind: "image" },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.ok(unauthJob.status === 403 || unauthJob.status === 404);
+
+  // Validation: invalid target_key, missing target, incompatible kind, missing prompt
+  const badKey = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "bad_key", kind: "image" },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(badKey.status, 400);
+  assert.equal(badKey.body.error, "invalid_target_key");
+
+  const missingAsset = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_99", kind: "image" },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(missingAsset.status, 404);
+  assert.equal(missingAsset.body.error, "asset_not_found");
+
+  const assetAsVideo = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_0", kind: "video" },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(assetAsVideo.status, 400);
+  assert.equal(assetAsVideo.body.error, "invalid_node_type");
+
+  const startAsVideo = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "0:startFrame", kind: "video" },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(startAsVideo.status, 400);
+  assert.equal(startAsVideo.body.error, "invalid_node_type");
+
+  const emptyPromptAsset = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_1", kind: "image" },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(emptyPromptAsset.status, 400);
+  assert.equal(emptyPromptAsset.body.error, "invalid_prompt");
+
+  // Enqueue image for existing asset_0 with idempotency + failover from w1 -> w2
+  const idemKey = randomUUID();
+  const assetJobRes = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_0", kind: "image", count: 1 },
+    { "idempotency-key": idemKey },
+  );
+  assert.equal(assetJobRes.status, 202, JSON.stringify(assetJobRes.body));
+  const assetJobId = assetJobRes.body.job_id as string;
+
+  // Idempotent replay returns same job_id
+  const replayRes = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_0", kind: "image", count: 1 },
+    { "idempotency-key": idemKey },
+  );
+  assert.equal(replayRes.status, 202);
+  assert.equal(replayRes.body.job_id, assetJobId);
+
+  // Active job conflict on same target_key
+  const conflictRes = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_0", kind: "image", count: 1 },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(conflictRes.status, 409);
+  assert.equal(conflictRes.body.error, "scene_job_active");
+
+  // w1 claims and fails with retryable error -> failover to w2 -> w2 succeeds
+  const claimW1 = await claimNextMessage(w1.token);
+  assert.ok(claimW1);
+  assert.equal(claimW1.message.action, "image");
+  await submitResult(claimW1.muse, {
+    message_id: claimW1.message.id,
+    claim_id: claimW1.message.claim_id,
+    status: "failed",
+    error: "worker_timeout",
+  });
+
+  const claimW2 = await claimNextMessage(w2.token);
+  assert.ok(claimW2, "Expected asset_0 job to fail over to w2");
+  const assetImgPath = await seedTestImage(ownerId, w2.recipient, "lantern-asset", claimW2.message.id, claimW2.message.claim_id);
+  const subW2 = await submitResult(claimW2.muse, {
+    message_id: claimW2.message.id,
+    claim_id: claimW2.message.claim_id,
+    status: "done",
+    output: { file_paths: [assetImgPath] },
+  });
+  assert.equal(subW2.status, 200, JSON.stringify(subW2));
+
+  // Poll job until succeeded and check project state linked asset_0.selected
+  let finalAssetJob: Record<string, any> | null = null;
+  let lastPolledAsset: Record<string, any> | null = null;
+  for (let i = 0; i < 80; i++) {
+    const polled = await apiJson(`/api/desk/v1/projects/${projectId}/jobs/${assetJobId}`, "GET", deskToken);
+    lastPolledAsset = polled.body.job ?? null;
+    if (lastPolledAsset?.status === "succeeded" || lastPolledAsset?.status === "failed") {
+      finalAssetJob = lastPolledAsset;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(finalAssetJob?.status, "succeeded", `Expected asset_0 job to succeed, got: ${JSON.stringify(lastPolledAsset)}`);
+  assert.equal(finalAssetJob.target_key, "asset_0");
+  assert.equal(finalAssetJob.scene_id, null);
+  assert.equal(finalAssetJob.result_asset_ids.length, 1);
+
+  const projAfterAsset = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  assert.equal(projAfterAsset.body.project.state.assets[0].selected.file_path, assetImgPath);
+
+  // Enqueue video for existing scene target_key: "0:video"
+  const vidJobRes = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "0:video", kind: "video", count: 1 },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(vidJobRes.status, 202, JSON.stringify(vidJobRes.body));
+  const vidJobId = vidJobRes.body.job_id as string;
+
+  // w1 is in cooldown after worker_timeout above, so scheduler dispatches 0:video to w2
+  const claimVid = await claimNextMessage(w2.token);
+  assert.ok(claimVid);
+  assert.equal(claimVid.message.action, "video");
+  const vidPath = seedTestVideo(ownerId, w2.recipient, "lantern-video", claimVid.message.id, claimVid.message.claim_id);
+  const subVid = await submitResult(claimVid.muse, {
+    message_id: claimVid.message.id,
+    claim_id: claimVid.message.claim_id,
+    status: "done",
+    output: { file_paths: [vidPath] },
+  });
+  assert.equal(subVid.status, 200, JSON.stringify(subVid));
+
+  let finalVidJob: Record<string, any> | null = null;
+  for (let i = 0; i < 40; i++) {
+    const polled = await apiJson(`/api/desk/v1/projects/${projectId}/jobs/${vidJobId}`, "GET", deskToken);
+    if (polled.body.job?.status === "succeeded") {
+      finalVidJob = polled.body.job;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.ok(finalVidJob, "Expected 0:video job to succeed");
+  assert.equal(finalVidJob.target_key, "0:video");
+  assert.equal(finalVidJob.scene_id, "s1");
+
+  const projAfterVid = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  assert.equal(projAfterVid.body.project.state.scenes[0].video.file_path, vidPath);
+});
