@@ -462,7 +462,7 @@ export default function App() {
   const selectedM4aAccount = active?.kind === "m4a"
     ? m4aAccounts.find((account) => account.id === active.accountId)
     : undefined;
-  const m4aAgents = !m4aReady ? (
+  const renderM4aAgents = (viewMode?: "cards" | "table", query?: string) => !m4aReady ? (
     <section className="m4a-pane">
       <button type="button" className="btn" onClick={() => switchRoom({ kind: "settings" })}>
         {vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}
@@ -471,7 +471,8 @@ export default function App() {
   ) : (
     <Muse4aiAccountsView accounts={m4aAccounts} error={m4aAccountsError} loading={m4aAccountsLoading}
       onOpen={(accountId) => switchRoom({ kind: "m4a", accountId })}
-      onRefresh={() => void refreshM4aAccounts()} />
+      viewMode={viewMode} query={query}
+      onRefresh={viewMode ? undefined : () => void refreshM4aAccounts()} />
   );
 
   const activeProjectId =
@@ -628,7 +629,7 @@ export default function App() {
               <ConsoleView
                 tab={active.tab}
                 currentUser={currentUser!}
-                m4aAgents={m4aAgents}
+                m4aAgents={renderM4aAgents}
                 muses={muses}
                 openaiAgents={openaiAgents}
                 projectAgents={projectAgents}
@@ -682,7 +683,7 @@ export default function App() {
                 onProjectAgentsChanged={() => void loadProjectAgents()}
                 onConversationsChanged={() => void loadConversations()}
               />
-            ) : m4aAgents}
+            ) : renderM4aAgents()}
 
           </main>
 
