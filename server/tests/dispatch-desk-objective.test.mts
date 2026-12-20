@@ -639,10 +639,11 @@ test("3. Desk asset jobs handle preceding deletion (shift), target deletion, and
   const claimShift = await claimNextMessage(worker.token);
   assert.ok(claimShift);
 
-  // Delete asset_0 so Silver sword shifts to index 0 (re-normalized id: "asset_0")
+  // Delete asset_0 so Silver sword shifts to index 0 (preserving its stable uid assigned at enqueue)
   const rowShift = db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(projShift) as { state_json: string };
-  const stateShift = JSON.parse(rowShift.state_json) as Record<string, unknown>;
-  stateShift.assets = [{ id: "asset_0", nameVi: "Kiếm bạc", kind: "prop", prompt: "Silver sword", candidates: [] }];
+  const stateShift = JSON.parse(rowShift.state_json) as { assets: Array<Record<string, unknown>> };
+  const shiftedSword = stateShift.assets[1]!;
+  stateShift.assets = [{ ...shiftedSword, id: "asset_0" }];
   db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(JSON.stringify(stateShift), projShift);
 
   const imgShift = await seedTestImage(ownerId, worker.recipient, "sword-shift", claimShift.message.id, claimShift.message.claim_id);
@@ -725,4 +726,120 @@ test("3. Desk asset jobs handle preceding deletion (shift), target deletion, and
   assert.equal(projAfterRep.body.project.state.assets[0].nameVi, "Bình hoa");
   assert.equal(projAfterRep.body.project.state.assets[0].selected ?? null, null);
   assert.deepEqual(projAfterRep.body.project.state.assets[0].candidates, []);
+
+  // Case D: Two assets with identical metadata (prompt/nameVi/kind) -> deleting target must NOT misattribute to duplicate
+  const projDup = await createProjectWithAssets([
+    { id: "asset_0", nameVi: "Ngọc bích", kind: "prop", prompt: "Green jade pendant", candidates: [] },
+    { id: "asset_1", nameVi: "Ngọc bích", kind: "prop", prompt: "Green jade pendant", candidates: [] },
+  ]);
+  const jobDupRes = await apiJson(
+    `/api/desk/v1/projects/${projDup}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_0", kind: "image", count: 1 },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(jobDupRes.status, 202);
+  const claimDup = await claimNextMessage(worker.token);
+  assert.ok(claimDup);
+
+  // Delete asset_0 (A0) so duplicate A1 shifts to index 0 with its own uid
+  const rowDup = db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(projDup) as { state_json: string };
+  const stateDup = JSON.parse(rowDup.state_json) as { assets: Array<Record<string, unknown>> };
+  const remainingDup = { ...stateDup.assets[1]!, id: "asset_0" };
+  stateDup.assets = [remainingDup];
+  db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(JSON.stringify(stateDup), projDup);
+
+  const imgDup = await seedTestImage(ownerId, worker.recipient, "jade-deleted", claimDup.message.id, claimDup.message.claim_id);
+  await submitResult(claimDup.muse, {
+    message_id: claimDup.message.id,
+    claim_id: claimDup.message.claim_id,
+    status: "done",
+    output: { file_paths: [imgDup] },
+  });
+  await waitJobDone(projDup, jobDupRes.body.job_id);
+  const projAfterDup = await apiJson(`/api/tools/projects/${projDup}`, "GET", sessionToken);
+  assert.equal(projAfterDup.body.project.state.assets[0].selected ?? null, null);
+  assert.deepEqual(projAfterDup.body.project.state.assets[0].candidates, []);
+
+  // Case E: Asset shifts from index 1 -> 0, then a new asset occupies index 1 and gets a new job;
+  // both finalize + selectDeskStudioFrame keep rounds isolated by stable uid
+  const projRound = await createProjectWithAssets([
+    { id: "asset_0", nameVi: "Bỏ đi", kind: "prop", prompt: "Temporary item", candidates: [] },
+    { id: "asset_1", nameVi: "Kiếm lửa", kind: "prop", prompt: "Flaming sword", candidates: [] },
+  ]);
+  const jobSwordRes = await apiJson(
+    `/api/desk/v1/projects/${projRound}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_1", kind: "image", count: 1, review_candidates: true },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(jobSwordRes.status, 202);
+  const claimSword = await claimNextMessage(worker.token);
+  assert.ok(claimSword);
+
+  // Delete index 0 -> Flaming sword shifts to index 0; add Shield at index 1
+  const rowRound = db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(projRound) as { state_json: string };
+  const stateRound = JSON.parse(rowRound.state_json) as { assets: Array<Record<string, unknown>> };
+  stateRound.assets = [
+    { ...stateRound.assets[1]!, id: "asset_0" },
+    { id: "asset_1", nameVi: "Khiên đồng", kind: "prop", prompt: "Bronze shield", candidates: [] },
+  ];
+  db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(JSON.stringify(stateRound), projRound);
+
+  // Enqueue new job at index 1 (asset_1 = Bronze shield) while Flaming sword job (enqueued at index 1) is still running
+  const jobShieldRes = await apiJson(
+    `/api/desk/v1/projects/${projRound}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_1", kind: "image", count: 1, review_candidates: true },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(jobShieldRes.status, 202, JSON.stringify(jobShieldRes.body));
+  const claimShield = await claimNextMessage(worker.token);
+  assert.ok(claimShield);
+
+  const imgSword = await seedTestImage(ownerId, worker.recipient, "sword-round", claimSword.message.id, claimSword.message.claim_id);
+  await submitResult(claimSword.muse, {
+    message_id: claimSword.message.id,
+    claim_id: claimSword.message.claim_id,
+    status: "done",
+    output: { file_paths: [imgSword] },
+  });
+  const doneSword = await waitJobDone(projRound, jobSwordRes.body.job_id);
+  assert.equal(doneSword.status, "succeeded");
+
+  const imgShield = await seedTestImage(ownerId, worker.recipient, "shield-round", claimShield.message.id, claimShield.message.claim_id);
+  await submitResult(claimShield.muse, {
+    message_id: claimShield.message.id,
+    claim_id: claimShield.message.claim_id,
+    status: "done",
+    output: { file_paths: [imgShield] },
+  });
+  const doneShield = await waitJobDone(projRound, jobShieldRes.body.job_id);
+  assert.equal(doneShield.status, "succeeded");
+
+  // Both selectDeskStudioFrame calls succeed independently without round collision
+  const selSword = await apiJson(
+    `/api/desk/v1/projects/${projRound}/jobs/${jobSwordRes.body.job_id}/selection`,
+    "PUT",
+    deskToken,
+    { asset_id: doneSword.result_asset_ids[0] },
+  );
+  assert.equal(selSword.status, 200, JSON.stringify(selSword.body));
+
+  const selShield = await apiJson(
+    `/api/desk/v1/projects/${projRound}/jobs/${jobShieldRes.body.job_id}/selection`,
+    "PUT",
+    deskToken,
+    { asset_id: doneShield.result_asset_ids[0] },
+  );
+  assert.equal(selShield.status, 200, JSON.stringify(selShield.body));
+
+  const projAfterRound = await apiJson(`/api/tools/projects/${projRound}`, "GET", sessionToken);
+  assert.equal(projAfterRound.body.project.state.assets[0].nameVi, "Kiếm lửa");
+  assert.equal(projAfterRound.body.project.state.assets[0].selected.file_path, imgSword);
+  assert.equal(projAfterRound.body.project.state.assets[1].nameVi, "Khiên đồng");
+  assert.equal(projAfterRound.body.project.state.assets[1].selected.file_path, imgShield);
 });

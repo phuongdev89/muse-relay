@@ -6796,10 +6796,13 @@ export const saveDeskStudioStoryboard = db.transaction(
         const prompt = typeof entry.prompt === "string" ? entry.prompt.trim().slice(0, MAX_PROMPT_CHARS) : "";
         const nameVi = (nonEmptyString(entry.nameVi) ?? nonEmptyString(entry.name) ?? `Tài sản ${idx + 1}`).slice(0, 120);
         const usesCharacterRef = entry.usesCharacterRef === true || entry.uses_character_ref === true;
+        const rawUid = nonEmptyString(entry.uid);
         const prevAssetRaw =
+          (rawUid ? previousAssets.find((a) => isRecord(a) && a.uid === rawUid) : undefined) ??
           (rawId ? previousAssets.find((a) => isRecord(a) && (a.id === rawId || a.id === normalizedId)) : undefined) ??
           previousAssets[idx];
         const prevAsset = isRecord(prevAssetRaw) ? prevAssetRaw : undefined;
+        const stableUid = rawUid ?? nonEmptyString(prevAsset?.uid) ?? randomUUID();
         const prevCandidates = prevAsset && Array.isArray(prevAsset.candidates) ? prevAsset.candidates : [];
         let selected: unknown = prevAsset?.selected ?? null;
         let candidates: unknown[] = prevCandidates;
@@ -6855,6 +6858,7 @@ export const saveDeskStudioStoryboard = db.transaction(
         });
         return {
           ...(prevAsset ?? {}),
+          uid: stableUid,
           id: normalizedId,
           nameVi,
           kind,
@@ -8085,12 +8089,17 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     throw new StudioError(400, "invalid_keep_existing");
   }
   const target: GenerationTarget = { scene_index: sceneIndex, node_type: nodeType as GenerationNodeType };
+  const existingAssetUid = nodeType === "asset" ? nonEmptyString(assetNode?.uid) : undefined;
+  const targetAssetUid = nodeType === "asset" ? (existingAssetUid ?? randomUUID()) : undefined;
   if (
-    listStudioJobRows(projectId, ownerId).some((job) =>
-      (job.status === "queued" || job.status === "running") && job.node_type === nodeType &&
-      (nodeType === "asset"
-        ? resolveAssetTargetIndex(state.assets, job.scene_index, parseDeskLaunchSafe(job.desk_launch_json)) === sceneIndex
-        : (job.scene_id ? job.scene_id === sceneId : job.scene_index === sceneIndex)))
+    listStudioJobRows(projectId, ownerId).some((job) => {
+      if ((job.status !== "queued" && job.status !== "running") || job.node_type !== nodeType) return false;
+      if (nodeType === "asset") {
+        if (!existingAssetUid) return false;
+        return parseDeskLaunchSafe(job.desk_launch_json)?.targetAsset?.uid === existingAssetUid;
+      }
+      return job.scene_id ? job.scene_id === sceneId : job.scene_index === sceneIndex;
+    })
   ) {
     throw new StudioError(409, "scene_job_active");
   }
@@ -8279,9 +8288,10 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     referenceAssetIds: [...new Set<string>(assetIds)],
     characterReferencePaths: scopedCharRefs,
     ...(videoMode ? { videoMode } : {}),
-    ...(nodeType === "asset" && assetNode
+    ...(nodeType === "asset" && assetNode && targetAssetUid
       ? {
           targetAsset: {
+            uid: targetAssetUid,
             ...(nonEmptyString(assetNode.id) ? { id: nonEmptyString(assetNode.id) } : {}),
             ...(nonEmptyString(assetNode.nameVi) ?? nonEmptyString(assetNode.name)
               ? { nameVi: nonEmptyString(assetNode.nameVi) ?? nonEmptyString(assetNode.name) }
@@ -8296,15 +8306,20 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
 
   db.transaction(() => {
     const enqueueNow = new Date().toISOString();
-    if (!topUp) {
-      // Starting a new round keeps any currently approved asset intact while clearing stale candidates from prior rounds.
+    if (nodeType === "asset" && targetAssetUid) {
       const freshProj = getStudioProjectRow(projectId, ownerId);
       const freshState = parseJsonObject(freshProj.state_json);
-      if (nodeType === "asset") {
-        const freshAssets = Array.isArray(freshState.assets) ? [...freshState.assets] : [];
-        const freshAsset = freshAssets[sceneIndex];
-        if (isRecord(freshAsset) && Array.isArray(freshAsset.candidates) && freshAsset.candidates.length > 0) {
-          freshAssets[sceneIndex] = { ...freshAsset, candidates: [] };
+      const freshAssets = Array.isArray(freshState.assets) ? [...freshState.assets] : [];
+      const freshAsset = freshAssets[sceneIndex];
+      if (isRecord(freshAsset)) {
+        const needsUid = nonEmptyString(freshAsset.uid) !== targetAssetUid;
+        const needsClearCandidates = !topUp && Array.isArray(freshAsset.candidates) && freshAsset.candidates.length > 0;
+        if (needsUid || needsClearCandidates) {
+          freshAssets[sceneIndex] = {
+            ...freshAsset,
+            uid: targetAssetUid,
+            ...(needsClearCandidates ? { candidates: [] } : {}),
+          };
           updateProjectStateStmt.run(
             JSON.stringify({ ...freshState, assets: freshAssets }),
             freshProj.state_revision + 1,
@@ -8313,26 +8328,29 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
             ownerId,
           );
         }
-      } else if (sceneId) {
-        const freshScenes = Array.isArray(freshState.scenes) ? [...freshState.scenes] : [];
-        const freshIdx = findStudioScene(freshState, sceneId);
-        const freshScene = freshScenes[freshIdx];
-        if (isRecord(freshScene)) {
-          const stateNodeKey = nodeType === "start" ? "startFrame" : nodeType === "end" ? "endFrame" : "video";
-          const currentNode = freshScene[stateNodeKey];
-          if (isRecord(currentNode) && Array.isArray(currentNode.candidates) && currentNode.candidates.length > 0) {
-            freshScenes[freshIdx] = {
-              ...freshScene,
-              [stateNodeKey]: { ...currentNode, candidates: [] },
-            };
-            updateProjectStateStmt.run(
-              JSON.stringify({ ...freshState, scenes: freshScenes }),
-              freshProj.state_revision + 1,
-              enqueueNow,
-              projectId,
-              ownerId,
-            );
-          }
+      }
+    } else if (!topUp && sceneId) {
+      // Starting a new round keeps any currently approved asset intact while clearing stale candidates from prior rounds.
+      const freshProj = getStudioProjectRow(projectId, ownerId);
+      const freshState = parseJsonObject(freshProj.state_json);
+      const freshScenes = Array.isArray(freshState.scenes) ? [...freshState.scenes] : [];
+      const freshIdx = findStudioScene(freshState, sceneId);
+      const freshScene = freshScenes[freshIdx];
+      if (isRecord(freshScene)) {
+        const stateNodeKey = nodeType === "start" ? "startFrame" : nodeType === "end" ? "endFrame" : "video";
+        const currentNode = freshScene[stateNodeKey];
+        if (isRecord(currentNode) && Array.isArray(currentNode.candidates) && currentNode.candidates.length > 0) {
+          freshScenes[freshIdx] = {
+            ...freshScene,
+            [stateNodeKey]: { ...currentNode, candidates: [] },
+          };
+          updateProjectStateStmt.run(
+            JSON.stringify({ ...freshState, scenes: freshScenes }),
+            freshProj.state_revision + 1,
+            enqueueNow,
+            projectId,
+            ownerId,
+          );
         }
       }
     }
@@ -8411,6 +8429,19 @@ function listTargetJobsChronological(
      WHERE project_id = ? AND owner_id = ? AND scene_id = ? AND node_type = ?
      ORDER BY created_at ASC, rowid ASC`,
   ).all(projectId, ownerId, sceneId, nodeType) as ToolGenerationJobDbRow[];
+}
+
+function listAssetJobsChronological(
+  projectId: string,
+  ownerId: string,
+  assetUid: string,
+): ToolGenerationJobDbRow[] {
+  const rows = db.prepare(
+    `SELECT * FROM relay_tool_generation_jobs
+     WHERE project_id = ? AND owner_id = ? AND node_type = 'asset'
+     ORDER BY created_at ASC, rowid ASC`,
+  ).all(projectId, ownerId) as ToolGenerationJobDbRow[];
+  return rows.filter((row) => parseDeskLaunchSafe(row.desk_launch_json)?.targetAsset?.uid === assetUid);
 }
 
 function supportsDeskCandidateSelection(job: ToolGenerationJobDbRow, launch: DeskLaunch): boolean {
@@ -8591,9 +8622,10 @@ export const selectDeskStudioFrame = db.transaction(
     const state = parseJsonObject(project.state_json);
     if (isAssetJob) {
       const assets = Array.isArray(state.assets) ? [...state.assets] : [];
+      const assetUid = nonEmptyString(launch?.targetAsset?.uid);
       const assetIdx = resolveAssetTargetIndex(assets, job.scene_index, launch);
       const rawAsset: unknown = assetIdx >= 0 ? assets[assetIdx] : null;
-      if (!filePath || assetIdx < 0 || !isRecord(rawAsset)) {
+      if (!filePath || !assetUid || assetIdx < 0 || !isRecord(rawAsset)) {
         throw new StudioError(409, "frame_candidate_stale", "Target asset was removed or replaced.");
       }
       const existingPath = extractSelectedFilePath(rawAsset);
@@ -8605,11 +8637,7 @@ export const selectDeskStudioFrame = db.transaction(
             ? [selectedJobId]
             : [],
       );
-      const assetJobsAsc = db.prepare(
-        `SELECT * FROM relay_tool_generation_jobs
-         WHERE project_id = ? AND owner_id = ? AND scene_index = ? AND node_type = 'asset'
-         ORDER BY created_at ASC, rowid ASC`,
-      ).all(projectId, ownerId, job.scene_index) as ToolGenerationJobDbRow[];
+      const assetJobsAsc = listAssetJobsChronological(projectId, ownerId, assetUid);
       const roundJobs = resolveNodeRoundJobs(assetJobsAsc, selectedRoundSet);
       const isInCurrentRound = roundJobs.some((row) => row.id === job.id);
       if (existingPath && existingPath === filePath && (!selectedJobId || selectedRoundSet.has(job.id) || isInCurrentRound)) {
@@ -8794,6 +8822,7 @@ export const selectDeskStudioFrame = db.transaction(
 );
 
 interface DeskLaunchTargetAsset {
+  uid: string;
   id?: string;
   nameVi?: string;
   kind?: string;
@@ -8801,8 +8830,10 @@ interface DeskLaunchTargetAsset {
 }
 
 /**
- * Resolves the current index of an asset target in `state.assets`, handling
- * shifts when preceding assets are deleted and rejecting deleted/replaced targets.
+ * Resolves the current index of an asset target in `state.assets` strictly by
+ * its stable `uid`. Refuses to match (returns -1) when `uid` is missing or no
+ * longer present, preventing misattribution across shifts, deletions, or
+ * duplicate metadata.
  */
 function resolveAssetTargetIndex(
   assets: unknown,
@@ -8810,32 +8841,13 @@ function resolveAssetTargetIndex(
   launch: DeskLaunch | null,
 ): number {
   if (!Array.isArray(assets)) return -1;
-  const target = launch?.targetAsset;
-  if (!target) {
-    return fallbackIndex >= 0 && fallbackIndex < assets.length && isRecord(assets[fallbackIndex])
-      ? fallbackIndex
-      : -1;
-  }
-  const hasPositionalId = !target.id || /^asset_\d+$/.test(target.id);
-  const matchesIdentity = (entry: unknown): boolean => {
-    if (!isRecord(entry)) return false;
-    if ((nonEmptyString(entry.prompt) ?? "") !== target.prompt) return false;
-    if (target.nameVi !== undefined) {
-      const entryName = nonEmptyString(entry.nameVi) ?? nonEmptyString(entry.name) ?? "";
-      if (entryName !== target.nameVi) return false;
-    }
-    if (target.kind !== undefined && (nonEmptyString(entry.kind) ?? "") !== target.kind) {
-      return false;
-    }
-    if (!hasPositionalId && nonEmptyString(entry.id) !== target.id) {
-      return false;
-    }
-    return true;
-  };
-  if (fallbackIndex >= 0 && fallbackIndex < assets.length && matchesIdentity(assets[fallbackIndex])) {
+  const targetUid = nonEmptyString(launch?.targetAsset?.uid);
+  if (!targetUid) return -1;
+  const atFallback = assets[fallbackIndex];
+  if (isRecord(atFallback) && nonEmptyString(atFallback.uid) === targetUid) {
     return fallbackIndex;
   }
-  return assets.findIndex((entry) => matchesIdentity(entry));
+  return assets.findIndex((entry) => isRecord(entry) && nonEmptyString(entry.uid) === targetUid);
 }
 
 interface DeskLaunch {
