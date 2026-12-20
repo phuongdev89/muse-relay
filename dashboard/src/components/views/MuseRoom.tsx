@@ -405,6 +405,7 @@ export function MuseRoom(props: {
       recipient: targetRecipient,
       action,
       params: finalParams,
+      clientRequestId: tempId,
     });
 
     if (recipientRef.current !== targetRecipient) return;
@@ -817,7 +818,7 @@ export function MuseRoom(props: {
                   replyTo={ownerReplyTo}
                   onReply={() => startReply(ownerDisplayName, promptText, it.message.id, refPaths.length)}
                   footer={summary || null}
-                  statusText={st === "failed" ? null : ownerStatusText(it)}
+                  statusText={st === "failed" ? null : it.message.transport_note ?? ownerStatusText(it)}
                 >
                   {refPaths.length > 0 && <ResourceCards paths={refPaths} />}
                   <div className="body">{promptText}</div>
@@ -843,11 +844,13 @@ export function MuseRoom(props: {
                       <span />
                       <span />
                     </div>
-                    <AskProgressControl
-                      messageId={it.message.id}
-                      probeState={progressProbes[it.message.id]}
-                      onAsk={(id) => void handleAskProgress(id)}
-                    />
+                    {it.message.transport !== "muse4ai" && (
+                      <AskProgressControl
+                        messageId={it.message.id}
+                        probeState={progressProbes[it.message.id]}
+                        onAsk={(id) => void handleAskProgress(id)}
+                      />
+                    )}
                   </MessageBubble>
                 )}
                 {it.result && (

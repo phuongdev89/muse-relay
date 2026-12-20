@@ -38,6 +38,8 @@ import { mountDeskStudio, startDeskStudioJobs } from "./deskStudio.js";
 import { mountDeskResources, mountStudioResources } from "./deskResources.js";
 import { handleOpenAIChat, handleOpenAITest } from "./openai.js";
 import { mountOwnerApi } from "./ownerApi.js";
+import { startMuse4aiPrivateChat, stopMuse4aiPrivateChat } from "./muse4ai/privateChat.js";
+import { startMuse4aiRoomWorker } from "./muse4ai/rooms.js";
 import {
   getPatchPublicKey,
   mountPatches,
@@ -200,6 +202,8 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 await bootstrapOwnerUser();
 startMaintenance();
+startMuse4aiPrivateChat();
+const stopMuse4aiRooms = startMuse4aiRoomWorker();
 startPatchSyncLoop();
 startLeaseSweeper();
 startUsageScheduler();
@@ -232,6 +236,10 @@ function handleShutdown(signal: string): void {
 
   // Phase 1: reject new claim_message / claim_patch polls immediately and stop background timers.
   beginRelayShutdown();
+  const privateChatDrain = stopMuse4aiPrivateChat().catch((error: unknown) => {
+    console.error("[muse4ai] private chat shutdown", error instanceof Error ? error.name : "unknown");
+  });
+  stopMuse4aiRooms();
   stopLeaseSweeper();
   stopPatchSyncLoop();
   stopUsageScheduler();
@@ -244,8 +252,10 @@ function handleShutdown(signal: string): void {
   const drainTimer = setTimeout(() => {
     closeRelayWebSockets();
     server.close(() => {
-      closeDb();
-      process.exit(0);
+      void privateChatDrain.then(() => {
+        closeDb();
+        process.exit(0);
+      });
     });
     setTimeout(() => {
       closeDb();
