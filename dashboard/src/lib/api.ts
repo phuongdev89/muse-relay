@@ -2259,22 +2259,22 @@ export async function fetchApiKeys(): Promise<{ keys: ApiKeyRow[]; error: string
   return { keys, error: null };
 }
 
-export async function fetchManagedApiKeys(): Promise<{ keys: ApiKeyRow[]; error: string | null }> {
+export async function fetchManagedApiKeys(): Promise<{ keys: ApiKeyRow[]; canIssueDesk: boolean; error: string | null }> {
   const [openai, desk] = await Promise.all([
     fetchApiKeys(),
     gatewayRequest("/api/desk/credentials"),
   ]);
   const error = openai.error ?? desk.error;
-  if (error) return { keys: [], error };
+  if (error) return { keys: [], canIssueDesk: false, error };
   const rows = desk.payload?.credentials;
-  if (!Array.isArray(rows)) return { keys: [], error: tNow("api.invalidJson") };
+  if (!Array.isArray(rows)) return { keys: [], canIssueDesk: false, error: tNow("api.invalidJson") };
   const desktopKeys = rows.flatMap((item: unknown) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return [];
     const { token, ...metadata } = item as Record<string, unknown>;
     const row = apiKeyFromRow({ ...metadata, prefix: "sk-desk-", key: token });
     return row ? [{ ...row, kind: "desk" as const }] : [];
   });
-  return { keys: [...openai.keys, ...desktopKeys], error: null };
+  return { keys: [...openai.keys, ...desktopKeys], canIssueDesk: desk.payload?.can_issue !== false, error: null };
 }
 
 export async function createDesktopApiKey(
@@ -2691,6 +2691,9 @@ function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | 
     ...(deskProduction ? { desk_production: deskProduction } : {}),
     ...(manager ? { manager } : {}),
     muse_recipients: museRecipients,
+    ...(r.m4a_account_ids === null ? { m4a_account_ids: null } : Array.isArray(r.m4a_account_ids) ? {
+      m4a_account_ids: r.m4a_account_ids.filter((id): id is string => typeof id === "string"),
+    } : {}),
     status: r.status === "done" ? "done" : "active",
     state: parseToolProjectState(r.state ?? r.state_json),
     topic: typeof r.topic === "string" ? r.topic : undefined,
@@ -2914,7 +2917,8 @@ export async function createToolProject(input: {
   name: string;
   description: string;
   openai_agent_id: string;
-  muse_recipients: string[];
+  muse_recipients?: string[];
+  m4a_account_ids?: string[] | null;
 }): Promise<{ project: ToolProject | null; error: string | null }> {
   const { payload, error } = await gatewayRequest("/api/tools/projects", {
     method: "POST",
@@ -2998,6 +3002,7 @@ export async function updateToolProject(
     description?: string;
     openai_agent_id?: string;
     muse_recipients?: string[];
+    m4a_account_ids?: string[] | null;
     llm_managed?: boolean;
     orchestrator?: ToolProjectOrchestrator;
     controller_recipient?: string | null;

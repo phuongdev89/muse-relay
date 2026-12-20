@@ -353,11 +353,6 @@ export function Sidebar(props: {
           <div className="wordmark">
             <StarIcon size={18} />
             <span>Muse Relay</span>
-            {import.meta.env.VITE_BUILD_COMMIT_LABEL && (
-              <span className="brand-pill rail-build-label">
-                {import.meta.env.VITE_BUILD_COMMIT_LABEL}
-              </span>
-            )}
           </div>
           <span className="grow" />
           <button
@@ -878,6 +873,11 @@ export function Sidebar(props: {
             </button>
           </div>
         </div>
+        {import.meta.env.VITE_BUILD_COMMIT_LABEL && (
+          <footer className="rail-build-label" title={import.meta.env.VITE_BUILD_COMMIT_LABEL}>
+            {import.meta.env.VITE_BUILD_COMMIT_LABEL}
+          </footer>
+        )}
       </aside>
     </>
   );

@@ -141,6 +141,33 @@
   background: var(--color-paper-3);
 }
 
+.koc-lib-preview {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.koc-lib-more {
+  display: grid;
+  place-items: center;
+  border-style: dashed;
+  color: var(--color-ink-2);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.koc-lib-more:hover,
+.koc-lib-more:focus-visible {
+  color: var(--color-accent);
+  border-color: var(--color-accent);
+}
+
+.dialog.koc-gallery-dialog {
+  padding: 0;
+}
+
+.koc-gallery {
+  padding: var(--space-lg) var(--space-lg) var(--space-md);
+}
+
 .koc-lib-tile.is-avatar {
   border-color: var(--color-accent);
   box-shadow: 0 0 0 1px var(--color-accent-border);

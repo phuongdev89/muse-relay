@@ -83,20 +83,6 @@
   text-transform: uppercase;
 }
 
-.m4a-chat-header {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.m4a-chat-header h2 {
-  margin: 0 0 4px;
-  color: var(--color-ink);
-  font-size: var(--text-md);
-  overflow-wrap: anywhere;
-}
-
 .m4a-agent-quota small, .m4a-agent-execution small {
   margin: 4px 0 0;
   color: var(--color-ink-2);
@@ -156,97 +142,7 @@
 .m4a-agent-quota progress::-webkit-progress-value { background: var(--color-accent); }
 .m4a-agent-quota progress::-moz-progress-bar { background: var(--color-accent); }
 
-.m4a-direct {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
-  height: 100%;
-  min-height: 0;
-  min-width: 0;
-  width: min(100%, 960px);
-  margin-inline: auto;
-}
-
-.m4a-chat-header {
-  border-bottom: 1px solid var(--color-rule);
-  padding: 4px 0 14px;
-}
-.m4a-chat-header h2 { font: 600 var(--text-lg)/1.2 var(--font-display); }
-
-.m4a-chat-history {
-  min-height: 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  position: relative;
-}
-
-.m4a-chat-empty {
-  margin: auto;
-  padding: 16px 0;
-  color: var(--color-ink-2);
-  text-align: center;
-}
-.m4a-chat-empty p { margin: 8px 0 0; }
-
-.m4a-transcript {
-  min-height: 0;
-  overflow: auto;
-  display: grid;
-  align-content: start;
-  gap: 22px;
-  padding: 16px 2px 20px;
-}
-
-.m4a-transcript li {
-  display: grid;
-  gap: 12px;
-  min-width: 0;
-}
-
-.m4a-owner {
-  justify-self: end;
-  max-width: min(87%, 680px);
-}
-
-.m4a-owner time {
-  display: block;
-  margin: 4px 2px 0;
-  text-align: end;
-  color: var(--color-ink-3);
-  font-size: var(--text-xs);
-}
-
-.m4a-chat-reply {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  max-width: min(96%, 760px);
-}
-
-.m4a-chat-reply .m4a-avatar { width: 30px; height: 30px; border-radius: 9px; }
-
-.m4a-message {
-  min-width: 0;
-  padding: 11px 14px;
-  border: 1px solid var(--color-rule);
-  border-radius: 13px;
-  background: var(--color-paper-2);
-  overflow-wrap: anywhere;
-}
-
-.m4a-owner .m4a-message {
-  background: var(--color-owner-bg);
-  border-color: var(--color-owner-border);
-}
-
-.m4a-message p { margin: 0; white-space: pre-wrap; }
-.m4a-message small { color: var(--color-ink-2); }
 .m4a-file-link { display: flex; padding-block: 4px; }
-.m4a-message p + .m4a-file-link { margin-top: 6px; }
-
-@media (max-width: 520px) {
-  .m4a-message { padding: 9px 11px; }
-}
 
 .m4a-history-note {
   padding: 8px 16px;

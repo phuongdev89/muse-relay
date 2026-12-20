@@ -166,7 +166,7 @@ mountKocs(app);
 // before the static dashboard fallback.
 mountApiKeys(app);
 mountGateway(app);
-if (legacyHelperEnabled) mountDeskCredentials(app);
+mountDeskCredentials(app, legacyHelperEnabled);
 mountStudioResources(app);
 
 const desk = express.Router();

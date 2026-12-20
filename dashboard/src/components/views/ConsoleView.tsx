@@ -317,6 +317,7 @@ function ApiKeysTab(props: {
   const { lang, t } = useLang();
   const now = useDashboardClock();
   const [keys, setKeys] = useState<ApiKeyRow[]>([]);
+  const [canIssueDesk, setCanIssueDesk] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [createdKey, setCreatedKey] = useState<CreatedApiKey | null>(null);
@@ -328,6 +329,7 @@ function ApiKeysTab(props: {
     setLoading(true);
     const res = await fetchManagedApiKeys();
     setLoading(false);
+    setCanIssueDesk(res.canIssueDesk);
     if (res.error) {
       setError(res.error);
       return;
@@ -492,6 +494,7 @@ function ApiKeysTab(props: {
 
       {props.createOpen && (
         <CreateKeyModal
+          canIssueDesk={canIssueDesk}
           onClose={props.onCloseCreate}
           onCreated={(key) => {
             props.onCloseCreate();
@@ -590,6 +593,7 @@ function KeySecretRow({ token }: { token: string }) {
 }
 
 function CreateKeyModal(props: {
+  canIssueDesk: boolean;
   onClose: () => void;
   onCreated: (key: CreatedApiKey) => void;
 }) {
@@ -621,7 +625,7 @@ function CreateKeyModal(props: {
       const parsed = new Date(`${expiry}T23:59:59`);
       expiresAt = Number.isFinite(parsed.getTime()) ? parsed.toISOString() : undefined;
     }
-    const res = kind === "desk"
+    const res = props.canIssueDesk && kind === "desk"
       ? await createDesktopApiKey(trimmed, canCreateProjects)
       : await createApiKey(trimmed, expiresAt);
     setSaving(false);
@@ -646,11 +650,11 @@ function CreateKeyModal(props: {
         onChange={(e) => setName(e.target.value)}
       />
       <label htmlFor="nk-kind">{t("keys.typeLabel")}</label>
-      <select id="nk-kind" value={kind} onChange={(e) => setKind(e.target.value === "desk" ? "desk" : "openai")}>
+      <select id="nk-kind" value={props.canIssueDesk ? kind : "openai"} onChange={(e) => setKind(e.target.value === "desk" ? "desk" : "openai")}>
         <option value="openai">API Rest OpenAI Compatible</option>
-        <option value="desk">Desktop Agent</option>
+        {props.canIssueDesk && <option value="desk">Desktop Agent</option>}
       </select>
-      {kind === "desk" ? (
+      {props.canIssueDesk && kind === "desk" ? (
         <label>
           <input type="checkbox" checked={canCreateProjects} onChange={(e) => setCanCreateProjects(e.target.checked)} />
           {" "}{t("keys.deskCreateProjects")}

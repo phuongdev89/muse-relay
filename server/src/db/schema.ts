@@ -3,6 +3,7 @@ import { backfillDeskVideoRetries } from "./deskVideoRetry.js";
 import { initMuse4aiPrivateSchema } from "./muse4aiPrivate.js";
 import { migrateMuse4aiRooms } from "./muse4aiRooms.js";
 import { migrateMuse4aiDirect } from "./muse4aiDirect.js";
+import { migrateMuse4aiStudioRoster } from "./muse4aiStudio.js";
 import { migrateMuse4aiSettings } from "./muse4aiSettings.js";
 import type Database from "better-sqlite3";
 
@@ -846,6 +847,7 @@ export function initSchema(db: Database.Database): void {
   migrateMuse4aiRooms(db);
   migrateMuse4aiSettings(db);
   migrateMuse4aiDirect(db);
+  migrateMuse4aiStudioRoster(db);
   backfillConversationFiles(db);
   backfillMixedConversationModes(db);
   backfillDeskVideoRetries(db);

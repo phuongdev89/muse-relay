@@ -11,7 +11,6 @@ import { useLang } from "../../lib/i18n";
 import type { Koc } from "../../types";
 import {
   EditIcon,
-  PlusIcon,
   StarIcon,
   TrashIcon,
   UploadIcon,
@@ -42,6 +41,7 @@ export function KocAdminView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [editTarget, setEditTarget] = useState<Koc | null>(null);
+  const [galleryKocId, setGalleryKocId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Koc | null>(null);
   const [deleteError, setDeleteError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -49,6 +49,7 @@ export function KocAdminView({
   const [busyImageId, setBusyImageId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadInProgressRef = useRef(false);
   const uploadTargetKocIdRef = useRef<string | null>(null);
 
   const load = useCallback(async () => {
@@ -77,8 +78,13 @@ export function KocAdminView({
     e.currentTarget.value = "";
     const kocId = uploadTargetKocIdRef.current;
     uploadTargetKocIdRef.current = null;
-    if (!kocId || files.length === 0) return;
+    if (kocId) await handleUpload(kocId, files);
+  };
 
+  const handleUpload = async (kocId: string, files: File[]) => {
+    if (uploadInProgressRef.current || busyImageId || files.length === 0) return;
+
+    uploadInProgressRef.current = true;
     setUploadingKocId(kocId);
     let uploaded = 0;
     let firstError: string | null = null;
@@ -109,12 +115,13 @@ export function KocAdminView({
         toast(t("common.errorPrefix", { err: firstError }));
       }
     } finally {
+      uploadInProgressRef.current = false;
       setUploadingKocId(null);
     }
   };
 
   const handleSetAvatar = async (koc: Koc, imageId: string) => {
-    if (busyImageId || koc.avatar_image_id === imageId) return;
+    if (busyImageId || uploadInProgressRef.current || koc.avatar_image_id === imageId) return;
     setBusyImageId(imageId);
     const res = await updateKoc(koc.id, { avatar_image_id: imageId });
     setBusyImageId(null);
@@ -127,7 +134,7 @@ export function KocAdminView({
   };
 
   const handleDeleteImage = async (koc: Koc, imageId: string) => {
-    if (busyImageId) return;
+    if (busyImageId || uploadInProgressRef.current) return;
     setBusyImageId(imageId);
     const err = await deleteKocImage(koc.id, imageId);
     setBusyImageId(null);
@@ -160,6 +167,50 @@ export function KocAdminView({
     setDeleteTarget(null);
     toast(t("kocs.deleted"));
   };
+
+  const renderImageTile = (koc: Koc, img: Koc["images"][number]) => {
+    const isAvatar = koc.avatar_image_id === img.id;
+    const isImageBusy = Boolean(busyImageId || uploadingKocId);
+    return (
+      <div
+        key={img.id}
+        className={`koc-lib-tile${isAvatar ? " is-avatar" : ""}`}
+      >
+        <img
+          src={img.thumb_url}
+          alt={img.filename ?? koc.name}
+          loading="lazy"
+        />
+        {isAvatar && (
+          <span className="koc-lib-badge">{t("kocs.avatarBadge")}</span>
+        )}
+        <div className="koc-lib-tile-actions">
+          <button
+            type="button"
+            className={isAvatar ? "active" : undefined}
+            disabled={isAvatar || isImageBusy}
+            onClick={() => void handleSetAvatar(koc, img.id)}
+            title={t("kocs.setAvatar")}
+            aria-label={t("kocs.setAvatar")}
+          >
+            <StarIcon size={12} />
+          </button>
+          <button
+            type="button"
+            className="danger"
+            disabled={isImageBusy}
+            onClick={() => void handleDeleteImage(koc, img.id)}
+            title={t("kocs.deleteImage")}
+            aria-label={t("kocs.deleteImage")}
+          >
+            <TrashIcon size={12} />
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const galleryKoc = kocs.find((koc) => koc.id === galleryKocId);
 
   return (
     <div className="overview-scroll koc-admin">
@@ -215,15 +266,6 @@ export function KocAdminView({
                       <button
                         type="button"
                         className="btn-ghost btn-sm"
-                        disabled={isUploadingThis}
-                        onClick={() => handleTriggerUpload(koc.id)}
-                      >
-                        <UploadIcon size={13} />
-                        <span>{t(isUploadingThis ? "kocs.uploading" : "kocs.uploadImages")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-sm"
                         onClick={() => setEditTarget(koc)}
                         title={t("common.edit")}
                         aria-label={`${t("common.edit")} ${koc.name}`}
@@ -256,65 +298,84 @@ export function KocAdminView({
                   <button
                     type="button"
                     className="btn-quiet"
-                    disabled={isUploadingThis}
+                    disabled={Boolean(uploadingKocId || busyImageId)}
                     onClick={() => handleTriggerUpload(koc.id)}
                   >
-                    <PlusIcon size={13} />
-                    <span>{t("kocs.uploadImages")}</span>
+                    <UploadIcon size={13} />
+                    <span>{t(isUploadingThis ? "kocs.uploading" : "kocs.uploadImages")}</span>
                   </button>
                 </div>
 
                 {koc.images.length === 0 ? (
                   <p className="koc-lib-empty">{t("kocs.libraryEmpty")}</p>
                 ) : (
-                  <div className="koc-lib-grid">
-                    {koc.images.map((img) => {
-                      const isAvatar = koc.avatar_image_id === img.id;
-                      const isImageBusy = busyImageId === img.id;
-                      return (
-                        <div
-                          key={img.id}
-                          className={`koc-lib-tile${isAvatar ? " is-avatar" : ""}`}
-                        >
-                          <img
-                            src={img.thumb_url}
-                            alt={img.filename ?? koc.name}
-                            loading="lazy"
-                          />
-                          {isAvatar && (
-                            <span className="koc-lib-badge">{t("kocs.avatarBadge")}</span>
-                          )}
-                          <div className="koc-lib-tile-actions">
-                            <button
-                              type="button"
-                              className={isAvatar ? "active" : undefined}
-                              disabled={isAvatar || isImageBusy}
-                              onClick={() => void handleSetAvatar(koc, img.id)}
-                              title={t("kocs.setAvatar")}
-                              aria-label={t("kocs.setAvatar")}
-                            >
-                              <StarIcon size={12} />
-                            </button>
-                            <button
-                              type="button"
-                              className="danger"
-                              disabled={isImageBusy}
-                              onClick={() => void handleDeleteImage(koc, img.id)}
-                              title={t("kocs.deleteImage")}
-                              aria-label={t("kocs.deleteImage")}
-                            >
-                              <TrashIcon size={12} />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
+                  <div className="koc-lib-grid koc-lib-preview">
+                    {koc.images.slice(0, 2).map((img) => renderImageTile(koc, img))}
+                    {koc.images.length > 2 && (
+                      <button
+                        type="button"
+                        className="koc-lib-tile koc-lib-more"
+                        aria-label={t("kocs.viewGallery", { name: koc.name })}
+                        onClick={() => setGalleryKocId(koc.id)}
+                      >
+                        {t("kocs.viewMore")}
+                      </button>
+                    )}
                   </div>
                 )}
               </article>
             );
           })}
         </div>
+      )}
+
+      {galleryKoc && (
+        <Modal
+          open
+          wide
+          dialogClassName="koc-gallery-dialog"
+          onClose={() => setGalleryKocId(null)}
+          labelledBy="koc-gallery-title"
+        >
+          <div
+            className="koc-gallery"
+            onDragOver={(event) => {
+              if (!event.dataTransfer.types.includes("Files")) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = uploadingKocId || busyImageId ? "none" : "copy";
+            }}
+            onDrop={(event) => {
+              event.preventDefault();
+              void handleUpload(galleryKoc.id, Array.from(event.dataTransfer.files));
+            }}
+          >
+            <h2 id="koc-gallery-title">
+              {galleryKoc.name} · {t("kocs.libraryTitle", { count: galleryKoc.images.length })}
+            </h2>
+            <p className="lead">{t("kocs.dropImages")}</p>
+            {galleryKoc.images.length > 0 ? (
+              <div className="koc-lib-grid">
+                {galleryKoc.images.map((img) => renderImageTile(galleryKoc, img))}
+              </div>
+            ) : (
+              <p className="koc-lib-empty">{t("kocs.libraryEmpty")}</p>
+            )}
+            <div className="actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={Boolean(uploadingKocId || busyImageId)}
+                onClick={() => handleTriggerUpload(galleryKoc.id)}
+              >
+                <UploadIcon size={13} />
+                {t(uploadingKocId === galleryKoc.id ? "kocs.uploading" : "kocs.uploadImages")}
+              </button>
+              <button type="button" className="btn-ghost" onClick={() => setGalleryKocId(null)}>
+                {t("common.close")}
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
 
       {(createOpen || editTarget) && (

@@ -1,3 +1,4 @@
+import type { Muse4aiAccount } from "../../lib/muse4ai";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   controlCinemaManager,
@@ -111,6 +112,8 @@ export function StudioView(props: {
   toolId: string;
   projectId?: string | null;
   muses: Muse[];
+  m4aAccounts?: Muse4aiAccount[];
+  m4aAccountsError?: string;
   openaiAgents: OpenAIAgent[];
   inspectorOpen: boolean;
   onToggleInspector: () => void;
@@ -125,7 +128,9 @@ export function StudioView(props: {
   const {
     toolId,
     projectId = null,
-    muses,
+    muses: legacyMuses,
+    m4aAccounts,
+    m4aAccountsError,
     openaiAgents,
     inspectorOpen,
     onToggleInspector,
@@ -166,6 +171,28 @@ export function StudioView(props: {
   const [deleteTarget, setDeleteTarget] = useState<ToolProject | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+
+  const muses = useMemo<Muse[]>(() => {
+    if (!m4aAccounts) return legacyMuses;
+    return m4aAccounts.map((account) => ({
+      recipient: account.id,
+      name: account.alias,
+      cap_chat: true,
+      cap_image: account.media_rotation === true,
+      cap_video: account.media_rotation === true,
+      setup_done: true,
+      first_connected_at: null,
+      last_claim_at: null,
+      last_result_at: null,
+      token_rotated_at: null,
+      created_at: "",
+    }));
+  }, [legacyMuses, m4aAccounts]);
+  const studioRoster = (project: ToolProject) => {
+    if (!m4aAccounts) return project.muse_recipients;
+    const selected = project.m4a_account_ids == null ? null : new Set(project.m4a_account_ids);
+    return muses.filter((muse) => selected === null || selected.has(muse.recipient)).map((muse) => muse.recipient);
+  };
 
   const museMap = useMemo(
     () => new Map(muses.map((m) => [m.recipient.toLowerCase(), m])),
@@ -468,6 +495,7 @@ export function StudioView(props: {
       toolName={tool.name}
       project={modalState.project}
       muses={muses}
+      m4aAccounts={m4aAccounts}
       openaiAgents={openaiAgents}
       onClose={() => setModalState({ open: false, project: null })}
       onSaved={handleProjectSaved}
@@ -518,7 +546,7 @@ export function StudioView(props: {
       <section className="studio-pane studio-canvas-mode" aria-label={tool.name}>
         <CanvasComponent
           key={`${activeProject.id}:${isAutoCanvas ? "llm" : "manual"}`}
-          project={activeProject}
+          project={m4aAccounts ? { ...activeProject, muse_recipients: studioRoster(activeProject) } : activeProject}
           muses={muses}
           openaiAgents={openaiAgents}
           inspectorOpen={inspectorOpen}
@@ -647,7 +675,7 @@ export function StudioView(props: {
       {((openaiAgents.length === 0 && !muses.some((muse) => muse.cap_chat)) ||
         muses.length === 0) && (
         <div className="studio-callout-warn">
-          <span>{t("studio.needAgentsNotice")}</span>
+          <span>{m4aAccountsError || t("studio.needAgentsNotice")}</span>
           {onOpenAgentsTab && (
             <button type="button" className="btn-ghost btn-sm" onClick={onOpenAgentsTab}>
               {t("studio.openAgentsTab")}
@@ -751,7 +779,7 @@ export function StudioView(props: {
               const failoverSlot2Active = proj.manager?.active_controller_slot === 2;
               const turnsRemaining = proj.manager?.secondary_turns_remaining ?? 0;
 
-              const workerRecipients = proj.muse_recipients.filter((rec) => {
+              const workerRecipients = studioRoster(proj).filter((rec) => {
                 const lower = rec.toLowerCase();
                 if (
                   proj.manager?.controller_recipient &&

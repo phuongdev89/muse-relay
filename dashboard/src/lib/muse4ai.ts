@@ -4,12 +4,15 @@ export interface Muse4aiSettings {
   configured: boolean;
   endpoint: string | null;
   source: "settings" | "environment" | null;
+  studio_provider?: "muse4ai" | "relay_helper";
 }
 
 export interface Muse4aiAccount {
   id: string;
   alias: string;
   group: string;
+  state?: string;
+  media_rotation?: boolean;
   waiting_until: string | null;
   available?: boolean;
   employee?: { id: string; handle: string; name: string } | null;

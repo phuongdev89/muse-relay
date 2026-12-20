@@ -41,7 +41,10 @@ interface OutputFile {
 }
 
 const baseRoute = "/api/m4a/direct/:id";
-const upload = multer({ limits: { fileSize: 20 * 1024 * 1024, files: 1, fields: 0 } }).single("file");
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024, files: 1, fields: 0 },
+}).single("file");
 const idPattern = /^[a-zA-Z0-9_-]{1,100}$/;
 
 function agentId(req: Request): string {

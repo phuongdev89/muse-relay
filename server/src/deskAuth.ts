@@ -304,7 +304,7 @@ interface CredentialSummary {
   revoked_at: string | null;
 }
 
-export function mountDeskCredentials(app: Express): void {
+export function mountDeskCredentials(app: Express, canIssue = true): void {
   const router = express.Router();
   router.use(requireAdminAuth, express.json({ limit: "16kb" }), (_req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
@@ -316,10 +316,14 @@ export function mountDeskCredentials(app: Express): void {
       `SELECT id, name, can_create_projects, token_secret AS token, created_at, revoked_at
        FROM relay_desk_credentials WHERE owner_id = ? ORDER BY created_at DESC, id`,
     ).all(getOwnerAuth(req).userId) as CredentialSummary[];
-    res.json({ credentials: rows.map((row) => ({ ...row, can_create_projects: Boolean(row.can_create_projects) })) });
+    res.json({
+      can_issue: canIssue,
+      credentials: rows.map((row) => ({ ...row, can_create_projects: Boolean(row.can_create_projects) })),
+    });
   });
 
   router.post("/", (req, res) => {
+    if (!canIssue) throw new DeskError(410, "relay_helper_retired");
     const { userId, actorId } = getOwnerAuth(req);
     const { name, can_create_projects: canCreate = false } = req.body ?? {};
     if (typeof name !== "string" || !name.trim() || name.trim().length > 64 || typeof canCreate !== "boolean") {
@@ -340,6 +344,7 @@ export function mountDeskCredentials(app: Express): void {
   });
 
   router.put("/:id/projects/:projectId", (req, res) => {
+    if (!canIssue) throw new DeskError(410, "relay_helper_retired");
     const { userId, actorId } = getOwnerAuth(req);
     const { id, projectId } = req.params;
     const scope: unknown = req.body?.scope;
