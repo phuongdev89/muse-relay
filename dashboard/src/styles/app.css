@@ -365,10 +365,9 @@ body:has(#app-view) { position: fixed; inset: 0; width: 100%; }
   gap: var(--space-2xs);
   padding: 0.15rem 0.25rem var(--space-3xs);
 }
+.rail-head .wordmark,
 .rail-build-label {
   white-space: nowrap;
-  text-transform: none;
-  letter-spacing: 0;
 }
 .rail-close { display: none; padding: 0.3rem; }
 
@@ -591,6 +590,13 @@ body:has(#app-view) { position: fixed; inset: 0; width: 100%; }
   margin-top: auto;
   padding-top: 4px;
   border-top: 1px solid var(--color-rule);
+}
+
+.rail > .rail-build-label {
+  margin-top: calc(2px - var(--space-xs));
+  padding-inline: 0.25rem;
+  color: var(--color-ink-3);
+  font: 0.625rem/1.2 var(--font-mono);
 }
 
 .rail-controls-row {
@@ -5821,6 +5827,7 @@ html.mobile-pwa select {
     padding-inline: 0;
   }
   #app-view.rail-collapsed .rail-head .wordmark > span { display: none; }
+  #app-view.rail-collapsed .rail-build-label { display: none; }
   #app-view.rail-collapsed .rail-search,
   #app-view.rail-collapsed .rail-label,
   #app-view.rail-collapsed .rail-add-icon,

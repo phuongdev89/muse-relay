@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -20,7 +20,11 @@ test("direct channel keeps its conversation across turns and streams M4A-owned f
     } else if (req.url === "/v1/accounts") {
       res.end(JSON.stringify({ accounts: [{ id: "acc-test", alias: "Test M4A" }] }));
     } else if (req.url === "/v1/references") {
-      for await (const _chunk of req) { /* consume the uploaded reference */ }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      assert.equal(req.method, "POST");
+      assert.equal(req.headers["x-file-name"], "reference.txt");
+      assert.equal(Buffer.concat(chunks).toString(), "test");
       res.end(JSON.stringify({ reference_id: "ref-1" }));
     } else if (req.url === "/v1/jobs") {
       const chunks: Buffer[] = [];
@@ -71,6 +75,7 @@ test("direct channel keeps its conversation across turns and streams M4A-owned f
     assert.equal(login.status, 200);
     const { token } = await login.json() as { token: string };
     const headers = { Authorization: `Bearer ${token}` };
+    const localFilesBeforeUpload = readdirSync(temp);
     const form = new FormData();
     form.set("file", new Blob(["test"], { type: "text/plain" }), "reference.txt");
     const upload = await fetch(direct + "/references", { method: "POST", headers, body: form });
@@ -100,6 +105,7 @@ test("direct channel keeps its conversation across turns and streams M4A-owned f
     assert.equal((await fetch(direct + "/assets/foreign-asset", { headers })).status, 404);
     assert.equal(await (await fetch(output, { headers })).text(), "stored in M4A");
     assert.equal(db.prepare("SELECT COUNT(*) FROM relay_files").pluck().get(), 0);
+    assert.deepEqual(readdirSync(temp), localFilesBeforeUpload);
   } finally {
     await new Promise<void>((resolve) => relay.close(() => resolve()));
     await new Promise<void>((resolve) => upstream.close(() => resolve()));

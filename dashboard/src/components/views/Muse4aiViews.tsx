@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { fmtFullTime, fmtTime } from "../../lib/format";
+import { mergeAttachmentFiles } from "../../lib/resources";
 import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
 import {
@@ -12,10 +14,13 @@ import {
   type Muse4aiSettings,
   type Muse4aiTurn,
 } from "../../lib/muse4ai";
-import { BotIcon, DownloadIcon, MessageIcon, RefreshIcon } from "../common/Icons";
+import { ArrowDownIcon, BotIcon, DownloadIcon, MessageIcon, PaperclipIcon, RefreshIcon } from "../common/Icons";
 import { Composer } from "../chat/Composer";
+import { MarkdownBody } from "../chat/MarkdownBody";
+import { MessageBubble, UrlPreviews } from "../chat/MessageBubble";
+import { MarqueeText } from "../common/MarqueeText";
 import type { ActionMode, MessageParams, RelayMessageAction } from "../../types";
-import { ErrorMsg } from "../common/ui";
+import { ErrorMsg, toast } from "../common/ui";
 import "./Muse4aiViews.css";
 
 export function Muse4aiSettingsView({ settings, onSaved, onOpenAccounts }: {
@@ -269,21 +274,35 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
 }
 
 const DIRECT_CHAT_MODES: ActionMode[] = ["chat"];
+const DIRECT_ATTACHMENT_LIMITS = {
+  count: 10,
+  megabytes: 20,
+  accept: ".png,.jpg,.jpeg,.webp,.mp4,.txt,.md,.csv,.json,.pdf",
+};
 
 const TERMINAL_TURN_STATUSES = new Set(["done", "succeeded", "failed", "cancelled"]);
 
 export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
-  const { lang } = useLang();
+  const { lang, t } = useLang();
   const vi = lang === "vi";
   const [turns, setTurns] = useState<Muse4aiTurn[]>([]);
   const [loadError, setLoadError] = useState("");
   const [loading, setLoading] = useState(true);
   const lastSend = useRef<{ fingerprint: string; id: string } | null>(null);
   const referenceIds = useRef(new WeakMap<File, Muse4aiFile>());
-  const transcript = useRef<HTMLOListElement>(null);
+  const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
+  const [sending, setSending] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isNearBottom, setIsNearBottom] = useState(true);
+  const transcript = useRef<HTMLDivElement>(null);
+  const nearBottom = useRef(true);
+  const dragDepth = useRef(0);
+  const refreshVersion = useRef(0);
 
   const refresh = useCallback(async () => {
+    const version = ++refreshVersion.current;
     const result = await readDirectTurns(account.id);
+    if (version !== refreshVersion.current) return;
     setLoadError(result.error ?? "");
     setLoading(false);
     if (!result.error) setTurns(result.turns);
@@ -297,100 +316,208 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
 
   async function send(action: RelayMessageAction, params: MessageParams, files: File[]) {
     if (action !== "chat") throw new Error(vi ? "Kênh trực tiếp chỉ gửi chat." : "Direct channels only send chat.");
-    const text = params.prompt?.trim() ?? "";
-    const attachments: Muse4aiFile[] = [];
-    for (const file of files) {
-      let reference = referenceIds.current.get(file);
-      if (!reference) {
-        const result = await uploadDirectFile(account.id, file);
-        if (!result.file) throw new Error(result.error ?? "invalid_reference");
-        reference = result.file;
-        referenceIds.current.set(file, reference);
+    setSending(true);
+    try {
+      const text = params.prompt?.trim() ?? "";
+      const attachments: Muse4aiFile[] = [];
+      for (const file of files) {
+        let reference = referenceIds.current.get(file);
+        if (!reference) {
+          const result = await uploadDirectFile(account.id, file);
+          if (!result.file) throw new Error(t("res.uploadErr", { name: file.name, err: result.error ?? "invalid_reference" }));
+          reference = result.file;
+          referenceIds.current.set(file, reference);
+        }
+        attachments.push(reference);
       }
-      attachments.push(reference);
+      const fingerprint = JSON.stringify([text, attachments.map((file) => file.id)]);
+      if (lastSend.current?.fingerprint !== fingerprint) {
+        lastSend.current = { fingerprint, id: newUuid() };
+      }
+      const result = await sendDirectTurn(account.id, text, lastSend.current.id, attachments);
+      if (result.error) throw new Error(result.error);
+      lastSend.current = null;
+      scrollToBottom();
+      await refresh();
+    } finally {
+      setSending(false);
     }
-    const fingerprint = JSON.stringify([text, attachments.map((file) => file.id)]);
-    if (lastSend.current?.fingerprint !== fingerprint) {
-      lastSend.current = { fingerprint, id: newUuid() };
-    }
-    const result = await sendDirectTurn(account.id, text, lastSend.current.id, attachments);
-    if (result.error) throw new Error(result.error);
-    lastSend.current = null;
-    await refresh();
   }
+
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = transcript.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    nearBottom.current = true;
+    setIsNearBottom(true);
+  }, []);
 
   const latestTurn = turns.at(-1);
   const latestUpdate = [latestTurn?.id, latestTurn?.status].join(":");
   useEffect(() => {
-    if (transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
-  }, [latestUpdate]);
+    if (nearBottom.current) scrollToBottom();
+  }, [latestUpdate, scrollToBottom]);
 
   const pending = turns.some((turn) => !TERMINAL_TURN_STATUSES.has(turn.status));
+  const disabled = loading || Boolean(loadError) || pending || sending;
+
+  function isFileDrag(event: DragEvent<HTMLElement>) {
+    return Array.from(event.dataTransfer.types).includes("Files");
+  }
+
+  function handleDrop(event: DragEvent<HTMLElement>) {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    dragDepth.current = 0;
+    setIsDragging(false);
+    if (disabled) return;
+    const { files, rejectedLarge, overflowCount } = mergeAttachmentFiles(
+      attachedFiles, Array.from(event.dataTransfer.files),
+      DIRECT_ATTACHMENT_LIMITS.count, DIRECT_ATTACHMENT_LIMITS.megabytes * 1024 * 1024,
+    );
+    setAttachedFiles(files);
+    if (rejectedLarge.length) {
+      const { name } = rejectedLarge[0];
+      const { megabytes } = DIRECT_ATTACHMENT_LIMITS;
+      toast(vi ? `Tệp "${name}" phải có dung lượng từ 1 byte đến ${megabytes} MB.`
+        : `"${name}" must be between 1 byte and ${megabytes} MB.`);
+    } else if (overflowCount) {
+      toast(t("composer.maxFilesErr", { max: DIRECT_ATTACHMENT_LIMITS.count }));
+    }
+  }
 
   return (
-    <section className="m4a-direct" aria-labelledby="m4a-direct-heading">
-      <header className="m4a-chat-header">
-        <AccountAvatar alias={account.alias} />
-        <div>
-          <h2 id="m4a-direct-heading">{account.alias}</h2>
-          <AccountStatus account={account} vi={vi} />
+    <section
+      className="room-pane fade"
+      aria-label={t("museRoom.aria", { name: account.alias })}
+      onDragEnter={(event) => {
+        if (!isFileDrag(event)) return;
+        event.preventDefault();
+        if (disabled) return;
+        dragDepth.current++;
+        setIsDragging(true);
+      }}
+      onDragOver={(event) => {
+        if (!isFileDrag(event)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = disabled ? "none" : "copy";
+      }}
+      onDragLeave={() => {
+        if (dragDepth.current > 0) dragDepth.current--;
+        if (dragDepth.current === 0) setIsDragging(false);
+      }}
+      onDrop={handleDrop}
+    >
+      {isDragging && !disabled && (
+        <div className="drop-overlay" aria-hidden="true">
+          <div className="drop-overlay-card">
+            <PaperclipIcon size={24} />
+            <strong>{t("res.dropTitle")}</strong>
+            <span>{t("res.dropSub")}</span>
+          </div>
+        </div>
+      )}
+      <header className="pane-head">
+        <div className="pane-title-group">
+          <div className="pane-title-row">
+            <h2 title={account.alias}><MarqueeText text={account.alias} /></h2>
+            <AccountStatus account={account} vi={vi} />
+          </div>
+          {loadError && <span className="sub" role="alert">{t("museRoom.loadErr", { err: loadError })}</span>}
+        </div>
+        <span className="grow" />
+        <div className="pane-actions">
+          <button type="button" className="btn-ghost btn-icon-only" onClick={() => void refresh()}
+            title={t("common.refresh")} aria-label={t("common.refresh")}>
+            <RefreshIcon size={14} />
+          </button>
         </div>
       </header>
-      <div className="m4a-chat-history">
-        <ErrorMsg text={loadError} />
-        {turns.length === 0 && !loadError && (
-          <div className="m4a-chat-empty" role="status">
-            <MessageIcon size={24} />
-            <p>{loading
-              ? (vi ? "Đang tải hội thoại…" : "Loading conversation…")
-              : (vi ? "Gửi tin nhắn để bắt đầu." : "Send a message to get started.")}</p>
-          </div>
-        )}
-        <ol ref={transcript} className="m4a-transcript" aria-label={vi ? "Hội thoại" : "Conversation"}>
-          {turns.map((turn) => {
-            const processing = !TERMINAL_TURN_STATUSES.has(turn.status);
-            return (
-              <li key={turn.id}>
-                <div className="m4a-owner">
-                  <div className="m4a-message"><p>{turn.prompt}</p></div>
-                  <time dateTime={turn.created_at}>{new Date(turn.created_at).toLocaleString(lang)}</time>
-                </div>
-                {(turn.text || turn.files?.length > 0 || turn.error || processing) && (
-                  <div className="m4a-chat-reply">
-                    <AccountAvatar alias={account.alias} />
-                    <div className="m4a-message">
-                      {turn.text && <p>{turn.text}</p>}
-                      {turn.files?.map((file) => (
+      <div className="thread-wrap">
+        <div className="thread" ref={transcript} aria-live="polite" onScroll={() => {
+          const el = transcript.current;
+          if (!el) return;
+          const near = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+          nearBottom.current = near;
+          setIsNearBottom(near);
+        }}>
+          <div className="thread-content">
+            {loading && (
+              <div className="thread-skeleton" aria-label={t("museRoom.loadingAria")}>
+                <div className="skel-bubble owner" />
+                <div className="skel-bubble muse" />
+                <div className="skel-bubble owner short" />
+                <div className="skel-bubble muse wide" />
+              </div>
+            )}
+            {!loading && !loadError && turns.length === 0 && (
+              <div className="thread-empty">{t("museRoom.empty", { name: account.alias })}</div>
+            )}
+            {turns.map((turn) => {
+              const processing = !TERMINAL_TURN_STATUSES.has(turn.status);
+              const failed = turn.status === "failed" || turn.status === "cancelled";
+              const files = turn.files ?? [];
+              return (
+                <div className="exchange" key={turn.id}>
+                  <MessageBubble side="owner" state={failed ? "failed" : processing ? "pending" : "done"}
+                    failed={failed} timeLabel={fmtTime(turn.created_at, lang)}
+                    timeTitle={fmtFullTime(turn.created_at, lang)} timeIso={turn.created_at}
+                    copyValue={turn.prompt}>
+                    <div className="body">{turn.prompt}</div>
+                  </MessageBubble>
+                  {(turn.text || files.length > 0 || turn.error || processing) && (
+                    <MessageBubble side="muse" who={account.alias}
+                      state={failed ? "failed" : processing ? "processing" : "done"}
+                      failed={failed} copyValue={turn.text || undefined}>
+                      {turn.text && <><MarkdownBody text={turn.text} /><UrlPreviews text={turn.text} /></>}
+                      {files.map((file) => (
                         <a className="m4a-file-link m4a-with-icon" key={file.id} href={directAssetUrl(account.id, file.id)}>
                           <DownloadIcon />{file.name}
                         </a>
                       ))}
-                      {turn.error && <ErrorMsg text={turn.error} />}
-                      {processing && <small role="status">
-                        {turn.status === "needs_review"
-                          ? (vi ? "Cần kiểm tra trong Muse4AI." : "Review in Muse4AI.")
-                          : (vi ? "Đang xử lý…" : "Processing…")}
-                      </small>}
-                    </div>
-                  </div>
-                )}
-              </li>
-            );
-          })}
-        </ol>
+                      {turn.error === "m4a_needs_review" ? (
+                        <div className="statusline" role="status">
+                          {vi ? "Cần kiểm tra trong Muse4AI." : "Review in Muse4AI."}
+                        </div>
+                      ) : (
+                        <>
+                          {turn.error && <div className="statusline err">{turn.error}</div>}
+                          {processing && (
+                            <div className="body typing-dots" role="status"
+                              aria-label={t("museRoom.typingAria", { name: account.alias })}>
+                              <span /><span /><span />
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </MessageBubble>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        {!isNearBottom && turns.length > 0 && (
+          <button type="button" className="scroll-bottom-btn" onClick={() => scrollToBottom(true)}
+            aria-label={t("museRoom.scrollBottomAria")}>
+            <ArrowDownIcon size={14} /><span>{t("museRoom.scrollBottom")}</span>
+          </button>
+        )}
       </div>
       <Composer
-        placeholder={vi ? `Nhắn tin cho ${account.alias}…` : `Message ${account.alias}…`}
+        placeholder={t("museRoom.composerPlaceholder", { name: account.alias })}
         onSend={send}
         allowedModes={DIRECT_CHAT_MODES}
         mediaModes={false}
         showChatMode
         hideThreadInput
         allowAttachments
+        files={attachedFiles}
+        onFilesChange={setAttachedFiles}
         maxPromptLength={32_000}
-        attachmentLimits={{ count: 10, megabytes: 20, accept: ".png,.jpg,.jpeg,.webp,.mp4,.txt,.md,.csv,.json,.pdf" }}
+        attachmentLimits={DIRECT_ATTACHMENT_LIMITS}
         waitForSend
-        disabled={loading || Boolean(loadError) || pending}
+        disabled={disabled}
       />
     </section>
   );

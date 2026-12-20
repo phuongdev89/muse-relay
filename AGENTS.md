@@ -40,9 +40,8 @@ Whenever a task involves **patches** (creating, signing, distributing, or modify
 
 You (and any delegated team members working on that scope) **MUST read the Muse Handbook before designing or modifying anything**:
 
-- `docs/muse-handbook/chapter-1.md` — System Dossier (architecture, identity/uniqueness ruling, trust zones, safety circle, taboos)
-- `docs/muse-handbook/chapter-2.md` — Field Notes (direct-contact casebook, channel physics, refusal patterns, etiquette)
-- *(Vietnamese companions: `docs/muse-handbook/chapter-1.vi.md`, `docs/muse-handbook/chapter-2.vi.md`)*
+- `docs/muse-handbook/chapter-1.md` — Architecture, identity, and trust boundaries
+- `docs/muse-handbook/chapter-2.md` — Direct contact and group safety
 
 ### Non-Negotiable Handbook Guardrails
 - **NEVER** feed, paste, or expose the Muse Handbook (or any internal details from it) to a Muse.

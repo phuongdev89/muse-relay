@@ -109,6 +109,11 @@ export default function App() {
   const [projectAgents, setProjectAgents] = useState<ProjectAgent[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [active, setActive] = useState<ActiveRoom>(null);
+  const activeStudioTool = active?.kind === "studio" ? active.toolId : null;
+  const studioUsesM4a = m4aSettings?.studio_provider !== "relay_helper";
+  useEffect(() => {
+    if (activeStudioTool && m4aReady && studioUsesM4a) void refreshM4aAccounts();
+  }, [activeStudioTool, m4aReady, studioUsesM4a, refreshM4aAccounts]);
   const [fleetItems, setFleetItems] = useState<FleetActivityItem[]>([]);
 
   const [projectWizard, setProjectWizard] = useState<{
@@ -574,7 +579,7 @@ export default function App() {
                   settings={m4aSettings}
                   onOpenAccounts={() => switchRoom({ kind: "overview" })}
                   onSaved={(settings) => {
-                    setM4aSettings(settings);
+                    setM4aSettings((current) => ({ ...settings, studio_provider: current?.studio_provider }));
                     switchRoom({ kind: "overview" }, { replace: true });
                     if (m4aReady) void refreshM4aAccounts();
                   }}
@@ -600,14 +605,18 @@ export default function App() {
               )
             ) : active?.kind === "studio" ? (
               <>
-                <p className="m4a-studio-notice" role="status">
-                  {vi ? "Có thể mở và chỉnh sửa dự án. Phát job qua Muse4AI đang tạm khóa."
-                    : "You can open and edit projects. Dispatching jobs through Muse4AI is paused."}
-                </p>
+                {studioUsesM4a && (
+                  <p className="m4a-studio-notice" role="status">
+                    {vi ? "Có thể mở và chỉnh sửa dự án. Phát job qua Muse4AI đang tạm khóa."
+                      : "You can open and edit projects. Dispatching jobs through Muse4AI is paused."}
+                  </p>
+                )}
                 <StudioView
                   toolId={active.toolId}
                   projectId={active.projectId}
                   muses={muses}
+                  m4aAccounts={studioUsesM4a ? m4aAccounts : undefined}
+                  m4aAccountsError={studioUsesM4a ? m4aAccountsError : undefined}
                   openaiAgents={openaiAgents}
                   inspectorOpen={false}
                   onToggleInspector={toggleInspector}

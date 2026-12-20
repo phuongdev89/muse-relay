@@ -44,7 +44,9 @@ import express, { type Express, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
-import { isSubmitFrozen } from "./env.js";
+import { isSubmitFrozen, legacyHelperEnabled } from "./env.js";
+import { listMuse4aiAccounts } from "./muse4ai/client.js";
+import { getMuse4aiConnection } from "./muse4ai/settingsStore.js";
 import { attachDeskAsset, getDeskAsset, listDeskAssets, registerDeskOutputAsset, resolveDeskAssetPath } from "./deskAssetStore.js";
 import { deskProductionLocksOwner, readDeskProduction, type DeskProduction } from "./deskProduction.js";
 import type { DeskOperatorRequestInfo } from "./deskAuth.js";
@@ -185,6 +187,7 @@ export interface ToolProjectSummary {
   orchestrator: StudioOrchestrator;
   desk_operator: DeskOperatorSummary | null;
   muse_recipients: string[];
+  m4a_account_ids?: string[] | null;
   topic: string;
   scene_count: number;
   thumbnail_path: string | null;
@@ -205,6 +208,7 @@ export interface ToolProjectRecord {
   orchestrator: StudioOrchestrator;
   desk_operator: DeskOperatorSummary | null;
   muse_recipients: string[];
+  m4a_account_ids?: string[] | null;
   state: Record<string, unknown>;
   state_revision: number;
   status: ToolProjectStatus;
@@ -347,6 +351,7 @@ interface ToolProjectDbRow {
   description: string;
   openai_agent_id: string;
   muse_recipients_json: string;
+  m4a_account_ids_json?: string | null;
   state_json: string;
   state_revision: number;
   status?: string;
@@ -711,6 +716,9 @@ function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
     ...(row.orchestrator === "desk" ? { desk_production: readDeskProduction(row.id) } : {}),
     desk_operator: rowToDeskOperator(row),
     muse_recipients: parseMuseRecipients(row.muse_recipients_json),
+    ...(!legacyHelperEnabled ? {
+      m4a_account_ids: row.m4a_account_ids_json == null ? null : parseMuseRecipients(row.m4a_account_ids_json),
+    } : {}),
     state,
     state_revision:
       typeof row.state_revision === "number" && Number.isFinite(row.state_revision)
@@ -737,6 +745,9 @@ function rowToProjectSummary(row: ToolProjectDbRow): ToolProjectSummary {
     orchestrator: row.orchestrator,
     desk_operator: rowToDeskOperator(row),
     muse_recipients: parseMuseRecipients(row.muse_recipients_json),
+    ...(!legacyHelperEnabled ? {
+      m4a_account_ids: row.m4a_account_ids_json == null ? null : parseMuseRecipients(row.m4a_account_ids_json),
+    } : {}),
     topic,
     scene_count,
     thumbnail_path: extractThumbnailPathFromState(state, row.owner_id),
@@ -754,7 +765,7 @@ function rowToProjectSummary(row: ToolProjectDbRow): ToolProjectSummary {
 
 const selectProjectsByOwnerStmt = db.prepare(`
   SELECT p.id, p.owner_id, p.tool_id, p.name, p.description, p.openai_agent_id,
-         p.muse_recipients_json, p.state_json, p.state_revision, p.status, p.rr_cursors_json, p.orchestrator,
+         p.muse_recipients_json, p.m4a_account_ids_json, p.state_json, p.state_revision, p.status, p.rr_cursors_json, p.orchestrator,
          p.desk_agent_name, p.desk_agent_model, p.desk_credential_id,
          dc.name AS desk_credential_name,
          p.created_at, p.updated_at
@@ -766,7 +777,7 @@ const selectProjectsByOwnerStmt = db.prepare(`
 
 const selectProjectsByOwnerToolStmt = db.prepare(`
   SELECT p.id, p.owner_id, p.tool_id, p.name, p.description, p.openai_agent_id,
-         p.muse_recipients_json, p.state_json, p.state_revision, p.status, p.rr_cursors_json, p.orchestrator,
+         p.muse_recipients_json, p.m4a_account_ids_json, p.state_json, p.state_revision, p.status, p.rr_cursors_json, p.orchestrator,
          p.desk_agent_name, p.desk_agent_model, p.desk_credential_id,
          dc.name AS desk_credential_name,
          p.created_at, p.updated_at
@@ -778,7 +789,7 @@ const selectProjectsByOwnerToolStmt = db.prepare(`
 
 const selectProjectByIdOwnerStmt = db.prepare(`
   SELECT p.id, p.owner_id, p.tool_id, p.name, p.description, p.openai_agent_id,
-         p.muse_recipients_json, p.state_json, p.state_revision, p.status, p.rr_cursors_json, p.orchestrator,
+         p.muse_recipients_json, p.m4a_account_ids_json, p.state_json, p.state_revision, p.status, p.rr_cursors_json, p.orchestrator,
          p.desk_agent_name, p.desk_agent_model, p.desk_credential_id,
          dc.name AS desk_credential_name,
          p.created_at, p.updated_at
@@ -800,14 +811,15 @@ const insertProjectStmt = db.prepare(`
     (id, owner_id, tool_id, name, description, openai_agent_id,
      muse_recipients_json, state_json, state_revision, status, rr_cursors_json, orchestrator,
      desk_agent_name, desk_agent_model, desk_credential_id,
-     created_at, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?, ?, ?, ?, ?)
+     created_at, updated_at, m4a_account_ids_json)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 
 const updateProjectStmt = db.prepare(`
   UPDATE relay_tool_projects
   SET name = ?, description = ?, openai_agent_id = ?, muse_recipients_json = ?,
-      state_json = ?, state_revision = ?, status = ?, orchestrator = ?, updated_at = ?
+      state_json = ?, state_revision = ?, status = ?, orchestrator = ?, updated_at = ?,
+      m4a_account_ids_json = ?
   WHERE id = ? AND owner_id = ?
 `);
 
@@ -2879,11 +2891,37 @@ export class StudioError extends Error {
 
 export type StudioOrchestrator = "desk" | "cinema_manager";
 
+async function validateStudioM4aRoster(ownerId: string, input: unknown): Promise<string | null> {
+  if (input !== null && (
+    !Array.isArray(input) || input.some((id) => typeof id !== "string" || !id.trim()) ||
+    new Set(input).size !== input.length
+  )) {
+    throw new StudioError(400, "invalid_m4a_account_ids");
+  }
+  if (input === null) return null;
+
+  const connection = getMuse4aiConnection(ownerId);
+  if (!connection) throw new StudioError(503, "muse4ai_unconfigured");
+
+  let accountIds: Set<string>;
+  try {
+    accountIds = new Set((await listMuse4aiAccounts(connection)).map((account) => account.id));
+  } catch {
+    throw new StudioError(502, "muse4ai_connection_failed");
+  }
+  if ((input as string[]).some((id) => !accountIds.has(id))) {
+    throw new StudioError(400, "m4a_studio_account_not_found");
+  }
+  return JSON.stringify(input);
+}
+
+
 export function createStudioProject(
   ownerId: string,
   body: unknown,
   orchestrator: StudioOrchestrator = "cinema_manager",
   deskOperator?: DeskOperatorRequestInfo,
+  m4aAccountIdsJson?: string | null,
 ): ToolProjectRecord {
   if (!isRecord(body)) {
     throw new StudioError(400, "invalid_body");
@@ -2911,14 +2949,16 @@ export function createStudioProject(
     }
   }
 
-  const agentCheck = (body.controller_recipient || orchestrator === "desk") && !nonEmptyString(body.openai_agent_id)
+  const agentCheck = (m4aAccountIdsJson !== undefined || body.controller_recipient || orchestrator === "desk") && !nonEmptyString(body.openai_agent_id)
     ? { ok: true as const, agentId: "" }
     : validateOpenAIAgentForOwner(body.openai_agent_id, ownerId);
   if (!agentCheck.ok) {
     throw new StudioError(agentCheck.status, agentCheck.error, agentCheck.message);
   }
 
-  const museCheck = orchestrator === "desk" && (body.muse_recipients === undefined || body.muse_recipients === null)
+  const museCheck = m4aAccountIdsJson !== undefined
+    ? { ok: true as const, recipients: [] }
+    : orchestrator === "desk" && (body.muse_recipients === undefined || body.muse_recipients === null)
     ? {
         ok: true as const,
         recipients: (db.prepare(`
@@ -2950,13 +2990,15 @@ export function createStudioProject(
   if (body.llm_managed !== undefined && typeof body.llm_managed !== "boolean") {
     throw new StudioError(400, "invalid_llm_managed");
   }
-  const controller = validateControllerForOwner(body.controller_recipient, ownerId, museCheck.recipients);
+  const controller = validateControllerForOwner(
+    m4aAccountIdsJson !== undefined ? null : body.controller_recipient, ownerId, museCheck.recipients,
+  );
   if (!controller.ok) {
     throw new StudioError(400, controller.error);
   }
   const secondaryController = validateSecondaryControllerForOwner({
     rawSecondaryOpenaiAgentId: body.secondary_openai_agent_id,
-    rawSecondaryControllerRecipient: body.secondary_controller_recipient,
+    rawSecondaryControllerRecipient: m4aAccountIdsJson !== undefined ? null : body.secondary_controller_recipient,
     primaryOpenaiAgentId: agentCheck.agentId,
     primaryControllerRecipient: controller.recipient,
     ownerId,
@@ -2998,7 +3040,9 @@ export function createStudioProject(
     if (!parsedQaMode) throw new StudioError(400, "invalid_qa_mode");
     productionSettings.deskQaMode = parsedQaMode;
   }
-  const llmManaged = orchestrator === "cinema_manager" && (body.llm_managed ?? Boolean(controller.recipient)) === true;
+  const llmManaged = orchestrator === "cinema_manager" &&
+    (m4aAccountIdsJson === undefined || Boolean(agentCheck.agentId)) &&
+    (body.llm_managed ?? Boolean(controller.recipient)) === true;
   const deskAgentName = deskOperator ? (deskOperator.agentName ?? deskOperator.credentialName) : null;
   const deskAgentModel = deskOperator ? deskOperator.model : null;
   const deskCredentialId = deskOperator ? deskOperator.credentialId : null;
@@ -3019,6 +3063,7 @@ export function createStudioProject(
       deskCredentialId,
       now,
       now,
+      m4aAccountIdsJson ?? null,
     );
     ensureCinemaManagerConversation(id, ownerId, llmManaged);
     configureCinemaManager(id, ownerId, llmManaged);
@@ -3044,7 +3089,10 @@ export function createStudioProject(
 async function handleCreateProject(req: Request, res: Response): Promise<void> {
   const { userId } = getOwnerAuth(req);
   try {
-    const project = createStudioProject(userId, req.body);
+    const m4aAccountIdsJson = legacyHelperEnabled || !isRecord(req.body)
+      ? undefined
+      : await validateStudioM4aRoster(userId, req.body.m4a_account_ids ?? null);
+    const project = createStudioProject(userId, req.body, "cinema_manager", undefined, m4aAccountIdsJson);
     await ensureStudioWorkspace(project.id, userId);
     res.status(201).json({ project });
   } catch (error) {
@@ -3670,6 +3718,7 @@ export const updateProjectTx = db.transaction(
     description?: string;
     openaiAgentId?: string;
     museRecipientsJson?: string;
+    m4aAccountIdsJson?: string | null;
     incomingState?: Record<string, unknown>;
     deletedCandidatePaths?: ReadonlySet<string>;
     productionSettings?: Record<string, unknown>;
@@ -3743,6 +3792,7 @@ export const updateProjectTx = db.transaction(
       nextStatus,
       opts.orchestrator ?? latest.orchestrator,
       opts.now,
+      opts.m4aAccountIdsJson === undefined ? latest.m4a_account_ids_json ?? null : opts.m4aAccountIdsJson,
       opts.projectId,
       opts.ownerId,
     );
@@ -3963,6 +4013,7 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
     req.body.description === undefined &&
     req.body.openai_agent_id === undefined &&
     req.body.muse_recipients === undefined &&
+    req.body.m4a_account_ids === undefined &&
     req.body.state === undefined &&
     req.body.controller_recipient === undefined &&
     req.body.secondary_openai_agent_id === undefined &&
@@ -4049,12 +4100,15 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
 
   let nextAgentId: string | undefined;
   if (req.body.openai_agent_id !== undefined) {
-    const selectedController = req.body.controller_recipient === undefined
-      ? cinemaManagerInfo(existing.id)?.controller_recipient
-      : req.body.controller_recipient;
+    const selectedController = !legacyHelperEnabled
+      ? null
+      : req.body.controller_recipient === undefined
+        ? cinemaManagerInfo(existing.id)?.controller_recipient
+        : req.body.controller_recipient;
     const allowEmptyAgent =
       nextOrchestrator === "desk" ||
       nextLlmManaged === false ||
+      (!legacyHelperEnabled && nextLlmManaged !== true) ||
       Boolean(selectedController);
     const agentCheck = allowEmptyAgent && !nonEmptyString(req.body.openai_agent_id)
       ? { ok: true as const, agentId: "" }
@@ -4068,8 +4122,19 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
     nextAgentId = agentCheck.agentId;
   }
 
+  let m4aAccountIdsJson: string | null | undefined;
+  if (!legacyHelperEnabled && req.body.m4a_account_ids !== undefined) {
+    try {
+      m4aAccountIdsJson = await validateStudioM4aRoster(auth.userId, req.body.m4a_account_ids);
+    } catch (error) {
+      if (!(error instanceof StudioError)) throw error;
+      res.status(error.status).json({ error: error.code });
+      return;
+    }
+  }
+
   let nextRecipientsJson: string | undefined;
-  if (req.body.muse_recipients !== undefined) {
+  if (legacyHelperEnabled && req.body.muse_recipients !== undefined) {
     const museCheck = await validateMuseRecipientsForOwner(
       req.body.muse_recipients,
       auth.userId,
@@ -4105,12 +4170,14 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
       }
     }
   }
+  const primaryControllerInput = legacyHelperEnabled ? req.body.controller_recipient : undefined;
+  const secondaryControllerInput = legacyHelperEnabled ? req.body.secondary_controller_recipient : undefined;
   const existingMgr = cinemaManagerInfo(existing.id);
   let controllerRecipient: string | null | undefined;
-  if (req.body.controller_recipient !== undefined || nextRecipientsJson !== undefined) {
+  if (primaryControllerInput !== undefined || nextRecipientsJson !== undefined) {
     const controller = await validateControllerForOwner(
-      req.body.controller_recipient !== undefined
-        ? req.body.controller_recipient
+      primaryControllerInput !== undefined
+        ? primaryControllerInput
         : existingMgr?.controller_recipient,
       auth.userId,
       parseMuseRecipients(nextRecipientsJson ?? existing.muse_recipients_json),
@@ -4119,7 +4186,7 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
       res.status(400).json({ error: controller.error });
       return;
     }
-    if (req.body.controller_recipient !== undefined) controllerRecipient = controller.recipient;
+    if (primaryControllerInput !== undefined) controllerRecipient = controller.recipient;
     if (controller.recipient) {
       nextRecipientsJson = JSON.stringify(
         parseMuseRecipients(nextRecipientsJson ?? existing.muse_recipients_json)
@@ -4130,11 +4197,11 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
 
   const hasSecondaryPatch =
     req.body.secondary_openai_agent_id !== undefined ||
-    req.body.secondary_controller_recipient !== undefined;
+    secondaryControllerInput !== undefined;
   const shouldValidateSecondary =
     hasSecondaryPatch ||
     req.body.openai_agent_id !== undefined ||
-    req.body.controller_recipient !== undefined ||
+    primaryControllerInput !== undefined ||
     nextRecipientsJson !== undefined;
 
   let secondaryOpenaiAgentId: string | null | undefined;
@@ -4143,12 +4210,12 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
     const rawSecOpenai =
       req.body.secondary_openai_agent_id !== undefined
         ? req.body.secondary_openai_agent_id
-        : nonEmptyString(req.body.secondary_controller_recipient)
+        : nonEmptyString(secondaryControllerInput)
           ? null
           : (existingMgr?.secondary_openai_agent_id ?? null);
     const rawSecMuse =
-      req.body.secondary_controller_recipient !== undefined
-        ? req.body.secondary_controller_recipient
+      secondaryControllerInput !== undefined
+        ? secondaryControllerInput
         : nonEmptyString(req.body.secondary_openai_agent_id)
           ? null
           : (existingMgr?.secondary_controller_recipient ?? null);
@@ -4205,6 +4272,7 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
     description: nextDescription,
     openaiAgentId: nextAgentId,
     museRecipientsJson: nextRecipientsJson,
+    m4aAccountIdsJson,
     incomingState,
     deletedCandidatePaths,
     productionSettings,

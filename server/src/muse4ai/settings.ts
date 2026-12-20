@@ -1,5 +1,6 @@
 import { json, type Express, type Request, type Response } from "express";
 import { getOwnerAuth, requireAdminAuth, requireOwnerAuth } from "../auth.js";
+import { legacyHelperEnabled } from "../env.js";
 import { getMuse4aiStatus, listMuse4aiAccounts, Muse4aiApiError } from "./client.js";
 import {
   describeMuse4aiSettings,
@@ -69,7 +70,10 @@ function sendConnectionError(res: Response, error: unknown): void {
 export function mountMuse4aiSettings(app: Express): void {
   app.get("/api/muse4ai/settings", requireOwnerAuth, (req, res) => {
     res.setHeader("Cache-Control", "no-store");
-    res.json(describeMuse4aiSettings(getOwnerAuth(req).userId));
+    res.json({
+      ...describeMuse4aiSettings(getOwnerAuth(req).userId),
+      studio_provider: legacyHelperEnabled ? "relay_helper" : "muse4ai",
+    });
   });
 
   const validateSettings = (save: boolean) => async (req: Request, res: Response) => {

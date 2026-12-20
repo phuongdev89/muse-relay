@@ -647,6 +647,7 @@ export interface ToolProject {
   description: string;
   openai_agent_id: string;
   muse_recipients: string[];
+  m4a_account_ids?: string[] | null;
   status?: ToolProjectStatus;
   state: CinemaFlowProjectState | Record<string, unknown> | null;
   topic?: string;

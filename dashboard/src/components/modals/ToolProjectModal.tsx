@@ -1,3 +1,4 @@
+import type { Muse4aiAccount } from "../../lib/muse4ai";
 import { useMemo, useState } from "react";
 import { createToolProject, updateToolProject } from "../../lib/api";
 import { museConnectionInfo } from "../../lib/format";
@@ -24,6 +25,7 @@ export function ToolProjectModal(props: {
   toolName: string;
   project: ToolProject | null;
   muses: Muse[];
+  m4aAccounts?: Muse4aiAccount[];
   openaiAgents: OpenAIAgent[];
   onClose: () => void;
   onSaved: (project: ToolProject, isNew: boolean) => void;
@@ -34,18 +36,20 @@ export function ToolProjectModal(props: {
     toolName,
     project,
     muses,
+    m4aAccounts,
     openaiAgents: allOpenaiAgents,
     onClose,
     onSaved,
     onOpenAgentsTab,
   } = props;
   const openaiAgents = useMemo(() => allOpenaiAgents.filter(isChatAgent), [allOpenaiAgents]);
-  const chatMuses = useMemo(() => muses.filter((muse) => muse.cap_chat), [muses]);
+  const chatMuses = useMemo(() => m4aAccounts ? [] : muses.filter((muse) => muse.cap_chat), [muses, m4aAccounts]);
   const { lang, t } = useLang();
   const isEdit = Boolean(project);
-  const initialController =
+  const initialController = m4aAccounts ? "" : (
     project?.manager?.controller_recipient ??
-    (openaiAgents.length === 0 ? chatMuses[0]?.recipient ?? "" : "");
+    (openaiAgents.length === 0 ? chatMuses[0]?.recipient ?? "" : "")
+  );
   const [productionMode, setProductionMode] = useState<"manual" | "desk" | "openai">(() =>
     isDeskOrchestrated(project)
       ? "desk"
@@ -104,7 +108,8 @@ export function ToolProjectModal(props: {
   const secondaryOpenaiAgentId =
     secondaryParsed.kind === "openai" ? secondaryParsed.id : null;
 
-  const [selectedMuses, setSelectedMuses] = useState<Set<string>>(() => {
+  const [selectedMuses, setSelectedMuses] = useState<Set<string> | null>(() => {
+    if (m4aAccounts) return project?.m4a_account_ids == null ? null : new Set(project.m4a_account_ids);
     const validByLower = new Map(
       muses.map((m) => [m.recipient.trim().toLowerCase(), m.recipient]),
     );
@@ -119,6 +124,7 @@ export function ToolProjectModal(props: {
     return new Set();
   });
 
+  const [rosterChanged, setRosterChanged] = useState(false);
   const stored = (project?.state ?? {}) as Record<string, unknown>;
   const imageAgents = useMemo(
     () => allOpenaiAgents.filter((agent) => isImageAgent(agent) && !agent.archived_at),
@@ -162,9 +168,10 @@ export function ToolProjectModal(props: {
     [muses, controllerRecipient, secondaryControllerRecipient],
   );
 
-  const productionCount = productionMuses.filter((muse) =>
-    selectedMuses.has(muse.recipient),
-  ).length;
+  const selectedRecipients = productionMuses.filter((muse) =>
+    selectedMuses === null || selectedMuses.has(muse.recipient),
+  );
+  const productionCount = selectedRecipients.length;
 
   const secondaryOpenaiOptions = useMemo(
     () =>
@@ -187,8 +194,9 @@ export function ToolProjectModal(props: {
   );
 
   function toggleMuse(recipient: string) {
+    setRosterChanged(true);
     setSelectedMuses((cur) => {
-      const next = new Set(cur);
+      const next = new Set(cur ?? productionMuses.map((muse) => muse.recipient));
       if (next.has(recipient)) next.delete(recipient);
       else next.add(recipient);
       return next;
@@ -196,16 +204,22 @@ export function ToolProjectModal(props: {
   }
 
   function checkAllMuses() {
+    setRosterChanged(true);
+    if (m4aAccounts) {
+      setSelectedMuses(null);
+      return;
+    }
     setSelectedMuses((cur) => {
-      const next = new Set(cur);
+      const next = new Set(cur ?? productionMuses.map((muse) => muse.recipient));
       for (const muse of productionMuses) next.add(muse.recipient);
       return next;
     });
   }
 
   function uncheckAllMuses() {
+    setRosterChanged(true);
     setSelectedMuses((cur) => {
-      const next = new Set(cur);
+      const next = new Set(cur ?? productionMuses.map((muse) => muse.recipient));
       for (const muse of productionMuses) next.delete(muse.recipient);
       return next;
     });
@@ -215,7 +229,7 @@ export function ToolProjectModal(props: {
     let imageCount = 0;
     let videoCount = 0;
     for (const m of productionMuses) {
-      if (!selectedMuses.has(m.recipient)) continue;
+      if (selectedMuses && !selectedMuses.has(m.recipient)) continue;
       if (m.cap_image) imageCount++;
       if (m.cap_video) videoCount++;
     }
@@ -234,20 +248,22 @@ export function ToolProjectModal(props: {
     }
     if (
       !isDesk &&
+      (!m4aAccounts || llmManaged) &&
       !controllerRecipient &&
       (!openaiAgentId || !openaiAgents.some((a) => a.id === openaiAgentId))
     ) {
       setError(t("studio.modalErrOpenai"));
       return;
     }
-    if (productionCount === 0) {
+    if (productionCount === 0 && !m4aAccounts) {
       setError(t("studio.modalErrMuses"));
       return;
     }
 
-    const recipients = productionMuses
-      .filter((muse) => selectedMuses.has(muse.recipient))
-      .map((muse) => muse.recipient);
+    const recipients = selectedRecipients.map((muse) => muse.recipient);
+    const roster = m4aAccounts
+      ? { m4a_account_ids: project && !rosterChanged ? undefined : selectedMuses === null ? null : recipients }
+      : { muse_recipients: recipients };
     setSaving(true);
     const res = project
       ? await updateToolProject(project.id, {
@@ -256,7 +272,7 @@ export function ToolProjectModal(props: {
           description: trimmedDesc,
           orchestrator: isDesk ? "desk" : "cinema_manager",
           openai_agent_id: isDesk ? undefined : controllerRecipient ? "" : openaiAgentId,
-          muse_recipients: recipients,
+          ...roster,
           llm_managed: isDesk ? false : llmManaged,
           ...(isDesk
             ? {}
@@ -272,7 +288,7 @@ export function ToolProjectModal(props: {
           name: trimmedName,
           description: trimmedDesc,
           openai_agent_id: controllerRecipient ? "" : openaiAgentId,
-          muse_recipients: recipients,
+          ...roster,
           llm_managed: llmManaged,
           controller_recipient: controllerRecipient || null,
           secondary_openai_agent_id: secondaryOpenaiAgentId || null,
@@ -541,12 +557,13 @@ export function ToolProjectModal(props: {
 
           <div className="cinema-muse-grid">
             {productionMuses.map((muse) => {
-              const conn = museConnectionInfo(muse, lang);
+              const account = m4aAccounts?.find(({ id }) => id === muse.recipient);
+              const conn = account ? null : museConnectionInfo(muse, lang);
               return (
                 <label key={muse.recipient} className="cinema-muse-card">
                   <input
                     type="checkbox"
-                    checked={selectedMuses.has(muse.recipient)}
+                    checked={selectedMuses === null || selectedMuses.has(muse.recipient)}
                     onChange={() => toggleMuse(muse.recipient)}
                     aria-label={muse.name}
                   />
@@ -555,8 +572,8 @@ export function ToolProjectModal(props: {
                   </span>
                   <span className="cinema-muse-info">
                     <strong title={muse.name}>{muse.name}</strong>
-                    <span className={`cinema-muse-status state-${conn.state}`}>
-                      {conn.shortLabel}
+                    <span className={`cinema-muse-status${conn ? ` state-${conn.state}` : ""}`}>
+                      {conn?.shortLabel ?? account?.employee?.name ?? account?.group}
                     </span>
                   </span>
                   <span className="cinema-muse-caps">
@@ -705,7 +722,7 @@ export function ToolProjectModal(props: {
           <button
             type="submit"
             className={`btn${saving ? " is-loading" : ""}`}
-            disabled={saving || (!isDesk && !controllerRecipient && !openaiAgentId) || muses.length === 0}
+            disabled={saving || (!isDesk && (!m4aAccounts || llmManaged) && !controllerRecipient && !openaiAgentId) || (!m4aAccounts && muses.length === 0)}
           >
             {saving
               ? t("common.saving")

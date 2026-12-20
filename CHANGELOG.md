@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - Thư viện KOC, Tool Studio và chat trực tiếp M4A
+
+- Thư viện KOC hiện tối đa hai ảnh trên thẻ. Ô Xem thêm mở thư viện đầy đủ có nút tải ảnh và hỗ trợ kéo thả. Sidebar chuyển hash và ngày giờ commit theo giờ Việt Nam xuống chân thanh điều hướng.
+- API Keys tải và quản lý được khóa Desk cũ khi relay-helper tắt. Tạo khóa Desk mới cần bật relay-helper.
+- Tool Studio lấy danh sách tài khoản M4A cho dự án mới và dự án hiện có. Migration SQLite thêm trường lưu lựa chọn M4A và dọn tham chiếu phân công cũ trong chế độ M4A. Sao lưu DB trước khi khởi động phiên bản mới.
+- Chat trực tiếp dùng lại bố cục hội thoại của relay-helper. Tệp đính kèm đi qua bộ nhớ tạm của Relay đến M4A.
+- Xóa tài liệu lịch sử và phần ghi chép hành vi. Muse Handbook giữ quy tắc kỹ thuật và bảo mật.
+
 ## [Unreleased] - Thanh điều khiển trang Agents
 
 - Dùng chung Thẻ/Bảng, tìm kiếm và làm mới cho danh sách agent. Bỏ trạng thái trống của danh sách cũ khi trang đang hiển thị tài khoản M4A.
