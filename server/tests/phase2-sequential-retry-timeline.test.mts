@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -244,44 +245,138 @@ test("3. Single-agent polling without dispatch never consumes consecutive_blocke
   const allHashes = getProjectAgentExclusionsMap(p2).get(agentA2.recipient)?.failedHashes;
   assert.ok(allHashes?.has("hash-0"), "First failed hash must not be evicted past 64");
   assert.ok(allHashes?.has("hash-69"), "Latest failed hash must be present");
+
+  // Case: Two agents A and B fail simultaneously -> pool >=2 has 0 eligible -> neither is dispatched immediately
+  const { ownerId: owner3, projectId: p3, muses: twoMuses3 } = seedProjectAndMuses(2);
+  const [a3, b3] = twoMuses3 as [typeof muses[0], typeof muses[0]];
+  recordProjectAgentFailure(p3, a3.recipient, hashX, 6000);
+  recordProjectAgentFailure(p3, b3.recipient, hashX, 6001);
+  assert.deepEqual(
+    reserveMuseRoundRobinTx(p3, owner3, "video", twoMuses3 as any, 1, undefined, undefined, undefined, hashY),
+    [],
+    "When both A and B just failed, neither can be dispatched immediately",
+  );
+  assert.equal(
+    selectNextFreeAgent({
+      capable: twoMuses3 as any,
+      kind: "video",
+      cursors: { video: 0 },
+      busyRecipients: new Set(),
+      ownerId: owner3,
+      projectId: p3,
+      contentHash: hashY,
+    }),
+    undefined,
+  );
+  assert.equal(getProjectAgentExclusionsMap(p3).get(a3.recipient)?.consecutiveBlocked, true);
+  assert.equal(getProjectAgentExclusionsMap(p3).get(b3.recipient)?.consecutiveBlocked, true);
+
+  // Case: A just failed (consecutive_blocked) and B is excluded for same content (hashX) -> A must NOT be dispatched
+  const { ownerId: owner4, projectId: p4, muses: twoMuses4 } = seedProjectAndMuses(2);
+  const [a4, b4] = twoMuses4 as [typeof muses[0], typeof muses[0]];
+  recordProjectAgentFailure(p4, b4.recipient, hashX, 7000);
+  // Clear B's consecutive_blocked (e.g. another turn passed), leaving B excluded ONLY for hashX
+  clearProjectAgentConsecutiveBlock(p4, b4.recipient, 7000);
+  // Now A fails on hashY -> A has consecutive_blocked=true
+  recordProjectAgentFailure(p4, a4.recipient, hashY, 7100);
+  assert.deepEqual(
+    reserveMuseRoundRobinTx(p4, owner4, "video", twoMuses4 as any, 1, undefined, undefined, undefined, hashX),
+    [],
+    "When B is excluded for hashX and A just failed, A must NOT take hashX immediately",
+  );
+  assert.equal(
+    selectNextFreeAgent({
+      capable: twoMuses4 as any,
+      kind: "video",
+      cursors: { video: 0 },
+      busyRecipients: new Set(),
+      ownerId: owner4,
+      projectId: p4,
+      contentHash: hashX,
+    }),
+    undefined,
+  );
+  assert.equal(getProjectAgentExclusionsMap(p4).get(a4.recipient)?.consecutiveBlocked, true);
 });
 
-test("5. Schema upgrade from main DB creates relay_project_agent_exclusions and preserves data across restart", () => {
-  const upgradeDbPath = path.join(tmpDir, "upgrade-from-main.db");
-  const legacyDb = new Database(upgradeDbPath);
-  initSchema(legacyDb);
-  // Simulate a DB created on `main` before Phase 2 (no relay_project_agent_exclusions table)
-  legacyDb.exec("DROP TABLE IF EXISTS relay_project_agent_exclusions");
-  legacyDb.close();
+test("5. Schema upgrade from real main (f6dea66) DB creates relay_project_agent_exclusions and preserves data across restart", () => {
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+  const worktreeDir = path.join(tmpDir, "main-f6dea66-wt");
+  const upgradeDbPath = path.join(tmpDir, "upgrade-from-f6dea66.db");
+  const tsxCli = path.join(repoRoot, "server/node_modules/tsx/dist/cli.mjs");
 
-  // Re-open and run initSchema (upgrade)
-  const upgradedDb = new Database(upgradeDbPath);
-  initSchema(upgradedDb);
-  const cols = upgradedDb.prepare("PRAGMA table_info(relay_project_agent_exclusions)").all() as Array<{ name: string }>;
-  assert.ok(cols.some((c) => c.name === "failed_content_hashes_json"));
-  assert.ok(cols.some((c) => c.name === "consecutive_blocked"));
-  assert.ok(cols.some((c) => c.name === "last_failed_at_ms"));
+  execFileSync("git", ["worktree", "add", "--detach", worktreeDir, "f6dea66"], { cwd: repoRoot, stdio: "pipe" });
+  try {
+    fs.symlinkSync(path.join(repoRoot, "server/node_modules"), path.join(worktreeDir, "server/node_modules"));
+    // Step 1: Boot real f6dea66 server DB & initSchema to create genuine pre-Phase2 snapshot
+    execFileSync(
+      process.execPath,
+      [
+        tsxCli,
+        "--input-type=module",
+        "-e",
+        `
+        process.env.RELAY_DB_PATH = ${JSON.stringify(upgradeDbPath)};
+        process.env.RELAY_OWNER_ID = "";
+        const { db } = await import("./server/src/db.js");
+        const { initSchema } = await import("./server/src/db/schema.js");
+        initSchema(db);
+        const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='relay_project_agent_exclusions'").all();
+        if (tables.length !== 0) throw new Error("Expected f6dea66 not to have relay_project_agent_exclusions");
+        db.close();
+        `,
+      ],
+      { cwd: worktreeDir, env: { ...process.env, RELAY_DB_PATH: upgradeDbPath, RELAY_OWNER_ID: "" }, stdio: "pipe" },
+    );
+  } finally {
+    execFileSync("git", ["worktree", "remove", "--force", worktreeDir], { cwd: repoRoot, stdio: "pipe" });
+  }
 
   const projId = randomUUID();
   const rec = randomUUID().toLowerCase();
-  const now = new Date().toISOString();
-  upgradedDb.prepare(
-    `INSERT INTO relay_project_agent_exclusions (project_id, recipient, failed_content_hashes_json, consecutive_blocked, last_failed_at_ms, updated_at)
-     VALUES (?, ?, ?, 1, 123456, ?)`,
-  ).run(projId, rec, JSON.stringify(["h1", "h2"]), now);
-  upgradedDb.close();
+  const hash = computeDispatchContentHash({ kind: "image", prompt: "Upgrade test", refPaths: [] });
 
-  // Simulate server restart: re-open DB and run initSchema again
-  const restartedDb = new Database(upgradeDbPath);
-  initSchema(restartedDb);
-  const row = restartedDb
-    .prepare("SELECT failed_content_hashes_json, consecutive_blocked, last_failed_at_ms FROM relay_project_agent_exclusions WHERE project_id = ? AND recipient = ?")
-    .get(projId, rec) as { failed_content_hashes_json: string; consecutive_blocked: number; last_failed_at_ms: number } | undefined;
-  assert.ok(row);
-  assert.deepEqual(JSON.parse(row.failed_content_hashes_json), ["h1", "h2"]);
-  assert.equal(row.consecutive_blocked, 1);
-  assert.equal(row.last_failed_at_ms, 123456);
-  restartedDb.close();
+  // Step 2: Upgrade DB with current HEAD code and record an exclusion
+  execFileSync(
+    process.execPath,
+    [
+      tsxCli,
+      "--input-type=module",
+      "-e",
+      `
+      const { db } = await import("./server/src/db.js");
+      const { initSchema } = await import("./server/src/db/schema.js");
+      const { recordProjectAgentFailure } = await import("./server/src/productionQuota.js");
+      initSchema(db);
+      recordProjectAgentFailure(${JSON.stringify(projId)}, ${JSON.stringify(rec)}, ${JSON.stringify(hash)}, 99999);
+      db.close();
+      `,
+    ],
+    { cwd: repoRoot, env: { ...process.env, RELAY_DB_PATH: upgradeDbPath, RELAY_OWNER_ID: "" }, stdio: "pipe" },
+  );
+
+  // Step 3: Simulate server restart in a fresh process and verify schema + exclusion persistence
+  const out = execFileSync(
+    process.execPath,
+    [
+      tsxCli,
+      "--input-type=module",
+      "-e",
+      `
+      const { db } = await import("./server/src/db.js");
+      const { initSchema } = await import("./server/src/db/schema.js");
+      const { getProjectAgentExclusionsMap } = await import("./server/src/productionQuota.js");
+      initSchema(db);
+      const state = getProjectAgentExclusionsMap(${JSON.stringify(projId)}).get(${JSON.stringify(rec)});
+      console.log(JSON.stringify({ hasHash: Boolean(state?.failedHashes.has(${JSON.stringify(hash)})), consecutiveBlocked: Boolean(state?.consecutiveBlocked) }));
+      db.close();
+      `,
+    ],
+    { cwd: repoRoot, env: { ...process.env, RELAY_DB_PATH: upgradeDbPath, RELAY_OWNER_ID: "" }, encoding: "utf8" },
+  ).trim();
+  const parsed = JSON.parse(out.split("\n").pop()!) as { hasHash: boolean; consecutiveBlocked: boolean };
+  assert.equal(parsed.hasHash, true);
+  assert.equal(parsed.consecutiveBlocked, true);
 });
 
 test("4. Timeline resize clamps width safely and empty segments preserve gap slots at start/middle/end/consecutive/all-gap", () => {

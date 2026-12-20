@@ -1422,8 +1422,11 @@ test("Desk 6x6 survives two consecutive timeout waves with 3-task cap, cooldown 
       assert.equal(staleRes.status, 409);
     };
 
-    // Wave 1 timeout -> wait through cooldown -> Wave 2 dispatches 30 to non-failed workers per scene
+    // Wave 1 timeout -> wait through cooldown -> Wave 2 dispatches 30 to non-failed workers per scene.
+    // Because Wave 1 intentionally times out all 10 agents simultaneously, clear consecutive_blocked so
+    // Wave 2 can exercise cooldown + per-scene failedHashes failover without violating the no-fallback rule.
     await claimAndExpireWave();
+    db.prepare("UPDATE relay_project_agent_exclusions SET consecutive_blocked = 0 WHERE project_id = ?").run(projectId);
     await delay(1300);
     assert.equal(await waitForPendingCount(30), 30);
 

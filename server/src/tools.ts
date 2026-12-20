@@ -1888,15 +1888,7 @@ export const reserveMuseRoundRobinTx = db.transaction(
 
     const { eligible: failureEligible, skippedConsecutive } =
       filterEligibleByProjectFailureExclusion(projectId, capable, contentHash);
-    // If every non-content-excluded agent in a multi-agent pool is consecutively blocked (e.g. wave timeout),
-    // unblock those skipped agents rather than deadlocking the project; single-agent pools stay blocked.
-    const effectiveFailureEligible =
-      failureEligible.length > 0
-        ? failureEligible
-        : capable.length >= 2 && skippedConsecutive.length > 0
-          ? capable.filter((m) => skippedConsecutive.includes(m.recipient.toLowerCase()))
-          : [];
-    const failureEligibleSet = new Set(effectiveFailureEligible.map((m) => m.recipient.toLowerCase()));
+    const failureEligibleSet = new Set(failureEligible.map((m) => m.recipient.toLowerCase()));
 
     const cursors = parseRrCursors(row.rr_cursors_json);
     let cursor = cursors[kind] % capable.length;
