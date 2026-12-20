@@ -262,6 +262,15 @@ export function mountDeskResources(router: Router): void {
     const sha256 = createHash("sha256").update(buffer).digest("hex");
 
     const rawTargetKey = req.get("X-Target-Key")?.trim() || undefined;
+    const rawExpectedRevision = req.get("X-Expected-Revision")?.trim();
+    let expectedRevision: number | undefined;
+    if (rawExpectedRevision !== undefined && rawExpectedRevision !== "") {
+      const parsedRev = Number(rawExpectedRevision);
+      if (!Number.isSafeInteger(parsedRev) || parsedRev < 0) {
+        throw new DeskError(400, "invalid_expected_revision");
+      }
+      expectedRevision = parsedRev;
+    }
     const assetName = decodeOptionalHeader(req, "X-Asset-Name", 120, "invalid_asset_name");
     const rawAssetNodeKind = req.get("X-Asset-Node-Kind")?.trim().toLowerCase() || undefined;
     const assetPrompt = decodeOptionalHeader(req, "X-Asset-Prompt", 6000, "invalid_prompt");
@@ -273,11 +282,14 @@ export function mountDeskResources(router: Router): void {
     const isCharacterTarget = Boolean(
       rawTargetKey && (rawTargetKey === "character" || /^character_[A-Za-z0-9_-]{1,64}$/.test(rawTargetKey)),
     );
+    const parsedTarget =
+      rawTargetKey && !isCharacterTarget && rawTargetKey !== "asset_new"
+        ? parseTargetSpecFromNodeKey(rawTargetKey)
+        : null;
     if (rawTargetKey) {
       if (kind !== "reference") throw new DeskError(400, "invalid_asset_kind");
       if (!isCharacterTarget && rawTargetKey !== "asset_new") {
-        const parsed = parseTargetSpecFromNodeKey(rawTargetKey);
-        if (!parsed || (parsed.targetType === "scene" && parsed.node === "video")) {
+        if (!parsedTarget || (parsedTarget.targetType === "scene" && parsedTarget.node === "video")) {
           throw new DeskError(400, "invalid_target_key");
         }
       }
@@ -291,16 +303,52 @@ export function mountDeskResources(router: Router): void {
 
     guardDeskProductionWrite(req);
     const fingerprintPayload = rawTargetKey
-      ? { sceneId, mime, kind, filename, sha256, targetKey: rawTargetKey, assetName, assetNodeKind: rawAssetNodeKind, assetPrompt }
+      ? {
+          sceneId,
+          mime,
+          kind,
+          filename,
+          sha256,
+          targetKey: rawTargetKey,
+          ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+          assetName,
+          assetNodeKind: rawAssetNodeKind,
+          assetPrompt,
+        }
       : { sceneId, mime, kind, filename, sha256 };
 
     const created = deskCreate(req, res, "asset.upload", fingerprintPayload, () => {
       if (sceneId && !sceneExists(ctx, sceneId)) throw new DeskError(404, "scene_not_found");
       if (rawTargetKey) {
-        const projRow = db.prepare("SELECT orchestrator FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
-          .get(ctx.projectId, ctx.ownerId) as { orchestrator?: string } | undefined;
+        const projRow = db.prepare("SELECT orchestrator, state_json, state_revision FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+          .get(ctx.projectId, ctx.ownerId) as { orchestrator?: string; state_json: string; state_revision: number } | undefined;
         if (!projRow) throw new DeskError(404, "project_not_found");
         if (projRow.orchestrator !== "desk") throw new DeskError(409, "cinema_manager_controls_production");
+        if (expectedRevision !== undefined && projRow.state_revision !== expectedRevision) {
+          throw new DeskError(409, "revision_conflict", "Project state_revision changed; retry with latest snapshot.", {
+            expected_revision: expectedRevision,
+            actual_revision: projRow.state_revision,
+          });
+        }
+        if (parsedTarget?.targetType === "scene" && sceneId) {
+          const stateObj = parseJson(projRow.state_json);
+          const scenes = Array.isArray(stateObj.scenes) ? stateObj.scenes : [];
+          const targetScene = jsonRecord(scenes[parsedTarget.scene]);
+          const targetPlan = jsonRecord(targetScene.plan);
+          const targetSceneId =
+            typeof targetPlan.id === "string"
+              ? targetPlan.id
+              : typeof targetScene.id === "string"
+                ? targetScene.id
+                : undefined;
+          if (!targetSceneId || targetSceneId !== sceneId) {
+            throw new DeskError(409, "scene_target_mismatch", "Target scene index does not match X-Scene-Id.", {
+              scene_id: sceneId,
+              target_scene_id: targetSceneId ?? null,
+              target_key: rawTargetKey,
+            });
+          }
+        }
       }
       const file = saveGatewayFile({ ownerId: ctx.ownerId, uploaderKind: "api", filename, mimeType: mime, buffer });
       try {
