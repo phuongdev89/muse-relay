@@ -958,3 +958,32 @@ export function getSampleCanvasJsonData(isIngredients: boolean) {
     },
   };
 }
+
+/** Returns true when sequential generation should skip a frame that already has selected media, valid candidates, or an active generation. */
+export function shouldSkipSequentialFrame(
+  frame:
+    | {
+        selected?: { file_path?: string } | null;
+        selectedImages?: ReadonlyArray<{ file_path?: string }>;
+        candidates?: ReadonlyArray<{ file_path?: string }>;
+        isGenerating?: boolean;
+      }
+    | undefined,
+  isIngredients: boolean,
+): boolean {
+  if (!frame) return false;
+  if (frame.isGenerating) return true;
+  const hasValidCandidate =
+    Array.isArray(frame.candidates) &&
+    frame.candidates.some((c) => typeof c?.file_path === "string" && c.file_path.trim().length > 0);
+  if (hasValidCandidate) return true;
+  if (isIngredients) {
+    if (
+      Array.isArray(frame.selectedImages) &&
+      frame.selectedImages.some((c) => typeof c?.file_path === "string" && c.file_path.trim().length > 0)
+    ) {
+      return true;
+    }
+  }
+  return Boolean(typeof frame.selected?.file_path === "string" && frame.selected.file_path.trim().length > 0);
+}

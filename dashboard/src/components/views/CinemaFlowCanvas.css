@@ -2583,7 +2583,41 @@ select.cf-llm-image-select {
 
 /* ---- Timeline Preview Node ---- */
 .cf-node-timeline {
+  position: relative;
   border-color: rgba(56, 189, 248, 0.38);
+}
+
+.cf-timeline-resize-handle {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  bottom: 0;
+  width: 10px;
+  cursor: ew-resize;
+  z-index: 4;
+  border-radius: 0 8px 8px 0;
+}
+
+.cf-timeline-resize-handle::after {
+  content: "";
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 28px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.45);
+  transition: background 0.15s ease;
+}
+
+.cf-timeline-resize-handle:hover::after {
+  background: #38bdf8;
+}
+
+.cf-timeline-stage-gap {
+  color: var(--color-ink-3);
+  font-style: italic;
 }
 
 .cf-node-timeline.ready {
@@ -2767,6 +2801,27 @@ select.cf-llm-image-select {
 
 .cf-timeline-seg.active {
   background: rgba(56, 189, 248, 0.2);
+}
+
+.cf-timeline-seg.gap {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(148, 163, 184, 0.06),
+    rgba(148, 163, 184, 0.06) 4px,
+    rgba(148, 163, 184, 0.14) 4px,
+    rgba(148, 163, 184, 0.14) 8px
+  );
+  border-right-style: dashed;
+}
+
+.cf-timeline-seg.gap.active {
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(245, 158, 11, 0.12),
+    rgba(245, 158, 11, 0.12) 4px,
+    rgba(245, 158, 11, 0.24) 4px,
+    rgba(245, 158, 11, 0.24) 8px
+  );
 }
 
 .cf-timeline-seg:last-child {

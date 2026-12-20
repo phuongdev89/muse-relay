@@ -7,8 +7,16 @@ import type {
 import { RELEASE_NODE_KEY } from "./releaseZip";
 
 export const TIMELINE_NODE_KEY = "timeline_preview";
+export const TIMELINE_MIN_WIDTH = 300;
+export const TIMELINE_MAX_WIDTH = 960;
 const DEFAULT_CLIP_DURATION_SEC = 5;
 const MIN_CLIP_DURATION_SEC = 0.1;
+
+/** Clamps a user-resized timeline node width into `[TIMELINE_MIN_WIDTH, TIMELINE_MAX_WIDTH]`. */
+export function clampTimelineWidth(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return Math.round(Math.min(TIMELINE_MAX_WIDTH, Math.max(TIMELINE_MIN_WIDTH, value)));
+}
 
 export function isTimelineNodeKey(key: string | null | undefined): boolean {
   return key === TIMELINE_NODE_KEY;
@@ -105,6 +113,7 @@ export interface TimelineSegment {
   shortLabel: string;
   nodeName: string;
   filePath: string;
+  isGap: boolean;
   durationSec: number;
   startSec: number;
   endSec: number;
@@ -167,8 +176,8 @@ export function getConnectedTimelineVideos(
 }
 
 /**
- * Build contiguous playable timeline segments from ready connected videos,
- * preferring measured `<video>` metadata durations over storyboard estimates.
+ * Build contiguous timeline segments for every connected scene in order,
+ * preserving gap slots (using storyboard/default duration) for scenes without ready video.
  */
 export function buildTimelineSegments(
   items: TimelineConnectedVideo[],
@@ -178,8 +187,8 @@ export function buildTimelineSegments(
   let cursor = 0;
 
   for (const item of items) {
-    if (!item.isReady) continue;
-    const measured = actualDurationsByPath[item.filePath];
+    const isGap = !item.isReady;
+    const measured = !isGap ? actualDurationsByPath[item.filePath] : undefined;
     const durationSec =
       typeof measured === "number" && Number.isFinite(measured) && measured > 0
         ? Math.max(MIN_CLIP_DURATION_SEC, measured)
@@ -191,7 +200,8 @@ export function buildTimelineSegments(
       orderNumber: item.orderNumber,
       shortLabel: item.shortLabel,
       nodeName: item.nodeName,
-      filePath: item.filePath,
+      filePath: isGap ? "" : item.filePath,
+      isGap,
       durationSec,
       startSec,
       endSec,

@@ -1,5 +1,9 @@
 import {
   checkProductionQuotas,
+  clearProjectAgentConsecutiveBlock,
+  computeDispatchContentHash,
+  consumeProjectConsecutiveExclusions,
+  filterEligibleByProjectFailureExclusion,
   getActiveProductionLoadMap,
   getAgentLatestSpeedMap,
   getAgentUsageMetricsMap,
@@ -8,6 +12,7 @@ import {
   isNonGmailEmail,
   isWorkerInCooldown,
   MAX_ACTIVE_TASKS_PER_AGENT,
+  recordProjectAgentFailure,
   recordWorkerInfraFailure,
   recordWorkerSuccess,
   reserveInFlightDispatchSlots,
@@ -1872,12 +1877,18 @@ export const reserveMuseRoundRobinTx = db.transaction(
     preferredRecipient?: string,
     initialUsedRecipients?: ReadonlySet<string>,
     preferUnusedInJob?: boolean,
+    contentHash?: string,
+    consumeConsecutive = true,
   ): MuseRow[] | null => {
     const row = selectProjectCursorsStmt.get(projectId, ownerId) as
       | { rr_cursors_json: string }
       | undefined;
     if (!row) return null;
     if (capable.length === 0 || count <= 0) return [];
+
+    const { eligible: failureEligible, skippedConsecutive } =
+      filterEligibleByProjectFailureExclusion(projectId, capable, contentHash);
+    const failureEligibleSet = new Set(failureEligible.map((m) => m.recipient.toLowerCase()));
 
     const cursors = parseRrCursors(row.rr_cursors_json);
     let cursor = cursors[kind] % capable.length;
@@ -1889,11 +1900,13 @@ export const reserveMuseRoundRobinTx = db.transaction(
     const loadMap = getActiveProductionLoadMap(ownerId, nowUnix);
     const preferredLower = preferredRecipient?.toLowerCase();
     const spreadPerJob = preferUnusedInJob ?? count > 1;
-    const indexedCapable = capable.map((muse, idx) => ({
-      muse,
-      idx,
-      rec: muse.recipient.toLowerCase(),
-    }));
+    const indexedCapable = capable
+      .map((muse, idx) => ({
+        muse,
+        idx,
+        rec: muse.recipient.toLowerCase(),
+      }))
+      .filter((entry) => failureEligibleSet.has(entry.rec));
     const assignedInRound = new Set<string>(
       initialUsedRecipients ? Array.from(initialUsedRecipients, (r) => r.toLowerCase()) : [],
     );
@@ -1918,7 +1931,6 @@ export const reserveMuseRoundRobinTx = db.transaction(
           })()
         : available;
 
-      const turnCursor = cursor;
       const ranked = sortByDispatchPolicy(
         candidatePool.map((entry) => {
           const usage = usageMap.get(entry.rec);
@@ -1948,6 +1960,9 @@ export const reserveMuseRoundRobinTx = db.transaction(
       cursor = (picked.idx + 1) % capable.length;
     }
     if (assigned.length === 0) return assigned;
+    if (consumeConsecutive && skippedConsecutive.length > 0) {
+      consumeProjectConsecutiveExclusions(projectId, skippedConsecutive);
+    }
     cursors[kind] = cursor;
 
     updateProjectCursorsStmt.run(
@@ -5378,6 +5393,8 @@ async function runSingleMuseGenerationJob(opts: {
         }
       }
     }
+    const dispatchedAtMs = Date.now();
+    const contentHash = computeDispatchContentHash({ kind, prompt, refPaths });
     const jobTimeoutMs = opts.timeoutMs ?? getProjectJobTimeoutMs(projectId, ownerId);
     const outcome = await pollMuseResult(dispatchedJobId, jobTimeoutMs, signal);
     if (outcome.kind === "timeout") {
@@ -5385,6 +5402,7 @@ async function runSingleMuseGenerationJob(opts: {
       const timeoutError = `job_timeout_${timeoutSeconds}s`;
       expireTimedOutRelayMessageTx.immediate(dispatchedJobId, ownerId, timeoutError);
       recordWorkerInfraFailure(ownerId, targetMuse.recipient, Date.now(), undefined, dispatchedJobId);
+      recordProjectAgentFailure(projectId, targetMuse.recipient, contentHash);
       safeLogManualProduction({
         projectId,
         ownerId,
@@ -5404,6 +5422,9 @@ async function runSingleMuseGenerationJob(opts: {
       };
     }
     if (outcome.kind === "failed") {
+      if (!signal?.aborted) {
+        recordProjectAgentFailure(projectId, targetMuse.recipient, contentHash);
+      }
       safeLogManualProduction({
         projectId,
         ownerId,
@@ -5435,6 +5456,11 @@ async function runSingleMuseGenerationJob(opts: {
       paths.push(kind === "video" && durationSeconds === 4
         ? await conformGatewayVideoDuration(filePath, ownerId, durationSeconds, signal)
         : filePath);
+    }
+    if (paths.length > 0) {
+      clearProjectAgentConsecutiveBlock(projectId, targetMuse.recipient, dispatchedAtMs);
+    } else if (!signal?.aborted) {
+      recordProjectAgentFailure(projectId, targetMuse.recipient, contentHash);
     }
     safeLogManualProduction({
       projectId,
@@ -5559,6 +5585,7 @@ export function validateProjectAgentSelection(
   options?: {
     preferredAgent?: unknown;
     excludeAgentIds?: unknown;
+    contentHash?: string;
   },
 ): {
   allCapable: MuseRow[];
@@ -5644,6 +5671,7 @@ export function validateDeskProjectAgentSelection(
   options?: {
     preferredAgent?: unknown;
     excludeAgentIds?: unknown;
+    contentHash?: string;
   },
 ) {
   const project = getStudioProjectRow(projectId, ownerId);
@@ -5712,6 +5740,8 @@ const reserveSingleDeskSlotTx = db.transaction(
     slotIndex: number;
     excludedRecipients?: ReadonlySet<string>;
     preferredRecipient?: string;
+    contentHash?: string;
+    consumeConsecutive?: boolean;
   }): ReserveSingleSlotResult => {
     const current = getStudioJobRow(opts.projectId, opts.ownerId, opts.jobId);
     if (!current || (current.status !== "queued" && current.status !== "running")) {
@@ -5757,17 +5787,35 @@ const reserveSingleDeskSlotTx = db.transaction(
       opts.preferredRecipient,
       usedInJob,
       isMultiCandidateJob,
+      opts.contentHash,
+      opts.consumeConsecutive ?? true,
     );
     if (!picked) return { status: "aborted" };
     const muse = picked[0];
     if (!muse) {
+      const failureCheck = filterEligibleByProjectFailureExclusion(
+        opts.projectId,
+        eligible,
+        opts.contentHash,
+      );
+      if (
+        (failureCheck.eligible.length === 0 && failureCheck.skippedConsecutive.length === 0) ||
+        (eligible.length <= 1 && failureCheck.eligible.length === 0)
+      ) {
+        return { status: "exhausted" };
+      }
       const earliestExpiry = getEarliestCooldownExpiryMs(
         opts.ownerId,
         eligible.map((m) => m.recipient),
       );
       return {
         status: "wait",
-        nextCooldownMs: earliestExpiry !== null ? Math.max(50, earliestExpiry - Date.now()) : null,
+        nextCooldownMs:
+          earliestExpiry !== null
+            ? Math.max(50, earliestExpiry - Date.now())
+            : failureCheck.skippedConsecutive.length > 0
+              ? 10
+              : null,
       };
     }
 
@@ -5799,6 +5847,7 @@ function assignGenerationMuses(
   options?: {
     preferredAgent?: unknown;
     excludeAgentIds?: unknown;
+    contentHash?: string;
   },
 ): {
   assigned: MuseRow[];
@@ -5834,6 +5883,9 @@ function assignGenerationMuses(
     eligibleCapable,
     count,
     preferredRecipient,
+    undefined,
+    undefined,
+    options?.contentHash,
   );
   if (!assignedMuses) {
     throw new StudioError(404, "project_not_found");
@@ -5858,12 +5910,13 @@ async function acquireGenerationMusesAsync(
   refreshQuota: boolean,
   allowWorkerReuse = false,
   signal?: AbortSignal,
+  contentHash?: string,
 ): Promise<{
   assigned: MuseRow[];
   inFlight: InFlightDispatchReservation;
 }> {
   const deadline = Date.now() + DESK_SLOT_WAIT_TIMEOUT_MS;
-  const initial = assignGenerationMuses(project, kind, count, refreshQuota, allowWorkerReuse);
+  const initial = assignGenerationMuses(project, kind, count, refreshQuota, allowWorkerReuse, { contentHash });
   const assigned: MuseRow[] = [...initial.assigned];
   const reservations: InFlightDispatchReservation[] = [initial.inFlight];
   const releaseAll = () => {
@@ -5903,6 +5956,7 @@ async function acquireGenerationMusesAsync(
         undefined,
         usedInBatch,
         count > 1,
+        contentHash,
       );
       if (!picked) {
         throw new StudioError(404, "project_not_found");
@@ -6119,7 +6173,8 @@ export async function handleProjectGenerate(
 
   let assignment: Awaited<ReturnType<typeof acquireGenerationMusesAsync>>;
   try {
-    assignment = await acquireGenerationMusesAsync(project, kind, count, true, false);
+    const manualContentHash = computeDispatchContentHash({ kind, prompt, refPaths: referencePaths });
+    assignment = await acquireGenerationMusesAsync(project, kind, count, true, false, undefined, manualContentHash);
   } catch (error) {
     if (!(error instanceof StudioError)) throw error;
     res.status(error.status).json({ error: error.code, message: error.message });
@@ -8395,6 +8450,12 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     });
     db.prepare("UPDATE relay_tool_generation_jobs SET desk_launch_json = ? WHERE id = ?")
       .run(JSON.stringify(spec), jobId);
+    const deskContentHash = computeDispatchContentHash({
+      kind,
+      prompt,
+      refPaths: [...explicitReferencePaths, ...scopedCharRefs],
+    });
+    let reservedAny = false;
     for (let index = 0; index < count; index++) {
       const slotResult = reserveSingleDeskSlotTx.immediate({
         jobId,
@@ -8404,8 +8465,24 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
         slotIndex: index,
         excludedRecipients: excludedSet,
         preferredRecipient,
+        contentHash: deskContentHash,
+        consumeConsecutive: index === count - 1,
       });
-      if (slotResult.status !== "reserved") break;
+      if (slotResult.status === "reserved") {
+        reservedAny = true;
+      } else {
+        if (reservedAny && index < count - 1) {
+          const { skippedConsecutive } = filterEligibleByProjectFailureExclusion(
+            projectId,
+            eligibleCapable,
+            deskContentHash,
+          );
+          if (skippedConsecutive.length > 0) {
+            consumeProjectConsecutiveExclusions(projectId, skippedConsecutive);
+          }
+        }
+        break;
+      }
     }
   }).immediate();
   return { jobId, launch: () => scheduleDeskStudioJob(jobId) };
@@ -8966,6 +9043,11 @@ function scheduleDeskStudioJob(jobId: string): void {
       }
       let lastError = "upstream_error";
 
+      const slotContentHash = computeDispatchContentHash({
+        kind,
+        prompt: spec.prompt,
+        refPaths: launchReferencePaths,
+      });
       const acquireSlot = async (): Promise<{ ok: true; muse: MuseRow } | { ok: false; error: string }> => {
         const waitDeadline = Date.now() + DESK_SLOT_WAIT_TIMEOUT_MS;
         while (!controller.signal.aborted && !deskStudioDraining) {
@@ -8977,6 +9059,7 @@ function scheduleDeskStudioJob(jobId: string): void {
             slotIndex: index,
             excludedRecipients: triedRecipients,
             preferredRecipient: spec.preferredAgentRecipient,
+            contentHash: slotContentHash,
           });
           if (res.status === "reserved") {
             relayEvents.emitToolProjectUpdated(projectId);
