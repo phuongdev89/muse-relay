@@ -18,7 +18,12 @@ export interface Muse4aiAccount {
   configured_modes?: Muse4aiModes;
   supported_modes?: Muse4aiModes;
   state?: string;
+  proxy_id?: string | null;
+  proxy_label?: string | null;
+  is_direct?: boolean;
   media_rotation?: boolean;
+  media_when_staffed?: boolean;
+  max_concurrent?: number;
   waiting_until: string | null;
   available?: boolean;
   employee?: { id: string; handle: string; name: string } | null;
@@ -37,6 +42,60 @@ export interface Muse4aiAccount {
     running_ui: number;
     max_concurrent: number;
   } | null;
+}
+
+export interface Muse4aiProxy {
+  id: string;
+  label: string;
+  scheme: "http" | "https" | "socks5" | "direct";
+  host: string;
+  port: number;
+  has_auth: boolean;
+  health: "untested" | "testing" | "healthy" | "failed";
+  exit_ip_masked: string | null;
+  country: string | null;
+  latency_ms: number | null;
+  last_tested_at: string | null;
+  last_error: string | null;
+  account_count: number;
+  is_direct: boolean;
+  created_at: string | null;
+}
+
+export interface CreateMuse4aiAccountInput {
+  alias: string;
+  mode: "browser" | "cookie";
+  cookies?: string;
+  proxy?: string;
+  media_when_staffed?: boolean;
+}
+
+export interface UpdateMuse4aiAccountInput {
+  alias?: string;
+  proxy?: string;
+  force?: boolean;
+  media_when_staffed?: boolean;
+  paused?: boolean;
+  max_concurrent?: number;
+}
+
+export interface CreateMuse4aiProxyInput {
+  scheme?: "http" | "https" | "socks5";
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+  label?: string;
+}
+
+export interface UpdateMuse4aiProxyInput {
+  scheme?: "http" | "https" | "socks5";
+  host?: string;
+  port?: number;
+  label?: string;
+  username?: string;
+  password?: string;
+  clear_auth?: boolean;
 }
 
 export interface Muse4aiFile {
@@ -86,6 +145,68 @@ export async function saveMuse4aiAccountModes(accountId: string, modes: Muse4aiM
     { method: "PUT", body: JSON.stringify(modes) },
   );
   return { account: (payload?.account as Muse4aiAccount | undefined) ?? null, error };
+}
+
+export async function createMuse4aiAccount(input: CreateMuse4aiAccountInput) {
+  const { payload, error } = await gatewayRequest("/api/muse4ai/accounts", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return { account: (payload?.account as Muse4aiAccount | undefined) ?? null, error };
+}
+
+export async function updateMuse4aiAccount(accountId: string, input: UpdateMuse4aiAccountInput) {
+  const { payload, error } = await gatewayRequest(`/api/muse4ai/accounts/${encodeURIComponent(accountId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+  return { account: (payload?.account as Muse4aiAccount | undefined) ?? null, error };
+}
+
+export async function deleteMuse4aiAccount(accountId: string, force = false) {
+  const query = force ? "?force=true" : "";
+  const { payload, error } = await gatewayRequest(`/api/muse4ai/accounts/${encodeURIComponent(accountId)}${query}`, {
+    method: "DELETE",
+  });
+  return { deleted: Boolean(payload?.deleted), id: String(payload?.id ?? accountId), error };
+}
+
+export async function listMuse4aiProxies() {
+  const { payload, error } = await gatewayRequest("/api/muse4ai/proxies");
+  return {
+    proxies: Array.isArray(payload?.proxies) ? payload.proxies as Muse4aiProxy[] : [],
+    error,
+  };
+}
+
+export async function createMuse4aiProxy(input: CreateMuse4aiProxyInput) {
+  const { payload, error } = await gatewayRequest("/api/muse4ai/proxies", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return { proxy: (payload?.proxy as Muse4aiProxy | undefined) ?? null, error };
+}
+
+export async function updateMuse4aiProxy(proxyId: string, input: UpdateMuse4aiProxyInput) {
+  const { payload, error } = await gatewayRequest(`/api/muse4ai/proxies/${encodeURIComponent(proxyId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+  return { proxy: (payload?.proxy as Muse4aiProxy | undefined) ?? null, error };
+}
+
+export async function deleteMuse4aiProxy(proxyId: string) {
+  const { payload, error } = await gatewayRequest(`/api/muse4ai/proxies/${encodeURIComponent(proxyId)}`, {
+    method: "DELETE",
+  });
+  return { deleted: Boolean(payload?.deleted), id: String(payload?.id ?? proxyId), error };
+}
+
+export async function testMuse4aiProxy(proxyId: string) {
+  const { payload, error } = await gatewayRequest(`/api/muse4ai/proxies/${encodeURIComponent(proxyId)}/test`, {
+    method: "POST",
+  });
+  return { proxy: (payload?.proxy as Muse4aiProxy | undefined) ?? null, error };
 }
 
 function directUrl(accountId: string) {
