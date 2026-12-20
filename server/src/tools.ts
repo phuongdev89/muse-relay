@@ -6804,27 +6804,14 @@ export const saveDeskStudioStoryboard = db.transaction(
           prevAssetIdx = previousAssets.findIndex(
             (a, pIdx) => !matchedPrevIndices.has(pIdx) && isRecord(a) && a.uid === rawUid,
           );
-        } else if (!rawUid) {
-          if (rawId && !/^asset_\d+$/i.test(rawId)) {
-            prevAssetIdx = previousAssets.findIndex(
-              (a, pIdx) =>
-                !matchedPrevIndices.has(pIdx) &&
-                isRecord(a) &&
-                a.id === rawId &&
-                (!nonEmptyString(a.uid) || !seenAssetUids.has(nonEmptyString(a.uid)!)),
-            );
-          } else {
-            const candidateAtSlot = !matchedPrevIndices.has(idx) ? previousAssets[idx] : undefined;
-            if (
-              isRecord(candidateAtSlot) &&
-              (nonEmptyString(candidateAtSlot.prompt) ?? "") === prompt &&
-              (nonEmptyString(candidateAtSlot.nameVi) ?? nonEmptyString(candidateAtSlot.name) ?? "") === nameVi &&
-              (nonEmptyString(candidateAtSlot.kind) ?? "other") === kind &&
-              (!nonEmptyString(candidateAtSlot.uid) || !seenAssetUids.has(nonEmptyString(candidateAtSlot.uid)!))
-            ) {
-              prevAssetIdx = idx;
-            }
-          }
+        } else if (!rawUid && rawId && !/^asset_\d+$/i.test(rawId)) {
+          prevAssetIdx = previousAssets.findIndex(
+            (a, pIdx) =>
+              !matchedPrevIndices.has(pIdx) &&
+              isRecord(a) &&
+              a.id === rawId &&
+              (!nonEmptyString(a.uid) || !seenAssetUids.has(nonEmptyString(a.uid)!)),
+          );
         }
         if (prevAssetIdx >= 0) matchedPrevIndices.add(prevAssetIdx);
         const prevAsset = prevAssetIdx >= 0 && isRecord(previousAssets[prevAssetIdx])
@@ -7968,9 +7955,13 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
     ? undefined
     : `Quality tier '${quality_tier}' requires at least ${required_min_workers} distinct worker(s), but only ${distinct_worker_count} distinct worker(s) ${row.status === "done" ? "produced valid output" : "are active or completed"}.`;
 
+  const resolvedAssetIndex =
+    row.node_type === "asset"
+      ? resolveAssetTargetIndex(state.assets, row.scene_index, deskLaunch)
+      : -1;
   const targetKey =
     row.node_type === "asset"
-      ? `asset_${row.scene_index}`
+      ? (resolvedAssetIndex >= 0 ? `asset_${resolvedAssetIndex}` : null)
       : `${row.scene_index}:${row.node_type === "start" ? "startFrame" : row.node_type === "end" ? "endFrame" : "video"}`;
 
   return {
@@ -7978,6 +7969,7 @@ function deskStudioJobDto(row: ToolGenerationJobDbRow, state: Record<string, unk
     project_id: row.project_id,
     scene_id: row.node_type === "asset" ? null : (row.scene_id ?? studioSceneIdAt(state, row.scene_index)),
     target_key: targetKey,
+    ...(row.node_type === "asset" && resolvedAssetIndex < 0 ? { target_missing: true } : {}),
     kind: row.kind,
     node_type: row.node_type,
     status: row.status === "done" ? "succeeded" : row.status,

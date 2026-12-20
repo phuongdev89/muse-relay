@@ -656,6 +656,8 @@ test("3. Desk asset jobs handle preceding deletion (shift), target deletion, and
   });
   const doneShift = await waitJobDone(projShift, jobShiftRes.body.job_id);
   assert.equal(doneShift.status, "succeeded");
+  assert.equal(doneShift.target_key, "asset_0", "GET job target_key must reflect shifted index 0");
+  assert.equal(doneShift.target_missing, undefined);
   const projAfterShift = await apiJson(`/api/tools/projects/${projShift}`, "GET", sessionToken);
   assert.equal(projAfterShift.body.project.state.assets.length, 1);
   assert.equal(projAfterShift.body.project.state.assets[0].nameVi, "Kiếm bạc");
@@ -689,7 +691,9 @@ test("3. Desk asset jobs handle preceding deletion (shift), target deletion, and
     status: "done",
     output: { file_paths: [imgDel] },
   });
-  await waitJobDone(projDel, jobDelRes.body.job_id);
+  const doneDel = await waitJobDone(projDel, jobDelRes.body.job_id);
+  assert.equal(doneDel.target_key, null, "GET job target_key must be null when target asset is deleted");
+  assert.equal(doneDel.target_missing, true);
   const projAfterDel = await apiJson(`/api/tools/projects/${projDel}`, "GET", sessionToken);
   assert.equal(projAfterDel.body.project.state.assets[0].nameVi, "Áo choàng");
   assert.equal(projAfterDel.body.project.state.assets[0].selected ?? null, null);
@@ -1033,4 +1037,69 @@ test("4. Real Canvas sanitize/PATCH and Desk PUT /storyboard preserve uid across
   );
   assert.equal(staleSel.status, 409);
   assert.equal(staleSel.body.error, "frame_candidate_stale");
+
+  // 4D. Job completes with candidate (unselected), then asset is replaced via PUT /storyboard with identical metadata but NO uid -> old candidate must be rejected
+  const jobMetaRes = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_0", kind: "image", count: 1, review_candidates: true },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(jobMetaRes.status, 202);
+  const claimMeta = await claimNextMessage(worker.token);
+  assert.ok(claimMeta);
+  const imgMeta = await seedTestImage(ownerId, worker.recipient, "torch-cand", claimMeta.message.id, claimMeta.message.claim_id);
+  await submitResult(claimMeta.muse, {
+    message_id: claimMeta.message.id,
+    claim_id: claimMeta.message.claim_id,
+    status: "done",
+    output: { file_paths: [imgMeta] },
+  });
+  let doneMetaJob: Record<string, any> | null = null;
+  for (let i = 0; i < 60; i++) {
+    const polled = await apiJson(`/api/desk/v1/projects/${projectId}/jobs/${jobMetaRes.body.job_id}`, "GET", deskToken);
+    if (polled.body.job?.status === "succeeded") {
+      doneMetaJob = polled.body.job;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.ok(doneMetaJob);
+  assert.equal(doneMetaJob.target_key, "asset_0");
+
+  const beforeMetaReplace = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  const torchUid = beforeMetaReplace.body.project.state.assets[0].uid as string;
+  const metaReplace = await apiJson(
+    `/api/desk/v1/projects/${projectId}/storyboard`,
+    "PUT",
+    deskToken,
+    {
+      expected_revision: beforeMetaReplace.body.project.state_revision,
+      topic: "Canvas save test",
+      scenes: [
+        { id: "s1", nameVi: "Cảnh 1", role: "hook", durationSeconds: 5, startPrompt: "Start", videoPrompt: "Video" },
+      ],
+      assets: [
+        { id: "asset_0", nameVi: "Ngọn đuốc", kind: "prop", prompt: "Burning torch" },
+      ],
+    },
+  );
+  assert.equal(metaReplace.status, 200, JSON.stringify(metaReplace.body));
+  assert.notEqual(metaReplace.body.project.state.assets[0].uid, torchUid, "PUT without uid must not inherit old uid by metadata");
+  assert.deepEqual(metaReplace.body.project.state.assets[0].candidates, [], "PUT without uid must not inherit old candidates by metadata");
+  assert.equal(metaReplace.body.project.state.assets[0].selected ?? null, null);
+
+  const jobAfterMetaReplace = await apiJson(`/api/desk/v1/projects/${projectId}/jobs/${jobMetaRes.body.job_id}`, "GET", deskToken);
+  assert.equal(jobAfterMetaReplace.body.job.target_key, null);
+  assert.equal(jobAfterMetaReplace.body.job.target_missing, true);
+
+  const rejectOldCand = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs/${jobMetaRes.body.job_id}/selection`,
+    "PUT",
+    deskToken,
+    { asset_id: doneMetaJob.result_asset_ids[0] },
+  );
+  assert.equal(rejectOldCand.status, 409);
+  assert.equal(rejectOldCand.body.error, "frame_candidate_stale");
 });
