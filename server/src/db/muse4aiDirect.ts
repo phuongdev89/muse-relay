@@ -15,6 +15,7 @@ export function migrateMuse4aiDirect(db: Database.Database): void {
       agent_id TEXT NOT NULL,
       request_id TEXT NOT NULL,
       prompt TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'chat' CHECK (kind IN ('chat', 'image', 'video')),
       attachments TEXT NOT NULL,
       account TEXT NOT NULL,
       state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'done', 'failed')),
@@ -38,4 +39,9 @@ export function migrateMuse4aiDirect(db: Database.Database): void {
       PRIMARY KEY (id, owner_id, agent_id, connection_id)
     );
   `);
+  const columns = db.prepare("PRAGMA table_info(relay_m4a_direct_turns)").all() as Array<{ name: string }>;
+  if (!columns.some((column) => column.name === "kind")) {
+    db.exec(`ALTER TABLE relay_m4a_direct_turns ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'
+      CHECK (kind IN ('chat', 'image', 'video'))`);
+  }
 }

@@ -39,6 +39,7 @@ import { mountDeskResources, mountStudioResources } from "./deskResources.js";
 import { handleOpenAIChat, handleOpenAITest } from "./openai.js";
 import { mountOwnerApi } from "./ownerApi.js";
 import { startMuse4aiPrivateChat, stopMuse4aiPrivateChat } from "./muse4ai/privateChat.js";
+import { mountNativeM4aRoomMessages } from "./muse4ai/nativeRooms.js";
 import { startMuse4aiRoomWorker } from "./muse4ai/rooms.js";
 import { mountMuse4aiSettings } from "./muse4ai/settings.js";
 import { mountMuse4aiDirect, startMuse4aiDirectWorker } from "./muse4ai/direct.js";
@@ -156,6 +157,7 @@ mountCalendarRoutes(app);
 mountOwnerApi(app);
 mountMuse4aiSettings(app);
 mountMuse4aiDirect(app, jsonParser);
+mountNativeM4aRoomMessages(app, jsonParser);
 mountImageJobs(app);
 if (legacyHelperEnabled) mountProductionVerbose(app);
 mountFiles(app);
@@ -223,7 +225,7 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 await bootstrapOwnerUser();
 startMaintenance();
-const stopMuse4aiRooms = legacyHelperEnabled ? startMuse4aiRoomWorker() : () => {};
+const stopMuse4aiRooms = startMuse4aiRoomWorker();
 const stopMuse4aiDirect = startMuse4aiDirectWorker();
 startImageJobs();
 if (legacyHelperEnabled) {

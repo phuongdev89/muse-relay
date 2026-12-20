@@ -1,3 +1,4 @@
+import { migrateMuse4aiProjectAgents } from "./muse4aiProjectAgents.js";
 import { migrateDeskProduction } from "./deskProduction.js";
 import { backfillDeskVideoRetries } from "./deskVideoRetry.js";
 import { initMuse4aiPrivateSchema } from "./muse4aiPrivate.js";
@@ -848,6 +849,7 @@ export function initSchema(db: Database.Database): void {
   migrateMuse4aiSettings(db);
   migrateMuse4aiDirect(db);
   migrateMuse4aiStudioRoster(db);
+  migrateMuse4aiProjectAgents(db);
   backfillConversationFiles(db);
   backfillMixedConversationModes(db);
   backfillDeskVideoRetries(db);

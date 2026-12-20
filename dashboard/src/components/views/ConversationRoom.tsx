@@ -1,3 +1,4 @@
+import type { Muse4aiAccount } from "../../lib/muse4ai";
 import { fmtRelativeAge } from "../../lib/format";
 import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useHideMuseEmail } from "../../lib/useMuseEmailPreference";
@@ -20,6 +21,8 @@ import {
   claimPendingOpenAIMessage,
   insertOpenAIMessage,
   sendGroupMessage,
+  sendM4aGroupMessage,
+  setConversationM4aMembers,
   sendMessage,
   sendUsageRequest,
   sendVersionRequest,
@@ -86,6 +89,7 @@ import type {
   OpenAIMessage,
   ProgressEntry,
   Project,
+  ProjectAgent,
   RelayMessageAction,
   ReplyToMeta,
   ThreadItem,
@@ -205,6 +209,8 @@ export function ConversationRoom(props: {
   project: Project;
   conversation: Conversation;
   muses: Muse[];
+  m4aAccounts?: Muse4aiAccount[];
+  projectAgents?: ProjectAgent[];
   openaiAgents: OpenAIAgent[];
   inspectorOpen: boolean;
   onToggleInspector: () => void;
@@ -217,6 +223,8 @@ export function ConversationRoom(props: {
   legacyTransportReadOnly?: boolean;
 }) {
   const { project, conversation: initialConversation, muses, openaiAgents, onPathsChange, embedded = false } = props;
+  const [nativeConversation, setNativeConversation] = useState<Conversation | null>(null);
+  const [m4aMembersOpen, setM4aMembersOpen] = useState(false);
   const [imageMembership, setImageMembership] = useState<{id: string; participants: Conversation["participants"]; revision: number} | null>(null);
   const [renamedTitle, setRenamedTitle] = useState<{
     id: string;
@@ -224,20 +232,24 @@ export function ConversationRoom(props: {
     title: string;
   } | null>(null);
   const conversation = useMemo(() => {
+    const base = nativeConversation?.id === initialConversation.id
+      ? { ...initialConversation, ...nativeConversation }
+      : initialConversation;
     const withMembers =
-      imageMembership?.id === initialConversation.id &&
-      imageMembership.revision >= (initialConversation.image_membership_revision ?? 0)
+      imageMembership?.id === base.id &&
+      imageMembership.revision > (base.image_membership_revision ?? 0)
         ? {
-            ...initialConversation,
-            participants: imageMembership.participants,
+            ...base,
+            participants: [...base.participants.filter(({ kind }) => kind === "muse"),
+              ...imageMembership.participants.filter(({ kind }) => kind === "openai")],
             image_membership_revision: imageMembership.revision,
           }
-        : initialConversation;
+        : base;
     return renamedTitle?.id === withMembers.id &&
       renamedTitle.baseTitle === withMembers.title
       ? { ...withMembers, title: renamedTitle.title }
       : withMembers;
-  }, [initialConversation, imageMembership, renamedTitle]);
+  }, [initialConversation, nativeConversation, imageMembership, renamedTitle]);
   const rename = useConversationRename(
     conversation.id,
     conversation.title,
@@ -335,15 +347,45 @@ export function ConversationRoom(props: {
     [conversation.participants, openaiAgents],
   );
 
+  const nativeRoom = conversation.m4a_group === true;
+  const projectM4aAccounts = useMemo(() => {
+    if (!props.m4aAccounts) return undefined;
+    if (!props.projectAgents) return props.m4aAccounts;
+    const assigned = new Set(props.projectAgents.filter(({ agent_kind }) => agent_kind === "m4a").map(({ agent_ref }) => agent_ref));
+    return props.m4aAccounts.filter(({ id }) => assigned.has(id));
+  }, [props.m4aAccounts, props.projectAgents]);
+  const m4aByRef = useMemo(() => new Map(projectM4aAccounts?.map((account) => [account.id, account])), [projectM4aAccounts]);
   const museByRef = useMemo(() => new Map(muses.map((m) => [m.recipient, m])), [muses]);
   const oaiByRef = useMemo(() => new Map(openaiAgents.map((a) => [a.id, a])), [openaiAgents]);
 
   const imageAgents = useMemo(() => openaiAgents.filter(a => isImageAgent(a) && !a.archived_at && conversation.participants.some(p => p.kind === "openai" && p.ref === a.id)), [conversation.participants, openaiAgents]);
-  const deskGroup = Boolean(conversation.group_id && conversation.desk_production_group);
-  const transportReadOnly = Boolean(props.legacyTransportReadOnly && (deskGroup || museParticipants.length > 0));
+  const deskGroup = !nativeRoom && Boolean(conversation.group_id && conversation.desk_production_group);
+  const transportReadOnly = Boolean(!nativeRoom && props.legacyTransportReadOnly && (deskGroup || museParticipants.length > 0));
   const hasChatParticipants = !transportReadOnly && (deskGroup || museParticipants.length + openaiParticipants.length > 0);
   useEffect(() => { setImageMode(!hasChatParticipants); setImageSeed(null); setImageMembersOpen(false); }, [conversation.id, deskGroup]);
   const showImageComposer = imageAgents.length > 0 && (imageMode || !hasChatParticipants);
+  const m4aMembershipAllowed = !conversation.is_production && !conversation.desk_production_group;
+  const autoM4aAttempt = useRef("");
+  useEffect(() => {
+    if (!m4aMembershipAllowed || !transportReadOnly || nativeRoom || museParticipants.length === 0 || !projectM4aAccounts?.length) return;
+    const matches = museParticipants.map(({ ref, name }) => {
+      const exact = projectM4aAccounts.find(({ id }) => id === ref);
+      if (exact) return exact.id;
+      const matchingAliases = projectM4aAccounts.filter(({ alias }) => alias.toLowerCase() === name.toLowerCase());
+      return matchingAliases.length === 1 ? matchingAliases[0]?.id : undefined;
+    });
+    if (matches.some((id) => id === undefined) || new Set(matches).size !== matches.length) return;
+    const key = JSON.stringify([conversation.id, matches]);
+    if (autoM4aAttempt.current === key) return;
+    autoM4aAttempt.current = key;
+    const id = conversation.id;
+    void setConversationM4aMembers(id, { auto: true }).then(({ data }) => {
+      if (data && convIdRef.current === id) {
+        setNativeConversation(data);
+        props.onConversationUpdated?.();
+      }
+    });
+  }, [conversation.id, m4aMembershipAllowed, nativeRoom, transportReadOnly, museParticipants, projectM4aAccounts, props.onConversationUpdated]);
   useEffect(() => { if (imageAgents.length === 0) setImageMode(false); }, [imageAgents.length]);
   const mergeImageJobs = useCallback((jobs: ImageJob[]) => setImageJobs(previous => {
     const map = new Map(previous.map(job => [job.id, job]));
@@ -1948,7 +1990,7 @@ export function ConversationRoom(props: {
     pendingMessageId?: string,
   ) {
     const groupId = conversation.group_id;
-    if (!groupId) return;
+    if (!groupId || nativeRoom) return;
     if (pendingMessageId && fanoutSentIdsRef.current.has(pendingMessageId)) return;
     const liveMuses = museParticipants.filter((p) => museByRef.has(p.ref));
     const spans = parseMentionSpans(reply, liveMuses.map((p) => p.name));
@@ -1992,7 +2034,7 @@ export function ConversationRoom(props: {
     pendingMessageId?: string;
   }) {
     const groupId = conversation.group_id;
-    if (!groupId) return;
+    if (!groupId || nativeRoom) return;
     if (params.pendingMessageId && fanoutSentIdsRef.current.has(params.pendingMessageId)) return;
     if (params.pendingMessageId) {
       fanoutSentIdsRef.current.add(params.pendingMessageId);
@@ -2156,7 +2198,9 @@ export function ConversationRoom(props: {
   }
 
   const singleMuseAlive = Boolean(singleMuseRef && museByRef.has(singleMuseRef));
-  const activeGroupMuseCount = museParticipants.filter((p) => museByRef.has(p.ref)).length;
+  const activeGroupMuseCount = nativeRoom
+    ? museParticipants.length
+    : museParticipants.filter((p) => museByRef.has(p.ref)).length;
   const anyMixedAlive =
     activeGroupMuseCount > 0 || openaiParticipants.some((p) => oaiByRef.has(p.ref));
   const canAttach = deskGroup || (
@@ -2261,7 +2305,7 @@ export function ConversationRoom(props: {
     const activeReplyTo = params.reply_to;
     const mentionRoster = museParticipants.map((p) => p.name);
     const spans = parseMentionSpans(rawPrompt, mentionRoster);
-    const activeMuses = museParticipants.filter((p) => museByRef.has(p.ref));
+    const activeMuses = nativeRoom ? museParticipants : museParticipants.filter((p) => museByRef.has(p.ref));
     const hasAll = spans.some((s) => s.all);
     const taggedMuses = hasAll
       ? activeMuses
@@ -2276,6 +2320,29 @@ export function ConversationRoom(props: {
       hasMuseTag,
       openaiParticipantCount: openaiParticipants.length,
     });
+
+    if (nativeRoom && conversation.group_id && (openaiParticipants.length === 0 || hasMuseTag)) {
+      const paths = await uploadAttachedFiles(tempId, convId, "owner", files);
+      if (!paths) return;
+      const { error } = await sendM4aGroupMessage({
+        groupId: conversation.group_id,
+        prompt: rawPrompt,
+        paths,
+        replyTo: activeReplyTo,
+        requestId: tempId,
+      });
+      if (convIdRef.current !== convId) return;
+      if (error) {
+        markOptimisticFailed(tempId, convId, error);
+        return;
+      }
+      setOptimisticSends((cur) => cur.map((item) =>
+        item.tempId === tempId ? { ...item, status: "pending", uploadingCount: undefined } : item,
+      ));
+      await load();
+      props.onMessageSent?.();
+      return;
+    }
 
     // 1. Pure single Muse mode (supports Chat, Image, Video + thread_id = conversation.id)
     if (route === "muse_single") {
@@ -2520,13 +2587,15 @@ export function ConversationRoom(props: {
       if (activeGroupMuseCount === 0) {
         toast(t("convRoom.skipDeletedGroup"));
       } else {
-        const { error: gErr } = await sendGroupMessage({
-          groupId: conversation.group_id,
-          prompt: rawPrompt,
-          ownerName: ownerDisplayName,
-          referenceFilePaths: ownerPaths.length > 0 ? ownerPaths : undefined,
-          replyTo: activeReplyTo,
-        });
+        const { error: gErr } = nativeRoom
+          ? await sendM4aGroupMessage({
+              groupId: conversation.group_id, prompt: rawPrompt, paths: ownerPaths,
+              replyTo: activeReplyTo, recordOnly: true, requestId: tempId,
+            })
+          : await sendGroupMessage({
+              groupId: conversation.group_id, prompt: rawPrompt, ownerName: ownerDisplayName,
+              referenceFilePaths: ownerPaths.length > 0 ? ownerPaths : undefined, replyTo: activeReplyTo,
+            });
         if (gErr) toast(t("convRoom.sendGroupErr", { err: gErr }));
       }
       props.onMessageSent?.();
@@ -2907,8 +2976,12 @@ export function ConversationRoom(props: {
           {conversation.participants.map((p, idx) => {
             const liveMuse = p.kind === "muse" ? museByRef.get(p.ref) : undefined;
             const liveOai = p.kind === "openai" ? oaiByRef.get(p.ref) : undefined;
-            const liveName = liveMuse?.name ?? liveOai?.name ?? p.name;
-            const deleted = !liveMuse && !liveOai;
+            const m4aMember = nativeRoom && p.kind === "muse";
+            const m4aAccount = m4aMember ? m4aByRef.get(p.ref) : undefined;
+            const liveName = p.kind === "muse" && m4aMember ? p.name : liveMuse?.name ?? liveOai?.name ?? p.name;
+            const deleted = m4aMember
+              ? Boolean(projectM4aAccounts?.length && !m4aAccount)
+              : !liveMuse && !liveOai;
             const subtitle =
               p.kind === "muse"
                 ? museEmailOf(liveMuse, hideMuseEmail)
@@ -2925,7 +2998,7 @@ export function ConversationRoom(props: {
                   <span className="member-chip-top">
                     <span className="member-chip-name">{liveName}</span>
                     <span className={`agent-kind-tag ${p.kind}`}>
-                      {p.kind === "muse" ? "Muse" : isImageAgent(liveOai) ? x("image") : "OpenAI"}
+                      {m4aMember ? "Muse4AI" : p.kind === "muse" ? "Muse" : isImageAgent(liveOai) ? x("image") : "OpenAI"}
                     </span>
                     {deleted && <span className="deleted-note">{t("convRoom.deletedTag")}</span>}
                   </span>
@@ -2969,6 +3042,11 @@ export function ConversationRoom(props: {
               <LayersIcon size={14} />
               <span className="conv-open-canvas-label">{t("convRoom.openCanvas")}</span>
             </NavigationLink>
+          )}
+          {m4aMembershipAllowed && projectM4aAccounts && (museParticipants.length > 0 || projectM4aAccounts.length > 0) && (
+            <button type="button" className="btn-ghost btn-sm" onClick={() => setM4aMembersOpen(true)}>
+              {lang === "vi" ? "Thành viên M4A" : "M4A members"}
+            </button>
           )}
           <button type="button" className="btn-ghost btn-icon-only" title={x("manage")} aria-label={x("manage")} onClick={() => setImageMembersOpen(true)}><ImageIcon size={14} /></button>
           {!embedded && (
@@ -3303,7 +3381,7 @@ export function ConversationRoom(props: {
         // (v8 mention rules) — block it in the composer with an inline error
         // and keep the text. Mixed rooms without a @tag still dispatch to the
         // OpenAI side (owner bubble appears), so they keep sending.
-        requireMention={shouldRequireMention({
+        requireMention={!(nativeRoom && museParticipants.length === 1) && shouldRequireMention({
           mode: conversation.mode,
           deskGroup,
           openaiParticipantCount: openaiParticipants.length,
@@ -3314,6 +3392,18 @@ export function ConversationRoom(props: {
         }}
         focusSignal={replyFocusTick}
       />
+      {m4aMembersOpen && projectM4aAccounts && (
+        <M4aRoomMembersDialog
+          conversation={conversation}
+          accounts={projectM4aAccounts}
+          onClose={() => setM4aMembersOpen(false)}
+          onSaved={(updated) => {
+            setNativeConversation(updated);
+            setM4aMembersOpen(false);
+            props.onConversationUpdated?.();
+          }}
+        />
+      )}
       {imageMembersOpen && <ImageMembersDialog conversation={conversation} agents={openaiAgents} onClose={() => setImageMembersOpen(false)} onSaved={(participants, revision) => {setImageMembership({id: conversation.id, participants, revision}); props.onConversationUpdated?.(); void refreshImageJobs();}}/>}
 
       {confirmDelete && (
@@ -3349,5 +3439,60 @@ export function ConversationRoom(props: {
         </Modal>
       )}
     </section>
+  );
+}
+
+
+function M4aRoomMembersDialog(props: {
+  conversation: Conversation;
+  accounts: Muse4aiAccount[];
+  onClose: () => void;
+  onSaved: (conversation: Conversation) => void;
+}) {
+  const { lang, t } = useLang();
+  const { conversation, accounts, onClose, onSaved } = props;
+  const [selected, setSelected] = useState(() => new Set(
+    conversation.m4a_group ? conversation.participants.filter(({ kind }) => kind === "muse").map(({ ref }) => ref) : [],
+  ));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const accountIds = accounts.filter(({ id }) => selected.has(id)).map(({ id }) => id);
+
+  return (
+    <Modal open onClose={onClose} labelledBy="m4a-members-title">
+      <h2 id="m4a-members-title">{lang === "vi" ? "Thành viên M4A" : "M4A members"}</h2>
+      {!accounts.length && (
+        <p className="hint">{lang === "vi" ? "Dự án chưa có tài khoản M4A khả dụng." : "This project has no available M4A accounts."}</p>
+      )}
+      <form onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving || accountIds.length === 0) return;
+        setSaving(true);
+        setError("");
+        const { data, error } = await setConversationM4aMembers(conversation.id, { account_ids: accountIds });
+        setSaving(false);
+        if (data) onSaved(data);
+        else setError(error ?? t("api.failed"));
+      }}>
+        <div className="cinema-muse-grid">
+          {accounts.map((account) => (
+            <label key={account.id} className="cinema-muse-card">
+              <input type="checkbox" checked={selected.has(account.id)} onChange={(event) => {
+                const next = new Set(selected);
+                if (event.target.checked) next.add(account.id);
+                else next.delete(account.id);
+                setSelected(next);
+              }} />
+              <span className="cinema-muse-info"><strong>{account.alias}</strong></span>
+            </label>
+          ))}
+        </div>
+        <ErrorMsg text={error} />
+        <div className="modal-actions">
+          <button type="button" className="btn-ghost" onClick={onClose}>{t("common.cancel")}</button>
+          <button type="submit" className="btn" disabled={saving || accountIds.length === 0}>{t("common.save")}</button>
+        </div>
+      </form>
+    </Modal>
   );
 }

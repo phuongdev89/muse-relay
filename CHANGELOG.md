@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Chế độ chat, phòng Muse và Office 3D
+
+- Khôi phục vòng hạn mức trên sidebar và Office 3D, hiển thị tài khoản M4A cùng lối mở chat trực tiếp từ văn phòng.
+- Cho phép quản trị viên bật hoặc tắt Chat, Ảnh và Video theo tài khoản. Khung soạn trực tiếp hiển thị các chế độ được bật và do M4A hỗ trợ. Tệp tải lên đi qua bộ nhớ tạm của Relay.
+- Dự án chat dùng danh sách M4A hiện tại và có thể lưu danh sách riêng. Phòng Muse hỗ trợ thêm thành viên M4A và giữ lại lịch sử khi chuyển phòng cũ sang M4A.
+- Migration SQLite thêm cấu hình chế độ, danh sách tài khoản dự án và thành viên phòng, đồng thời đánh dấu loại lượt trực tiếp. Sao lưu SQLite trước khi khởi động bản mới.
+
 ## [Unreleased] - Thư viện KOC, Tool Studio và chat trực tiếp M4A
 
 - Thư viện KOC hiện tối đa hai ảnh trên thẻ. Ô Xem thêm mở thư viện đầy đủ có nút tải ảnh và hỗ trợ kéo thả. Sidebar chuyển hash và ngày giờ commit theo giờ Việt Nam xuống chân thanh điều hướng.

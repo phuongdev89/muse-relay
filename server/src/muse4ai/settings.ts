@@ -1,7 +1,8 @@
 import { json, type Express, type Request, type Response } from "express";
 import { getOwnerAuth, requireAdminAuth, requireOwnerAuth } from "../auth.js";
 import { legacyHelperEnabled } from "../env.js";
-import { getMuse4aiStatus, listMuse4aiAccounts, Muse4aiApiError } from "./client.js";
+import { getMuse4aiStatus, listMuse4aiAccounts, Muse4aiApiError, type Muse4aiAccount } from "./client.js";
+import { getConfiguredMuse4aiModes, getEffectiveMuse4aiModes, saveMuse4aiAccountModes } from "./accountModes.js";
 import {
   describeMuse4aiSettings,
   getMuse4aiConnection,
@@ -67,6 +68,15 @@ function sendConnectionError(res: Response, error: unknown): void {
   res.status(502).json({ error: "muse4ai_connection_failed" });
 }
 
+function accountWithModes(ownerId: string, connection: Muse4aiConnection, account: Muse4aiAccount) {
+  const configured_modes = getConfiguredMuse4aiModes(ownerId, connection, account.id);
+  return {
+    ...account,
+    configured_modes,
+    modes: getEffectiveMuse4aiModes(ownerId, connection, account, configured_modes),
+  };
+}
+
 export function mountMuse4aiSettings(app: Express): void {
   app.get("/api/muse4ai/settings", requireOwnerAuth, (req, res) => {
     res.setHeader("Cache-Control", "no-store");
@@ -104,12 +114,42 @@ export function mountMuse4aiSettings(app: Express): void {
 
   app.get("/api/muse4ai/accounts", requireOwnerAuth, async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
+    const ownerId = getOwnerAuth(req).userId;
     try {
-      const connection = getMuse4aiConnection(getOwnerAuth(req).userId);
+      const connection = getMuse4aiConnection(ownerId);
       if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
       const status = await getMuse4aiStatus(connection);
       const accounts = await listMuse4aiAccounts(connection, status);
-      res.json({ accounts, version: status.version, capabilities: status.capabilities, limits: status.limits });
+      res.json({
+        accounts: accounts.map((account) => accountWithModes(ownerId, connection, account)),
+        version: status.version,
+        capabilities: status.capabilities,
+        limits: status.limits,
+      });
+    } catch (error) {
+      sendConnectionError(res, error);
+    }
+  });
+
+  app.put("/api/muse4ai/accounts/:accountId/modes", requireAdminAuth, settingsJson, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ownerId = getOwnerAuth(req).userId;
+    const { chat, image, video } = req.body ?? {};
+    if (typeof chat !== "boolean" || typeof image !== "boolean" || typeof video !== "boolean") {
+      res.status(400).json({ error: "invalid_muse4ai_account_modes" });
+      return;
+    }
+    try {
+      const connection = getMuse4aiConnection(ownerId);
+      if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
+      const accounts = await listMuse4aiAccounts(connection);
+      const account = accounts.find((entry) => entry.id === req.params.accountId);
+      if (!account) {
+        res.status(404).json({ error: "muse4ai_account_not_found" });
+        return;
+      }
+      saveMuse4aiAccountModes(ownerId, connection, account.id, { chat, image, video });
+      res.json({ account: accountWithModes(ownerId, connection, account) });
     } catch (error) {
       sendConnectionError(res, error);
     }

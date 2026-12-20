@@ -16,7 +16,7 @@ test("M4A settings verifies staff access and returns account IDs without exposin
     } else if (req.url === "/v1/status") {
       res.end(JSON.stringify({
         service: "muse4ai", version: "4.0.0", key: { scope: "staff" },
-        capabilities: { chat: true }, limits: { chat_prompt_max_chars: 32000 },
+        capabilities: { chat: true, image_from_text: true, video_from_text: false }, limits: { chat_prompt_max_chars: 32000 },
         accounts: { items: [{ alias: "Friendly name", waiting_until: null, quota: { stale: false } }] },
       }));
     } else if (req.url === "/v1/accounts") {
@@ -79,10 +79,24 @@ test("M4A settings verifies staff access and returns account IDs without exposin
     assert.ok(!String(ciphertext).includes(key));
     const accountsReply = await request("/accounts");
     assert.equal(accountsReply.status, 200);
-    const accounts = await accountsReply.json() as { accounts: Array<{ id: string; alias: string }> };
+    const accounts = await accountsReply.json() as {
+      accounts: Array<{ id: string; alias: string; modes: Record<string, boolean> }>;
+    };
     assert.equal(accounts.accounts[0]?.id, "m4a-account-id");
     assert.equal(accounts.accounts[0]?.alias, "Friendly name");
+    assert.deepEqual(accounts.accounts[0]?.modes, { chat: true, image: true, video: false });
     assert.ok(!JSON.stringify(accounts).includes(key));
+    assert.equal((await request("/accounts/m4a-account-id/modes", "PUT", { chat: false })).status, 400);
+    const modes = { chat: false, image: true, video: true };
+    assert.equal((await request("/accounts/unknown/modes", "PUT", modes)).status, 404);
+    const savedModes = await request("/accounts/m4a-account-id/modes", "PUT", modes);
+    assert.equal(savedModes.status, 200, await savedModes.clone().text());
+    const { account } = await savedModes.json();
+    assert.deepEqual(account.configured_modes, modes);
+    assert.deepEqual(account.modes, { chat: false, image: true, video: false });
+    const { accounts: accountsAfterSave } = await (await request("/accounts")).json();
+    assert.deepEqual(accountsAfterSave[0].configured_modes, modes);
+    assert.deepEqual(accountsAfterSave[0].modes, account.modes);
     const testSaved = await request("/settings/test", "POST", { endpoint });
     assert.equal(testSaved.status, 200);
     const changedOrigin = await request("/settings/test", "POST", { endpoint: "http://127.0.0.1:1" });

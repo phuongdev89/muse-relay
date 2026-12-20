@@ -250,11 +250,13 @@ export interface Project {
   created_at: string;
 }
 
+export type ProjectAgentKind = AgentKind | "m4a";
+
 export interface ProjectAgent {
   id: string;
   project_id: string;
   owner_id?: string;
-  agent_kind: AgentKind;
+  agent_kind: ProjectAgentKind;
   agent_ref: string;
   agent_name: string;
   created_at: string;
@@ -275,6 +277,7 @@ export interface Conversation {
   title: string;
   mode: ConversationMode;
   group_id: string | null;
+  m4a_group?: boolean;
   participants: ConversationParticipant[];
   system_prompt?: string | null;
   image_membership_revision?: number;

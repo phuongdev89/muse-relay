@@ -1,3 +1,4 @@
+import type { Muse4aiAccount } from "../../lib/muse4ai";
 import { isImageAgent,useImageText } from "../../lib/imageAgents";
 import { useMemo, useState } from "react";
 import { createConversation, createGroup, deleteGroup } from "../../lib/api";
@@ -42,6 +43,7 @@ export function NewConversationModal(props: {
   project: Project;
   projectAgents: ProjectAgent[];
   muses: Muse[];
+  m4aAccounts?: Muse4aiAccount[];
   openaiAgents: OpenAIAgent[];
   onClose: () => void;
   onEditProjectAgents?: () => void;
@@ -58,25 +60,35 @@ export function NewConversationModal(props: {
   const availableAgents = useMemo(() => {
     const museMap = new Map(props.muses.map((m) => [m.recipient, m]));
     const oaiMap = new Map(props.openaiAgents.map((a) => [a.id, a]));
-    return props.projectAgents.filter(pa => pa.agent_kind !== "openai" || !oaiMap.get(pa.agent_ref)?.archived_at).map((pa) => {
+    const m4aById = new Map(props.m4aAccounts?.map((account) => [account.id, account]));
+    return props.projectAgents.flatMap<ConversationParticipant & { sub: string; native: boolean }>((pa) => {
+      if (pa.agent_kind === "m4a") {
+        const account = m4aById.get(pa.agent_ref);
+        return account ? [{
+          kind: "muse" as const, ref: account.id, name: account.alias, sub: "Muse4AI", native: true,
+        }] : [];
+      }
       if (pa.agent_kind === "muse") {
+        if (props.m4aAccounts) return [];
         const m = museMap.get(pa.agent_ref);
-        return {
+        return [{
           kind: "muse" as const,
           ref: pa.agent_ref,
           name: m?.name ?? pa.agent_name,
           sub: m?.relay_version ? `Muse Relay · v${m.relay_version}` : "Muse Relay",
-        };
+          native: false,
+        }];
       }
       const a = oaiMap.get(pa.agent_ref);
-      return {
+      return a?.archived_at ? [] : [{
         kind: "openai" as const,
         ref: pa.agent_ref,
         name: a?.name ?? pa.agent_name,
         sub: `${isImageAgent(a) ? x("image")+" · " : ""}${a?.model ?? "OpenAI Compatible"}`,
-      };
+        native: false,
+      }];
     });
-  }, [props.projectAgents, props.muses, props.openaiAgents]);
+  }, [props.projectAgents, props.muses, props.openaiAgents, props.m4aAccounts, x]);
 
   const [picked, setPicked] = useState<Map<string, ConversationParticipant>>(() => {
     const init = new Map<string, ConversationParticipant>();
@@ -101,8 +113,12 @@ export function NewConversationModal(props: {
     });
   }
 
-  const participants = useMemo(() => [...picked.values()], [picked]);
-  const resolvedMode = resolveConversationMode(participants,props.openaiAgents);
+  const participants = availableAgents.filter(({ kind, ref }) => picked.has(`${kind}:${ref}`))
+    .map(({ kind, ref, name }) => ({ kind, ref, name }));
+  const nativeIds = availableAgents.filter(({ kind, ref, native }) => native && picked.has(`${kind}:${ref}`))
+    .map(({ ref }) => ref);
+  const mode = resolveConversationMode(participants, props.openaiAgents);
+  const resolvedMode = nativeIds.length > 0 && mode === "muse_single" ? "muse_group" : mode;
   const museParticipants = useMemo(
     () => participants.filter((p) => p.kind === "muse"),
     [participants],
@@ -124,7 +140,7 @@ export function NewConversationModal(props: {
 
   /** group conversations (muse_group / mixed with muses) create a relay group */
   const willCreateGroup =
-    museParticipants.length >= 2 ||
+    nativeIds.length > 0 || museParticipants.length >= 2 ||
     (resolvedMode === "mixed" && museParticipants.length >= 1);
 
   async function submit() {
@@ -143,7 +159,7 @@ export function NewConversationModal(props: {
     setSaving(true);
     let groupId: string | null = null;
 
-    if (willCreateGroup) {
+    if (willCreateGroup && nativeIds.length === 0) {
       const groupName = trimmed.slice(0, 64);
       const { id, error: gErr } = await createGroup(
         groupName,
@@ -167,6 +183,7 @@ export function NewConversationModal(props: {
       mode: resolvedMode,
       group_id: groupId,
       participants,
+      ...(nativeIds.length ? { m4a_account_ids: nativeIds } : {}),
     });
     setSaving(false);
 
@@ -221,7 +238,7 @@ export function NewConversationModal(props: {
                 <span className="cinema-muse-info">
                   <strong>{item.name}</strong>
                   <span className="cinema-muse-status">
-                    {item.kind === "muse" ? "Muse" : "OpenAI"} · {item.sub}
+                    {item.native ? item.sub : `${item.kind === "muse" ? "Muse" : "OpenAI"} · ${item.sub}`}
                   </span>
                 </span>
               </label>
@@ -255,7 +272,7 @@ export function NewConversationModal(props: {
 
       {/* Group rules (system prompt) — only for conversations that create a
        * linked relay group; hidden for muse_single / openai modes. */}
-      {willCreateGroup && (
+      {willCreateGroup && nativeIds.length === 0 && (
         <div className="new-conv-rules">
           <div
             style={{

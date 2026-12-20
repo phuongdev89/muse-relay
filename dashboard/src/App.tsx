@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useRailPreference } from "./lib/useRailPreference";
 import { PwaInstallPrompt } from "./components/layout/PwaInstallPrompt";
 import {
@@ -62,6 +62,8 @@ function readDesktopInspectorPref(): boolean {
   }
 }
 
+const Office3DView = lazy(() => import("./components/office/Office3DView").then(({ Office3DView }) => ({ default: Office3DView })));
+
 export default function App() {
   const { t, lang } = useLang();
   const [booted, setBooted] = useState(false);
@@ -110,10 +112,11 @@ export default function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [active, setActive] = useState<ActiveRoom>(null);
   const activeStudioTool = active?.kind === "studio" ? active.toolId : null;
+  const activeOffice = active?.kind === "office";
   const studioUsesM4a = m4aSettings?.studio_provider !== "relay_helper";
   useEffect(() => {
-    if (activeStudioTool && m4aReady && studioUsesM4a) void refreshM4aAccounts();
-  }, [activeStudioTool, m4aReady, studioUsesM4a, refreshM4aAccounts]);
+    if ((activeStudioTool || activeOffice) && m4aReady && studioUsesM4a) void refreshM4aAccounts();
+  }, [activeStudioTool, activeOffice, m4aReady, studioUsesM4a, refreshM4aAccounts]);
   const [fleetItems, setFleetItems] = useState<FleetActivityItem[]>([]);
 
   const [projectWizard, setProjectWizard] = useState<{
@@ -285,9 +288,11 @@ export default function App() {
       if (document.hidden) return;
       void loadFleet();
       void loadProjects();
-      void loadProjectAgents();
       void loadConversations();
     }, FLEET_POLL_MS);
+    const agentTimer = setInterval(() => {
+      if (!document.hidden) void loadProjectAgents();
+    }, 60_000);
     const onVisibilityChange = () => {
       if (!document.hidden) {
         void loadFleet();
@@ -299,6 +304,7 @@ export default function App() {
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       clearInterval(fleetTimer);
+      clearInterval(agentTimer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [ownerEmail, projects.length, loadFleet, loadProjects, loadProjectAgents, loadConversations]);
@@ -476,6 +482,9 @@ export default function App() {
   ) : (
     <Muse4aiAccountsView accounts={m4aAccounts} error={m4aAccountsError} loading={m4aAccountsLoading}
       onOpen={(accountId) => switchRoom({ kind: "m4a", accountId })}
+      onAccountSaved={isAdmin ? (saved) => {
+        setM4aAccounts((accounts) => accounts.map((account) => account.id === saved.id ? saved : account));
+      } : undefined}
       viewMode={viewMode} query={query}
       onRefresh={viewMode ? undefined : () => void refreshM4aAccounts()} />
   );
@@ -628,7 +637,19 @@ export default function App() {
                   onOpenAgentsTab={() => switchRoom({ kind: "agents", tab: "agents" })}
                 />
               </>
-            ) : active?.kind === "office" || active?.kind === "muse" ? (
+            ) : active?.kind === "office" ? (
+              <Suspense fallback={<div aria-busy="true" />}>
+                <Office3DView
+                  muses={muses}
+                  m4aAccounts={studioUsesM4a ? m4aAccounts : undefined}
+                  m4aError={studioUsesM4a ? m4aAccountsError : undefined}
+                  onRefreshM4a={refreshM4aAccounts}
+                  onOpenMuse={(recipient) => switchRoom(studioUsesM4a
+                    ? { kind: "m4a", accountId: recipient }
+                    : { kind: "muse", recipient })}
+                />
+              </Suspense>
+            ) : active?.kind === "muse" ? (
               <section className="m4a-pane">
                 <h2>{vi ? "Kênh cũ đã ngừng sử dụng" : "Legacy channel retired"}</h2>
                 <p>{vi ? "Chọn một tài khoản Muse4AI trong danh sách kênh trực tiếp."
@@ -658,7 +679,9 @@ export default function App() {
                 key={activeConversation.id}
                 project={activeProject}
                 conversation={activeConversation}
-                legacyTransportReadOnly
+                legacyTransportReadOnly={studioUsesM4a}
+                m4aAccounts={studioUsesM4a ? m4aAccounts : undefined}
+                projectAgents={activeProjectAgents}
                 muses={muses}
                 openaiAgents={openaiAgents}
                 inspectorOpen={effectiveInspectorOpen}
@@ -735,7 +758,8 @@ export default function App() {
               ? projectAgents.filter((pa) => pa.project_id === projectWizard.project?.id)
               : []
           }
-          muses={[]}
+          muses={studioUsesM4a ? [] : muses}
+          m4aAccounts={studioUsesM4a ? m4aAccounts : undefined}
           openaiAgents={openaiAgents}
           onClose={() => setProjectWizard({ open: false, project: null })}
           onSaved={onProjectSaved}
@@ -744,7 +768,8 @@ export default function App() {
       {newConvProject && (
         <NewConversationModal
           project={newConvProject}
-          projectAgents={projectAgents.filter((pa) => pa.project_id === newConvProject.id && pa.agent_kind === "openai")}
+          projectAgents={projectAgents.filter((pa) => pa.project_id === newConvProject.id)}
+          m4aAccounts={studioUsesM4a ? m4aAccounts : undefined}
           muses={muses}
           openaiAgents={openaiAgents}
           onClose={() => setNewConvProject(null)}

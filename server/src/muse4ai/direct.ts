@@ -7,7 +7,7 @@ import { getOwnerAuth, requireOwnerAuth } from "../auth.js";
 import { db } from "../db.js";
 import { isSubmitFrozen } from "../env.js";
 import {
-  createMuse4aiChat,
+  createMuse4aiJob,
   downloadMuse4aiAsset,
   getMuse4aiJob,
   listMuse4aiAccounts,
@@ -15,6 +15,7 @@ import {
   muse4aiJobMatchesAccount,
   uploadMuse4aiReference,
 } from "./client.js";
+import { getEffectiveMuse4aiModes } from "./accountModes.js";
 import { getMuse4aiConnection } from "./settingsStore.js";
 
 interface Channel {
@@ -22,12 +23,15 @@ interface Channel {
   conversation_id: string | null;
 }
 
+type DirectKind = "chat" | "image" | "video";
+
 interface Turn {
   id: string;
   owner_id: string;
   agent_id: string;
   account: string;
   prompt: string;
+  kind: DirectKind;
   attachments: string;
   remote_job_id: string | null;
   connection_id: string;
@@ -65,10 +69,10 @@ export function mountMuse4aiDirect(app: Express, jsonParser: RequestHandler): vo
   app.get(baseRoute, requireOwnerAuth, (req, res) => {
     const owner = getOwnerAuth(req).userId;
     const rows = db.prepare(`
-      SELECT id, prompt, state, result, error, created_at FROM relay_m4a_direct_turns
+      SELECT id, prompt, kind, state, result, error, created_at FROM relay_m4a_direct_turns
       WHERE owner_id = ? AND agent_id = ? ORDER BY rowid DESC LIMIT 200
     `).all(owner, agentId(req)) as Array<{
-      id: string; prompt: string; state: string; result: string | null; error: string | null; created_at: string;
+      id: string; prompt: string; kind: DirectKind; state: string; result: string | null; error: string | null; created_at: string;
     }>;
     res.setHeader("Cache-Control", "no-store");
     res.json({ items: rows.reverse().map(({ result, state, ...row }) => ({
@@ -84,10 +88,13 @@ export function mountMuse4aiDirect(app: Express, jsonParser: RequestHandler): vo
       res.status(503).json({ error: "m4a_not_available" });
       return;
     }
-    const { prompt, request_id: requestId, attachments = [] } = req.body ?? {};
+    const { prompt, request_id: requestId, attachments = [], kind: requestedKind = "chat" } = req.body ?? {};
+    const kind: unknown = requestedKind;
     if (!idPattern.test(agent) || typeof requestId !== "string" || !idPattern.test(requestId) ||
-        typeof prompt !== "string" || !prompt.trim() || Array.from(prompt).length > 32_000 ||
-        !Array.isArray(attachments) || attachments.length > 10 ||
+        (kind !== "chat" && kind !== "image" && kind !== "video") ||
+        typeof prompt !== "string" || !prompt.trim() ||
+        (kind === "chat" ? Array.from(prompt).length > 32_000 : prompt.length > 4_000) ||
+        !Array.isArray(attachments) || attachments.length > (kind === "video" ? 2 : 10) ||
         attachments.some((id) => typeof id !== "string" || !idPattern.test(id))) {
       res.status(400).json({ error: "invalid_direct_message" });
       return;
@@ -113,11 +120,12 @@ export function mountMuse4aiDirect(app: Express, jsonParser: RequestHandler): vo
         }
         const serialized = JSON.stringify(attachments);
         const existing = db.prepare(`
-          SELECT id, prompt, attachments FROM relay_m4a_direct_turns
+          SELECT id, prompt, kind, attachments FROM relay_m4a_direct_turns
           WHERE owner_id = ? AND agent_id = ? AND request_id = ?
-        `).get(owner, agent, requestId) as { id: string; prompt: string; attachments: string } | undefined;
-        if (existing) return existing.prompt === prompt && existing.attachments === serialized
+        `).get(owner, agent, requestId) as { id: string; prompt: string; kind: DirectKind; attachments: string } | undefined;
+        if (existing) return existing.prompt === prompt && existing.kind === kind && existing.attachments === serialized
           ? { status: 201, id: existing.id } : { status: 409, error: "idempotency_conflict" };
+        if (!getEffectiveMuse4aiModes(owner, connection, account)[kind]) return { status: 403, error: "m4a_mode_disabled" };
         if (db.prepare(`
           SELECT 1 FROM relay_m4a_direct_turns WHERE owner_id = ? AND agent_id = ? AND state = 'pending'
         `).get(owner, agent)) return { status: 409, error: "conversation_busy" };
@@ -127,9 +135,9 @@ export function mountMuse4aiDirect(app: Express, jsonParser: RequestHandler): vo
         const id = randomUUID();
         db.prepare(`
           INSERT INTO relay_m4a_direct_turns
-            (id, owner_id, agent_id, request_id, prompt, attachments, account, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(id, owner, agent, requestId, prompt, serialized, account.account, new Date().toISOString());
+            (id, owner_id, agent_id, request_id, prompt, kind, attachments, account, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(id, owner, agent, requestId, prompt, kind, serialized, account.account, new Date().toISOString());
         return { status: 201, id };
       }).immediate();
       const { status, ...body } = result;
@@ -243,28 +251,35 @@ export async function processMuse4aiDirectTick(): Promise<void> {
         }
         if (getMuse4aiConnection(turn.owner_id)?.id !== connection.id) return;
       }
+      const mode = turn.kind === "chat"
+        ? { kind: "chat" as const, conversationId: turn.conversation_id ?? undefined }
+        : { kind: turn.kind };
       const job = turn.remote_job_id
         ? await getMuse4aiJob(turn.remote_job_id, connection)
-        : await createMuse4aiChat({
+        : await createMuse4aiJob({
+            ...mode,
             account: turn.account,
             prompt: turn.prompt,
-            conversationId: turn.conversation_id ?? undefined,
             attachments: JSON.parse(turn.attachments) as string[],
             idempotencyKey: `relay-direct-${turn.id}`,
           }, connection);
       if (getMuse4aiConnection(turn.owner_id)?.id !== connection.id) return;
-      if (job.kind !== "chat" || !muse4aiJobMatchesAccount(job, turn.account)) {
+      if (job.kind !== turn.kind) {
+        fail("m4a_kind_mismatch");
+        return;
+      }
+      if (!muse4aiJobMatchesAccount(job, turn.account)) {
         fail("m4a_account_mismatch");
         return;
       }
-      if (job.conversation_id && turn.conversation_id && turn.conversation_id !== job.conversation_id) {
+      if (turn.kind === "chat" && job.conversation_id && turn.conversation_id && turn.conversation_id !== job.conversation_id) {
         fail("m4a_conversation_mismatch");
         return;
       }
       db.transaction(() => {
         db.prepare("UPDATE relay_m4a_direct_turns SET remote_job_id = ?, error = NULL WHERE id = ?")
           .run(job.id, turn.id);
-        if (job.conversation_id && !turn.conversation_id) {
+        if (turn.kind === "chat" && job.conversation_id && !turn.conversation_id) {
           db.prepare(`
             UPDATE relay_m4a_direct_channels SET conversation_id = ?
             WHERE owner_id = ? AND agent_id = ? AND connection_id = ? AND conversation_id IS NULL
@@ -275,7 +290,7 @@ export async function processMuse4aiDirectTick(): Promise<void> {
           db.prepare("UPDATE relay_m4a_direct_turns SET error = ? WHERE id = ?").run("m4a_needs_review", turn.id);
         }
         if (job.status === "succeeded") {
-          if (!job.conversation_id && !turn.conversation_id) {
+          if (turn.kind === "chat" && !job.conversation_id && !turn.conversation_id) {
             fail("m4a_conversation_missing");
             return;
           }
