@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Tài liệu tham chiếu Muse4AI
+
+- AGENTS.md yêu cầu đọc tài liệu Muse4AI theo phạm vi công việc và đối chiếu hợp đồng API với phiên bản đang dùng.
+
 ## [Unreleased] - Quy tắc làm việc Relay v3
 
 - Viết lại AGENTS.md, quy định mỗi thành viên phải đọc và xác nhận bộ Agency global theo vai trò khi chủ dự án gọi team. Gộp các quy tắc bảo mật còn áp dụng vào cùng tệp.
