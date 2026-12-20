@@ -1,3 +1,4 @@
+import type { Muse4aiAccount } from "../../lib/muse4ai";
 import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useHideMuseEmail } from "../../lib/useMuseEmailPreference";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -118,6 +119,7 @@ function QuotaRing(props: { report: UsageReport; museName: string }) {
 export function Sidebar(props: {
   isAdmin?: boolean;
   muses: Muse[];
+  m4aAccounts?: Muse4aiAccount[];
   projects: Project[];
   projectAgents: ProjectAgent[];
   conversations: Conversation[];
@@ -387,7 +389,7 @@ export function Sidebar(props: {
           >
             <OverviewIcon size={16} />
             <span className="nm">{t("sidebar.overview")}</span>
-            {totalActiveJobs > 0 && (
+            {!props.m4aAccounts && totalActiveJobs > 0 && (
               <span
                 className="rail-badge busy"
                 title={t("sidebar.activeJobsTitle", { count: totalActiveJobs })}
@@ -499,7 +501,7 @@ export function Sidebar(props: {
             )}
           </div>}
 
-          <div className="proj-node">
+          {!props.m4aAccounts && <div className="proj-node">
             <div className={`proj-head${activeStudioToolId || active?.kind === "office" ? " active" : ""}`}>
               <button
                 type="button"
@@ -559,7 +561,7 @@ export function Sidebar(props: {
                 ))}
               </div>
             )}
-          </div>
+          </div>}
         </nav>
 
         <div className="rail-search">
@@ -762,12 +764,24 @@ export function Sidebar(props: {
                 onClick={toggleDirectExpanded}
               >
                 {showDirectChannels ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
-                <span className="rail-label">{t("sidebar.directLabel", { count: muses.length })}</span>
+                <span className="rail-label">{t("sidebar.directLabel", { count: props.m4aAccounts?.length ?? muses.length })}</span>
               </button>
             </div>
 
             <div id="sidebar-direct-channels" className="rail-rooms" hidden={!showDirectChannels}>
-              {filteredMuses.map((m) => {
+              {props.m4aAccounts?.filter((account) => !q || account.alias.toLowerCase().includes(q)).map((account) => (
+                <NavigationLink key={account.id}
+                  room={{ kind: "m4a", accountId: account.id }}
+                  className={`room${active?.kind === "m4a" && active.accountId === account.id ? " active" : ""}`}
+                  onClick={() => selectRoom({ kind: "m4a", accountId: account.id })}
+                  title={account.alias}>
+                  <span className="nm"><MarqueeText text={account.alias} /></span>
+                </NavigationLink>
+              ))}
+              {props.m4aAccounts?.length === 0 && <span className="rail-empty">
+                {lang === "vi" ? "Chưa có tài khoản Muse4AI" : "No Muse4AI accounts"}
+              </span>}
+              {!props.m4aAccounts && filteredMuses.map((m) => {
                 const isMuseActive =
                   active?.kind === "muse" && active.recipient === m.recipient;
                 const conn = museConnectionInfo(m, lang, now);
@@ -825,7 +839,7 @@ export function Sidebar(props: {
                 );
               })}
 
-              {filteredMuses.length === 0 && (
+              {!props.m4aAccounts && filteredMuses.length === 0 && (
                 <span className="rail-empty">
                   {muses.length === 0 ? t("sidebar.noMuses") : t("sidebar.noMatchingMuses")}
                 </span>

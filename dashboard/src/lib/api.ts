@@ -2189,7 +2189,7 @@ export interface RelayUsageSummary {
 }
 
 /** Shared JSON call to the local owner API (`mr_session` cookie + optional Bearer token). */
-async function gatewayRequest(
+export async function gatewayRequest(
   url: string,
   init?: RequestInit,
 ): Promise<{ payload: Record<string, unknown> | null; error: string | null }> {

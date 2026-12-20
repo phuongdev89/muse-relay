@@ -20,7 +20,7 @@ import {
   handleResourceThumb,
   handleResourceUpload,
 } from "./resources.js";
-import { env } from "./env.js";
+import { env, legacyHelperEnabled } from "./env.js";
 import { mountFiles } from "./files.js";
 import { mountKocs } from "./kocLibrary.js";
 import { mountGateway } from "./gateway.js";
@@ -40,6 +40,8 @@ import { handleOpenAIChat, handleOpenAITest } from "./openai.js";
 import { mountOwnerApi } from "./ownerApi.js";
 import { startMuse4aiPrivateChat, stopMuse4aiPrivateChat } from "./muse4ai/privateChat.js";
 import { startMuse4aiRoomWorker } from "./muse4ai/rooms.js";
+import { mountMuse4aiSettings } from "./muse4ai/settings.js";
+import { mountMuse4aiDirect, startMuse4aiDirectWorker } from "./muse4ai/direct.js";
 import {
   getPatchPublicKey,
   mountPatches,
@@ -80,13 +82,16 @@ app.get("/api/config", (req, res) => {
     publicBaseUrl: env.publicBaseUrl ?? inferredBaseUrl ?? null,
     ownerDisplayName: env.ownerDisplayName,
     fileStorage: "gateway",
-    patchPublicKey: getPatchPublicKey(),
+    patchPublicKey: legacyHelperEnabled ? getPatchPublicKey() : null,
     authConfigured: isAuthConfigured(),
   });
 });
 
 // Muse black-box HTTP endpoints (/functions/v1/*)
-mountRelayRoutes(app);
+if (legacyHelperEnabled) mountRelayRoutes(app);
+else app.use("/functions/v1", (_req, res) => {
+  res.status(410).json({ error: "relay_helper_retired" });
+});
 
 mountAuth(app);
 
@@ -104,6 +109,21 @@ app.post(
 
 const jsonParser = express.json({ limit: "2mb" });
 
+if (!legacyHelperEnabled) {
+  app.use(["/api/muses", "/api/messages/submit", "/api/messages/:id/ask-progress"], (req, res, next) => {
+    if (req.method === "GET" || req.method === "HEAD") {
+      next();
+      return;
+    }
+    res.status(410).json({ error: "relay_helper_retired" });
+  });
+  app.post(
+    ["/api/tools/projects/:id/generate", "/api/tools/projects/:id/media-objective"],
+    requireOwnerAuth,
+    (_req, res) => { res.status(503).json({ error: "m4a_production_dispatch_unavailable" }); },
+  );
+}
+
 app.post(
   "/api/resources/temp-link",
   requireOwnerAuth,
@@ -118,25 +138,26 @@ app.post(
   handleResourceThumb,
 );
 
-app.post(
-  "/api/resources/distribute",
-  requireOwnerAuth,
-  jsonParser,
-  handleResourceDistribute,
-);
+if (legacyHelperEnabled) {
+  app.post("/api/resources/distribute", requireOwnerAuth, jsonParser, handleResourceDistribute);
+}
 
 app.post("/api/openai/test", requireAdminAuth, jsonParser, handleOpenAITest);
 app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
-mountOwnerDeskProduction(app);
 mountTools(app);
-registerOfficeRoutes(app);
-mountCinemaManagers(app);
 mountAgents(app);
-mountPatches(app);
+if (legacyHelperEnabled) {
+  mountOwnerDeskProduction(app);
+  registerOfficeRoutes(app);
+  mountCinemaManagers(app);
+  mountPatches(app);
+}
 mountCalendarRoutes(app);
 mountOwnerApi(app);
+mountMuse4aiSettings(app);
+mountMuse4aiDirect(app, jsonParser);
 mountImageJobs(app);
-mountProductionVerbose(app);
+if (legacyHelperEnabled) mountProductionVerbose(app);
 mountFiles(app);
 mountKocs(app);
 
@@ -145,7 +166,7 @@ mountKocs(app);
 // before the static dashboard fallback.
 mountApiKeys(app);
 mountGateway(app);
-mountDeskCredentials(app);
+if (legacyHelperEnabled) mountDeskCredentials(app);
 mountStudioResources(app);
 
 const desk = express.Router();
@@ -159,7 +180,7 @@ mountDeskProduction(desk);
 mountDeskStudio(desk);
 mountDeskResources(desk);
 desk.use(handleDeskError);
-app.use("/api/desk/v1", desk);
+if (legacyHelperEnabled) app.use("/api/desk/v1", desk);
 
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "not_found" });
@@ -202,15 +223,18 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 await bootstrapOwnerUser();
 startMaintenance();
-startMuse4aiPrivateChat();
-const stopMuse4aiRooms = startMuse4aiRoomWorker();
-startPatchSyncLoop();
-startLeaseSweeper();
-startUsageScheduler();
-startCinemaManagers();
+const stopMuse4aiRooms = legacyHelperEnabled ? startMuse4aiRoomWorker() : () => {};
+const stopMuse4aiDirect = startMuse4aiDirectWorker();
 startImageJobs();
-startDeskStudioJobs();
-const stopProductionVerbose = startProductionVerbose();
+if (legacyHelperEnabled) {
+  startMuse4aiPrivateChat();
+  startPatchSyncLoop();
+  startLeaseSweeper();
+  startUsageScheduler();
+  startCinemaManagers();
+  startDeskStudioJobs();
+}
+const stopProductionVerbose = legacyHelperEnabled ? startProductionVerbose() : () => {};
 
 const server = app.listen(env.port, () => {
   console.log(
@@ -219,7 +243,7 @@ const server = app.listen(env.port, () => {
   );
 });
 server.requestTimeout = 0;
-attachRelayWebSocket(server);
+if (legacyHelperEnabled) attachRelayWebSocket(server);
 
 const rawGraceMs = Number(process.env.SHUTDOWN_GRACE_MS);
 const SHUTDOWN_GRACE_MS =
@@ -240,6 +264,7 @@ function handleShutdown(signal: string): void {
     console.error("[muse4ai] private chat shutdown", error instanceof Error ? error.name : "unknown");
   });
   stopMuse4aiRooms();
+  stopMuse4aiDirect();
   stopLeaseSweeper();
   stopPatchSyncLoop();
   stopUsageScheduler();

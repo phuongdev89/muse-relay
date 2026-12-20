@@ -67,3 +67,9 @@ Phòng Dashboard chỉ chuyển luồng khi mọi thành viên có ánh xạ, c�
 Migration bổ sung bảng và view SQLite bằng `initSchema`. Giữ nguyên API key, ánh xạ tài khoản và nguồn Muse4AI trong lúc còn job chờ. Kiểm tra đăng nhập qua điểm truy cập từ xa, gửi nhiều lượt, mở lại từ thiết bị khác, chuyển file hai chiều và chạy khi máy Muse4AI khóa màn hình trước khi bật cho người dùng.
 
 Chỉ bật trên môi trường kiểm thử có tài khoản cố định cho đến khi Muse4AI xác nhận giữ đúng alias đã chỉ định cho cả lượt chat đầu tiên. Mã hiện tại có thể trả lượt đầu đang chờ về chế độ tự chọn khi tài khoản được chọn bị gỡ. Không dùng chế độ đó cho chat Relay vì nội dung có thể qua sai tài khoản.
+
+## Cấu hình từ Dashboard
+
+Quản trị viên nhập origin và API key quyền Staff trong **Cài đặt → Muse4AI**. API `/v1/accounts` cung cấp ID tài khoản ổn định cho danh sách agent và kênh trực tiếp. `/v1/status` bổ sung trạng thái, quota và khả năng thực thi. Kênh chat dùng lại ID hội thoại đã lưu qua các lượt và dừng gửi nếu đổi endpoint hoặc API key. Việc tải file qua Relay kiểm tra quyền sở hữu job. Nội dung file và tham chiếu do Muse4AI lưu trữ.
+
+Gateway OpenAI-compatible cung cấp danh sách model và chat văn bản. Các luồng sinh media qua Tool Studio hoặc gateway vẫn cần hợp đồng phân bổ đã nêu ở trên. Các tác vụ nền và route riêng của helper tắt mặc định. Chỉ dùng `RELAY_ENABLE_LEGACY_HELPER=true` nếu phải đưa các kết nối cũ trở lại trong quá trình khôi phục.

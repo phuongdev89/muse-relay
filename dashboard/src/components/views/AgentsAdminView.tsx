@@ -172,15 +172,16 @@ function WatcherSummary({
 
 export function AgentsAdminView(props: {
   muses: Muse[];
+  openAIOnly?: boolean;
   openaiAgents: OpenAIAgent[];
   projectAgents: ProjectAgent[];
   fleetSummary: Map<string, MuseFleetSummary>;
   onRefresh: () => void;
-  onAddMuse: () => void;
+  onAddMuse?: () => void;
   onOpenMuseGuide?: (muse: Muse) => void;
   onAddOpenAI?: () => void;
-  onOpenMuseRoom: (recipient: string) => void;
-  onMuseUpdated: (
+  onOpenMuseRoom?: (recipient: string) => void;
+  onMuseUpdated?: (
     recipient: string,
     patch: {
       name?: string;
@@ -191,7 +192,7 @@ export function AgentsAdminView(props: {
     },
   ) => void;
   onMuseRotated?: () => void;
-  onMuseDeleted: (recipient: string) => void;
+  onMuseDeleted?: (recipient: string) => void;
   onOpenAIChanged: () => void;
 }) {
   const { muses, openaiAgents, projectAgents, fleetSummary } = props;
@@ -412,12 +413,14 @@ export function AgentsAdminView(props: {
   }, [commandStates, optimisticCommands]);
 
   useEffect(() => {
+    if (props.openAIOnly) return;
     void loadUsage();
     void loadWatcher();
     void loadCommandStates();
-  }, [loadUsage, loadWatcher, loadCommandStates]);
+  }, [loadUsage, loadWatcher, loadCommandStates, props.openAIOnly]);
 
   useEffect(() => {
+    if (props.openAIOnly) return;
     const intervalMs = hasActiveCommand ? 3500 : 15000;
     const tmr = window.setInterval(() => {
       void loadCommandStates();
@@ -427,7 +430,7 @@ export function AgentsAdminView(props: {
       }
     }, intervalMs);
     return () => window.clearInterval(tmr);
-  }, [hasActiveCommand, loadCommandStates, loadUsage, loadWatcher]);
+  }, [hasActiveCommand, loadCommandStates, loadUsage, loadWatcher, props.openAIOnly]);
 
   function getCommandBusyState(
     recipient: string,
@@ -572,7 +575,7 @@ export function AgentsAdminView(props: {
     <section className="admin-pane fade" aria-label={t("agents.aria")}>
       <div className="overview-scroll">
         {/* Top 4-Card Fleet Summary Strip */}
-        <div className="admin-kpi-grid">
+        {!props.openAIOnly && <div className="admin-kpi-grid">
           <div className="admin-kpi-card">
             <span className="admin-kpi-label">{t("agents.kpiTotal")}</span>
             <strong className="admin-kpi-value">{totalCount}</strong>
@@ -611,11 +614,11 @@ export function AgentsAdminView(props: {
                 : t("agents.kpiOpenAISub")}
             </span>
           </div>
-        </div>
+        </div>}
 
         {/* Refined Segmented Toolbar */}
         <div className="admin-toolbar">
-          <div className="filter-bar" role="tablist" aria-label={t("agents.filterAria")}>
+          {!props.openAIOnly && <div className="filter-bar" role="tablist" aria-label={t("agents.filterAria")}>
             <button
               type="button"
               role="tab"
@@ -646,7 +649,7 @@ export function AgentsAdminView(props: {
               <span>{t("agents.filterOpenAI")}</span>
               <span className="filter-bar-count">{openaiAgents.length}</span>
             </button>
-          </div>
+          </div>}
 
           <div className="filter-bar" role="group" aria-label={t("agents.viewMode")}>
             {(["cards", "table"] as const).map((mode) => (
@@ -689,10 +692,10 @@ export function AgentsAdminView(props: {
             <p>{totalCount === 0 ? t("agents.emptyAll") : t("agents.emptyFiltered")}</p>
             {totalCount === 0 && (
               <div className="empty-cta-row">
-                <button type="button" className="btn-ghost" onClick={props.onAddMuse}>
+                {!props.openAIOnly && <button type="button" className="btn-ghost" onClick={props.onAddMuse}>
                   <PlusIcon size={14} />
                   <span>{t("agents.addMuseRelay")}</span>
-                </button>
+                </button>}
                 <button
                   type="button"
                   className="btn"
@@ -828,7 +831,7 @@ export function AgentsAdminView(props: {
                       </td>
                       <td>
                         <div className="agent-table-actions">
-                          <button type="button" className="btn-ghost btn-sm" aria-label={t("agents.openDirectRoom")} title={t("agents.openDirectRoom")} onClick={() => props.onOpenMuseRoom(m.recipient)}><MessageIcon size={14} /></button>
+                          <button type="button" className="btn-ghost btn-sm" aria-label={t("agents.openDirectRoom")} title={t("agents.openDirectRoom")} onClick={() => props.onOpenMuseRoom?.(m.recipient)}><MessageIcon size={14} /></button>
                           {!conn.setupDone && <button type="button" className="btn-ghost btn-sm" onClick={() => props.onOpenMuseGuide ? props.onOpenMuseGuide(m) : setMuseAction({ muse: m, kind: "rotate" })}>{t("agents.openGuide")}</button>}
                           <button type="button" className="btn-ghost btn-sm" aria-label={t("agents.edit")} title={t("agents.edit")} onClick={() => setMuseAction({ muse: m, kind: "edit" })}><EditIcon size={14} /></button>
                           <button type="button" className="btn-ghost btn-sm" aria-label={t("agents.rotate")} title={t("agents.rotate")} onClick={() => setMuseAction({ muse: m, kind: "rotate" })}><KeyIcon size={14} /></button>
@@ -1221,7 +1224,7 @@ export function AgentsAdminView(props: {
                             <button
                               type="button"
                               className="btn-ghost btn-sm agent-btn-primary"
-                              onClick={() => props.onOpenMuseRoom(m.recipient)}
+                              onClick={() => props.onOpenMuseRoom?.(m.recipient)}
                             >
                               <MessageIcon size={13} />
                               <span>{t("agents.openDirectRoom")}</span>
@@ -1412,7 +1415,7 @@ export function AgentsAdminView(props: {
           muse={museAction.muse}
           onClose={() => setMuseAction(null)}
           onUpdated={(recipient, patch) => {
-            props.onMuseUpdated(recipient, patch);
+            props.onMuseUpdated?.(recipient, patch);
             setMuseAction(null);
           }}
         />
@@ -1429,7 +1432,7 @@ export function AgentsAdminView(props: {
           muse={museAction.muse}
           onClose={() => setMuseAction(null)}
           onDeleted={(recipient) => {
-            props.onMuseDeleted(recipient);
+            props.onMuseDeleted?.(recipient);
             setMuseAction(null);
           }}
         />
