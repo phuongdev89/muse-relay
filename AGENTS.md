@@ -11,6 +11,12 @@
 
 Khi làm một mình, đọc hồ sơ Agency phù hợp nếu có.
 
+## Tài liệu Muse4AI
+
+Trước khi thiết kế, sửa hoặc review phần tích hợp Muse4AI (M4A), mỗi người phụ trách đọc tài liệu M4A liên quan đến phần việc. Bắt đầu từ `README.md` trong checkout `muse4ai` và đọc `desktop/AGENTS.md` khi làm với API desktop. Đối chiếu REST với OpenAPI `GET /v1/openapi.json` của phiên bản M4A đang dùng hoặc với `desktop/src/shared/api/openapi.ts` và `desktop/src/shared/api/schemas.ts` ở checkout tương ứng. Với MCP, xem `agent-kit/muse4ai/references/tools.md`.
+
+Khi gọi team, mỗi thành viên ghi cả nguồn M4A đã đọc vào xác nhận nếu phần việc có tích hợp M4A.
+
 ## Quy trình thay đổi và bàn giao
 
 1. Tạo nhánh riêng từ `main` đã đồng bộ. Tiếp tục trên nhánh đó cho các lượt bổ sung cùng yêu cầu. Giữ các chỉnh sửa đang làm dở ngoài phạm vi.
