@@ -588,3 +588,141 @@ test("2. Desk jobs support existing asset & scene target_key for image/video, va
   const projAfterVid = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
   assert.equal(projAfterVid.body.project.state.scenes[0].video.file_path, vidPath);
 });
+
+test("3. Desk asset jobs handle preceding deletion (shift), target deletion, and same-index replacement safely", async () => {
+  clearWorkerCooldownsForTest();
+  clearInFlightDispatchReservationsForTest();
+  const { ownerId, sessionToken, deskToken } = createOwnerAndDesk();
+  const worker = seedMuse(ownerId, { name: "ShiftWorker", email: "sw@corp.invalid", freePercent: 100 });
+
+  const createProjectWithAssets = async (assets: Array<Record<string, unknown>>) => {
+    const created = await apiJson(
+      "/api/desk/v1/projects",
+      "POST",
+      deskToken,
+      { name: `Asset Shift ${randomUUID()}`, tool_id: "ingredients", muse_recipients: [worker.recipient] },
+      { "idempotency-key": randomUUID() },
+    );
+    assert.equal(created.status, 201);
+    const projectId = created.body.project.id as string;
+    const row = db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(projectId) as { state_json: string };
+    const state = JSON.parse(row.state_json) as Record<string, unknown>;
+    state.assets = assets;
+    db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(JSON.stringify(state), projectId);
+    return projectId;
+  };
+
+  const waitJobDone = async (projectId: string, jobId: string) => {
+    for (let i = 0; i < 60; i++) {
+      const polled = await apiJson(`/api/desk/v1/projects/${projectId}/jobs/${jobId}`, "GET", deskToken);
+      if (polled.body.job?.status === "succeeded" || polled.body.job?.status === "failed") {
+        return polled.body.job as Record<string, any>;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    throw new Error("Timed out waiting for job");
+  };
+
+  // Case A: Preceding asset deleted while job for asset_1 is running -> shifts to index 0 and still links to A1
+  const projShift = await createProjectWithAssets([
+    { id: "asset_0", nameVi: "Đèn cũ", kind: "prop", prompt: "Old lantern", candidates: [] },
+    { id: "asset_1", nameVi: "Kiếm bạc", kind: "prop", prompt: "Silver sword", candidates: [] },
+  ]);
+  const jobShiftRes = await apiJson(
+    `/api/desk/v1/projects/${projShift}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_1", kind: "image", count: 1 },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(jobShiftRes.status, 202);
+  const claimShift = await claimNextMessage(worker.token);
+  assert.ok(claimShift);
+
+  // Delete asset_0 so Silver sword shifts to index 0 (re-normalized id: "asset_0")
+  const rowShift = db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(projShift) as { state_json: string };
+  const stateShift = JSON.parse(rowShift.state_json) as Record<string, unknown>;
+  stateShift.assets = [{ id: "asset_0", nameVi: "Kiếm bạc", kind: "prop", prompt: "Silver sword", candidates: [] }];
+  db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(JSON.stringify(stateShift), projShift);
+
+  const imgShift = await seedTestImage(ownerId, worker.recipient, "sword-shift", claimShift.message.id, claimShift.message.claim_id);
+  await submitResult(claimShift.muse, {
+    message_id: claimShift.message.id,
+    claim_id: claimShift.message.claim_id,
+    status: "done",
+    output: { file_paths: [imgShift] },
+  });
+  const doneShift = await waitJobDone(projShift, jobShiftRes.body.job_id);
+  assert.equal(doneShift.status, "succeeded");
+  const projAfterShift = await apiJson(`/api/tools/projects/${projShift}`, "GET", sessionToken);
+  assert.equal(projAfterShift.body.project.state.assets.length, 1);
+  assert.equal(projAfterShift.body.project.state.assets[0].nameVi, "Kiếm bạc");
+  assert.equal(projAfterShift.body.project.state.assets[0].selected.file_path, imgShift);
+
+  // Case B: Target asset_0 deleted while job is running -> asset_1 shifting into index 0 must NOT be overwritten
+  const projDel = await createProjectWithAssets([
+    { id: "asset_0", nameVi: "Mũ rơm", kind: "prop", prompt: "Straw hat", candidates: [] },
+    { id: "asset_1", nameVi: "Áo choàng", kind: "prop", prompt: "Red cloak", candidates: [] },
+  ]);
+  const jobDelRes = await apiJson(
+    `/api/desk/v1/projects/${projDel}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_0", kind: "image", count: 1 },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(jobDelRes.status, 202);
+  const claimDel = await claimNextMessage(worker.token);
+  assert.ok(claimDel);
+
+  const rowDel = db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(projDel) as { state_json: string };
+  const stateDel = JSON.parse(rowDel.state_json) as Record<string, unknown>;
+  stateDel.assets = [{ id: "asset_0", nameVi: "Áo choàng", kind: "prop", prompt: "Red cloak", candidates: [] }];
+  db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(JSON.stringify(stateDel), projDel);
+
+  const imgDel = await seedTestImage(ownerId, worker.recipient, "hat-deleted", claimDel.message.id, claimDel.message.claim_id);
+  await submitResult(claimDel.muse, {
+    message_id: claimDel.message.id,
+    claim_id: claimDel.message.claim_id,
+    status: "done",
+    output: { file_paths: [imgDel] },
+  });
+  await waitJobDone(projDel, jobDelRes.body.job_id);
+  const projAfterDel = await apiJson(`/api/tools/projects/${projDel}`, "GET", sessionToken);
+  assert.equal(projAfterDel.body.project.state.assets[0].nameVi, "Áo choàng");
+  assert.equal(projAfterDel.body.project.state.assets[0].selected ?? null, null);
+  assert.deepEqual(projAfterDel.body.project.state.assets[0].candidates, []);
+
+  // Case C: Asset at index 0 replaced with a different asset (same positional id) -> replacement must NOT be overwritten
+  const projRep = await createProjectWithAssets([
+    { id: "asset_0", nameVi: "Cốc trà", kind: "prop", prompt: "Ceramic teacup", candidates: [] },
+  ]);
+  const jobRepRes = await apiJson(
+    `/api/desk/v1/projects/${projRep}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_0", kind: "image", count: 1 },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(jobRepRes.status, 202);
+  const claimRep = await claimNextMessage(worker.token);
+  assert.ok(claimRep);
+
+  const rowRep = db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(projRep) as { state_json: string };
+  const stateRep = JSON.parse(rowRep.state_json) as Record<string, unknown>;
+  stateRep.assets = [{ id: "asset_0", nameVi: "Bình hoa", kind: "prop", prompt: "Blue porcelain vase", candidates: [] }];
+  db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(JSON.stringify(stateRep), projRep);
+
+  const imgRep = await seedTestImage(ownerId, worker.recipient, "teacup-replaced", claimRep.message.id, claimRep.message.claim_id);
+  await submitResult(claimRep.muse, {
+    message_id: claimRep.message.id,
+    claim_id: claimRep.message.claim_id,
+    status: "done",
+    output: { file_paths: [imgRep] },
+  });
+  await waitJobDone(projRep, jobRepRes.body.job_id);
+  const projAfterRep = await apiJson(`/api/tools/projects/${projRep}`, "GET", sessionToken);
+  assert.equal(projAfterRep.body.project.state.assets[0].nameVi, "Bình hoa");
+  assert.equal(projAfterRep.body.project.state.assets[0].selected ?? null, null);
+  assert.deepEqual(projAfterRep.body.project.state.assets[0].candidates, []);
+});

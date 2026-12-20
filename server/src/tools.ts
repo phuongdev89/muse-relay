@@ -1243,20 +1243,21 @@ const mergeGenerationResultTx = db.transaction(
 
     const state = parseJsonObject(projRow.state_json);
     if (target.node_type === "asset") {
-      if (!Array.isArray(state.assets)) {
+      const launch = parseDeskLaunchSafe(jobRow.desk_launch_json);
+      const assetIdx = resolveAssetTargetIndex(state.assets, target.scene_index, launch);
+      if (!Array.isArray(state.assets) || assetIdx < 0) {
         return {
           updated_at: projRow.updated_at,
           state_revision: projRow.state_revision,
         };
       }
-      const rawAsset = state.assets[target.scene_index];
+      const rawAsset = state.assets[assetIdx];
       if (!isRecord(rawAsset)) {
         return {
           updated_at: projRow.updated_at,
           state_revision: projRow.state_revision,
         };
       }
-      const launch = parseDeskLaunchSafe(jobRow.desk_launch_json);
       if (hasValidSelectedMedia(rawAsset) && !launch?.reviewCandidates) {
         return {
           updated_at: projRow.updated_at,
@@ -1271,7 +1272,7 @@ const mergeGenerationResultTx = db.transaction(
         created_at: now,
       }));
       const nextAssets = [...state.assets];
-      nextAssets[target.scene_index] = {
+      nextAssets[assetIdx] = {
         ...rawAsset,
         candidates: mergeCandidatesByPath(rawAsset.candidates, newRefs),
         error: null,
@@ -1432,13 +1433,15 @@ const finalizeGenerationJobTx = db.transaction(
 
     const state = parseJsonObject(projRow.state_json);
     if (target.node_type === "asset") {
-      if (!Array.isArray(state.assets)) {
+      const launch = parseDeskLaunchSafe(jobRow.desk_launch_json);
+      const assetIdx = resolveAssetTargetIndex(state.assets, target.scene_index, launch);
+      if (!Array.isArray(state.assets) || assetIdx < 0) {
         return {
           updated_at: projRow.updated_at,
           state_revision: projRow.state_revision,
         };
       }
-      const rawAsset = state.assets[target.scene_index];
+      const rawAsset = state.assets[assetIdx];
       if (!isRecord(rawAsset)) {
         return {
           updated_at: projRow.updated_at,
@@ -1451,12 +1454,12 @@ const finalizeGenerationJobTx = db.transaction(
         (sum, r) => sum + r.file_paths.filter((p) => typeof p === "string" && p.trim().length > 0).length,
         0,
       );
-      const reviewCandidates = parseDeskLaunchSafe(jobRow.desk_launch_json)?.reviewCandidates;
+      const reviewCandidates = launch?.reviewCandidates;
       const nextAssets = [...state.assets];
       let assetModified = false;
       if (!reviewCandidates && !hasSelected && candidates.length === 1 &&
           (jobRow.expected_count <= 1 || totalProducedFiles <= 1)) {
-        nextAssets[target.scene_index] = {
+        nextAssets[assetIdx] = {
           ...rawAsset,
           selected: candidates[0]!,
           selectedJobId: jobRow.id,
@@ -1467,7 +1470,7 @@ const finalizeGenerationJobTx = db.transaction(
         };
         assetModified = true;
       } else if (!hasSelected && candidates.length === 0) {
-        nextAssets[target.scene_index] = {
+        nextAssets[assetIdx] = {
           ...rawAsset,
           error: firstError,
         };
@@ -8086,7 +8089,7 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     listStudioJobRows(projectId, ownerId).some((job) =>
       (job.status === "queued" || job.status === "running") && job.node_type === nodeType &&
       (nodeType === "asset"
-        ? job.scene_index === sceneIndex
+        ? resolveAssetTargetIndex(state.assets, job.scene_index, parseDeskLaunchSafe(job.desk_launch_json)) === sceneIndex
         : (job.scene_id ? job.scene_id === sceneId : job.scene_index === sceneIndex)))
   ) {
     throw new StudioError(409, "scene_job_active");
@@ -8276,6 +8279,18 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     referenceAssetIds: [...new Set<string>(assetIds)],
     characterReferencePaths: scopedCharRefs,
     ...(videoMode ? { videoMode } : {}),
+    ...(nodeType === "asset" && assetNode
+      ? {
+          targetAsset: {
+            ...(nonEmptyString(assetNode.id) ? { id: nonEmptyString(assetNode.id) } : {}),
+            ...(nonEmptyString(assetNode.nameVi) ?? nonEmptyString(assetNode.name)
+              ? { nameVi: nonEmptyString(assetNode.nameVi) ?? nonEmptyString(assetNode.name) }
+              : {}),
+            ...(nonEmptyString(assetNode.kind) ? { kind: nonEmptyString(assetNode.kind) } : {}),
+            prompt,
+          },
+        }
+      : {}),
     conversationId: companion.conversation_id,
   };
 
@@ -8576,9 +8591,10 @@ export const selectDeskStudioFrame = db.transaction(
     const state = parseJsonObject(project.state_json);
     if (isAssetJob) {
       const assets = Array.isArray(state.assets) ? [...state.assets] : [];
-      const rawAsset: unknown = assets[job.scene_index];
-      if (!filePath || !isRecord(rawAsset)) {
-        throw new StudioError(404, "frame_candidate_not_found");
+      const assetIdx = resolveAssetTargetIndex(assets, job.scene_index, launch);
+      const rawAsset: unknown = assetIdx >= 0 ? assets[assetIdx] : null;
+      if (!filePath || assetIdx < 0 || !isRecord(rawAsset)) {
+        throw new StudioError(409, "frame_candidate_stale", "Target asset was removed or replaced.");
       }
       const existingPath = extractSelectedFilePath(rawAsset);
       const selectedJobId = nonEmptyString(rawAsset.selectedJobId);
@@ -8629,7 +8645,7 @@ export const selectDeskStudioFrame = db.transaction(
       const candidates = extractMediaRefObjects(rawAsset.candidates);
       const selected = candidates.find((candidate) => candidate.file_path === filePath);
       if (!selected) throw new StudioError(404, "frame_candidate_not_found");
-      assets[job.scene_index] = {
+      assets[assetIdx] = {
         ...rawAsset,
         selected: { ...selected, asset_id: assetId },
         selectedJobId: job.id,
@@ -8777,6 +8793,51 @@ export const selectDeskStudioFrame = db.transaction(
   },
 );
 
+interface DeskLaunchTargetAsset {
+  id?: string;
+  nameVi?: string;
+  kind?: string;
+  prompt: string;
+}
+
+/**
+ * Resolves the current index of an asset target in `state.assets`, handling
+ * shifts when preceding assets are deleted and rejecting deleted/replaced targets.
+ */
+function resolveAssetTargetIndex(
+  assets: unknown,
+  fallbackIndex: number,
+  launch: DeskLaunch | null,
+): number {
+  if (!Array.isArray(assets)) return -1;
+  const target = launch?.targetAsset;
+  if (!target) {
+    return fallbackIndex >= 0 && fallbackIndex < assets.length && isRecord(assets[fallbackIndex])
+      ? fallbackIndex
+      : -1;
+  }
+  const hasPositionalId = !target.id || /^asset_\d+$/.test(target.id);
+  const matchesIdentity = (entry: unknown): boolean => {
+    if (!isRecord(entry)) return false;
+    if ((nonEmptyString(entry.prompt) ?? "") !== target.prompt) return false;
+    if (target.nameVi !== undefined) {
+      const entryName = nonEmptyString(entry.nameVi) ?? nonEmptyString(entry.name) ?? "";
+      if (entryName !== target.nameVi) return false;
+    }
+    if (target.kind !== undefined && (nonEmptyString(entry.kind) ?? "") !== target.kind) {
+      return false;
+    }
+    if (!hasPositionalId && nonEmptyString(entry.id) !== target.id) {
+      return false;
+    }
+    return true;
+  };
+  if (fallbackIndex >= 0 && fallbackIndex < assets.length && matchesIdentity(assets[fallbackIndex])) {
+    return fallbackIndex;
+  }
+  return assets.findIndex((entry) => matchesIdentity(entry));
+}
+
 interface DeskLaunch {
   prompt: string;
   aspectRatio: string;
@@ -8793,6 +8854,7 @@ interface DeskLaunch {
   preferredAgentRecipient?: string;
   excludeAgentRecipients?: string[];
   videoMode?: "frames" | "ingredients";
+  targetAsset?: DeskLaunchTargetAsset;
   conversationId: string;
 }
 
