@@ -111,16 +111,22 @@ function AccountStatus({ account, vi }: { account: Muse4aiAccount; vi: boolean }
   );
 }
 
-export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefresh }: {
+export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefresh, viewMode, query = "" }: {
   accounts: Muse4aiAccount[];
   error: string;
   loading: boolean;
   onOpen: (id: string) => void;
   onRefresh?: () => void;
+  viewMode?: "cards" | "table";
+  query?: string;
 }) {
   const { lang, t } = useLang();
   const vi = lang === "vi";
-  const [view, setView] = useState<"cards" | "table">("cards");
+  const [localView, setView] = useState<"cards" | "table">("cards");
+  const view = viewMode ?? localView;
+  const search = query.trim().toLowerCase();
+  const visibleAccounts = accounts.filter((account) =>
+    [account.alias, account.id, account.employee?.name].some((value) => value?.toLowerCase().includes(search)));
   const labels = {
     name: vi ? "Tài khoản" : "Account",
     status: vi ? "Trạng thái" : "Status",
@@ -179,12 +185,16 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
     );
   }
 
+  if (search && !visibleAccounts.length && !error && !loading) {
+    return <p className="m4a-empty">{t("agents.emptyFiltered")}</p>;
+  }
+
   return (
     <section className="ov-section m4a-agent-section" aria-labelledby="m4a-accounts-heading">
       <header className="ov-section-head">
         <h3 id="m4a-accounts-heading">{vi ? "Agent Muse4AI" : "Muse4AI agents"} ({accounts.length})</h3>
         <div className="m4a-agent-actions">
-          {accounts.length > 0 && (
+          {viewMode === undefined && accounts.length > 0 && (
             <div className="filter-bar" role="group" aria-label={t("agents.viewMode")}>
               {(["cards", "table"] as const).map((mode) => (
                 <button key={mode} type="button" className={`filter-bar-tab${view === mode ? " on" : ""}`}
@@ -209,9 +219,9 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
             : (vi ? "Muse4AI chưa có tài khoản." : "There are no Muse4AI accounts.")}
         </p>
       )}
-      {accounts.length > 0 && (view === "cards" ? (
+      {visibleAccounts.length > 0 && (view === "cards" ? (
         <div className="agent-admin-grid" aria-busy={loading}>
-          {accounts.map((account) => (
+          {visibleAccounts.map((account) => (
             <article key={account.id} className={`agent-card m4a-agent-card edge-${
               account.group === "ready" ? "ok" : account.group === "busy" ? "busy"
                 : account.group === "waiting" ? "wait" : account.group === "needs_user" ? "bad" : "idle"
@@ -240,7 +250,7 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
         <div className="agent-table-scroll" tabIndex={0} role="region" aria-label={t("agents.viewTable")} aria-busy={loading}>
           <table className="agent-table m4a-agent-table">
             <thead><tr>{Object.entries(labels).map(([key, label]) => <th key={key} scope="col">{label}</th>)}</tr></thead>
-            <tbody>{accounts.map((account) => (
+            <tbody>{visibleAccounts.map((account) => (
               <tr key={account.id}>
                 <th scope="row"><strong>{account.alias}</strong>
                   {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}

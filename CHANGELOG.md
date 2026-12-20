@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Thanh điều khiển trang Agents
+
+- Dùng chung Thẻ/Bảng, tìm kiếm và làm mới cho danh sách agent. Bỏ trạng thái trống của danh sách cũ khi trang đang hiển thị tài khoản M4A.
+
 ## [Unreleased] - Bố cục Agents và ô soạn tin Muse4AI
 
 - Dùng lại Composer của Relay với tab Chat mặc định, đính kèm M4A và giữ nội dung soạn khi gửi thất bại. Danh sách M4A dùng lại kiểu thẻ và bảng của màn Agents.

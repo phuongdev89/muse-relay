@@ -55,7 +55,7 @@ const TAB_HEAD: Record<ConsoleTab, { titleKey: I18nKey; subKey: I18nKey }> = {
  * Agents · Patches (Migrations) · API Keys (+ Request History) · API Docs · Users. */
 export function ConsoleView(props: {
   tab: ConsoleTab;
-  m4aAgents?: React.ReactNode;
+  m4aAgents?: (view: "cards" | "table", query: string) => React.ReactNode;
   currentUser?: OwnerUser;
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
@@ -235,8 +235,8 @@ export function ConsoleView(props: {
 
       {tab === "agents" && (
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabAgents")}>
-          {props.m4aAgents}
           <AgentsAdminView {...restProps} openAIOnly={Boolean(props.m4aAgents)}
+            renderM4aAgents={props.m4aAgents}
             muses={props.m4aAgents ? [] : props.muses} onAddOpenAI={() => setOaiCreateOpen(true)} />
         </div>
       )}

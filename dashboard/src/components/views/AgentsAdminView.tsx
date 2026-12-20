@@ -173,6 +173,7 @@ function WatcherSummary({
 export function AgentsAdminView(props: {
   muses: Muse[];
   openAIOnly?: boolean;
+  renderM4aAgents?: (view: "cards" | "table", query: string) => React.ReactNode;
   openaiAgents: OpenAIAgent[];
   projectAgents: ProjectAgent[];
   fleetSummary: Map<string, MuseFleetSummary>;
@@ -687,7 +688,8 @@ export function AgentsAdminView(props: {
           </div>
         </div>
 
-        {visibleCount === 0 ? (
+        {props.renderM4aAgents?.(viewMode, query)}
+        {visibleCount === 0 ? (!props.renderM4aAgents && (
           <div className="ov-empty-card">
             <p>{totalCount === 0 ? t("agents.emptyAll") : t("agents.emptyFiltered")}</p>
             {totalCount === 0 && (
@@ -711,7 +713,7 @@ export function AgentsAdminView(props: {
               </div>
             )}
           </div>
-        ) : viewMode === "table" ? (
+        )) : viewMode === "table" ? (
           <>
           {filteredMuses.length > 0 && <section className="ov-section" aria-label={t("agents.museSectionAria")}>
             <div className="ov-section-head"><h3>{t("agents.filterMuse")} ({filteredMuses.length})</h3></div>
