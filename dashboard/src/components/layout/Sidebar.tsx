@@ -501,7 +501,7 @@ export function Sidebar(props: {
             )}
           </div>}
 
-          {!props.m4aAccounts && <div className="proj-node">
+          <div className="proj-node">
             <div className={`proj-head${activeStudioToolId || active?.kind === "office" ? " active" : ""}`}>
               <button
                 type="button"
@@ -539,14 +539,6 @@ export function Sidebar(props: {
             </div>
             {studioExpanded && (
               <div className="proj-convs" role="group" aria-label={t("studio.aria")}>
-                <NavigationLink
-                  room={{ kind: "office" }}
-                  className={`conv-nav-item${active?.kind === "office" ? " active" : ""}`}
-                  onClick={() => selectRoom({ kind: "office" })}
-                  title={t("office3d.title")}
-                >
-                  <span className="nm">{t("office3d.title")}</span>
-                </NavigationLink>
                 {STUDIO_TOOLS.map((tool) => (
                   <NavigationLink
                     key={tool.id}
@@ -561,7 +553,7 @@ export function Sidebar(props: {
                 ))}
               </div>
             )}
-          </div>}
+          </div>
         </nav>
 
         <div className="rail-search">

@@ -15,9 +15,10 @@ import {
 import { ErrorMsg } from "../common/ui";
 import "./Muse4aiViews.css";
 
-export function Muse4aiSettingsView({ settings, onSaved }: {
+export function Muse4aiSettingsView({ settings, onSaved, onOpenAccounts }: {
   settings: Muse4aiSettings | null;
   onSaved: (settings: Muse4aiSettings) => void;
+  onOpenAccounts?: () => void;
 }) {
   const { lang } = useLang();
   const vi = lang === "vi";
@@ -55,6 +56,11 @@ export function Muse4aiSettingsView({ settings, onSaved }: {
         <h2 id="m4a-settings-heading">{vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}</h2>
         <p>{vi ? "Nhập địa chỉ API và khóa quyền Staff để tải danh sách agent và mở kênh trực tiếp."
           : "Enter the API endpoint and a Staff key to load agents and open direct channels."}</p>
+        {settings?.configured && onOpenAccounts && (
+          <button type="button" className="btn-ghost" onClick={onOpenAccounts}>
+            {vi ? "Xem tài khoản Muse4AI" : "View Muse4AI accounts"}
+          </button>
+        )}
       </header>
       <form className="m4a-settings" onSubmit={(event) => { event.preventDefault(); void save(false); }}>
         <label htmlFor="m4a-endpoint">{vi ? "Địa chỉ API" : "API endpoint"}</label>

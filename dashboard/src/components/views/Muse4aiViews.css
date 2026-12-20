@@ -165,3 +165,18 @@
   color: var(--color-ok);
   margin: 0;
 }
+
+.m4a-studio-notice {
+  flex-shrink: 0;
+  padding: 8px 12px;
+  margin: 0 0 12px;
+  border: 1px solid var(--color-rule);
+  border-radius: 8px;
+  background: var(--color-paper-2);
+  color: var(--color-ink-2);
+  font-size: var(--text-sm);
+}
+
+.m4a-settings-header .btn-ghost {
+  margin-top: 12px;
+}

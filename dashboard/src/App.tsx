@@ -46,6 +46,7 @@ import { Muse4aiAccountsView, Muse4aiDirectView, Muse4aiSettingsView } from "./c
 import { listMuse4aiAccounts, loadMuse4aiSettings, type Muse4aiAccount, type Muse4aiSettings } from "./lib/muse4ai";
 import { ProjectView } from "./components/views/ProjectView";
 import { ProjectWizard } from "./components/modals/ProjectWizard";
+import { StudioView } from "./components/views/StudioView";
 import { Sidebar } from "./components/layout/Sidebar";
 import { ToastHost, toast } from "./components/common/ui";
 
@@ -568,11 +569,15 @@ export default function App() {
                   {vi ? "Đang tải cài đặt Muse4AI…" : "Loading Muse4AI settings…"}
                 </section>
               ) : isAdmin && !m4aSettingsError ? (
-                <Muse4aiSettingsView settings={m4aSettings} onSaved={(settings) => {
-                  setM4aSettings(settings);
-                  switchRoom({ kind: "settings" }, { replace: true });
-                  void refreshM4aAccounts();
-                }} />
+                <Muse4aiSettingsView
+                  settings={m4aSettings}
+                  onOpenAccounts={() => switchRoom({ kind: "overview" })}
+                  onSaved={(settings) => {
+                    setM4aSettings(settings);
+                    switchRoom({ kind: "overview" }, { replace: true });
+                    if (m4aReady) void refreshM4aAccounts();
+                  }}
+                />
               ) : (
                 <section className="m4a-pane">
                   <h2>{vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}</h2>
@@ -592,12 +597,32 @@ export default function App() {
                     : (m4aAccountsError || (vi ? "Không tìm thấy tài khoản Muse4AI." : "Muse4AI account not found."))}
                 </section>
               )
-            ) : active?.kind === "studio" || active?.kind === "office" || active?.kind === "muse" ? (
+            ) : active?.kind === "studio" ? (
+              <>
+                <p className="m4a-studio-notice" role="status">
+                  {vi ? "Có thể mở và chỉnh sửa dự án. Phát job qua Muse4AI đang tạm khóa."
+                    : "You can open and edit projects. Dispatching jobs through Muse4AI is paused."}
+                </p>
+                <StudioView
+                  toolId={active.toolId}
+                  projectId={active.projectId}
+                  muses={muses}
+                  openaiAgents={openaiAgents}
+                  inspectorOpen={false}
+                  onToggleInspector={toggleInspector}
+                  onSelectProject={(projectId, opts) => switchRoom({
+                    kind: "studio",
+                    toolId: active.toolId,
+                    ...(projectId ? { projectId } : {}),
+                  }, opts)}
+                  onOpenAgentsTab={() => switchRoom({ kind: "agents", tab: "agents" })}
+                />
+              </>
+            ) : active?.kind === "office" || active?.kind === "muse" ? (
               <section className="m4a-pane">
                 <h2>{vi ? "Kênh cũ đã ngừng sử dụng" : "Legacy channel retired"}</h2>
-                <p>{active.kind === "studio"
-                  ? (vi ? "Studio chưa hỗ trợ quy trình sản xuất qua Muse4AI." : "Studio production through Muse4AI is unavailable.")
-                  : (vi ? "Chọn một tài khoản Muse4AI trong danh sách kênh trực tiếp." : "Select a Muse4AI account under direct channels.")}</p>
+                <p>{vi ? "Chọn một tài khoản Muse4AI trong danh sách kênh trực tiếp."
+                  : "Select a Muse4AI account under direct channels."}</p>
               </section>
             ) : active?.kind === "agents" && isAdmin ? (
               <ConsoleView
