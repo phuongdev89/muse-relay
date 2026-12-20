@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Ràng buộc X-Scene-Id và X-Expected-Revision khi gắn asset theo X-Target-Key
+
+- **`server/src/deskResources.ts`:** Khi `POST /api/desk/v1/projects/:id/assets` nhận `X-Target-Key` cho cảnh (`<idx>:startFrame|endFrame`), xác thực `X-Scene-Id` khớp ID cảnh tại `<idx>` (trả `409 scene_target_mismatch` nếu lệch) và hỗ trợ `X-Expected-Revision` (trả `409 revision_conflict` nếu cũ).
+- **Kiểm thử & DB:** Thêm test trong `scripts/desk-gateway-tests.mts`. Không tác động schema/dữ liệu DB (Backup DB/Migration: N/A).
+
 ## [Unreleased] - Ẩn node END và sửa đường nối IMAGES → VIDEO trên canvas Desk/LLM ở chế độ Ingredients
 
 - **`CinemaFlowLlmCanvas.tsx`:** Khi `isIngredients` là `true` (các project `ingredients` do `muse-desk` hoặc LLM Manager điều phối), ẩn node `END` (`{!isIngredients && renderFrameNode("end", ...)}`), đổi nhãn node ảnh thành `${scene.plan.id}_IMAGES`, và nối cạnh dọc `ev-${idx}` từ `startPos` → `videoPos` thay vì `endPos` → `videoPos`.
