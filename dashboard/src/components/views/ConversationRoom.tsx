@@ -214,6 +214,7 @@ export function ConversationRoom(props: {
   onMessageSent?: () => void;
   onThreadActivity?: () => void;
   embedded?: boolean;
+  legacyTransportReadOnly?: boolean;
 }) {
   const { project, conversation: initialConversation, muses, openaiAgents, onPathsChange, embedded = false } = props;
   const [imageMembership, setImageMembership] = useState<{id: string; participants: Conversation["participants"]; revision: number} | null>(null);
@@ -339,7 +340,8 @@ export function ConversationRoom(props: {
 
   const imageAgents = useMemo(() => openaiAgents.filter(a => isImageAgent(a) && !a.archived_at && conversation.participants.some(p => p.kind === "openai" && p.ref === a.id)), [conversation.participants, openaiAgents]);
   const deskGroup = Boolean(conversation.group_id && conversation.desk_production_group);
-  const hasChatParticipants = deskGroup || museParticipants.length + openaiParticipants.length > 0;
+  const transportReadOnly = Boolean(props.legacyTransportReadOnly && (deskGroup || museParticipants.length > 0));
+  const hasChatParticipants = !transportReadOnly && (deskGroup || museParticipants.length + openaiParticipants.length > 0);
   useEffect(() => { setImageMode(!hasChatParticipants); setImageSeed(null); setImageMembersOpen(false); }, [conversation.id, deskGroup]);
   const showImageComposer = imageAgents.length > 0 && (imageMode || !hasChatParticipants);
   useEffect(() => { if (imageAgents.length === 0) setImageMode(false); }, [imageAgents.length]);
@@ -1698,14 +1700,14 @@ export function ConversationRoom(props: {
   // collaborator). Only mixed conversations with a bound group ever carry
   // them; each row is dispatched at most once per session here.
   useEffect(() => {
-    if (!conversation.group_id || conversation.mode !== "mixed") return;
+    if (transportReadOnly || !conversation.group_id || conversation.mode !== "mixed") return;
     for (const row of openaiMsgs) {
       if (row.role !== "agent" || row.status !== "pending" || row.execution_kind === "image" || row.image_job_id || isImageAgent(oaiByRef.get(row.agent_ref ?? ""))) continue;
       if (pendingDispatchedRef.current.has(row.id)) continue;
       pendingDispatchedRef.current.add(row.id);
       void claimAndDispatchPending(row);
     }
-  }, [openaiMsgs, conversation.group_id, conversation.mode]);
+  }, [openaiMsgs, conversation.group_id, conversation.mode, transportReadOnly]);
 
   const latestReplyAt = unifiedItems.reduce((latest, item) => (
     item.side === "muse" && !item.isTyping ? Math.max(latest, item.sortMs || 0) : latest
@@ -2614,6 +2616,7 @@ export function ConversationRoom(props: {
   );
 
   function handleSend(action: RelayMessageAction, params: MessageParams, files: File[]) {
+    if (transportReadOnly) return;
     if (conversation.group_id && /cinemaflow/i.test(params.prompt ?? "")) {
       const errMsg = t("convRoom.cinemaFlowBannedErr");
       setGroupSendError(errMsg);
@@ -3164,7 +3167,7 @@ export function ConversationRoom(props: {
                   ? () => void handleApproveQaMessage(it.messageId!)
                   : undefined
               }
-              onRetry={it.retryTempId ? () => retrySend(it.retryTempId!) : undefined}
+              onRetry={!transportReadOnly && it.retryTempId ? () => retrySend(it.retryTempId!) : undefined}
               footer={it.footer}
               statusText={it.statusText}
             >
@@ -3198,7 +3201,7 @@ export function ConversationRoom(props: {
                     <span />
                     <span />
                   </div>
-                  {it.canAskProgress && it.messageId && (
+                  {!transportReadOnly && it.canAskProgress && it.messageId && (
                     <AskProgressControl
                       messageId={it.messageId}
                       probeState={progressProbes[it.messageId]}
@@ -3280,6 +3283,10 @@ export function ConversationRoom(props: {
       </div>}
       {imageAgents.length > 0 && <div className="image-composer-slot" hidden={!showImageComposer}><ImageComposer key={conversation.id} conversation={conversation} agents={imageAgents} seed={imageSeed} onSubmitted={job => {mergeImageJobs([job]); props.onMessageSent?.(); props.onThreadActivity?.(); forceScrollRef.current = true;}}/></div>}
       {groupSendError && <ErrorMsg text={groupSendError} />}
+      {transportReadOnly && <p className="muted m4a-history-note">
+        {lang === "vi" ? "Chỉ đọc lịch sử kênh này. Mở kênh trực tiếp để chat qua Muse4AI."
+          : "This channel shows chat history. Use a direct channel to chat through Muse4AI."}
+      </p>}
       <Composer
         hidden={showImageComposer || !hasChatParticipants}
         compact={embedded}

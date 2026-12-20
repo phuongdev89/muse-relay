@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Dashboard kết nối trực tiếp Muse4AI
+
+- Thêm màn thiết lập endpoint và API key Muse4AI sau đăng nhập. Relay lưu key mã hóa phía server và xác minh quyền Staff trước khi kết nối. Danh sách tài khoản lấy ID, trạng thái, quota và khả năng thực thi trực tiếp từ Muse4AI.
+- Mỗi kênh chat trực tiếp gắn với một hội thoại Muse4AI theo ID tài khoản. Relay lưu timeline và quyền truy cập file. Muse4AI giữ nội dung file và tài nguyên tham chiếu.
+- API Keys dùng REST Muse4AI cho danh sách model và chat theo định dạng OpenAI. OpenAI Agent, Agent tạo ảnh, KOC và quản lý người dùng vẫn có luồng riêng.
+- Tắt mặc định HTTP, WebSocket và tác vụ nền của relay-helper. Studio production cần Muse4AI hỗ trợ đủ hợp đồng phân bổ. Các bảng lịch sử v2 được giữ. Các bảng SQLite mới được thêm khi khởi động.
+
 ## [Unreleased] - Relay v3 qua Muse4AI cho chat Dashboard
 
 - Thêm kết nối REST Muse4AI phía server cho chat riêng và phòng chung đủ điều kiện. Chat lưu job, ánh xạ hội thoại và khóa gửi lại trong SQLite. Phòng chung lưu mốc giao riêng theo agent, gửi phần lịch sử chưa giao khi có mention và giữ timeline v2 để tra cứu.

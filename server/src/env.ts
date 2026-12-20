@@ -58,6 +58,7 @@ export interface EnvConfig {
 }
 
 const rawPublicBaseUrl = optionalEnv("PUBLIC_BASE_URL");
+export const legacyHelperEnabled = optionalEnv("RELAY_ENABLE_LEGACY_HELPER") === "true";
 
 export const env: EnvConfig = {
   port: parsePort(optionalEnv("PORT")),

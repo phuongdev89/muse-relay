@@ -27,6 +27,7 @@ export function roomToPath(room: ActiveRoom): string {
   if (room.kind === "conversation") {
     return `/project/${encodeURIComponent(room.projectId)}/conv/${encodeURIComponent(room.conversationId)}`;
   }
+  if (room.kind === "m4a") return `/m4a/${encodeURIComponent(room.accountId)}`;
   if (room.kind === "project") {
     return `/project/${encodeURIComponent(room.projectId)}`;
   }
@@ -48,6 +49,9 @@ function segmentsToRoom(parts: string[]): ActiveRoom {
   if (parts[0] === "agents") {
     if (parts[1] === "dashboard") return { kind: "overview" };
     return { kind: "agents", tab: parseConsoleTab(parts[1]) };
+  }
+  if (parts[0] === "m4a" && parts[1]) {
+    return { kind: "m4a", accountId: safeDecode(parts[1]) };
   }
   if (parts[0] === "muse" && parts[1]) {
     return { kind: "muse", recipient: safeDecode(parts[1]) };

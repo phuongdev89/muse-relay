@@ -55,6 +55,7 @@ const TAB_HEAD: Record<ConsoleTab, { titleKey: I18nKey; subKey: I18nKey }> = {
  * Agents · Patches (Migrations) · API Keys (+ Request History) · API Docs · Users. */
 export function ConsoleView(props: {
   tab: ConsoleTab;
+  m4aAgents?: React.ReactNode;
   currentUser?: OwnerUser;
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
@@ -64,10 +65,10 @@ export function ConsoleView(props: {
   onToggleInspector: () => void;
   onSwitchTab: (tab: ConsoleTab) => void;
   onRefresh: () => void;
-  onAddMuse: () => void;
+  onAddMuse?: () => void;
   onOpenMuseGuide?: (muse: Muse) => void;
-  onOpenMuseRoom: (recipient: string) => void;
-  onMuseUpdated: (
+  onOpenMuseRoom?: (recipient: string) => void;
+  onMuseUpdated?: (
     recipient: string,
     patch: {
       name?: string;
@@ -78,7 +79,7 @@ export function ConsoleView(props: {
     },
   ) => void;
   onMuseRotated?: () => void;
-  onMuseDeleted: (recipient: string) => void;
+  onMuseDeleted?: (recipient: string) => void;
   onOpenAIChanged: () => void;
 }) {
   const { t } = useLang();
@@ -105,7 +106,7 @@ export function ConsoleView(props: {
           <h2>{t(desktopDocs ? "keys.deskDocsTitle" : head.titleKey)}</h2>
           <span className="sub">
             {tab === "agents"
-              ? t("agents.sub", { muses: props.muses.length, openai: props.openaiAgents.length })
+              ? props.m4aAgents ? undefined : t("agents.sub", { muses: props.muses.length, openai: props.openaiAgents.length })
               : t(desktopDocs ? "keys.deskDocsSubtitle" : head.subKey)}
           </span>
         </div>
@@ -113,6 +114,7 @@ export function ConsoleView(props: {
         <div className="pane-head-actions">
           {tab === "agents" ? (
             <>
+              {!props.m4aAgents && <>
               <button
                 type="button"
                 className="btn-ghost"
@@ -125,6 +127,7 @@ export function ConsoleView(props: {
                 <PlusIcon size={14} />
                 <span>{t("agents.addMuse")}</span>
               </button>
+              </>}
               <button
                 type="button"
                 className="btn"
@@ -166,7 +169,7 @@ export function ConsoleView(props: {
                 <span className="hide-xs">{t("common.refresh")}</span>
               </button>
             </>
-          ) : tab === "migrations" ? (
+          ) : tab === "migrations" && !props.m4aAgents ? (
             <button
               type="button"
               className="btn-ghost"
@@ -214,7 +217,7 @@ export function ConsoleView(props: {
               <span>{t("keys.backToKeys")}</span>
             </button>
           ) : null}
-          {(tab === "agents" || tab === "migrations") && (
+          {!props.m4aAgents && (tab === "agents" || tab === "migrations") && (
             <button
               type="button"
               className={`btn-ghost btn-inspector-toggle${inspectorOpen ? " active" : ""}`}
@@ -232,7 +235,9 @@ export function ConsoleView(props: {
 
       {tab === "agents" && (
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabAgents")}>
-          <AgentsAdminView {...restProps} onAddOpenAI={() => setOaiCreateOpen(true)} />
+          {props.m4aAgents}
+          <AgentsAdminView {...restProps} openAIOnly={Boolean(props.m4aAgents)}
+            muses={props.m4aAgents ? [] : props.muses} onAddOpenAI={() => setOaiCreateOpen(true)} />
         </div>
       )}
       {tab === "kocs" && (
@@ -244,7 +249,7 @@ export function ConsoleView(props: {
           />
         </div>
       )}
-      {tab === "migrations" && (
+      {tab === "migrations" && !props.m4aAgents && (
         <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabMigrations")}>
           <MigrationsView onFleetChanged={props.onRefresh} />
         </div>

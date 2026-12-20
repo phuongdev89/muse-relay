@@ -1,5 +1,4 @@
-import "../env.js";
-import { createHash } from "node:crypto";
+import { muse4aiEnvironmentConnection, type Muse4aiConnection } from "./settingsStore.js";
 
 export interface Muse4aiOutput {
   asset_id: string;
@@ -22,8 +21,6 @@ export interface Muse4aiJob {
   outputs: Muse4aiOutput[];
 }
 
-const base = process.env.MUSE4AI_BASE_URL?.trim();
-const key = process.env.MUSE4AI_API_KEY?.trim();
 const accountMap = new Map<string, string>();
 const configuredAccounts = process.env.MUSE4AI_ACCOUNT_MAP?.trim();
 
@@ -46,22 +43,12 @@ if (configuredAccounts) {
   }
 }
 
-if (base) {
-  const url = new URL(base);
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
-      url.pathname !== "/" || url.search || url.hash) {
-    throw new Error("MUSE4AI_BASE_URL must be an HTTP(S) origin");
-  }
-}
-
 export function muse4aiConfigured(): boolean {
-  return Boolean(base && key);
+  return muse4aiEnvironmentConnection !== null;
 }
 
 /** Persisted alongside a job to prevent a retry using a different account server or credential. */
-export const muse4aiConnectionId = base && key
-  ? createHash("sha256").update(JSON.stringify([new URL(base).origin, key])).digest("hex")
-  : null;
+export const muse4aiConnectionId = muse4aiEnvironmentConnection?.id ?? null;
 
 export function muse4aiAccountFor(recipient: string): string | undefined {
   return accountMap.get(recipient.trim().toLowerCase());
@@ -79,19 +66,23 @@ export class Muse4aiApiError extends Error {
   }
 }
 
-async function request(path: string, init: RequestInit = {}): Promise<Response> {
-  if (!base || !key) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
+async function request(
+  path: string,
+  init: RequestInit = {},
+  connection = muse4aiEnvironmentConnection,
+): Promise<Response> {
+  if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${key}`);
-  const response = await fetch(new URL(path, base), {
+  headers.set("Authorization", `Bearer ${connection.apiKey}`);
+  const response = await fetch(new URL(path, connection.origin), {
     ...init,
     headers,
     redirect: "error",
-    signal: AbortSignal.timeout(30_000),
+    signal: init.signal ?? AbortSignal.timeout(30_000),
   });
   if (!response.ok) {
     const detail = await response.json().catch(() => null);
-    const code = typeof detail?.code === "string" ? detail.code : "request_failed";
+    const code = typeof detail?.code === "string" && /^[a-z0-9_]{1,80}$/.test(detail.code) ? detail.code : "request_failed";
     throw new Muse4aiApiError(response.status, code);
   }
   return response;
@@ -103,7 +94,7 @@ export async function createMuse4aiChat(input: {
   account: string;
   attachments?: string[];
   idempotencyKey: string;
-}): Promise<Muse4aiJob> {
+}, connection?: Muse4aiConnection): Promise<Muse4aiJob> {
   const response = await request("/v1/jobs", {
     method: "POST",
     headers: { "Content-Type": "application/json", "Idempotency-Key": input.idempotencyKey },
@@ -114,21 +105,21 @@ export async function createMuse4aiChat(input: {
       conversation_id: input.conversationId,
       attachments: input.attachments,
     }),
-  });
+  }, connection);
   const result = await response.json() as { jobs: Muse4aiJob[] };
   const job = result.jobs?.[0];
   if (!job?.id || job.kind !== "chat") throw new Error("muse4ai_invalid_job");
   return job;
 }
 
-export async function getMuse4aiJob(id: string): Promise<Muse4aiJob> {
-  const response = await request(`/v1/jobs/${encodeURIComponent(id)}`);
+export async function getMuse4aiJob(id: string, connection?: Muse4aiConnection): Promise<Muse4aiJob> {
+  const response = await request(`/v1/jobs/${encodeURIComponent(id)}`, {}, connection);
   const job = await response.json() as Muse4aiJob;
   if (job?.id !== id) throw new Error("muse4ai_invalid_job");
   return job;
 }
 
-export async function uploadMuse4aiReference(bytes: Buffer, filename: string): Promise<string> {
+export async function uploadMuse4aiReference(bytes: Buffer, filename: string, connection?: Muse4aiConnection): Promise<string> {
   const response = await request("/v1/references", {
     method: "POST",
     headers: {
@@ -136,12 +127,118 @@ export async function uploadMuse4aiReference(bytes: Buffer, filename: string): P
       "X-File-Name": encodeURIComponent(filename),
     },
     body: new Uint8Array(bytes),
-  });
+  }, connection);
   const result = await response.json() as { reference_id?: string };
   if (!result.reference_id) throw new Error("muse4ai_invalid_reference");
   return result.reference_id;
 }
 
-export function downloadMuse4aiAsset(id: string): Promise<Response> {
-  return request(`/v1/assets/${encodeURIComponent(id)}/content`);
+export function downloadMuse4aiAsset(id: string, connection?: Muse4aiConnection): Promise<Response> {
+  return request(`/v1/assets/${encodeURIComponent(id)}/content`, {}, connection);
+}
+
+interface Muse4aiQuota {
+  plan: string | null;
+  weekly_used_percent: number | null;
+  weekly_resets_label: string | null;
+  weekly_resets_at: string | null;
+  additional_remaining_label: string | null;
+  additional_used_percent: number | null;
+  additional_expiry_label: string | null;
+  observed_at: string | null;
+  stale: boolean;
+  tier: string;
+}
+
+interface Muse4aiExecution {
+  mode: string;
+  active_path: string | null;
+  http_state: string;
+  reason: string | null;
+  since: string | null;
+  next_probe_at: string | null;
+  running_http: number;
+  running_ui: number;
+  max_concurrent: number;
+  ui_max_concurrent: number;
+}
+
+interface Muse4aiAccountStatus {
+  alias: string;
+  group: string;
+  waiting_until: string | null;
+  quota: Muse4aiQuota;
+  execution?: Muse4aiExecution;
+}
+
+interface Muse4aiAccountRecord {
+  id: string;
+  alias: string;
+  group: string;
+  state: string;
+  employee: { id: string; handle: string; name: string } | null;
+  available: boolean;
+  media_rotation: boolean;
+  media_when_staffed: boolean;
+  max_concurrent: number;
+}
+
+export interface Muse4aiAccount extends Muse4aiAccountRecord {
+  account: string;
+  waiting_until: string | null;
+  quota: Muse4aiQuota | null;
+  execution: Muse4aiExecution | null;
+}
+
+interface Muse4aiStatus {
+  service: "muse4ai";
+  version: string;
+  accounts: { items: Muse4aiAccountStatus[] };
+  capabilities: Record<string, boolean>;
+  limits: Record<string, number>;
+  key: { scope: string };
+}
+
+export async function getMuse4aiStatus(connection: Muse4aiConnection): Promise<Muse4aiStatus> {
+  const response = await request("/v1/status", { signal: AbortSignal.timeout(8_000) }, connection);
+  const status = await response.json() as Partial<Muse4aiStatus>;
+  if (status?.service !== "muse4ai" || typeof status.version !== "string" ||
+      !Array.isArray(status.accounts?.items) || typeof status.key?.scope !== "string") {
+    throw new Muse4aiApiError(502, "muse4ai_invalid_status");
+  }
+  return status as Muse4aiStatus;
+}
+
+export async function listMuse4aiAccounts(
+  connection: Muse4aiConnection,
+  status?: Muse4aiStatus,
+): Promise<Muse4aiAccount[]> {
+  status ??= await getMuse4aiStatus(connection);
+  if (status.key.scope !== "staff") throw new Muse4aiApiError(403, "muse4ai_staff_scope_required");
+  const response = await request("/v1/accounts", { signal: AbortSignal.timeout(8_000) }, connection);
+  const data = await response.json() as { accounts?: Muse4aiAccountRecord[] };
+  if (!Array.isArray(data?.accounts)) throw new Muse4aiApiError(502, "muse4ai_invalid_accounts");
+  const statusByAlias = new Map(status.accounts.items.map((item) => [item.alias, item]));
+  return data.accounts.map((record) => {
+    if (typeof record?.id !== "string" || !record.id ||
+        typeof record.alias !== "string" || !record.alias) {
+      throw new Muse4aiApiError(502, "muse4ai_invalid_accounts");
+    }
+    const info = statusByAlias.get(record.alias);
+    return {
+      id: record.id,
+      alias: record.alias,
+      account: record.alias,
+      group: record.group,
+      state: record.state,
+      employee: record.employee,
+      available: record.available,
+      media_rotation: record.media_rotation,
+      media_when_staffed: record.media_when_staffed,
+      max_concurrent: record.max_concurrent,
+      waiting_until: info?.waiting_until ?? null,
+      quota: info?.quota ?? null,
+      execution: info?.execution ?? null,
+    };
+  });
 }

@@ -1,0 +1,109 @@
+.m4a-pane {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-width: 0;
+  padding: clamp(16px, 3vw, 32px);
+}
+
+.m4a-heading, .m4a-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.m4a-settings, .m4a-composer {
+  display: grid;
+  align-items: start;
+  gap: 10px;
+  max-width: 560px;
+}
+
+.m4a-actions {
+  justify-content: flex-start;
+}
+
+.m4a-accounts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+  gap: 12px;
+}
+
+.m4a-account, .m4a-message {
+  min-width: 0;
+  border: 1px solid var(--border, #656565);
+  border-radius: 10px;
+  padding: 14px;
+  overflow-wrap: anywhere;
+}
+
+.m4a-account dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  gap: 8px 14px;
+}
+
+.m4a-account dd {
+  margin: 0;
+  text-align: end;
+}
+
+.m4a-direct {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  height: 100%;
+}
+
+.m4a-transcript, .m4a-attachments {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.m4a-transcript {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  overflow: auto;
+}
+
+.m4a-transcript li {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+}
+
+.m4a-message {
+  justify-self: start;
+  max-width: 95%;
+  white-space: pre-wrap;
+}
+
+.m4a-message p {
+  margin: 4px 0;
+}
+
+.m4a-message a {
+  display: block;
+}
+
+.m4a-owner {
+  justify-self: end;
+}
+
+.m4a-composer {
+  max-width: none;
+  min-width: 0;
+  grid-area: -2 / 1;
+}
+
+.m4a-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.m4a-history-note {
+  padding: 8px 16px;
+}

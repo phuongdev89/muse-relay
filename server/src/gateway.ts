@@ -1,13 +1,14 @@
-// Idempotency note: POST /v1/chat/completions (muse path),
+// Legacy helper mode: POST /v1/chat/completions,
 // /v1/images/generations, /v1/images/edits, /v1/videos/generations,
 // /v1/videos/edits and /v1/conversations/{id}/messages enqueue a NEW relay
 // job on every call — a client retry therefore runs the generation again
 // instead of resuming the first job. This intentionally matches OpenAI behavior, where
 // retrying a generation endpoint is a fresh billable operation; /v1 does not
-// offer an idempotency-key mechanism yet.
+// offer an idempotency-key mechanism for helper jobs. Muse4AI chat accepts
+// Idempotency-Key, scoped to the calling Relay key before forwarding upstream.
 //
-// The gateway is MUSE-ONLY: every model id is one configured muse (name slug,
-// legacy `muse/<recipient>` still accepted as an alias). OpenAI-agent
+// In Muse4AI mode model IDs are account IDs. The rollback helper mode exposes
+// name slugs (or `muse/<recipient>` aliases). OpenAI-agent
 // passthrough was removed — calling the upstream directly is faster than
 // relaying it through here. The router is mounted at /v1 and at the /api/v1
 // alias (owner habit from the old serve.py); both share one rate-limit bucket
@@ -38,7 +39,14 @@ import {
   fetchResourceTempLink,
   validateResourcePath,
 } from "./resources.js";
-import { env, isSubmitFrozen } from "./env.js";
+import { env, isSubmitFrozen, legacyHelperEnabled } from "./env.js";
+import { getMuse4aiConnection } from "./muse4ai/settingsStore.js";
+import {
+  completeMuse4aiGatewayChat,
+  listMuse4aiGatewayModels,
+  MUSE4AI_OPENAPI_DOCUMENT,
+  toMuse4aiGatewayError,
+} from "./muse4ai/openaiCompat.js";
 import { relayEvents } from "./events.js";
 import {
   linkGatewayFilesToConversation,
@@ -784,11 +792,28 @@ function modelCreatedUnix(createdAt: string): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+function sendMuse4aiNotConfigured(res: Response, entry: UsageEntry): void {
+  sendOpenAIError(res, entry, 503, "m4a_not_configured", "Connect Muse4AI in Relay settings.", "api_error");
+}
+
 // ---- GET /v1/models -----------------------------------------------------------
 
 async function handleModels(req: Request, res: Response): Promise<void> {
   const key = req.apiKey as ApiKeyContext;
   const entry = attachUsageLogger(res, key, "/v1/models");
+  const m4a = getMuse4aiConnection(key.owner_id);
+  if (m4a) {
+    try {
+      res.json({ object: "list", data: await listMuse4aiGatewayModels(m4a) });
+    } catch (error) {
+      sendMuse4aiGatewayError(res, entry, error);
+    }
+    return;
+  }
+  if (!legacyHelperEnabled) {
+    sendMuse4aiNotConfigured(res, entry);
+    return;
+  }
   const muses = await listOwnerMuses(key.owner_id);
   if (!muses) {
     sendOpenAIError(res, entry, 502, "upstream_error", "Failed to list models.", "api_error");
@@ -816,6 +841,12 @@ function sendSseHeaders(res: Response): void {
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Connection", "keep-alive");
   res.flushHeaders();
+}
+
+function sendMuse4aiGatewayError(res: Response, entry: UsageEntry, error: unknown): void {
+  const failure = toMuse4aiGatewayError(error);
+  if (failure.status === 429) res.setHeader("Retry-After", "60");
+  sendOpenAIError(res, entry, failure.status, failure.code, failure.message, failure.type);
 }
 
 async function handleMuseChat(
@@ -954,6 +985,10 @@ async function handleChatCompletions(
     model?: unknown;
     messages?: unknown;
     stream?: unknown;
+    n?: unknown;
+    tools?: unknown;
+    functions?: unknown;
+    response_format?: unknown;
   };
 
   const modelName = typeof body.model === "string" ? body.model.trim() : "";
@@ -967,6 +1002,61 @@ async function handleChatCompletions(
     return;
   }
   const stream = body.stream === true;
+
+  const m4a = getMuse4aiConnection(key.owner_id);
+  if (m4a) {
+    if (isSubmitFrozen()) {
+      sendOpenAIError(res, entry, 503, "submit_frozen", "Message submissions are temporarily frozen.", "api_error");
+      return;
+    }
+    if ((body.n !== undefined && body.n !== 1) || body.tools !== undefined ||
+        body.functions !== undefined || body.response_format !== undefined) {
+      sendOpenAIError(res, entry, 400, "unsupported_parameter", "Muse4AI chat supports one text response without tools or custom response formats.");
+      return;
+    }
+    const abort = new AbortController();
+    const onClose = () => abort.abort();
+    res.once("close", onClose);
+    const requestKey = req.get("Idempotency-Key");
+    try {
+      const result = await completeMuse4aiGatewayChat({
+        connection: m4a, keyId: key.id, requestKey, model: modelName,
+        messages: body.messages, signal: abort.signal,
+      });
+      if (abort.signal.aborted) return;
+      const { id, text: content, prompt } = result;
+      const created = Math.floor(Date.now() / 1000);
+      const model = modelName;
+      entry.prompt_tokens = estimateTokens(prompt);
+      entry.completion_tokens = estimateTokens(content);
+      if (stream) {
+        sendSseHeaders(res);
+        const chunk = { id, object: "chat.completion.chunk", created, model };
+        res.write(`data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+        res.end("data: [DONE]\n\n");
+      } else {
+        res.json({
+          id, object: "chat.completion", created, model,
+          choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+          usage: {
+            prompt_tokens: entry.prompt_tokens,
+            completion_tokens: entry.completion_tokens,
+            total_tokens: entry.prompt_tokens + entry.completion_tokens,
+          },
+        });
+      }
+    } catch (error) {
+      if (!abort.signal.aborted) sendMuse4aiGatewayError(res, entry, error);
+    } finally {
+      res.off("close", onClose);
+    }
+    return;
+  }
+  if (!legacyHelperEnabled) {
+    sendMuse4aiNotConfigured(res, entry);
+    return;
+  }
 
   // Muse-only chat: every model resolves to a configured muse and runs as a
   // signed relay job (submit + poll). The former OpenAI-agent passthrough was
@@ -3869,8 +3959,9 @@ function handleV1Error(
  */
 function buildGatewayRouter(): Router {
   const v1 = express.Router();
-  v1.get("/openapi.json", (_req, res) => {
-    res.json(OPENAPI_DOCUMENT);
+  v1.get("/openapi.json", (req, res) => {
+    const legacy = legacyHelperEnabled && req.query.transport !== "m4a";
+    res.json(legacy ? OPENAPI_DOCUMENT : MUSE4AI_OPENAPI_DOCUMENT);
   });
 
   v1.use(requireApiKey);
@@ -3879,6 +3970,24 @@ function buildGatewayRouter(): Router {
   const jsonParser = express.json({ limit: "2mb" });
   v1.get("/models", handleModels);
   v1.post("/chat/completions", jsonParser, handleChatCompletions);
+  v1.use((req, res, next) => {
+    const feature = req.path.toLowerCase().split("/")[1] ?? "";
+    if (!req.apiKey || !["images", "videos", "conversations", "projects"].includes(feature)) {
+      next();
+      return;
+    }
+    const configured = getMuse4aiConnection(req.apiKey.owner_id) !== null;
+    if (legacyHelperEnabled && !configured) {
+      next();
+      return;
+    }
+    const entry = attachUsageLogger(res, req.apiKey, `/v1/${feature}`);
+    if (configured) {
+      sendOpenAIError(res, entry, 501, "m4a_operation_unavailable", "This operation is unavailable through Relay's Muse4AI connection.");
+    } else {
+      sendMuse4aiNotConfigured(res, entry);
+    }
+  });
   v1.post("/images/generations", jsonParser, handleImagesGenerations);
   v1.post(
     "/images/edits",

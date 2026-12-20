@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRailPreference } from "./lib/useRailPreference";
 import { PwaInstallPrompt } from "./components/layout/PwaInstallPrompt";
 import {
   fetchFleetActivity,
   fetchMe,
-  fetchUsageReports,
   FLEET_ACTIVITY_PAGE_SIZE,
   listConversations,
   listMuses,
@@ -33,37 +32,26 @@ import type {
   Conversation,
   FleetActivityItem,
   Muse,
-  MuseNotification,
   OpenAIAgent,
   Project,
   ProjectAgent,
 } from "./types";
-import { AddMuseWizard } from "./components/modals/AddMuseWizard";
 import { ConsoleView } from "./components/views/ConsoleView";
 import { ConversationRoom } from "./components/views/ConversationRoom";
 import { MenuIcon, PanelRightIcon, StarIcon } from "./components/common/Icons";
 import { InspectorPanel } from "./components/layout/InspectorPanel";
 import { LoginView } from "./components/layout/LoginView";
-import {
-  ClearMuseHistoryDialog,
-  DeleteDialog,
-  EditDialog,
-  RotateDialog,
-} from "./components/modals/MuseManage";
-import { MuseRoom } from "./components/views/MuseRoom";
 import { NewConversationModal } from "./components/modals/NewConversationModal";
-import { Office3DView } from "./components/office/Office3DView";
-import { OverviewView } from "./components/views/OverviewView";
-import { RuntimeSettingsView } from "./components/views/RuntimeSettingsView";
+import { Muse4aiAccountsView, Muse4aiDirectView, Muse4aiSettingsView } from "./components/views/Muse4aiViews";
+import { listMuse4aiAccounts, loadMuse4aiSettings, type Muse4aiAccount, type Muse4aiSettings } from "./lib/muse4ai";
 import { ProjectView } from "./components/views/ProjectView";
 import { ProjectWizard } from "./components/modals/ProjectWizard";
 import { Sidebar } from "./components/layout/Sidebar";
-import { StudioView } from "./components/views/StudioView";
 import { ToastHost, toast } from "./components/common/ui";
 
 const INSPECTOR_KEY = "muse_relay_inspector";
 const FLEET_POLL_MS = 10000;
-const USAGE_REPORTS_POLL_MS = 60000;
+const EMPTY_USAGE_REPORTS = new Map<string, UsageReport>();
 
 function readDesktopInspectorPref(): boolean {
   try {
@@ -74,53 +62,59 @@ function readDesktopInspectorPref(): boolean {
 }
 
 export default function App() {
-  const { t } = useLang();
+  const { t, lang } = useLang();
   const [booted, setBooted] = useState(false);
   const [ownerEmail, setOwnerEmail] = useState("");
   const [currentUser, setCurrentUser] = useState<OwnerUser | null>(null);
   const isAdmin = currentUser?.role === "admin";
+  const [m4aSettings, setM4aSettings] = useState<Muse4aiSettings | null>(null);
+  const [m4aSettingsError, setM4aSettingsError] = useState("");
+  const [m4aSettingsLoading, setM4aSettingsLoading] = useState(true);
+  const [m4aAccounts, setM4aAccounts] = useState<Muse4aiAccount[]>([]);
+  const [m4aAccountsError, setM4aAccountsError] = useState("");
+  const [m4aAccountsLoading, setM4aAccountsLoading] = useState(false);
+  const m4aReady = m4aSettings?.configured === true;
+  const vi = lang === "vi";
+
+  const refreshM4aSettings = useCallback(async () => {
+    setM4aSettingsLoading(true);
+    const result = await loadMuse4aiSettings();
+    setM4aSettings(result.settings);
+    setM4aSettingsError(result.error ?? "");
+    setM4aSettingsLoading(false);
+  }, []);
+
+  const refreshM4aAccounts = useCallback(async () => {
+    setM4aAccountsLoading(true);
+    const result = await listMuse4aiAccounts();
+    if (!result.error) setM4aAccounts(result.accounts);
+    setM4aAccountsError(result.error ?? "");
+    setM4aAccountsLoading(false);
+  }, []);
+
+  useEffect(() => {
+    if (ownerEmail) void refreshM4aSettings();
+  }, [ownerEmail, refreshM4aSettings]);
+
+  useEffect(() => {
+    if (!ownerEmail || !m4aReady) return;
+    void refreshM4aAccounts();
+    const timer = window.setInterval(() => { if (!document.hidden) void refreshM4aAccounts(); }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [ownerEmail, m4aReady, refreshM4aAccounts]);
   const [muses, setMuses] = useState<Muse[]>([]);
   const [openaiAgents, setOpenaiAgents] = useState<OpenAIAgent[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectAgents, setProjectAgents] = useState<ProjectAgent[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [active, setActive] = useState<ActiveRoom>(null);
-  const [activeStudioChat, setActiveStudioChat] = useState<{
-    projectId: string;
-    conversationId: string | null;
-  } | null>(null);
-  const [studioChatSyncSettledId, setStudioChatSyncSettledId] = useState<string | null>(null);
-  const syncedStudioConvoIdRef = useRef<string | null>(null);
-  const conversationsRef = useRef(conversations);
-  conversationsRef.current = conversations;
-  const projectsRef = useRef(projects);
-  projectsRef.current = projects;
-
   const [fleetItems, setFleetItems] = useState<FleetActivityItem[]>([]);
-  const [fleetNotifications, setFleetNotifications] = useState<MuseNotification[]>([]);
-  const [fleetLoading, setFleetLoading] = useState(false);
-  const [fleetError, setFleetError] = useState("");
-  const [fleetUpdatedAt, setFleetUpdatedAt] = useState<Date | null>(null);
 
-  // Latest AI-quota report per lowercase recipient — feeds the Sidebar direct
-  // channel progress rings (best-effort display, errors ignored silently).
-  const [usageReports, setUsageReports] = useState<Map<string, UsageReport>>(
-    new Map(),
-  );
-
-  const [museWizard, setMuseWizard] = useState<{
-    open: boolean;
-    muse: Muse | null;
-  }>({ open: false, muse: null });
   const [projectWizard, setProjectWizard] = useState<{
     open: boolean;
     project: Project | null;
   }>({ open: false, project: null });
   const [newConvProject, setNewConvProject] = useState<Project | null>(null);
-  const [museDialog, setMuseDialog] = useState<
-    "edit" | "rotate" | "delete" | "clear" | null
-  >(null);
-  const [museRefreshTick, setMuseRefreshTick] = useState(0);
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   // Initialized straight from localStorage so the rail never flashes wide on
@@ -193,65 +187,16 @@ export default function App() {
     return data;
   }, []);
 
-  const activeStudioConvoId =
-    active?.kind === "studio" &&
-    active.projectId &&
-    activeStudioChat?.projectId === active.projectId
-      ? activeStudioChat.conversationId
-      : null;
-
-  useEffect(() => {
-    if (!activeStudioConvoId) {
-      syncedStudioConvoIdRef.current = null;
-      setStudioChatSyncSettledId(null);
-      return;
-    }
-    const conv = conversationsRef.current.find((c) => c.id === activeStudioConvoId);
-    const hasProject = conv ? projectsRef.current.some((p) => p.id === conv.project_id) : false;
-    if (conv && hasProject) {
-      syncedStudioConvoIdRef.current = activeStudioConvoId;
-      setStudioChatSyncSettledId(activeStudioConvoId);
-      return;
-    }
-    if (syncedStudioConvoIdRef.current === activeStudioConvoId) {
-      return;
-    }
-    syncedStudioConvoIdRef.current = activeStudioConvoId;
-    let alive = true;
-    void Promise.all([
-      !conv ? loadConversations() : Promise.resolve([]),
-      loadProjects(),
-    ]).finally(() => {
-      if (alive) setStudioChatSyncSettledId(activeStudioConvoId);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [activeStudioConvoId, loadConversations, loadProjects]);
-
   const loadFleet = useCallback(async () => {
-    const { items, notifications, error } = await fetchFleetActivity(FLEET_ACTIVITY_PAGE_SIZE);
-    setFleetLoading(false);
-    if (error) {
-      setFleetError(error);
-      return;
-    }
-    setFleetError("");
+    const { items, error } = await fetchFleetActivity(FLEET_ACTIVITY_PAGE_SIZE);
+    if (error) return;
     setFleetItems(items);
-    setFleetNotifications(notifications);
-    setFleetUpdatedAt(new Date());
-  }, []);
-
-  const loadUsageReports = useCallback(async () => {
-    const { reports } = await fetchUsageReports();
-    setUsageReports(reports);
   }, []);
 
   const enterApp = useCallback(
     async (user: OwnerUser) => {
       setCurrentUser(user);
       setOwnerEmail(user.email);
-      setFleetLoading(true);
       await Promise.all([
         loadMuses(),
         loadOpenAIAgents(),
@@ -259,7 +204,6 @@ export default function App() {
         loadProjectAgents(),
         loadConversations(),
         loadFleet(),
-        loadUsageReports(),
       ]);
       // Restore the room encoded in the URL pathname (or legacy #/... hash).
       const requested = locationToRoom(window.location);
@@ -276,7 +220,6 @@ export default function App() {
       loadProjectAgents,
       loadConversations,
       loadFleet,
-      loadUsageReports,
     ],
   );
 
@@ -317,9 +260,10 @@ export default function App() {
     const expire = () => {
       setOwnerEmail("");
       setCurrentUser(null);
+      setM4aSettings(null);
+      setM4aSettingsLoading(true);
+      setM4aAccounts([]);
       setActive(null);
-      setMuseDialog(null);
-      setMuseWizard({ open: false, muse: null });
       setMobileNavOpen(false);
       setMobileInspectorOpen(false);
     };
@@ -327,39 +271,31 @@ export default function App() {
     return () => window.removeEventListener("mr:session-expired", expire);
   }, []);
 
-  // Poll fleet activity, muse telemetry, and quota reports while signed in.
-  // Paused when the tab is hidden; refreshes immediately when visible again.
+  // Refresh project history while signed in. The historical thread activity
+  // remains the basis for unread project conversations.
   useEffect(() => {
-    if (!ownerEmail) return;
+    if (!ownerEmail || projects.length === 0) return;
     const fleetTimer = setInterval(() => {
       if (document.hidden) return;
       void loadFleet();
-      void loadMuses();
       void loadProjects();
       void loadProjectAgents();
       void loadConversations();
     }, FLEET_POLL_MS);
-    const usageTimer = setInterval(() => {
-      if (document.hidden) return;
-      void loadUsageReports();
-    }, USAGE_REPORTS_POLL_MS);
     const onVisibilityChange = () => {
       if (!document.hidden) {
         void loadFleet();
-        void loadMuses();
         void loadProjects();
         void loadProjectAgents();
         void loadConversations();
-        void loadUsageReports();
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       clearInterval(fleetTimer);
-      clearInterval(usageTimer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [ownerEmail, loadFleet, loadMuses, loadProjects, loadProjectAgents, loadConversations, loadUsageReports]);
+  }, [ownerEmail, projects.length, loadFleet, loadProjects, loadProjectAgents, loadConversations]);
 
   // ---- sidebar unread read-state (client-side, lib/reads.ts) ----------------
 
@@ -404,31 +340,24 @@ export default function App() {
   }, [conversations, fleetItems, ownerPrefix, readsVersion, activeConvId, tabVisible]);
 
   const unreadCount = ownerEmail ? unreadConvIds.size : 0;
-  const [canvasTitle, setCanvasTitle] = useState<string | null>(null);
-  const activeCanvasTitle = active?.kind === "studio" && canvasTitle?.trim() ? canvasTitle.trim() : null;
   useEffect(() => {
-    const baseTitle = activeCanvasTitle
-      ? `${activeCanvasTitle} — Muse Relay`
-      : "Muse Relay — Command Center";
+    const baseTitle = "Muse Relay";
     document.title = unreadCount > 0 ? `(${unreadCount}) ${baseTitle}` : baseTitle;
-    return () => {
-      document.title = "Muse Relay — Command Center";
-    };
-  }, [unreadCount, activeCanvasTitle]);
+  }, [unreadCount]);
 
   async function logout() {
     await logoutOwner();
     setOwnerEmail("");
     setCurrentUser(null);
+    setM4aSettings(null);
+    setM4aSettingsLoading(true);
+    setM4aAccounts([]);
     setMuses([]);
     setOpenaiAgents([]);
     setProjects([]);
     setProjectAgents([]);
     setConversations([]);
     setFleetItems([]);
-    setFleetError("");
-    setFleetUpdatedAt(null);
-    setUsageReports(new Map());
     setActive(null);
     setMobileNavOpen(false);
     setMobileInspectorOpen(false);
@@ -438,7 +367,6 @@ export default function App() {
   function switchRoom(room: ActiveRoom, opts?: { replace?: boolean }) {
     room = accessibleRoom(room, currentUser?.role);
     setActive(room);
-    setMuseDialog(null);
     setThreadPaths([]);
     const path = roomToPath(room);
     if (window.location.pathname !== path || Boolean(window.location.hash)) {
@@ -464,50 +392,6 @@ export default function App() {
     } else {
       setMobileInspectorOpen((cur) => !cur);
     }
-  }
-
-  // ---- muse & openai mutations ---------------------------------------------
-
-  function onMuseCreated(muse: Muse) {
-    setMuses((cur) =>
-      cur.some((m) => m.recipient === muse.recipient) ? cur : [...cur, muse],
-    );
-    if (active?.kind !== "agents") {
-      switchRoom({ kind: "muse", recipient: muse.recipient });
-    }
-    void loadMuses();
-    void loadFleet();
-  }
-
-  function onMuseUpdated(
-    recipient: string,
-    patch: {
-      name?: string;
-      email_owner?: string | null;
-      cap_chat?: boolean;
-      cap_image?: boolean;
-      cap_video?: boolean;
-    },
-  ) {
-    setMuses((cur) => cur.map((m) => (m.recipient === recipient ? { ...m, ...patch } : m)));
-    if (patch.name && Object.keys(patch).length === 1) {
-      toast(t("app.toastRenamed"));
-    } else {
-      toast(t("app.toastMuseUpdated"));
-    }
-    if (patch.name) void loadProjectAgents();
-  }
-
-  function onMuseDeleted(recipient: string) {
-    const remaining = muses.filter((m) => m.recipient !== recipient);
-    setMuses(remaining);
-    setMuseDialog(null);
-    if (active?.kind === "muse" && active.recipient === recipient) {
-      switchRoom({ kind: "overview" });
-    }
-    toast(t("app.toastDeletedMuse"));
-    void loadFleet();
-    void loadProjectAgents();
   }
 
   function onOpenAIChanged() {
@@ -570,10 +454,51 @@ export default function App() {
     );
   }
 
-  const activeMuse =
-    active?.kind === "muse"
-      ? muses.find((m) => m.recipient === active.recipient) ?? null
-      : null;
+  const localConsole = isAdmin && active?.kind === "agents" &&
+    (active.tab === "agents" || active.tab === "kocs" || active.tab === "users");
+  if (!m4aReady && !localConsole) {
+    return (
+      <main className="m4a-pane">
+        {m4aSettingsLoading ? (
+          <p role="status">{vi ? "Đang kiểm tra kết nối Muse4AI…" : "Checking the Muse4AI connection…"}</p>
+        ) : isAdmin && !m4aSettingsError ? (
+          <Muse4aiSettingsView settings={m4aSettings} onSaved={setM4aSettings} />
+        ) : (
+          <div>
+            <h2>{vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}</h2>
+            <p role="status">{m4aSettingsError || (vi
+              ? "Quản trị viên cần thiết lập kết nối Muse4AI."
+              : "An administrator must configure Muse4AI.")}</p>
+            <button type="button" className="btn-ghost" onClick={() => void refreshM4aSettings()}>
+              {t("common.refresh")}
+            </button>
+          </div>
+        )}
+        <div className="m4a-actions">
+          {isAdmin && <button type="button" className="btn-ghost" onClick={() => switchRoom({ kind: "agents", tab: "agents" })}>
+            {vi ? "Quản lý agent OpenAI và ảnh" : "Manage OpenAI and image agents"}
+          </button>}
+          <button type="button" className="btn-ghost" onClick={() => void logout()}>{t("sidebar.logout")}</button>
+        </div>
+        <ToastHost />
+      </main>
+    );
+  }
+
+  const selectedM4aAccount = active?.kind === "m4a"
+    ? m4aAccounts.find((account) => account.id === active.accountId)
+    : undefined;
+  const m4aAgents = !m4aReady ? (
+    <section className="m4a-pane">
+      <button type="button" className="btn" onClick={() => switchRoom({ kind: "settings" })}>
+        {vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}
+      </button>
+    </section>
+  ) : (
+    <Muse4aiAccountsView accounts={m4aAccounts} error={m4aAccountsError} loading={m4aAccountsLoading}
+      onOpen={(accountId) => switchRoom({ kind: "m4a", accountId })}
+      onRefresh={() => void refreshM4aAccounts()} />
+  );
 
   const activeProjectId =
     active?.kind === "project" || active?.kind === "conversation"
@@ -596,6 +521,8 @@ export default function App() {
   const mobileTitle =
     active?.kind === "settings"
       ? t("app.navSettings")
+      : selectedM4aAccount
+        ? selectedM4aAccount.alias
       : active?.kind === "office"
         ? t("office3d.title")
         : active?.kind === "studio"
@@ -606,10 +533,9 @@ export default function App() {
               ? activeConversation.title
               : activeProject
                 ? activeProject.name
-                : activeMuse
-                  ? activeMuse.name
-                  : t("app.navOverview");
+                : t("app.navOverview");
 
+  const showInspector = active?.kind === "project" || active?.kind === "conversation";
   const effectiveInspectorOpen = isDesktop ? desktopInspectorOpen : mobileInspectorOpen;
 
   return (
@@ -617,13 +543,14 @@ export default function App() {
       <PwaInstallPrompt />
       <Sidebar
         isAdmin={isAdmin}
+        m4aAccounts={m4aAccounts}
         muses={muses}
         projects={projects}
         projectAgents={projectAgents}
         conversations={conversations}
         unreadConvIds={unreadConvIds}
         fleetSummary={fleetSummary}
-        usageReports={usageReports}
+        usageReports={EMPTY_USAGE_REPORTS}
         active={active}
         mobileOpen={mobileNavOpen}
         collapsed={railCollapsed}
@@ -650,52 +577,43 @@ export default function App() {
             <StarIcon size={15} className="mobile-brand-star" />
             <span>{mobileTitle}</span>
           </div>
-          <button
+          {showInspector && <button
             type="button"
             className="btn-quiet mobile-icon-btn"
             onClick={() => setMobileInspectorOpen(true)}
             aria-label={t("app.openInspectorAria")}
           >
             <PanelRightIcon size={17} />
-          </button>
+          </button>}
         </header>
 
         <div className="workspace-body">
           <main className="main">
             {active?.kind === "settings" && isAdmin ? (
-              <RuntimeSettingsView />
-            ) : active?.kind === "office" ? (
-              <Office3DView
-                muses={muses}
-                usageReports={usageReports}
-                onOpenMuse={(recipient) => switchRoom({ kind: "muse", recipient })}
-              />
-            ) : active?.kind === "studio" ? (
-              <StudioView
-                toolId={active.toolId}
-                projectId={active.projectId ?? null}
-                muses={muses}
-                openaiAgents={openaiAgents}
-                inspectorOpen={effectiveInspectorOpen}
-                onToggleInspector={toggleInspector}
-                onManagerConversation={setActiveStudioChat}
-                onSelectProject={(projectId, opts) =>
-                  switchRoom(
-                    {
-                      kind: "studio",
-                      toolId: active.toolId,
-                      ...(projectId ? { projectId } : {}),
-                    },
-                    opts,
-                  )
-                }
-                onOpenAgentsTab={isAdmin ? () => switchRoom({ kind: "agents", tab: "agents" }) : undefined}
-                onCanvasTitleChange={setCanvasTitle}
-              />
+              <Muse4aiSettingsView settings={m4aSettings} onSaved={(settings) => {
+                setM4aSettings(settings);
+                void refreshM4aAccounts();
+              }} />
+            ) : active?.kind === "m4a" ? (
+              selectedM4aAccount ? <Muse4aiDirectView key={selectedM4aAccount.id} account={selectedM4aAccount} /> : (
+                <section className="m4a-pane" role="status">
+                  {m4aAccountsLoading
+                    ? (vi ? "Đang tải tài khoản…" : "Loading accounts…")
+                    : (m4aAccountsError || (vi ? "Không tìm thấy tài khoản Muse4AI." : "Muse4AI account not found."))}
+                </section>
+              )
+            ) : active?.kind === "studio" || active?.kind === "office" || active?.kind === "muse" ? (
+              <section className="m4a-pane">
+                <h2>{vi ? "Kênh cũ đã ngừng sử dụng" : "Legacy channel retired"}</h2>
+                <p>{active.kind === "studio"
+                  ? (vi ? "Studio chưa hỗ trợ quy trình sản xuất qua Muse4AI." : "Studio production through Muse4AI is unavailable.")
+                  : (vi ? "Chọn một tài khoản Muse4AI trong danh sách kênh trực tiếp." : "Select a Muse4AI account under direct channels.")}</p>
+              </section>
             ) : active?.kind === "agents" && isAdmin ? (
               <ConsoleView
                 tab={active.tab}
                 currentUser={currentUser!}
+                m4aAgents={m4aAgents}
                 muses={muses}
                 openaiAgents={openaiAgents}
                 projectAgents={projectAgents}
@@ -704,17 +622,10 @@ export default function App() {
                 onToggleInspector={toggleInspector}
                 onSwitchTab={(tab) => switchRoom({ kind: "agents", tab })}
                 onRefresh={() => {
-                  void loadMuses();
+                  if (m4aReady) void refreshM4aAccounts();
                   void loadOpenAIAgents();
                   void loadProjectAgents();
-                  void loadFleet();
                 }}
-                onAddMuse={() => setMuseWizard({ open: true, muse: null })}
-                onOpenMuseGuide={(muse) => setMuseWizard({ open: true, muse })}
-                onOpenMuseRoom={(recipient) => switchRoom({ kind: "muse", recipient })}
-                onMuseUpdated={onMuseUpdated}
-                onMuseRotated={() => void loadMuses()}
-                onMuseDeleted={onMuseDeleted}
                 onOpenAIChanged={onOpenAIChanged}
               />
             ) : active?.kind === "conversation" && activeProject && activeConversation ? (
@@ -722,6 +633,7 @@ export default function App() {
                 key={activeConversation.id}
                 project={activeProject}
                 conversation={activeConversation}
+                legacyTransportReadOnly
                 muses={muses}
                 openaiAgents={openaiAgents}
                 inspectorOpen={effectiveInspectorOpen}
@@ -755,109 +667,18 @@ export default function App() {
                 onProjectAgentsChanged={() => void loadProjectAgents()}
                 onConversationsChanged={() => void loadConversations()}
               />
-            ) : activeMuse ? (
-              <MuseRoom
-                key={activeMuse.recipient}
-                muse={activeMuse}
-                usageReports={usageReports}
-                onRefreshUsage={() => void loadUsageReports()}
-                inspectorOpen={effectiveInspectorOpen}
-                onToggleInspector={toggleInspector}
-                canManage={isAdmin}
-                onOpenAction={setMuseDialog}
-                onPathsChange={setThreadPaths}
-                onMessageSent={() => void loadFleet()}
-                refreshTrigger={museRefreshTick}
-              />
-            ) : (
-              <OverviewView
-                muses={muses}
-                projectsCount={projects.length}
-                openaiCount={openaiAgents.length}
-                fleetItems={fleetItems}
-                fleetNotifications={fleetNotifications}
-                loading={fleetLoading}
-                error={fleetError}
-                updatedAt={fleetUpdatedAt}
-                inspectorOpen={effectiveInspectorOpen}
-                onToggleInspector={toggleInspector}
-                onRefresh={() => {
-                  void loadMuses();
-                  void loadOpenAIAgents();
-                  void loadProjects();
-                  void loadProjectAgents();
-                  void loadConversations();
-                  void loadFleet();
-                }}
-                onOpenMuse={(recipient) => switchRoom({ kind: "muse", recipient })}
-                onOpenConversation={(projectId, conversationId) =>
-                  switchRoom({ kind: "conversation", projectId, conversationId })
-                }
-                conversations={conversations}
-                onAddMuse={isAdmin ? () => setMuseWizard({ open: true, muse: null }) : undefined}
-              />
-            )}
+            ) : m4aAgents}
+
           </main>
 
           <InspectorPanel
-            desktopOpen={desktopInspectorOpen && active?.kind !== "office"}
-            mobileOpen={mobileInspectorOpen && active?.kind !== "office"}
+            desktopOpen={desktopInspectorOpen && showInspector}
+            mobileOpen={mobileInspectorOpen && showInspector}
             onCloseMobile={() => setMobileInspectorOpen(false)}
             active={active}
-            studioChatNode={
-              active?.kind === "studio" && active.projectId
-                ? (() => {
-                    if (activeStudioChat?.projectId !== active.projectId) {
-                      return (
-                        <div className="empty-inline-box" style={{ margin: "12px" }}>
-                          <span className="hint">{t("studio.chatLoadingState")}</span>
-                        </div>
-                      );
-                    }
-                    if (!activeStudioChat.conversationId) {
-                      return (
-                        <div className="empty-inline-box" style={{ margin: "12px" }}>
-                          <span className="hint">{t("studio.chatEmptyState")}</span>
-                        </div>
-                      );
-                    }
-                    const studioConvo = conversations.find(
-                      (c) => c.id === activeStudioChat.conversationId,
-                    );
-                    const studioConvoProject = studioConvo
-                      ? projects.find((p) => p.id === studioConvo.project_id) ?? null
-                      : null;
-                    if (!studioConvo || !studioConvoProject) {
-                      const settled = studioChatSyncSettledId === activeStudioChat.conversationId;
-                      return (
-                        <div className="empty-inline-box" style={{ margin: "12px" }}>
-                          <span className="hint">
-                            {settled ? t("studio.chatUnavailableState") : t("studio.chatLoadingState")}
-                          </span>
-                        </div>
-                      );
-                    }
-                    return (
-                      <ConversationRoom
-                        key={studioConvo.id}
-                        project={studioConvoProject}
-                        conversation={studioConvo}
-                        muses={muses}
-                        openaiAgents={openaiAgents}
-                        inspectorOpen={false}
-                        onToggleInspector={() => {}}
-                        onPathsChange={() => {}}
-                        onConversationUpdated={loadConversations}
-                        onConversationDeleted={() => void loadConversations()}
-                        embedded
-                      />
-                    );
-                  })()
-                : undefined
-            }
-            muse={activeMuse}
-            museSummary={activeMuse ? fleetSummary.get(activeMuse.recipient) ?? null : null}
-            musesCount={muses.length}
+            muse={null}
+            museSummary={null}
+            musesCount={0}
             openaiCount={openaiAgents.length}
             project={activeProject}
             projectAgents={activeProjectAgents}
@@ -866,11 +687,8 @@ export default function App() {
             muses={muses}
             openaiAgents={openaiAgents}
             threadPaths={threadPaths}
-            canManageMuses={isAdmin}
-            onMuseAction={(action) => {
-              setMobileInspectorOpen(false);
-              setMuseDialog(action);
-            }}
+            canManageMuses={false}
+            onMuseAction={() => {}}
             onEditProject={
               activeProject
                 ? () => setProjectWizard({ open: true, project: activeProject })
@@ -884,48 +702,6 @@ export default function App() {
         </div>
       </div>
 
-      {isAdmin && activeMuse && museDialog === "edit" && (
-        <EditDialog
-          muse={activeMuse}
-          onClose={() => setMuseDialog(null)}
-          onUpdated={onMuseUpdated}
-        />
-      )}
-      {isAdmin && activeMuse && museDialog === "rotate" && (
-        <RotateDialog
-          muse={activeMuse}
-          onClose={() => setMuseDialog(null)}
-          onRotated={() => void loadMuses()}
-        />
-      )}
-      {isAdmin && activeMuse && museDialog === "delete" && (
-        <DeleteDialog
-          muse={activeMuse}
-          onClose={() => setMuseDialog(null)}
-          onDeleted={onMuseDeleted}
-        />
-      )}
-      {isAdmin && activeMuse && museDialog === "clear" && (
-        <ClearMuseHistoryDialog
-          muse={activeMuse}
-          onClose={() => setMuseDialog(null)}
-          onCleared={() => {
-            setMuseRefreshTick((n) => n + 1);
-            setThreadPaths([]);
-            void loadFleet();
-          }}
-        />
-      )}
-
-      {isAdmin && museWizard.open && (
-        <AddMuseWizard
-          ownerEmail={ownerEmail}
-          initialMuse={museWizard.muse}
-          onClose={() => setMuseWizard({ open: false, muse: null })}
-          onCreated={onMuseCreated}
-          onTokenRotated={() => void loadMuses()}
-        />
-      )}
       {projectWizard.open && (
         <ProjectWizard
           project={projectWizard.project}
@@ -934,7 +710,7 @@ export default function App() {
               ? projectAgents.filter((pa) => pa.project_id === projectWizard.project?.id)
               : []
           }
-          muses={muses}
+          muses={[]}
           openaiAgents={openaiAgents}
           onClose={() => setProjectWizard({ open: false, project: null })}
           onSaved={onProjectSaved}
@@ -943,7 +719,7 @@ export default function App() {
       {newConvProject && (
         <NewConversationModal
           project={newConvProject}
-          projectAgents={projectAgents.filter((pa) => pa.project_id === newConvProject.id)}
+          projectAgents={projectAgents.filter((pa) => pa.project_id === newConvProject.id && pa.agent_kind === "openai")}
           muses={muses}
           openaiAgents={openaiAgents}
           onClose={() => setNewConvProject(null)}

@@ -400,6 +400,7 @@ export type ActiveRoom =
   | { kind: "project"; projectId: string }
   | { kind: "conversation"; projectId: string; conversationId: string }
   | { kind: "muse"; recipient: string }
+  | { kind: "m4a"; accountId: string }
   | null;
 
 /** Valid Mission Control paths: "/agents" (agents), "/agents/kocs",
