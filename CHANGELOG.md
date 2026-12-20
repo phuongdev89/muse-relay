@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Danh sách tài khoản M4A và Tool Studio
+
+- Mở danh sách tài khoản Muse4AI sau khi lưu kết nối. Khôi phục mục Tool Studio để mở và chỉnh sửa dự án, kèm trạng thái phát job đang tạm khóa.
+
 ## [Unreleased] - Bố cục cài đặt Muse4AI
 
 - Hiển thị form kết nối Muse4AI trong Dashboard sau đăng nhập, giữ sidebar và menu trên điện thoại. Các mục quản lý độc lập vẫn truy cập được trước khi lưu kết nối.
