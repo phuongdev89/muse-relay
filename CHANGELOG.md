@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Quản lý tài khoản Muse4AI và Proxy trên Dashboard
+
+- Bổ sung API Relay và giao diện Dashboard cho phép quản trị viên thêm (trình duyệt/cookie), sửa, xóa tài khoản Muse4AI; chọn proxy cụ thể, ngẫu nhiên hoặc Direct; bảo toàn proxy hiện tại khi sửa các trường khác.
+- Bổ sung quản lý Proxy (thêm, sửa, xóa, kiểm tra kết nối và hiển thị trạng thái `healthy`/`failed` kể cả khi HTTP 200) trên Dashboard, giữ nguyên ba công tắc định tuyến Chat, Ảnh, Video và che thông tin xác thực.
+
 ## [Unreleased] - Tài liệu tham chiếu Muse4AI
 
 - AGENTS.md yêu cầu đọc tài liệu Muse4AI theo phạm vi công việc và đối chiếu hợp đồng API với phiên bản đang dùng.

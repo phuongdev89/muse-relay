@@ -81,8 +81,8 @@ async function request(
     signal: init.signal ?? AbortSignal.timeout(30_000),
   });
   if (!response.ok) {
-    const detail = await response.json().catch(() => null);
-    const code = typeof detail?.code === "string" && /^[a-z0-9_]{1,80}$/.test(detail.code) ? detail.code : "request_failed";
+    const body = await response.json().catch(() => null);
+    const code = typeof body?.code === "string" && /^[a-z0-9_]{1,80}$/.test(body.code) ? body.code : "request_failed";
     throw new Muse4aiApiError(response.status, code);
   }
   return response;
@@ -185,11 +185,72 @@ interface Muse4aiAccountRecord {
   alias: string;
   group: string;
   state: string;
+  proxy_id?: string | null;
+  proxy_label?: string | null;
+  is_direct?: boolean;
   employee: { id: string; handle: string; name: string } | null;
   available: boolean;
   media_rotation: boolean;
   media_when_staffed: boolean;
   max_concurrent: number;
+}
+
+export interface Muse4aiProxy {
+  id: string;
+  label: string;
+  scheme: "http" | "https" | "socks5" | "direct";
+  host: string;
+  port: number;
+  has_auth: boolean;
+  health: "untested" | "testing" | "healthy" | "failed";
+  exit_ip_masked: string | null;
+  country: string | null;
+  latency_ms: number | null;
+  last_tested_at: string | null;
+  last_error: string | null;
+  account_count: number;
+  is_direct: boolean;
+  created_at: string | null;
+}
+
+export interface CreateMuse4aiAccountInput {
+  alias: string;
+  avatar?: number;
+  mode?: "browser" | "cookie";
+  cookies?: string;
+  proxy?: string;
+  media_when_staffed?: boolean;
+}
+
+export interface UpdateMuse4aiAccountInput {
+  alias?: string;
+  avatar?: number;
+  proxy?: string;
+  force?: boolean;
+  media_when_staffed?: boolean;
+  paused?: boolean;
+  exec_mode?: "auto" | "http" | "ui";
+  max_concurrent?: number;
+  ui_max_concurrent?: number;
+}
+
+export interface CreateMuse4aiProxyInput {
+  scheme?: "http" | "https" | "socks5";
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+  label?: string;
+}
+
+export interface UpdateMuse4aiProxyInput {
+  scheme?: "http" | "https" | "socks5";
+  host?: string;
+  port?: number;
+  label?: string;
+  username?: string;
+  password?: string;
+  clear_auth?: boolean;
 }
 
 export interface Muse4aiAccount extends Muse4aiAccountRecord {
@@ -253,6 +314,9 @@ export async function listMuse4aiAccounts(
       account: record.alias,
       group: record.group,
       state: record.state,
+      proxy_id: record.proxy_id ?? null,
+      proxy_label: record.proxy_label ?? null,
+      is_direct: Boolean(record.is_direct),
       employee: record.employee,
       available: record.available,
       media_rotation: record.media_rotation,
@@ -264,4 +328,167 @@ export async function listMuse4aiAccounts(
       supported_modes: supportedModes,
     };
   });
+}
+
+function supportedModesFromStatus(status?: Muse4aiStatus): Muse4aiModes {
+  const capabilities = status?.capabilities;
+  return {
+    chat: capabilities?.chat !== false,
+    image: capabilities?.image_from_text === true || capabilities?.image_edit === true,
+    video: capabilities?.video_from_text === true || capabilities?.video_from_image === true,
+  };
+}
+
+export function hydrateMuse4aiAccount(record: Muse4aiAccountRecord, status?: Muse4aiStatus): Muse4aiAccount {
+  if (typeof record?.id !== "string" || !record.id || typeof record.alias !== "string" || !record.alias) {
+    throw new Muse4aiApiError(502, "muse4ai_invalid_accounts");
+  }
+  const info = status?.accounts.items.find((item) => item.alias === record.alias);
+  return {
+    id: record.id,
+    alias: record.alias,
+    account: record.alias,
+    group: record.group,
+    state: record.state,
+    proxy_id: record.proxy_id ?? null,
+    proxy_label: record.proxy_label ?? null,
+    is_direct: Boolean(record.is_direct),
+    employee: record.employee ?? null,
+    available: record.available,
+    media_rotation: record.media_rotation,
+    media_when_staffed: record.media_when_staffed,
+    max_concurrent: record.max_concurrent,
+    waiting_until: info?.waiting_until ?? null,
+    quota: info?.quota ?? null,
+    execution: info?.execution ?? null,
+    supported_modes: supportedModesFromStatus(status),
+  };
+}
+
+export async function createMuse4aiAccount(
+  connection: Muse4aiConnection,
+  input: CreateMuse4aiAccountInput,
+): Promise<Muse4aiAccountRecord> {
+  const response = await request("/v1/accounts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  }, connection);
+  const data = await response.json() as { account?: Muse4aiAccountRecord };
+  if (!data?.account?.id) throw new Muse4aiApiError(502, "muse4ai_invalid_accounts");
+  return data.account;
+}
+
+export async function updateMuse4aiAccount(
+  connection: Muse4aiConnection,
+  ref: string,
+  input: UpdateMuse4aiAccountInput,
+): Promise<Muse4aiAccountRecord> {
+  const response = await request(`/v1/accounts/${encodeURIComponent(ref)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  }, connection);
+  const data = await response.json() as { account?: Muse4aiAccountRecord };
+  if (!data?.account?.id) throw new Muse4aiApiError(502, "muse4ai_invalid_accounts");
+  return data.account;
+}
+
+export async function deleteMuse4aiAccount(
+  connection: Muse4aiConnection,
+  ref: string,
+  force = false,
+): Promise<{ deleted: boolean; id: string }> {
+  const query = force ? "?force=true" : "";
+  const response = await request(`/v1/accounts/${encodeURIComponent(ref)}${query}`, {
+    method: "DELETE",
+  }, connection);
+  const data = await response.json() as { deleted?: boolean; id?: string };
+  if (typeof data?.deleted !== "boolean" || typeof data?.id !== "string") {
+    throw new Muse4aiApiError(502, "muse4ai_invalid_accounts");
+  }
+  return { deleted: data.deleted, id: data.id };
+}
+
+function assertValidProxy(proxy: Muse4aiProxy | undefined): Muse4aiProxy {
+  if (!proxy || typeof proxy.id !== "string" || !proxy.id) {
+    throw new Muse4aiApiError(502, "muse4ai_invalid_proxies");
+  }
+  return {
+    id: proxy.id,
+    label: typeof proxy.label === "string" ? proxy.label : "",
+    scheme: proxy.scheme,
+    host: typeof proxy.host === "string" ? proxy.host : "",
+    port: Number(proxy.port),
+    has_auth: Boolean(proxy.has_auth),
+    health: proxy.health,
+    exit_ip_masked: typeof proxy.exit_ip_masked === "string" ? proxy.exit_ip_masked : null,
+    country: typeof proxy.country === "string" ? proxy.country : null,
+    latency_ms: typeof proxy.latency_ms === "number" ? proxy.latency_ms : null,
+    last_tested_at: typeof proxy.last_tested_at === "string" ? proxy.last_tested_at : null,
+    last_error: typeof proxy.last_error === "string" ? proxy.last_error : null,
+    account_count: typeof proxy.account_count === "number" ? proxy.account_count : 0,
+    is_direct: Boolean(proxy.is_direct),
+    created_at: typeof proxy.created_at === "string" ? proxy.created_at : null,
+  };
+}
+
+export async function listMuse4aiProxies(connection: Muse4aiConnection): Promise<Muse4aiProxy[]> {
+  const response = await request("/v1/proxies", { signal: AbortSignal.timeout(8_000) }, connection);
+  const data = await response.json() as { proxies?: Muse4aiProxy[] };
+  if (!Array.isArray(data?.proxies)) throw new Muse4aiApiError(502, "muse4ai_invalid_proxies");
+  return data.proxies.map((proxy) => assertValidProxy(proxy));
+}
+
+export async function createMuse4aiProxy(
+  connection: Muse4aiConnection,
+  input: CreateMuse4aiProxyInput,
+): Promise<Muse4aiProxy> {
+  const response = await request("/v1/proxies", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  }, connection);
+  const data = await response.json() as { proxy?: Muse4aiProxy };
+  return assertValidProxy(data?.proxy);
+}
+
+export async function updateMuse4aiProxy(
+  connection: Muse4aiConnection,
+  id: string,
+  input: UpdateMuse4aiProxyInput,
+): Promise<Muse4aiProxy> {
+  const response = await request(`/v1/proxies/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  }, connection);
+  const data = await response.json() as { proxy?: Muse4aiProxy };
+  return assertValidProxy(data?.proxy);
+}
+
+export async function deleteMuse4aiProxy(
+  connection: Muse4aiConnection,
+  id: string,
+): Promise<{ deleted: boolean; id: string }> {
+  const response = await request(`/v1/proxies/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  }, connection);
+  const data = await response.json() as { deleted?: boolean; id?: string };
+  if (typeof data?.deleted !== "boolean" || typeof data?.id !== "string") {
+    throw new Muse4aiApiError(502, "muse4ai_invalid_proxies");
+  }
+  return { deleted: data.deleted, id: data.id };
+}
+
+export async function testMuse4aiProxy(
+  connection: Muse4aiConnection,
+  id: string,
+): Promise<Muse4aiProxy> {
+  const response = await request(`/v1/proxies/${encodeURIComponent(id)}/test`, {
+    method: "POST",
+    signal: AbortSignal.timeout(30_000),
+  }, connection);
+  const data = await response.json() as { proxy?: Muse4aiProxy };
+  return assertValidProxy(data?.proxy);
 }

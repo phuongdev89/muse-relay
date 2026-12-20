@@ -79,6 +79,87 @@
 
 .m4a-with-icon svg { flex-shrink: 0; }
 
+.m4a-modal-form, .m4a-proxies-modal {
+  display: grid;
+  gap: 10px;
+}
+
+.m4a-modal-form label, .m4a-proxy-grid label {
+  display: block;
+  font-size: var(--text-sm);
+  color: var(--color-ink-2);
+}
+
+.m4a-check-row {
+  display: flex !important;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-ink-1) !important;
+}
+
+.m4a-proxy-form {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--color-rule);
+  border-radius: 10px;
+}
+
+.m4a-proxy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.m4a-proxy-list {
+  display: grid;
+  gap: 8px;
+  max-height: 280px;
+  overflow: auto;
+}
+
+.m4a-proxy-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-rule);
+  border-radius: 10px;
+}
+
+.m4a-proxy-info {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.m4a-proxy-meta, .m4a-proxy-health {
+  font-size: var(--text-xs);
+  color: var(--color-ink-2);
+}
+
+.m4a-proxy-health.health-healthy { color: var(--color-ok, #2d664d); }
+.m4a-proxy-health.health-failed { color: var(--color-bad, #b42318); }
+
+.m4a-proxy-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.m4a-delete-box {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-rule);
+  display: grid;
+  gap: 8px;
+}
+
+.m4a-danger-btn {
+  color: var(--color-bad, #b42318);
+}
+
 .m4a-empty {
   margin: 0;
   padding: 24px;

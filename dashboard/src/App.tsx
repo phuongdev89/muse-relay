@@ -485,6 +485,12 @@ export default function App() {
       onAccountSaved={isAdmin ? (saved) => {
         setM4aAccounts((accounts) => accounts.map((account) => account.id === saved.id ? saved : account));
       } : undefined}
+      onAccountCreated={isAdmin ? (created) => {
+        setM4aAccounts((accounts) => [...accounts.filter((a) => a.id !== created.id), created]);
+      } : undefined}
+      onAccountDeleted={isAdmin ? (deletedId) => {
+        setM4aAccounts((accounts) => accounts.filter((account) => account.id !== deletedId));
+      } : undefined}
       viewMode={viewMode} query={query}
       onRefresh={viewMode ? undefined : () => void refreshM4aAccounts()} />
   );
