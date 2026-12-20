@@ -535,6 +535,7 @@ function hydrateState(
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const aObj = item as Record<string, unknown>;
     assets.push({
+      ...(typeof aObj.uid === "string" && aObj.uid.trim() ? { uid: aObj.uid.trim() } : {}),
       id: `asset_${assets.length}`,
       nameVi:
         typeof aObj.nameVi === "string" && aObj.nameVi.trim()
@@ -677,6 +678,7 @@ function hydrateState(
   }
 
   const assetPlans: CinemaFlowAssetPlan[] = assets.map((a) => ({
+    ...(a.uid ? { uid: a.uid } : {}),
     id: a.id,
     nameVi: a.nameVi,
     kind: a.kind,
@@ -959,6 +961,7 @@ function buildPersistableSnapshot(params: {
     characters,
     characterEdges,
     assets: (params.assets ?? []).map((a) => ({
+      ...(a.uid ? { uid: a.uid } : {}),
       id: a.id,
       nameVi: a.nameVi,
       kind: a.kind,
@@ -3902,6 +3905,7 @@ export function CinemaFlowLlmCanvas(props: {
         },
       }));
       const nextAssets: CinemaFlowAssetState[] = (sb.assets ?? []).map((a, idx) => ({
+        ...(a.uid ? { uid: a.uid } : {}),
         id: `asset_${idx}`,
         nameVi: a.nameVi,
         kind: a.kind,
@@ -3925,7 +3929,7 @@ export function CinemaFlowLlmCanvas(props: {
       const nextPositions = computeInitialLayout(nextScenes.length, nextAssets.length);
       setStoryboard({
         ...sb,
-        ...(sb.assets !== undefined ? { assets: nextAssets.map((a) => ({ id: a.id, nameVi: a.nameVi, kind: a.kind, prompt: a.prompt, ...(a.usesCharacterRef !== undefined ? { usesCharacterRef: a.usesCharacterRef } : {}) })) } : {}),
+        ...(sb.assets !== undefined ? { assets: nextAssets.map((a) => ({ ...(a.uid ? { uid: a.uid } : {}), id: a.id, nameVi: a.nameVi, kind: a.kind, prompt: a.prompt, ...(a.usesCharacterRef !== undefined ? { usesCharacterRef: a.usesCharacterRef } : {}) })) } : {}),
         scenes: nextScenes.map((s) => s.plan),
         ...(sb.imageEdges !== undefined ? { imageEdges: nextImageEdges } : {}),
         totalDurationSeconds: nextScenes.reduce((acc, s) => acc + s.plan.durationSeconds, 0),

@@ -48,6 +48,13 @@ export function resolveDeskAssetPath(projectId: string, ownerId: string, assetId
 }
 
 export function attachDeskAsset(projectId: string, fileId: string, sceneId: string | null, kind: AssetKind): string {
+  if (kind === "output" && sceneId === null) {
+    const existing = db.prepare(`
+      SELECT id FROM relay_desk_assets
+      WHERE project_id = ? AND file_id = ? AND scene_id IS NULL AND kind = 'output'
+    `).get(projectId, fileId) as { id: string } | undefined;
+    if (existing) return existing.id;
+  }
   const id = randomUUID();
   db.prepare(`
     INSERT INTO relay_desk_assets (id, project_id, file_id, scene_id, kind, created_at)
@@ -55,6 +62,12 @@ export function attachDeskAsset(projectId: string, fileId: string, sceneId: stri
     ON CONFLICT(project_id, file_id, scene_id) WHERE kind = 'output' DO NOTHING
   `).run(id, projectId, fileId, sceneId, kind, new Date().toISOString());
   if (kind !== "output") return id;
+  if (sceneId === null) {
+    return (db.prepare(`
+      SELECT id FROM relay_desk_assets
+      WHERE project_id = ? AND file_id = ? AND scene_id IS NULL AND kind = 'output'
+    `).get(projectId, fileId) as { id: string }).id;
+  }
   return (db.prepare(`
     SELECT id FROM relay_desk_assets
     WHERE project_id = ? AND file_id = ? AND scene_id = ? AND kind = 'output'
@@ -64,7 +77,7 @@ export function attachDeskAsset(projectId: string, fileId: string, sceneId: stri
 export function registerDeskOutputAsset(
   projectId: string,
   ownerId: string,
-  sceneId: string,
+  sceneId: string | null,
   gatewayPath: string,
 ): string | null {
   const parsed = parseGatewayFilePath(gatewayPath);

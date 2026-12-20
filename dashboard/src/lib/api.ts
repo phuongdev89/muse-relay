@@ -2811,6 +2811,7 @@ function parseCinemaFlowStoryboard(raw: unknown, fallbackTopic = ""): CinemaFlow
         }
       }
       assets.push({
+        ...(typeof a.uid === "string" && a.uid.trim() ? { uid: a.uid.trim() } : {}),
         id: normalizedId,
         nameVi:
           typeof a.nameVi === "string" && a.nameVi.trim()

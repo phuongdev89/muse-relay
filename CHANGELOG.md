@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Sửa phân bổ agent không LLM qua scheduler & hỗ trợ Desk tạo ảnh/video theo `target_key` mục tiêu
+
+- **Không ghim `controller_recipient` khi project chạy không có LLM (`server/src/tools.ts`):** `generateMediaObjective` chỉ dùng `controller_recipient` hoặc `openai_agent_id` khi project thực sự ở chế độ có LLM (`orchestrator === "cinema_manager"` và `manager.enabled`), còn lại đi qua `dispatchMediaObjectiveToMuseWorker` -> `reserveMuseRoundRobinTx`.
+- **Giữ thứ tự ưu tiên production & random khi hòa (`server/src/tools.ts`):** Bỏ `rrOffset` trong `reserveMuseRoundRobinTx` để khi hòa P1 (free quota), P2 (email ngoài `gmail.com`) và cơ chế phụ, `sortByDispatchPolicy` xét tiếp P3–P5 và chọn ngẫu nhiên ở P6 (`Math.random()`).
+- **Desk tạo ảnh/video cho mục tiêu đã có (`server/src/tools.ts`, `server/src/deskAssetStore.ts`, `dashboard/src/types.ts`, `dashboard/src/components/studio/canvasAssets.ts`, `dashboard/src/components/views/CinemaFlowLlmCanvas.tsx`, `dashboard/src/lib/api.ts`):** `POST /api/desk/v1/projects/:id/jobs` (`enqueueDeskStudioJob`) hỗ trợ `target_key` (`asset_<i>`, `<i>:startFrame`, `<i>:endFrame`, `<i>:video`), kiểm tra tương thích `kind`/target, nối kết quả vào `state.assets[i]` hoặc `state.scenes[i]`, gắn định danh ổn định `uid` duy nhất trên `state.assets[i]` (giữ xuyên suốt qua Canvas đọc/lưu và `saveDeskStudioStoryboard`, bỏ hoàn toàn kế thừa theo metadata/index khi thiếu `uid` và khử trùng lặp `uid` đầu vào) để `resolveAssetTargetIndex`, `listAssetJobsChronological` và `deskStudioJobDto` (`target_key` động hoặc `null` kèm `target_missing: true` khi mất đích) truy vết chính xác, từ chối ghi/duyệt nếu `uid` thiếu hoặc đã bị xóa/thay thế, đăng ký output asset (`scene_id` nullable), và hỗ trợ chọn candidate cho `asset` qua `PUT /api/desk/v1/projects/:id/jobs/:jobId/selection`.
+- **Kiểm thử & DB:** Thêm `server/tests/dispatch-desk-objective.test.mts`. Không thay đổi schema/dữ liệu DB (Backup DB/Migration: N/A).
+
 ## [Unreleased] - Ràng buộc X-Scene-Id và X-Expected-Revision khi gắn asset theo X-Target-Key
 
 - **`server/src/deskResources.ts`:** Khi `POST /api/desk/v1/projects/:id/assets` nhận `X-Target-Key` cho cảnh (`<idx>:startFrame|endFrame`), xác thực `X-Scene-Id` khớp ID cảnh tại `<idx>` (trả `409 scene_target_mismatch` nếu lệch) và hỗ trợ `X-Expected-Revision` (trả `409 revision_conflict` nếu cũ), đồng thời không đưa `X-Expected-Revision` vào `fingerprintPayload` để replay idempotent sau khi đã commit không bị `409 idempotency_conflict`.
