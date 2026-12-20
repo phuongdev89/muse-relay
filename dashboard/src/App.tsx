@@ -454,36 +454,9 @@ export default function App() {
     );
   }
 
-  const localConsole = isAdmin && active?.kind === "agents" &&
-    (active.tab === "agents" || active.tab === "kocs" || active.tab === "users");
-  if (!m4aReady && !localConsole) {
-    return (
-      <main className="m4a-pane">
-        {m4aSettingsLoading ? (
-          <p role="status">{vi ? "Đang kiểm tra kết nối Muse4AI…" : "Checking the Muse4AI connection…"}</p>
-        ) : isAdmin && !m4aSettingsError ? (
-          <Muse4aiSettingsView settings={m4aSettings} onSaved={setM4aSettings} />
-        ) : (
-          <div>
-            <h2>{vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}</h2>
-            <p role="status">{m4aSettingsError || (vi
-              ? "Quản trị viên cần thiết lập kết nối Muse4AI."
-              : "An administrator must configure Muse4AI.")}</p>
-            <button type="button" className="btn-ghost" onClick={() => void refreshM4aSettings()}>
-              {t("common.refresh")}
-            </button>
-          </div>
-        )}
-        <div className="m4a-actions">
-          {isAdmin && <button type="button" className="btn-ghost" onClick={() => switchRoom({ kind: "agents", tab: "agents" })}>
-            {vi ? "Quản lý agent OpenAI và ảnh" : "Manage OpenAI and image agents"}
-          </button>}
-          <button type="button" className="btn-ghost" onClick={() => void logout()}>{t("sidebar.logout")}</button>
-        </div>
-        <ToastHost />
-      </main>
-    );
-  }
+  const showM4aSettings = active?.kind === "settings" ||
+    (!m4aReady && (!active || active.kind === "overview" || active.kind === "m4a"));
+  const navigationRoom: ActiveRoom = showM4aSettings ? { kind: "settings" } : active;
 
   const selectedM4aAccount = active?.kind === "m4a"
     ? m4aAccounts.find((account) => account.id === active.accountId)
@@ -519,7 +492,7 @@ export default function App() {
       : null;
 
   const mobileTitle =
-    active?.kind === "settings"
+    showM4aSettings
       ? t("app.navSettings")
       : selectedM4aAccount
         ? selectedM4aAccount.alias
@@ -551,7 +524,7 @@ export default function App() {
         unreadConvIds={unreadConvIds}
         fleetSummary={fleetSummary}
         usageReports={EMPTY_USAGE_REPORTS}
-        active={active}
+        active={navigationRoom}
         mobileOpen={mobileNavOpen}
         collapsed={railCollapsed}
         onToggleCollapse={toggleRailCollapse}
@@ -589,11 +562,28 @@ export default function App() {
 
         <div className="workspace-body">
           <main className="main">
-            {active?.kind === "settings" && isAdmin ? (
-              <Muse4aiSettingsView settings={m4aSettings} onSaved={(settings) => {
-                setM4aSettings(settings);
-                void refreshM4aAccounts();
-              }} />
+            {showM4aSettings ? (
+              m4aSettingsLoading ? (
+                <section className="m4a-pane" role="status">
+                  {vi ? "Đang tải cài đặt Muse4AI…" : "Loading Muse4AI settings…"}
+                </section>
+              ) : isAdmin && !m4aSettingsError ? (
+                <Muse4aiSettingsView settings={m4aSettings} onSaved={(settings) => {
+                  setM4aSettings(settings);
+                  switchRoom({ kind: "settings" }, { replace: true });
+                  void refreshM4aAccounts();
+                }} />
+              ) : (
+                <section className="m4a-pane">
+                  <h2>{vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}</h2>
+                  <p role="status">{m4aSettingsError || (vi
+                    ? "Quản trị viên cần thiết lập kết nối Muse4AI."
+                    : "An administrator must configure Muse4AI.")}</p>
+                  <button type="button" className="btn-ghost" onClick={() => void refreshM4aSettings()}>
+                    {t("common.refresh")}
+                  </button>
+                </section>
+              )
             ) : active?.kind === "m4a" ? (
               selectedM4aAccount ? <Muse4aiDirectView key={selectedM4aAccount.id} account={selectedM4aAccount} /> : (
                 <section className="m4a-pane" role="status">
