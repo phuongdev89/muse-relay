@@ -3839,8 +3839,15 @@ export function selectNextFreeAgent(opts: {
   const failureFilter = projectId
     ? filterEligibleByProjectFailureExclusion(projectId, capable, contentHash)
     : null;
-  const failureEligibleSet = failureFilter
-    ? new Set(failureFilter.eligible.map((m) => m.recipient.toLowerCase()))
+  const effectiveFailureEligible = failureFilter
+    ? failureFilter.eligible.length > 0
+      ? failureFilter.eligible
+      : capable.length >= 2 && failureFilter.skippedConsecutive.length > 0
+        ? capable.filter((m) => failureFilter.skippedConsecutive.includes(m.recipient.toLowerCase()))
+        : []
+    : null;
+  const failureEligibleSet = effectiveFailureEligible
+    ? new Set(effectiveFailureEligible.map((m) => m.recipient.toLowerCase()))
     : null;
   const candidates: Array<DispatchPolicyCandidate<{ muse: MuseRow; rrIndex: number }>> = [];
 
