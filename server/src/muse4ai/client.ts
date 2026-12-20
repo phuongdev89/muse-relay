@@ -61,7 +61,7 @@ export function muse4aiJobMatchesAccount(job: Muse4aiJob, alias: string): boolea
 }
 
 export class Muse4aiApiError extends Error {
-  constructor(readonly status: number, readonly code: string, readonly detail?: string) {
+  constructor(readonly status: number, readonly code: string) {
     super(code);
   }
 }
@@ -83,8 +83,7 @@ async function request(
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     const code = typeof body?.code === "string" && /^[a-z0-9_]{1,80}$/.test(body.code) ? body.code : "request_failed";
-    const detail = typeof body?.detail === "string" && body.detail.trim() ? body.detail.trim() : undefined;
-    throw new Muse4aiApiError(response.status, code, detail);
+    throw new Muse4aiApiError(response.status, code);
   }
   return response;
 }
@@ -415,7 +414,23 @@ function assertValidProxy(proxy: Muse4aiProxy | undefined): Muse4aiProxy {
   if (!proxy || typeof proxy.id !== "string" || !proxy.id) {
     throw new Muse4aiApiError(502, "muse4ai_invalid_proxies");
   }
-  return proxy;
+  return {
+    id: proxy.id,
+    label: typeof proxy.label === "string" ? proxy.label : "",
+    scheme: proxy.scheme,
+    host: typeof proxy.host === "string" ? proxy.host : "",
+    port: Number(proxy.port),
+    has_auth: Boolean(proxy.has_auth),
+    health: proxy.health,
+    exit_ip_masked: typeof proxy.exit_ip_masked === "string" ? proxy.exit_ip_masked : null,
+    country: typeof proxy.country === "string" ? proxy.country : null,
+    latency_ms: typeof proxy.latency_ms === "number" ? proxy.latency_ms : null,
+    last_tested_at: typeof proxy.last_tested_at === "string" ? proxy.last_tested_at : null,
+    last_error: typeof proxy.last_error === "string" ? proxy.last_error : null,
+    account_count: typeof proxy.account_count === "number" ? proxy.account_count : 0,
+    is_direct: Boolean(proxy.is_direct),
+    created_at: typeof proxy.created_at === "string" ? proxy.created_at : null,
+  };
 }
 
 export async function listMuse4aiProxies(connection: Muse4aiConnection): Promise<Muse4aiProxy[]> {

@@ -83,7 +83,7 @@ function sendConnectionError(res: Response, error: unknown, passthroughUpstream 
       return;
     }
     if (passthroughUpstream && [400, 404, 409, 413, 415, 429].includes(error.status)) {
-      res.status(error.status).json({ error: error.code, ...(error.detail ? { detail: error.detail } : {}) });
+      res.status(error.status).json({ error: error.code });
       return;
     }
   }
@@ -178,6 +178,10 @@ export function mountMuse4aiSettings(app: Express): void {
       res.status(400).json({ error: "muse4ai_cookies_not_allowed_in_browser_mode" });
       return;
     }
+    if ("proxy" in body && body.proxy !== undefined && (typeof body.proxy !== "string" || !body.proxy.trim())) {
+      res.status(400).json({ error: "invalid_muse4ai_account_input" });
+      return;
+    }
     const payload: CreateMuse4aiAccountInput = {
       alias,
       mode,
@@ -224,13 +228,13 @@ export function mountMuse4aiSettings(app: Express): void {
       if (typeof body.ui_max_concurrent === "number" && Number.isInteger(body.ui_max_concurrent)) payload.ui_max_concurrent = body.ui_max_concurrent;
 
       const accountId = String(req.params.accountId ?? "");
-      // M4A PATCH /v1/accounts/{ref} resets proxy to Direct when `proxy` is omitted.
-      // Preserve the account's current proxy unless the caller explicitly specifies a new proxy value.
-      if (typeof body.proxy === "string" && body.proxy.trim()) {
+      if ("proxy" in body && body.proxy !== undefined) {
+        if (typeof body.proxy !== "string" || !body.proxy.trim()) {
+          res.status(400).json({ error: "invalid_muse4ai_account_input" });
+          return;
+        }
         payload.proxy = body.proxy.trim();
-      } else if (body.proxy === null || body.proxy === "") {
-        payload.proxy = "direct";
-      } else if (!("proxy" in body)) {
+      } else {
         const accounts = await listMuse4aiAccounts(connection);
         const current = accounts.find((entry) => entry.id === accountId || entry.alias === accountId);
         if (!current) {

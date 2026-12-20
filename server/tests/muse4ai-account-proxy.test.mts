@@ -111,7 +111,10 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
         return;
       }
       if (body?.alias === "BusyConflict") {
-        res.writeHead(409).end('{"code":"account_busy","detail":"Account is busy"}');
+        res.writeHead(409).end(JSON.stringify({
+          code: "account_busy",
+          detail: `Account is busy with secret ${secretCookie}`,
+        }));
         return;
       }
       const current = accounts[idx];
@@ -153,6 +156,8 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
         scheme: body?.scheme ?? "http",
         host: String(body?.host),
         port: Number(body?.port),
+        username: body?.username ?? "leaked-upstream-user",
+        password: body?.password ?? secretProxyPass,
         has_auth: Boolean(body?.username || body?.password),
         health: "untested",
         exit_ip_masked: null,
@@ -274,9 +279,27 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
     const lastPatch = [...upstreamRequests].reverse().find((r) => r.method === "PATCH" && r.url === "/v1/accounts/acc-1");
     assert.equal(lastPatch?.body?.proxy, "px-1");
 
-    // 2. Upstream 409 conflict passthrough
+    // 2. Upstream 409 conflict passthrough without leaking upstream error detail
     const conflictRes = await api("/accounts/acc-1", "PATCH", { alias: "BusyConflict" });
     assert.equal(conflictRes.status, 409);
+    const conflictText = await conflictRes.text();
+    assert.ok(!conflictText.includes(secretCookie), "upstream error detail must not leak secrets");
+
+    // 2b. Reject invalid or whitespace-only proxy on PATCH before calling upstream
+    const patchCountBefore = upstreamRequests.filter((r) => r.method === "PATCH").length;
+    for (const badProxy of [123, null, "", "   ", { id: "px-1" }]) {
+      const badRes = await api("/accounts/acc-1", "PATCH", { alias: "ShouldFail", proxy: badProxy });
+      assert.equal(badRes.status, 400);
+    }
+    const patchCountAfter = upstreamRequests.filter((r) => r.method === "PATCH").length;
+    assert.equal(patchCountAfter, patchCountBefore, "invalid proxy must be rejected before calling upstream PATCH");
+
+    // 2c. Explicit proxy: "direct" switches to Direct
+    const directRes = await api("/accounts/acc-1", "PATCH", { alias: "Direct Account", proxy: "direct" });
+    assert.equal(directRes.status, 200);
+    const directData = await directRes.json() as { account: { proxy_id: string | null; is_direct: boolean } };
+    assert.equal(directData.account.proxy_id, null);
+    assert.equal(directData.account.is_direct, true);
 
     // 3. Create browser draft with random proxy, and cookie account with secret redaction
     const browserRes = await api("/accounts", "POST", { alias: "Draft Browser", mode: "browser", proxy: "random" });
