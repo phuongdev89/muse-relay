@@ -25,83 +25,286 @@
   justify-content: flex-start;
 }
 
-.m4a-accounts {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
-  gap: 12px;
+.m4a-directory {
+  width: min(100%, 1120px);
+  margin-inline: auto;
+  padding: clamp(12px, 3vw, 32px) 0;
+  gap: 20px;
 }
 
-.m4a-account, .m4a-message {
-  min-width: 0;
-  border: 1px solid var(--border, #656565);
-  border-radius: 10px;
-  padding: 14px;
-  overflow-wrap: anywhere;
-}
-
-.m4a-account dl {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
-  gap: 8px 14px;
-}
-
-.m4a-account dd {
+.m4a-heading h2 {
   margin: 0;
-  text-align: end;
+  font: 600 var(--text-xl)/1.2 var(--font-display);
+  letter-spacing: -0.02em;
 }
 
-.m4a-direct {
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
-  height: 100%;
+.m4a-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
 }
 
-.m4a-transcript, .m4a-attachments {
+.m4a-with-icon svg { flex-shrink: 0; }
+
+.m4a-empty {
+  margin: 0;
+  padding: 24px;
+  border: 1px dashed var(--color-rule-strong);
+  border-radius: 12px;
+  color: var(--color-ink-2);
+}
+
+.m4a-accounts, .m4a-transcript, .m4a-attachments {
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
+.m4a-accounts {
+  border: 1px solid var(--color-rule-strong);
+  background: var(--color-paper-2);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.m4a-account {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(110px, 1fr) minmax(0, .75fr) auto;
+  align-items: center;
+  gap: 20px;
+  padding: 18px;
+  overflow-wrap: anywhere;
+}
+
+.m4a-account + .m4a-account { border-top: 1px solid var(--color-rule); }
+
+.m4a-avatar {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  border: 1px solid var(--color-accent-border);
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font: 600 var(--text-sm)/1 var(--font-display);
+  text-transform: uppercase;
+}
+
+.m4a-account-identity, .m4a-chat-header {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.m4a-account h3, .m4a-chat-header h2 {
+  margin: 0 0 4px;
+  color: var(--color-ink);
+  font-size: var(--text-md);
+  overflow-wrap: anywhere;
+}
+
+.m4a-account p, .m4a-account small, .m4a-account time {
+  margin: 4px 0 0;
+  color: var(--color-ink-2);
+  font-size: var(--text-xs);
+}
+
+.m4a-status {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  color: var(--color-ink-2);
+  font-size: var(--text-xs);
+}
+
+.m4a-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.m4a-status[data-state="ready"] { color: var(--color-ok); }
+.m4a-status[data-state="busy"] { color: var(--color-busy); }
+.m4a-status[data-state="waiting"] { color: var(--color-wait); }
+.m4a-status[data-state="needs_user"] { color: var(--color-bad); }
+
+.m4a-account-usage, .m4a-account-execution {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+  color: var(--color-ink-2);
+  font-size: var(--text-sm);
+}
+.m4a-account strong { color: var(--color-ink); font-variant-numeric: tabular-nums; }
+.m4a-quota-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-xs);
+}
+
+.m4a-account progress {
+  display: block;
+  width: 100%;
+  height: 6px;
+  border: 0;
+  border-radius: 6px;
+  accent-color: var(--color-accent);
+  appearance: none;
+  background: var(--color-paper-elevated);
+  overflow: hidden;
+}
+
+.m4a-account progress::-webkit-progress-bar { background: var(--color-paper-elevated); }
+.m4a-account progress::-webkit-progress-value { background: var(--color-accent); }
+.m4a-account progress::-moz-progress-bar { background: var(--color-accent); }
+
+.m4a-account-chat { justify-self: end; white-space: nowrap; }
+
+.m4a-direct {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  width: min(100%, 960px);
+  margin-inline: auto;
+}
+
+.m4a-chat-header {
+  border-bottom: 1px solid var(--color-rule);
+  padding: 4px 0 14px;
+}
+.m4a-chat-header h2 { font: 600 var(--text-lg)/1.2 var(--font-display); }
+
+.m4a-chat-history {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.m4a-chat-empty {
+  margin: auto;
+  padding: 16px 0;
+  color: var(--color-ink-2);
+  text-align: center;
+}
+.m4a-chat-empty p { margin: 8px 0 0; }
+
 .m4a-transcript {
+  min-height: 0;
+  overflow: auto;
   display: grid;
   align-content: start;
-  gap: 16px;
-  overflow: auto;
+  gap: 22px;
+  padding: 16px 2px 20px;
 }
 
 .m4a-transcript li {
   display: grid;
-  align-content: start;
-  gap: 8px;
-}
-
-.m4a-message {
-  justify-self: start;
-  max-width: 95%;
-  white-space: pre-wrap;
-}
-
-.m4a-message p {
-  margin: 4px 0;
-}
-
-.m4a-message a {
-  display: block;
+  gap: 12px;
+  min-width: 0;
 }
 
 .m4a-owner {
   justify-self: end;
+  max-width: min(87%, 680px);
 }
+
+.m4a-owner time {
+  display: block;
+  margin: 4px 2px 0;
+  text-align: end;
+  color: var(--color-ink-3);
+  font-size: var(--text-xs);
+}
+
+.m4a-chat-reply {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  max-width: min(96%, 760px);
+}
+
+.m4a-chat-reply .m4a-avatar { width: 30px; height: 30px; border-radius: 9px; }
+
+.m4a-message {
+  min-width: 0;
+  padding: 11px 14px;
+  border: 1px solid var(--color-rule);
+  border-radius: 13px;
+  background: var(--color-paper-2);
+  overflow-wrap: anywhere;
+}
+
+.m4a-owner .m4a-message {
+  background: var(--color-owner-bg);
+  border-color: var(--color-owner-border);
+}
+
+.m4a-message p { margin: 0; white-space: pre-wrap; }
+.m4a-message small { color: var(--color-ink-2); }
+.m4a-file-link { display: flex; padding-block: 4px; }
+.m4a-message p + .m4a-file-link { margin-top: 6px; }
 
 .m4a-composer {
   max-width: none;
   min-width: 0;
-  grid-area: -2 / 1;
+  gap: 6px;
+  border: 1px solid var(--color-rule-strong);
+  border-radius: 14px;
+  background: var(--color-paper-2);
+  padding: 10px;
 }
 
-.m4a-attachments {
+.m4a-composer:focus-within { border-color: var(--color-accent-border); }
+
+.m4a-composer textarea,
+.m4a-composer textarea:focus,
+.m4a-composer textarea:hover {
+  background: transparent;
+  border: 0;
+  padding: 6px 8px;
+  min-height: 48px;
+  max-height: 30vh;
+  resize: vertical;
+}
+
+.m4a-composer-tools {
   display: flex;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
   gap: 8px;
+}
+
+.m4a-attachments { display: flex; flex-wrap: wrap; gap: 6px; }
+.m4a-attachments li { min-width: 0; max-width: 100%; }
+.m4a-attachments button { max-width: 100%; overflow-wrap: anywhere; }
+
+@media (max-width: 1000px) {
+  .m4a-account {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px 16px;
+  }
+  .m4a-account-chat { grid-area: 1 / 2; }
+  .m4a-account-usage { grid-column: 1; }
+  .m4a-account-execution { grid-column: 2; }
+}
+
+@media (max-width: 520px) {
+  .m4a-account { padding: 12px; }
+  .m4a-account-identity { gap: 8px; }
+  .m4a-account-identity .m4a-avatar { width: 34px; height: 34px; }
+  .m4a-account-chat { padding-inline: 8px; }
+  .m4a-message { padding: 9px 11px; }
 }
 
 .m4a-history-note {

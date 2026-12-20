@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Giao diện Agent và kênh trực tiếp Muse4AI
+
+- Dàn danh sách agent thành các hàng có trạng thái, thanh quota và nút nhắn tin. Cập nhật kênh trực tiếp với lịch sử cuộn riêng, ô soạn tin cố định và nút đính kèm gọn hơn.
+
 ## [Unreleased] - Danh sách tài khoản M4A và Tool Studio
 
 - Mở danh sách tài khoản Muse4AI sau khi lưu kết nối. Khôi phục mục Tool Studio để mở và chỉnh sửa dự án, kèm trạng thái phát job đang tạm khóa.

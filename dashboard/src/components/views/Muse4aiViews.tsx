@@ -12,6 +12,7 @@ import {
   type Muse4aiSettings,
   type Muse4aiTurn,
 } from "../../lib/muse4ai";
+import { BotIcon, DownloadIcon, MessageIcon, PaperclipIcon, RefreshIcon, SendIcon, XIcon } from "../common/Icons";
 import { ErrorMsg } from "../common/ui";
 import "./Muse4aiViews.css";
 
@@ -95,6 +96,19 @@ const ACCOUNT_LABELS: Record<string, [string, string]> = {
   paused: ["Tạm dừng", "Paused"],
 };
 
+function AccountAvatar({ alias }: { alias: string }) {
+  const initials = alias.trim().split(/[\s._-]+/u).slice(0, 2).map((part) => Array.from(part)[0]).join("");
+  return <span className="m4a-avatar" aria-hidden="true">{initials || <BotIcon />}</span>;
+}
+
+function AccountStatus({ account, vi }: { account: Muse4aiAccount; vi: boolean }) {
+  return (
+    <span className="m4a-status" data-state={account.group}>
+      {ACCOUNT_LABELS[account.group]?.[vi ? 0 : 1] ?? account.group}
+    </span>
+  );
+}
+
 export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefresh }: {
   accounts: Muse4aiAccount[];
   error: string;
@@ -104,54 +118,78 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
 }) {
   const { lang } = useLang();
   const vi = lang === "vi";
+  const chatLabel = vi ? "Mở kênh trực tiếp" : "Open direct chat";
   return (
-    <section className="m4a-pane" aria-labelledby="m4a-accounts-heading">
-      <div className="m4a-heading">
+    <section className="m4a-pane m4a-directory" aria-labelledby="m4a-accounts-heading">
+      <header className="m4a-heading">
         <h2 id="m4a-accounts-heading">{vi ? "Agent Muse4AI" : "Muse4AI agents"}</h2>
-        {onRefresh && <button type="button" className="btn-ghost" onClick={onRefresh} disabled={loading}>
-          {vi ? "Làm mới" : "Refresh"}
-        </button>}
-      </div>
+        {onRefresh && (
+          <button type="button" className="btn-ghost m4a-with-icon" onClick={onRefresh} disabled={loading}>
+            <RefreshIcon />{vi ? "Làm mới" : "Refresh"}
+          </button>
+        )}
+      </header>
       <ErrorMsg text={error} />
-      {loading && <p role="status">{vi ? "Đang tải tài khoản…" : "Loading accounts…"}</p>}
-      {accounts.length === 0 && !loading && !error && <p className="muted">{vi ? "Muse4AI chưa có tài khoản." : "There are no Muse4AI accounts."}</p>}
-      <div className="m4a-accounts">
-        {accounts.map((account) => (
-          <article key={account.id} className="m4a-account">
-            <div>
-              <h3>{account.alias}</h3>
-              <span className="muted">{ACCOUNT_LABELS[account.group]?.[vi ? 0 : 1] ?? account.group}</span>
-            </div>
-            <dl>
-              {account.employee && <><dt>{vi ? "Nhân viên đã gán" : "Assigned employee"}</dt><dd>{account.employee.name}</dd></>}
-              {account.quota?.plan && <><dt>{vi ? "Gói" : "Plan"}</dt><dd>{account.quota.plan}</dd></>}
-              {typeof account.quota?.weekly_used_percent === "number" && <>
-                <dt>{vi ? "Hạn mức tuần đã dùng" : "Weekly quota used"}</dt>
-                <dd>{account.quota.weekly_used_percent}%{account.quota.stale ? (vi ? " (số liệu cũ)" : " (stale)") : ""}</dd>
-              </>}
-              {account.quota?.weekly_resets_at && <>
-                <dt>{vi ? "Đặt lại hạn mức" : "Quota resets"}</dt>
-                <dd>{new Date(account.quota.weekly_resets_at).toLocaleString(lang)}</dd>
-              </>}
-              {account.quota?.additional_remaining_label && <>
-                <dt>{vi ? "Token bổ sung còn lại" : "Additional tokens left"}</dt><dd>{account.quota.additional_remaining_label}</dd>
-              </>}
-              {account.execution && <>
-                <dt>{vi ? "Tác vụ đang chạy" : "Running jobs"}</dt>
-                <dd>{account.execution.running_http + account.execution.running_ui}/{account.execution.max_concurrent}</dd>
-                {account.execution.active_path && <><dt>{vi ? "Đường thực thi" : "Execution path"}</dt><dd>{account.execution.active_path}</dd></>}
-              </>}
-              {account.waiting_until && <>
-                <dt>{vi ? "Chờ đến" : "Waiting until"}</dt>
-                <dd>{new Date(account.waiting_until).toLocaleString(lang)}</dd>
-              </>}
-            </dl>
-            <button type="button" className="btn" onClick={() => onOpen(account.id)}>
-              {vi ? "Mở kênh trực tiếp" : "Open direct chat"}
-            </button>
-          </article>
-        ))}
-      </div>
+      {accounts.length === 0 && !error && (
+        <p className="m4a-empty" role="status">
+          {loading
+            ? (vi ? "Đang tải tài khoản…" : "Loading accounts…")
+            : (vi ? "Muse4AI chưa có tài khoản." : "There are no Muse4AI accounts.")}
+        </p>
+      )}
+      {accounts.length > 0 && (
+        <ul className="m4a-accounts" aria-busy={loading}>
+          {accounts.map((account) => {
+            const used = account.quota?.weekly_used_percent;
+            const percent = typeof used === "number" ? Math.min(100, Math.max(0, used)) : null;
+            const quotaLabel = vi ? "Quota tuần đã dùng" : "Weekly quota used";
+            const running = account.execution
+              ? account.execution.running_http + account.execution.running_ui
+              : null;
+            return (
+              <li key={account.id} className="m4a-account">
+                <div className="m4a-account-identity">
+                  <AccountAvatar alias={account.alias} />
+                  <div>
+                    <h3>{account.alias}</h3>
+                    <AccountStatus account={account} vi={vi} />
+                    {(account.employee || account.quota?.plan) && (
+                      <p>{[account.employee?.name, account.quota?.plan].filter(Boolean).join(" · ")}</p>
+                    )}
+                  </div>
+                </div>
+                <div className="m4a-account-usage">
+                  <div className="m4a-quota-label">
+                    <span>{quotaLabel}</span>
+                    <strong>{percent === null ? "—" : `${percent}%`}</strong>
+                  </div>
+                  {percent !== null && <progress aria-label={quotaLabel} value={percent} max={100} />}
+                  {account.quota?.stale && <small>{vi ? "Số liệu cũ" : "Stale data"}</small>}
+                  {account.quota?.weekly_resets_at && (
+                    <small>{vi ? "Đặt lại" : "Resets"} · {new Date(account.quota.weekly_resets_at).toLocaleString(lang)}</small>
+                  )}
+                  {account.quota?.additional_remaining_label && (
+                    <small>{vi ? "Token bổ sung" : "Additional tokens"} · {account.quota.additional_remaining_label}</small>
+                  )}
+                </div>
+                <div className="m4a-account-execution">
+                  {running !== null && account.execution && (
+                    <div><strong>{running}/{account.execution.max_concurrent}</strong> {vi ? "tác vụ" : "jobs"}</div>
+                  )}
+                  {account.execution?.active_path && <small>{account.execution.active_path}</small>}
+                  {account.waiting_until && (
+                    <small>{vi ? "Chờ đến" : "Waiting until"} · {new Date(account.waiting_until).toLocaleString(lang)}</small>
+                  )}
+                </div>
+                <button type="button" className="btn-ghost m4a-with-icon m4a-account-chat"
+                  aria-label={`${chatLabel} · ${account.alias}`} onClick={() => onOpen(account.id)}>
+                  <MessageIcon />{vi ? "Nhắn tin" : "Chat"}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </section>
   );
 }
@@ -171,6 +209,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
   const [loading, setLoading] = useState(true);
   const lastSend = useRef<{ fingerprint: string; id: string } | null>(null);
   const promptInput = useRef<HTMLTextAreaElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const transcript = useRef<HTMLOListElement>(null);
 
   const refresh = useCallback(async () => {
@@ -233,54 +272,84 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
   const pending = turns.some((turn) => !TERMINAL_TURN_STATUSES.has(turn.status));
 
   return (
-    <section className="m4a-pane m4a-direct" aria-labelledby="m4a-direct-heading">
-      <header><h2 id="m4a-direct-heading">{account.alias}</h2></header>
-      <div>
+    <section className="m4a-direct" aria-labelledby="m4a-direct-heading">
+      <header className="m4a-chat-header">
+        <AccountAvatar alias={account.alias} />
+        <div>
+          <h2 id="m4a-direct-heading">{account.alias}</h2>
+          <AccountStatus account={account} vi={vi} />
+        </div>
+      </header>
+      <div className="m4a-chat-history">
         <ErrorMsg text={loadError} />
-        {loading && <p role="status">{vi ? "Đang tải hội thoại…" : "Loading conversation…"}</p>}
+        {turns.length === 0 && !loadError && (
+          <div className="m4a-chat-empty" role="status">
+            <MessageIcon size={24} />
+            <p>{loading
+              ? (vi ? "Đang tải hội thoại…" : "Loading conversation…")
+              : (vi ? "Gửi tin nhắn để bắt đầu." : "Send a message to get started.")}</p>
+          </div>
+        )}
+        <ol ref={transcript} className="m4a-transcript" aria-label={vi ? "Hội thoại" : "Conversation"}>
+          {turns.map((turn) => {
+            const processing = !TERMINAL_TURN_STATUSES.has(turn.status);
+            return (
+              <li key={turn.id}>
+                <div className="m4a-owner">
+                  <div className="m4a-message"><p>{turn.prompt}</p></div>
+                  <time dateTime={turn.created_at}>{new Date(turn.created_at).toLocaleString(lang)}</time>
+                </div>
+                {(turn.text || turn.files?.length > 0 || turn.error || processing) && (
+                  <div className="m4a-chat-reply">
+                    <AccountAvatar alias={account.alias} />
+                    <div className="m4a-message">
+                      {turn.text && <p>{turn.text}</p>}
+                      {turn.files?.map((file) => (
+                        <a className="m4a-file-link m4a-with-icon" key={file.id} href={directAssetUrl(account.id, file.id)}>
+                          <DownloadIcon />{file.name}
+                        </a>
+                      ))}
+                      {turn.error && <ErrorMsg text={turn.error} />}
+                      {processing && <small role="status">
+                        {turn.status === "needs_review"
+                          ? (vi ? "Cần kiểm tra trong Muse4AI." : "Review in Muse4AI.")
+                          : (vi ? "Đang xử lý…" : "Processing…")}
+                      </small>}
+                    </div>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ol>
       </div>
-      <ol ref={transcript} className="m4a-transcript" aria-label={vi ? "Hội thoại" : "Conversation"}>
-        {turns.map((turn) => (
-          <li key={turn.id}>
-            <div className="m4a-message m4a-owner">
-              <time dateTime={turn.created_at}>{new Date(turn.created_at).toLocaleString(lang)}</time>
-              <p>{turn.prompt}</p>
-            </div>
-            <div className="m4a-message">
-              {turn.text && <p>{turn.text}</p>}
-              {turn.files?.map((file) => <a key={file.id} href={directAssetUrl(account.id, file.id)}>{file.name}</a>)}
-              {turn.error && <ErrorMsg text={turn.error} />}
-              {!TERMINAL_TURN_STATUSES.has(turn.status) && <small role="status">
-                {turn.status === "needs_review"
-                  ? (vi ? "Cần kiểm tra trong Muse4AI." : "Review in Muse4AI.")
-                  : (vi ? "Đang xử lý…" : "Processing…")}
-              </small>}
-            </div>
-          </li>
-        ))}
-      </ol>
       <form className="m4a-composer" onSubmit={(event) => { event.preventDefault(); void send(); }}>
-        <label htmlFor="m4a-chat-prompt">{vi ? "Tin nhắn" : "Message"}</label>
         <textarea id="m4a-chat-prompt" ref={promptInput} value={prompt} onChange={(event) => setPrompt(event.target.value)}
-          rows={3} maxLength={32_000} disabled={busy} />
-        <label htmlFor="m4a-chat-files">{vi ? "Tệp đính kèm" : "Attachments"}</label>
-        <input id="m4a-chat-files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.mp4,.txt,.md,.csv,.json,.pdf"
-          disabled={uploading || busy || files.length >= 10}
-          onChange={(event) => { void addFiles(event.target.files); event.currentTarget.value = ""; }} />
-        {uploading && <p role="status">{vi ? "Đang tải tệp…" : "Uploading…"}</p>}
+          aria-label={vi ? "Tin nhắn" : "Message"}
+          placeholder={vi ? `Nhắn tin cho ${account.alias}…` : `Message ${account.alias}…`}
+          rows={2} maxLength={32_000} disabled={busy} />
         {files.length > 0 && <ul className="m4a-attachments">{files.map((file) => (
           <li key={file.id}>
-            <button type="button" className="btn-ghost" disabled={busy || uploading}
+            <button type="button" className="btn-ghost m4a-with-icon" disabled={busy || uploading}
               aria-label={(vi ? "Gỡ " : "Remove ") + file.name}
               onClick={() => setFiles((current) => current.filter((item) => item.id !== file.id))}>
-              {file.name} ×
+              <span>{file.name}</span><XIcon />
             </button>
           </li>
         ))}</ul>}
         <ErrorMsg text={actionError} />
-        <button type="submit" className="btn" disabled={!prompt.trim() || loading || Boolean(loadError) || pending || busy || uploading}>
-          {vi ? "Gửi" : "Send"}
-        </button>
+        <div className="m4a-composer-tools">
+          <input ref={fileInput} hidden type="file" multiple accept=".png,.jpg,.jpeg,.webp,.mp4,.txt,.md,.csv,.json,.pdf"
+            aria-label={vi ? "Tệp đính kèm" : "Attachments"}
+            onChange={(event) => { void addFiles(event.target.files); event.currentTarget.value = ""; }} />
+          <button type="button" className="btn-ghost m4a-with-icon" disabled={uploading || busy || files.length >= 10}
+            onClick={() => fileInput.current?.click()}>
+            <PaperclipIcon />{uploading ? (vi ? "Đang tải tệp…" : "Uploading…") : (vi ? "Đính kèm" : "Attach")}
+          </button>
+          <button type="submit" className="btn m4a-with-icon" disabled={!prompt.trim() || loading || Boolean(loadError) || pending || busy || uploading}>
+            <SendIcon />{vi ? "Gửi" : "Send"}
+          </button>
+        </div>
       </form>
     </section>
   );
