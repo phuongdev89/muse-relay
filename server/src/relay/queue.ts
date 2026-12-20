@@ -1,3 +1,11 @@
+import { isDeskProductionGroup } from "../deskProduction.js";
+import {
+  muse4aiRoomConnectionChanged,
+  muse4aiRoomHasPosts,
+  muse4aiRoomRosterEligible,
+  muse4aiRoomsEnabled,
+  submitMuse4aiRoomPost,
+} from "../muse4ai/rooms.js";
 import { randomUUID } from "node:crypto";
 import { db } from "../db.js";
 import { env, isSubmitFrozen } from "../env.js";
@@ -2051,6 +2059,17 @@ export function submitRelayMessageSync(
         }
       }
 
+      const roomEnabled = muse4aiRoomsEnabled();
+      const useMuse4aiRoom = roomEnabled && !speaker && !cinemaProj && !recordGroupOnly &&
+        !isDeskProductionGroup(ownerId, groupId) && muse4aiRoomRosterEligible(fullRoster);
+      if (muse4aiRoomHasPosts(groupId, ownerId)) {
+        if (!roomEnabled) return { status: 503, body: { error: "muse4ai_room_disabled" } };
+        if (!useMuse4aiRoom) return { status: 409, body: { error: "muse4ai_room_roster_changed" } };
+        if (muse4aiRoomConnectionChanged(groupId, ownerId)) {
+          return { status: 409, body: { error: "muse4ai_room_connection_changed" } };
+        }
+      }
+
       if (speaker) {
         const dispatches: Array<{ target: GroupFanoutTarget; utterance: string }> =
           structuredValidation && structuredValidation.ok
@@ -2127,6 +2146,31 @@ export function submitRelayMessageSync(
 
       const replyTo = validated.params["reply_to"] as ReplyToMeta | undefined;
       const formattedUtterance = prependReplyQuote(rawUtterance, replyTo);
+
+      if (useMuse4aiRoom) {
+        const legacyInFlight = db.prepare(`
+          SELECT 1 FROM relay_group_posts p JOIN relay_messages m ON m.id = p.message_id
+           WHERE p.group_id = ? AND p.owner_id = ? AND m.status IN ('pending', 'processing') LIMIT 1
+        `).get(groupId, ownerId);
+        if (legacyInFlight) {
+          return { status: 409, body: { error: "muse4ai_room_legacy_jobs_pending" } };
+        }
+        return submitMuse4aiRoomPost({
+          ownerId,
+          groupId,
+          ownerName,
+          text: formattedUtterance,
+          params: validated.params,
+          targets,
+          referencesByRecipient: Object.fromEntries(targets.map((target) => [
+            target.recipient,
+            byRecipientMap?.[target.recipient] ??
+              (byRecipientMap === undefined && targets.length === 1
+                ? (validated.params["reference_file_paths"] as string[] | undefined) ?? []
+                : []),
+          ])),
+        });
+      }
 
       if (targets.length > 0) {
         const globalRefs = Array.isArray(

@@ -15,12 +15,14 @@ import {
   unlinkGatewayDiskFiles,
 } from "./files.js";
 import {
+  collectMuse4aiRoomFileRefs,
   deleteConversationAndGc,
   deleteRelayProjectAndGc,
   gcUnreferencedOwnerFiles,
   syncConversationFilesFromDb,
 } from "./fileGc.js";
 import { submitRelayMessageSync } from "./relay/queue.js";
+import { getMuse4aiPrivateResults, tryEnqueueMuse4aiPrivateChat } from "./muse4ai/privateChat.js";
 import { resetMuseGenerationCounters } from "./relay/generationCounters.js";
 import { deskProductionLocksOwner, isDeskProductionGroup, recordTrustedDeskOwnerMessage } from "./deskProduction.js";
 import { CINEMAFLOW_BAN_RE, createRelayGroup } from "./relay/groups.js";
@@ -210,6 +212,8 @@ interface RelayMessageDbRow {
   expires_at: string | null;
   claim_expires_at: string | null;
   claim_muse_id?: string | null;
+  transport?: "muse4ai" | null;
+  transport_note?: string | null;
 }
 
 interface RelayResultDbRow {
@@ -235,6 +239,7 @@ function mapRelayMessage(row: RelayMessageDbRow) {
     expires_at: row.expires_at,
     claim_expires_at: row.claim_expires_at,
     claim_muse_id: row.claim_muse_id ?? null,
+    ...(row.transport ? { transport: row.transport, transport_note: row.transport_note } : {}),
   };
 }
 
@@ -963,6 +968,17 @@ export function mountOwnerApi(app: Express): void {
             extractGatewayFileIds(row.params, detachedFileIds);
             extractGatewayFileIds(row.result_output, detachedFileIds);
           }
+          const privateTurns = db.prepare(`
+            SELECT params, output FROM relay_muse4ai_private_turns
+            WHERE owner_id = ? AND recipient = ? AND thread_id IS ?
+          `).all(auth.userId, recipient, threadId ?? null) as Array<{ params: string; output: string | null }>;
+          for (const row of privateTurns) {
+            extractGatewayFileIds(row.params, detachedFileIds);
+            extractGatewayFileIds(row.output, detachedFileIds);
+          }
+          db.prepare(`
+            DELETE FROM relay_muse4ai_private_turns WHERE owner_id = ? AND recipient = ? AND thread_id IS ?
+          `).run(auth.userId, recipient, threadId ?? null);
 
           for (let i = 0; i < msgIds.length; i += 400) {
             const chunk = msgIds.slice(i, i + 400);
@@ -1069,33 +1085,20 @@ export function mountOwnerApi(app: Express): void {
       const { limit, cursor } = parseThreadCursor(req);
       const beforeFilter = buildKeysetBeforeFilter(cursor, "id");
 
-      const rawRows = threadId
-        ? (db
-            .prepare(
-              `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at, claim_muse_id
-               FROM relay_messages
-               WHERE owner_id = ? AND LOWER(recipient) = ? AND action != 'command'
-                 AND json_extract(params, '$.thread_id') = ?${beforeFilter.sql}
-               ORDER BY created_at DESC, id DESC
-               LIMIT ?`,
-            )
-            .all(auth.userId, recipient, threadId, ...beforeFilter.params, limit + 1) as RelayMessageDbRow[])
-        : (db
-            .prepare(
-              `SELECT id, recipient, action, params, status, attempts, created_at, expires_at, claim_expires_at, claim_muse_id
-               FROM relay_messages
-               WHERE owner_id = ? AND LOWER(recipient) = ? AND action != 'command'
-                 AND json_extract(params, '$.thread_id') IS NULL${beforeFilter.sql}
-               ORDER BY created_at DESC, id DESC
-               LIMIT ?`,
-            )
-            .all(auth.userId, recipient, ...beforeFilter.params, limit + 1) as RelayMessageDbRow[]);
+      const rawRows = db.prepare(`
+        SELECT * FROM relay_private_timeline_messages
+        WHERE owner_id = ? AND LOWER(recipient) = ? AND action != 'command' AND thread_id IS ?${beforeFilter.sql}
+        ORDER BY created_at DESC, id DESC LIMIT ?
+      `).all(auth.userId, recipient, threadId || null, ...beforeFilter.params, limit + 1) as RelayMessageDbRow[];
 
       const hasMore = rawRows.length > limit;
       const rowsDesc = hasMore ? rawRows.slice(0, limit) : rawRows;
       const rowsAsc = [...rowsDesc].reverse();
       const messageIds = rowsAsc.map((r) => r.id);
       const byMessage = fetchResultsByMessageIds(messageIds);
+      for (const result of getMuse4aiPrivateResults(auth.userId, messageIds)) {
+        byMessage.set(result.message_id, mapRelayResult(result));
+      }
       const progressByMessage = fetchProgressByMessageIds(messageIds);
       const items = rowsAsc.map((m) => ({
         message: mapRelayMessage(m),
@@ -1142,6 +1145,11 @@ export function mountOwnerApi(app: Express): void {
         return;
       }
       const auth = getOwnerAuth(req);
+      const privateChat = tryEnqueueMuse4aiPrivateChat(auth.userId, req.body);
+      if (privateChat) {
+        res.status(privateChat.status).json(privateChat.body);
+        return;
+      }
       const verboseGroup = typeof req.body?.group_id === "string"
         ? findCinemaProjectByGroup(req.body.group_id, auth.userId) : null;
       if (req.body?.owner_approve === true) {
@@ -1651,13 +1659,16 @@ export function mountOwnerApi(app: Express): void {
         res.status(400).json({ error: "invalid_group_id" });
         return;
       }
-      const del = db
-        .prepare("DELETE FROM relay_groups WHERE id = ? AND owner_id = ?")
-        .run(id, auth.userId);
-      if (del.changes === 0) {
+      const deleted = db.transaction(() => {
+        const files = collectMuse4aiRoomFileRefs(auth.userId, id);
+        const del = db.prepare("DELETE FROM relay_groups WHERE id = ? AND owner_id = ?").run(id, auth.userId);
+        return del.changes ? gcUnreferencedOwnerFiles(auth.userId, files) : null;
+      }).immediate();
+      if (!deleted) {
         res.status(404).json({ error: "group_not_found" });
         return;
       }
+      unlinkGatewayDiskFiles(deleted);
       res.json({ ok: true });
     },
   );
@@ -1731,7 +1742,7 @@ export function mountOwnerApi(app: Express): void {
       const rawPosts = db
         .prepare(
           `SELECT message_id, group_id, from_kind, from_name, turn, batch_id, created_at
-           FROM relay_group_posts
+           FROM relay_room_timeline_posts
            WHERE group_id = ? AND owner_id = ?${beforeFilter.sql}
            ORDER BY created_at DESC, message_id DESC
            LIMIT ?`,
@@ -1746,7 +1757,7 @@ export function mountOwnerApi(app: Express): void {
         const siblings = db
           .prepare(
             `SELECT message_id, group_id, from_kind, from_name, turn, batch_id, created_at
-             FROM relay_group_posts
+             FROM relay_room_timeline_posts
              WHERE group_id = ? AND owner_id = ? AND batch_id = ? AND from_kind = 'owner'`,
           )
           .all(groupId, auth.userId, oldestInSlice.batch_id) as GroupPostDbRow[];
@@ -1768,7 +1779,7 @@ export function mountOwnerApi(app: Express): void {
       if (oldestIncluded) {
         const moreRow = db
           .prepare(
-            `SELECT 1 FROM relay_group_posts
+            `SELECT 1 FROM relay_room_timeline_posts
              WHERE group_id = ? AND owner_id = ?
                AND (created_at < ? OR (created_at = ? AND message_id < ?))
              LIMIT 1`,
@@ -1821,7 +1832,7 @@ export function mountOwnerApi(app: Express): void {
         const rawMsgs = db
           .prepare(
             `SELECT id, recipient, action, status, params, claim_muse_id, created_at
-             FROM relay_messages
+             FROM relay_room_timeline_messages
              WHERE owner_id = ? AND id IN (${placeholders})`,
           )
           .all(auth.userId, ...ids) as Array<{
@@ -1846,7 +1857,7 @@ export function mountOwnerApi(app: Express): void {
         const rawResults = db
           .prepare(
             `SELECT message_id, status, output, error, worker_chat_id, runner_id, muse_id, created_at
-             FROM relay_results
+             FROM relay_room_timeline_results
              WHERE message_id IN (${placeholders})`,
           )
           .all(...ids) as RelayResultDbRow[];

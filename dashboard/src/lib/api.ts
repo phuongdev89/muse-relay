@@ -424,6 +424,7 @@ export async function sendMessage(input: {
   recipient: string;
   action: RelayMessageAction;
   params: MessageParams;
+  clientRequestId?: string;
 }): Promise<{ data: { message_id: string; expires_at: string } | null; error: string | null }> {
   const { payload, error } = await gatewayRequest("/api/messages/submit", {
     method: "POST",
@@ -431,6 +432,7 @@ export async function sendMessage(input: {
       recipient: input.recipient,
       action: input.action,
       params: input.params,
+      client_request_id: input.clientRequestId,
     }),
   });
   if (error) return { data: null, error };
@@ -1345,7 +1347,7 @@ export async function fetchGroupThread(
     recipient: string;
     action?: string;
     status: string;
-    params: { prompt?: string; reference_file_paths?: unknown; reply_to?: unknown; desk_agent?: unknown };
+    params: { prompt?: string; reference_file_paths?: unknown; reply_to?: unknown; desk_agent?: unknown; transport?: unknown };
   };
   const msgMap = new Map<string, MsgRow>(
     (msgs as MsgRow[])
@@ -1389,6 +1391,7 @@ export async function fetchGroupThread(
     const replyTo = parseReplyTo(first.params?.reply_to);
     bubbles.push({
       batchId: p.batch_id,
+      transport: first.params.transport === "muse4ai" ? "muse4ai" : undefined,
       kind: "owner",
       name: p.from_name,
       time: p.created_at,
@@ -1424,6 +1427,7 @@ export async function fetchGroupThread(
       progress && progress.length > 0 ? progress[progress.length - 1]?.muse_id ?? null : null;
     bubbles.push({
       batchId: p.message_id,
+      transport: msg.params.transport === "muse4ai" ? "muse4ai" : undefined,
       kind: isDesk ? "openai" : "muse",
       name: isDesk ? p.from_name : nameByRecipient.get(String(msg.recipient).toLowerCase()) ?? "Muse",
       time: result?.created_at ?? p.created_at,

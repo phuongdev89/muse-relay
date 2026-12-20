@@ -1,5 +1,7 @@
 import { migrateDeskProduction } from "./deskProduction.js";
 import { backfillDeskVideoRetries } from "./deskVideoRetry.js";
+import { initMuse4aiPrivateSchema } from "./muse4aiPrivate.js";
+import { migrateMuse4aiRooms } from "./muse4aiRooms.js";
 import type Database from "better-sqlite3";
 
 function ensureColumn(
@@ -838,6 +840,8 @@ export function initSchema(db: Database.Database): void {
         WHERE conversation.project_id = project.id AND conversation.owner_id = project.owner_id
       );
   `);
+  initMuse4aiPrivateSchema(db);
+  migrateMuse4aiRooms(db);
   backfillConversationFiles(db);
   backfillMixedConversationModes(db);
   backfillDeskVideoRetries(db);

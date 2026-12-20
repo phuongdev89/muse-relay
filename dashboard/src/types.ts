@@ -69,6 +69,8 @@ export interface RelayMessage {
   created_at: string;
   expires_at: string | null;
   claim_expires_at: string | null;
+  transport?: "muse4ai";
+  transport_note?: string | null;
 }
 
 export interface ResultOutput {
@@ -196,6 +198,7 @@ export type BatchState = "pending" | "processing" | "done" | "failed";
 
 /** One rendered group utterance (a whole fan-out batch), not one DB row. */
 export interface GroupBubble {
+  transport?: "muse4ai";
   batchId: string;
   kind: "owner" | "muse" | "openai";
   name: string;

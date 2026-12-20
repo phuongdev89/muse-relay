@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Relay v3 qua Muse4AI cho chat Dashboard
+
+- Thêm kết nối REST Muse4AI phía server cho chat riêng và phòng chung đủ điều kiện. Chat lưu job, ánh xạ hội thoại và khóa gửi lại trong SQLite. Phòng chung lưu mốc giao riêng theo agent, gửi phần lịch sử chưa giao khi có mention và giữ timeline v2 để tra cứu.
+- Migration bổ sung bảng và view qua `initSchema`. Hai luồng cần bật riêng trong môi trường server theo kế hoạch Relay v3. Tool Studio và các luồng production tiếp tục chạy qua helper cho đến khi REST Muse4AI hỗ trợ tham số video và chính sách phân bổ của Relay.
+
 ## [Unreleased] - Sửa gen tuần tự, loại agent fail theo lượt & nội dung, resize Timeline Preview và segment trống
 
 - **Gen tuần tự (`dashboard/src/components/studio/canvasAssets.ts`, `CinemaFlowCanvas.tsx`):** Bổ sung `shouldSkipSequentialFrame` để `runSequentialPipeline` và `autoReuse` bỏ qua các node đã có ảnh chốt, có candidate hợp lệ chưa chốt, hoặc đang gen dở, tránh gen đè khi chốt lại node trước đó.

@@ -76,6 +76,21 @@ function collectMatchingIdsFromText(
   }
 }
 
+export function collectMuse4aiRoomFileRefs(ownerId: string, groupId: string, files = new Set<string>()): Set<string> {
+  const rows = db.prepare(`
+    SELECT p.params, d.refs, d.result
+      FROM relay_v3_room_posts p
+      LEFT JOIN relay_v3_room_deliveries d ON d.post_seq = p.seq
+     WHERE p.owner_id = ? AND p.group_id = ?
+  `).iterate(ownerId, groupId) as Iterable<{ params: string; refs: string | null; result: string | null }>;
+  for (const row of rows) {
+    extractGatewayFileIds(row.params, files);
+    extractGatewayFileIds(row.refs, files);
+    extractGatewayFileIds(row.result, files);
+  }
+  return files;
+}
+
 interface ConversationMessageIdsResult {
   messageIds: string[];
   fileIds: Set<string>;
@@ -124,7 +139,15 @@ function collectConversationMessageAndFileRefs(
     extractGatewayFileIds(row.params, fileIds);
     extractGatewayFileIds(row.result_output, fileIds);
   }
+  const privateTurns = db.prepare(`
+    SELECT params, output FROM relay_muse4ai_private_turns WHERE owner_id = ? AND thread_id = ?
+  `).all(ownerId, conversationId) as Array<{ params: string; output: string | null }>;
+  for (const row of privateTurns) {
+    extractGatewayFileIds(row.params, fileIds);
+    extractGatewayFileIds(row.output, fileIds);
+  }
 
+  if (groupId) collectMuse4aiRoomFileRefs(ownerId, groupId, fileIds);
   return { messageIds: Array.from(msgIds), fileIds };
 }
 
@@ -473,6 +496,18 @@ export function gcUnreferencedOwnerFiles(
       {
         sql: "SELECT output FROM relay_results WHERE owner_id = ? AND output LIKE '%gw:%'",
         cols: ["output"],
+      },
+      {
+        sql: "SELECT params, output FROM relay_muse4ai_private_turns WHERE owner_id = ? AND (params LIKE '%gw:%' OR output LIKE '%gw:%')",
+        cols: ["params", "output"],
+      },
+      {
+        sql: "SELECT params FROM relay_v3_room_posts WHERE owner_id = ? AND params LIKE '%gw:%'",
+        cols: ["params"],
+      },
+      {
+        sql: "SELECT refs, result FROM relay_v3_room_deliveries WHERE owner_id = ? AND (refs LIKE '%gw:%' OR result LIKE '%gw:%')",
+        cols: ["refs", "result"],
       },
       {
         sql: "SELECT content, file_paths, reply_to FROM relay_openai_messages WHERE owner_id = ? AND (file_paths LIKE '%gw:%' OR content LIKE '%gw:%' OR (reply_to IS NOT NULL AND reply_to LIKE '%gw:%'))",

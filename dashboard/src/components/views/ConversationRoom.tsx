@@ -835,7 +835,7 @@ export function ConversationRoom(props: {
           timeIso: it.message.created_at,
           state: st,
           failed: st === "failed",
-          statusText: st === "failed" ? null : statusText,
+          statusText: st === "failed" ? null : it.message.transport_note ?? statusText,
           footer: summary || null,
           copyValue: promptText,
           text: promptText,
@@ -876,7 +876,7 @@ export function ConversationRoom(props: {
             errorText: null,
             progress: it.progress,
             messageId: it.message.id,
-            canAskProgress: true,
+            canAskProgress: it.message.transport !== "muse4ai",
           });
         }
 
@@ -1022,7 +1022,7 @@ export function ConversationRoom(props: {
           messageId: b.batchId,
           progress: b.progress,
           notifyKind: b.notifyKind,
-          canAskProgress: !isOwner && b.kind === "muse" && isMuseTyping,
+          canAskProgress: b.transport !== "muse4ai" && !isOwner && b.kind === "muse" && isMuseTyping,
         });
 
         if (isOwner && b.state === "processing" && !hasMuseProcessingBubble) {
@@ -1439,7 +1439,7 @@ export function ConversationRoom(props: {
             messageId: b.batchId,
             progress: b.progress,
             notifyKind: b.notifyKind,
-            canAskProgress: !isOwner && b.kind === "muse" && isMuseTyping,
+            canAskProgress: b.transport !== "muse4ai" && !isOwner && b.kind === "muse" && isMuseTyping,
           });
           if (isOwner && b.state === "processing" && !hasGroupMuseProcessingBubble) {
             merged.push({
@@ -2307,6 +2307,7 @@ export function ConversationRoom(props: {
         recipient: singleMuseRef,
         action,
         params: finalParams,
+        clientRequestId: tempId,
       });
       if (convIdRef.current !== convId) return;
       if (error) {
