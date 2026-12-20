@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Gộp tài liệu Relay v3
+
+- Dùng một README tại thư mục gốc cho cài đặt, kết nối Muse4AI và API. Xóa tài liệu v2/rollback, các bản hướng dẫn trùng và tham chiếu tới chúng trong hướng dẫn helper và bài kiểm thử. Các đường dẫn ghi bằng mã trong các mục cũ là dấu vết lịch sử.
+
 ## [Unreleased] - Thư viện KOC, Tool Studio và chat trực tiếp M4A
 
 - Thư viện KOC hiện tối đa hai ảnh trên thẻ. Ô Xem thêm mở thư viện đầy đủ có nút tải ảnh và hỗ trợ kéo thả. Sidebar chuyển hash và ngày giờ commit theo giờ Việt Nam xuống chân thanh điều hướng.
@@ -38,7 +42,7 @@
 ## [Unreleased] - Relay v3 qua Muse4AI cho chat Dashboard
 
 - Thêm kết nối REST Muse4AI phía server cho chat riêng và phòng chung đủ điều kiện. Chat lưu job, ánh xạ hội thoại và khóa gửi lại trong SQLite. Phòng chung lưu mốc giao riêng theo agent, gửi phần lịch sử chưa giao khi có mention và giữ timeline v2 để tra cứu.
-- Migration bổ sung bảng và view qua `initSchema`. Hai luồng cần bật riêng trong môi trường server theo kế hoạch Relay v3. Tool Studio và các luồng production tiếp tục chạy qua helper cho đến khi REST Muse4AI hỗ trợ tham số video và chính sách phân bổ của Relay.
+- Migration bổ sung bảng và view qua `initSchema`. Ở giai đoạn này, hai luồng dùng các cờ cấu hình riêng. Dashboard v3 hiện cấu hình kết nối từ Cài đặt. Tool Studio và các luồng production tiếp tục chạy qua helper cho đến khi REST Muse4AI hỗ trợ tham số video và chính sách phân bổ của Relay.
 
 ## [Unreleased] - Sửa gen tuần tự, loại agent fail theo lượt & nội dung, resize Timeline Preview và segment trống
 
@@ -180,7 +184,7 @@
 - **Multi-submit `progress` & Reset Lease cố định 1800s (`validation.ts`, `queue.ts`):** Cho phép `POST /functions/v1/submit_result` nhận `status: "progress"` với `seq >= 1`, kiểm tra quyền `X-Muse-Id` (`403 muse_id_mismatch`), chống trùng `(message_id, claim_id, seq)` (`200 duplicate: true` không gia hạn thêm), `need_extend_lease: true` reset tuyệt đối `claim_expires_at = received_at + 1800s` (không cộng dồn, không dùng `600s`), làm mới `relay_claim_progress.at`, không đóng claim và không kích hoạt fan-out/result event.
 - **Proactive `notify` & Dedupe 7 ngày (`validation.ts`, `queue.ts`):** Hỗ trợ `status: "notify"` với `claim_id: null`, `kind` thuộc `notify | error_report | question`, kiểm tra `recipient` và quyền `thread_id` (`403 thread_forbidden`), dedupe nguyên tử 7 ngày theo `(owner_id, LOWER(recipient), dedup_key)` (`200 duplicate: true`), không đặt giới hạn 5 tin/ngày phía server.
 - **Lệnh `/progress <message_id>` & `/watcher` và Owner API (`ownerApi.ts`):** Mở rộng `validateParams("command", ...)` cho `progress` và `watcher` (không ghi đè `last_result_at`); thêm `POST /api/messages/:id/ask-progress` (chờ tối đa 30s, timeout trả `"worker chưa phản hồi"` không đóng/hỏng tin gốc), `GET /api/fleet/watcher-reports` (giữ đúng 3 khóa `messages`, `runners`, `workers`, không `by_state`, không trường thừa), và bề mặt `progress` / `notifications` / `last_muse_id` / `muse_id` trong `/api/muses`, `/thread`, `/api/fleet/activity`.
-- **Kiểm thử & Tài liệu:** Thêm bộ test độc lập `server/tests/relay-210-contract.test.mts`, tài liệu [docs/protocol-v2.1.0.md](docs/protocol-v2.1.0.md), cập nhật [docs/AGENT_RELAY_GUIDE.md](docs/AGENT_RELAY_GUIDE.md) và [docs/README.md](docs/README.md).
+- **Kiểm thử & Tài liệu:** Thêm bộ test độc lập `server/tests/relay-210-contract.test.mts`, tài liệu `docs/protocol-v2.1.0.md`, cập nhật `docs/AGENT_RELAY_GUIDE.md` và `docs/README.md`.
 - **Ghi chú triển khai & migration:** Bản DB trước khi triển khai đã được backup & kiểm chứng (`data/backups/relay-pre-relay-210-20261218-103500.db`, `PRAGMA integrity_check = ok`). Migration chạy tự động và idempotent khi server khởi động; ghi chú sau nghiệm thu để owner xác nhận việc đồng bộ Runtime Settings `CLAIM_LEASE_SECONDS` trên DB live từ `600` về `1800` nếu cần áp dụng cho claim ban đầu.
 
 ## [Unreleased] - Ghi nhận lượt tạo ảnh/video qua cửa chat vào bộ đếm agent
