@@ -3885,10 +3885,10 @@ export function selectNextFreeAgent(opts: {
     });
   }
 
+  if (!candidates.length) return undefined;
   if (projectId && consumeConsecutive && failureFilter && failureFilter.skippedConsecutive.length > 0) {
     consumeProjectConsecutiveExclusions(projectId, failureFilter.skippedConsecutive);
   }
-  if (!candidates.length) return undefined;
 
   const picked = sortByDispatchPolicy(candidates)[0]!.item;
   cursors[kind] = (picked.rrIndex + 1) % capable.length;
@@ -4976,7 +4976,7 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
           }
 
           if (!job.imageModel) {
-            clearProjectAgentConsecutiveBlock(freshMgr.project_id, job.recipient);
+            clearProjectAgentConsecutiveBlock(freshMgr.project_id, job.recipient, job.startedAt);
           }
           const effectivePaths =
             isIngredients && job.kind === "image"
@@ -5379,13 +5379,15 @@ async function executeCinemaManagerPass(m: Manager): Promise<void> {
             jobsToArm.push(dispatched.id);
             dispatchedInRound++;
           }
-          const { skippedConsecutive: skippedForNode } = filterEligibleByProjectFailureExclusion(
-            freshMgr.project_id,
-            capableByKind[rn.kind],
-            nodeContentHash,
-          );
-          if (skippedForNode.length > 0) {
-            consumeProjectConsecutiveExclusions(freshMgr.project_id, skippedForNode);
+          if (dispatchedInRound > 0) {
+            const { skippedConsecutive: skippedForNode } = filterEligibleByProjectFailureExclusion(
+              freshMgr.project_id,
+              capableByKind[rn.kind],
+              nodeContentHash,
+            );
+            if (skippedForNode.length > 0) {
+              consumeProjectConsecutiveExclusions(freshMgr.project_id, skippedForNode);
+            }
           }
         }
 

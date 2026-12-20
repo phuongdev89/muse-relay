@@ -11,10 +11,15 @@ process.env.RELAY_SIGNING_SECRET = "phase2-test-secret";
 process.env.FREEZE_SUBMIT = "false";
 process.env.RELAY_OWNER_ID = "";
 
+const { createRequire } = await import("node:module");
+const serverRequire = createRequire(import.meta.url);
+const Database = serverRequire("better-sqlite3") as new (filename: string) => any;
 const { db } = await import("../src/db.js");
+const { initSchema } = await import("../src/db/schema.js");
 const { sha256Hex } = await import("../src/relay/crypto.js");
 const {
   clearInFlightDispatchReservationsForTest,
+  clearProjectAgentConsecutiveBlock,
   clearWorkerCooldownsForTest,
   computeDispatchContentHash,
   getProjectAgentExclusionsMap,
@@ -190,7 +195,7 @@ test("2. Agent failure excludes failed agent from same-content retries and next 
   assert.equal(mgrPickSame?.recipient, agentB.recipient);
 });
 
-test("3. Single-agent project blocks same-content retry and immediate next turn, then recovers on turn after next with different content", () => {
+test("3. Single-agent polling without dispatch never consumes consecutive_blocked; late success from older job does not clear newer failure", () => {
   clearWorkerCooldownsForTest();
   clearInFlightDispatchReservationsForTest();
   const { ownerId, projectId, muses } = seedProjectAndMuses(1);
@@ -198,19 +203,85 @@ test("3. Single-agent project blocks same-content retry and immediate next turn,
   const hashX = computeDispatchContentHash({ kind: "video", prompt: "Prompt X", refPaths: [] });
   const hashY = computeDispatchContentHash({ kind: "video", prompt: "Prompt Y", refPaths: [] });
 
-  recordProjectAgentFailure(projectId, onlyAgent.recipient, hashX);
+  recordProjectAgentFailure(projectId, onlyAgent.recipient, hashX, 3000);
 
-  // Retry of Prompt X -> blocked (returns empty)
-  const retryX = reserveMuseRoundRobinTx(projectId, ownerId, "video", muses as any, 1, undefined, undefined, undefined, hashX);
-  assert.deepEqual(retryX, []);
+  // Repeated polls when no dispatch occurs must NOT consume consecutive_blocked
+  assert.deepEqual(reserveMuseRoundRobinTx(projectId, ownerId, "video", muses as any, 1, undefined, undefined, undefined, hashY), []);
+  assert.deepEqual(reserveMuseRoundRobinTx(projectId, ownerId, "video", muses as any, 1, undefined, undefined, undefined, hashY), []);
+  assert.equal(getProjectAgentExclusionsMap(projectId).get(onlyAgent.recipient)?.consecutiveBlocked, true);
 
-  // Immediate next turn even with different Prompt Y -> blocked (consumes 1-turn sit-out)
-  const nextTurnY = reserveMuseRoundRobinTx(projectId, ownerId, "video", muses as any, 1, undefined, undefined, undefined, hashY);
-  assert.deepEqual(nextTurnY, []);
+  // Late success from an older job (dispatched at t=1000 < failedAt=3000) must NOT clear newer consecutive_blocked
+  clearProjectAgentConsecutiveBlock(projectId, onlyAgent.recipient, 1000);
+  assert.equal(getProjectAgentExclusionsMap(projectId).get(onlyAgent.recipient)?.consecutiveBlocked, true);
+  assert.deepEqual(reserveMuseRoundRobinTx(projectId, ownerId, "video", muses as any, 1, undefined, undefined, undefined, hashY), []);
 
-  // Turn after next with different Prompt Y -> eligible again
-  const laterTurnY = reserveMuseRoundRobinTx(projectId, ownerId, "video", muses as any, 1, undefined, undefined, undefined, hashY);
-  assert.equal(laterTurnY?.[0]?.recipient, onlyAgent.recipient);
+  // Once another agent B actually takes a turn, consecutive_blocked is consumed for A
+  const { ownerId: owner2, projectId: p2, muses: twoMuses } = seedProjectAndMuses(2);
+  const [agentA2, agentB2] = twoMuses as [typeof muses[0], typeof muses[0]];
+
+  // Two concurrent jobs on agentA2: jobOld dispatched at t=1000, jobNew fails at t=3000, jobOld succeeds late at t=4000
+  recordProjectAgentFailure(p2, agentA2.recipient, hashX, 3000);
+  clearProjectAgentConsecutiveBlock(p2, agentA2.recipient, 1000);
+  assert.equal(getProjectAgentExclusionsMap(p2).get(agentA2.recipient)?.consecutiveBlocked, true);
+
+  // Next turn with different content Y must go to agentB2 (not agentA2), consuming agentA2's 1-turn sit-out
+  const turnAfter = reserveMuseRoundRobinTx(p2, owner2, "video", twoMuses as any, 1, undefined, undefined, undefined, hashY);
+  assert.equal(turnAfter?.[0]?.recipient, agentB2.recipient);
+  assert.equal(getProjectAgentExclusionsMap(p2).get(agentA2.recipient)?.consecutiveBlocked, false);
+
+  // Turn after that with different content Y allows agentA2 again
+  const turnNext = reserveMuseRoundRobinTx(p2, owner2, "video", twoMuses as any, 1, undefined, undefined, undefined, hashY);
+  assert.equal(turnNext?.[0]?.recipient, agentA2.recipient);
+
+  // Verify >64 failed content hashes are retained without truncation and fingerprint is order-independent for refs
+  const hOrder1 = computeDispatchContentHash({ kind: "image", prompt: "P", refPaths: ["gw://2/b.png", "gw://1/a.png", "gw://1/a.png"] });
+  const hOrder2 = computeDispatchContentHash({ kind: "image", prompt: "P", refPaths: ["gw://1/a.png", "gw://2/b.png"] });
+  assert.equal(hOrder1, hOrder2);
+
+  for (let i = 0; i < 70; i++) {
+    recordProjectAgentFailure(p2, agentA2.recipient, `hash-${i}`, 5000 + i);
+  }
+  const allHashes = getProjectAgentExclusionsMap(p2).get(agentA2.recipient)?.failedHashes;
+  assert.ok(allHashes?.has("hash-0"), "First failed hash must not be evicted past 64");
+  assert.ok(allHashes?.has("hash-69"), "Latest failed hash must be present");
+});
+
+test("5. Schema upgrade from main DB creates relay_project_agent_exclusions and preserves data across restart", () => {
+  const upgradeDbPath = path.join(tmpDir, "upgrade-from-main.db");
+  const legacyDb = new Database(upgradeDbPath);
+  initSchema(legacyDb);
+  // Simulate a DB created on `main` before Phase 2 (no relay_project_agent_exclusions table)
+  legacyDb.exec("DROP TABLE IF EXISTS relay_project_agent_exclusions");
+  legacyDb.close();
+
+  // Re-open and run initSchema (upgrade)
+  const upgradedDb = new Database(upgradeDbPath);
+  initSchema(upgradedDb);
+  const cols = upgradedDb.prepare("PRAGMA table_info(relay_project_agent_exclusions)").all() as Array<{ name: string }>;
+  assert.ok(cols.some((c) => c.name === "failed_content_hashes_json"));
+  assert.ok(cols.some((c) => c.name === "consecutive_blocked"));
+  assert.ok(cols.some((c) => c.name === "last_failed_at_ms"));
+
+  const projId = randomUUID();
+  const rec = randomUUID().toLowerCase();
+  const now = new Date().toISOString();
+  upgradedDb.prepare(
+    `INSERT INTO relay_project_agent_exclusions (project_id, recipient, failed_content_hashes_json, consecutive_blocked, last_failed_at_ms, updated_at)
+     VALUES (?, ?, ?, 1, 123456, ?)`,
+  ).run(projId, rec, JSON.stringify(["h1", "h2"]), now);
+  upgradedDb.close();
+
+  // Simulate server restart: re-open DB and run initSchema again
+  const restartedDb = new Database(upgradeDbPath);
+  initSchema(restartedDb);
+  const row = restartedDb
+    .prepare("SELECT failed_content_hashes_json, consecutive_blocked, last_failed_at_ms FROM relay_project_agent_exclusions WHERE project_id = ? AND recipient = ?")
+    .get(projId, rec) as { failed_content_hashes_json: string; consecutive_blocked: number; last_failed_at_ms: number } | undefined;
+  assert.ok(row);
+  assert.deepEqual(JSON.parse(row.failed_content_hashes_json), ["h1", "h2"]);
+  assert.equal(row.consecutive_blocked, 1);
+  assert.equal(row.last_failed_at_ms, 123456);
+  restartedDb.close();
 });
 
 test("4. Timeline resize clamps width safely and empty segments preserve gap slots at start/middle/end/consecutive/all-gap", () => {

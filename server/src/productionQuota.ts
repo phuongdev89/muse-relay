@@ -560,10 +560,13 @@ export function computeDispatchContentHash(opts: {
   prompt?: string;
   refPaths?: readonly string[];
 }): string {
+  const refs = Array.from(
+    new Set((opts.refPaths ?? []).map((p) => p.trim()).filter(Boolean)),
+  ).sort();
   const normalized = JSON.stringify({
     kind: opts.kind,
     prompt: (opts.prompt ?? "").trim(),
-    refs: (opts.refPaths ?? []).map((p) => p.trim()).filter(Boolean),
+    refs,
   });
   return createHash("sha256").update(normalized).digest("hex");
 }
@@ -575,18 +578,19 @@ const selectProjectExclusionsStmt = db.prepare(
 );
 
 const selectSingleProjectExclusionStmt = db.prepare(
-  `SELECT failed_content_hashes_json, consecutive_blocked
+  `SELECT failed_content_hashes_json, consecutive_blocked, last_failed_at_ms
    FROM relay_project_agent_exclusions
    WHERE project_id = ? AND recipient = ?`,
 );
 
 const upsertProjectExclusionStmt = db.prepare(
   `INSERT INTO relay_project_agent_exclusions (
-     project_id, recipient, failed_content_hashes_json, consecutive_blocked, updated_at
-   ) VALUES (?, ?, ?, ?, ?)
+     project_id, recipient, failed_content_hashes_json, consecutive_blocked, last_failed_at_ms, updated_at
+   ) VALUES (?, ?, ?, ?, ?, ?)
    ON CONFLICT(project_id, recipient) DO UPDATE SET
      failed_content_hashes_json = excluded.failed_content_hashes_json,
      consecutive_blocked = excluded.consecutive_blocked,
+     last_failed_at_ms = excluded.last_failed_at_ms,
      updated_at = excluded.updated_at`,
 );
 
@@ -594,6 +598,12 @@ const clearConsecutiveBlockStmt = db.prepare(
   `UPDATE relay_project_agent_exclusions
    SET consecutive_blocked = 0, updated_at = ?
    WHERE project_id = ? AND recipient = ? AND consecutive_blocked != 0`,
+);
+
+const clearConsecutiveBlockIfNotNewerFailureStmt = db.prepare(
+  `UPDATE relay_project_agent_exclusions
+   SET consecutive_blocked = 0, updated_at = ?
+   WHERE project_id = ? AND recipient = ? AND consecutive_blocked != 0 AND last_failed_at_ms <= ?`,
 );
 
 function parseFailedHashes(raw: unknown): string[] {
@@ -616,25 +626,38 @@ export function recordProjectAgentFailure(
   projectId: string,
   recipient: string,
   contentHash: string,
+  failedAtMs = Date.now(),
 ): void {
   const rec = recipient.trim().toLowerCase();
   if (!projectId || !rec) return;
   const now = new Date().toISOString();
   const existing = selectSingleProjectExclusionStmt.get(projectId, rec) as
-    | { failed_content_hashes_json: string; consecutive_blocked: number }
+    | { failed_content_hashes_json: string; consecutive_blocked: number; last_failed_at_ms: number }
     | undefined;
   const hashes = parseFailedHashes(existing?.failed_content_hashes_json);
   const nextSet = new Set(hashes);
   if (contentHash) nextSet.add(contentHash);
-  const trimmed = Array.from(nextSet).slice(-64);
-  upsertProjectExclusionStmt.run(projectId, rec, JSON.stringify(trimmed), 1, now);
+  const nextFailedAtMs = Math.max(existing?.last_failed_at_ms ?? 0, failedAtMs);
+  upsertProjectExclusionStmt.run(projectId, rec, JSON.stringify(Array.from(nextSet)), 1, nextFailedAtMs, now);
 }
 
-/** Clears the 1-turn consecutive block after an agent succeeds in `projectId`. */
-export function clearProjectAgentConsecutiveBlock(projectId: string, recipient: string): void {
+/**
+ * Clears the 1-turn consecutive block after an agent succeeds in `projectId`,
+ * ignoring late successes from jobs dispatched before the latest failure.
+ */
+export function clearProjectAgentConsecutiveBlock(
+  projectId: string,
+  recipient: string,
+  dispatchedAtMs?: number,
+): void {
   const rec = recipient.trim().toLowerCase();
   if (!projectId || !rec) return;
-  clearConsecutiveBlockStmt.run(new Date().toISOString(), projectId, rec);
+  const now = new Date().toISOString();
+  if (typeof dispatchedAtMs === "number" && Number.isFinite(dispatchedAtMs)) {
+    clearConsecutiveBlockIfNotNewerFailureStmt.run(now, projectId, rec, dispatchedAtMs);
+  } else {
+    clearConsecutiveBlockStmt.run(now, projectId, rec);
+  }
 }
 
 /** Returns per-recipient exclusion state for `projectId`. */

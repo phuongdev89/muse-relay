@@ -1959,10 +1959,10 @@ export const reserveMuseRoundRobinTx = db.transaction(
       loadMap.set(picked.rec, (loadMap.get(picked.rec) ?? 0) + 1);
       cursor = (picked.idx + 1) % capable.length;
     }
+    if (assigned.length === 0) return assigned;
     if (consumeConsecutive && skippedConsecutive.length > 0) {
       consumeProjectConsecutiveExclusions(projectId, skippedConsecutive);
     }
-    if (assigned.length === 0) return assigned;
     cursors[kind] = cursor;
 
     updateProjectCursorsStmt.run(
@@ -5393,6 +5393,7 @@ async function runSingleMuseGenerationJob(opts: {
         }
       }
     }
+    const dispatchedAtMs = Date.now();
     const contentHash = computeDispatchContentHash({ kind, prompt, refPaths });
     const jobTimeoutMs = opts.timeoutMs ?? getProjectJobTimeoutMs(projectId, ownerId);
     const outcome = await pollMuseResult(dispatchedJobId, jobTimeoutMs, signal);
@@ -5457,7 +5458,7 @@ async function runSingleMuseGenerationJob(opts: {
         : filePath);
     }
     if (paths.length > 0) {
-      clearProjectAgentConsecutiveBlock(projectId, targetMuse.recipient);
+      clearProjectAgentConsecutiveBlock(projectId, targetMuse.recipient, dispatchedAtMs);
     } else if (!signal?.aborted) {
       recordProjectAgentFailure(projectId, targetMuse.recipient, contentHash);
     }
@@ -5797,7 +5798,10 @@ const reserveSingleDeskSlotTx = db.transaction(
         eligible,
         opts.contentHash,
       );
-      if (failureCheck.eligible.length === 0 && failureCheck.skippedConsecutive.length === 0) {
+      if (
+        (failureCheck.eligible.length === 0 && failureCheck.skippedConsecutive.length === 0) ||
+        (eligible.length <= 1 && failureCheck.eligible.length === 0)
+      ) {
         return { status: "exhausted" };
       }
       const earliestExpiry = getEarliestCooldownExpiryMs(
@@ -8449,8 +8453,9 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     const deskContentHash = computeDispatchContentHash({
       kind,
       prompt,
-      refPaths: [...explicitReferencePaths, ...scopedCharRefs, ...scopedAssetRefs],
+      refPaths: [...explicitReferencePaths, ...scopedCharRefs],
     });
+    let reservedAny = false;
     for (let index = 0; index < count; index++) {
       const slotResult = reserveSingleDeskSlotTx.immediate({
         jobId,
@@ -8463,8 +8468,10 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
         contentHash: deskContentHash,
         consumeConsecutive: index === count - 1,
       });
-      if (slotResult.status !== "reserved") {
-        if (index < count - 1) {
+      if (slotResult.status === "reserved") {
+        reservedAny = true;
+      } else {
+        if (reservedAny && index < count - 1) {
           const { skippedConsecutive } = filterEligibleByProjectFailureExclusion(
             projectId,
             eligibleCapable,

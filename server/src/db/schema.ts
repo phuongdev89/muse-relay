@@ -604,10 +604,17 @@ export function initSchema(db: Database.Database): void {
       recipient TEXT NOT NULL,
       failed_content_hashes_json TEXT NOT NULL DEFAULT '[]',
       consecutive_blocked INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_blocked IN (0, 1)),
+      last_failed_at_ms INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL,
       PRIMARY KEY (project_id, recipient)
     );
   `);
+  ensureColumn(
+    db,
+    "relay_project_agent_exclusions",
+    "last_failed_at_ms",
+    "INTEGER NOT NULL DEFAULT 0",
+  );
 
   // Existing owner accounts retain administration and their existing workspace.
   ensureColumn(db, "owner_users", "role", "TEXT NOT NULL DEFAULT 'admin' CHECK (role IN ('admin', 'user'))");
