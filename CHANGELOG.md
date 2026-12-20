@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Bố cục cài đặt Muse4AI
+
+- Hiển thị form kết nối Muse4AI trong Dashboard sau đăng nhập, giữ sidebar và menu trên điện thoại. Các mục quản lý độc lập vẫn truy cập được trước khi lưu kết nối.
+
 ## [Unreleased] - Dashboard kết nối trực tiếp Muse4AI
 
 - Thêm màn thiết lập endpoint và API key Muse4AI sau đăng nhập. Relay lưu key mã hóa phía server và xác minh quyền Staff trước khi kết nối. Danh sách tài khoản lấy ID, trạng thái, quota và khả năng thực thi trực tiếp từ Muse4AI.

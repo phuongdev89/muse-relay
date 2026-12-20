@@ -50,22 +50,24 @@ export function Muse4aiSettingsView({ settings, onSaved }: {
   const ready = Boolean(endpoint.trim()) && (Boolean(apiKey.trim()) || settings?.endpoint === endpoint.trim());
 
   return (
-    <section className="m4a-pane" aria-labelledby="m4a-settings-heading">
-      <h2 id="m4a-settings-heading">{vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}</h2>
+    <section className="m4a-pane m4a-settings-page" aria-labelledby="m4a-settings-heading">
+      <header className="m4a-settings-header">
+        <h2 id="m4a-settings-heading">{vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}</h2>
+        <p>{vi ? "Nhập địa chỉ API và khóa quyền Staff để tải danh sách agent và mở kênh trực tiếp."
+          : "Enter the API endpoint and a Staff key to load agents and open direct channels."}</p>
+      </header>
       <form className="m4a-settings" onSubmit={(event) => { event.preventDefault(); void save(false); }}>
         <label htmlFor="m4a-endpoint">{vi ? "Địa chỉ API" : "API endpoint"}</label>
         <input type="url" id="m4a-endpoint" required value={endpoint} onChange={(event) => setEndpoint(event.target.value)}
           placeholder="http://127.0.0.1:47821" autoComplete="off" spellCheck={false} disabled={busy} />
         <label htmlFor="m4a-api-key">API key</label>
-        <small id="m4a-key-hint" className="muted">
-          {vi ? "Dùng khóa có quyền Staff trong Muse4AI." : "Use a Muse4AI key with Staff permission."}
-        </small>
         <input type="password" id="m4a-api-key" required={!settings?.configured || settings.endpoint !== endpoint.trim()}
           aria-describedby="m4a-key-hint" value={apiKey} onChange={(event) => setApiKey(event.target.value)} autoComplete="new-password"
           placeholder={settings?.configured ? (vi ? "Để trống để giữ khóa đã lưu" : "Leave blank to keep the saved key") : undefined}
           disabled={busy} />
+        <small id="m4a-key-hint">{vi ? "Khóa được lưu trên server Relay." : "The key is stored on the Relay server."}</small>
         <ErrorMsg text={error} />
-        {feedback && <p role="status">{feedback}</p>}
+        {feedback && <p className="m4a-settings-feedback" role="status">{feedback}</p>}
         <div className="m4a-actions">
           <button type="button" className="btn-ghost" disabled={busy || !ready} onClick={() => void save(true)}>
             {vi ? "Kiểm tra kết nối" : "Test connection"}

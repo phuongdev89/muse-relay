@@ -107,3 +107,61 @@
 .m4a-history-note {
   padding: 8px 16px;
 }
+
+.m4a-settings-page {
+  width: min(100%, 680px);
+  margin-inline: auto;
+  padding: clamp(16px, 5vh, 48px) 0 24px;
+  gap: 22px;
+}
+
+.m4a-settings-header h2 {
+  margin: 0;
+  font: 600 var(--text-2xl)/1.2 var(--font-display);
+  letter-spacing: -0.025em;
+}
+
+.m4a-settings-header p {
+  margin: 8px 0 0;
+  color: var(--color-ink-2);
+}
+
+.m4a-settings-page .m4a-settings {
+  max-width: none;
+  gap: 10px;
+  padding: clamp(16px, 4vw, 28px);
+  border: 1px solid var(--color-rule-strong);
+  border-radius: 16px;
+  background: var(--color-paper-2);
+}
+
+.m4a-settings label {
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.m4a-settings label:not(:first-child) {
+  margin-top: 8px;
+}
+
+.m4a-settings input {
+  min-width: 0;
+  min-height: 44px;
+  width: 100%;
+}
+
+.m4a-settings small {
+  color: var(--color-ink-2);
+}
+
+.m4a-settings .m4a-actions {
+  justify-content: flex-end;
+  padding-top: 16px;
+  border-top: 1px solid var(--color-rule);
+  margin-top: 8px;
+}
+
+.m4a-settings-feedback {
+  color: var(--color-ok);
+  margin: 0;
+}
