@@ -14,7 +14,7 @@
   gap: 12px;
 }
 
-.m4a-settings, .m4a-composer {
+.m4a-settings {
   display: grid;
   align-items: start;
   gap: 10px;
@@ -25,18 +25,27 @@
   justify-content: flex-start;
 }
 
-.m4a-directory {
-  width: min(100%, 1120px);
-  margin-inline: auto;
-  padding: clamp(12px, 3vw, 32px) 0;
-  gap: 20px;
+.m4a-agent-section {
+  min-width: 0;
+  padding: var(--space-md) 0;
+  overflow: auto;
 }
 
-.m4a-heading h2 {
-  margin: 0;
-  font: 600 var(--text-xl)/1.2 var(--font-display);
-  letter-spacing: -0.02em;
+.m4a-agent-section .ov-section-head,
+.m4a-agent-actions {
+  flex-wrap: wrap;
 }
+
+.m4a-agent-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.m4a-agent-card .fleet-name { margin: 0; overflow-wrap: anywhere; }
+.m4a-agent-card .m4a-status { flex-shrink: 0; }
+.m4a-agent-job-line { margin-top: 8px; }
+.m4a-agent-table { min-width: 650px; }
 
 .m4a-with-icon {
   display: inline-flex;
@@ -54,29 +63,11 @@
   color: var(--color-ink-2);
 }
 
-.m4a-accounts, .m4a-transcript, .m4a-attachments {
+.m4a-transcript {
   margin: 0;
   padding: 0;
   list-style: none;
 }
-
-.m4a-accounts {
-  border: 1px solid var(--color-rule-strong);
-  background: var(--color-paper-2);
-  border-radius: 14px;
-  overflow: hidden;
-}
-
-.m4a-account {
-  display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(110px, 1fr) minmax(0, .75fr) auto;
-  align-items: center;
-  gap: 20px;
-  padding: 18px;
-  overflow-wrap: anywhere;
-}
-
-.m4a-account + .m4a-account { border-top: 1px solid var(--color-rule); }
 
 .m4a-avatar {
   display: grid;
@@ -92,21 +83,21 @@
   text-transform: uppercase;
 }
 
-.m4a-account-identity, .m4a-chat-header {
+.m4a-chat-header {
   min-width: 0;
   display: flex;
   align-items: center;
   gap: 12px;
 }
 
-.m4a-account h3, .m4a-chat-header h2 {
+.m4a-chat-header h2 {
   margin: 0 0 4px;
   color: var(--color-ink);
   font-size: var(--text-md);
   overflow-wrap: anywhere;
 }
 
-.m4a-account p, .m4a-account small, .m4a-account time {
+.m4a-agent-quota small, .m4a-agent-execution small {
   margin: 4px 0 0;
   color: var(--color-ink-2);
   font-size: var(--text-xs);
@@ -134,14 +125,14 @@
 .m4a-status[data-state="waiting"] { color: var(--color-wait); }
 .m4a-status[data-state="needs_user"] { color: var(--color-bad); }
 
-.m4a-account-usage, .m4a-account-execution {
+.m4a-agent-quota, .m4a-agent-execution {
   min-width: 0;
   display: grid;
   gap: 4px;
   color: var(--color-ink-2);
   font-size: var(--text-sm);
 }
-.m4a-account strong { color: var(--color-ink); font-variant-numeric: tabular-nums; }
+.m4a-agent-quota strong { color: var(--color-ink); font-variant-numeric: tabular-nums; }
 .m4a-quota-label {
   display: flex;
   justify-content: space-between;
@@ -149,7 +140,7 @@
   font-size: var(--text-xs);
 }
 
-.m4a-account progress {
+.m4a-agent-quota progress {
   display: block;
   width: 100%;
   height: 6px;
@@ -161,11 +152,9 @@
   overflow: hidden;
 }
 
-.m4a-account progress::-webkit-progress-bar { background: var(--color-paper-elevated); }
-.m4a-account progress::-webkit-progress-value { background: var(--color-accent); }
-.m4a-account progress::-moz-progress-bar { background: var(--color-accent); }
-
-.m4a-account-chat { justify-self: end; white-space: nowrap; }
+.m4a-agent-quota progress::-webkit-progress-bar { background: var(--color-paper-elevated); }
+.m4a-agent-quota progress::-webkit-progress-value { background: var(--color-accent); }
+.m4a-agent-quota progress::-moz-progress-bar { background: var(--color-accent); }
 
 .m4a-direct {
   display: grid;
@@ -255,55 +244,7 @@
 .m4a-file-link { display: flex; padding-block: 4px; }
 .m4a-message p + .m4a-file-link { margin-top: 6px; }
 
-.m4a-composer {
-  max-width: none;
-  min-width: 0;
-  gap: 6px;
-  border: 1px solid var(--color-rule-strong);
-  border-radius: 14px;
-  background: var(--color-paper-2);
-  padding: 10px;
-}
-
-.m4a-composer:focus-within { border-color: var(--color-accent-border); }
-
-.m4a-composer textarea,
-.m4a-composer textarea:focus,
-.m4a-composer textarea:hover {
-  background: transparent;
-  border: 0;
-  padding: 6px 8px;
-  min-height: 48px;
-  max-height: 30vh;
-  resize: vertical;
-}
-
-.m4a-composer-tools {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-
-.m4a-attachments { display: flex; flex-wrap: wrap; gap: 6px; }
-.m4a-attachments li { min-width: 0; max-width: 100%; }
-.m4a-attachments button { max-width: 100%; overflow-wrap: anywhere; }
-
-@media (max-width: 1000px) {
-  .m4a-account {
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 12px 16px;
-  }
-  .m4a-account-chat { grid-area: 1 / 2; }
-  .m4a-account-usage { grid-column: 1; }
-  .m4a-account-execution { grid-column: 2; }
-}
-
 @media (max-width: 520px) {
-  .m4a-account { padding: 12px; }
-  .m4a-account-identity { gap: 8px; }
-  .m4a-account-identity .m4a-avatar { width: 34px; height: 34px; }
-  .m4a-account-chat { padding-inline: 8px; }
   .m4a-message { padding: 9px 11px; }
 }
 

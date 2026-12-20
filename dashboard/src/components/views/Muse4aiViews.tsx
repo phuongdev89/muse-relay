@@ -12,7 +12,9 @@ import {
   type Muse4aiSettings,
   type Muse4aiTurn,
 } from "../../lib/muse4ai";
-import { BotIcon, DownloadIcon, MessageIcon, PaperclipIcon, RefreshIcon, SendIcon, XIcon } from "../common/Icons";
+import { BotIcon, DownloadIcon, MessageIcon, RefreshIcon } from "../common/Icons";
+import { Composer } from "../chat/Composer";
+import type { ActionMode, MessageParams, RelayMessageAction } from "../../types";
 import { ErrorMsg } from "../common/ui";
 import "./Muse4aiViews.css";
 
@@ -116,18 +118,88 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
   onOpen: (id: string) => void;
   onRefresh?: () => void;
 }) {
-  const { lang } = useLang();
+  const { lang, t } = useLang();
   const vi = lang === "vi";
-  const chatLabel = vi ? "Mở kênh trực tiếp" : "Open direct chat";
-  return (
-    <section className="m4a-pane m4a-directory" aria-labelledby="m4a-accounts-heading">
-      <header className="m4a-heading">
-        <h2 id="m4a-accounts-heading">{vi ? "Agent Muse4AI" : "Muse4AI agents"}</h2>
-        {onRefresh && (
-          <button type="button" className="btn-ghost m4a-with-icon" onClick={onRefresh} disabled={loading}>
-            <RefreshIcon />{vi ? "Làm mới" : "Refresh"}
-          </button>
+  const [view, setView] = useState<"cards" | "table">("cards");
+  const labels = {
+    name: vi ? "Tài khoản" : "Account",
+    status: vi ? "Trạng thái" : "Status",
+    quota: vi ? "Quota tuần đã dùng" : "Weekly quota used",
+    jobs: vi ? "Tác vụ" : "Jobs",
+    chat: t("agents.openDirectRoom"),
+  };
+
+  function agentDetails(account: Muse4aiAccount) {
+    return [account.employee?.name, account.quota?.plan].filter(Boolean).join(" · ");
+  }
+
+  function quota(account: Muse4aiAccount) {
+    const used = account.quota?.weekly_used_percent;
+    const percent = typeof used === "number" ? Math.min(100, Math.max(0, used)) : null;
+    return (
+      <div className="m4a-agent-quota">
+        <div className="m4a-quota-label">
+          <span>{labels.quota}</span><strong>{percent === null ? "—" : `${percent}%`}</strong>
+        </div>
+        {percent !== null && <progress aria-label={labels.quota} value={percent} max={100} />}
+        {account.quota?.stale && <small>{vi ? "Số liệu cũ" : "Stale data"}</small>}
+        {account.quota?.weekly_resets_at && (
+          <small>{vi ? "Đặt lại" : "Resets"} · {new Date(account.quota.weekly_resets_at).toLocaleString(lang)}</small>
         )}
+        {account.quota?.additional_remaining_label && (
+          <small>{vi ? "Token bổ sung" : "Additional tokens"} · {account.quota.additional_remaining_label}</small>
+        )}
+      </div>
+    );
+  }
+
+  function jobs(account: Muse4aiAccount) {
+    const execution = account.execution;
+    return (
+      <div className="m4a-agent-execution">
+        {execution && (
+          <span>{execution.running_http + execution.running_ui}/{execution.max_concurrent}
+            {execution.active_path && ` · ${execution.active_path}`}</span>
+        )}
+        {account.waiting_until && (
+          <small>{vi ? "Chờ đến" : "Waiting until"} · {new Date(account.waiting_until).toLocaleString(lang)}</small>
+        )}
+        {!execution && !account.waiting_until && "—"}
+      </div>
+    );
+  }
+
+  function chatButton(account: Muse4aiAccount) {
+    return (
+      <button type="button" className="btn-ghost btn-sm agent-btn-primary m4a-with-icon"
+        aria-label={`${vi ? "Mở kênh trực tiếp" : "Open direct chat"} · ${account.alias}`}
+        onClick={() => onOpen(account.id)}>
+        <MessageIcon size={13} />{labels.chat}
+      </button>
+    );
+  }
+
+  return (
+    <section className="ov-section m4a-agent-section" aria-labelledby="m4a-accounts-heading">
+      <header className="ov-section-head">
+        <h3 id="m4a-accounts-heading">{vi ? "Agent Muse4AI" : "Muse4AI agents"} ({accounts.length})</h3>
+        <div className="m4a-agent-actions">
+          {accounts.length > 0 && (
+            <div className="filter-bar" role="group" aria-label={t("agents.viewMode")}>
+              {(["cards", "table"] as const).map((mode) => (
+                <button key={mode} type="button" className={`filter-bar-tab${view === mode ? " on" : ""}`}
+                  aria-pressed={view === mode} onClick={() => setView(mode)}>
+                  {t(mode === "cards" ? "agents.viewCards" : "agents.viewTable")}
+                </button>
+              ))}
+            </div>
+          )}
+          {onRefresh && (
+            <button type="button" className="btn-ghost btn-sm m4a-with-icon" onClick={onRefresh} disabled={loading}>
+              <RefreshIcon size={14} />{t("common.refresh")}
+            </button>
+          )}
+        </div>
       </header>
       <ErrorMsg text={error} />
       {accounts.length === 0 && !error && (
@@ -137,62 +209,56 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
             : (vi ? "Muse4AI chưa có tài khoản." : "There are no Muse4AI accounts.")}
         </p>
       )}
-      {accounts.length > 0 && (
-        <ul className="m4a-accounts" aria-busy={loading}>
-          {accounts.map((account) => {
-            const used = account.quota?.weekly_used_percent;
-            const percent = typeof used === "number" ? Math.min(100, Math.max(0, used)) : null;
-            const quotaLabel = vi ? "Quota tuần đã dùng" : "Weekly quota used";
-            const running = account.execution
-              ? account.execution.running_http + account.execution.running_ui
-              : null;
-            return (
-              <li key={account.id} className="m4a-account">
-                <div className="m4a-account-identity">
+      {accounts.length > 0 && (view === "cards" ? (
+        <div className="agent-admin-grid" aria-busy={loading}>
+          {accounts.map((account) => (
+            <article key={account.id} className={`agent-card m4a-agent-card edge-${
+              account.group === "ready" ? "ok" : account.group === "busy" ? "busy"
+                : account.group === "waiting" ? "wait" : account.group === "needs_user" ? "bad" : "idle"
+            }`}>
+              <div className="agent-card-head">
+                <div className="fleet-identity">
                   <AccountAvatar alias={account.alias} />
-                  <div>
-                    <h3>{account.alias}</h3>
-                    <AccountStatus account={account} vi={vi} />
-                    {(account.employee || account.quota?.plan) && (
-                      <p>{[account.employee?.name, account.quota?.plan].filter(Boolean).join(" · ")}</p>
-                    )}
+                  <div className="fleet-name-wrap">
+                    <h4 className="fleet-name">{account.alias}</h4>
+                    {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
                   </div>
                 </div>
-                <div className="m4a-account-usage">
-                  <div className="m4a-quota-label">
-                    <span>{quotaLabel}</span>
-                    <strong>{percent === null ? "—" : `${percent}%`}</strong>
-                  </div>
-                  {percent !== null && <progress aria-label={quotaLabel} value={percent} max={100} />}
-                  {account.quota?.stale && <small>{vi ? "Số liệu cũ" : "Stale data"}</small>}
-                  {account.quota?.weekly_resets_at && (
-                    <small>{vi ? "Đặt lại" : "Resets"} · {new Date(account.quota.weekly_resets_at).toLocaleString(lang)}</small>
-                  )}
-                  {account.quota?.additional_remaining_label && (
-                    <small>{vi ? "Token bổ sung" : "Additional tokens"} · {account.quota.additional_remaining_label}</small>
-                  )}
+                <AccountStatus account={account} vi={vi} />
+              </div>
+              <div className="agent-meta-block">
+                {quota(account)}
+                <div className="agent-meta-pair m4a-agent-job-line">
+                  <span className="agent-meta-k">{labels.jobs}</span>{jobs(account)}
                 </div>
-                <div className="m4a-account-execution">
-                  {running !== null && account.execution && (
-                    <div><strong>{running}/{account.execution.max_concurrent}</strong> {vi ? "tác vụ" : "jobs"}</div>
-                  )}
-                  {account.execution?.active_path && <small>{account.execution.active_path}</small>}
-                  {account.waiting_until && (
-                    <small>{vi ? "Chờ đến" : "Waiting until"} · {new Date(account.waiting_until).toLocaleString(lang)}</small>
-                  )}
-                </div>
-                <button type="button" className="btn-ghost m4a-with-icon m4a-account-chat"
-                  aria-label={`${chatLabel} · ${account.alias}`} onClick={() => onOpen(account.id)}>
-                  <MessageIcon />{vi ? "Nhắn tin" : "Chat"}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+              </div>
+              <div className="agent-card-actions"><div className="agent-card-actions-row">{chatButton(account)}</div></div>
+            </article>
+          ))}
+        </div>
+      ) : (
+        <div className="agent-table-scroll" tabIndex={0} role="region" aria-label={t("agents.viewTable")} aria-busy={loading}>
+          <table className="agent-table m4a-agent-table">
+            <thead><tr>{Object.entries(labels).map(([key, label]) => <th key={key} scope="col">{label}</th>)}</tr></thead>
+            <tbody>{accounts.map((account) => (
+              <tr key={account.id}>
+                <th scope="row"><strong>{account.alias}</strong>
+                  {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
+                </th>
+                <td><AccountStatus account={account} vi={vi} /></td>
+                <td>{quota(account)}</td>
+                <td>{jobs(account)}</td>
+                <td>{chatButton(account)}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+      ))}
     </section>
   );
 }
+
+const DIRECT_CHAT_MODES: ActionMode[] = ["chat"];
 
 const TERMINAL_TURN_STATUSES = new Set(["done", "succeeded", "failed", "cancelled"]);
 
@@ -200,16 +266,10 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
   const { lang } = useLang();
   const vi = lang === "vi";
   const [turns, setTurns] = useState<Muse4aiTurn[]>([]);
-  const [prompt, setPrompt] = useState("");
-  const [files, setFiles] = useState<Muse4aiFile[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [uploading, setUploading] = useState(false);
   const [loadError, setLoadError] = useState("");
-  const [actionError, setActionError] = useState("");
   const [loading, setLoading] = useState(true);
   const lastSend = useRef<{ fingerprint: string; id: string } | null>(null);
-  const promptInput = useRef<HTMLTextAreaElement>(null);
-  const fileInput = useRef<HTMLInputElement>(null);
+  const referenceIds = useRef(new WeakMap<File, Muse4aiFile>());
   const transcript = useRef<HTMLOListElement>(null);
 
   const refresh = useCallback(async () => {
@@ -225,42 +285,28 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
     return () => window.clearInterval(timer);
   }, [refresh]);
 
-  async function send() {
-    const text = prompt.trim();
-    if (!text || busy || uploading) return;
-    const fingerprint = JSON.stringify([text, files.map((file) => file.id)]);
+  async function send(action: RelayMessageAction, params: MessageParams, files: File[]) {
+    if (action !== "chat") throw new Error(vi ? "Kênh trực tiếp chỉ gửi chat." : "Direct channels only send chat.");
+    const text = params.prompt?.trim() ?? "";
+    const attachments: Muse4aiFile[] = [];
+    for (const file of files) {
+      let reference = referenceIds.current.get(file);
+      if (!reference) {
+        const result = await uploadDirectFile(account.id, file);
+        if (!result.file) throw new Error(result.error ?? "invalid_reference");
+        reference = result.file;
+        referenceIds.current.set(file, reference);
+      }
+      attachments.push(reference);
+    }
+    const fingerprint = JSON.stringify([text, attachments.map((file) => file.id)]);
     if (lastSend.current?.fingerprint !== fingerprint) {
       lastSend.current = { fingerprint, id: newUuid() };
     }
-    setBusy(true);
-    setActionError("");
-    const result = await sendDirectTurn(account.id, text, lastSend.current.id, files);
-    if (result.error) setActionError(result.error);
-    else {
-      lastSend.current = null;
-      setPrompt("");
-      setFiles([]);
-      await refresh();
-    }
-    setBusy(false);
-    promptInput.current?.focus();
-  }
-
-  async function addFiles(selected: FileList | null) {
-    if (!selected?.length || uploading || busy) return;
-    setUploading(true);
-    setActionError("");
-    const remaining = 10 - files.length;
-    if (selected.length > remaining) setActionError(vi ? "Tối đa 10 tệp đính kèm." : "Attach up to 10 files.");
-    for (const file of Array.from(selected).slice(0, remaining)) {
-      const result = await uploadDirectFile(account.id, file);
-      if (result.error) setActionError(result.error);
-      else if (result.file) {
-        const attachedFile = result.file;
-        setFiles((current) => current.some((item) => item.id === attachedFile.id) ? current : [...current, attachedFile]);
-      }
-    }
-    setUploading(false);
+    const result = await sendDirectTurn(account.id, text, lastSend.current.id, attachments);
+    if (result.error) throw new Error(result.error);
+    lastSend.current = null;
+    await refresh();
   }
 
   const latestTurn = turns.at(-1);
@@ -323,34 +369,19 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
           })}
         </ol>
       </div>
-      <form className="m4a-composer" onSubmit={(event) => { event.preventDefault(); void send(); }}>
-        <textarea id="m4a-chat-prompt" ref={promptInput} value={prompt} onChange={(event) => setPrompt(event.target.value)}
-          aria-label={vi ? "Tin nhắn" : "Message"}
-          placeholder={vi ? `Nhắn tin cho ${account.alias}…` : `Message ${account.alias}…`}
-          rows={2} maxLength={32_000} disabled={busy} />
-        {files.length > 0 && <ul className="m4a-attachments">{files.map((file) => (
-          <li key={file.id}>
-            <button type="button" className="btn-ghost m4a-with-icon" disabled={busy || uploading}
-              aria-label={(vi ? "Gỡ " : "Remove ") + file.name}
-              onClick={() => setFiles((current) => current.filter((item) => item.id !== file.id))}>
-              <span>{file.name}</span><XIcon />
-            </button>
-          </li>
-        ))}</ul>}
-        <ErrorMsg text={actionError} />
-        <div className="m4a-composer-tools">
-          <input ref={fileInput} hidden type="file" multiple accept=".png,.jpg,.jpeg,.webp,.mp4,.txt,.md,.csv,.json,.pdf"
-            aria-label={vi ? "Tệp đính kèm" : "Attachments"}
-            onChange={(event) => { void addFiles(event.target.files); event.currentTarget.value = ""; }} />
-          <button type="button" className="btn-ghost m4a-with-icon" disabled={uploading || busy || files.length >= 10}
-            onClick={() => fileInput.current?.click()}>
-            <PaperclipIcon />{uploading ? (vi ? "Đang tải tệp…" : "Uploading…") : (vi ? "Đính kèm" : "Attach")}
-          </button>
-          <button type="submit" className="btn m4a-with-icon" disabled={!prompt.trim() || loading || Boolean(loadError) || pending || busy || uploading}>
-            <SendIcon />{vi ? "Gửi" : "Send"}
-          </button>
-        </div>
-      </form>
+      <Composer
+        placeholder={vi ? `Nhắn tin cho ${account.alias}…` : `Message ${account.alias}…`}
+        onSend={send}
+        allowedModes={DIRECT_CHAT_MODES}
+        mediaModes={false}
+        showChatMode
+        hideThreadInput
+        allowAttachments
+        maxPromptLength={32_000}
+        attachmentLimits={{ count: 10, megabytes: 20, accept: ".png,.jpg,.jpeg,.webp,.mp4,.txt,.md,.csv,.json,.pdf" }}
+        waitForSend
+        disabled={loading || Boolean(loadError) || pending}
+      />
     </section>
   );
 }

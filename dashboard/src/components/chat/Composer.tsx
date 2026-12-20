@@ -34,6 +34,10 @@ export function Composer(props: {
   slashCommands?: boolean;
   /** image/video modes are disabled in group / openai / mixed rooms */
   mediaModes?: boolean;
+  showChatMode?: boolean;
+  maxPromptLength?: number;
+  attachmentLimits?: { count: number; megabytes: number; accept: string };
+  waitForSend?: boolean;
   /** which action tabs to show (muse caps gate this in the direct channel) */
   allowedModes?: ActionMode[];
   /** hides the manual thread_id field when a conversation locks thread_id */
@@ -67,6 +71,10 @@ export function Composer(props: {
     disabledBanner,
   } = props;
   const { lang, t } = useLang();
+  const maxPromptLength = props.maxPromptLength ?? MAX_PROMPT_LEN;
+  const maxAttachments = props.attachmentLimits?.count ?? MAX_ATTACH_FILES;
+  const sendInFlight = useRef(false);
+  const [sending, setSending] = useState(false);
 
   const [mode, setMode] = useState<ActionMode>("chat");
   const [prompt, setPrompt] = useState("");
@@ -315,25 +323,32 @@ export function Composer(props: {
     e.target.value = "";
     if (picked.length === 0) return;
     setError("");
-    const maxForMode = mode === "video" ? 2 : MAX_ATTACH_FILES;
+    const maxForMode = mode === "video" ? 2 : maxAttachments;
     const { files, rejectedLarge, overflowCount } = mergeAttachmentFiles(
       attachedFiles,
       picked,
       maxForMode,
+      props.attachmentLimits ? props.attachmentLimits.megabytes * 1024 * 1024 : undefined,
     );
     setAttachedFiles(files);
     if (rejectedLarge.length > 0) {
-      setError(t("composer.fileSizeErr", { name: rejectedLarge[0].name }));
+      const name = rejectedLarge[0].name;
+      const megabytes = props.attachmentLimits?.megabytes;
+      setError(megabytes
+        ? (lang === "vi" ? `Tệp "${name}" phải có dung lượng từ 1 byte đến ${megabytes} MB.`
+          : `"${name}" must be between 1 byte and ${megabytes} MB.`)
+        : t("composer.fileSizeErr", { name }));
     } else if (overflowCount > 0) {
       setError(
         mode === "video"
           ? t("composer.videoMaxFilesErr")
-          : t("composer.maxFilesErr", { max: MAX_ATTACH_FILES }),
+          : t("composer.maxFilesErr", { max: maxAttachments }),
       );
     }
   }
 
   function removeFile(idx: number) {
+    if (sendInFlight.current) return;
     setAttachedFiles(attachedFiles.filter((_, i) => i !== idx));
     setError("");
   }
@@ -341,10 +356,10 @@ export function Composer(props: {
   function buildParams(): MessageParams | string {
     const rawTrimmed = prompt.trim();
     if (rawTrimmed.length === 0 && attachedFiles.length === 0) {
-      return t("composer.lenErr", { max: MAX_PROMPT_LEN });
+      return t("composer.lenErr", { max: maxPromptLength });
     }
-    if (rawTrimmed.length > MAX_PROMPT_LEN) {
-      return t("composer.lenErr", { max: MAX_PROMPT_LEN });
+    if (rawTrimmed.length > maxPromptLength) {
+      return t("composer.lenErr", { max: maxPromptLength });
     }
     if (mode === "video" && attachedFiles.length > 2) {
       return t("composer.videoMaxFilesErr");
@@ -356,7 +371,7 @@ export function Composer(props: {
         : t("composer.attachedFallback", {
             names: attachedFiles.map((f) => f.name).join(", "),
           })
-            .slice(0, MAX_PROMPT_LEN)
+            .slice(0, maxPromptLength)
             .trim();
 
     const th = hideThreadInput ? "" : thread.trim();
@@ -382,8 +397,8 @@ export function Composer(props: {
     return params;
   }
 
-  function submit() {
-    if (disabled) return;
+  async function submit() {
+    if (disabled || sendInFlight.current) return;
     setError("");
     const built = buildParams();
     if (typeof built === "string") {
@@ -404,12 +419,26 @@ export function Composer(props: {
       props.slashCommands && mode === "chat" && filesSnapshot.length === 0
         ? SLASH_COMMANDS.find((c) => trimmed === `/${c}`)
         : undefined;
-    const actionToSend: RelayMessageAction = matchedCmd ? "command" : mode;
+    const actionToSend: RelayMessageAction = matchedCmd ? "command" : mediaModes ? mode : "chat";
     const paramsToSend: MessageParams = matchedCmd
       ? { command: matchedCmd, prompt: `/${matchedCmd}` }
       : built;
 
-    // Clear composer synchronously so user can immediately type the next message
+    if (props.waitForSend) {
+      sendInFlight.current = true;
+      setSending(true);
+      try {
+        await props.onSend(actionToSend, paramsToSend, filesSnapshot);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+        return;
+      } finally {
+        sendInFlight.current = false;
+        setSending(false);
+      }
+    }
+
+    // Legacy callers manage queued sends themselves.
     setPrompt("");
     setAttachedFiles([]);
     setCaret(-1);
@@ -418,12 +447,12 @@ export function Composer(props: {
     setError("");
     props.onCancelReply?.();
 
-    void props.onSend(actionToSend, paramsToSend, filesSnapshot);
+    if (!props.waitForSend) void props.onSend(actionToSend, paramsToSend, filesSnapshot);
   }
 
   const charCount = prompt.length;
   const charState =
-    charCount > MAX_PROMPT_LEN ? "over" : charCount > 5400 ? "warn" : "";
+    charCount > maxPromptLength ? "over" : charCount > maxPromptLength * 0.9 ? "warn" : "";
 
   const allModeTabs: { value: ActionMode; label: string; icon: JSX.Element }[] = [
     { value: "chat", label: t("composer.tabChat"), icon: <MessageIcon size={13} /> },
@@ -481,7 +510,7 @@ export function Composer(props: {
             ref={textareaRef}
             rows={props.compact ? 1 : 2}
             value={prompt}
-            disabled={disabled}
+            disabled={disabled || sending}
             placeholder={props.placeholder}
             aria-label={props.placeholder}
             className={hasMentionText ? "mention-aware" : undefined}
@@ -795,6 +824,7 @@ export function Composer(props: {
                 ref={fileInputRef}
                 type="file"
                 multiple
+                accept={props.attachmentLimits?.accept}
                 hidden
                 onChange={handlePickFiles}
               />
@@ -802,7 +832,8 @@ export function Composer(props: {
                 type="button"
                 className="composer-attach-btn"
                 onClick={() => fileInputRef.current?.click()}
-                title={t("composer.attachTitle")}
+                disabled={sending}
+                title={props.attachmentLimits ? t("composer.attach") : t("composer.attachTitle")}
                 aria-label={t("composer.attachAria")}
               >
                 <PaperclipIcon size={14} />
@@ -850,10 +881,10 @@ export function Composer(props: {
           <span className="grow" />
 
           <span className={`char-counter${charState ? ` ${charState}` : ""}`}>
-            {charCount} / {MAX_PROMPT_LEN}
+            {charCount} / {maxPromptLength}
           </span>
 
-          {mediaModes && modeTabs.length > 0 && (
+          {(mediaModes || props.showChatMode) && modeTabs.length > 0 && (
             <div className="mode-tabs" role="tablist" aria-label={t("composer.modeAria")}>
               {modeTabs.map((tab) => (
                 <button
@@ -898,8 +929,8 @@ export function Composer(props: {
             type="button"
             className="btn btn-send"
             aria-label={t("composer.send")}
-            disabled={disabled}
-            onClick={submit}
+            disabled={disabled || sending}
+            onClick={() => void submit()}
           >
             <SendIcon size={14} />
             <span>{t("composer.send")}</span>

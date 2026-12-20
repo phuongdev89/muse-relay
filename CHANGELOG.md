@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Bố cục Agents và ô soạn tin Muse4AI
+
+- Dùng lại Composer của Relay với tab Chat mặc định, đính kèm M4A và giữ nội dung soạn khi gửi thất bại. Danh sách M4A dùng lại kiểu thẻ và bảng của màn Agents.
+
 ## [Unreleased] - Giao diện Agent và kênh trực tiếp Muse4AI
 
 - Dàn danh sách agent thành các hàng có trạng thái, thanh quota và nút nhắn tin. Cập nhật kênh trực tiếp với lịch sử cuộn riêng, ô soạn tin cố định và nút đính kèm gọn hơn.
