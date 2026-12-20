@@ -7,20 +7,22 @@ import {
   configureMuse4ai,
   directAssetUrl,
   readDirectTurns,
+  saveMuse4aiAccountModes,
   sendDirectTurn,
   uploadDirectFile,
   type Muse4aiAccount,
   type Muse4aiFile,
+  type Muse4aiModes,
   type Muse4aiSettings,
   type Muse4aiTurn,
 } from "../../lib/muse4ai";
-import { ArrowDownIcon, BotIcon, DownloadIcon, MessageIcon, PaperclipIcon, RefreshIcon } from "../common/Icons";
+import { ArrowDownIcon, BotIcon, DownloadIcon, EditIcon, MessageIcon, PaperclipIcon, RefreshIcon } from "../common/Icons";
 import { Composer } from "../chat/Composer";
 import { MarkdownBody } from "../chat/MarkdownBody";
 import { MessageBubble, UrlPreviews } from "../chat/MessageBubble";
 import { MarqueeText } from "../common/MarqueeText";
 import type { ActionMode, MessageParams, RelayMessageAction } from "../../types";
-import { ErrorMsg, toast } from "../common/ui";
+import { ErrorMsg, Modal, toast } from "../common/ui";
 import "./Muse4aiViews.css";
 
 export function Muse4aiSettingsView({ settings, onSaved, onOpenAccounts }: {
@@ -116,18 +118,73 @@ function AccountStatus({ account, vi }: { account: Muse4aiAccount; vi: boolean }
   );
 }
 
-export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefresh, viewMode, query = "" }: {
+function Muse4aiAccountModesModal({ account, onClose, onSaved }: {
+  account: Muse4aiAccount;
+  onClose: () => void;
+  onSaved: (account: Muse4aiAccount) => void;
+}) {
+  const { t } = useLang();
+  const [modes, setModes] = useState<Muse4aiModes>(account.configured_modes ?? { chat: true, image: true, video: true });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const modeLabels = {
+    chat: t("composer.tabChat"),
+    image: t("composer.tabImage"),
+    video: t("composer.tabVideo"),
+  };
+
+  return (
+    <Modal open dismissable={!saving} onClose={() => { if (!saving) onClose(); }} labelledBy="m4a-account-modes-title">
+      <form onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving) return;
+        setSaving(true);
+        setError("");
+        const result = await saveMuse4aiAccountModes(account.id, modes);
+        setSaving(false);
+        if (!result.account || result.error) {
+          setError(result.error || t("api.failed"));
+          return;
+        }
+        onSaved(result.account);
+        onClose();
+      }}>
+        <h2 id="m4a-account-modes-title">{t("m4a.editAccount", { name: account.alias })}</h2>
+        <fieldset className="m4a-account-modes">
+          <legend>{t("m4a.directModes")}</legend>
+          {(["chat", "image", "video"] as const).map((mode) => (
+            <label key={mode}>
+              <input type="checkbox" checked={modes[mode]} disabled={saving}
+                onChange={(event) => setModes({ ...modes, [mode]: event.target.checked })} />
+              <span>{modeLabels[mode]}</span>
+              {account.supported_modes?.[mode] === false && <small>{t("m4a.modeUnavailable")}</small>}
+            </label>
+          ))}
+        </fieldset>
+        <ErrorMsg text={error} />
+        <div className="actions">
+          <button type="submit" className="btn" disabled={saving}>{t(saving ? "common.saving" : "common.save")}</button>
+          <button type="button" className="btn-ghost" disabled={saving} onClick={onClose}>{t("common.cancel")}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefresh, onAccountSaved, viewMode, query = "" }: {
   accounts: Muse4aiAccount[];
   error: string;
   loading: boolean;
   onOpen: (id: string) => void;
   onRefresh?: () => void;
+  onAccountSaved?: (account: Muse4aiAccount) => void;
   viewMode?: "cards" | "table";
   query?: string;
 }) {
   const { lang, t } = useLang();
   const vi = lang === "vi";
   const [localView, setView] = useState<"cards" | "table">("cards");
+  const [accountToEdit, setAccountToEdit] = useState<Muse4aiAccount | null>(null);
   const view = viewMode ?? localView;
   const search = query.trim().toLowerCase();
   const visibleAccounts = accounts.filter((account) =>
@@ -190,6 +247,21 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
     );
   }
 
+  function accountActions(account: Muse4aiAccount) {
+    return (
+      <>
+        {chatButton(account)}
+        {onAccountSaved && (
+          <button type="button" className="btn-ghost btn-sm m4a-with-icon"
+            aria-label={t("m4a.editAccount", { name: account.alias })}
+            onClick={() => setAccountToEdit(account)}>
+            <EditIcon size={13} />{t("common.edit")}
+          </button>
+        )}
+      </>
+    );
+  }
+
   if (search && !visibleAccounts.length && !error && !loading) {
     return <p className="m4a-empty">{t("agents.emptyFiltered")}</p>;
   }
@@ -247,7 +319,7 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
                   <span className="agent-meta-k">{labels.jobs}</span>{jobs(account)}
                 </div>
               </div>
-              <div className="agent-card-actions"><div className="agent-card-actions-row">{chatButton(account)}</div></div>
+              <div className="agent-card-actions"><div className="agent-card-actions-row">{accountActions(account)}</div></div>
             </article>
           ))}
         </div>
@@ -263,17 +335,24 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
                 <td><AccountStatus account={account} vi={vi} /></td>
                 <td>{quota(account)}</td>
                 <td>{jobs(account)}</td>
-                <td>{chatButton(account)}</td>
+                <td>{accountActions(account)}</td>
               </tr>
             ))}</tbody>
           </table>
         </div>
       ))}
+      {accountToEdit && onAccountSaved && (
+        <Muse4aiAccountModesModal
+          account={accountToEdit}
+          onClose={() => setAccountToEdit(null)}
+          onSaved={onAccountSaved}
+        />
+      )}
     </section>
   );
 }
 
-const DIRECT_CHAT_MODES: ActionMode[] = ["chat"];
+const DIRECT_MODES: ActionMode[] = ["chat", "image", "video"];
 const DIRECT_ATTACHMENT_LIMITS = {
   count: 10,
   megabytes: 20,
@@ -314,8 +393,14 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
     return () => window.clearInterval(timer);
   }, [refresh]);
 
+  const allowedModes = account.modes
+    ? DIRECT_MODES.filter((mode) => account.modes?.[mode])
+    : ["chat" as const];
+
   async function send(action: RelayMessageAction, params: MessageParams, files: File[]) {
-    if (action !== "chat") throw new Error(vi ? "Kênh trực tiếp chỉ gửi chat." : "Direct channels only send chat.");
+    if ((action !== "chat" && action !== "image" && action !== "video") || !allowedModes.includes(action)) {
+      throw new Error(vi ? "Chế độ này chưa được bật cho tài khoản." : "This mode is disabled for this account.");
+    }
     setSending(true);
     try {
       const text = params.prompt?.trim() ?? "";
@@ -330,11 +415,11 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
         }
         attachments.push(reference);
       }
-      const fingerprint = JSON.stringify([text, attachments.map((file) => file.id)]);
+      const fingerprint = JSON.stringify([action, text, attachments.map((file) => file.id)]);
       if (lastSend.current?.fingerprint !== fingerprint) {
         lastSend.current = { fingerprint, id: newUuid() };
       }
-      const result = await sendDirectTurn(account.id, text, lastSend.current.id, attachments);
+      const result = await sendDirectTurn(account.id, text, lastSend.current.id, attachments, action);
       if (result.error) throw new Error(result.error);
       lastSend.current = null;
       scrollToBottom();
@@ -359,7 +444,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
   }, [latestUpdate, scrollToBottom]);
 
   const pending = turns.some((turn) => !TERMINAL_TURN_STATUSES.has(turn.status));
-  const disabled = loading || Boolean(loadError) || pending || sending;
+  const disabled = loading || Boolean(loadError) || pending || sending || allowedModes.length === 0;
 
   function isFileDrag(event: DragEvent<HTMLElement>) {
     return Array.from(event.dataTransfer.types).includes("Files");
@@ -462,7 +547,8 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
                   <MessageBubble side="owner" state={failed ? "failed" : processing ? "pending" : "done"}
                     failed={failed} timeLabel={fmtTime(turn.created_at, lang)}
                     timeTitle={fmtFullTime(turn.created_at, lang)} timeIso={turn.created_at}
-                    copyValue={turn.prompt}>
+                    copyValue={turn.prompt} footer={turn.kind === "image"
+                      ? t("composer.tabImage") : turn.kind === "video" ? t("composer.tabVideo") : undefined}>
                     <div className="body">{turn.prompt}</div>
                   </MessageBubble>
                   {(turn.text || files.length > 0 || turn.error || processing) && (
@@ -507,17 +593,24 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
       <Composer
         placeholder={t("museRoom.composerPlaceholder", { name: account.alias })}
         onSend={send}
-        allowedModes={DIRECT_CHAT_MODES}
-        mediaModes={false}
-        showChatMode
+        allowedModes={allowedModes}
+        hideOptions
         hideThreadInput
         allowAttachments
         files={attachedFiles}
         onFilesChange={setAttachedFiles}
         maxPromptLength={32_000}
+        mediaMaxPromptLength={4_000}
         attachmentLimits={DIRECT_ATTACHMENT_LIMITS}
         waitForSend
         disabled={disabled}
+        disabledBanner={allowedModes.length === 0 && (
+          <div className="composer-lock-banner" role="status">
+            <span className="composer-lock-text">
+              {vi ? "Tài khoản này chưa bật chế độ nào." : "This account has no enabled modes."}
+            </span>
+          </div>
+        )}
       />
     </section>
   );

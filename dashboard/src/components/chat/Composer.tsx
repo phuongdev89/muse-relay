@@ -36,6 +36,9 @@ export function Composer(props: {
   mediaModes?: boolean;
   showChatMode?: boolean;
   maxPromptLength?: number;
+  mediaMaxPromptLength?: number;
+  /** Hides Legacy Relay's per-message settings when the provider owns those options. */
+  hideOptions?: boolean;
   attachmentLimits?: { count: number; megabytes: number; accept: string };
   waitForSend?: boolean;
   /** which action tabs to show (muse caps gate this in the direct channel) */
@@ -71,12 +74,14 @@ export function Composer(props: {
     disabledBanner,
   } = props;
   const { lang, t } = useLang();
-  const maxPromptLength = props.maxPromptLength ?? MAX_PROMPT_LEN;
   const maxAttachments = props.attachmentLimits?.count ?? MAX_ATTACH_FILES;
   const sendInFlight = useRef(false);
   const [sending, setSending] = useState(false);
 
   const [mode, setMode] = useState<ActionMode>("chat");
+  const maxPromptLength = (mode === "chat" ? undefined : props.mediaMaxPromptLength)
+    ?? props.maxPromptLength ?? MAX_PROMPT_LEN;
+  const showOptions = mediaModes && !props.hideOptions;
   const [prompt, setPrompt] = useState("");
   const [internalFiles, setInternalFiles] = useState<File[]>([]);
   const [ar, setAr] = useState("9:16");
@@ -226,7 +231,7 @@ export function Composer(props: {
     if (disabled) return;
     setMode(next);
     setError("");
-    if (next === "image" || next === "video") {
+    if (showOptions && (next === "image" || next === "video")) {
       setOptsOpen(true);
     }
   }
@@ -381,6 +386,7 @@ export function Composer(props: {
     const params: MessageParams = { prompt: effectivePrompt };
     if (th) params.thread_id = th;
     if (props.replyTo) params.reply_to = props.replyTo;
+    if (props.hideOptions) return params;
     if (mode === "chat") {
       params.resource_type = resType;
       params.output_format = outFmt;
@@ -733,7 +739,7 @@ export function Composer(props: {
           </div>
         )}
 
-        {mediaModes && optsOpen && !disabled && (
+        {showOptions && optsOpen && !disabled && (
           <div className="composer-drawer">
             <div className="composer-opts">
               {mode === "chat" ? (
@@ -904,7 +910,7 @@ export function Composer(props: {
             </div>
           )}
 
-          {mediaModes && (
+          {showOptions && (
             <button
               type="button"
               disabled={disabled}

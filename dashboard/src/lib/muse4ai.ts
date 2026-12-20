@@ -1,4 +1,7 @@
 import { gatewayRequest, getAuthToken } from "./api";
+import type { ActionMode } from "../types";
+
+export type Muse4aiModes = Record<ActionMode, boolean>;
 
 export interface Muse4aiSettings {
   configured: boolean;
@@ -11,6 +14,9 @@ export interface Muse4aiAccount {
   id: string;
   alias: string;
   group: string;
+  modes?: Muse4aiModes;
+  configured_modes?: Muse4aiModes;
+  supported_modes?: Muse4aiModes;
   state?: string;
   media_rotation?: boolean;
   waiting_until: string | null;
@@ -41,6 +47,7 @@ export interface Muse4aiFile {
 
 export interface Muse4aiTurn {
   id: string;
+  kind?: ActionMode;
   prompt: string;
   status: string;
   text: string | null;
@@ -73,6 +80,14 @@ export async function listMuse4aiAccounts() {
   };
 }
 
+export async function saveMuse4aiAccountModes(accountId: string, modes: Muse4aiModes) {
+  const { payload, error } = await gatewayRequest(
+    `/api/muse4ai/accounts/${encodeURIComponent(accountId)}/modes`,
+    { method: "PUT", body: JSON.stringify(modes) },
+  );
+  return { account: (payload?.account as Muse4aiAccount | undefined) ?? null, error };
+}
+
 function directUrl(accountId: string) {
   return `/api/m4a/direct/${encodeURIComponent(accountId)}`;
 }
@@ -82,10 +97,12 @@ export async function readDirectTurns(accountId: string) {
   return { turns: Array.isArray(payload?.items) ? payload.items as Muse4aiTurn[] : [], error };
 }
 
-export async function sendDirectTurn(accountId: string, prompt: string, requestId: string, files: Muse4aiFile[]) {
+export async function sendDirectTurn(
+  accountId: string, prompt: string, requestId: string, files: Muse4aiFile[], kind: ActionMode = "chat",
+) {
   return gatewayRequest(directUrl(accountId), {
     method: "POST",
-    body: JSON.stringify({ prompt, request_id: requestId, attachments: files.map((file) => file.id) }),
+    body: JSON.stringify({ kind, prompt, request_id: requestId, attachments: files.map((file) => file.id) }),
   });
 }
 

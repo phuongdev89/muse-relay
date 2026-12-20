@@ -1,7 +1,6 @@
 import { sha256HexPure } from "./sha256";
 import { parseDeskProduction } from "./deskProduction";
 import type {
-  AgentKind,
   ImageAgentConfig,
   ImageJob,
   CinemaFlowAssetKind,
@@ -38,6 +37,7 @@ import type {
   ProgressEntry,
   Project,
   ProjectAgent,
+  ProjectAgentKind,
   RelayMessageAction,
   RelayMigration,
   RelayResult,
@@ -1865,13 +1865,14 @@ export async function listProjectAgents(): Promise<{
 
 export async function syncProjectAgents(
   projectId: string,
-  desired: { agent_kind: AgentKind; agent_ref: string; agent_name: string }[],
+  desired: { agent_kind: ProjectAgentKind; agent_ref: string; agent_name: string }[],
+  m4aAccountIds?: string[],
 ): Promise<string | null> {
   const { error } = await gatewayRequest(
     `/api/projects/${encodeURIComponent(projectId)}/agents`,
     {
       method: "PUT",
-      body: JSON.stringify({ desired }),
+      body: JSON.stringify({ desired: desired.filter((agent) => agent.agent_kind !== "m4a"), m4a_account_ids: m4aAccountIds }),
     },
   );
   return error;
@@ -1879,7 +1880,7 @@ export async function syncProjectAgents(
 
 export async function removeProjectAgent(
   projectId: string,
-  agentKind: AgentKind,
+  agentKind: ProjectAgentKind,
   agentRef: string,
 ): Promise<string | null> {
   const { error } = await gatewayRequest(
@@ -1916,6 +1917,7 @@ function normalizeConversation(row: Record<string, unknown>): Conversation {
     title: String(row.title),
     mode: row.mode as ConversationMode,
     group_id: row.group_id ? String(row.group_id) : null,
+    m4a_group: row.m4a_group === true,
     participants,
     system_prompt:
       typeof row.system_prompt === "string" && row.system_prompt.length > 0
@@ -1960,6 +1962,8 @@ export async function createConversation(input: {
   mode: ConversationMode;
   group_id: string | null;
   participants: ConversationParticipant[];
+  m4a_account_ids?: string[];
+  m4a_rules?: string;
 }): Promise<{ data?: Conversation; error: string | null }> {
   const { payload, error } = await gatewayRequest("/api/conversations", {
     method: "POST",
@@ -1969,6 +1973,41 @@ export async function createConversation(input: {
   const row = payload?.data;
   if (!row || typeof row !== "object") return { error: tNow("api.createConvFailed") };
   return { data: normalizeConversation(row as Record<string, unknown>), error: null };
+}
+
+export async function setConversationM4aMembers(
+  conversationId: string,
+  selection: { account_ids: string[] } | { auto: true },
+): Promise<{ data?: Conversation; error: string | null }> {
+  const { payload, error } = await gatewayRequest(
+    `/api/conversations/${encodeURIComponent(conversationId)}/m4a-members`,
+    { method: "PATCH", body: JSON.stringify(selection) },
+  );
+  if (error) return { error };
+  const row = payload?.data;
+  if (!row || typeof row !== "object") return { error: tNow("api.failed") };
+  return { data: normalizeConversation(row as Record<string, unknown>), error: null };
+}
+
+export async function sendM4aGroupMessage(input: {
+  groupId: string;
+  prompt: string;
+  paths: string[];
+  replyTo?: ReplyToMeta;
+  recordOnly?: boolean;
+  requestId: string;
+}): Promise<{ error: string | null }> {
+  const { error } = await gatewayRequest(`/api/m4a/groups/${encodeURIComponent(input.groupId)}/messages`, {
+    method: "POST",
+    body: JSON.stringify({
+      prompt: input.prompt,
+      reference_file_paths: input.paths,
+      reply_to: input.replyTo,
+      record_only: input.recordOnly,
+      request_id: input.requestId,
+    }),
+  });
+  return { error };
 }
 
 export async function renameConversation(id: string, title: string): Promise<Conversation> {

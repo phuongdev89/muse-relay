@@ -1718,6 +1718,9 @@ export function submitRelayMessageSync(
         return { status: 404, body: { error: "group_not_found" } };
       }
       const groupId = String(group.id);
+      if (db.prepare("SELECT 1 FROM relay_m4a_rooms WHERE group_id = ?").get(groupId)) {
+        return { status: 409, body: { error: "muse4ai_room_requires_native_transport" } };
+      }
 
       let ownerName = "Owner";
       if (reqBody.owner_name !== undefined) {

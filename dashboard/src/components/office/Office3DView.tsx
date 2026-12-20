@@ -3,7 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchUsageReports, getOfficeFleet, type UsageReport } from "../../lib/api";
 import { getConfig } from "../../lib/config";
 import { tNow, useLang, type I18nKey } from "../../lib/i18n";
-import type { Muse, OfficeRoomSnapshot } from "../../types";
+import type { Muse4aiAccount } from "../../lib/muse4ai";
+import type { Muse, OfficeMember, OfficeRoomSnapshot } from "../../types";
 import { OfficeCanvas3D, type OfficeCameraPreset } from "./OfficeCanvas3D";
 import { playOfficeSound } from "./officeSound";
 import "./Office3DView.css";
@@ -27,16 +28,23 @@ function readOfficeSoundPref(): boolean {
 
 interface Office3DViewProps {
   muses: Muse[];
+  m4aAccounts?: Muse4aiAccount[];
+  m4aError?: string;
+  onRefreshM4a?: () => void;
   usageReports?: Map<string, UsageReport>;
   onOpenMuse?: (recipient: string) => void;
 }
 
 export function Office3DView({
   muses,
+  m4aAccounts,
+  m4aError,
+  onRefreshM4a,
   usageReports: propUsageReports,
   onOpenMuse,
 }: Office3DViewProps) {
   const { t, lang } = useLang();
+  const m4aMode = m4aAccounts !== undefined;
   const [logsOpen, setLogsOpen] = useState(false);
   const [snapshot, setSnapshot] = useState<OfficeRoomSnapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -86,6 +94,7 @@ export function Office3DView({
   }, []);
 
   useEffect(() => {
+    if (m4aMode) return;
     if (!document.hidden) {
       void loadOffice();
     }
@@ -104,10 +113,10 @@ export function Office3DView({
       clearInterval(timer);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [loadOffice]);
+  }, [loadOffice, m4aMode]);
 
   useEffect(() => {
-    if (propUsageReports) return;
+    if (m4aMode || propUsageReports) return;
     let cancelled = false;
     void fetchUsageReports().then((res) => {
       if (!cancelled && res.reports) setFetchedUsageReports(res.reports);
@@ -115,12 +124,38 @@ export function Office3DView({
     return () => {
       cancelled = true;
     };
-  }, [propUsageReports]);
+  }, [m4aMode, propUsageReports]);
 
   const usageReports = propUsageReports ?? fetchedUsageReports;
   const room = snapshot?.room;
   const director = snapshot?.director ?? null;
-  const members = snapshot?.members ?? [];
+  const members = useMemo<OfficeMember[]>(() => {
+    if (!m4aAccounts) return snapshot?.members ?? [];
+    const palette = ["#799ff3", "#52c5a2", "#e1a652", "#bd93ed", "#ee818e"];
+    return m4aAccounts.map((account, index) => {
+      const jobs = (account.execution?.running_http ?? 0) + (account.execution?.running_ui ?? 0);
+      return {
+        id: account.id,
+        project_id: "fleet",
+        member_kind: "muse",
+        member_ref: account.id,
+        display_name: account.alias,
+        login_handle: account.employee?.handle ?? account.alias,
+        role_label: account.group ?? "",
+        zone_id: "workroom",
+        avatar_color: palette[index % palette.length],
+        desk_slot: index,
+        bunk_slot: index,
+        mood_state: "neutral",
+        mood_until: null,
+        is_active: true,
+        created_at: "",
+        live_status: jobs > 0 ? "working" : account.available === false ? "sleeping" : "idle_awake",
+        muse_online: account.available,
+        active_jobs_count: jobs,
+      };
+    });
+  }, [m4aAccounts, snapshot]);
   const staffMembers = useMemo(
     () => members.filter((m) => m.member_kind !== "openai" && m.id !== director?.id),
     [members, director?.id],
@@ -171,6 +206,7 @@ export function Office3DView({
 
   const selectedRecipient = useMemo(() => {
     if (!selectedMember) return null;
+    if (m4aMode) return selectedMember.member_ref;
     if (selectedMember.member_ref) {
       const matched = muses.find(
         (m) => m.recipient.toLowerCase() === selectedMember.member_ref.toLowerCase(),
@@ -178,7 +214,7 @@ export function Office3DView({
       return matched ? matched.recipient : selectedMember.member_ref;
     }
     return null;
-  }, [selectedMember, muses]);
+  }, [selectedMember, muses, m4aMode]);
 
   const handleToggleSound = () => {
     setSoundEnabled((cur) => {
@@ -192,6 +228,7 @@ export function Office3DView({
     });
   };
 
+  const error = m4aMode ? m4aError : loadError;
   const statParts: string[] = [];
   if (receivingCount > 0) statParts.push(t("office3d.stat.receiving", { count: receivingCount }));
   statParts.push(t("office3d.stat.working", { count: workingCount }));
@@ -202,19 +239,23 @@ export function Office3DView({
 
   return (
     <div className="office3d-root" style={{position: "relative"}}>
-      {logsOpen && <OfficeProductionLogs onClose={() => setLogsOpen(false)} />}
+      {!m4aMode && logsOpen && <OfficeProductionLogs onClose={() => setLogsOpen(false)} />}
       <header className="office3d-topbar">
         <div className="office3d-topbar-left">
           <h2 className="office3d-title">{t("office3d.title")}</h2>
           <span className="office3d-stats">
-            {snapshot && staffMembers.length === 0 && guests.length === 0
+            {(m4aMode || snapshot) && staffMembers.length === 0 && guests.length === 0
               ? t("office3d.emptyFleet")
               : statParts.join(" · ")}
           </span>
         </div>
 
         <div className="office3d-topbar-right">
-          <button type="button" className="office-btn-sm" aria-expanded={logsOpen} aria-controls="office-production-logs" onClick={() => setLogsOpen(open => !open)}>{lang === "vi" ? "Nhật ký" : "Logs"}</button>
+          {!m4aMode && (
+            <button type="button" className="office-btn-sm" aria-expanded={logsOpen} aria-controls="office-production-logs" onClick={() => setLogsOpen(open => !open)}>
+              {lang === "vi" ? "Nhật ký" : "Logs"}
+            </button>
+          )}
           {selectedRecipient && onOpenMuse && (
             <button
               type="button"
@@ -237,13 +278,13 @@ export function Office3DView({
         </div>
       </header>
 
-      {loadError && (
+      {error && (
         <div className="office3d-error-banner" role="alert">
           <span>
             <span aria-hidden="true">⚠️</span>{" "}
-            {t("office3d.loadErrorPrefix", { err: loadError })}
+            {t("office3d.loadErrorPrefix", { err: error })}
           </span>
-          <button type="button" className="office-btn-sm" onClick={() => void loadOffice()}>
+          <button type="button" className="office-btn-sm" onClick={m4aMode ? onRefreshM4a : () => void loadOffice()}>
             {t("common.retry")}
           </button>
         </div>

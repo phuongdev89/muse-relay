@@ -57,6 +57,7 @@ test("room jobs preserve timeline order, retry bodies and per-agent cursors", as
   process.env.MUSE4AI_BASE_URL = `http://127.0.0.1:${address.port}`;
   process.env.MUSE4AI_API_KEY = "isolated-room-api-key";
   process.env.MUSE4AI_ACCOUNT_MAP = JSON.stringify({ [alpha]: "alpha", [beta]: "beta" });
+  process.env.RELAY_ENABLE_LEGACY_HELPER = "true";
   process.env.MUSE4AI_ROOMS_ENABLED = "1";
   const { closeDb, db } = await import("../src/db.js");
   try {

@@ -2,6 +2,15 @@ import type Database from "better-sqlite3";
 
 export function migrateMuse4aiRooms(db: Database.Database): void {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS relay_m4a_rooms (
+      group_id TEXT PRIMARY KEY REFERENCES relay_groups(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS relay_m4a_room_members (
+      group_id TEXT NOT NULL REFERENCES relay_m4a_rooms(group_id) ON DELETE CASCADE,
+      account_id TEXT NOT NULL COLLATE NOCASE,
+      name TEXT NOT NULL,
+      PRIMARY KEY (group_id, account_id)
+    );
     CREATE TABLE IF NOT EXISTS relay_v3_room_posts (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       id TEXT NOT NULL UNIQUE,
@@ -93,4 +102,8 @@ export function migrateMuse4aiRooms(db: Database.Database): void {
         FROM relay_v3_room_deliveries
        WHERE status IN ('done', 'failed', 'blocked');
   `);
+  const columns = db.prepare("PRAGMA table_info(relay_v3_room_deliveries)").all() as { name: string }[];
+  if (!columns.some(({ name }) => name === "native")) {
+    db.exec("ALTER TABLE relay_v3_room_deliveries ADD COLUMN native INTEGER NOT NULL DEFAULT 0");
+  }
 }

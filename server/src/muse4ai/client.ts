@@ -88,27 +88,36 @@ async function request(
   return response;
 }
 
-export async function createMuse4aiChat(input: {
+interface Muse4aiNewJob {
   prompt: string;
-  conversationId?: string;
   account: string;
   attachments?: string[];
   idempotencyKey: string;
+}
+
+type Muse4aiJobInput = Muse4aiNewJob & (
+  | { kind: "chat"; conversationId?: string }
+  | { kind: "image" | "video" }
+);
+
+export function createMuse4aiChat(input: Muse4aiNewJob & {
+  conversationId?: string;
 }, connection?: Muse4aiConnection): Promise<Muse4aiJob> {
+  return createMuse4aiJob({ ...input, kind: "chat" }, connection);
+}
+
+export async function createMuse4aiJob(input: Muse4aiJobInput, connection?: Muse4aiConnection): Promise<Muse4aiJob> {
+  const providerOptions = input.kind === "chat"
+    ? { conversation_id: input.conversationId, attachments: input.attachments }
+    : { reference_ids: input.attachments?.length ? input.attachments : undefined };
   const response = await request("/v1/jobs", {
     method: "POST",
     headers: { "Content-Type": "application/json", "Idempotency-Key": input.idempotencyKey },
-    body: JSON.stringify({
-      kind: "chat",
-      prompt: input.prompt,
-      account: input.account,
-      conversation_id: input.conversationId,
-      attachments: input.attachments,
-    }),
+    body: JSON.stringify({ kind: input.kind, prompt: input.prompt, account: input.account, ...providerOptions }),
   }, connection);
   const result = await response.json() as { jobs: Muse4aiJob[] };
   const job = result.jobs?.[0];
-  if (!job?.id || job.kind !== "chat") throw new Error("muse4ai_invalid_job");
+  if (!job?.id || job.kind !== input.kind) throw new Error("muse4ai_invalid_job");
   return job;
 }
 
@@ -188,6 +197,13 @@ export interface Muse4aiAccount extends Muse4aiAccountRecord {
   waiting_until: string | null;
   quota: Muse4aiQuota | null;
   execution: Muse4aiExecution | null;
+  supported_modes: Muse4aiModes;
+}
+
+export interface Muse4aiModes {
+  chat: boolean;
+  image: boolean;
+  video: boolean;
 }
 
 interface Muse4aiStatus {
@@ -219,6 +235,12 @@ export async function listMuse4aiAccounts(
   const data = await response.json() as { accounts?: Muse4aiAccountRecord[] };
   if (!Array.isArray(data?.accounts)) throw new Muse4aiApiError(502, "muse4ai_invalid_accounts");
   const statusByAlias = new Map(status.accounts.items.map((item) => [item.alias, item]));
+  const capabilities = status.capabilities;
+  const supportedModes = {
+    chat: capabilities?.chat !== false,
+    image: capabilities?.image_from_text === true || capabilities?.image_edit === true,
+    video: capabilities?.video_from_text === true || capabilities?.video_from_image === true,
+  };
   return data.accounts.map((record) => {
     if (typeof record?.id !== "string" || !record.id ||
         typeof record.alias !== "string" || !record.alias) {
@@ -239,6 +261,7 @@ export async function listMuse4aiAccounts(
       waiting_until: info?.waiting_until ?? null,
       quota: info?.quota ?? null,
       execution: info?.execution ?? null,
+      supported_modes: supportedModes,
     };
   });
 }

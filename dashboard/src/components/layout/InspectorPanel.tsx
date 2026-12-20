@@ -373,7 +373,7 @@ function ProjectInspector(props: {
                   <div className="insp-member-meta">
                     <span className="insp-member-name">{liveName}</span>
                     <code className="insp-member-id">
-                      {pa.agent_kind === "muse" ? "Muse Relay" : "OpenAI"} · {pa.agent_ref}
+                      {pa.agent_kind === "m4a" ? "M4A" : pa.agent_kind === "muse" ? "Muse Relay" : "OpenAI"} · {pa.agent_ref}
                     </code>
                   </div>
                 </div>

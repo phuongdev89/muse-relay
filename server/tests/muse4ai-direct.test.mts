@@ -5,9 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-test("direct channel keeps its conversation across turns and streams M4A-owned files", async () => {
+test("direct channel submits chat, image and video to the selected M4A account and streams its files", async () => {
   const temp = mkdtempSync(join(tmpdir(), "relay-direct-"));
-  const submissions: Array<{ conversation_id?: string; attachments: string[] }> = [];
+  const submissions: Array<{
+    kind: string; account: string; conversation_id?: string; attachments?: string[]; reference_ids?: string[];
+  }> = [];
   const upstream = createServer(async (req, res) => {
     assert.equal(req.headers.authorization, "Bearer m4a-test-key");
     if (req.url === "/v1/assets/asset-1/content") {
@@ -16,7 +18,10 @@ test("direct channel keeps its conversation across turns and streams M4A-owned f
     }
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/v1/status") {
-      res.end(JSON.stringify({ service: "muse4ai", version: "test", key: { scope: "staff" }, accounts: { items: [] } }));
+      res.end(JSON.stringify({
+        service: "muse4ai", version: "test", key: { scope: "staff" }, accounts: { items: [] },
+        capabilities: { chat: true, image_from_text: true, image_edit: true, video_from_text: true },
+      }));
     } else if (req.url === "/v1/accounts") {
       res.end(JSON.stringify({ accounts: [{ id: "acc-test", alias: "Test M4A" }] }));
     } else if (req.url === "/v1/references") {
@@ -30,8 +35,10 @@ test("direct channel keeps its conversation across turns and streams M4A-owned f
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       submissions.push(JSON.parse(Buffer.concat(chunks).toString()));
+      const submission = submissions.at(-1)!;
       const job = {
-        id: `job-${submissions.length}`, kind: "chat", status: "succeeded", conversation_id: "conv-1",
+        id: `job-${submissions.length}`, kind: submission.kind, status: "succeeded",
+        conversation_id: submission.kind === "chat" ? "conv-1" : "media-conversation",
         account: "Test M4A", result: { text: "response" },
         outputs: [{ asset_id: "asset-1", available: true, filename: "result.txt", mime: "text/plain" }],
       };
@@ -57,6 +64,7 @@ test("direct channel keeps its conversation across turns and streams M4A-owned f
   const { bootstrapOwnerUser, mountAuth } = await import("../src/auth.js");
   const { mountMuse4aiDirect, processMuse4aiDirectTick } = await import("../src/muse4ai/direct.js");
   const { db, closeDb } = await import("../src/db.js");
+  const { migrateMuse4aiDirect } = await import("../src/db/muse4aiDirect.js");
   await bootstrapOwnerUser();
   const app = express();
   mountAuth(app);
@@ -81,25 +89,47 @@ test("direct channel keeps its conversation across turns and streams M4A-owned f
     const upload = await fetch(direct + "/references", { method: "POST", headers, body: form });
     assert.equal(upload.status, 201);
     assert.equal((await upload.json() as { id: string }).id, "ref-1");
-    const send = (id: string, attachments: string[]) => fetch(direct, {
+    const send = (id: string, attachments: string[], kind?: string) => fetch(direct, {
       method: "POST", headers: { ...headers, "Content-Type": "application/json" },
-      body: JSON.stringify({ request_id: id, prompt: id, attachments }),
+      body: JSON.stringify({ request_id: id, prompt: id, attachments, kind }),
     });
     assert.equal((await send("unknown-file", ["foreign-ref"])).status, 400);
     const first = await send("request-1", ["ref-1"]);
     assert.equal(first.status, 201);
     const body = await first.json();
     assert.deepEqual(await (await send("request-1", ["ref-1"])).json(), body);
-    assert.equal((await send("also-pending", [])).status, 409);
+    assert.equal((await send("request-1", ["ref-1"], "image")).status, 409);
+    assert.equal((await send("also-pending", [], "video")).status, 409);
+    await processMuse4aiDirectTick();
+    // An existing installation has chat history but no kind column.
+    db.exec("ALTER TABLE relay_m4a_direct_turns DROP COLUMN kind");
+    migrateMuse4aiDirect(db);
+    migrateMuse4aiDirect(db);
+    assert.equal(db.prepare("SELECT kind FROM relay_m4a_direct_turns WHERE request_id = ?").pluck().get("request-1"), "chat");
+
+    assert.equal((await send("image-request", ["ref-1"], "image")).status, 201);
+    await processMuse4aiDirectTick();
+    assert.equal((await send("video-request", [], "video")).status, 201);
     await processMuse4aiDirectTick();
     assert.equal((await send("request-2", [])).status, 201);
     await processMuse4aiDirectTick();
-    assert.equal(submissions.length, 2);
-    assert.equal(submissions[0].conversation_id, undefined);
-    assert.deepEqual(submissions[0].attachments, ["ref-1"]);
-    assert.equal(submissions[1].conversation_id, "conv-1");
-    const { items } = await (await fetch(direct, { headers })).json() as { items: Array<{ status: string }> };
-    assert.deepEqual(items.map((item) => item.status), ["done", "done"]);
+    assert.deepEqual(submissions, [
+      { kind: "chat", prompt: "request-1", account: "Test M4A", attachments: ["ref-1"] },
+      { kind: "image", prompt: "image-request", account: "Test M4A", reference_ids: ["ref-1"] },
+      { kind: "video", prompt: "video-request", account: "Test M4A" },
+      { kind: "chat", prompt: "request-2", account: "Test M4A", conversation_id: "conv-1", attachments: [] },
+    ]);
+    db.prepare(`
+      INSERT INTO relay_muse4ai_account_modes (owner_id, origin, account_id, chat, image, video)
+      SELECT owner_id, ?, agent_id, 1, 0, 1 FROM relay_m4a_direct_channels
+    `).run(process.env.MUSE4AI_BASE_URL);
+    assert.equal((await send("disabled-image", [], "image")).status, 403);
+    assert.equal((await send("image-request", ["ref-1"], "image")).status, 201);
+    const { items } = await (await fetch(direct, { headers })).json() as {
+      items: Array<{ kind: string; status: string }>;
+    };
+    assert.deepEqual(items.map(({ kind, status }) => [kind, status]),
+      [["chat", "done"], ["image", "done"], ["video", "done"], ["chat", "done"]]);
     const output = direct + "/assets/asset-1";
     assert.equal((await fetch(output)).status, 401);
     assert.equal((await fetch(direct + "/assets/foreign-asset", { headers })).status, 404);

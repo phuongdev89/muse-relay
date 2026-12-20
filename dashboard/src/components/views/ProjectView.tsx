@@ -181,7 +181,7 @@ export function ProjectView(props: {
           ) : (
             <div className="project-agents-grid">
               {projectAgents.map((pa) => {
-                const isMuse = pa.agent_kind === "muse";
+                const isMuse = pa.agent_kind !== "openai";
                 const liveMuse = isMuse ? museMap.get(pa.agent_ref) : undefined;
                 const liveOai = !isMuse ? oaiMap.get(pa.agent_ref) : undefined;
                 const displayName = liveMuse?.name ?? liveOai?.name ?? pa.agent_name;
@@ -219,7 +219,7 @@ export function ProjectView(props: {
                           </strong>
                           <span className="agent-sub-tags">
                             <span className={`agent-kind-tag ${pa.agent_kind}`}>
-                              {isMuse ? "Muse Relay" : "OpenAI"}
+                              {pa.agent_kind === "m4a" ? "M4A" : isMuse ? "Muse Relay" : "OpenAI"}
                             </span>
                             {subCode && (
                               <span className="agent-sub-code" title={subCode}>

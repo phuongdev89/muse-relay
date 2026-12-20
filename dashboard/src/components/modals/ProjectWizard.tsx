@@ -1,14 +1,15 @@
+import type { Muse4aiAccount } from "../../lib/muse4ai";
 import { isImageAgent,useImageText } from "../../lib/imageAgents";
 import { useMemo, useState } from "react";
 import { createProject, syncProjectAgents, updateProject } from "../../lib/api";
 import { useLang } from "../../lib/i18n";
 import { CheckIcon } from "../common/Icons";
 import "./ToolProjectModal.css";
-import type { AgentKind, Muse, OpenAIAgent, Project, ProjectAgent } from "../../types";
+import type { Muse, OpenAIAgent, Project, ProjectAgent, ProjectAgentKind } from "../../types";
 import { ErrorMsg, Modal, toast } from "../common/ui";
 
 interface SelectedAgent {
-  agent_kind: AgentKind;
+  agent_kind: ProjectAgentKind;
   agent_ref: string;
   agent_name: string;
 }
@@ -17,6 +18,7 @@ export function ProjectWizard(props: {
   project: Project | null;
   existingAgents: ProjectAgent[];
   muses: Muse[];
+  m4aAccounts?: Muse4aiAccount[];
   openaiAgents: OpenAIAgent[];
   onClose: () => void;
   onSaved: (projectId: string, isNew: boolean) => void;
@@ -28,6 +30,7 @@ export function ProjectWizard(props: {
   const [description, setDescription] = useState(props.project?.description ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [m4aChanged, setM4aChanged] = useState(false);
 
   const [picked, setPicked] = useState<Map<string, SelectedAgent>>(() => {
     const map = new Map<string, SelectedAgent>();
@@ -45,6 +48,11 @@ export function ProjectWizard(props: {
         agent_name: liveName,
       });
     }
+    if (!props.project) {
+      for (const account of props.m4aAccounts ?? []) {
+        map.set(`m4a:${account.id}`, { agent_kind: "m4a", agent_ref: account.id, agent_name: account.alias });
+      }
+    }
     return map;
   });
 
@@ -58,6 +66,9 @@ export function ProjectWizard(props: {
         sub: m.relay_version ? `Muse Relay · v${m.relay_version}` : "Muse Relay",
       });
     }
+    for (const account of props.m4aAccounts ?? []) {
+      list.push({ agent_kind: "m4a", agent_ref: account.id, agent_name: account.alias, sub: "M4A" });
+    }
     for (const a of props.openaiAgents.filter(a=>!a.archived_at)) {
       list.push({
         agent_kind: "openai",
@@ -67,10 +78,11 @@ export function ProjectWizard(props: {
       });
     }
     return list;
-  }, [props.muses, props.openaiAgents]);
+  }, [props.muses, props.openaiAgents, props.m4aAccounts, x]);
 
   function toggle(item: SelectedAgent) {
     const key = `${item.agent_kind}:${item.agent_ref}`;
+    if (item.agent_kind === "m4a") setM4aChanged(true);
     setPicked((cur) => {
       const next = new Map(cur);
       if (next.has(key)) next.delete(key);
@@ -120,7 +132,11 @@ export function ProjectWizard(props: {
       return;
     }
 
-    const syncErr = await syncProjectAgents(projectId, [...picked.values()]);
+    const selected = [...picked.values()];
+    const m4aIds = m4aChanged
+      ? allOptions.filter((item) => item.agent_kind === "m4a" && picked.has(`m4a:${item.agent_ref}`)).map((item) => item.agent_ref)
+      : undefined;
+    const syncErr = await syncProjectAgents(projectId, selected, m4aIds);
     setSaving(false);
     if (syncErr) {
       setError(t("pwiz.syncErr", { err: syncErr }));
@@ -181,7 +197,7 @@ export function ProjectWizard(props: {
                 <span className="cinema-muse-info">
                   <strong>{item.agent_name}</strong>
                   <span className="cinema-muse-status">
-                    {item.agent_kind === "muse" ? "Muse" : "OpenAI"} · {item.sub}
+                    {item.agent_kind === "openai" ? "OpenAI" : "Muse"} · {item.sub}
                   </span>
                 </span>
               </label>

@@ -70,17 +70,15 @@ function readStudioExpandedPref(): boolean {
 
 /** Small SVG progress ring showing a muse's remaining AI quota (tone-colored
  * like UsageBar). Replaces the dot-live / "Live" badge in direct channels. */
-function QuotaRing(props: { report: UsageReport; museName: string }) {
+function QuotaRing(props: { used: number | null; remaining?: number; museName: string }) {
   const { t } = useLang();
-  const remaining = Math.max(
-    0,
-    Math.min(100, Math.round(props.report.weeklyRemainingPercent)),
-  );
-  const tone = usageTone(props.report.weeklyUsedPercent);
+  const { used, museName } = props;
+  const remaining = used === null ? 0 : Math.max(0, Math.min(100, Math.round(props.remaining ?? 100 - used)));
+  const tone = used === null ? "idle" : usageTone(used);
   const radius = 6.4;
   const circ = 2 * Math.PI * radius;
   const dash = Math.max(0.6, (remaining / 100) * circ);
-  const label = t("sidebar.quotaAria", { name: props.museName, remaining });
+  const label = used === null ? t("sidebar.quotaUnknown", { name: museName }) : t("sidebar.quotaAria", { name: museName, remaining });
   return (
     <svg
       className={`quota-ring tone-${tone}`}
@@ -534,6 +532,14 @@ export function Sidebar(props: {
             </div>
             {studioExpanded && (
               <div className="proj-convs" role="group" aria-label={t("studio.aria")}>
+                <NavigationLink
+                  room={{ kind: "office" }}
+                  className={`conv-nav-item${active?.kind === "office" ? " active" : ""}`}
+                  onClick={() => selectRoom({ kind: "office" })}
+                  title={t("office3d.title")}
+                >
+                  <span className="nm">{t("office3d.title")}</span>
+                </NavigationLink>
                 {STUDIO_TOOLS.map((tool) => (
                   <NavigationLink
                     key={tool.id}
@@ -762,6 +768,9 @@ export function Sidebar(props: {
                   className={`room${active?.kind === "m4a" && active.accountId === account.id ? " active" : ""}`}
                   onClick={() => selectRoom({ kind: "m4a", accountId: account.id })}
                   title={account.alias}>
+                  <span className="room-quota">
+                    <QuotaRing used={account.quota?.weekly_used_percent ?? null} museName={account.alias} />
+                  </span>
                   <span className="nm"><MarqueeText text={account.alias} /></span>
                 </NavigationLink>
               ))}
@@ -787,7 +796,7 @@ export function Sidebar(props: {
                   >
                     {(report || activeJobs > 0) && (
                       <span className={`room-quota${report ? "" : " room-quota-no-report"}`}>
-                        {report && <QuotaRing report={report} museName={m.name} />}
+                        {report && <QuotaRing used={report.weeklyUsedPercent} remaining={report.weeklyRemainingPercent} museName={m.name} />}
                         {activeJobs > 0 && (
                           <span
                             className="room-quota-jobs"
