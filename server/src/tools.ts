@@ -6774,6 +6774,8 @@ export const saveDeskStudioStoryboard = db.transaction(
       if (!Array.isArray(raw.assets) || raw.assets.length > MAX_ASSET_COUNT) {
         throw new StudioError(400, "invalid_assets");
       }
+      const seenAssetUids = new Set<string>();
+      const matchedPrevIndices = new Set<number>();
       nextStateAssets = raw.assets.map((entry, idx) => {
         if (!isRecord(entry)) throw new StudioError(400, "invalid_assets");
         const normalizedId = `asset_${idx}`;
@@ -6797,12 +6799,47 @@ export const saveDeskStudioStoryboard = db.transaction(
         const nameVi = (nonEmptyString(entry.nameVi) ?? nonEmptyString(entry.name) ?? `Tài sản ${idx + 1}`).slice(0, 120);
         const usesCharacterRef = entry.usesCharacterRef === true || entry.uses_character_ref === true;
         const rawUid = nonEmptyString(entry.uid);
-        const prevAssetRaw =
-          (rawUid ? previousAssets.find((a) => isRecord(a) && a.uid === rawUid) : undefined) ??
-          (rawId ? previousAssets.find((a) => isRecord(a) && (a.id === rawId || a.id === normalizedId)) : undefined) ??
-          previousAssets[idx];
-        const prevAsset = isRecord(prevAssetRaw) ? prevAssetRaw : undefined;
-        const stableUid = rawUid ?? nonEmptyString(prevAsset?.uid) ?? randomUUID();
+        let prevAssetIdx = -1;
+        if (rawUid && !seenAssetUids.has(rawUid)) {
+          prevAssetIdx = previousAssets.findIndex(
+            (a, pIdx) => !matchedPrevIndices.has(pIdx) && isRecord(a) && a.uid === rawUid,
+          );
+        } else if (!rawUid) {
+          if (rawId && !/^asset_\d+$/i.test(rawId)) {
+            prevAssetIdx = previousAssets.findIndex(
+              (a, pIdx) =>
+                !matchedPrevIndices.has(pIdx) &&
+                isRecord(a) &&
+                a.id === rawId &&
+                (!nonEmptyString(a.uid) || !seenAssetUids.has(nonEmptyString(a.uid)!)),
+            );
+          } else {
+            const candidateAtSlot = !matchedPrevIndices.has(idx) ? previousAssets[idx] : undefined;
+            if (
+              isRecord(candidateAtSlot) &&
+              (nonEmptyString(candidateAtSlot.prompt) ?? "") === prompt &&
+              (nonEmptyString(candidateAtSlot.nameVi) ?? nonEmptyString(candidateAtSlot.name) ?? "") === nameVi &&
+              (nonEmptyString(candidateAtSlot.kind) ?? "other") === kind &&
+              (!nonEmptyString(candidateAtSlot.uid) || !seenAssetUids.has(nonEmptyString(candidateAtSlot.uid)!))
+            ) {
+              prevAssetIdx = idx;
+            }
+          }
+        }
+        if (prevAssetIdx >= 0) matchedPrevIndices.add(prevAssetIdx);
+        const prevAsset = prevAssetIdx >= 0 && isRecord(previousAssets[prevAssetIdx])
+          ? (previousAssets[prevAssetIdx] as Record<string, unknown>)
+          : undefined;
+        let stableUid =
+          rawUid && !seenAssetUids.has(rawUid)
+            ? rawUid
+            : nonEmptyString(prevAsset?.uid) && !seenAssetUids.has(nonEmptyString(prevAsset?.uid)!)
+              ? nonEmptyString(prevAsset?.uid)!
+              : randomUUID();
+        while (seenAssetUids.has(stableUid)) {
+          stableUid = randomUUID();
+        }
+        seenAssetUids.add(stableUid);
         const prevCandidates = prevAsset && Array.isArray(prevAsset.candidates) ? prevAsset.candidates : [];
         let selected: unknown = prevAsset?.selected ?? null;
         let candidates: unknown[] = prevCandidates;

@@ -424,6 +424,7 @@ export type CinemaFlowSceneRole = "hook" | "setup" | "body" | "reward";
 export type CinemaFlowAssetKind = "product" | "prop" | "setting" | "other";
 
 export interface CinemaFlowAssetPlan {
+  uid?: string;
   id: string;
   nameVi: string;
   kind: CinemaFlowAssetKind;
@@ -432,6 +433,7 @@ export interface CinemaFlowAssetPlan {
 }
 
 export interface CinemaFlowAssetState {
+  uid?: string;
   id: string;
   nameVi: string;
   kind: CinemaFlowAssetKind;

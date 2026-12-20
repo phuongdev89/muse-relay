@@ -34,6 +34,7 @@ const { mountTools, reserveMuseRoundRobinTx } = await import("../src/tools.js");
 const { stopCinemaManagers, waitForIdleCinemaManagersForTest } = await import(
   "../src/cinemaManager.js"
 );
+const { sanitizeAssetList } = await import("../../dashboard/src/components/studio/canvasAssets.ts");
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
@@ -842,4 +843,194 @@ test("3. Desk asset jobs handle preceding deletion (shift), target deletion, and
   assert.equal(projAfterRound.body.project.state.assets[0].selected.file_path, imgSword);
   assert.equal(projAfterRound.body.project.state.assets[1].nameVi, "Khiên đồng");
   assert.equal(projAfterRound.body.project.state.assets[1].selected.file_path, imgShield);
+});
+
+test("4. Real Canvas sanitize/PATCH and Desk PUT /storyboard preserve uid across shift, block index inheritance, and deduplicate uids", async () => {
+  clearWorkerCooldownsForTest();
+  clearInFlightDispatchReservationsForTest();
+  const { ownerId, sessionToken, deskToken } = createOwnerAndDesk();
+  const worker = seedMuse(ownerId, { name: "SavePathWorker", email: "spw@corp.invalid", freePercent: 100 });
+
+  // 4A. Create Desk project with 2 assets via PUT /storyboard
+  const created = await apiJson(
+    "/api/desk/v1/projects",
+    "POST",
+    deskToken,
+    { name: `Canvas Save Roundtrip ${randomUUID()}`, tool_id: "ingredients", muse_recipients: [worker.recipient] },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(created.status, 201);
+  const projectId = created.body.project.id as string;
+
+  const sb1 = await apiJson(
+    `/api/desk/v1/projects/${projectId}/storyboard`,
+    "PUT",
+    deskToken,
+    {
+      expected_revision: 0,
+      topic: "Canvas save test",
+      scenes: [
+        { id: "s1", nameVi: "Cảnh 1", role: "hook", durationSeconds: 5, startPrompt: "Start", videoPrompt: "Video" },
+      ],
+      assets: [
+        { id: "asset_0", nameVi: "Đèn cũ", kind: "prop", prompt: "Old lantern" },
+        { id: "asset_1", nameVi: "Kiếm sáng", kind: "prop", prompt: "Glowing sword" },
+      ],
+    },
+  );
+  assert.equal(sb1.status, 200, JSON.stringify(sb1.body));
+  const uid0 = sb1.body.project.state.assets[0].uid as string;
+  const uid1 = sb1.body.project.state.assets[1].uid as string;
+  assert.ok(uid0 && uid1 && uid0 !== uid1, "Each asset gets a unique stable uid");
+
+  // Enqueue job for asset_1 (Glowing sword)
+  const jobRes = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_1", kind: "image", count: 1, review_candidates: true },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(jobRes.status, 202);
+  const claim = await claimNextMessage(worker.token);
+  assert.ok(claim);
+
+  // Simulate real Canvas load -> sanitizeAssets -> delete asset_0 -> PATCH /api/tools/projects/:id
+  const loaded = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  const hydratedAssets = sanitizeAssetList(
+    loaded.body.project.state.assets,
+    (m) => (m && typeof m === "object" && "file_path" in m ? (m as any) : null),
+  );
+  assert.equal(hydratedAssets[1]?.uid, uid1, "Canvas sanitizeAssetList must preserve uid");
+  const shiftedCanvasAssets = hydratedAssets.slice(1).map((a, idx) => ({ ...a, id: `asset_${idx}` }));
+  const patchRes = await apiJson(
+    `/api/tools/projects/${projectId}`,
+    "PATCH",
+    sessionToken,
+    {
+      state: {
+        ...loaded.body.project.state,
+        assets: shiftedCanvasAssets,
+      },
+    },
+  );
+  assert.equal(patchRes.status, 200, JSON.stringify(patchRes.body));
+  assert.equal(patchRes.body.project.state.assets[0].uid, uid1, "PATCH preserves shifted asset uid");
+
+  // Complete job -> finalize attaches candidate to shifted index 0 -> selectDeskStudioFrame succeeds
+  const imgPath = await seedTestImage(ownerId, worker.recipient, "canvas-shifted-sword", claim.message.id, claim.message.claim_id);
+  await submitResult(claim.muse, {
+    message_id: claim.message.id,
+    claim_id: claim.message.claim_id,
+    status: "done",
+    output: { file_paths: [imgPath] },
+  });
+  let doneJob: Record<string, any> | null = null;
+  for (let i = 0; i < 60; i++) {
+    const polled = await apiJson(`/api/desk/v1/projects/${projectId}/jobs/${jobRes.body.job_id}`, "GET", deskToken);
+    if (polled.body.job?.status === "succeeded") {
+      doneJob = polled.body.job;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.ok(doneJob);
+
+  const selRes = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs/${jobRes.body.job_id}/selection`,
+    "PUT",
+    deskToken,
+    { asset_id: doneJob.result_asset_ids[0] },
+  );
+  assert.equal(selRes.status, 200, JSON.stringify(selRes.body));
+  const afterSel = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  assert.equal(afterSel.body.project.state.assets[0].nameVi, "Kiếm sáng");
+  assert.equal(afterSel.body.project.state.assets[0].selected.file_path, imgPath);
+
+  // 4B. Test PUT /storyboard index-inheritance block & uid deduplication (when idle)
+  const currentRev = afterSel.body.project.state_revision as number;
+  const dupUid = randomUUID();
+  const sbReplace = await apiJson(
+    `/api/desk/v1/projects/${projectId}/storyboard`,
+    "PUT",
+    deskToken,
+    {
+      expected_revision: currentRev,
+      topic: "Canvas save test",
+      scenes: [
+        { id: "s1", nameVi: "Cảnh 1", role: "hook", durationSeconds: 5, startPrompt: "Start", videoPrompt: "Video" },
+      ],
+      assets: [
+        { id: "brand_new_asset", uid: dupUid, nameVi: "Khiên mới", kind: "prop", prompt: "New iron shield" },
+        { id: "second_asset", uid: dupUid, nameVi: "Mũ sắt", kind: "prop", prompt: "Iron helm" },
+      ],
+    },
+  );
+  assert.equal(sbReplace.status, 200, JSON.stringify(sbReplace.body));
+  const repAssets = sbReplace.body.project.state.assets as Array<Record<string, any>>;
+  assert.notEqual(repAssets[0]!.uid, uid1, "Replacement asset must not inherit old asset uid by index");
+  assert.notEqual(repAssets[0]!.uid, repAssets[1]!.uid, "Duplicate uids in payload must be deduplicated");
+  assert.equal(repAssets[0]!.selected ?? null, null, "Replacement asset must not inherit old selection");
+  assert.deepEqual(repAssets[0]!.candidates, [], "Replacement asset must not inherit old candidates");
+
+  // 4C. Enqueue job on asset_0, then replace asset_0 via Canvas PATCH while job is running -> finalize & select must reject stale target
+  const jobRepRes = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs`,
+    "POST",
+    deskToken,
+    { target_key: "asset_0", kind: "image", count: 1, review_candidates: true },
+    { "idempotency-key": randomUUID() },
+  );
+  assert.equal(jobRepRes.status, 202);
+  const claimRep = await claimNextMessage(worker.token);
+  assert.ok(claimRep);
+
+  const loadedBeforeRep = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  const patchRepRes = await apiJson(
+    `/api/tools/projects/${projectId}`,
+    "PATCH",
+    sessionToken,
+    {
+      state: {
+        ...loadedBeforeRep.body.project.state,
+        assets: [
+          { id: "asset_0", uid: randomUUID(), nameVi: "Ngọn đuốc", kind: "prop", prompt: "Burning torch", candidates: [], selected: null },
+        ],
+      },
+    },
+  );
+  assert.equal(patchRepRes.status, 200, JSON.stringify(patchRepRes.body));
+
+  // Complete old job -> must NOT overwrite replacement asset, and selection must return 409 frame_candidate_stale
+  const imgOld = await seedTestImage(ownerId, worker.recipient, "stale-old-shield", claimRep.message.id, claimRep.message.claim_id);
+  await submitResult(claimRep.muse, {
+    message_id: claimRep.message.id,
+    claim_id: claimRep.message.claim_id,
+    status: "done",
+    output: { file_paths: [imgOld] },
+  });
+  let doneRepJob: Record<string, any> | null = null;
+  for (let i = 0; i < 60; i++) {
+    const polled = await apiJson(`/api/desk/v1/projects/${projectId}/jobs/${jobRepRes.body.job_id}`, "GET", deskToken);
+    if (polled.body.job?.status === "succeeded") {
+      doneRepJob = polled.body.job;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.ok(doneRepJob);
+
+  const afterStale = await apiJson(`/api/tools/projects/${projectId}`, "GET", sessionToken);
+  assert.equal(afterStale.body.project.state.assets[0].nameVi, "Ngọn đuốc");
+  assert.equal(afterStale.body.project.state.assets[0].selected ?? null, null);
+  assert.deepEqual(afterStale.body.project.state.assets[0].candidates, []);
+
+  const staleSel = await apiJson(
+    `/api/desk/v1/projects/${projectId}/jobs/${jobRepRes.body.job_id}/selection`,
+    "PUT",
+    deskToken,
+    { asset_id: doneRepJob.result_asset_ids[0] },
+  );
+  assert.equal(staleSel.status, 409);
+  assert.equal(staleSel.body.error, "frame_candidate_stale");
 });

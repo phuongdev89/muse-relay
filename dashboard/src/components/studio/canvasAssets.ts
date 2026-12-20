@@ -74,6 +74,7 @@ export function sanitizeAssetList(
       : [];
     const selected = sanitizeMediaRef(obj.selected);
     out.push({
+      ...(typeof obj.uid === "string" && obj.uid.trim() ? { uid: obj.uid.trim() } : {}),
       id:
         typeof obj.id === "string" && obj.id.trim()
           ? obj.id.trim()
@@ -130,6 +131,7 @@ export function remapAssetKeysAfterDelete(
 
 function toPersistedAsset(asset: CinemaFlowAssetState, deletedPaths: ReadonlySet<string>): CinemaFlowAssetState {
   return {
+    ...(asset.uid ? { uid: asset.uid } : {}),
     id: asset.id,
     nameVi: asset.nameVi,
     kind: asset.kind,
@@ -452,6 +454,7 @@ export function buildCanvasExportPayload(opts: {
         images: c.images,
       })),
       assets: assets.map((a) => ({
+        ...(a.uid ? { uid: a.uid } : {}),
         id: a.id,
         nameVi: a.nameVi,
         kind: a.kind,
@@ -696,6 +699,7 @@ export function parseCanvasImportV2(
     ...(assets.length > 0
       ? {
           assets: assets.map((a) => ({
+            ...(a.uid ? { uid: a.uid } : {}),
             id: a.id,
             nameVi: a.nameVi,
             kind: a.kind,
