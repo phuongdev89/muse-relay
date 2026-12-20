@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Quy tắc làm việc Relay v3
+
+- Viết lại AGENTS.md, quy định mỗi thành viên phải đọc và xác nhận bộ Agency global theo vai trò khi chủ dự án gọi team. Gộp các quy tắc bảo mật còn áp dụng vào cùng tệp.
+
 ## [Unreleased] - Gộp tài liệu Relay v3
 
 - Dùng một README tại thư mục gốc cho cài đặt, kết nối Muse4AI và API. Xóa tài liệu v2/rollback, các bản hướng dẫn trùng và tham chiếu tới chúng trong hướng dẫn helper và bài kiểm thử. Các đường dẫn ghi bằng mã trong các mục cũ là dấu vết lịch sử.
