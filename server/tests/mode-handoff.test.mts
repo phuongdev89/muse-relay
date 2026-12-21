@@ -9,6 +9,7 @@ import express from "express";
 const sessionRoot = path.resolve(import.meta.dirname, "../../.scratch/mode-handoff-test");
 await fs.mkdir(sessionRoot, { recursive: true });
 const testRoot = await fs.mkdtemp(path.join(sessionRoot, "run-"));
+process.env.RELAY_ENABLE_LEGACY_HELPER = "true";
 process.env.RELAY_DB_PATH = path.join(testRoot, "relay.db");
 process.env.RELAY_OWNER_ID = randomUUID();
 process.env.FREEZE_SUBMIT = "false";

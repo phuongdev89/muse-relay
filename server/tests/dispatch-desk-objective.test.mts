@@ -9,6 +9,7 @@ import express from "express";
 import sharp from "sharp";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-dispatch-desk-obj-"));
+process.env.RELAY_ENABLE_LEGACY_HELPER = "true";
 process.env.RELAY_DB_PATH = path.join(tmpDir, "test-relay.db");
 process.env.RELAY_SIGNING_SECRET = "dispatch-desk-objective-test-secret";
 process.env.FREEZE_SUBMIT = "false";

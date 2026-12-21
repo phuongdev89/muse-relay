@@ -7347,7 +7347,7 @@ export function CinemaFlowCanvas(props: {
                 <DeskProductionControls project={project} beforeResume={saveBeforeDeskResume} {...props.deskControls} />
               )}
 
-              {!isDesk && (manager?.enabled || (manager?.chat_project_id && manager?.conversation_id)) ? (
+              {(!isDesk || !project.desk_production?.conversation_id) && (manager?.enabled || (manager?.chat_project_id && manager?.conversation_id)) ? (
                 <div className="cf-field">
                   {manager?.enabled ? (
                     <button type="button" className="btn cf-full-btn" disabled={managerBusy || (!managerRunning && (!storyboard || saveStatus !== "saved"))}

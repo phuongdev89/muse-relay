@@ -8,6 +8,7 @@ import path from "node:path";
 import express from "express";
 
 const tempDir = mkdtempSync(path.join(tmpdir(), "muse-relay-ing-single-"));
+process.env.RELAY_ENABLE_LEGACY_HELPER = "true";
 process.env.RELAY_DB_PATH = path.join(tempDir, "test.db");
 process.env.RELAY_OWNER_ID = "";
 

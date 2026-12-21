@@ -6016,7 +6016,7 @@ export async function handleProjectGenerate(
   const project = getOwnedProjectOr404(req, res, auth.userId);
   if (!project) return;
   if (rejectManualDeskProduction(project, res, !legacyHelperEnabled)) return;
-  if (cinemaManagerInfo(project.id)?.status === "running") {
+  if (legacyHelperEnabled && cinemaManagerInfo(project.id)?.status === "running") {
     res.status(409).json({ error: "Stop LLM production before manual generation" }); return;
   }
 

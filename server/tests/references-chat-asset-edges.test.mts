@@ -9,6 +9,7 @@ import express from "express";
 import sharp from "sharp";
 
 const tempDir = mkdtempSync(path.join(tmpdir(), "muse-relay-refs-chat-edges-"));
+process.env.RELAY_ENABLE_LEGACY_HELPER = "true";
 process.env.RELAY_DB_PATH = path.join(tempDir, "test.db");
 process.env.RELAY_FILES_DIR = path.join(tempDir, "files");
 process.env.RELAY_OWNER_ID = "";

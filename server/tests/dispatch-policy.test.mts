@@ -8,6 +8,7 @@ import test from "node:test";
 import express from "express";
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-dispatch-policy-"));
+process.env.RELAY_ENABLE_LEGACY_HELPER = "true";
 process.env.RELAY_DB_PATH = path.join(tmpDir, "test-relay.db");
 process.env.RELAY_SIGNING_SECRET = "dispatch-policy-test-secret";
 

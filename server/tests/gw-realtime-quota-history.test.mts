@@ -10,6 +10,7 @@ import { renderToStaticMarkup } from "../../dashboard/node_modules/react-dom/ser
 
 // Use an isolated temp SQLite DB so data/relay.db is never touched.
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gw-r3-test-"));
+process.env.RELAY_ENABLE_LEGACY_HELPER = "true";
 process.env.RELAY_DB_PATH = path.join(tmpDir, "test-relay.db");
 process.env.RELAY_FILES_DIR = path.join(tmpDir, "files");
 process.env.RELAY_JWT_SECRET = "test-jwt-secret-r3";

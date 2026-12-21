@@ -539,9 +539,11 @@ export function StudioView(props: {
 
   if (canRenderActiveCanvas && activeProject) {
     const isDeskManaged = isDeskOrchestrated(activeProject);
-    const isAutoCanvas = isDeskManaged
-      ? deskStatus === "active" || deskStatus === "idle"
-      : Boolean(activeProject.manager?.enabled);
+    const isAutoCanvas = m4aAccounts
+      ? isDeskManaged && deskStatus === "active"
+      : isDeskManaged
+        ? deskStatus === "active" || deskStatus === "idle"
+        : Boolean(activeProject.manager?.enabled);
     const CanvasComponent = isAutoCanvas ? CinemaFlowLlmCanvas : CinemaFlowCanvas;
     return (
       <section className="studio-pane studio-canvas-mode" aria-label={tool.name}>
