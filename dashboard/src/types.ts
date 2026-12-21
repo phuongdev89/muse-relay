@@ -200,6 +200,8 @@ export type BatchState = "pending" | "processing" | "done" | "failed";
 export interface GroupBubble {
   transport?: "muse4ai";
   batchId: string;
+  originBatchId?: string;
+  recipient?: string;
   kind: "owner" | "muse" | "openai";
   name: string;
   time: string;

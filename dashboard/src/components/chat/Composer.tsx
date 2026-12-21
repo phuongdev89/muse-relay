@@ -823,6 +823,35 @@ export function Composer(props: {
           </div>
         )}
 
+        {props.mentionNames && props.mentionNames.length > 0 && !disabled && (
+          <div
+            className="composer-mention-strip"
+            tabIndex={0}
+            role="group"
+            aria-label={t("composer.mentionAria")}
+          >
+            <button
+              type="button"
+              className="mention-chip is-all"
+              onClick={() => insertMention("@all ")}
+              title={t("composer.mentionAllTitle")}
+            >
+              @all
+            </button>
+            {props.mentionNames.map((name) => (
+              <button
+                key={name}
+                type="button"
+                className="mention-chip"
+                onClick={() => insertMention(`@${name} `)}
+                title={t("composer.mentionTitle", { name })}
+              >
+                @{name}
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="composer-bar">
           {allowAttachments && !disabled && (
             <>
@@ -846,36 +875,6 @@ export function Composer(props: {
                 <span className="hide-xs">{t("composer.attach")}</span>
               </button>
             </>
-          )}
-
-          {/* Static mention roster chips — inline in the bottom control bar,
-           * immediately right of the Attach button; the row shrinks/wraps
-           * when the bar is tight so counter + Send keep their places. */}
-          {props.mentionNames && props.mentionNames.length > 0 && !disabled && (
-            <div
-              className="mention-chips composer-mention-inline"
-              aria-label={t("composer.mentionAria")}
-            >
-              <button
-                type="button"
-                className="mention-chip is-all"
-                onClick={() => insertMention("@all ")}
-                title={t("composer.mentionAllTitle")}
-              >
-                @all
-              </button>
-              {props.mentionNames.map((name) => (
-                <button
-                  key={name}
-                  type="button"
-                  className="mention-chip"
-                  onClick={() => insertMention(`@${name} `)}
-                  title={t("composer.mentionTitle", { name })}
-                >
-                  @{name}
-                </button>
-              ))}
-            </div>
           )}
 
           {mediaModes && activeThread && (

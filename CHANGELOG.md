@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Reply và khung soạn chat nhóm
+
+- Reply tự gửi đến Muse đã trả lời và gộp các Muse được mention trong nội dung. Máy chủ xác minh tin được trích thuộc đúng nhóm.
+- Hiển thị tag mention trên một hàng cuộn ngang, giữ nút đính kèm bên trái và đặt trạng thái typing sau tin gửi.
+
 ## [Unreleased] - Canvas và hàng đợi chat Muse4AI
 
 - Phát job ảnh, video và mục tiêu node từ Canvas qua tài khoản Muse4AI thuộc project. Kết quả ảnh/video được lưu vào Gateway và cập nhật node qua luồng kết quả hiện tại.

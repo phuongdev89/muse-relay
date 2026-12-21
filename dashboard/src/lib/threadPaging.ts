@@ -65,6 +65,15 @@ export function mergeMuseThreadItems(prev: ThreadItem[], incoming: ThreadItem[])
   );
 }
 
+type TimelineEntry = { id: string; sortMs: number; isTyping?: boolean };
+
+export function compareConversationTimeline(a: TimelineEntry, b: TimelineEntry): number {
+  // A group dispatch and its typing bubbles can share a timestamp.
+  return a.sortMs - b.sortMs ||
+    Number(Boolean(a.isTyping)) - Number(Boolean(b.isTyping)) ||
+    a.id.localeCompare(b.id);
+}
+
 export function mergeGroupBubbles(prev: GroupBubble[], incoming: GroupBubble[]): GroupBubble[] {
   return mergeOrderedByKey(
     prev,

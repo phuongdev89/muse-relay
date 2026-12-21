@@ -40,6 +40,7 @@ import {
   type UsageReport,
 } from "../../lib/api";
 import {
+  compareConversationTimeline,
   mergeGroupBubbles,
   mergeMuseThreadItems,
   mergeOpenAIMessages,
@@ -836,6 +837,10 @@ export function ConversationRoom(props: {
     usesSingleMuse,
   ]);
 
+  const replyMuseRecipient = (messageId: string | undefined) =>
+    groupBubbles.find(bubble => bubble.batchId === messageId && bubble.kind === "muse")?.recipient;
+  const replyingToMuse = replyMuseRecipient(replyTo?.message_id);
+
   // Build unified chronological items
   const transportItems = useMemo<UnifiedItem[]>(() => {
     const appendOptimistic = (list: UnifiedItem[]) => {
@@ -1124,7 +1129,7 @@ export function ConversationRoom(props: {
 
     // Pure OpenAI or Mixed mode: merge OpenAI messages + Muse stream chronologically
     const merged: UnifiedItem[] = [];
-    const matchedMuseOwnerIds = new Set<string>();
+    const matchedMuseOwnerTimes = new Map<string, number>();
     const hasGroupMuseProcessingBubble = groupBubbles.some(
       (b) => b.kind === "muse" && b.state === "processing",
     );
@@ -1148,13 +1153,13 @@ export function ConversationRoom(props: {
           if (usesSingleMuse) {
             const match = museItems.find(
               (it) =>
-                !matchedMuseOwnerIds.has(it.message.id) &&
+                !matchedMuseOwnerTimes.has(it.message.id) &&
                 stripReplyPrefix(stripResourceInputNote(it.message.params.prompt ?? "")).trim() ===
                   ownerDisplayText.trim() &&
                 Math.abs(new Date(it.message.created_at).getTime() - mMs) <= 20000,
             );
             if (match) {
-              matchedMuseOwnerIds.add(match.message.id);
+              matchedMuseOwnerTimes.set(match.message.id, mMs);
               const refPaths = match.message.params.reference_file_paths ?? [];
               if (refPaths.length > 0) {
                 ownerPaths = [...new Set([...ownerPaths, ...refPaths])];
@@ -1213,7 +1218,7 @@ export function ConversationRoom(props: {
             }
           } else if (usesGroupMuse) {
             const match = groupBubbles.find((b) => {
-              if (b.kind !== "owner" || matchedMuseOwnerIds.has(b.batchId)) return false;
+              if (b.kind !== "owner" || matchedMuseOwnerTimes.has(b.batchId)) return false;
               if (Math.abs(new Date(b.time).getTime() - mMs) > 20000) return false;
               const bt = b.text.trim();
               const ot = ownerDisplayText.trim();
@@ -1223,7 +1228,7 @@ export function ConversationRoom(props: {
               );
             });
             if (match) {
-              matchedMuseOwnerIds.add(match.batchId);
+              matchedMuseOwnerTimes.set(match.batchId, mMs);
               if (match.paths.length > 0) {
                 ownerPaths = [...new Set([...ownerPaths, ...match.paths])];
               }
@@ -1352,7 +1357,7 @@ export function ConversationRoom(props: {
             it.message.expires_at,
             it.message.claim_expires_at,
           );
-          if (!matchedMuseOwnerIds.has(it.message.id)) {
+          if (!matchedMuseOwnerTimes.has(it.message.id)) {
             const promptText = stripReplyPrefix(stripResourceInputNote(it.message.params.prompt ?? ""));
             const refPaths = it.message.params.reference_file_paths ?? [];
             merged.push({
@@ -1471,11 +1476,13 @@ export function ConversationRoom(props: {
         }
       } else if (usesGroupMuse) {
         for (const b of groupBubbles) {
-          if (b.kind === "owner" && matchedMuseOwnerIds.has(b.batchId)) continue;
+          if (b.kind === "owner" && matchedMuseOwnerTimes.has(b.batchId)) continue;
           const isOwner = b.kind === "owner";
           const failed = b.state === "failed";
           const isMuseTyping = !isOwner && b.state === "processing";
-          const sortMs = new Date(b.time).getTime();
+          const timestamp = new Date(b.time).getTime();
+          const matchingOwner = isMuseTyping && b.originBatchId ? matchedMuseOwnerTimes.get(b.originBatchId) : undefined;
+          const sortMs = Math.max(timestamp, matchingOwner ?? timestamp);
           const latestProg =
             b.progress && b.progress.length > 0 ? b.progress[b.progress.length - 1] : undefined;
           const groupMuseNotes =
@@ -1581,7 +1588,7 @@ export function ConversationRoom(props: {
       merged.push({...common, id: `image-owner-${job.id}`, side: "owner", who: ownerDisplayName, text: job.prompt, copyValue: job.prompt, paths: job.reference_file_paths ?? [], messageId: job.owner_message_id, isImageRequest: true});
       merged.push({...common, id: `image-result-${job.id}`, sortMs: timestamp + 1, side: "muse", who: job.agent_name, text: "", paths: job.output_file_paths ?? [], imageJob: job, messageId: job.result_message_id});
     }
-    return merged.sort((a,b) => a.sortMs - b.sortMs || a.id.localeCompare(b.id));
+    return merged.sort(compareConversationTimeline);
   }, [transportItems, imageJobs, lang, ownerDisplayName]);
 
   const { captureBeforePrepend, hasPendingRestore } = useReverseScrollRestore(
@@ -2338,10 +2345,11 @@ export function ConversationRoom(props: {
     const spans = parseMentionSpans(rawPrompt, mentionRoster);
     const activeMuses = nativeRoom ? museParticipants : museParticipants.filter((p) => museByRef.has(p.ref));
     const hasAll = spans.some((s) => s.all);
+    const replyRecipient = replyMuseRecipient(activeReplyTo?.message_id)?.toLowerCase();
     const taggedMuses = hasAll
       ? activeMuses
       : activeMuses.filter((p) =>
-          spans.some((s) => !s.all && (
+          p.ref.toLowerCase() === replyRecipient || spans.some((s) => !s.all && (
             s.name.toLowerCase() === p.name.toLowerCase() ||
             museMentionParticipants.some(target => target.ref === p.ref && target.name.toLowerCase() === s.name.toLowerCase())
           )),
@@ -3260,7 +3268,7 @@ export function ConversationRoom(props: {
                 !it.imageJob && !it.isTyping && !it.id.startsWith("opt-") && !it.retryTempId
                   ? () =>
                       startReply(
-                        it.who ?? ownerDisplayName,
+                        it.who && it.side === "muse" ? museDisplayName(it.who) : it.who ?? ownerDisplayName,
                         it.text || it.errorText || "",
                         it.messageId,
                         it.paths.length,
@@ -3411,11 +3419,9 @@ export function ConversationRoom(props: {
         files={attachedFiles}
         onFilesChange={setAttachedFiles}
         mentionNames={composerMentionNames}
-        // muse_group only: a zero-mention send fans out to NOBODY server-side
-        // (v8 mention rules) — block it in the composer with an inline error
-        // and keep the text. Mixed rooms without a @tag still dispatch to the
-        // OpenAI side (owner bubble appears), so they keep sending.
-        requireMention={!(nativeRoom && (museParticipants.length === 1 || conversation.production_project_id || conversation.desk_production_group)) && shouldRequireMention({
+        // A reply already supplies its Muse target. Some native rooms also
+        // route unaddressed messages without requiring a tag.
+        requireMention={!replyingToMuse && !(nativeRoom && (museParticipants.length === 1 || conversation.production_project_id || conversation.desk_production_group)) && shouldRequireMention({
           mode: conversation.mode,
           deskGroup,
           openaiParticipantCount: openaiParticipants.length,

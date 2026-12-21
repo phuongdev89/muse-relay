@@ -1433,6 +1433,8 @@ export async function fetchGroupThread(
       progress && progress.length > 0 ? progress[progress.length - 1]?.muse_id ?? null : null;
     bubbles.push({
       batchId: p.message_id,
+      originBatchId: p.batch_id,
+      recipient: isDesk ? undefined : String(msg.recipient),
       transport: msg.params.transport === "muse4ai" ? "muse4ai" : undefined,
       kind: isDesk ? "openai" : "muse",
       name: isDesk ? p.from_name : nameByRecipient.get(String(msg.recipient).toLowerCase()) ?? "Muse",
@@ -1453,6 +1455,7 @@ export async function fetchGroupThread(
   for (const n of notifications) {
     bubbles.push({
       batchId: `notify-${n.id}`,
+      recipient: n.recipient,
       kind: "muse",
       name: nameByRecipient.get(String(n.recipient).toLowerCase()) ?? "Muse",
       time: n.created_at,

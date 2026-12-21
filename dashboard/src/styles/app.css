@@ -2693,6 +2693,8 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 }
 .composer-bar .grow { flex: 1; }
 .composer-attach-btn {
+  flex-shrink: 0;
+  margin-inline-end: auto;
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
@@ -2883,27 +2885,6 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 .composer-block.is-compact .composer-attach-btn .hide-xs,
 .composer-block.is-compact .composer-bar .char-counter:not(.warn):not(.over) {
   display: none;
-}
-.composer-block.is-compact .composer-mention-inline {
-  display: flex;
-  align-items: center;
-  gap: 0.3rem;
-  flex: 1 1 0%;
-  min-width: 0;
-  max-width: 100%;
-  overflow-x: auto;
-  flex-wrap: nowrap;
-  overscroll-behavior-x: contain;
-  scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
-  padding: 0.1rem 0.15rem;
-}
-.composer-block.is-compact .composer-mention-inline::-webkit-scrollbar {
-  display: none;
-}
-.composer-block.is-compact .composer-mention-inline .mention-chip {
-  flex: none;
-  white-space: nowrap;
 }
 
 .insp-card {
@@ -3212,22 +3193,21 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
 .caps-item input { width: auto; }
 .caps-item-icon { display: inline-flex; color: var(--color-ink-2); }
 
-/* group composer mention chips (@all + member names) */
-.mention-chips {
+/* A dedicated scrollable row keeps the roster from crowding the controls. */
+.composer-mention-strip {
   display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 0.35rem;
-  flex-wrap: wrap;
-  padding: 0.1rem 0.65rem 0.35rem;
-}
-/* Inline variant: roster chips live in the composer's bottom control bar,
- * immediately right of the Attach button. The cluster shrinks (min-width: 0)
- * and wraps internally when the bar is tight, so counter + Send keep their
- * places and the bar never breaks. */
-.mention-chips.composer-mention-inline {
-  flex: 0 1 auto;
   min-width: 0;
-  max-width: 100%;
-  padding: 0.1rem 0.3rem;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  padding: 0.25rem 0.75rem;
+  scrollbar-width: thin;
+}
+.composer-mention-strip .mention-chip {
+  flex: none;
+  white-space: nowrap;
 }
 .mention-chip {
   border: 1px solid var(--color-paper-4, var(--color-paper-3));
@@ -3666,16 +3646,10 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   .composer-block { margin-top: var(--space-xs); }
   .composer-opts { grid-template-columns: 1fr; }
 
-  /* composer: ONE control row — attach · mention-chips · thread-pill · mode-tabs ·
-   * options (left), counter · send pinned right; flex-wrap degrades gracefully on
-   * very narrow screens (mention chips wrap internally next to attach, counter+send
-   * wrap to a right-aligned second line, primary action stays last). */
   .composer-bar { justify-content: flex-start; row-gap: var(--space-2xs); }
   .composer-bar .grow { display: none; }
   .composer-attach-btn { order: 1; min-height: 2.75rem; }
-  .composer-bar .mention-chips.composer-mention-inline { order: 2; flex: 1 1 auto; padding: 0.1rem 0.2rem; }
-  /* 44px-class touch targets for the inline mention chips as well */
-  .composer-bar .mention-chip { min-height: 2.75rem; padding: 0.3rem 0.7rem; }
+  .composer-mention-strip .mention-chip { min-height: 2.75rem; padding: 0.3rem 0.7rem; }
   .composer-thread-pill { order: 3; max-width: 8rem; }
   .composer-bar .mode-tabs { order: 4; }
   .mode-tab { padding: 0.4rem 0.6rem; min-height: 2.5rem; }
@@ -3744,7 +3718,7 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   .res-chrome-actions .btn,
   .res-chrome-actions .btn-ghost { padding: 0.6rem; min-width: 2.75rem; min-height: 2.75rem; }
 
-  /* Mobile group chat composer: attach + scrollable mentions + send on one row */
+  /* Keep mobile composer controls on one row. */
   .composer-bar {
     flex-wrap: nowrap;
     gap: 0.35rem;
@@ -3754,20 +3728,6 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   .composer-bar .btn-send {
     flex-shrink: 0;
   }
-  .composer-mention-inline {
-    display: flex;
-    align-items: center;
-    gap: 0.3rem;
-    flex: 1 1 0%;
-    min-width: 0;
-    overflow-x: auto;
-    flex-wrap: nowrap;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-  }
-  .composer-mention-inline::-webkit-scrollbar { display: none; }
-  .composer-mention-inline .mention-chip { flex-shrink: 0; }
-
   /* Keep room tools on one row and give the roster its own scrolling strip. */
   .pane-head.conv-pane-head {
     display: grid;
@@ -3854,15 +3814,6 @@ button, a, [role="button"], input, select, label, textarea { -webkit-tap-highlig
   .conv-pane-head .pane-actions { grid-area: 1 / 2; flex-wrap: nowrap; }
   .conv-pane-head .members-chips-inline { grid-area: 2 / 1 / 3 / -1; width: 100%; min-width: 0; }
   .composer-bar { flex-wrap: nowrap; }
-  .composer-bar .composer-mention-inline {
-    flex: 1 1 0%;
-    min-width: 0;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
-  }
-  .composer-mention-inline .mention-chip { flex: none; white-space: nowrap; }
   .composer-bar .composer-attach-btn, .composer-bar .btn-send { flex: none; }
   input, textarea, select, .composer-shell textarea { font-size: 16px; }
 }

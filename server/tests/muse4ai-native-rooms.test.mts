@@ -160,6 +160,30 @@ test("native M4A room membership, owner-only dispatch, attachment upload, and le
     await processMuse4aiRoomDelivery();
     assert.equal(sent[1]?.prompt, "New message");
 
+    const { message_ids: [replyId] } = await submitted.json() as { message_ids: string[] };
+    const replyTo = { message_id: replyId, sender: "Display name only", excerpt: "Earlier response" };
+
+    const replyOnly = await request(endpoint, "POST", { prompt: "Tell me more", reply_to: replyTo });
+    assert.equal(replyOnly.status, 201);
+    assert.equal((await replyOnly.json()).message_ids.length, 1);
+    await processMuse4aiRoomDelivery();
+    assert.equal(sent[2]?.account, "Agent A");
+    assert.match(sent[2]?.prompt ?? "", /Earlier response/);
+
+    const replyAndTag = await request(endpoint, "POST", { prompt: "@Agent A @Agent B compare notes", reply_to: replyTo });
+    assert.equal(replyAndTag.status, 201);
+    assert.equal((await replyAndTag.json()).message_ids.length, 2);
+    await processMuse4aiRoomDelivery();
+    await processMuse4aiRoomDelivery();
+    assert.deepEqual(sent.slice(3, 5).map(({ account }) => account).sort(), ["Agent A", "Agent B"]);
+
+    const foreignReply = await request(`/api/m4a/groups/${converted.group_id}/messages`, "POST", {
+      prompt: "This reply targets a different room", reply_to: replyTo,
+    });
+    assert.equal(foreignReply.status, 201);
+    await processMuse4aiRoomDelivery();
+    assert.equal(sent.length, 5);
+
     const eventsPath = `/api/m4a/groups/${data.group_id}/events`;
     assert.equal((await fetch(base + eventsPath)).status, 401);
     assert.equal((await request(`/api/m4a/groups/${legacyConvId}/events`)).status, 404);

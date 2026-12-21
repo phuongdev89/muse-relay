@@ -107,6 +107,31 @@ export function truncateUtterance(text: string, max = 3800): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
+/** Resolves a reply to an actual Muse response in the owner's group. */
+export function resolveGroupReplyMuse(
+  ownerId: string, groupId: string, messageId: unknown,
+): string | undefined {
+  if (typeof messageId !== "string" || messageId.length > 128 || !messageId) return;
+  const notification = messageId.startsWith("notify-");
+  const row = notification
+    ? db.prepare(`
+        SELECT n.recipient FROM relay_muse_notifications n
+        WHERE n.id = ? AND n.owner_id = ? AND (
+          n.thread_id = ? OR EXISTS (
+            SELECT 1 FROM relay_conversations c WHERE c.id = n.thread_id AND c.owner_id = n.owner_id AND c.group_id = ?
+          )
+        )
+      `).get(messageId.slice(7), ownerId, groupId, groupId)
+    : db.prepare(`
+        SELECT m.recipient FROM relay_room_timeline_posts p
+        JOIN relay_room_timeline_messages m ON m.id = p.message_id AND m.owner_id = p.owner_id
+        JOIN relay_room_timeline_results r ON r.message_id = p.message_id
+        WHERE p.message_id = ? AND p.owner_id = ? AND p.group_id = ?
+          AND p.from_kind IN ('owner', 'muse') AND m.action = 'chat'
+      `).get(messageId, ownerId, groupId);
+  return (row as { recipient: string } | undefined)?.recipient.toLowerCase();
+}
+
 /**
  * Parses `@Name` (and owner-only `@all`) mentions from an utterance.
  * Non-owner speakers are restricted to at most ONE named target (no `@all`,

@@ -9,8 +9,9 @@ import { getEffectiveMuse4aiModes } from "./accountModes.js";
 import { studioAccountIds } from "./production.js";
 import { isSubmitFrozen } from "../env.js";
 import { getGatewayFileForOwner } from "../files.js";
-import { parseMentionTargets } from "../relay/groups.js";
+import { parseMentionTargets, resolveGroupReplyMuse } from "../relay/groups.js";
 import { listMuse4aiAccounts, Muse4aiApiError, type Muse4aiAccount } from "./client.js";
+import { prependReplyQuote } from "../relay/validation.js";
 import { submitMuse4aiRoomPost } from "./rooms.js";
 import { getMuse4aiConnection } from "./settingsStore.js";
 
@@ -227,9 +228,12 @@ export function mountNativeM4aRoomMessages(app: Express, jsonParser: RequestHand
       const mentions = [...prompt.matchAll(routing)].map((match) => match[2]).join(" ");
       const named = parseMentionTargets(mentions, roster, null).map(({ recipient }) => recipient);
       const privatePrompt = prompt.replace(routing, "$1").trim();
-      const defaultToRoom = mentions.length === 0 && (members.length === 1 || bound.studio_id !== null);
+      const replyId = typeof replyTo?.message_id === "string" && replyTo.message_id.length <= 128
+        ? replyTo.message_id : undefined;
+      const replyRecipient = resolveGroupReplyMuse(auth.userId, groupId, replyId);
+      const defaultToRoom = !replyId && mentions.length === 0 && (members.length === 1 || bound.studio_id !== null);
       const matches = recordOnly ? [] : members.filter(({ id }) =>
-        defaultToRoom || named.includes(id.toLowerCase()),
+        defaultToRoom || id.toLowerCase() === replyRecipient || named.includes(id.toLowerCase()),
       );
       const nativeAccounts = new Map<string, string>();
       if (matches.length > 0) {
@@ -256,16 +260,17 @@ export function mountNativeM4aRoomMessages(app: Express, jsonParser: RequestHand
         }
       }
       const params: Record<string, unknown> = { thread_id: groupId, reference_file_paths: paths };
-      if (replyTo && typeof replyTo === "object" && typeof replyTo.sender === "string" && typeof replyTo.excerpt === "string") {
-        params.reply_to = { sender: replyTo.sender.slice(0, 100), excerpt: replyTo.excerpt.slice(0, 500) };
-      }
+      const quote = replyTo && typeof replyTo.sender === "string" && typeof replyTo.excerpt === "string"
+        ? { sender: replyTo.sender.slice(0, 100), excerpt: replyTo.excerpt.slice(0, 500), ...(replyId ? { message_id: replyId } : {}) }
+        : undefined;
+      if (quote) params.reply_to = quote;
       const result = submitMuse4aiRoomPost({
         groupId, ownerId: auth.userId, ownerName: auth.displayName, text: prompt,
         params,
         targets: matches.map(({ id, alias }) => ({ kind: "muse", recipient: id, name: alias })),
         referencesByRecipient: Object.fromEntries(matches.map(({ id }) => [id, paths])),
         dispatchKey: requestId,
-        native: { connectionId: connection.id, accounts: nativeAccounts, prompt: privatePrompt },
+        native: { connectionId: connection.id, accounts: nativeAccounts, prompt: prependReplyQuote(privatePrompt, quote) },
       });
       res.status(result.status).json(result.body);
     } catch (error) {

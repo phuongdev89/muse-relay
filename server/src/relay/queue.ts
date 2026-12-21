@@ -39,6 +39,7 @@ import {
   fanoutGroupMessage,
   loadGroupRoster,
   parseMentionTargets,
+  resolveGroupReplyMuse,
   truncateUtterance,
   validateStructuredGroupPayload,
   type GroupFanoutTarget,
@@ -2146,8 +2147,14 @@ export function submitRelayMessageSync(
       }
 
       const targets = recordGroupOnly ? [] : parseMentionTargets(rawUtterance, members, null);
-
       const replyTo = validated.params["reply_to"] as ReplyToMeta | undefined;
+      if (!recordGroupOnly && replyTo?.message_id) {
+        const recipient = resolveGroupReplyMuse(ownerId, groupId, replyTo.message_id);
+        const member = recipient && members.find(match => match.kind !== "openai" && match.muse_recipient.toLowerCase() === recipient);
+        if (member && !targets.some(target => target.kind === "muse" && target.recipient === recipient)) {
+          targets.push({ kind: "muse", recipient: member.muse_recipient.toLowerCase(), name: member.name });
+        }
+      }
       const formattedUtterance = prependReplyQuote(rawUtterance, replyTo);
 
       if (useMuse4aiRoom) {
