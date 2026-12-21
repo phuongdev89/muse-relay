@@ -1,16 +1,16 @@
 # Muse Relay v3
 
-Muse Relay kết nối Dashboard với Muse4AI (M4A). Sau khi thiết lập kết nối, bạn có thể xem tài khoản M4A, mở kênh chat trực tiếp theo tài khoản và dùng API tương thích OpenAI cho chat văn bản.
+Muse Relay cho phép chọn Muse4AI (M4A) hoặc Muse2API (M2A) khi đăng nhập Dashboard. Muse4AI cung cấp danh sách tài khoản, kênh trực tiếp và API tương thích OpenAI. Muse2API cung cấp màn chat văn bản dành cho chủ workspace.
 
 ## Chạy Relay
 
-Cần Node.js 22, npm và một phiên bản Muse4AI đã bật REST API.
+Cần Node.js 22, npm và dịch vụ API tương ứng với chế độ sử dụng.
 
 ```bash
 cp .env.example .env
 ```
 
-Đặt `OWNER_EMAIL` và `OWNER_PASSWORD` để khởi tạo quản trị viên khi DB còn trống. Tạo và lưu `RELAY_SIGNING_SECRET` riêng cho môi trường này. Relay dùng giá trị đó để bảo vệ phiên và dẫn xuất khóa mã hóa API key M4A đã lưu. Khi chạy sau reverse proxy, đặt `PUBLIC_BASE_URL` thành origin công khai của Relay.
+Đặt `OWNER_EMAIL` và `OWNER_PASSWORD` để khởi tạo quản trị viên khi DB còn trống. Tạo và lưu `RELAY_SIGNING_SECRET` riêng cho môi trường này. Relay dùng giá trị đó để bảo vệ phiên. Khi chạy sau reverse proxy, đặt `PUBLIC_BASE_URL` thành origin công khai của Relay.
 
 ```bash
 npm run install:all
@@ -20,20 +20,24 @@ npm start
 
 Mở Dashboard trên cổng `PORT` trong `.env`, mặc định là `3000`. Khi phát triển, dùng `npm run dev` để chạy server và Vite.
 
-## Kết nối và sử dụng Muse4AI
+## Chọn API khi đăng nhập
 
-1. Đăng nhập bằng tài khoản quản trị viên và mở **Cài đặt → Muse4AI**.
-2. Nhập origin API mà tiến trình Relay truy cập được, ví dụ `http://127.0.0.1:47821` khi hai tiến trình chạy trên cùng một máy. Nhập API key M4A có quyền **Staff** để Relay đọc danh sách tài khoản và ID của chúng.
-3. Chọn **Kiểm tra kết nối**, rồi **Lưu kết nối**.
-4. Mở **Agents** hoặc chọn một tài khoản trong **Kênh trực tiếp**. Kênh dùng lại ID hội thoại đã lưu cho các lượt tiếp theo và gửi dưới dạng chat.
+Điền các biến tương ứng trong `.env` trên máy chủ Relay, rồi khởi động lại Relay để nạp cấu hình.
 
-Nếu danh sách trống, kiểm tra M4A có tài khoản và key đọc được danh sách tài khoản. Nếu đổi API key hoặc endpoint, các kênh đã tạo vẫn gắn với kết nối ban đầu. Khôi phục kết nối ban đầu để tiếp tục chúng.
+| Chế độ | Địa chỉ API | Khóa API |
+|---|---|---|
+| Muse4AI | `MUSE4AI_BASE_URL`, ví dụ `http://127.0.0.1:47821` khi cả hai tiến trình chạy trên cùng máy | `MUSE4AI_API_KEY` có quyền Staff để quản lý tài khoản |
+| Muse2API | `MUSE2API_BASE_URL`, ví dụ `http://127.0.0.1:18610/v1`, địa chỉ gốc hoặc URL đầy đủ của chat completions | `MUSE2API_API_KEY` |
+
+Có thể đặt `MUSE2API_ACCOUNT_ID` để ghim tài khoản chat Muse2API. Cấu hình môi trường thuộc workspace được chỉ định bởi `RELAY_OWNER_ID`, hoặc workspace chủ duy nhất trong DB. Relay đọc cấu hình Muse4AI cũ theo workspace trong thời gian chuyển tiếp khi cả hai biến M4A còn trống. Khi chuyển sang `.env`, dùng cùng địa chỉ và key để tiếp tục các kênh Muse4AI hiện có.
+
+Chọn **Muse4AI** để vào Dashboard với Agents và Kênh trực tiếp. Chọn **Muse2API** bằng tài khoản chủ workspace để mở chat văn bản. Muse2API nối lượt khi gateway trả URL hội thoại trong trường `thread` của luồng SSE. Đăng xuất rồi đăng nhập lại để đổi chế độ.
 
 OpenAI Agent, agent tạo ảnh, KOC và quản lý người dùng có luồng riêng trong Dashboard. Tool Studio hỗ trợ mở và chỉnh sửa dự án, đồng thời có thể chọn tài khoản M4A cho project. Phát job production qua M4A vẫn bị giới hạn bởi [chính sách phân bổ](docs/production-dispatch-policy.vi.md).
 
 ## API Keys
 
-Tạo key trong màn **API Keys** của Relay và dùng nó trong header `Authorization: Bearer …` khi gọi Relay. API key M4A được lưu và sử dụng phía server.
+Tạo key trong màn **API Keys** của Relay và dùng nó trong header `Authorization: Bearer …` khi gọi Relay. Khóa API của nhà cung cấp được đọc từ môi trường máy chủ Relay.
 
 | Endpoint | Công dụng |
 |---|---|

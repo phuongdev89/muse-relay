@@ -58,8 +58,8 @@ test("native M4A room membership, owner-only dispatch, attachment upload, and le
     RELAY_OWNER_ID: ownerId,
     RELAY_ENABLE_LEGACY_HELPER: "false",
     MUSE4AI_ROOMS_ENABLED: "1",
-    MUSE4AI_BASE_URL: "",
-    MUSE4AI_API_KEY: "",
+    MUSE4AI_BASE_URL: `http://127.0.0.1:${upstreamAddress.port}`,
+    MUSE4AI_API_KEY: key,
     FREEZE_SUBMIT: "false",
     OWNER_EMAIL: "native-test@example.test",
     OWNER_PASSWORD: "test-password",
@@ -70,12 +70,10 @@ test("native M4A room membership, owner-only dispatch, attachment upload, and le
   const { bootstrapOwnerUser, mountAuth } = await import("../src/auth.js");
   const { mountOwnerApi } = await import("../src/ownerApi.js");
   const { mountNativeM4aRoomMessages } = await import("../src/muse4ai/nativeRooms.js");
-  const { muse4aiConnection, saveMuse4aiSettings } = await import("../src/muse4ai/settingsStore.js");
   const { processMuse4aiRoomDelivery } = await import("../src/muse4ai/rooms.js");
   const { saveGatewayFile } = await import("../src/files.js");
 
   await bootstrapOwnerUser();
-  saveMuse4aiSettings(ownerId, muse4aiConnection(`http://127.0.0.1:${upstreamAddress.port}`, key));
   db.prepare("INSERT INTO relay_projects (id, owner_id, name, description) VALUES (?, ?, 'Chat', '')").run(projectId, ownerId);
   db.prepare("INSERT INTO relay_m4a_project_rosters (project_id, account_ids_json) VALUES (?, ?)").run(
     projectId, JSON.stringify(["acct-A", "acct-B"]),

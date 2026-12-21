@@ -14,6 +14,10 @@ import express, {
 } from "express";
 import { db } from "./db.js";
 import { env } from "./env.js";
+import { muse2apiConfig } from "./muse2apiConfig.js";
+
+export type MuseApiMode = "muse4ai" | "muse2api";
+const MUSE2API_SESSION_PREFIX = "m2a.";
 
 export interface OwnerAuthContext {
   /** Workspace owner used by existing dashboard data handlers. */
@@ -25,6 +29,8 @@ export interface OwnerAuthContext {
   displayName: string;
   /** Session token alias kept temporarily until Phase 3 removes legacy callers. */
   jwt: string;
+  apiMode: MuseApiMode;
+  sessionId: string;
 }
 
 export type DashboardRole = "admin" | "user";
@@ -329,6 +335,17 @@ export async function bootstrapOwnerUser(): Promise<void> {
   console.log(`[auth] bootstrapped owner user ${email} (${userId})`);
 }
 
+/** Environment credentials belong to the configured workspace or the sole root workspace. */
+export function isMuseApiWorkspace(ownerId: string): boolean {
+  if (env.relayOwnerId) return env.relayOwnerId.toLowerCase() === ownerId.toLowerCase();
+  const roots = db.prepare(`
+    SELECT id FROM owner_users
+    WHERE role = 'admin' AND (workspace_owner_id IS NULL OR workspace_owner_id = id)
+    LIMIT 2
+  `).all() as { id: string }[];
+  return roots.length === 1 && roots[0]?.id === ownerId;
+}
+
 /** Returns true when at least one local owner account exists in `owner_users`. */
 export function isAuthConfigured(): boolean {
   const row = db.prepare("SELECT 1 AS ok FROM owner_users LIMIT 1").get() as
@@ -398,6 +415,8 @@ export function requireOwnerAuth(
     email: row.email,
     displayName: row.display_name,
     jwt: extracted.token,
+    apiMode: extracted.token.startsWith(MUSE2API_SESSION_PREFIX) ? "muse2api" : "muse4ai",
+    sessionId: row.session_id,
   };
   next();
 }
@@ -443,6 +462,7 @@ export function mountAuth(app: Express): void {
       const body = (req.body ?? {}) as {
         email?: unknown;
         password?: unknown;
+        apiMode?: unknown;
       };
       const email =
         typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
@@ -485,10 +505,28 @@ export function mountAuth(app: Express): void {
 
       clearLoginFailures(clientIp);
 
+      const apiMode = body.apiMode ?? "muse4ai";
+      if (apiMode !== "muse4ai" && apiMode !== "muse2api") {
+        res.status(400).json({ error: "invalid_muse_api_mode" });
+        return;
+      }
+      if (apiMode === "muse2api") {
+        if (currentUser.role !== "admin" || (currentUser.workspace_owner_id ?? currentUser.id) !== currentUser.id ||
+            !isMuseApiWorkspace(currentUser.id)) {
+          res.status(403).json({ error: "muse2api_owner_required" });
+          return;
+        }
+        if (!muse2apiConfig) {
+          res.status(503).json({ error: "muse2api_unconfigured" });
+          return;
+        }
+      }
+
+
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       const expiresIso = new Date(nowMs + SESSION_TTL_MS).toISOString();
-      const rawToken = randomBytes(32).toString("base64url");
+      const rawToken = (apiMode === "muse2api" ? MUSE2API_SESSION_PREFIX : "") + randomBytes(32).toString("base64url");
       const tokenHash = sha256Hex(rawToken);
       const sessionId = randomUUID();
 
@@ -508,6 +546,7 @@ export function mountAuth(app: Express): void {
           displayName: currentUser.display_name,
           role: currentUser.role,
           workspaceOwnerId: currentUser.workspace_owner_id ?? currentUser.id,
+          apiMode,
         },
       });
     },
@@ -541,6 +580,7 @@ export function mountAuth(app: Express): void {
         displayName: auth.displayName,
         role: auth.role,
         workspaceOwnerId: auth.userId,
+        apiMode: auth.apiMode,
       },
     });
   });

@@ -4,7 +4,6 @@ import { mergeAttachmentFiles } from "../../lib/resources";
 import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
 import {
-  configureMuse4ai,
   createMuse4aiAccount,
   createMuse4aiProxy,
   deleteMuse4aiAccount,
@@ -22,7 +21,6 @@ import {
   type Muse4aiFile,
   type Muse4aiModes,
   type Muse4aiProxy,
-  type Muse4aiSettings,
   type Muse4aiTurn,
 } from "../../lib/muse4ai";
 import { ArrowDownIcon, BotIcon, DownloadIcon, EditIcon, MessageIcon, PaperclipIcon, RefreshIcon } from "../common/Icons";
@@ -33,78 +31,6 @@ import { MarqueeText } from "../common/MarqueeText";
 import type { ActionMode, MessageParams, RelayMessageAction } from "../../types";
 import { ErrorMsg, Modal, toast } from "../common/ui";
 import "./Muse4aiViews.css";
-
-export function Muse4aiSettingsView({ settings, onSaved, onOpenAccounts }: {
-  settings: Muse4aiSettings | null;
-  onSaved: (settings: Muse4aiSettings) => void;
-  onOpenAccounts?: () => void;
-}) {
-  const { lang } = useLang();
-  const vi = lang === "vi";
-  const [endpoint, setEndpoint] = useState(settings?.endpoint ?? "");
-  const [apiKey, setApiKey] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [feedback, setFeedback] = useState("");
-
-  async function save(testOnly: boolean) {
-    if (busy) return;
-    setBusy(true);
-    setError("");
-    setFeedback("");
-    const result = await configureMuse4ai(endpoint.trim(), apiKey.trim(), testOnly);
-    setBusy(false);
-    if (result.error || !result.settings) {
-      setError(result.error ?? (vi ? "Phản hồi không hợp lệ" : "Invalid response"));
-      return;
-    }
-    setFeedback(testOnly
-      ? (vi ? "Kết nối Muse4AI thành công." : "Connected to Muse4AI.")
-      : (vi ? "Đã lưu cấu hình Muse4AI." : "Muse4AI settings saved."));
-    if (!testOnly) {
-      setApiKey("");
-      onSaved(result.settings);
-    }
-  }
-
-  const ready = Boolean(endpoint.trim()) && (Boolean(apiKey.trim()) || settings?.endpoint === endpoint.trim());
-
-  return (
-    <section className="m4a-pane m4a-settings-page" aria-labelledby="m4a-settings-heading">
-      <header className="m4a-settings-header">
-        <h2 id="m4a-settings-heading">{vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}</h2>
-        <p>{vi ? "Nhập địa chỉ API và khóa quyền Staff để tải danh sách agent và mở kênh trực tiếp."
-          : "Enter the API endpoint and a Staff key to load agents and open direct channels."}</p>
-        {settings?.configured && onOpenAccounts && (
-          <button type="button" className="btn-ghost" onClick={onOpenAccounts}>
-            {vi ? "Xem tài khoản Muse4AI" : "View Muse4AI accounts"}
-          </button>
-        )}
-      </header>
-      <form className="m4a-settings" onSubmit={(event) => { event.preventDefault(); void save(false); }}>
-        <label htmlFor="m4a-endpoint">{vi ? "Địa chỉ API" : "API endpoint"}</label>
-        <input type="url" id="m4a-endpoint" required value={endpoint} onChange={(event) => setEndpoint(event.target.value)}
-          placeholder="http://127.0.0.1:47821" autoComplete="off" spellCheck={false} disabled={busy} />
-        <label htmlFor="m4a-api-key">API key</label>
-        <input type="password" id="m4a-api-key" required={!settings?.configured || settings.endpoint !== endpoint.trim()}
-          aria-describedby="m4a-key-hint" value={apiKey} onChange={(event) => setApiKey(event.target.value)} autoComplete="new-password"
-          placeholder={settings?.configured ? (vi ? "Để trống để giữ khóa đã lưu" : "Leave blank to keep the saved key") : undefined}
-          disabled={busy} />
-        <small id="m4a-key-hint">{vi ? "Khóa được lưu trên server Relay." : "The key is stored on the Relay server."}</small>
-        <ErrorMsg text={error} />
-        {feedback && <p className="m4a-settings-feedback" role="status">{feedback}</p>}
-        <div className="m4a-actions">
-          <button type="button" className="btn-ghost" disabled={busy || !ready} onClick={() => void save(true)}>
-            {vi ? "Kiểm tra kết nối" : "Test connection"}
-          </button>
-          <button type="submit" className="btn" disabled={busy || !ready}>
-            {busy ? (vi ? "Đang kết nối…" : "Connecting…") : (vi ? "Lưu kết nối" : "Save connection")}
-          </button>
-        </div>
-      </form>
-    </section>
-  );
-}
 
 const ACCOUNT_LABELS: Record<string, [string, string]> = {
   ready: ["Sẵn sàng", "Ready"],
