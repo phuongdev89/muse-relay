@@ -18,8 +18,6 @@ Object.assign(process.env, {
   OWNER_EMAIL: "project-agents@example.test",
   OWNER_PASSWORD: "isolated-password",
   OWNER_PASSWORD_HASH: "",
-  MUSE4AI_BASE_URL: "",
-  MUSE4AI_API_KEY: "",
 });
 
 let records = [{ id: "CaseSensitive", alias: "First" }, { id: "other-account", alias: "Second" }];
@@ -34,20 +32,20 @@ const upstream = http.createServer((req, res) => {
     : { accounts: records }));
 });
 
+const origin = (server: http.Server) => `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+process.env.MUSE4AI_BASE_URL = origin(upstream);
+process.env.MUSE4AI_API_KEY = "isolated-staff";
+
 const { db, closeDb } = await import("../src/db.js");
 const { bootstrapOwnerUser, mountAuth } = await import("../src/auth.js");
 const { mountOwnerApi } = await import("../src/ownerApi.js");
-const { muse4aiConnection, saveMuse4aiSettings } = await import("../src/muse4ai/settingsStore.js");
 await bootstrapOwnerUser();
 const app = express();
 mountAuth(app);
 mountOwnerApi(app);
 const local = http.createServer(app);
-for (const server of [upstream, local]) {
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-}
-const origin = (server: http.Server) => `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-saveMuse4aiSettings(owner, muse4aiConnection(origin(upstream), "isolated-staff"));
+await new Promise<void>((resolve) => local.listen(0, "127.0.0.1", resolve));
 test.after(async () => {
   for (const server of [local, upstream]) {
     server.closeAllConnections();

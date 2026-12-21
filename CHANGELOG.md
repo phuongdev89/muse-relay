@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Chọn Muse4AI hoặc Muse2API khi đăng nhập
+
+- Thêm lựa chọn API theo phiên đăng nhập và màn chat văn bản Muse2API dành cho chủ workspace.
+- Đọc địa chỉ và khóa Muse4AI, Muse2API từ môi trường máy chủ. Bỏ nhập và lưu endpoint, API key Muse4AI từ Dashboard.
+
 ## [Unreleased] - Quản lý tài khoản Muse4AI và Proxy trên Dashboard
 
 - Bổ sung API Relay và giao diện Dashboard cho phép quản trị viên thêm (trình duyệt/cookie), sửa, xóa tài khoản Muse4AI; chọn proxy cụ thể, ngẫu nhiên hoặc Direct; bảo toàn proxy hiện tại khi sửa các trường khác.

@@ -41,14 +41,13 @@ test("Studio migrates legacy rosters and accepts only current owner M4A accounts
     OWNER_EMAIL: "studio@example.test",
     OWNER_PASSWORD: "test-password",
     OWNER_PASSWORD_HASH: "",
-    MUSE4AI_API_KEY: "",
-    MUSE4AI_BASE_URL: "",
+    MUSE4AI_API_KEY: upstreamKey,
+    MUSE4AI_BASE_URL: `http://127.0.0.1:${upstreamAddress.port}`,
   });
 
   const { db, closeDb } = await import("../src/db.js");
   const { bootstrapOwnerUser, mountAuth } = await import("../src/auth.js");
   const { migrateMuse4aiStudioRoster } = await import("../src/db/muse4aiStudio.js");
-  const { muse4aiConnection, saveMuse4aiSettings } = await import("../src/muse4ai/settingsStore.js");
   const { mountMuse4aiSettings } = await import("../src/muse4ai/settings.js");
 
   db.exec("ALTER TABLE relay_tool_projects DROP COLUMN m4a_account_ids_json");
@@ -96,8 +95,6 @@ test("Studio migrates legacy rosters and accepts only current owner M4A accounts
     assert.equal(oldProject.m4a_account_ids, null);
 
     const draft = { tool_id: "cinemaflow", name: "New project" };
-    assert.equal((await request(projects, "POST", { ...draft, m4a_account_ids: ["m4a-a"] })).status, 503);
-    saveMuse4aiSettings(ownerId, muse4aiConnection(`http://127.0.0.1:${upstreamAddress.port}`, upstreamKey));
     assert.equal((await request(projects, "POST", { ...draft, m4a_account_ids: [legacyRecipient] })).status, 400);
     const created = await request(projects, "POST", { ...draft, m4a_account_ids: ["m4a-a", "m4a-b"] });
     assert.equal(created.status, 201, await created.clone().text());

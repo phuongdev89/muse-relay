@@ -1777,7 +1777,7 @@ export function MockApp() {
           ) : room.kind === "agents" ? (
             <ConsoleView
               tab={room.tab}
-              currentUser={{ id: "mock-owner-user", email: MOCK_OWNER_EMAIL, displayName: "QA Owner", role: "admin", workspaceOwnerId: "mock-owner-user" }}
+              currentUser={{ id: "mock-owner-user", email: MOCK_OWNER_EMAIL, displayName: "QA Owner", role: "admin", workspaceOwnerId: "mock-owner-user", apiMode: "muse4ai" }}
               muses={mockMuses}
               openaiAgents={mockOpenAIAgents}
               projectAgents={mockProjectAgents}

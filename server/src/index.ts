@@ -41,6 +41,7 @@ import { mountOwnerApi } from "./ownerApi.js";
 import { startMuse4aiPrivateChat, stopMuse4aiPrivateChat } from "./muse4ai/privateChat.js";
 import { mountNativeM4aRoomMessages } from "./muse4ai/nativeRooms.js";
 import { startMuse4aiRoomWorker } from "./muse4ai/rooms.js";
+import { mountMuse2api } from "./muse2api.js";
 import { mountMuse4aiSettings } from "./muse4ai/settings.js";
 import { mountMuse4aiDirect, startMuse4aiDirectWorker } from "./muse4ai/direct.js";
 import {
@@ -156,6 +157,7 @@ if (legacyHelperEnabled) {
 mountCalendarRoutes(app);
 mountOwnerApi(app);
 mountMuse4aiSettings(app);
+mountMuse2api(app);
 mountMuse4aiDirect(app, jsonParser);
 mountNativeM4aRoomMessages(app, jsonParser);
 mountImageJobs(app);

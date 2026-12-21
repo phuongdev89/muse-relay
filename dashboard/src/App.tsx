@@ -1,3 +1,4 @@
+import { Muse2apiView } from "./components/views/Muse2apiView";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useRailPreference } from "./lib/useRailPreference";
 import { PwaInstallPrompt } from "./components/layout/PwaInstallPrompt";
@@ -42,7 +43,7 @@ import { MenuIcon, PanelRightIcon, StarIcon } from "./components/common/Icons";
 import { InspectorPanel } from "./components/layout/InspectorPanel";
 import { LoginView } from "./components/layout/LoginView";
 import { NewConversationModal } from "./components/modals/NewConversationModal";
-import { Muse4aiAccountsView, Muse4aiDirectView, Muse4aiSettingsView } from "./components/views/Muse4aiViews";
+import { Muse4aiAccountsView, Muse4aiDirectView } from "./components/views/Muse4aiViews";
 import { listMuse4aiAccounts, loadMuse4aiSettings, type Muse4aiAccount, type Muse4aiSettings } from "./lib/muse4ai";
 import { ProjectView } from "./components/views/ProjectView";
 import { ProjectWizard } from "./components/modals/ProjectWizard";
@@ -70,6 +71,7 @@ export default function App() {
   const [ownerEmail, setOwnerEmail] = useState("");
   const [currentUser, setCurrentUser] = useState<OwnerUser | null>(null);
   const isAdmin = currentUser?.role === "admin";
+  const usesMuse2api = currentUser?.apiMode === "muse2api";
   const [m4aSettings, setM4aSettings] = useState<Muse4aiSettings | null>(null);
   const [m4aSettingsError, setM4aSettingsError] = useState("");
   const [m4aSettingsLoading, setM4aSettingsLoading] = useState(true);
@@ -96,8 +98,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (ownerEmail) void refreshM4aSettings();
-  }, [ownerEmail, refreshM4aSettings]);
+    if (ownerEmail && !usesMuse2api) void refreshM4aSettings();
+  }, [ownerEmail, usesMuse2api, refreshM4aSettings]);
 
   useEffect(() => {
     if (!ownerEmail || !m4aReady) return;
@@ -206,6 +208,7 @@ export default function App() {
     async (user: OwnerUser) => {
       setCurrentUser(user);
       setOwnerEmail(user.email);
+      if (user.apiMode === "muse2api") return;
       await Promise.all([
         loadMuses(),
         loadOpenAIAgents(),
@@ -235,6 +238,7 @@ export default function App() {
   // Back/forward drives the active room (switchRoom's pushState does not fire
   // popstate, so no echo loop).
   useEffect(() => {
+    if (usesMuse2api) return;
     const apply = () => {
       const requested = locationToRoom(window.location);
       const next = accessibleRoom(requested, currentUser?.role);
@@ -249,7 +253,7 @@ export default function App() {
     return () => {
       window.removeEventListener("popstate", apply);
     };
-  }, [loadProjects, loadProjectAgents, loadConversations, currentUser?.role]);
+  }, [loadProjects, loadProjectAgents, loadConversations, currentUser?.role, usesMuse2api]);
 
   useEffect(() => {
     const refresh = () => { void loadProjects(); void loadProjectAgents(); void loadConversations(); };
@@ -466,6 +470,8 @@ export default function App() {
     );
   }
 
+  if (usesMuse2api) return <><Muse2apiView onLogout={logout} /><ToastHost /></>;
+
   const showM4aSettings = active?.kind === "settings" ||
     (!m4aReady && (!active || active.kind === "overview" || active.kind === "m4a"));
   const navigationRoom: ActiveRoom = showM4aSettings ? { kind: "settings" } : active;
@@ -589,25 +595,22 @@ export default function App() {
                 <section className="m4a-pane" role="status">
                   {vi ? "Đang tải cài đặt Muse4AI…" : "Loading Muse4AI settings…"}
                 </section>
-              ) : isAdmin && !m4aSettingsError ? (
-                <Muse4aiSettingsView
-                  settings={m4aSettings}
-                  onOpenAccounts={() => switchRoom({ kind: "overview" })}
-                  onSaved={(settings) => {
-                    setM4aSettings((current) => ({ ...settings, studio_provider: current?.studio_provider }));
-                    switchRoom({ kind: "overview" }, { replace: true });
-                    if (m4aReady) void refreshM4aAccounts();
-                  }}
-                />
               ) : (
                 <section className="m4a-pane">
-                  <h2>{vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}</h2>
-                  <p role="status">{m4aSettingsError || (vi
-                    ? "Quản trị viên cần thiết lập kết nối Muse4AI."
-                    : "An administrator must configure Muse4AI.")}</p>
-                  <button type="button" className="btn-ghost" onClick={() => void refreshM4aSettings()}>
-                    {t("common.refresh")}
-                  </button>
+                  <h2>{vi ? "Kết nối Muse4AI" : "Muse4AI connection"}</h2>
+                  <p role="status">{m4aSettingsError || (m4aReady
+                    ? (vi ? "Muse4AI đã được cấu hình trên máy chủ Relay." : "Muse4AI is configured on the Relay server.")
+                    : (vi ? "Điền MUSE4AI_BASE_URL và MUSE4AI_API_KEY trong .env của Relay."
+                      : "Set MUSE4AI_BASE_URL and MUSE4AI_API_KEY in Relay’s .env file."))}</p>
+                  {m4aReady ? (
+                    <button type="button" className="btn-ghost" onClick={() => switchRoom({ kind: "overview" })}>
+                      {vi ? "Xem tài khoản Muse4AI" : "View Muse4AI accounts"}
+                    </button>
+                  ) : (
+                    <button type="button" className="btn-ghost" onClick={() => void refreshM4aSettings()}>
+                      {t("common.refresh")}
+                    </button>
+                  )}
                 </section>
               )
             ) : active?.kind === "m4a" ? (

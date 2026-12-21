@@ -86,12 +86,15 @@ export async function sha256Hex(text: string): Promise<string> {
 const AUTH_TOKEN_KEY = "mr_auth_token";
 let memoryAuthToken: string | null = null;
 
+export type MuseApiMode = "muse4ai" | "muse2api";
+
 export interface OwnerUser {
   id: string;
   email: string;
   displayName: string;
   role: "admin" | "user";
   workspaceOwnerId: string;
+  apiMode: MuseApiMode;
 }
 
 export function setAuthToken(token: string | null): void {
@@ -149,12 +152,14 @@ function parseOwnerUser(raw: unknown): OwnerUser | null {
     displayName: typeof u.displayName === "string" && u.displayName ? u.displayName : u.email,
     role: u.role === "admin" ? "admin" : "user",
     workspaceOwnerId: typeof u.workspaceOwnerId === "string" ? u.workspaceOwnerId : u.id,
+    apiMode: u.apiMode === "muse2api" ? "muse2api" : "muse4ai",
   };
 }
 
 export async function loginOwner(
   email: string,
   password: string,
+  apiMode: MuseApiMode,
 ): Promise<{ user: OwnerUser | null; error: string | null }> {
   try {
     const res = await fetch("/api/auth/login", {
@@ -164,7 +169,7 @@ export async function loginOwner(
         "Content-Type": "application/json",
         "X-Requested-With": "fetch",
       },
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ email, password, apiMode }),
     });
     const payload = await readJsonPayload(res);
     if (!res.ok) {
@@ -237,7 +242,7 @@ export async function changeOwnerPassword(
   return { ok: !error, error };
 }
 
-export interface DashboardUser extends Omit<OwnerUser, "workspaceOwnerId"> {
+export interface DashboardUser extends Omit<OwnerUser, "workspaceOwnerId" | "apiMode"> {
   disabled: boolean;
   createdAt: string;
   updatedAt: string;

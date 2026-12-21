@@ -1,4 +1,4 @@
-import { json, type Express, type Request, type Response } from "express";
+import { json, type Express, type Response } from "express";
 import { getOwnerAuth, requireAdminAuth, requireOwnerAuth } from "../auth.js";
 import { legacyHelperEnabled } from "../env.js";
 import {
@@ -24,45 +24,8 @@ import { getConfiguredMuse4aiModes, getEffectiveMuse4aiModes, saveMuse4aiAccount
 import {
   describeMuse4aiSettings,
   getMuse4aiConnection,
-  muse4aiConnection,
-  saveMuse4aiSettings,
   type Muse4aiConnection,
 } from "./settingsStore.js";
-
-function validateEndpoint(value: unknown): string {
-  if (typeof value !== "string" || value.length > 2048) {
-    throw new Muse4aiApiError(400, "invalid_muse4ai_endpoint");
-  }
-  let url: URL;
-  try {
-    url = new URL(value.trim());
-  } catch {
-    throw new Muse4aiApiError(400, "invalid_muse4ai_endpoint");
-  }
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
-      url.pathname !== "/" || url.search || url.hash) {
-    throw new Muse4aiApiError(400, "invalid_muse4ai_endpoint");
-  }
-  return url.origin;
-}
-
-function parseConnection(ownerId: string, body: unknown): Muse4aiConnection {
-  if (!body || typeof body !== "object" || Array.isArray(body) || !("endpoint" in body)) {
-    throw new Muse4aiApiError(400, "invalid_muse4ai_endpoint");
-  }
-  const endpoint = validateEndpoint(body.endpoint);
-  if ("apiKey" in body && body.apiKey !== undefined && body.apiKey !== "") {
-    if (typeof body.apiKey !== "string" || !/^[!-~]{1,512}$/.test(body.apiKey.trim())) {
-      throw new Muse4aiApiError(400, "invalid_muse4ai_api_key");
-    }
-    return muse4aiConnection(endpoint, body.apiKey.trim());
-  }
-  const previous = getMuse4aiConnection(ownerId);
-  if (!previous || previous.origin !== endpoint) {
-    throw new Muse4aiApiError(400, "muse4ai_api_key_required");
-  }
-  return previous;
-}
 
 function sendConnectionError(res: Response, error: unknown, passthroughUpstream = false): void {
   if (error instanceof Muse4aiApiError) {
@@ -72,10 +35,6 @@ function sendConnectionError(res: Response, error: unknown, passthroughUpstream 
     }
     if (error.status === 403) {
       res.status(422).json({ error: "muse4ai_staff_scope_required" });
-      return;
-    }
-    if (["invalid_muse4ai_endpoint", "invalid_muse4ai_api_key", "muse4ai_api_key_required"].includes(error.code)) {
-      res.status(400).json({ error: error.code });
       return;
     }
     if (error.code === "muse4ai_unconfigured") {
@@ -108,31 +67,7 @@ export function mountMuse4aiSettings(app: Express): void {
     });
   });
 
-  const validateSettings = (save: boolean) => async (req: Request, res: Response) => {
-    res.setHeader("Cache-Control", "no-store");
-    const ownerId = getOwnerAuth(req).userId;
-    try {
-      const connection = parseConnection(ownerId, req.body);
-      const status = await getMuse4aiStatus(connection);
-      const accounts = await listMuse4aiAccounts(connection, status);
-      if (save) {
-        saveMuse4aiSettings(ownerId, connection);
-        res.json(describeMuse4aiSettings(ownerId));
-      } else {
-        res.json({
-          ...describeMuse4aiSettings(ownerId),
-          endpoint: connection.origin,
-          scope: status.key.scope,
-          accounts: accounts.length,
-        });
-      }
-    } catch (error) {
-      sendConnectionError(res, error);
-    }
-  };
   const settingsJson = json({ limit: "16kb" });
-  app.put("/api/muse4ai/settings", requireAdminAuth, settingsJson, validateSettings(true));
-  app.post("/api/muse4ai/settings/test", requireAdminAuth, settingsJson, validateSettings(false));
 
   app.get("/api/muse4ai/accounts", requireOwnerAuth, async (req, res) => {
     res.setHeader("Cache-Control", "no-store");

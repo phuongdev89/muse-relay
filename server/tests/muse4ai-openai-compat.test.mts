@@ -12,8 +12,8 @@ process.env.RELAY_DB_PATH = path.join(dir, "relay.db");
 process.env.RELAY_SIGNING_SECRET = "isolated-compat-test-signing-secret";
 process.env.FREEZE_SUBMIT = "false";
 process.env.RELAY_ENABLE_LEGACY_HELPER = "false";
-process.env.MUSE4AI_BASE_URL = "";
-process.env.MUSE4AI_API_KEY = "";
+const owner = randomUUID();
+process.env.RELAY_OWNER_ID = owner;
 
 const records = [
   { id: "account-1", alias: "First", state: "ready", available: true },
@@ -71,10 +71,11 @@ for (const server of [upstream, relay]) {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 }
 const origin = (server: http.Server) => `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+process.env.MUSE4AI_BASE_URL = origin(upstream);
+process.env.MUSE4AI_API_KEY = "fake-m4a-staff";
 const { db } = await import("../src/db.js");
 const { generateApiKeySecret } = await import("../src/apikeys.js");
 const { mountGateway } = await import("../src/gateway.js");
-const { muse4aiConnection, saveMuse4aiSettings } = await import("../src/muse4ai/settingsStore.js");
 
 const app = express();
 mountGateway(app);
@@ -88,9 +89,7 @@ test.after(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-const owner = randomUUID();
 const legacyOwner = randomUUID();
-saveMuse4aiSettings(owner, muse4aiConnection(origin(upstream), "fake-m4a-staff"));
 function keyFor(ownerId: string): string {
   const created = generateApiKeySecret();
   db.prepare("INSERT INTO relay_api_keys (id, owner_id, name, prefix, key_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)")

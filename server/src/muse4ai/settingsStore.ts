@@ -1,16 +1,12 @@
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import { createDecipheriv, createHash, hkdfSync } from "node:crypto";
 import { db } from "../db.js";
 import { env } from "../env.js";
+import { isMuseApiWorkspace } from "../auth.js";
 
 export interface Muse4aiConnection {
   origin: string;
   apiKey: string;
   id: string;
-}
-
-interface StoredSettings {
-  origin: string;
-  encrypted_key: string;
 }
 
 export function muse4aiConnection(origin: string, apiKey: string): Muse4aiConnection {
@@ -33,6 +29,11 @@ export const muse4aiEnvironmentConnection = envOrigin && envKey
   ? muse4aiConnection(envOrigin.origin, envKey)
   : null;
 
+interface StoredSettings {
+  origin: string;
+  encrypted_key: string;
+}
+
 function readSettings(ownerId: string): StoredSettings | undefined {
   return db.prepare("SELECT origin, encrypted_key FROM relay_muse4ai_settings WHERE owner_id = ?")
     .get(ownerId) as StoredSettings | undefined;
@@ -47,9 +48,9 @@ function associatedData(ownerId: string, origin: string): Buffer {
   return Buffer.from(JSON.stringify([ownerId, origin]));
 }
 
-export function getMuse4aiConnection(ownerId: string): Muse4aiConnection | null {
+function readLegacyConnection(ownerId: string): Muse4aiConnection | null {
   const stored = readSettings(ownerId);
-  if (!stored) return muse4aiEnvironmentConnection;
+  if (!stored) return null;
   const encrypted = Buffer.from(stored.encrypted_key, "base64");
   const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), encrypted.subarray(0, 12));
   decipher.setAAD(associatedData(ownerId, stored.origin));
@@ -58,25 +59,19 @@ export function getMuse4aiConnection(ownerId: string): Muse4aiConnection | null 
   return muse4aiConnection(stored.origin, apiKey);
 }
 
-export function describeMuse4aiSettings(ownerId: string) {
-  const stored = readSettings(ownerId);
-  const endpoint = stored?.origin ?? muse4aiEnvironmentConnection?.origin ?? null;
-  return {
-    configured: endpoint !== null,
-    endpoint,
-    source: stored ? "settings" : endpoint ? "environment" : null,
-  };
+export function getMuse4aiConnection(ownerId: string): Muse4aiConnection | null {
+  if (envBase || envKey) {
+    return muse4aiEnvironmentConnection && isMuseApiWorkspace(ownerId) ? muse4aiEnvironmentConnection : null;
+  }
+  // Existing installations can keep their connection until the owner fills .env.
+  return readLegacyConnection(ownerId);
 }
 
-export function saveMuse4aiSettings(ownerId: string, connection: Muse4aiConnection): void {
-  const nonce = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", encryptionKey(), nonce);
-  cipher.setAAD(associatedData(ownerId, connection.origin));
-  const ciphertext = Buffer.concat([cipher.update(connection.apiKey, "utf8"), cipher.final()]);
-  const stored = Buffer.concat([nonce, cipher.getAuthTag(), ciphertext]).toString("base64");
-  db.prepare(`
-    INSERT INTO relay_muse4ai_settings (owner_id, origin, encrypted_key, updated_at) VALUES (?, ?, ?, ?)
-    ON CONFLICT(owner_id) DO UPDATE SET origin = excluded.origin,
-      encrypted_key = excluded.encrypted_key, updated_at = excluded.updated_at
-  `).run(ownerId, connection.origin, stored, new Date().toISOString());
+export function describeMuse4aiSettings(ownerId: string) {
+  const connection = getMuse4aiConnection(ownerId);
+  return {
+    configured: connection !== null,
+    endpoint: connection?.origin ?? null,
+    source: connection ? (muse4aiEnvironmentConnection ? "environment" : "settings") : null,
+  };
 }

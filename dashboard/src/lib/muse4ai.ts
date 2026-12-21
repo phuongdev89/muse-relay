@@ -120,17 +120,6 @@ export async function loadMuse4aiSettings() {
   return { settings: error ? null : payload as unknown as Muse4aiSettings | null, error };
 }
 
-export async function configureMuse4ai(endpoint: string, apiKey: string, testOnly: boolean) {
-  const { payload, error } = await gatewayRequest(
-    testOnly ? "/api/muse4ai/settings/test" : "/api/muse4ai/settings",
-    {
-      method: testOnly ? "POST" : "PUT",
-      body: JSON.stringify({ endpoint, ...(apiKey ? { apiKey } : {}) }),
-    },
-  );
-  return { settings: error ? null : payload as unknown as Muse4aiSettings | null, error };
-}
-
 export async function listMuse4aiAccounts() {
   const { payload, error } = await gatewayRequest("/api/muse4ai/accounts");
   return {
