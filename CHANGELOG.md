@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Commit trong menu tray Ubuntu
+
+- Hiển thị sáu ký tự đầu của commit và thời điểm commit đến giây theo giờ Việt Nam, lấy từ cùng thông tin build với Dashboard.
+
 ## [Unreleased] - Tạo ảnh và video trên Canvas Muse4AI
 
 - Báo rõ khi Canvas chưa thể phát job ảnh hoặc video qua Muse4AI. Chặn trước khi cập nhật trạng thái các node để giữ kết quả hiện có và tắt yêu cầu tạo mục tiêu qua cùng luồng.

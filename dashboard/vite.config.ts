@@ -32,12 +32,29 @@ function getCommitLabel(): string {
   return `${hash.slice(0, 6)} - ${formattedDate}`;
 }
 
+const buildCommitLabel = getCommitLabel();
+
 // Frontend SPA proxied to the Express backend (`/api/*`) in dev; in production
 // `server/` serves both `/api/*` and the built `dashboard/dist` static bundle.
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: "relay-build-commit",
+      apply: "build",
+      generateBundle() {
+        if (buildCommitLabel) {
+          this.emitFile({
+            type: "asset",
+            fileName: "build-commit.txt",
+            source: `${buildCommitLabel}\n`,
+          });
+        }
+      },
+    },
+  ],
   define: {
-    "import.meta.env.VITE_BUILD_COMMIT_LABEL": JSON.stringify(getCommitLabel()),
+    "import.meta.env.VITE_BUILD_COMMIT_LABEL": JSON.stringify(buildCommitLabel),
   },
   server: {
     watch: {

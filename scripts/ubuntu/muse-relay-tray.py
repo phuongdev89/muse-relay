@@ -19,6 +19,7 @@ from gi.repository import AyatanaAppIndicator3 as Indicator, Gio, GLib, Gtk
 
 SERVICE = "muse-relay-backend.service"
 SERVER_DIR = Path(__file__).resolve().parents[2] / "server"
+BUILD_COMMIT_FILE = SERVER_DIR.parent / "dashboard" / "dist" / "build-commit.txt"
 
 
 def systemctl(*args, check=True):
@@ -86,6 +87,23 @@ def main():
     status.set_sensitive(False)
     menu.append(status)
 
+    build_commit = Gtk.MenuItem()
+    build_commit.set_sensitive(False)
+    menu.append(build_commit)
+
+    def refresh_build_commit():
+        try:
+            label = BUILD_COMMIT_FILE.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            label = ""
+        display = f"Commit {label}" if label else "Commit chưa xác định"
+        if build_commit.get_label() != display:
+            build_commit.set_label(display)
+        return GLib.SOURCE_CONTINUE
+
+    refresh_build_commit()
+    GLib.timeout_add_seconds(5, refresh_build_commit)
+
     def add_item(label, callback):
         item = Gtk.MenuItem(label=label)
         item.connect("activate", callback)
@@ -99,6 +117,7 @@ def main():
 
     def finish(message):
         status.set_label(message)
+        refresh_build_commit()
         for item in action_items:
             item.set_sensitive(True)
         notify(message)
