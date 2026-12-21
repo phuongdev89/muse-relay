@@ -171,6 +171,16 @@ class RelayEventBus {
     };
   }
 
+  emitMuse4aiRoomUpdated(ownerId: string, groupId: string): void {
+    this.emitter.emit(`m4a_room_updated:${ownerId}:${groupId}`);
+  }
+
+  onMuse4aiRoomUpdated(ownerId: string, groupId: string, callback: () => void): () => void {
+    const event = `m4a_room_updated:${ownerId}:${groupId}`;
+    this.emitter.on(event, callback);
+    return () => { this.emitter.off(event, callback); };
+  }
+
   /** Notifies SSE listeners that a tool project state or manager status changed. */
   emitToolProjectUpdated(
     projectId: string,

@@ -159,6 +159,46 @@ test("native M4A room membership, owner-only dispatch, attachment upload, and le
     assert.equal(newMessage.status, 201);
     await processMuse4aiRoomDelivery();
     assert.equal(sent[1]?.prompt, "New message");
+
+    const eventsPath = `/api/m4a/groups/${data.group_id}/events`;
+    assert.equal((await fetch(base + eventsPath)).status, 401);
+    assert.equal((await request(`/api/m4a/groups/${legacyConvId}/events`)).status, 404);
+    const live = new AbortController();
+    try {
+      const stream = await fetch(base + eventsPath, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.any([live.signal, AbortSignal.timeout(5_000)]),
+      });
+      assert.equal(stream.status, 200);
+      assert.match(stream.headers.get("content-type") ?? "", /text\/event-stream/);
+      const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let buffered = "";
+      const nextUpdate = async () => {
+        while (!buffered.includes("\n\n")) {
+          const chunk = await reader.read();
+          assert.equal(chunk.done, false);
+          buffered += chunk.value;
+        }
+        const end = buffered.indexOf("\n\n");
+        assert.match(buffered.slice(0, end), /^event: update\n/);
+        buffered = buffered.slice(end + 2);
+      };
+      await nextUpdate(); // Initial synchronization.
+      const batch = await request(endpoint, "POST", { prompt: "@all Reply separately" });
+      assert.equal(batch.status, 201);
+      const { message_ids: ids } = await batch.json() as { message_ids: string[] };
+      assert.equal(ids.length, 2);
+
+      for (const count of [1, 2]) {
+        await processMuse4aiRoomDelivery();
+        await nextUpdate();
+        const partial = await request(`/api/groups/${data.group_id}/thread`);
+        const { results } = await partial.json() as { results: { message_id: string }[] };
+        assert.equal(results.filter(({ message_id }) => ids.includes(message_id)).length, count);
+      }
+    } finally {
+      live.abort();
+    }
   } finally {
     await Promise.all([
       new Promise<void>((resolve) => relay.close(() => resolve())),

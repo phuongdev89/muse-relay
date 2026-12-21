@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Phản hồi theo từng agent trong chat nhóm Muse4AI
+
+- Cập nhật khung chat ngay khi Relay lưu phản hồi hoặc lỗi của từng agent qua thông báo SSE. Dashboard tiếp tục làm mới định kỳ khi kết nối SSE bị gián đoạn.
+
 ## [Unreleased] - Chọn Muse4AI hoặc Muse2API khi đăng nhập
 
 - Thêm lựa chọn API theo phiên đăng nhập và màn chat văn bản Muse2API dành cho chủ workspace.

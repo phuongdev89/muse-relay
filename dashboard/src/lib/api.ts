@@ -1304,6 +1304,7 @@ export async function fetchGroupThread(
   const qs = buildThreadPageQuery(opts);
   const { payload, error } = await gatewayRequest(
     `/api/groups/${encodeURIComponent(groupId)}/thread${qs}`,
+    { cache: "no-store" },
   );
   if (error) return { bubbles: [], rules: null, hasMore: false, nextCursor: null, error };
   if (!payload) {
@@ -3222,6 +3223,28 @@ export function subscribeToolProjectEvents(
     onError?: (err: unknown) => void;
   },
 ): () => void {
+  return subscribeUpdates(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/events`,
+    (obj) => callbacks.onUpdate({
+      project_id: typeof obj.project_id === "string" ? obj.project_id : projectId,
+      ...(typeof obj.state_revision === "number" && Number.isFinite(obj.state_revision)
+        ? { state_revision: obj.state_revision }
+        : {}),
+      ...(typeof obj.updated_at === "string" ? { updated_at: obj.updated_at } : {}),
+    }),
+    callbacks.onError,
+  );
+}
+
+export function subscribeM4aGroupEvents(groupId: string, onUpdate: () => void): () => void {
+  return subscribeUpdates(`/api/m4a/groups/${encodeURIComponent(groupId)}/events`, onUpdate);
+}
+
+function subscribeUpdates(
+  path: string,
+  onUpdate: (data: Record<string, unknown>) => void,
+  onError?: (err: unknown) => void,
+): () => void {
   const controller = new AbortController();
   let stopped = false;
   let retryTimer: number | null = null;
@@ -3231,7 +3254,7 @@ export function subscribeToolProjectEvents(
     if (stopped || controller.signal.aborted) return;
     try {
       const res = await fetch(
-        `/api/tools/projects/${encodeURIComponent(projectId)}/events`,
+        path,
         {
           method: "GET",
           credentials: "same-origin",
@@ -3243,7 +3266,7 @@ export function subscribeToolProjectEvents(
       );
       if (stopped || controller.signal.aborted) return;
       if (res.status === 401 || res.status === 403 || res.status === 404) {
-        callbacks.onError?.(new Error(`HTTP ${res.status}`));
+        onError?.(new Error(`HTTP ${res.status}`));
         return;
       }
       const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
@@ -3256,18 +3279,11 @@ export function subscribeToolProjectEvents(
         if (stopped || controller.signal.aborted) return;
         if (eventName !== "update") return;
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-        const obj = parsed as Record<string, unknown>;
-        callbacks.onUpdate({
-          project_id: typeof obj.project_id === "string" ? obj.project_id : projectId,
-          ...(typeof obj.state_revision === "number" && Number.isFinite(obj.state_revision)
-            ? { state_revision: obj.state_revision }
-            : {}),
-          ...(typeof obj.updated_at === "string" ? { updated_at: obj.updated_at } : {}),
-        });
+        onUpdate(parsed as Record<string, unknown>);
       });
     } catch (err) {
       if (stopped || controller.signal.aborted) return;
-      callbacks.onError?.(err);
+      onError?.(err);
     }
 
     if (stopped || controller.signal.aborted) return;

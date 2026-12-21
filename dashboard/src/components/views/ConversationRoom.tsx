@@ -28,6 +28,7 @@ import {
   sendVersionRequest,
   sendWatcherRequest,
   subscribeToolProjectEvents,
+  subscribeM4aGroupEvents,
   updateConversationSystemPrompt,
   updateGroupRules,
   updateOpenAIMessage,
@@ -742,6 +743,11 @@ export function ConversationRoom(props: {
 
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!nativeRoom || !conversation.group_id) return;
+    return subscribeM4aGroupEvents(conversation.group_id, () => { void load(); });
+  }, [nativeRoom, conversation.group_id, load]);
 
   const waitingForAgent = optimisticSends.some((send) => send.status === "pending") ||
     museItems.some(({ message, result }) => {

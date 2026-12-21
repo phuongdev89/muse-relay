@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../db.js";
+import { relayEvents } from "../events.js";
 import { legacyHelperEnabled } from "../env.js";
 import { readMuse4aiProjectRoster } from "../db/muse4aiProjectAgents.js";
 import {
@@ -206,10 +207,11 @@ function retryDelivery(d: Delivery, waitMs: number): void {
 }
 
 function failDelivery(d: Delivery, code: string, blocked = false): void {
-  db.prepare(`
+  const update = db.prepare(`
     UPDATE relay_v3_room_deliveries SET status = ?, error = ?, finished_at = ?, lease_token = NULL, lease_until = 0
      WHERE id = ? AND lease_token = ?
   `).run(blocked ? "blocked" : "failed", code, new Date().toISOString(), d.id, d.lease_token);
+  if (d.native && update.changes) relayEvents.emitMuse4aiRoomUpdated(d.owner_id, d.group_id);
 }
 
 interface TranscriptLine {
@@ -421,7 +423,7 @@ async function saveOutputs(
 function completeDelivery(
   d: Delivery, job: Muse4aiJob, conversationId: string, paths: string[], missing: number,
 ): void {
-  db.transaction(() => {
+  const nativeCompleted = db.transaction(() => {
     if (!activeLease(d)) return;
     const trigger = db.prepare("SELECT turn, chain_id FROM relay_v3_room_posts WHERE seq = ?")
       .get(d.post_seq) as { turn: number; chain_id: string } | undefined;
@@ -444,7 +446,7 @@ function completeDelivery(
     `).run(d.group_id, d.owner_id, d.recipient, d.account, d.connection_id, conversationId, d.post_seq);
     if (d.native) {
       linkRoomFiles(d.owner_id, d.group_id, paths);
-      return;
+      return true;
     }
     const post = {
       groupId: d.group_id, ownerId: d.owner_id, senderKind: "muse" as const, senderRecipient: d.recipient,
@@ -459,6 +461,7 @@ function completeDelivery(
     }
     linkRoomFiles(d.owner_id, d.group_id, paths);
   }).immediate();
+  if (nativeCompleted) relayEvents.emitMuse4aiRoomUpdated(d.owner_id, d.group_id);
 }
 
 export async function processMuse4aiRoomDelivery(): Promise<void> {

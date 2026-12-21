@@ -1,3 +1,5 @@
+import { relayEvents } from "../events.js";
+import { openSseStream } from "../sse.js";
 import { randomUUID } from "node:crypto";
 import type { Express, RequestHandler } from "express";
 import { getOwnerAuth, requireOwnerAuth } from "../auth.js";
@@ -100,6 +102,32 @@ export function selectNativeRoomAccounts(ids: unknown, available: NativeRoomAcco
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function mountNativeM4aRoomMessages(app: Express, jsonParser: RequestHandler): void {
+  app.get("/api/m4a/groups/:id/events", requireOwnerAuth, (req, res) => {
+    const { userId } = getOwnerAuth(req);
+    const groupId = String(req.params.id);
+    const room = db.prepare(`
+      SELECT 1 FROM relay_groups g JOIN relay_m4a_rooms r ON r.group_id = g.id
+      WHERE g.id = ? AND g.owner_id = ?
+    `).get(groupId, userId);
+    if (!room) {
+      res.status(404).json({ error: "group_not_found" });
+      return;
+    }
+
+    const stream = openSseStream(res, { onClientDisconnect: () => cleanup() });
+    const notify = () => stream.writeEvent("update", {});
+    const unsubscribe = relayEvents.onMuse4aiRoomUpdated(userId, groupId, notify);
+    const unsubscribeShutdown = relayEvents.onRelayShutdown(() => {
+      cleanup();
+      stream.close();
+    });
+    function cleanup() {
+      unsubscribe();
+      unsubscribeShutdown();
+    }
+    notify();
+  });
+
   app.post("/api/m4a/groups/:id/messages", requireOwnerAuth, jsonParser, async (req, res) => {
     const auth = getOwnerAuth(req);
     if (isSubmitFrozen()) {
