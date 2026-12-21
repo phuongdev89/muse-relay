@@ -232,6 +232,7 @@ export interface UpdateMuse4aiAccountInput {
   exec_mode?: "auto" | "http" | "ui";
   max_concurrent?: number;
   ui_max_concurrent?: number;
+  cookies?: string;
 }
 
 export interface CreateMuse4aiProxyInput {
@@ -491,4 +492,172 @@ export async function testMuse4aiProxy(
   }, connection);
   const data = await response.json() as { proxy?: Muse4aiProxy };
   return assertValidProxy(data?.proxy);
+}
+
+export interface Muse4aiEmployee {
+  id: string;
+  handle: string;
+  name: string;
+  description: string;
+  avatar: number;
+  status: string;
+  label: string;
+  has_account: boolean;
+  open_tasks: number;
+  running_tasks: number;
+  current_task: { id: string; title: string; status: string } | null;
+  last_backup_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  version: number;
+  account?: string | null;
+  account_trouble?: string | null;
+  suggested_account?: { alias: string; reason: string } | null;
+  swap_mode?: "merge" | "clean";
+  auto_swap?: boolean;
+  files?: number;
+  bytes?: number;
+  backup_error?: { message: string; at: string | null } | null;
+  progress?: { kind: string; step: number | null; done: number; total: number } | null;
+}
+
+export interface CreateMuse4aiEmployeeInput {
+  name: string;
+  handle?: string;
+  description?: string;
+  avatar?: number;
+  swap_mode?: "merge" | "clean";
+  auto_swap?: boolean;
+  account?: string;
+}
+
+export interface UpdateMuse4aiEmployeeInput {
+  name?: string;
+  handle?: string;
+  description?: string;
+  avatar?: number;
+  swap_mode?: "merge" | "clean";
+  auto_swap?: boolean;
+}
+
+export interface SetMuse4aiEmployeeAccountInput {
+  account: string;
+  mode?: "merge" | "clean";
+}
+
+function assertValidEmployee(employee: Muse4aiEmployee | undefined): Muse4aiEmployee {
+  if (!employee || typeof employee.id !== "string" || !employee.id || typeof employee.name !== "string") {
+    throw new Muse4aiApiError(502, "muse4ai_invalid_employees");
+  }
+  return employee;
+}
+
+export async function listMuse4aiEmployees(connection: Muse4aiConnection): Promise<Muse4aiEmployee[]> {
+  const response = await request("/v1/employees", { signal: AbortSignal.timeout(8_000) }, connection);
+  const data = await response.json() as { employees?: Muse4aiEmployee[] };
+  if (!Array.isArray(data?.employees)) throw new Muse4aiApiError(502, "muse4ai_invalid_employees");
+  return data.employees.map((employee) => assertValidEmployee(employee));
+}
+
+export async function createMuse4aiEmployee(
+  connection: Muse4aiConnection,
+  input: CreateMuse4aiEmployeeInput,
+): Promise<Muse4aiEmployee> {
+  const response = await request("/v1/employees", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  }, connection);
+  const data = await response.json() as { employee?: Muse4aiEmployee };
+  return assertValidEmployee(data?.employee);
+}
+
+export async function updateMuse4aiEmployee(
+  connection: Muse4aiConnection,
+  ref: string,
+  input: UpdateMuse4aiEmployeeInput,
+): Promise<Muse4aiEmployee> {
+  const response = await request(`/v1/employees/${encodeURIComponent(ref)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  }, connection);
+  const data = await response.json() as { employee?: Muse4aiEmployee };
+  return assertValidEmployee(data?.employee);
+}
+
+export async function deleteMuse4aiEmployee(
+  connection: Muse4aiConnection,
+  ref: string,
+): Promise<{ deleted: boolean; id: string }> {
+  const response = await request(`/v1/employees/${encodeURIComponent(ref)}`, {
+    method: "DELETE",
+  }, connection);
+  const data = await response.json() as { deleted?: boolean; id?: string };
+  if (typeof data?.deleted !== "boolean" || typeof data?.id !== "string") {
+    throw new Muse4aiApiError(502, "muse4ai_invalid_employees");
+  }
+  return { deleted: data.deleted, id: data.id };
+}
+
+export async function syncMuse4aiEmployee(
+  connection: Muse4aiConnection,
+  ref: string,
+): Promise<{
+  changed: boolean;
+  changed_files: number;
+  files: number;
+  files_read: number;
+  snapshot_id: string | null;
+  employee: Muse4aiEmployee;
+}> {
+  const response = await request(`/v1/employees/${encodeURIComponent(ref)}/sync`, {
+    method: "POST",
+    signal: AbortSignal.timeout(60_000),
+  }, connection);
+  const data = await response.json() as {
+    changed?: boolean;
+    changed_files?: number;
+    files?: number;
+    files_read?: number;
+    snapshot_id?: string | null;
+    employee?: Muse4aiEmployee;
+  };
+  return {
+    changed: Boolean(data?.changed),
+    changed_files: Number(data?.changed_files ?? 0),
+    files: Number(data?.files ?? 0),
+    files_read: Number(data?.files_read ?? 0),
+    snapshot_id: typeof data?.snapshot_id === "string" ? data.snapshot_id : null,
+    employee: assertValidEmployee(data?.employee),
+  };
+}
+
+export async function setMuse4aiEmployeeAccount(
+  connection: Muse4aiConnection,
+  ref: string,
+  input: SetMuse4aiEmployeeAccountInput,
+): Promise<{ swap: Record<string, unknown> | null; employee: Muse4aiEmployee }> {
+  const response = await request(`/v1/employees/${encodeURIComponent(ref)}/account`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(60_000),
+  }, connection);
+  const data = await response.json() as { swap?: Record<string, unknown> | null; employee?: Muse4aiEmployee };
+  return {
+    swap: data?.swap ?? null,
+    employee: assertValidEmployee(data?.employee),
+  };
+}
+
+export async function detachMuse4aiEmployeeAccount(
+  connection: Muse4aiConnection,
+  ref: string,
+): Promise<Muse4aiEmployee> {
+  const response = await request(`/v1/employees/${encodeURIComponent(ref)}/account`, {
+    method: "DELETE",
+  }, connection);
+  const data = await response.json() as { employee?: Muse4aiEmployee };
+  return assertValidEmployee(data?.employee);
 }

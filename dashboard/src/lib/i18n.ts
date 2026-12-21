@@ -9,6 +9,7 @@ const LANG_EVENT = "muse-lang-change";
 /** Sidebar submenu / mobile-title labels per Mission Control tab. */
 export const MC_TAB_LABEL_KEY: Record<ConsoleTab, I18nKey> = {
   agents: "mc.tabAgents",
+  proxies: "mc.tabProxies",
   kocs: "mc.tabKocs",
   migrations: "mc.tabMigrations",
   keys: "mc.tabKeys",
@@ -19,6 +20,8 @@ export const MC_TAB_LABEL_KEY: Record<ConsoleTab, I18nKey> = {
 const VI = {
   "mc.tabUsers": "Người dùng",
   "mc.tabKocs": "KOC",
+  "mc.tabProxies": "Proxy",
+  "mc.tabProxiesSub": "Quản lý danh sách proxy, kiểm tra kết nối và phân bổ tài khoản Muse4AI.",
   "kocs.sub": "Quản lý danh sách KOC, chân dung nhân vật và thư viện ảnh tham chiếu.",
   "kocs.addBtn": "Tạo KOC",
   "kocs.loading": "Đang tải danh sách KOC…",
@@ -1469,6 +1472,8 @@ export type I18nKey = keyof typeof VI;
 const EN: Record<I18nKey, string> = {
   "mc.tabUsers": "Users",
   "mc.tabKocs": "KOCs",
+  "mc.tabProxies": "Proxies",
+  "mc.tabProxiesSub": "Manage proxies, test connectivity, and view Muse4AI account assignments.",
   "kocs.sub": "Manage KOC profiles, personas, and reference image libraries.",
   "kocs.addBtn": "Add KOC",
   "kocs.loading": "Loading KOCs…",

@@ -5,25 +5,33 @@ import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
 import {
   createMuse4aiAccount,
+  createMuse4aiEmployee,
   createMuse4aiProxy,
   deleteMuse4aiAccount,
+  deleteMuse4aiEmployee,
   deleteMuse4aiProxy,
+  detachMuse4aiEmployeeAccount,
   directAssetUrl,
+  listMuse4aiEmployees,
   listMuse4aiProxies,
   readDirectTurns,
   saveMuse4aiAccountModes,
   sendDirectTurn,
+  setMuse4aiEmployeeAccount,
+  syncMuse4aiEmployee,
   testMuse4aiProxy,
   updateMuse4aiAccount,
+  updateMuse4aiEmployee,
   updateMuse4aiProxy,
   uploadDirectFile,
   type Muse4aiAccount,
+  type Muse4aiEmployee,
   type Muse4aiFile,
   type Muse4aiModes,
   type Muse4aiProxy,
   type Muse4aiTurn,
 } from "../../lib/muse4ai";
-import { ArrowDownIcon, BotIcon, DownloadIcon, EditIcon, MessageIcon, PaperclipIcon, RefreshIcon } from "../common/Icons";
+import { ActivityIcon, ArrowDownIcon, BotIcon, DownloadIcon, EditIcon, LockIcon, MessageIcon, PaperclipIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon, TrashIcon, UsersIcon, XIcon } from "../common/Icons";
 import { Composer } from "../chat/Composer";
 import { MarkdownBody } from "../chat/MarkdownBody";
 import { MessageBubble, UrlPreviews } from "../chat/MessageBubble";
@@ -53,25 +61,84 @@ function AccountStatus({ account, vi }: { account: Muse4aiAccount; vi: boolean }
   );
 }
 
-function ProxySelect({ id, value, proxies, disabled, vi, onChange }: {
-  id: string;
+function ProxyPicker({ name, value, proxies, disabled, vi, onChange }: {
+  name: string;
   value: string;
   proxies: Muse4aiProxy[];
   disabled?: boolean;
   vi: boolean;
   onChange: (value: string) => void;
 }) {
+  const [search, setSearch] = useState("");
   const selectable = proxies.filter((proxy) => !proxy.is_direct && proxy.scheme !== "direct");
+  const q = search.trim().toLowerCase();
+  const filtered = q
+    ? selectable.filter((item) =>
+        [item.label, item.host, String(item.port), item.scheme, item.country, item.region, item.health]
+          .some((field) => field?.toLowerCase().includes(q)),
+      )
+    : selectable;
+
   return (
-    <select id={id} value={value} disabled={disabled} onChange={(event) => onChange(event.target.value)}>
-      <option value="direct">{vi ? "Direct (Không qua proxy)" : "Direct (No proxy)"}</option>
-      <option value="random">{vi ? "Ngẫu nhiên (Ưu tiên ít tài khoản nhất)" : "Random (Fewest accounts)"}</option>
-      {selectable.map((proxy) => (
-        <option key={proxy.id} value={proxy.id}>
-          {proxy.label || `${proxy.host}:${proxy.port}`} ({proxy.health})
-        </option>
-      ))}
-    </select>
+    <fieldset className="m4a-radio-group">
+      <legend>{vi ? "Chọn Proxy" : "Select Proxy"}</legend>
+      <div className="m4a-proxy-quick-row" role="radiogroup" aria-label={vi ? "Chế độ proxy nhanh" : "Quick proxy options"}>
+        <label className={`m4a-proxy-quick-pill${value === "direct" ? " is-active" : ""}`}>
+          <input type="radio" name={name} value="direct" checked={value === "direct"} disabled={disabled}
+            onChange={() => onChange("direct")} />
+          <span><strong>Direct</strong> <small>{vi ? "Không proxy" : "No proxy"}</small></span>
+        </label>
+        <label className={`m4a-proxy-quick-pill${value === "random" ? " is-active" : ""}`}>
+          <input type="radio" name={name} value="random" checked={value === "random"} disabled={disabled}
+            onChange={() => onChange("random")} />
+          <span><strong>{vi ? "Ngẫu nhiên" : "Random"}</strong> <small>{vi ? "Ít tải nhất" : "Least used"}</small></span>
+        </label>
+      </div>
+
+      {selectable.length > 0 && (
+        <div className="m4a-proxy-search-wrap">
+          <SearchIcon size={14} className="m4a-proxy-search-icon" />
+          <input
+            type="search"
+            className="m4a-proxy-search-input"
+            value={search}
+            disabled={disabled}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder={vi ? `Tìm trong ${selectable.length} proxy (tên, host, port)…` : `Search ${selectable.length} proxies (label, host, port)…`}
+            aria-label={vi ? "Tìm proxy" : "Search proxies"}
+          />
+          {search && (
+            <button type="button" className="m4a-proxy-search-clear" onClick={() => setSearch("")}
+              aria-label={vi ? "Xóa tìm kiếm" : "Clear search"}>
+              <XIcon size={13} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {selectable.length > 0 && (
+        <div className="m4a-proxy-radio-list m4a-proxy-radio-compact" role="radiogroup" aria-label="Proxy">
+          {filtered.length === 0 ? (
+            <p className="m4a-proxy-empty">
+              {vi ? "Không tìm thấy proxy phù hợp." : "No matching proxies."}
+            </p>
+          ) : filtered.map((item) => (
+            <label key={item.id} className={`m4a-proxy-radio-item${value === item.id ? " is-active" : ""}`}>
+              <input type="radio" name={name} value={item.id} checked={value === item.id} disabled={disabled}
+                onChange={() => onChange(item.id)} />
+              <span className="m4a-proxy-radio-main">
+                <strong>{item.label || `${item.host}:${item.port}`}</strong>
+                <small>{item.scheme}://{item.host}:{item.port}</small>
+              </span>
+              <span className="m4a-proxy-radio-badges">
+                <span className="m4a-proxy-count-badge">{item.account_count}</span>
+                <span className={`m4a-proxy-health health-${item.health}`}>{item.health}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      )}
+    </fieldset>
   );
 }
 
@@ -92,7 +159,7 @@ function Muse4aiCreateAccountModal({ proxies, onClose, onCreated }: {
 
   return (
     <Modal open dismissable={!saving} onClose={() => { if (!saving) onClose(); }} labelledBy="m4a-create-account-title">
-      <form className="m4a-modal-form" onSubmit={async (event) => {
+      <form className="m4a-modal-form m4a-create-form" onSubmit={async (event) => {
         event.preventDefault();
         if (saving) return;
         const cleanAlias = alias.trim();
@@ -124,98 +191,250 @@ function Muse4aiCreateAccountModal({ proxies, onClose, onCreated }: {
         onCreated(result.account);
         onClose();
       }}>
-        <h2 id="m4a-create-account-title">{vi ? "Thêm tài khoản Muse4AI" : "Add Muse4AI account"}</h2>
-        <label htmlFor="m4a-new-alias">{vi ? "Tên hiển thị (Alias)" : "Alias"}</label>
-        <input id="m4a-new-alias" type="text" required value={alias} disabled={saving}
-          onChange={(event) => setAlias(event.target.value)} placeholder="Muse Account 1" />
-        <label htmlFor="m4a-new-mode">{vi ? "Chế độ thêm" : "Onboarding mode"}</label>
-        <select id="m4a-new-mode" value={mode} disabled={saving}
-          onChange={(event) => setMode(event.target.value as "browser" | "cookie")}>
-          <option value="browser">{vi ? "Trình duyệt (Tạo bản nháp đăng nhập trên M4A Desktop)" : "Browser (Create draft in M4A Desktop)"}</option>
-          <option value="cookie">{vi ? "Cookie (Nhập cookie và xác thực ngay)" : "Cookie (Import cookies now)"}</option>
-        </select>
+        <div className="m4a-modal-head">
+          <h2 id="m4a-create-account-title">{vi ? "Thêm tài khoản Muse4AI" : "Add Muse4AI account"}</h2>
+          <p className="m4a-modal-sub">
+            {vi
+              ? "Tạo bản nháp trình duyệt trên Desktop hoặc nhập cookie để kích hoạt ngay."
+              : "Create a browser draft on M4A Desktop or import cookies to verify immediately."}
+          </p>
+        </div>
+
+        <div className="m4a-field">
+          <label htmlFor="m4a-new-alias">{vi ? "Tên hiển thị (Alias)" : "Alias"}</label>
+          <input id="m4a-new-alias" type="text" required value={alias} disabled={saving}
+            onChange={(event) => setAlias(event.target.value)} placeholder="Muse Account 1" />
+        </div>
+
+        <fieldset className="m4a-radio-group">
+          <legend>{vi ? "Chế độ thêm" : "Onboarding mode"}</legend>
+          <div className="m4a-seg-switch" role="radiogroup" aria-label={vi ? "Chế độ thêm" : "Onboarding mode"}>
+            <label className={`m4a-seg-option${mode === "browser" ? " is-active" : ""}`}>
+              <input type="radio" name="m4a-add-mode" value="browser" checked={mode === "browser"} disabled={saving}
+                onChange={() => setMode("browser")} />
+              <span>{vi ? "Trình duyệt" : "Browser"}</span>
+            </label>
+            <label className={`m4a-seg-option${mode === "cookie" ? " is-active" : ""}`}>
+              <input type="radio" name="m4a-add-mode" value="cookie" checked={mode === "cookie"} disabled={saving}
+                onChange={() => setMode("cookie")} />
+              <span>Cookies</span>
+            </label>
+          </div>
+          <small className="m4a-paste-hint">
+            {mode === "browser"
+              ? (vi ? "Tạo bản nháp trên Muse4AI Desktop để đăng nhập thủ công." : "Creates a draft on Muse4AI Desktop for manual login.")
+              : (vi ? "Nhập chuỗi Cookie header hoặc JSON export của muse.meta.ai để xác thực ngay." : "Paste Cookie header or JSON export for muse.meta.ai to verify immediately.")}
+          </small>
+        </fieldset>
+
         {mode === "cookie" && (
-          <>
+          <div className="m4a-field">
             <label htmlFor="m4a-new-cookies">Cookies</label>
-            <textarea id="m4a-new-cookies" rows={4} required value={cookies} disabled={saving}
+            <textarea id="m4a-new-cookies" rows={3} required value={cookies} disabled={saving}
               onChange={(event) => setCookies(event.target.value)}
-              placeholder={vi ? "Dán chuỗi cookie hoặc JSON…" : "Paste cookie header or JSON…"} />
-          </>
+              onBlur={() => setCookies((value) => value.trim())}
+              placeholder={vi ? "Dán chuỗi name=value; ... hoặc JSON cookie…" : "Paste name=value; ... header or JSON cookies…"} />
+          </div>
         )}
-        <label htmlFor="m4a-new-proxy">Proxy</label>
-        <ProxySelect id="m4a-new-proxy" value={proxy} proxies={proxies} disabled={saving} vi={vi} onChange={setProxy} />
-        <label className="m4a-check-row">
-          <input type="checkbox" checked={mediaWhenStaffed} disabled={saving}
-            onChange={(event) => setMediaWhenStaffed(event.target.checked)} />
-          <span>{vi ? "Vẫn dùng để tạo ảnh/video khi gắn nhân viên" : "Allow image/video rotation when staffed"}</span>
-        </label>
+
+        <ProxyPicker name="m4a-new-proxy" value={proxy} proxies={proxies} disabled={saving} vi={vi} onChange={setProxy} />
+
+        <div className="m4a-edit-toggles">
+          <label className="m4a-check-row">
+            <input type="checkbox" checked={mediaWhenStaffed} disabled={saving}
+              onChange={(event) => setMediaWhenStaffed(event.target.checked)} />
+            <span>{vi ? "Vẫn dùng để tạo ảnh/video khi gắn nhân viên" : "Allow image/video rotation when staffed"}</span>
+          </label>
+        </div>
         <ErrorMsg text={error} />
-        <div className="actions">
-          <button type="submit" className="btn" disabled={saving}>{saving ? t("common.saving") : (vi ? "Thêm tài khoản" : "Add account")}</button>
-          <button type="button" className="btn-ghost" disabled={saving} onClick={onClose}>{t("common.cancel")}</button>
+        <div className="m4a-modal-footer">
+          <span />
+          <div className="actions">
+            <button type="button" className="btn-ghost" disabled={saving} onClick={onClose}>{t("common.cancel")}</button>
+            <button type="submit" className="btn" disabled={saving}>{saving ? t("common.saving") : (vi ? "Thêm tài khoản" : "Add account")}</button>
+          </div>
         </div>
       </form>
     </Modal>
   );
 }
 
-function Muse4aiProxiesModal({ proxies, onClose, onChanged }: {
-  proxies: Muse4aiProxy[];
+interface ParsedProxyString {
+  scheme?: "http" | "https" | "socks5";
+  host: string;
+  port: string;
+  username?: string;
+  password?: string;
+}
+
+function parseProxyPaste(raw: string): ParsedProxyString | null {
+  let text = raw.trim();
+  if (!text || /\s/.test(text)) return null;
+
+  let scheme: ParsedProxyString["scheme"];
+  const schemeMatch = text.match(/^(https?|socks5):\/\/(.+)$/i);
+  if (schemeMatch) {
+    scheme = schemeMatch[1].toLowerCase() as "http" | "https" | "socks5";
+    text = schemeMatch[2];
+  }
+
+  const atIndex = text.lastIndexOf("@");
+  if (atIndex > 0) {
+    const creds = text.slice(0, atIndex);
+    const addr = text.slice(atIndex + 1);
+    const colonInCreds = creds.indexOf(":");
+    const addrMatch = addr.match(/^([^:]+):(\d{1,5})$/);
+    if (colonInCreds > 0 && addrMatch) {
+      const portNum = Number(addrMatch[2]);
+      if (portNum >= 1 && portNum <= 65535) {
+        return {
+          ...(scheme ? { scheme } : {}),
+          host: addrMatch[1],
+          port: String(portNum),
+          username: creds.slice(0, colonInCreds),
+          password: creds.slice(colonInCreds + 1),
+        };
+      }
+    }
+  }
+
+  const fourPart = text.match(/^([^:]+):(\d{1,5}):([^:]+):(.+)$/);
+  if (fourPart) {
+    const portNum = Number(fourPart[2]);
+    if (portNum >= 1 && portNum <= 65535) {
+      return {
+        ...(scheme ? { scheme } : {}),
+        host: fourPart[1],
+        port: String(portNum),
+        username: fourPart[3],
+        password: fourPart[4],
+      };
+    }
+  }
+
+  const twoPart = text.match(/^([^:]+):(\d{1,5})$/);
+  if (twoPart) {
+    const portNum = Number(twoPart[2]);
+    if (portNum >= 1 && portNum <= 65535) {
+      return {
+        ...(scheme ? { scheme } : {}),
+        host: twoPart[1],
+        port: String(portNum),
+      };
+    }
+  }
+
+  return null;
+}
+
+function Muse4aiProxyModal({ proxyToEdit, onClose, onSaved }: {
+  proxyToEdit: Muse4aiProxy | null;
   onClose: () => void;
-  onChanged: (proxies: Muse4aiProxy[]) => void;
+  onSaved: () => Promise<void> | void;
 }) {
   const { lang, t } = useLang();
   const vi = lang === "vi";
-  const [items, setItems] = useState<Muse4aiProxy[]>(proxies);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [scheme, setScheme] = useState<"http" | "https" | "socks5">("http");
-  const [host, setHost] = useState("");
-  const [port, setPort] = useState("8080");
-  const [label, setLabel] = useState("");
+  const [addMode, setAddMode] = useState<"single" | "bulk">("single");
+  const [label, setLabel] = useState(proxyToEdit?.label ?? "");
+  const [scheme, setScheme] = useState<"http" | "https" | "socks5">(
+    proxyToEdit && proxyToEdit.scheme !== "direct" ? proxyToEdit.scheme : "http",
+  );
+  const [host, setHost] = useState(proxyToEdit?.host ?? "");
+  const [port, setPort] = useState(proxyToEdit ? String(proxyToEdit.port) : "8080");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [clearAuth, setClearAuth] = useState(false);
+  const [bulkText, setBulkText] = useState("");
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [testingId, setTestingId] = useState<string | null>(null);
   const [error, setError] = useState("");
 
-  useEffect(() => { setItems(proxies); }, [proxies]);
+  const bulkLines = bulkText
+    .split(/\r?\n/)
+    .map((raw, idx) => ({ lineNumber: idx + 1, raw: raw.trim() }))
+    .filter((entry) => entry.raw.length > 0)
+    .map((entry) => ({ ...entry, parsed: parseProxyPaste(entry.raw) }));
+  const validBulk = bulkLines.filter((entry): entry is { lineNumber: number; raw: string; parsed: ParsedProxyString } => Boolean(entry.parsed));
+  const invalidBulk = bulkLines.filter((entry) => !entry.parsed);
 
-  function resetForm() {
-    setEditingId(null);
-    setScheme("http");
-    setHost("");
-    setPort("8080");
-    setLabel("");
-    setUsername("");
-    setPassword("");
-    setClearAuth(false);
-    setError("");
-  }
-
-  function startEdit(proxy: Muse4aiProxy) {
-    setEditingId(proxy.id);
-    setScheme(proxy.scheme === "direct" ? "http" : proxy.scheme);
-    setHost(proxy.host);
-    setPort(String(proxy.port));
-    setLabel(proxy.label);
-    setUsername("");
-    setPassword("");
-    setClearAuth(false);
-    setError("");
-  }
-
-  async function refreshList() {
-    const res = await listMuse4aiProxies();
-    if (!res.error) {
-      setItems(res.proxies);
-      onChanged(res.proxies);
+  function handleFieldPaste(event: React.ClipboardEvent<HTMLInputElement>) {
+    const text = event.clipboardData.getData("text");
+    const parsed = parseProxyPaste(text);
+    if (!parsed) return;
+    event.preventDefault();
+    if (parsed.scheme) setScheme(parsed.scheme);
+    setHost(parsed.host);
+    setPort(parsed.port);
+    if (parsed.username !== undefined) {
+      setUsername(parsed.username);
+      setClearAuth(false);
     }
+    if (parsed.password !== undefined) {
+      setPassword(parsed.password);
+      setClearAuth(false);
+    }
+    toast(vi ? "Đã tự tách thông tin proxy." : "Parsed proxy string.");
   }
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (busy) return;
+
+    if (!proxyToEdit && addMode === "bulk") {
+      if (bulkLines.length === 0) {
+        setError(vi ? "Vui lòng nhập ít nhất 1 dòng proxy." : "Please enter at least 1 proxy line.");
+        return;
+      }
+      if (invalidBulk.length > 0) {
+        setError(vi
+          ? `Có ${invalidBulk.length} dòng không đúng định dạng (dòng ${invalidBulk.slice(0, 3).map((i) => i.lineNumber).join(", ")}).`
+          : `${invalidBulk.length} invalid line(s) (line ${invalidBulk.slice(0, 3).map((i) => i.lineNumber).join(", ")}).`);
+        return;
+      }
+      setBusy(true);
+      setError("");
+      setBulkProgress({ done: 0, total: validBulk.length });
+      const labelPrefix = label.trim();
+      const failedLines: string[] = [];
+      const failErrors: string[] = [];
+      let addedCount = 0;
+
+      for (let i = 0; i < validBulk.length; i += 1) {
+        const { raw, parsed } = validBulk[i];
+        const res = await createMuse4aiProxy({
+          scheme: parsed.scheme ?? scheme,
+          host: parsed.host,
+          port: Number(parsed.port),
+          ...(labelPrefix ? { label: `${labelPrefix}-${i + 1}` } : {}),
+          ...(parsed.username ? { username: parsed.username } : {}),
+          ...(parsed.password ? { password: parsed.password } : {}),
+        });
+        if (res.proxy && !res.error) {
+          addedCount += 1;
+        } else {
+          failedLines.push(raw);
+          failErrors.push(`${raw} (${res.error || t("api.failed")})`);
+        }
+        setBulkProgress({ done: i + 1, total: validBulk.length });
+      }
+
+      setBusy(false);
+      setBulkProgress(null);
+      if (addedCount > 0) {
+        await onSaved();
+      }
+      if (failedLines.length === 0) {
+        toast(vi ? `Đã thêm ${addedCount} proxy.` : `Added ${addedCount} proxies.`);
+        onClose();
+      } else {
+        setBulkText(failedLines.join("\n"));
+        setError(vi
+          ? `Đã thêm ${addedCount}/${validBulk.length} proxy. Lỗi: ${failErrors.slice(0, 3).join("; ")}`
+          : `Added ${addedCount}/${validBulk.length} proxies. Failed: ${failErrors.slice(0, 3).join("; ")}`);
+      }
+      return;
+    }
+
     const cleanHost = host.trim();
     const numericPort = Number(port);
     if (!cleanHost || !Number.isInteger(numericPort) || numericPort < 1 || numericPort > 65535) {
@@ -224,8 +443,8 @@ function Muse4aiProxiesModal({ proxies, onClose, onChanged }: {
     }
     setBusy(true);
     setError("");
-    const result = editingId
-      ? await updateMuse4aiProxy(editingId, {
+    const result = proxyToEdit
+      ? await updateMuse4aiProxy(proxyToEdit.id, {
         scheme,
         host: cleanHost,
         port: numericPort,
@@ -247,12 +466,194 @@ function Muse4aiProxiesModal({ proxies, onClose, onChanged }: {
       setError(result.error || t("api.failed"));
       return;
     }
-    toast(editingId
+    toast(proxyToEdit
       ? (vi ? "Đã cập nhật proxy." : "Proxy updated.")
       : (vi ? "Đã thêm proxy." : "Proxy added."));
-    resetForm();
-    await refreshList();
+    await onSaved();
+    onClose();
   }
+
+  return (
+    <Modal open dismissable={!busy} onClose={() => { if (!busy) onClose(); }} labelledBy="m4a-proxy-modal-title">
+      <form className="m4a-modal-form m4a-proxy-vertical-form" onSubmit={handleSubmit}>
+        <h2 id="m4a-proxy-modal-title">
+          {proxyToEdit ? (vi ? "Sửa proxy" : "Edit proxy") : (vi ? "Thêm proxy mới" : "Add new proxy")}
+        </h2>
+        {!proxyToEdit && (
+          <div className="m4a-seg-switch" role="radiogroup" aria-label={vi ? "Kiểu thêm proxy" : "Proxy add mode"}>
+            <label className={`m4a-seg-option${addMode === "single" ? " is-active" : ""}`}>
+              <input type="radio" name="m4a-proxy-add-mode" value="single" checked={addMode === "single"} disabled={busy}
+                onChange={() => { setAddMode("single"); setError(""); }} />
+              <span>{vi ? "Thêm 1 proxy" : "Single"}</span>
+            </label>
+            <label className={`m4a-seg-option${addMode === "bulk" ? " is-active" : ""}`}>
+              <input type="radio" name="m4a-proxy-add-mode" value="bulk" checked={addMode === "bulk"} disabled={busy}
+                onChange={() => { setAddMode("bulk"); setError(""); }} />
+              <span>{vi ? "Thêm nhiều (từng dòng)" : "Bulk (line by line)"}</span>
+            </label>
+          </div>
+        )}
+
+        {!proxyToEdit && addMode === "bulk" ? (
+          <>
+            <div className="m4a-edit-row-2">
+              <div className="m4a-field">
+                <label htmlFor="m4a-px-bulk-label">{vi ? "Tiền tố nhãn (tùy chọn)" : "Label prefix (optional)"}</label>
+                <input id="m4a-px-bulk-label" type="text" value={label} disabled={busy}
+                  onChange={(event) => setLabel(event.target.value)} placeholder="US (→ US-1, US-2…)" />
+              </div>
+              <div className="m4a-field">
+                <label htmlFor="m4a-px-bulk-scheme">{vi ? "Giao thức mặc định" : "Default scheme"}</label>
+                <select id="m4a-px-bulk-scheme" value={scheme} disabled={busy}
+                  onChange={(event) => setScheme(event.target.value as "http" | "https" | "socks5")}>
+                  <option value="http">HTTP</option>
+                  <option value="https">HTTPS</option>
+                  <option value="socks5">SOCKS5</option>
+                </select>
+              </div>
+            </div>
+            <div className="m4a-field">
+              <label htmlFor="m4a-px-bulk-text">{vi ? "Danh sách proxy (mỗi dòng 1 proxy)" : "Proxy list (one per line)"}</label>
+              <textarea
+                id="m4a-px-bulk-text"
+                rows={7}
+                value={bulkText}
+                disabled={busy}
+                onChange={(event) => setBulkText(event.target.value)}
+                placeholder={"1.2.3.4:8080:user:pass\nsocks5://user:pass@5.6.7.8:1080\n9.10.11.12:3128"}
+              />
+              <small className="m4a-paste-hint">
+                {bulkLines.length === 0
+                  ? (vi ? "Hỗ trợ host:port, host:port:user:pass, user:pass@host:port, hoặc scheme://..." : "Supports host:port, host:port:user:pass, user:pass@host:port, or scheme://...")
+                  : (vi
+                    ? `Đã nhận diện ${validBulk.length}/${bulkLines.length} dòng hợp lệ${invalidBulk.length ? ` · ${invalidBulk.length} dòng lỗi (dòng ${invalidBulk.slice(0, 3).map((i) => i.lineNumber).join(", ")})` : ""}.`
+                    : `Parsed ${validBulk.length}/${bulkLines.length} valid line(s)${invalidBulk.length ? ` · ${invalidBulk.length} invalid (line ${invalidBulk.slice(0, 3).map((i) => i.lineNumber).join(", ")})` : ""}.`)}
+              </small>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="m4a-field">
+              <label htmlFor="m4a-px-label">{vi ? "Nhãn" : "Label"}</label>
+              <input id="m4a-px-label" type="text" value={label} disabled={busy}
+                onPaste={handleFieldPaste}
+                onChange={(event) => setLabel(event.target.value)} placeholder="US-1" />
+            </div>
+            <div className="m4a-field">
+              <label htmlFor="m4a-px-scheme">{vi ? "Giao thức" : "Scheme"}</label>
+              <select id="m4a-px-scheme" value={scheme} disabled={busy}
+                onChange={(event) => setScheme(event.target.value as "http" | "https" | "socks5")}>
+                <option value="http">HTTP</option>
+                <option value="https">HTTPS</option>
+                <option value="socks5">SOCKS5</option>
+              </select>
+            </div>
+            <div className="m4a-field">
+              <label htmlFor="m4a-px-host">Host</label>
+              <input id="m4a-px-host" type="text" required value={host} disabled={busy}
+                onPaste={handleFieldPaste}
+                onChange={(event) => setHost(event.target.value)} placeholder="127.0.0.1" />
+            </div>
+            <div className="m4a-field">
+              <label htmlFor="m4a-px-port">Port</label>
+              <input id="m4a-px-port" type="number" min={1} max={65535} required value={port} disabled={busy}
+                onPaste={handleFieldPaste}
+                onChange={(event) => setPort(event.target.value)} />
+            </div>
+            <div className="m4a-field">
+              <label htmlFor="m4a-px-user">{vi ? "Username (tùy chọn)" : "Username (optional)"}</label>
+              <input id="m4a-px-user" type="text" value={username} disabled={busy || clearAuth} autoComplete="off"
+                onPaste={handleFieldPaste}
+                onChange={(event) => setUsername(event.target.value)} />
+            </div>
+            <div className="m4a-field">
+              <label htmlFor="m4a-px-pass">{vi ? "Password (tùy chọn)" : "Password (optional)"}</label>
+              <input id="m4a-px-pass" type="password" value={password} disabled={busy || clearAuth} autoComplete="new-password"
+                onPaste={handleFieldPaste}
+                onChange={(event) => setPassword(event.target.value)} />
+            </div>
+            <small className="m4a-paste-hint">
+              {vi
+                ? "Mẹo: Dán trực tiếp chuỗi host:port:user:pass hoặc user:pass@host:port vào bất kỳ ô nào."
+                : "Tip: Paste host:port:user:pass or user:pass@host:port into any field."}
+            </small>
+            {proxyToEdit && (
+              <label className="m4a-check-row">
+                <input type="checkbox" checked={clearAuth} disabled={busy}
+                  onChange={(event) => setClearAuth(event.target.checked)} />
+                <span>{vi ? "Xóa thông tin đăng nhập proxy hiện có" : "Clear saved proxy credentials"}</span>
+              </label>
+            )}
+          </>
+        )}
+        <ErrorMsg text={error} />
+        <div className="m4a-modal-footer">
+          <span />
+          <div className="actions">
+            <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>
+              {t("common.cancel")}
+            </button>
+            <button type="submit" className="btn" disabled={busy || (addMode === "bulk" && !proxyToEdit && validBulk.length === 0)}>
+              {busy
+                ? (bulkProgress
+                  ? (vi ? `Đang thêm ${bulkProgress.done}/${bulkProgress.total}…` : `Adding ${bulkProgress.done}/${bulkProgress.total}…`)
+                  : t("common.saving"))
+                : proxyToEdit
+                  ? (vi ? "Cập nhật proxy" : "Update proxy")
+                  : addMode === "bulk"
+                    ? (vi ? `Thêm ${validBulk.length} proxy` : `Add ${validBulk.length} proxies`)
+                    : (vi ? "Thêm proxy" : "Add proxy")}
+            </button>
+          </div>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+export function Muse4aiProxiesView({ ready, refreshTick = 0, createOpen = false, onCloseCreate, onConnect, onChanged }: {
+  ready: boolean;
+  refreshTick?: number;
+  createOpen?: boolean;
+  onCloseCreate?: () => void;
+  onConnect?: () => void;
+  onChanged?: () => void;
+}) {
+  const { lang, t } = useLang();
+  const vi = lang === "vi";
+  const [items, setItems] = useState<Muse4aiProxy[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [viewMode, setViewMode] = useState<"cards" | "table">("cards");
+  const [healthFilter, setHealthFilter] = useState<"all" | "healthy" | "failed" | "untested">("all");
+  const [query, setQuery] = useState("");
+  const [proxyToEdit, setProxyToEdit] = useState<Muse4aiProxy | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [busy, setBusy] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [error, setError] = useState("");
+
+  const refreshList = useCallback(async () => {
+    if (!ready) return;
+    setLoading(true);
+    const res = await listMuse4aiProxies();
+    setLoading(false);
+    if (res.error) {
+      setError(res.error);
+      return;
+    }
+    setError("");
+    setItems(res.proxies);
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(res.proxies.map((p) => p.id));
+      const next = new Set([...prev].filter((id) => valid.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [ready]);
+
+  useEffect(() => {
+    void refreshList();
+  }, [refreshList, refreshTick]);
 
   async function handleTest(proxyId: string) {
     if (testingId || busy) return;
@@ -264,9 +665,7 @@ function Muse4aiProxiesModal({ proxies, onClose, onChanged }: {
       setError(result.error || t("api.failed"));
       return;
     }
-    const next = items.map((item) => item.id === result.proxy!.id ? result.proxy! : item);
-    setItems(next);
-    onChanged(next);
+    setItems((prev) => prev.map((item) => item.id === result.proxy!.id ? result.proxy! : item));
     if (result.proxy.health === "failed") {
       const msg = result.proxy.last_error || (vi ? "Kiểm tra proxy thất bại." : "Proxy test failed.");
       setError(msg);
@@ -286,143 +685,513 @@ function Muse4aiProxiesModal({ proxies, onClose, onChanged }: {
       setError(result.error);
       return;
     }
-    if (editingId === proxyId) resetForm();
+    setSelectedIds((prev) => {
+      if (!prev.has(proxyId)) return prev;
+      const next = new Set(prev);
+      next.delete(proxyId);
+      return next;
+    });
     toast(vi ? "Đã xóa proxy." : "Proxy deleted.");
     await refreshList();
+    onChanged?.();
   }
 
-  const visibleProxies = items.filter((item) => !item.is_direct && item.scheme !== "direct");
+  if (!ready) {
+    return (
+      <section className="m4a-pane">
+        <button type="button" className="btn" onClick={onConnect}>
+          {vi ? "Kết nối Muse4AI" : "Connect Muse4AI"}
+        </button>
+      </section>
+    );
+  }
+
+  function detectIpVersion(value: string | null | undefined): "IPv4" | "IPv6" | null {
+    const clean = value?.trim();
+    if (!clean) return null;
+    if (/^\d{1,3}\.\d{1,3}\.[\dx*]+\.[\dx*]+$/i.test(clean)) return "IPv4";
+    if (clean.includes(":") && /^[0-9a-f:.*x]+$/i.test(clean)) return "IPv6";
+    return null;
+  }
+
+  function resolveIpInfo(proxy: Muse4aiProxy): { ip: string | null; version: "IPv4" | "IPv6" | null } {
+    const exitIp = proxy.exit_ip_masked?.trim() || null;
+    if (exitIp) return { ip: exitIp, version: detectIpVersion(exitIp) };
+    const hostVer = detectIpVersion(proxy.host);
+    if (hostVer) return { ip: proxy.host, version: hostVer };
+    return { ip: null, version: null };
+  }
+
+  function resolveRegion(proxy: Muse4aiProxy): string | null {
+    return proxy.region?.trim() || proxy.country?.trim() || null;
+  }
+
+  const allProxies = items.filter((item) => !item.is_direct && item.scheme !== "direct");
+  const healthyCount = allProxies.filter((p) => p.health === "healthy").length;
+  const failedCount = allProxies.filter((p) => p.health === "failed").length;
+  const untestedCount = allProxies.filter((p) => p.health === "untested" || p.health === "testing").length;
+  const authCount = allProxies.filter((p) => p.has_auth).length;
+  const totalAssignedAccounts = allProxies.reduce((sum, p) => sum + (p.account_count || 0), 0);
+
+  const search = query.trim().toLowerCase();
+  const visibleProxies = allProxies.filter((proxy) => {
+    if (healthFilter === "healthy" && proxy.health !== "healthy") return false;
+    if (healthFilter === "failed" && proxy.health !== "failed") return false;
+    if (healthFilter === "untested" && proxy.health !== "untested" && proxy.health !== "testing") return false;
+    if (!search) return true;
+    return [proxy.label, proxy.host, String(proxy.port), proxy.scheme, proxy.health, proxy.country, proxy.region, proxy.exit_ip_masked]
+      .some((val) => val?.toLowerCase().includes(search));
+  });
+
+  const visibleSelectedCount = visibleProxies.filter((proxy) => selectedIds.has(proxy.id)).length;
+  const allVisibleSelected = visibleProxies.length > 0 && visibleSelectedCount === visibleProxies.length;
+
+  function toggleOne(proxyId: string, checked: boolean) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(proxyId);
+      else next.delete(proxyId);
+      return next;
+    });
+  }
+
+  function toggleAllVisible(checked: boolean) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const proxy of visibleProxies) {
+        if (checked) next.add(proxy.id);
+        else next.delete(proxy.id);
+      }
+      return next;
+    });
+  }
+
+  async function handleBulkDelete() {
+    if (busy || testingId || selectedIds.size === 0) return;
+    const ids = [...selectedIds];
+    setBusy(true);
+    setError("");
+    let failed = 0;
+    let lastError = "";
+    for (const id of ids) {
+      const result = await deleteMuse4aiProxy(id);
+      if (result.error) {
+        failed += 1;
+        lastError = result.error;
+      }
+    }
+    setBusy(false);
+    setSelectedIds(new Set());
+    if (failed > 0) {
+      setError(lastError || (vi ? `Không thể xóa ${failed} proxy.` : `Failed to delete ${failed} proxies.`));
+    } else {
+      toast(vi ? `Đã xóa ${ids.length} proxy.` : `Deleted ${ids.length} proxies.`);
+    }
+    await refreshList();
+    onChanged?.();
+  }
+
+  function renderHealth(proxy: Muse4aiProxy) {
+    const healthLabel = proxy.health === "healthy"
+      ? (vi ? "Hoạt động" : "Healthy")
+      : proxy.health === "failed"
+        ? (vi ? "Lỗi" : "Failed")
+        : proxy.health === "testing"
+          ? (vi ? "Đang thử" : "Testing")
+          : (vi ? "Chưa thử" : "Untested");
+
+    return (
+      <div className="m4a-proxy-status-wrap">
+        <div className="m4a-proxy-badges">
+          <span className={`m4a-badge m4a-badge-health health-${proxy.health}`}>
+            <span className="m4a-badge-dot" aria-hidden="true" />
+            {healthLabel}
+          </span>
+          {typeof proxy.latency_ms === "number" && (
+            <span className="m4a-badge m4a-badge-metric">{proxy.latency_ms}ms</span>
+          )}
+        </div>
+        {proxy.health === "failed" && proxy.last_error && (
+          <div className="m4a-proxy-error-note" title={proxy.last_error}>{proxy.last_error}</div>
+        )}
+      </div>
+    );
+  }
+
+  function renderActions(proxy: Muse4aiProxy) {
+    return (
+      <div className="m4a-proxy-actions">
+        <button type="button" className="btn-ghost btn-sm m4a-with-icon" disabled={Boolean(testingId) || busy}
+          onClick={() => void handleTest(proxy.id)}>
+          <ActivityIcon size={13} />
+          <span>{testingId === proxy.id ? (vi ? "Đang check…" : "Checking…") : "Check region"}</span>
+        </button>
+        <button type="button" className="btn-ghost btn-sm m4a-with-icon" disabled={Boolean(testingId) || busy}
+          onClick={() => setProxyToEdit(proxy)}>
+          <EditIcon size={13} />
+          <span>{t("common.edit")}</span>
+        </button>
+        <button type="button" className="btn-ghost btn-sm m4a-with-icon m4a-danger-btn" disabled={Boolean(testingId) || busy}
+          onClick={() => void handleDelete(proxy.id)}>
+          <TrashIcon size={13} />
+          <span>{vi ? "Xóa" : "Delete"}</span>
+        </button>
+      </div>
+    );
+  }
 
   return (
-    <Modal open dismissable={!busy && !testingId} onClose={() => { if (!busy && !testingId) onClose(); }} labelledBy="m4a-proxies-title">
-      <div className="m4a-proxies-modal">
-        <h2 id="m4a-proxies-title">{vi ? "Quản lý Proxy Muse4AI" : "Manage Muse4AI Proxies"}</h2>
-        <form className="m4a-proxy-form" onSubmit={handleSubmit}>
-          <div className="m4a-proxy-grid">
-            <div>
-              <label htmlFor="m4a-px-scheme">{vi ? "Giao thức" : "Scheme"}</label>
-              <select id="m4a-px-scheme" value={scheme} disabled={busy}
-                onChange={(event) => setScheme(event.target.value as "http" | "https" | "socks5")}>
-                <option value="http">HTTP</option>
-                <option value="https">HTTPS</option>
-                <option value="socks5">SOCKS5</option>
-              </select>
-            </div>
-            <div>
-              <label htmlFor="m4a-px-host">Host</label>
-              <input id="m4a-px-host" type="text" required value={host} disabled={busy}
-                onChange={(event) => setHost(event.target.value)} placeholder="127.0.0.1" />
-            </div>
-            <div>
-              <label htmlFor="m4a-px-port">Port</label>
-              <input id="m4a-px-port" type="number" min={1} max={65535} required value={port} disabled={busy}
-                onChange={(event) => setPort(event.target.value)} />
-            </div>
-            <div>
-              <label htmlFor="m4a-px-label">{vi ? "Nhãn" : "Label"}</label>
-              <input id="m4a-px-label" type="text" value={label} disabled={busy}
-                onChange={(event) => setLabel(event.target.value)} placeholder="US-1" />
-            </div>
-            <div>
-              <label htmlFor="m4a-px-user">{vi ? "Username (tùy chọn)" : "Username (optional)"}</label>
-              <input id="m4a-px-user" type="text" value={username} disabled={busy || clearAuth} autoComplete="off"
-                onChange={(event) => setUsername(event.target.value)} />
-            </div>
-            <div>
-              <label htmlFor="m4a-px-pass">{vi ? "Password (tùy chọn)" : "Password (optional)"}</label>
-              <input id="m4a-px-pass" type="password" value={password} disabled={busy || clearAuth} autoComplete="new-password"
-                onChange={(event) => setPassword(event.target.value)} />
-            </div>
+    <section className="admin-pane fade m4a-proxies-page" aria-label={t("mc.tabProxies")}>
+      <div className="overview-scroll">
+        <div className="admin-kpi-grid">
+          <div className="admin-kpi-card">
+            <span className="admin-kpi-label">{vi ? "Tổng số Proxy" : "Total Proxies"}</span>
+            <strong className="admin-kpi-value">{allProxies.length}</strong>
+            <span className="admin-kpi-sub">
+              {vi ? `${authCount} có xác thực · ${allProxies.length - authCount} không auth` : `${authCount} with auth · ${allProxies.length - authCount} open`}
+            </span>
           </div>
-          {editingId && (
-            <label className="m4a-check-row">
-              <input type="checkbox" checked={clearAuth} disabled={busy}
-                onChange={(event) => setClearAuth(event.target.checked)} />
-              <span>{vi ? "Xóa thông tin đăng nhập proxy hiện có" : "Clear saved proxy credentials"}</span>
-            </label>
-          )}
-          <div className="actions">
-            <button type="submit" className="btn btn-sm" disabled={busy}>
-              {editingId ? (vi ? "Cập nhật proxy" : "Update proxy") : (vi ? "Thêm proxy" : "Add proxy")}
-            </button>
-            {editingId && (
-              <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={resetForm}>
-                {vi ? "Hủy sửa" : "Cancel edit"}
+          <div className="admin-kpi-card tone-ok">
+            <span className="admin-kpi-label">{vi ? "Đang hoạt động" : "Healthy"}</span>
+            <strong className="admin-kpi-value">{healthyCount}</strong>
+            <span className="admin-kpi-sub">
+              {allProxies.length > 0
+                ? `${Math.round((healthyCount / allProxies.length) * 100)}% ${vi ? "khả dụng" : "available"}`
+                : (vi ? "Chưa có dữ liệu" : "No data")}
+            </span>
+          </div>
+          <div className={`admin-kpi-card ${failedCount > 0 ? "tone-bad" : "tone-wait"}`}>
+            <span className="admin-kpi-label">{vi ? "Lỗi / Chưa thử" : "Failed / Untested"}</span>
+            <strong className="admin-kpi-value">{failedCount + untestedCount}</strong>
+            <span className="admin-kpi-sub">
+              {vi ? `${failedCount} lỗi · ${untestedCount} chưa thử` : `${failedCount} failed · ${untestedCount} untested`}
+            </span>
+          </div>
+          <div className="admin-kpi-card tone-busy">
+            <span className="admin-kpi-label">{vi ? "Tài khoản đã gắn" : "Assigned Accounts"}</span>
+            <strong className="admin-kpi-value">{totalAssignedAccounts}</strong>
+            <span className="admin-kpi-sub">
+              {vi ? "Tổng lượt gán trên các proxy" : "Total accounts routed via proxies"}
+            </span>
+          </div>
+        </div>
+
+        <div className="admin-toolbar">
+          <div className="filter-bar" role="tablist" aria-label={vi ? "Lọc trạng thái proxy" : "Filter proxy health"}>
+            {([
+              ["all", vi ? "Tất cả" : "All", allProxies.length],
+              ["healthy", vi ? "Hoạt động" : "Healthy", healthyCount],
+              ["failed", vi ? "Lỗi" : "Failed", failedCount],
+              ["untested", vi ? "Chưa thử" : "Untested", untestedCount],
+            ] as const).map(([key, label, count]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={healthFilter === key}
+                className={`filter-bar-tab${healthFilter === key ? " on" : ""}`}
+                onClick={() => setHealthFilter(key)}
+              >
+                <span>{label}</span>
+                <span className="filter-bar-count">{count}</span>
               </button>
+            ))}
+          </div>
+
+          <div className="filter-bar" role="group" aria-label={t("agents.viewMode")}>
+            {(["cards", "table"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                className={`filter-bar-tab${viewMode === mode ? " on" : ""}`}
+                aria-pressed={viewMode === mode}
+                onClick={() => setViewMode(mode)}
+              >
+                {t(mode === "cards" ? "agents.viewCards" : "agents.viewTable")}
+              </button>
+            ))}
+          </div>
+
+          <div className="admin-search">
+            <SearchIcon size={14} className="admin-search-icon" />
+            <input
+              type="search"
+              value={query}
+              placeholder={vi ? "Tìm proxy theo nhãn, host, IP, quốc gia…" : "Search proxies by label, host, IP, country…"}
+              aria-label={vi ? "Tìm kiếm proxy" : "Search proxies"}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </div>
+        </div>
+
+        <ErrorMsg text={error} />
+
+        {visibleProxies.length > 0 && (viewMode === "cards" || selectedIds.size > 0) && (
+          <div className="m4a-proxy-select-strip">
+            {viewMode === "cards" ? (
+              <label className="m4a-check-row m4a-proxy-select-all">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  disabled={busy || Boolean(testingId)}
+                  onChange={(event) => toggleAllVisible(event.target.checked)}
+                />
+                <span>{vi ? `Chọn tất cả (${visibleProxies.length})` : `Select all (${visibleProxies.length})`}</span>
+              </label>
+            ) : (
+              <span className="m4a-proxy-selected-label">
+                {vi ? `Đã chọn ${selectedIds.size} proxy` : `${selectedIds.size} selected`}
+              </span>
+            )}
+            {selectedIds.size > 0 && (
+              <div className="m4a-proxy-bulk-actions">
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  disabled={busy || Boolean(testingId)}
+                  onClick={() => setSelectedIds(new Set())}
+                >
+                  {vi ? "Bỏ chọn" : "Clear"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm m4a-with-icon m4a-danger-btn"
+                  disabled={busy || Boolean(testingId)}
+                  onClick={() => void handleBulkDelete()}
+                >
+                  <TrashIcon size={13} />
+                  <span>{vi ? `Xóa đã chọn (${selectedIds.size})` : `Delete selected (${selectedIds.size})`}</span>
+                </button>
+              </div>
             )}
           </div>
-        </form>
-        <ErrorMsg text={error} />
-        <div className="m4a-proxy-list">
-          {visibleProxies.length === 0 ? (
-            <p className="m4a-empty">{vi ? "Chưa có proxy nào." : "No proxies configured."}</p>
-          ) : visibleProxies.map((proxy) => (
-            <div key={proxy.id} className="m4a-proxy-row">
-              <div className="m4a-proxy-info">
-                <strong>{proxy.label || `${proxy.host}:${proxy.port}`}</strong>
-                <span className="m4a-proxy-meta">
-                  {proxy.scheme}://{proxy.host}:{proxy.port}
-                  {proxy.has_auth ? (vi ? " · Có auth" : " · Auth") : ""}
-                  {` · ${proxy.account_count} ${vi ? "tài khoản" : "accounts"}`}
-                </span>
-                <span className={`m4a-proxy-health health-${proxy.health}`}>
-                  {proxy.health}
-                  {proxy.exit_ip_masked ? ` · ${proxy.exit_ip_masked}` : ""}
-                  {proxy.country ? ` (${proxy.country})` : ""}
-                  {typeof proxy.latency_ms === "number" ? ` · ${proxy.latency_ms}ms` : ""}
-                  {proxy.health === "failed" && proxy.last_error ? ` — ${proxy.last_error}` : ""}
-                </span>
-              </div>
-              <div className="m4a-proxy-actions">
-                <button type="button" className="btn-ghost btn-sm" disabled={Boolean(testingId) || busy}
-                  onClick={() => void handleTest(proxy.id)}>
-                  {testingId === proxy.id ? (vi ? "Đang thử…" : "Testing…") : (vi ? "Kiểm tra" : "Test")}
-                </button>
-                <button type="button" className="btn-ghost btn-sm" disabled={Boolean(testingId) || busy}
-                  onClick={() => startEdit(proxy)}>
-                  {t("common.edit")}
-                </button>
-                <button type="button" className="btn-ghost btn-sm" disabled={Boolean(testingId) || busy}
-                  onClick={() => void handleDelete(proxy.id)}>
-                  {vi ? "Xóa" : "Delete"}
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-        <div className="actions">
-          <button type="button" className="btn-ghost" disabled={busy || Boolean(testingId)} onClick={onClose}>
-            {vi ? "Đóng" : "Close"}
-          </button>
-        </div>
+        )}
+
+        {loading && allProxies.length === 0 ? (
+          <p className="m4a-empty">{vi ? "Đang tải danh sách proxy…" : "Loading proxies…"}</p>
+        ) : allProxies.length === 0 ? (
+          <p className="m4a-empty">{vi ? "Chưa có proxy nào." : "No proxies configured."}</p>
+        ) : visibleProxies.length === 0 ? (
+          <p className="m4a-empty">{vi ? "Không tìm thấy proxy phù hợp." : "No matching proxies found."}</p>
+        ) : viewMode === "cards" ? (
+          <div className="agent-admin-grid m4a-proxy-card-grid" aria-busy={loading}>
+            {visibleProxies.map((proxy) => {
+              const checked = selectedIds.has(proxy.id);
+              const healthLabel = proxy.health === "healthy"
+                ? (vi ? "Hoạt động" : "Healthy")
+                : proxy.health === "failed"
+                  ? (vi ? "Lỗi" : "Failed")
+                  : proxy.health === "testing"
+                    ? (vi ? "Đang thử" : "Testing")
+                    : (vi ? "Chưa thử" : "Untested");
+              const fullAddress = `${proxy.scheme}://${proxy.host}:${proxy.port}`;
+              const ipInfo = resolveIpInfo(proxy);
+              const regionText = resolveRegion(proxy);
+              return (
+                <article key={proxy.id} className={`agent-card m4a-proxy-card${checked ? " is-selected" : ""} edge-${
+                  proxy.health === "healthy" ? "ok" : proxy.health === "failed" ? "bad" : "idle"
+                }`}>
+                  <div className="m4a-proxy-card-top">
+                    <label className="m4a-proxy-select-wrap">
+                      <input
+                        type="checkbox"
+                        className="m4a-proxy-check"
+                        checked={checked}
+                        disabled={busy || Boolean(testingId)}
+                        aria-label={vi ? `Chọn proxy ${proxy.label || proxy.host}` : `Select proxy ${proxy.label || proxy.host}`}
+                        onChange={(event) => toggleOne(proxy.id, event.target.checked)}
+                      />
+                      <span className="m4a-proxy-name" title={proxy.label || `${proxy.host}:${proxy.port}`}>
+                        {proxy.label || `${proxy.host}:${proxy.port}`}
+                      </span>
+                    </label>
+                    <span className={`m4a-badge m4a-badge-health health-${proxy.health}`}>
+                      <span className="m4a-badge-dot" aria-hidden="true" />
+                      {healthLabel}
+                    </span>
+                  </div>
+
+                  <div className="m4a-proxy-endpoint-line">
+                    <span className="m4a-proxy-scheme-tag">{proxy.scheme.toUpperCase()}</span>
+                    <code className="m4a-proxy-addr" title={fullAddress}>{proxy.host}:{proxy.port}</code>
+                    {proxy.has_auth && (
+                      <span className="m4a-proxy-auth-tag" title={vi ? "Có xác thực" : "Authenticated"}>
+                        <LockIcon size={11} />
+                        <span>Auth</span>
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="m4a-proxy-ip-line">
+                    <span className="m4a-badge m4a-badge-ipver">{ipInfo.version ?? "IP"}</span>
+                    <code className="m4a-proxy-ip-text" title={ipInfo.ip ?? undefined}>
+                      {ipInfo.ip ?? "—"}
+                    </code>
+                  </div>
+
+                  <div className="m4a-proxy-stats-row">
+                    <span className="m4a-proxy-stat-chip m4a-proxy-stat-fixed">
+                      <UsersIcon size={12} />
+                      <strong>{proxy.account_count}</strong>
+                      <span>{vi ? "tài khoản" : "accounts"}</span>
+                    </span>
+                    {typeof proxy.latency_ms === "number" && (
+                      <span className="m4a-proxy-stat-chip m4a-proxy-stat-fixed is-mono">
+                        {proxy.latency_ms}ms
+                      </span>
+                    )}
+                    <span
+                      className="m4a-proxy-stat-chip m4a-proxy-stat-flex"
+                      title={regionText ?? undefined}
+                    >
+                      {regionText ?? (vi ? "Chưa rõ region" : "Unknown region")}
+                    </span>
+                  </div>
+
+                  {proxy.health === "failed" && proxy.last_error && (
+                    <div className="m4a-proxy-error-banner" title={proxy.last_error}>
+                      {proxy.last_error}
+                    </div>
+                  )}
+
+                  <div className="m4a-proxy-card-footer">
+                    <button type="button" className="btn-ghost btn-sm m4a-with-icon" disabled={Boolean(testingId) || busy}
+                      onClick={() => void handleTest(proxy.id)}>
+                      <ActivityIcon size={13} />
+                      <span>{testingId === proxy.id ? (vi ? "Đang check…" : "Checking…") : "Check region"}</span>
+                    </button>
+                    <div className="m4a-proxy-footer-right">
+                      <button type="button" className="btn-ghost btn-sm m4a-with-icon" disabled={Boolean(testingId) || busy}
+                        onClick={() => setProxyToEdit(proxy)}>
+                        <EditIcon size={13} />
+                        <span>{t("common.edit")}</span>
+                      </button>
+                      <button type="button" className="btn-ghost btn-sm m4a-with-icon m4a-danger-btn" disabled={Boolean(testingId) || busy}
+                        onClick={() => void handleDelete(proxy.id)}>
+                        <TrashIcon size={13} />
+                        <span>{vi ? "Xóa" : "Delete"}</span>
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="agent-table-scroll" tabIndex={0} role="region" aria-label={t("agents.viewTable")} aria-busy={loading}>
+            <table className="agent-table m4a-proxy-table">
+              <thead>
+                <tr>
+                  <th scope="col" className="m4a-proxy-check-col">
+                    <input
+                      type="checkbox"
+                      className="m4a-proxy-check"
+                      checked={allVisibleSelected}
+                      disabled={busy || Boolean(testingId)}
+                      aria-label={vi ? "Chọn tất cả proxy" : "Select all proxies"}
+                      onChange={(event) => toggleAllVisible(event.target.checked)}
+                    />
+                  </th>
+                  <th scope="col">{vi ? "Nhãn" : "Label"}</th>
+                  <th scope="col">{vi ? "Địa chỉ" : "Address"}</th>
+                  <th scope="col">IP</th>
+                  <th scope="col">Region</th>
+                  <th scope="col">{vi ? "Tài khoản" : "Accounts"}</th>
+                  <th scope="col">{vi ? "Trạng thái" : "Health"}</th>
+                  <th scope="col">{vi ? "Thao tác" : "Actions"}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleProxies.map((proxy) => {
+                  const checked = selectedIds.has(proxy.id);
+                  const fullAddress = `${proxy.scheme}://${proxy.host}:${proxy.port}`;
+                  const ipInfo = resolveIpInfo(proxy);
+                  const regionText = resolveRegion(proxy);
+                  return (
+                    <tr key={proxy.id} className={checked ? "is-selected" : undefined}>
+                      <td className="m4a-proxy-check-col">
+                        <input
+                          type="checkbox"
+                          className="m4a-proxy-check"
+                          checked={checked}
+                          disabled={busy || Boolean(testingId)}
+                          aria-label={vi ? `Chọn proxy ${proxy.label || proxy.host}` : `Select proxy ${proxy.label || proxy.host}`}
+                          onChange={(event) => toggleOne(proxy.id, event.target.checked)}
+                        />
+                      </td>
+                      <th scope="row">
+                        <div className="m4a-proxy-title-row">
+                          <strong className="m4a-proxy-cell-ellipsis" title={proxy.label || `${proxy.host}:${proxy.port}`}>
+                            {proxy.label || `${proxy.host}:${proxy.port}`}
+                          </strong>
+                          <span className="m4a-badge m4a-badge-scheme">{proxy.scheme.toUpperCase()}</span>
+                          {proxy.has_auth && (
+                            <span className="m4a-badge m4a-badge-auth">
+                              <LockIcon size={10} />
+                              Auth
+                            </span>
+                          )}
+                        </div>
+                      </th>
+                      <td>
+                        <code className="m4a-proxy-addr m4a-proxy-addr-table" title={fullAddress}>
+                          {proxy.host}:{proxy.port}
+                        </code>
+                      </td>
+                      <td>
+                        <div className="m4a-proxy-ip-cell">
+                          <span className="m4a-badge m4a-badge-ipver">{ipInfo.version ?? "IP"}</span>
+                          <code className="m4a-proxy-ip-text" title={ipInfo.ip ?? undefined}>{ipInfo.ip ?? "—"}</code>
+                        </div>
+                      </td>
+                      <td>
+                        <span className="m4a-proxy-cell-ellipsis" title={regionText ?? undefined}>
+                          {regionText ?? "—"}
+                        </span>
+                      </td>
+                      <td>
+                        <span className="m4a-badge m4a-badge-count">
+                          <UsersIcon size={12} />
+                          <span>{proxy.account_count} {vi ? "tài khoản" : "accounts"}</span>
+                        </span>
+                      </td>
+                      <td>{renderHealth(proxy)}</td>
+                      <td>{renderActions(proxy)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
-    </Modal>
+
+      {(createOpen || proxyToEdit) && (
+        <Muse4aiProxyModal
+          proxyToEdit={proxyToEdit}
+          onClose={() => {
+            if (proxyToEdit) setProxyToEdit(null);
+            if (createOpen) onCloseCreate?.();
+          }}
+          onSaved={async () => {
+            await refreshList();
+            onChanged?.();
+          }}
+        />
+      )}
+    </section>
   );
 }
 
-function Muse4aiAccountModesModal({ account, proxies, onClose, onSaved, onDeleted }: {
+function Muse4aiAccountRoutingModal({ account, onClose, onSaved }: {
   account: Muse4aiAccount;
-  proxies: Muse4aiProxy[];
   onClose: () => void;
   onSaved: (account: Muse4aiAccount) => void;
-  onDeleted?: (accountId: string) => void;
 }) {
   const { lang, t } = useLang();
   const vi = lang === "vi";
   const initialModes = account.configured_modes ?? { chat: true, image: true, video: true };
-  const initialProxy = account.proxy_id || "direct";
-  const initialPaused = account.group === "paused";
-  const initialMediaWhenStaffed = account.media_when_staffed ?? true;
-  const initialMaxConcurrent = account.max_concurrent ?? 3;
-
   const [modes, setModes] = useState<Muse4aiModes>(initialModes);
-  const [alias, setAlias] = useState(account.alias);
-  const [proxy, setProxy] = useState(initialProxy);
-  const [paused, setPaused] = useState(initialPaused);
-  const [mediaWhenStaffed, setMediaWhenStaffed] = useState(initialMediaWhenStaffed);
-  const [maxConcurrent, setMaxConcurrent] = useState(String(initialMaxConcurrent));
-  const [forceDelete, setForceDelete] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const modeLabels = {
@@ -432,7 +1201,98 @@ function Muse4aiAccountModesModal({ account, proxies, onClose, onSaved, onDelete
   };
 
   return (
-    <Modal open dismissable={!saving} onClose={() => { if (!saving) onClose(); }} labelledBy="m4a-account-modes-title">
+    <Modal open dismissable={!saving} onClose={() => { if (!saving) onClose(); }} labelledBy="m4a-account-routing-title">
+      <form className="m4a-modal-form" onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving) return;
+        const modesChanged =
+          modes.chat !== initialModes.chat ||
+          modes.image !== initialModes.image ||
+          modes.video !== initialModes.video;
+        if (!modesChanged) {
+          onClose();
+          return;
+        }
+        setSaving(true);
+        setError("");
+        const result = await saveMuse4aiAccountModes(account.id, modes);
+        setSaving(false);
+        if (!result.account || result.error) {
+          setError(result.error || t("api.failed"));
+          return;
+        }
+        toast(vi ? "Đã cập nhật định tuyến." : "Routing updated.");
+        onSaved(result.account);
+        onClose();
+      }}>
+        <div className="m4a-modal-head">
+          <h2 id="m4a-account-routing-title">{vi ? `Định tuyến · ${account.alias}` : `Routing · ${account.alias}`}</h2>
+          <p className="m4a-modal-sub">
+            {vi
+              ? "Chọn các chế độ được phép chạy trên tài khoản này trong kênh trực tiếp."
+              : "Choose which direct modes are enabled for this account."}
+          </p>
+        </div>
+
+        <div className="m4a-field">
+          <span className="m4a-field-label">{t("m4a.directModes")}</span>
+          <div className="m4a-mode-pills">
+            {(["chat", "image", "video"] as const).map((mode) => (
+              <label key={mode} className={`m4a-mode-pill${modes[mode] ? " is-on" : ""}`}>
+                <input type="checkbox" checked={modes[mode]} disabled={saving}
+                  onChange={(event) => setModes({ ...modes, [mode]: event.target.checked })} />
+                <span>{modeLabels[mode]}</span>
+                {account.supported_modes?.[mode] === false && <small>{t("m4a.modeUnavailable")}</small>}
+              </label>
+            ))}
+          </div>
+        </div>
+
+        <ErrorMsg text={error} />
+        <div className="m4a-modal-footer">
+          <span />
+          <div className="actions">
+            <button type="button" className="btn-ghost" disabled={saving} onClick={onClose}>{t("common.cancel")}</button>
+            <button type="submit" className="btn" disabled={saving}>{t(saving ? "common.saving" : "common.save")}</button>
+          </div>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function Muse4aiAccountEditModal({ account, proxies, onClose, onSaved, onDeleted }: {
+  account: Muse4aiAccount;
+  proxies: Muse4aiProxy[];
+  onClose: () => void;
+  onSaved: (account: Muse4aiAccount) => void;
+  onDeleted?: (accountId: string) => void;
+}) {
+  const { lang, t } = useLang();
+  const vi = lang === "vi";
+  const initialProxy = account.proxy_id || "direct";
+  const initialPaused = account.group === "paused";
+  const initialMediaWhenStaffed = account.media_when_staffed ?? true;
+  const initialMaxConcurrent = account.max_concurrent ?? 10;
+  const initialExecMode = (account.execution?.mode === "http" || account.execution?.mode === "ui" ? account.execution.mode : "auto") as "auto" | "http" | "ui";
+  const initialUiMaxConcurrent = account.execution?.ui_max_concurrent ?? 2;
+
+  const [alias, setAlias] = useState(account.alias);
+  const [proxy, setProxy] = useState(initialProxy);
+  const [paused, setPaused] = useState(initialPaused);
+  const [mediaWhenStaffed, setMediaWhenStaffed] = useState(initialMediaWhenStaffed);
+  const [maxConcurrent, setMaxConcurrent] = useState(String(initialMaxConcurrent));
+  const [execMode, setExecMode] = useState<"auto" | "http" | "ui">(initialExecMode);
+  const [uiMaxConcurrent, setUiMaxConcurrent] = useState(String(initialUiMaxConcurrent));
+  const [cookies, setCookies] = useState("");
+  const [forceUpdate, setForceUpdate] = useState(false);
+  const [forceDelete, setForceDelete] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  return (
+    <Modal open dismissable={!saving} onClose={() => { if (!saving) onClose(); }} labelledBy="m4a-account-edit-title">
       <form className="m4a-modal-form" onSubmit={async (event) => {
         event.preventDefault();
         if (saving) return;
@@ -442,137 +1302,444 @@ function Muse4aiAccountModesModal({ account, proxies, onClose, onSaved, onDelete
           return;
         }
         const parsedConcurrent = Number(maxConcurrent);
-        if (!Number.isInteger(parsedConcurrent) || parsedConcurrent < 1) {
-          setError(vi ? "Số tác vụ đồng thời phải là số nguyên dương." : "Max concurrent must be a positive integer.");
+        if (!Number.isInteger(parsedConcurrent) || parsedConcurrent < 1 || parsedConcurrent > 20) {
+          setError(vi ? "Số tác vụ đồng thời phải từ 1 đến 20." : "Max concurrent must be an integer between 1 and 20.");
           return;
         }
-        const modesChanged =
-          modes.chat !== initialModes.chat ||
-          modes.image !== initialModes.image ||
-          modes.video !== initialModes.video;
+        const parsedUiConcurrent = Number(uiMaxConcurrent);
+        if (!Number.isInteger(parsedUiConcurrent) || parsedUiConcurrent < 1 || parsedUiConcurrent > 5) {
+          setError(vi ? "Số tác vụ giao diện (UI) phải từ 1 đến 5." : "UI max concurrent must be an integer between 1 and 5.");
+          return;
+        }
+        const cleanCookies = cookies.trim();
         const accountChanged =
           cleanAlias !== account.alias ||
           proxy !== initialProxy ||
           paused !== initialPaused ||
           mediaWhenStaffed !== initialMediaWhenStaffed ||
-          parsedConcurrent !== initialMaxConcurrent;
+          parsedConcurrent !== initialMaxConcurrent ||
+          execMode !== initialExecMode ||
+          parsedUiConcurrent !== initialUiMaxConcurrent ||
+          Boolean(cleanCookies);
+
+        if (!accountChanged) {
+          onClose();
+          return;
+        }
 
         setSaving(true);
         setError("");
-        let latestAccount = account;
-
-        if (accountChanged) {
-          const updated = await updateMuse4aiAccount(account.id, {
-            alias: cleanAlias,
-            proxy,
-            paused,
-            media_when_staffed: mediaWhenStaffed,
-            max_concurrent: parsedConcurrent,
-          });
-          if (!updated.account || updated.error) {
-            setSaving(false);
-            setError(updated.error || t("api.failed"));
-            return;
-          }
-          latestAccount = updated.account;
-        }
-
-        if (modesChanged) {
-          const result = await saveMuse4aiAccountModes(account.id, modes);
-          if (!result.account || result.error) {
-            setSaving(false);
-            if (accountChanged) onSaved(latestAccount);
-            setError(result.error || t("api.failed"));
-            return;
-          }
-          latestAccount = result.account;
-        }
-
+        const updated = await updateMuse4aiAccount(account.id, {
+          alias: cleanAlias,
+          proxy,
+          paused,
+          media_when_staffed: mediaWhenStaffed,
+          max_concurrent: parsedConcurrent,
+          exec_mode: execMode,
+          ui_max_concurrent: parsedUiConcurrent,
+          ...(forceUpdate ? { force: true } : {}),
+          ...(cleanCookies ? { cookies: cleanCookies } : {}),
+        });
         setSaving(false);
-        onSaved(latestAccount);
+        if (!updated.account || updated.error) {
+          setError(updated.error || t("api.failed"));
+          return;
+        }
+        toast(vi ? "Đã cập nhật tài khoản." : "Account updated.");
+        onSaved(updated.account);
         onClose();
       }}>
-        <h2 id="m4a-account-modes-title">{t("m4a.editAccount", { name: account.alias })}</h2>
-        <fieldset className="m4a-account-modes">
-          <legend>{t("m4a.directModes")}</legend>
-          {(["chat", "image", "video"] as const).map((mode) => (
-            <label key={mode}>
-              <input type="checkbox" checked={modes[mode]} disabled={saving}
-                onChange={(event) => setModes({ ...modes, [mode]: event.target.checked })} />
-              <span>{modeLabels[mode]}</span>
-              {account.supported_modes?.[mode] === false && <small>{t("m4a.modeUnavailable")}</small>}
+        <h2 id="m4a-account-edit-title">{t("m4a.editAccount", { name: account.alias })}</h2>
+
+        <div className="m4a-edit-row-2">
+          <div className="m4a-field">
+            <label htmlFor="m4a-edit-alias">{vi ? "Tên hiển thị (Alias)" : "Alias"}</label>
+            <input id="m4a-edit-alias" type="text" required value={alias} disabled={saving}
+              onChange={(event) => setAlias(event.target.value)} />
+          </div>
+          <div className="m4a-field">
+            <label htmlFor="m4a-edit-exec-mode">{vi ? "Kênh thực thi" : "Execution mode"}</label>
+            <select id="m4a-edit-exec-mode" value={execMode} disabled={saving}
+              onChange={(event) => setExecMode(event.target.value as "auto" | "http" | "ui")}>
+              <option value="auto">{vi ? "Tự động (Auto)" : "Auto"}</option>
+              <option value="http">HTTP</option>
+              <option value="ui">UI (Browser)</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="m4a-edit-row-2">
+          <div className="m4a-field">
+            <label htmlFor="m4a-edit-concurrent">{vi ? "Đồng thời tối đa (1–20)" : "Max concurrent (1–20)"}</label>
+            <input id="m4a-edit-concurrent" type="number" min={1} max={20} required value={maxConcurrent} disabled={saving}
+              onChange={(event) => setMaxConcurrent(event.target.value)} />
+          </div>
+          <div className="m4a-field">
+            <label htmlFor="m4a-edit-ui-concurrent">{vi ? "Tối đa qua UI (1–5)" : "UI max concurrent (1–5)"}</label>
+            <input id="m4a-edit-ui-concurrent" type="number" min={1} max={5} required value={uiMaxConcurrent} disabled={saving}
+              onChange={(event) => setUiMaxConcurrent(event.target.value)} />
+          </div>
+        </div>
+
+        <ProxyPicker name="m4a-edit-proxy" value={proxy} proxies={proxies} disabled={saving} vi={vi} onChange={setProxy} />
+
+        <div className="m4a-field">
+          <label htmlFor="m4a-edit-cookies">{vi ? "Cập nhật Cookies (tùy chọn)" : "Replace Cookies (optional)"}</label>
+          <textarea id="m4a-edit-cookies" rows={2} value={cookies} disabled={saving}
+            onChange={(event) => setCookies(event.target.value)}
+            onBlur={() => setCookies((value) => value.trim())}
+            placeholder={vi ? "Để trống nếu giữ phiên hiện tại; dán JSON hoặc name=value để xác thực lại ngay" : "Leave empty to keep current session; paste JSON or name=value to verify now"} />
+        </div>
+
+        <div className="m4a-edit-toggles">
+          <label className="m4a-check-row">
+            <input type="checkbox" checked={paused} disabled={saving}
+              onChange={(event) => setPaused(event.target.checked)} />
+            <span>{vi ? "Tạm dừng tài khoản" : "Pause account"}</span>
+          </label>
+          <label className="m4a-check-row">
+            <input type="checkbox" checked={mediaWhenStaffed} disabled={saving}
+              onChange={(event) => setMediaWhenStaffed(event.target.checked)} />
+            <span>{vi ? "Vẫn dùng để tạo ảnh/video khi gắn nhân viên" : "Allow image/video rotation when staffed"}</span>
+          </label>
+          <label className="m4a-check-row">
+            <input type="checkbox" checked={forceUpdate} disabled={saving}
+              onChange={(event) => setForceUpdate(event.target.checked)} />
+            <span>{vi ? "Buộc đổi proxy ngay cả khi đang chạy lượt (force)" : "Force proxy change if busy"}</span>
+          </label>
+        </div>
+
+        {confirmDelete && onDeleted && (
+          <div className="m4a-delete-confirm">
+            <label className="m4a-check-row">
+              <input type="checkbox" checked={forceDelete} disabled={saving}
+                onChange={(event) => setForceDelete(event.target.checked)} />
+              <span>{vi ? "Buộc xóa (force) nếu đang gắn/bận" : "Force delete if busy or staffed"}</span>
             </label>
-          ))}
-        </fieldset>
-        <label htmlFor="m4a-edit-alias">{vi ? "Tên hiển thị (Alias)" : "Alias"}</label>
-        <input id="m4a-edit-alias" type="text" required value={alias} disabled={saving}
-          onChange={(event) => setAlias(event.target.value)} />
-        <label htmlFor="m4a-edit-proxy">Proxy</label>
-        <ProxySelect id="m4a-edit-proxy" value={proxy} proxies={proxies} disabled={saving} vi={vi} onChange={setProxy} />
-        <label htmlFor="m4a-edit-concurrent">{vi ? "Số tác vụ đồng thời tối đa" : "Max concurrent"}</label>
-        <input id="m4a-edit-concurrent" type="number" min={1} max={20} required value={maxConcurrent} disabled={saving}
-          onChange={(event) => setMaxConcurrent(event.target.value)} />
-        <label className="m4a-check-row">
-          <input type="checkbox" checked={paused} disabled={saving}
-            onChange={(event) => setPaused(event.target.checked)} />
-          <span>{vi ? "Tạm dừng tài khoản" : "Pause account"}</span>
-        </label>
-        <label className="m4a-check-row">
-          <input type="checkbox" checked={mediaWhenStaffed} disabled={saving}
-            onChange={(event) => setMediaWhenStaffed(event.target.checked)} />
-          <span>{vi ? "Vẫn dùng để tạo ảnh/video khi gắn nhân viên" : "Allow image/video rotation when staffed"}</span>
-        </label>
-        {onDeleted && (
-          <div className="m4a-delete-box">
-            {!confirmDelete ? (
-              <button type="button" className="btn-ghost btn-sm m4a-danger-btn" disabled={saving}
-                onClick={() => setConfirmDelete(true)}>
-                {vi ? "Xóa tài khoản" : "Delete account"}
+            <div className="actions">
+              <button type="button" className="btn btn-sm m4a-danger-btn" disabled={saving} onClick={async () => {
+                if (saving) return;
+                setSaving(true);
+                setError("");
+                const result = await deleteMuse4aiAccount(account.id, forceDelete);
+                setSaving(false);
+                if (result.error) {
+                  setError(result.error);
+                  return;
+                }
+                toast(vi ? "Đã xóa tài khoản." : "Account deleted.");
+                onDeleted(account.id);
+                onClose();
+              }}>
+                {vi ? "Xác nhận xóa" : "Confirm delete"}
               </button>
-            ) : (
-              <>
-                <label className="m4a-check-row">
-                  <input type="checkbox" checked={forceDelete} disabled={saving}
-                    onChange={(event) => setForceDelete(event.target.checked)} />
-                  <span>{vi ? "Buộc xóa (force) nếu đang gắn/bận" : "Force delete if busy or staffed"}</span>
-                </label>
-                <div className="actions">
-                  <button type="button" className="btn btn-sm m4a-danger-btn" disabled={saving} onClick={async () => {
-                    if (saving) return;
-                    setSaving(true);
-                    setError("");
-                    const result = await deleteMuse4aiAccount(account.id, forceDelete);
-                    setSaving(false);
-                    if (result.error) {
-                      setError(result.error);
-                      return;
-                    }
-                    toast(vi ? "Đã xóa tài khoản." : "Account deleted.");
-                    onDeleted(account.id);
-                    onClose();
-                  }}>
-                    {vi ? "Xác nhận xóa" : "Confirm delete"}
-                  </button>
-                  <button type="button" className="btn-ghost btn-sm" disabled={saving}
-                    onClick={() => setConfirmDelete(false)}>
-                    {t("common.cancel")}
-                  </button>
-                </div>
-              </>
-            )}
+              <button type="button" className="btn-ghost btn-sm" disabled={saving}
+                onClick={() => setConfirmDelete(false)}>
+                {t("common.cancel")}
+              </button>
+            </div>
           </div>
         )}
+
         <ErrorMsg text={error} />
-        <div className="actions">
-          <button type="submit" className="btn" disabled={saving}>{t(saving ? "common.saving" : "common.save")}</button>
-          <button type="button" className="btn-ghost" disabled={saving} onClick={onClose}>{t("common.cancel")}</button>
+        <div className="m4a-modal-footer">
+          {onDeleted && !confirmDelete ? (
+            <button type="button" className="btn-ghost btn-sm m4a-danger-btn" disabled={saving}
+              onClick={() => setConfirmDelete(true)}>
+              {vi ? "Xóa tài khoản" : "Delete account"}
+            </button>
+          ) : <span />}
+          <div className="actions">
+            <button type="button" className="btn-ghost" disabled={saving} onClick={onClose}>{t("common.cancel")}</button>
+            <button type="submit" className="btn" disabled={saving}>{t(saving ? "common.saving" : "common.save")}</button>
+          </div>
         </div>
       </form>
     </Modal>
   );
 }
 
-export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefresh, onAccountSaved, onAccountCreated, onAccountDeleted, viewMode, query = "" }: {
+function Muse4aiEmployeeModal({ employeeToEdit, accounts, onClose, onSaved, onDeleted }: {
+  employeeToEdit: Muse4aiEmployee | null;
+  accounts: Muse4aiAccount[];
+  onClose: () => void;
+  onSaved: (employee: Muse4aiEmployee, isNew: boolean) => void;
+  onDeleted?: (employeeId: string) => void;
+}) {
+  const { lang, t } = useLang();
+  const vi = lang === "vi";
+  const isEdit = Boolean(employeeToEdit);
+
+  const [name, setName] = useState(employeeToEdit?.name ?? "");
+  const [handle, setHandle] = useState(employeeToEdit?.handle ?? "");
+  const [description, setDescription] = useState(employeeToEdit?.description ?? "");
+  const [swapMode, setSwapMode] = useState<"merge" | "clean">(employeeToEdit?.swap_mode ?? "merge");
+  const [autoSwap, setAutoSwap] = useState(employeeToEdit?.auto_swap ?? false);
+  const [accountRef, setAccountRef] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  const availableAccounts = accounts.filter((acc) => acc.available);
+
+  return (
+    <Modal open dismissable={!saving} onClose={() => { if (!saving) onClose(); }} labelledBy="m4a-employee-modal-title">
+      <form className="m4a-modal-form" onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving) return;
+        const cleanName = name.trim();
+        if (!cleanName || cleanName.length > 60) {
+          setError(vi ? "Tên nhân viên phải từ 1 đến 60 ký tự." : "Employee name must be 1–60 characters.");
+          return;
+        }
+        if (description.length > 280) {
+          setError(vi ? "Mô tả tối đa 280 ký tự." : "Description must be at most 280 characters.");
+          return;
+        }
+        setSaving(true);
+        setError("");
+        const cleanHandle = handle.trim().replace(/^@+/, "");
+        if (isEdit && employeeToEdit) {
+          const res = await updateMuse4aiEmployee(employeeToEdit.id, {
+            name: cleanName,
+            ...(cleanHandle ? { handle: cleanHandle } : {}),
+            description,
+            swap_mode: swapMode,
+            auto_swap: autoSwap,
+          });
+          setSaving(false);
+          if (!res.employee || res.error) {
+            setError(res.error || t("api.failed"));
+            return;
+          }
+          toast(vi ? "Đã cập nhật nhân viên." : "Employee updated.");
+          onSaved(res.employee, false);
+          onClose();
+        } else {
+          const res = await createMuse4aiEmployee({
+            name: cleanName,
+            ...(cleanHandle ? { handle: cleanHandle } : {}),
+            ...(description.trim() ? { description: description.trim() } : {}),
+            swap_mode: swapMode,
+            auto_swap: autoSwap,
+            ...(accountRef ? { account: accountRef } : {}),
+          });
+          setSaving(false);
+          if (!res.employee || res.error) {
+            setError(res.error || t("api.failed"));
+            return;
+          }
+          toast(vi ? "Đã tạo nhân viên Muse4AI." : "Muse4AI employee created.");
+          onSaved(res.employee, true);
+          onClose();
+        }
+      }}>
+        <h2 id="m4a-employee-modal-title">
+          {isEdit
+            ? (vi ? `Chỉnh sửa nhân viên · @${employeeToEdit?.handle}` : `Edit employee · @${employeeToEdit?.handle}`)
+            : (vi ? "Thêm nhân viên Muse4AI" : "Add Muse4AI employee")}
+        </h2>
+
+        <div className="m4a-edit-row-2">
+          <div className="m4a-field">
+            <label htmlFor="m4a-emp-name">{vi ? "Tên nhân viên" : "Name"}</label>
+            <input id="m4a-emp-name" type="text" required maxLength={60} value={name} disabled={saving}
+              onChange={(event) => setName(event.target.value)} placeholder="Scriptwriter" />
+          </div>
+          <div className="m4a-field">
+            <label htmlFor="m4a-emp-handle">{vi ? "Handle (tùy chọn)" : "Handle (optional)"}</label>
+            <input id="m4a-emp-handle" type="text" value={handle} disabled={saving}
+              onChange={(event) => setHandle(event.target.value)} placeholder="scriptwriter" />
+          </div>
+        </div>
+
+        <div className="m4a-field">
+          <label htmlFor="m4a-emp-desc">{vi ? "Mô tả vai trò (tối đa 280 ký tự)" : "Description (max 280 chars)"}</label>
+          <textarea id="m4a-emp-desc" rows={2} maxLength={280} value={description} disabled={saving}
+            onChange={(event) => setDescription(event.target.value)}
+            placeholder={vi ? "Vai trò, phong cách hoặc nhiệm vụ chính…" : "Role, style or primary responsibility…"} />
+        </div>
+
+        <div className="m4a-edit-row-2">
+          <div className="m4a-field">
+            <label htmlFor="m4a-emp-swap-mode">{vi ? "Chế độ đổi tài khoản" : "Account swap mode"}</label>
+            <select id="m4a-emp-swap-mode" value={swapMode} disabled={saving}
+              onChange={(event) => setSwapMode(event.target.value as "merge" | "clean")}>
+              <option value="merge">{vi ? "Nạp thêm (merge)" : "Merge (keep account files)"}</option>
+              <option value="clean">{vi ? "Làm sạch rồi nạp (clean)" : "Clean (empty account first)"}</option>
+            </select>
+          </div>
+          {!isEdit && (
+            <div className="m4a-field">
+              <label htmlFor="m4a-emp-account">{vi ? "Gắn tài khoản trống (tùy chọn)" : "Attach loose account (optional)"}</label>
+              <select id="m4a-emp-account" value={accountRef} disabled={saving}
+                onChange={(event) => setAccountRef(event.target.value)}>
+                <option value="">{vi ? "Chưa gắn tài khoản" : "No account yet"}</option>
+                {availableAccounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>{acc.alias}</option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+
+        <label className="m4a-check-row">
+          <input type="checkbox" checked={autoSwap} disabled={saving}
+            onChange={(event) => setAutoSwap(event.target.checked)} />
+          <span>{vi ? "Tự động chuyển sang tài khoản trống khác khi tài khoản hiện tại gặp sự cố" : "Auto-swap to a loose account if current account is lost"}</span>
+        </label>
+
+        {isEdit && confirmDelete && onDeleted && employeeToEdit && (
+          <div className="m4a-delete-confirm">
+            <p className="m4a-delete-warn">
+              {vi ? `Xóa nhân viên "${employeeToEdit.name}"? Tài khoản đang gắn (nếu có) sẽ trở thành tài khoản trống.` : `Delete employee "${employeeToEdit.name}"? Its attached account (if any) will become loose.`}
+            </p>
+            <div className="actions">
+              <button type="button" className="btn btn-sm m4a-danger-btn" disabled={saving} onClick={async () => {
+                if (saving) return;
+                setSaving(true);
+                setError("");
+                const res = await deleteMuse4aiEmployee(employeeToEdit.id);
+                setSaving(false);
+                if (res.error) {
+                  setError(res.error);
+                  return;
+                }
+                toast(vi ? "Đã xóa nhân viên." : "Employee deleted.");
+                onDeleted(employeeToEdit.id);
+                onClose();
+              }}>
+                {vi ? "Xác nhận xóa" : "Confirm delete"}
+              </button>
+              <button type="button" className="btn-ghost btn-sm" disabled={saving} onClick={() => setConfirmDelete(false)}>
+                {t("common.cancel")}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <ErrorMsg text={error} />
+        <div className="m4a-modal-footer">
+          {isEdit && onDeleted && !confirmDelete ? (
+            <button type="button" className="btn-ghost btn-sm m4a-danger-btn" disabled={saving}
+              onClick={() => setConfirmDelete(true)}>
+              {vi ? "Xóa nhân viên" : "Delete employee"}
+            </button>
+          ) : <span />}
+          <div className="actions">
+            <button type="button" className="btn-ghost" disabled={saving} onClick={onClose}>{t("common.cancel")}</button>
+            <button type="submit" className="btn" disabled={saving}>
+              {saving ? t("common.saving") : (isEdit ? t("common.save") : (vi ? "Tạo nhân viên" : "Create employee"))}
+            </button>
+          </div>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function Muse4aiEmployeeAccountModal({ employee, accounts, onClose, onUpdated }: {
+  employee: Muse4aiEmployee;
+  accounts: Muse4aiAccount[];
+  onClose: () => void;
+  onUpdated: (employee: Muse4aiEmployee) => void;
+}) {
+  const { lang, t } = useLang();
+  const vi = lang === "vi";
+  const availableAccounts = accounts.filter((acc) => acc.available);
+  const [accountRef, setAccountRef] = useState(
+    employee.suggested_account?.alias ?? availableAccounts[0]?.id ?? "",
+  );
+  const [mode, setMode] = useState<"merge" | "clean">(employee.swap_mode ?? "merge");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  return (
+    <Modal open dismissable={!saving} onClose={() => { if (!saving) onClose(); }} labelledBy="m4a-emp-account-title">
+      <form className="m4a-modal-form" onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving || !accountRef) return;
+        setSaving(true);
+        setError("");
+        const res = await setMuse4aiEmployeeAccount(employee.id, { account: accountRef, mode });
+        setSaving(false);
+        if (!res.employee || res.error) {
+          setError(res.error || t("api.failed"));
+          return;
+        }
+        toast(vi ? "Đã gắn/chuyển tài khoản cho nhân viên." : "Employee account updated.");
+        onUpdated(res.employee);
+        onClose();
+      }}>
+        <h2 id="m4a-emp-account-title">
+          {employee.has_account
+            ? (vi ? `Đổi tài khoản cho @${employee.handle}` : `Swap account for @${employee.handle}`)
+            : (vi ? `Gắn tài khoản cho @${employee.handle}` : `Attach account to @${employee.handle}`)}
+        </h2>
+        {employee.account && (
+          <p className="m4a-inline-hint">
+            {vi ? `Đang dùng tài khoản: ${employee.account}` : `Current account: ${employee.account}`}
+          </p>
+        )}
+
+        <div className="m4a-field">
+          <label htmlFor="m4a-swap-target">{vi ? "Tài khoản trống sẵn sàng" : "Loose ready account"}</label>
+          {availableAccounts.length === 0 ? (
+            <p className="m4a-empty">{vi ? "Không có tài khoản trống sẵn sàng (available)." : "No loose ready accounts available."}</p>
+          ) : (
+            <select id="m4a-swap-target" value={accountRef} disabled={saving}
+              onChange={(event) => setAccountRef(event.target.value)}>
+              {availableAccounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.alias}{employee.suggested_account?.alias === acc.alias ? (vi ? " (Gợi ý)" : " (Suggested)") : ""}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        <div className="m4a-field">
+          <label htmlFor="m4a-swap-mode">{vi ? "Chế độ nạp hồ sơ" : "Profile transfer mode"}</label>
+          <select id="m4a-swap-mode" value={mode} disabled={saving}
+            onChange={(event) => setMode(event.target.value as "merge" | "clean")}>
+            <option value="merge">{vi ? "Nạp thêm (merge — giữ dữ liệu sẵn có trên tài khoản mới)" : "Merge (keep existing files on new account)"}</option>
+            <option value="clean">{vi ? "Làm sạch rồi nạp (clean — xóa hồ sơ cũ trên tài khoản mới)" : "Clean (empty new account profile first)"}</option>
+          </select>
+        </div>
+
+        <ErrorMsg text={error} />
+        <div className="m4a-modal-footer">
+          {employee.has_account ? (
+            <button type="button" className="btn-ghost btn-sm m4a-danger-btn" disabled={saving} onClick={async () => {
+              if (saving) return;
+              setSaving(true);
+              setError("");
+              const res = await detachMuse4aiEmployeeAccount(employee.id);
+              setSaving(false);
+              if (!res.employee || res.error) {
+                setError(res.error || t("api.failed"));
+                return;
+              }
+              toast(vi ? "Đã gỡ tài khoản khỏi nhân viên." : "Detached account from employee.");
+              onUpdated(res.employee);
+              onClose();
+            }}>
+              {vi ? "Gỡ tài khoản" : "Detach account"}
+            </button>
+          ) : <span />}
+          <div className="actions">
+            <button type="button" className="btn-ghost" disabled={saving} onClick={onClose}>{t("common.cancel")}</button>
+            <button type="submit" className="btn" disabled={saving || availableAccounts.length === 0}>
+              {saving ? t("common.saving") : (vi ? "Áp dụng" : "Apply")}
+            </button>
+          </div>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefresh, onAccountSaved, onAccountCreated, onAccountDeleted, createOpen = false, onCloseCreate, viewMode, query = "" }: {
   accounts: Muse4aiAccount[];
   error: string;
   loading: boolean;
@@ -581,6 +1748,8 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
   onAccountSaved?: (account: Muse4aiAccount) => void;
   onAccountCreated?: (account: Muse4aiAccount) => void;
   onAccountDeleted?: (id: string) => void;
+  createOpen?: boolean;
+  onCloseCreate?: () => void;
   viewMode?: "cards" | "table";
   query?: string;
 }) {
@@ -588,9 +1757,15 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
   const vi = lang === "vi";
   const [localView, setView] = useState<"cards" | "table">("cards");
   const [accountToEdit, setAccountToEdit] = useState<Muse4aiAccount | null>(null);
-  const [createOpen, setCreateOpen] = useState(false);
-  const [proxiesOpen, setProxiesOpen] = useState(false);
+  const [accountForRouting, setAccountForRouting] = useState<Muse4aiAccount | null>(null);
   const [proxies, setProxies] = useState<Muse4aiProxy[]>([]);
+  const [employees, setEmployees] = useState<Muse4aiEmployee[]>([]);
+  const [employeesLoading, setEmployeesLoading] = useState(false);
+  const [employeesError, setEmployeesError] = useState("");
+  const [employeeModalOpen, setEmployeeModalOpen] = useState(false);
+  const [employeeToEdit, setEmployeeToEdit] = useState<Muse4aiEmployee | null>(null);
+  const [employeeForAccount, setEmployeeForAccount] = useState<Muse4aiEmployee | null>(null);
+  const [syncingEmployeeId, setSyncingEmployeeId] = useState<string | null>(null);
   const canManage = Boolean(onAccountSaved);
 
   const loadProxies = useCallback(async () => {
@@ -599,9 +1774,27 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
     if (!res.error) setProxies(res.proxies);
   }, [canManage]);
 
+  const loadEmployees = useCallback(async () => {
+    setEmployeesLoading(true);
+    const res = await listMuse4aiEmployees();
+    setEmployeesLoading(false);
+    if (res.error) {
+      setEmployeesError(res.error);
+      return;
+    }
+    setEmployeesError("");
+    setEmployees(res.employees);
+  }, []);
+
   useEffect(() => {
-    if (canManage) void loadProxies();
-  }, [canManage, loadProxies]);
+    void loadEmployees();
+  }, [loadEmployees]);
+
+  useEffect(() => {
+    if (canManage && (createOpen || accountToEdit)) {
+      void loadProxies();
+    }
+  }, [canManage, createOpen, accountToEdit, loadProxies]);
 
   const view = viewMode ?? localView;
   const search = query.trim().toLowerCase();
@@ -642,11 +1835,20 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
 
   function jobs(account: Muse4aiAccount) {
     const execution = account.execution;
+    const httpWarning = execution && (execution.http_state === "degraded" || execution.http_state === "down");
     return (
       <div className="m4a-agent-execution">
         {execution && (
-          <span>{execution.running_http + execution.running_ui}/{execution.max_concurrent}
-            {execution.active_path && ` · ${execution.active_path}`}</span>
+          <span>
+            {execution.running_http + execution.running_ui}/{execution.max_concurrent}
+            {execution.active_path && ` · ${execution.active_path}`}
+            {execution.mode && ` (${execution.mode})`}
+          </span>
+        )}
+        {httpWarning && (
+          <small className="m4a-exec-warn">
+            {`HTTP ${execution.http_state}`}{execution.reason ? ` · ${execution.reason}` : ""}
+          </small>
         )}
         {account.waiting_until && (
           <small>{vi ? "Chờ đến" : "Waiting until"} · {new Date(account.waiting_until).toLocaleString(lang)}</small>
@@ -671,107 +1873,212 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
       <>
         {chatButton(account)}
         {onAccountSaved && (
-          <button type="button" className="btn-ghost btn-sm m4a-with-icon"
-            aria-label={t("m4a.editAccount", { name: account.alias })}
-            onClick={() => setAccountToEdit(account)}>
-            <EditIcon size={13} />{t("common.edit")}
-          </button>
+          <>
+            <button type="button" className="btn-ghost btn-sm m4a-with-icon"
+              aria-label={vi ? `Định tuyến · ${account.alias}` : `Routing · ${account.alias}`}
+              onClick={() => setAccountForRouting(account)}>
+              <SlidersIcon size={13} />{vi ? "Định tuyến" : "Routing"}
+            </button>
+            <button type="button" className="btn-ghost btn-sm m4a-with-icon"
+              aria-label={t("m4a.editAccount", { name: account.alias })}
+              onClick={() => setAccountToEdit(account)}>
+              <EditIcon size={13} />{t("common.edit")}
+            </button>
+          </>
         )}
       </>
     );
   }
 
-  if (search && !visibleAccounts.length && !error && !loading) {
+  const visibleEmployees = employees.filter((emp) =>
+    [emp.name, emp.handle, emp.id, emp.account].some((value) => value?.toLowerCase().includes(search)));
+
+  if (search && !visibleAccounts.length && !visibleEmployees.length && !error && !loading) {
     return <p className="m4a-empty">{t("agents.emptyFiltered")}</p>;
   }
 
   return (
-    <section className="ov-section m4a-agent-section" aria-labelledby="m4a-accounts-heading">
-      <header className="ov-section-head">
-        <h3 id="m4a-accounts-heading">{vi ? "Agent Muse4AI" : "Muse4AI agents"} ({accounts.length})</h3>
-        <div className="m4a-agent-actions">
-          {viewMode === undefined && accounts.length > 0 && (
-            <div className="filter-bar" role="group" aria-label={t("agents.viewMode")}>
-              {(["cards", "table"] as const).map((mode) => (
-                <button key={mode} type="button" className={`filter-bar-tab${view === mode ? " on" : ""}`}
-                  aria-pressed={view === mode} onClick={() => setView(mode)}>
-                  {t(mode === "cards" ? "agents.viewCards" : "agents.viewTable")}
-                </button>
-              ))}
-            </div>
-          )}
-          {canManage && (
-            <>
-              <button type="button" className="btn-ghost btn-sm" onClick={() => { void loadProxies(); setProxiesOpen(true); }}>
-                {vi ? "Quản lý Proxy" : "Proxies"}
+    <div className="m4a-agents-stack">
+      <section className="ov-section m4a-agent-section" aria-labelledby="m4a-accounts-heading">
+        <header className="ov-section-head">
+          <h3 id="m4a-accounts-heading">{vi ? "Tài khoản Muse4AI" : "Muse4AI accounts"} ({accounts.length})</h3>
+          <div className="m4a-agent-actions">
+            {viewMode === undefined && accounts.length > 0 && (
+              <div className="filter-bar" role="group" aria-label={t("agents.viewMode")}>
+                {(["cards", "table"] as const).map((mode) => (
+                  <button key={mode} type="button" className={`filter-bar-tab${view === mode ? " on" : ""}`}
+                    aria-pressed={view === mode} onClick={() => setView(mode)}>
+                    {t(mode === "cards" ? "agents.viewCards" : "agents.viewTable")}
+                  </button>
+                ))}
+              </div>
+            )}
+            {onRefresh && (
+              <button type="button" className="btn-ghost btn-sm m4a-with-icon" onClick={() => {
+                onRefresh();
+                void loadEmployees();
+              }} disabled={loading}>
+                <RefreshIcon size={14} />{t("common.refresh")}
               </button>
-              <button type="button" className="btn btn-sm" onClick={() => { void loadProxies(); setCreateOpen(true); }}>
-                {vi ? "+ Thêm tài khoản" : "+ Add account"}
-              </button>
-            </>
-          )}
-          {onRefresh && (
-            <button type="button" className="btn-ghost btn-sm m4a-with-icon" onClick={onRefresh} disabled={loading}>
-              <RefreshIcon size={14} />{t("common.refresh")}
-            </button>
-          )}
-        </div>
-      </header>
-      <ErrorMsg text={error} />
-      {accounts.length === 0 && !error && (
-        <p className="m4a-empty" role="status">
-          {loading
-            ? (vi ? "Đang tải tài khoản…" : "Loading accounts…")
-            : (vi ? "Muse4AI chưa có tài khoản." : "There are no Muse4AI accounts.")}
-        </p>
-      )}
-      {visibleAccounts.length > 0 && (view === "cards" ? (
-        <div className="agent-admin-grid" aria-busy={loading}>
-          {visibleAccounts.map((account) => (
-            <article key={account.id} className={`agent-card m4a-agent-card edge-${
-              account.group === "ready" ? "ok" : account.group === "busy" ? "busy"
-                : account.group === "waiting" ? "wait" : account.group === "needs_user" ? "bad" : "idle"
-            }`}>
-              <div className="agent-card-head">
-                <div className="fleet-identity">
-                  <AccountAvatar alias={account.alias} />
-                  <div className="fleet-name-wrap">
-                    <h4 className="fleet-name">{account.alias}</h4>
-                    {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
+            )}
+          </div>
+        </header>
+        <ErrorMsg text={error} />
+        {accounts.length === 0 && !error && (
+          <p className="m4a-empty" role="status">
+            {loading
+              ? (vi ? "Đang tải tài khoản…" : "Loading accounts…")
+              : (vi ? "Muse4AI chưa có tài khoản." : "There are no Muse4AI accounts.")}
+          </p>
+        )}
+        {visibleAccounts.length > 0 && (view === "cards" ? (
+          <div className="agent-admin-grid" aria-busy={loading}>
+            {visibleAccounts.map((account) => (
+              <article key={account.id} className={`agent-card m4a-agent-card edge-${
+                account.group === "ready" ? "ok" : account.group === "busy" ? "busy"
+                  : account.group === "waiting" ? "wait" : account.group === "needs_user" ? "bad" : "idle"
+              }`}>
+                <div className="agent-card-head">
+                  <div className="fleet-identity">
+                    <AccountAvatar alias={account.alias} />
+                    <div className="fleet-name-wrap">
+                      <h4 className="fleet-name">{account.alias}</h4>
+                      {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
+                    </div>
+                  </div>
+                  <AccountStatus account={account} vi={vi} />
+                </div>
+                <div className="agent-meta-block">
+                  {quota(account)}
+                  <div className="agent-meta-pair m4a-agent-job-line">
+                    <span className="agent-meta-k">{labels.jobs}</span>{jobs(account)}
                   </div>
                 </div>
-                <AccountStatus account={account} vi={vi} />
-              </div>
-              <div className="agent-meta-block">
-                {quota(account)}
-                <div className="agent-meta-pair m4a-agent-job-line">
-                  <span className="agent-meta-k">{labels.jobs}</span>{jobs(account)}
+                <div className="agent-card-actions"><div className="agent-card-actions-row">{accountActions(account)}</div></div>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <div className="agent-table-scroll" tabIndex={0} role="region" aria-label={t("agents.viewTable")} aria-busy={loading}>
+            <table className="agent-table m4a-agent-table">
+              <thead><tr>{Object.entries(labels).map(([key, label]) => <th key={key} scope="col">{label}</th>)}</tr></thead>
+              <tbody>{visibleAccounts.map((account) => (
+                <tr key={account.id}>
+                  <th scope="row"><strong>{account.alias}</strong>
+                    {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
+                  </th>
+                  <td><AccountStatus account={account} vi={vi} /></td>
+                  <td>{quota(account)}</td>
+                  <td>{jobs(account)}</td>
+                  <td>{accountActions(account)}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        ))}
+      </section>
+
+      <section className="ov-section m4a-agent-section m4a-employee-section" aria-labelledby="m4a-employees-heading">
+        <header className="ov-section-head">
+          <h3 id="m4a-employees-heading">{vi ? "Nhân viên Muse4AI" : "Muse4AI employees"} ({employees.length})</h3>
+          <div className="m4a-agent-actions">
+            {canManage && (
+              <button type="button" className="btn-ghost btn-sm m4a-with-icon"
+                onClick={() => { setEmployeeToEdit(null); setEmployeeModalOpen(true); }}>
+                <PlusIcon size={14} />{vi ? "Thêm nhân viên" : "Add employee"}
+              </button>
+            )}
+            <button type="button" className="btn-ghost btn-sm m4a-with-icon"
+              onClick={() => void loadEmployees()} disabled={employeesLoading}>
+              <RefreshIcon size={14} />{t("common.refresh")}
+            </button>
+          </div>
+        </header>
+        <ErrorMsg text={employeesError} />
+        {employees.length === 0 && !employeesError && (
+          <p className="m4a-empty" role="status">
+            {employeesLoading
+              ? (vi ? "Đang tải danh sách nhân viên…" : "Loading employees…")
+              : (vi ? "Chưa có nhân viên Muse4AI." : "No Muse4AI employees yet.")}
+          </p>
+        )}
+        {visibleEmployees.length > 0 && (
+          <div className="agent-admin-grid" aria-busy={employeesLoading}>
+            {visibleEmployees.map((emp) => (
+              <article key={emp.id} className={`agent-card m4a-agent-card edge-${
+                emp.status === "ready" ? "ok" : emp.status === "working" ? "busy"
+                  : emp.status === "swapping" ? "wait" : emp.has_account ? "idle" : "bad"
+              }`}>
+                <div className="agent-card-head">
+                  <div className="fleet-identity">
+                    <AccountAvatar alias={emp.name} />
+                    <div className="fleet-name-wrap">
+                      <h4 className="fleet-name">{emp.name}</h4>
+                      <span className="agent-table-secondary">
+                        @{emp.handle}
+                        {emp.account ? ` · ${emp.account}` : (vi ? " · Chưa gắn tài khoản" : " · No account")}
+                      </span>
+                    </div>
+                  </div>
+                  <span className="m4a-status" data-state={emp.status}>{emp.label || emp.status}</span>
                 </div>
-              </div>
-              <div className="agent-card-actions"><div className="agent-card-actions-row">{accountActions(account)}</div></div>
-            </article>
-          ))}
-        </div>
-      ) : (
-        <div className="agent-table-scroll" tabIndex={0} role="region" aria-label={t("agents.viewTable")} aria-busy={loading}>
-          <table className="agent-table m4a-agent-table">
-            <thead><tr>{Object.entries(labels).map(([key, label]) => <th key={key} scope="col">{label}</th>)}</tr></thead>
-            <tbody>{visibleAccounts.map((account) => (
-              <tr key={account.id}>
-                <th scope="row"><strong>{account.alias}</strong>
-                  {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
-                </th>
-                <td><AccountStatus account={account} vi={vi} /></td>
-                <td>{quota(account)}</td>
-                <td>{jobs(account)}</td>
-                <td>{accountActions(account)}</td>
-              </tr>
-            ))}</tbody>
-          </table>
-        </div>
-      ))}
+                <div className="agent-meta-block">
+                  {emp.description && <p className="m4a-emp-desc">{emp.description}</p>}
+                  <div className="agent-meta-pair">
+                    <span className="agent-meta-k">{vi ? "Tác vụ" : "Tasks"}</span>
+                    <span>{emp.running_tasks} {vi ? "đang chạy" : "running"} · {emp.open_tasks} {vi ? "đang mở" : "open"}</span>
+                  </div>
+                  <div className="agent-meta-pair">
+                    <span className="agent-meta-k">{vi ? "Hồ sơ" : "Profile"}</span>
+                    <span>
+                      {typeof emp.files === "number" ? `${emp.files} ${vi ? "tệp" : "files"}` : "—"}
+                      {emp.last_backup_at ? ` · ${fmtTime(emp.last_backup_at)}` : ""}
+                    </span>
+                  </div>
+                  {emp.account_trouble && <small className="m4a-exec-warn">{emp.account_trouble}</small>}
+                </div>
+                {canManage && (
+                  <div className="agent-card-actions">
+                    <div className="agent-card-actions-row">
+                      <button type="button" className="btn-ghost btn-sm m4a-with-icon"
+                        onClick={() => setEmployeeForAccount(emp)}>
+                        <UsersIcon size={13} />{emp.has_account ? (vi ? "Đổi tài khoản" : "Swap account") : (vi ? "Gắn tài khoản" : "Attach account")}
+                      </button>
+                      {emp.has_account && (
+                        <button type="button" className="btn-ghost btn-sm m4a-with-icon"
+                          disabled={syncingEmployeeId === emp.id}
+                          onClick={async () => {
+                            setSyncingEmployeeId(emp.id);
+                            const res = await syncMuse4aiEmployee(emp.id);
+                            setSyncingEmployeeId(null);
+                            if (res.error || !res.employee) {
+                              setEmployeesError(res.error || t("api.failed"));
+                              toast(res.error || t("api.failed"));
+                              return;
+                            }
+                            setEmployees((list) => list.map((item) => item.id === res.employee!.id ? res.employee! : item));
+                            toast(res.changed
+                              ? (vi ? `Đã sao lưu ${res.changed_files} tệp thay đổi.` : `Backed up ${res.changed_files} changed files.`)
+                              : (vi ? "Hồ sơ đã đồng bộ (không có thay đổi)." : "Profile already up to date."));
+                          }}>
+                          <RefreshIcon size={13} />{syncingEmployeeId === emp.id ? (vi ? "Đang lưu…" : "Syncing…") : (vi ? "Sao lưu" : "Sync")}
+                        </button>
+                      )}
+                      <button type="button" className="btn-ghost btn-sm m4a-with-icon"
+                        onClick={() => { setEmployeeToEdit(emp); setEmployeeModalOpen(true); }}>
+                        <EditIcon size={13} />{t("common.edit")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
       {accountToEdit && onAccountSaved && (
-        <Muse4aiAccountModesModal
+        <Muse4aiAccountEditModal
           account={accountToEdit}
           proxies={proxies}
           onClose={() => setAccountToEdit(null)}
@@ -779,27 +2086,50 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
           onDeleted={onAccountDeleted}
         />
       )}
+      {accountForRouting && onAccountSaved && (
+        <Muse4aiAccountRoutingModal
+          account={accountForRouting}
+          onClose={() => setAccountForRouting(null)}
+          onSaved={onAccountSaved}
+        />
+      )}
       {createOpen && (
         <Muse4aiCreateAccountModal
           proxies={proxies}
-          onClose={() => setCreateOpen(false)}
+          onClose={() => onCloseCreate?.()}
           onCreated={(created) => {
             onAccountCreated?.(created);
             void loadProxies();
           }}
         />
       )}
-      {proxiesOpen && (
-        <Muse4aiProxiesModal
-          proxies={proxies}
-          onClose={() => setProxiesOpen(false)}
-          onChanged={(next) => {
-            setProxies(next);
+      {employeeModalOpen && canManage && (
+        <Muse4aiEmployeeModal
+          employeeToEdit={employeeToEdit}
+          accounts={accounts}
+          onClose={() => { setEmployeeModalOpen(false); setEmployeeToEdit(null); }}
+          onSaved={(saved, isNew) => {
+            setEmployees((list) => isNew ? [saved, ...list.filter((e) => e.id !== saved.id)] : list.map((e) => e.id === saved.id ? saved : e));
+            onRefresh?.();
+          }}
+          onDeleted={(deletedId) => {
+            setEmployees((list) => list.filter((e) => e.id !== deletedId));
             onRefresh?.();
           }}
         />
       )}
-    </section>
+      {employeeForAccount && canManage && (
+        <Muse4aiEmployeeAccountModal
+          employee={employeeForAccount}
+          accounts={accounts}
+          onClose={() => setEmployeeForAccount(null)}
+          onUpdated={(updated) => {
+            setEmployees((list) => list.map((e) => e.id === updated.id ? updated : e));
+            onRefresh?.();
+          }}
+        />
+      )}
+    </div>
   );
 }
 

@@ -366,11 +366,11 @@ export interface SpeakerContext {
 /** Mission Control sub-tabs — one room per section, driven by the sidebar
  * submenu (no in-page tab bar). Dashboard lives in Overview; Request History
  * lives inside API Keys. */
-export type ConsoleTab = "agents" | "kocs" | "migrations" | "keys" | "docs" | "users";
+export type ConsoleTab = "agents" | "proxies" | "kocs" | "migrations" | "keys" | "docs" | "users";
 
-/** Sidebar submenu order (Agents | KOCs | API Keys | Users).
+/** Sidebar submenu order (Agents | Proxies | KOCs | API Keys | Users).
  * Migrations lives under Agents header; API Docs & Request History live inside API Keys. */
-export const MC_TABS: ConsoleTab[] = ["agents", "kocs", "keys", "users"];
+export const MC_TABS: ConsoleTab[] = ["agents", "proxies", "kocs", "keys", "users"];
 
 export interface KocImage {
   id: string;
@@ -406,11 +406,12 @@ export type ActiveRoom =
   | { kind: "m4a"; accountId: string }
   | null;
 
-/** Valid Mission Control paths: "/agents" (agents), "/agents/kocs",
+/** Valid Mission Control paths: "/agents" (agents), "/agents/proxies", "/agents/kocs",
  * "/agents/migrations", "/agents/keys", "/agents/docs", "/agents/users".
  * Legacy "/agents/logs" resolves to "keys". */
 export function parseConsoleTab(raw: string | undefined): ConsoleTab {
   switch (raw) {
+    case "proxies":
     case "kocs":
     case "migrations":
     case "keys":

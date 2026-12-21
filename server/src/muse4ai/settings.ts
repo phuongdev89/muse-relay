@@ -3,24 +3,35 @@ import { getOwnerAuth, requireAdminAuth, requireOwnerAuth } from "../auth.js";
 import { legacyHelperEnabled } from "../env.js";
 import {
   createMuse4aiAccount,
+  createMuse4aiEmployee,
   createMuse4aiProxy,
   deleteMuse4aiAccount,
+  deleteMuse4aiEmployee,
   deleteMuse4aiProxy,
+  detachMuse4aiEmployeeAccount,
   getMuse4aiStatus,
   hydrateMuse4aiAccount,
   listMuse4aiAccounts,
+  listMuse4aiEmployees,
   listMuse4aiProxies,
   Muse4aiApiError,
+  setMuse4aiEmployeeAccount,
+  syncMuse4aiEmployee,
   testMuse4aiProxy,
   updateMuse4aiAccount,
+  updateMuse4aiEmployee,
   updateMuse4aiProxy,
   type CreateMuse4aiAccountInput,
+  type CreateMuse4aiEmployeeInput,
   type CreateMuse4aiProxyInput,
   type Muse4aiAccount,
+  type SetMuse4aiEmployeeAccountInput,
   type UpdateMuse4aiAccountInput,
+  type UpdateMuse4aiEmployeeInput,
   type UpdateMuse4aiProxyInput,
 } from "./client.js";
 import { getConfiguredMuse4aiModes, getEffectiveMuse4aiModes, saveMuse4aiAccountModes } from "./accountModes.js";
+import { normalizeMuseCookiesInput } from "./cookies.js";
 import {
   describeMuse4aiSettings,
   getMuse4aiConnection,
@@ -88,7 +99,7 @@ export function mountMuse4aiSettings(app: Express): void {
     }
   });
 
-  const accountCreateJson = json({ limit: "256kb" });
+  const accountCreateJson = json({ limit: "2mb" });
   const requireConnection = (ownerId: string): Muse4aiConnection => {
     const connection = getMuse4aiConnection(ownerId);
     if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
@@ -117,15 +128,16 @@ export function mountMuse4aiSettings(app: Express): void {
       res.status(400).json({ error: "invalid_muse4ai_account_input" });
       return;
     }
-    const payload: CreateMuse4aiAccountInput = {
-      alias,
-      mode,
-      ...(mode === "cookie" ? { cookies: String(body.cookies).trim() } : {}),
-      ...(typeof body.proxy === "string" && body.proxy.trim() ? { proxy: body.proxy.trim() } : {}),
-      ...(typeof body.avatar === "number" && Number.isInteger(body.avatar) ? { avatar: body.avatar } : {}),
-      ...(typeof body.media_when_staffed === "boolean" ? { media_when_staffed: body.media_when_staffed } : {}),
-    };
     try {
+      const normalizedCookies = mode === "cookie" ? normalizeMuseCookiesInput(String(body.cookies)) : undefined;
+      const payload: CreateMuse4aiAccountInput = {
+        alias,
+        mode,
+        ...(normalizedCookies ? { cookies: normalizedCookies } : {}),
+        ...(typeof body.proxy === "string" && body.proxy.trim() ? { proxy: body.proxy.trim() } : {}),
+        ...(typeof body.avatar === "number" && Number.isInteger(body.avatar) ? { avatar: body.avatar } : {}),
+        ...(typeof body.media_when_staffed === "boolean" ? { media_when_staffed: body.media_when_staffed } : {}),
+      };
       const connection = requireConnection(ownerId);
       const created = await createMuse4aiAccount(connection, payload);
       const status = await getMuse4aiStatus(connection).catch(() => undefined);
@@ -135,7 +147,7 @@ export function mountMuse4aiSettings(app: Express): void {
     }
   });
 
-  app.patch("/api/muse4ai/accounts/:accountId", requireAdminAuth, settingsJson, async (req, res) => {
+  app.patch("/api/muse4ai/accounts/:accountId", requireAdminAuth, accountCreateJson, async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     const ownerId = getOwnerAuth(req).userId;
     const body = (req.body ?? {}) as Record<string, unknown>;
@@ -159,8 +171,27 @@ export function mountMuse4aiSettings(app: Express): void {
       if (typeof body.media_when_staffed === "boolean") payload.media_when_staffed = body.media_when_staffed;
       if (typeof body.paused === "boolean") payload.paused = body.paused;
       if (body.exec_mode === "auto" || body.exec_mode === "http" || body.exec_mode === "ui") payload.exec_mode = body.exec_mode;
-      if (typeof body.max_concurrent === "number" && Number.isInteger(body.max_concurrent)) payload.max_concurrent = body.max_concurrent;
-      if (typeof body.ui_max_concurrent === "number" && Number.isInteger(body.ui_max_concurrent)) payload.ui_max_concurrent = body.ui_max_concurrent;
+      if (body.max_concurrent !== undefined) {
+        if (typeof body.max_concurrent !== "number" || !Number.isInteger(body.max_concurrent) || body.max_concurrent < 1 || body.max_concurrent > 20) {
+          res.status(400).json({ error: "invalid_muse4ai_account_input" });
+          return;
+        }
+        payload.max_concurrent = body.max_concurrent;
+      }
+      if (body.ui_max_concurrent !== undefined) {
+        if (typeof body.ui_max_concurrent !== "number" || !Number.isInteger(body.ui_max_concurrent) || body.ui_max_concurrent < 1 || body.ui_max_concurrent > 5) {
+          res.status(400).json({ error: "invalid_muse4ai_account_input" });
+          return;
+        }
+        payload.ui_max_concurrent = body.ui_max_concurrent;
+      }
+      if ("cookies" in body && body.cookies !== undefined) {
+        if (typeof body.cookies !== "string" || !body.cookies.trim()) {
+          res.status(400).json({ error: "muse4ai_cookies_required" });
+          return;
+        }
+        payload.cookies = normalizeMuseCookiesInput(body.cookies);
+      }
 
       const accountId = String(req.params.accountId ?? "");
       if ("proxy" in body && body.proxy !== undefined) {
@@ -200,12 +231,50 @@ export function mountMuse4aiSettings(app: Express): void {
     }
   });
 
+  const proxyRegionCache = new Map<string, string>();
+
+  function isPrivateOrLocalHost(host: string): boolean {
+    const clean = host.trim().toLowerCase();
+    if (!clean || clean === "localhost" || clean === "::1" || clean.startsWith("127.") || clean.startsWith("10.") || clean.startsWith("192.168.")) {
+      return true;
+    }
+    const match172 = clean.match(/^172\.(\d+)\./);
+    if (match172) {
+      const second = Number(match172[1]);
+      if (second >= 16 && second <= 31) return true;
+    }
+    return false;
+  }
+
+  async function lookupProxyRegion(host: string): Promise<string | null> {
+    const clean = host.trim();
+    if (!clean || isPrivateOrLocalHost(clean)) return null;
+    try {
+      const response = await fetch(
+        `http://ip-api.com/json/${encodeURIComponent(clean)}?fields=status,country,regionName,city`,
+        { signal: AbortSignal.timeout(3_500) },
+      );
+      if (!response.ok) return null;
+      const data = await response.json() as { status?: string; country?: string; regionName?: string; city?: string };
+      if (data?.status !== "success") return null;
+      const parts = [data.city?.trim(), data.country?.trim()].filter(Boolean) as string[];
+      if (parts.length > 0) return parts.join(", ");
+      return data.regionName?.trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
   app.get("/api/muse4ai/proxies", requireAdminAuth, async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     const ownerId = getOwnerAuth(req).userId;
     try {
       const connection = requireConnection(ownerId);
-      const proxies = await listMuse4aiProxies(connection);
+      const rawProxies = await listMuse4aiProxies(connection);
+      const proxies = rawProxies.map((proxy) => ({
+        ...proxy,
+        region: proxyRegionCache.get(proxy.id) ?? proxy.country ?? null,
+      }));
       res.json({ proxies });
     } catch (error) {
       sendConnectionError(res, error, true);
@@ -262,7 +331,8 @@ export function mountMuse4aiSettings(app: Express): void {
     try {
       const connection = requireConnection(ownerId);
       const proxy = await updateMuse4aiProxy(connection, String(req.params.proxyId ?? ""), payload);
-      res.json({ proxy });
+      if (payload.host) proxyRegionCache.delete(proxy.id);
+      res.json({ proxy: { ...proxy, region: proxyRegionCache.get(proxy.id) ?? proxy.country ?? null } });
     } catch (error) {
       sendConnectionError(res, error, true);
     }
@@ -273,7 +343,9 @@ export function mountMuse4aiSettings(app: Express): void {
     const ownerId = getOwnerAuth(req).userId;
     try {
       const connection = requireConnection(ownerId);
-      const result = await deleteMuse4aiProxy(connection, String(req.params.proxyId ?? ""));
+      const proxyId = String(req.params.proxyId ?? "");
+      const result = await deleteMuse4aiProxy(connection, proxyId);
+      proxyRegionCache.delete(proxyId);
       res.json(result);
     } catch (error) {
       sendConnectionError(res, error, true);
@@ -286,7 +358,10 @@ export function mountMuse4aiSettings(app: Express): void {
     try {
       const connection = requireConnection(ownerId);
       const proxy = await testMuse4aiProxy(connection, String(req.params.proxyId ?? ""));
-      res.json({ proxy });
+      const resolvedRegion = await lookupProxyRegion(proxy.host);
+      const region = resolvedRegion ?? proxy.country ?? null;
+      if (region) proxyRegionCache.set(proxy.id, region);
+      res.json({ proxy: { ...proxy, region } });
     } catch (error) {
       sendConnectionError(res, error, true);
     }
@@ -313,6 +388,157 @@ export function mountMuse4aiSettings(app: Express): void {
       res.json({ account: accountWithModes(ownerId, connection, account) });
     } catch (error) {
       sendConnectionError(res, error);
+    }
+  });
+
+  app.get("/api/muse4ai/employees", requireOwnerAuth, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ownerId = getOwnerAuth(req).userId;
+    try {
+      const connection = requireConnection(ownerId);
+      const employees = await listMuse4aiEmployees(connection);
+      res.json({ employees });
+    } catch (error) {
+      sendConnectionError(res, error, true);
+    }
+  });
+
+  app.post("/api/muse4ai/employees", requireAdminAuth, settingsJson, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ownerId = getOwnerAuth(req).userId;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name || name.length > 60) {
+      res.status(400).json({ error: "invalid_muse4ai_employee_input" });
+      return;
+    }
+    if (body.description !== undefined && (typeof body.description !== "string" || body.description.length > 280)) {
+      res.status(400).json({ error: "invalid_muse4ai_employee_input" });
+      return;
+    }
+    if (body.swap_mode !== undefined && body.swap_mode !== "merge" && body.swap_mode !== "clean") {
+      res.status(400).json({ error: "invalid_muse4ai_employee_input" });
+      return;
+    }
+    const payload: CreateMuse4aiEmployeeInput = {
+      name,
+      ...(typeof body.handle === "string" && body.handle.trim() ? { handle: body.handle.trim() } : {}),
+      ...(typeof body.description === "string" ? { description: body.description } : {}),
+      ...(typeof body.avatar === "number" && Number.isInteger(body.avatar) ? { avatar: body.avatar } : {}),
+      ...(body.swap_mode === "merge" || body.swap_mode === "clean" ? { swap_mode: body.swap_mode } : {}),
+      ...(typeof body.auto_swap === "boolean" ? { auto_swap: body.auto_swap } : {}),
+      ...(typeof body.account === "string" && body.account.trim() ? { account: body.account.trim() } : {}),
+    };
+    try {
+      const connection = requireConnection(ownerId);
+      const employee = await createMuse4aiEmployee(connection, payload);
+      res.status(201).json({ employee });
+    } catch (error) {
+      sendConnectionError(res, error, true);
+    }
+  });
+
+  app.patch("/api/muse4ai/employees/:ref", requireAdminAuth, settingsJson, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ownerId = getOwnerAuth(req).userId;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      res.status(400).json({ error: "invalid_muse4ai_employee_input" });
+      return;
+    }
+    const payload: UpdateMuse4aiEmployeeInput = {};
+    if (body.name !== undefined) {
+      if (typeof body.name !== "string" || !body.name.trim() || body.name.trim().length > 60) {
+        res.status(400).json({ error: "invalid_muse4ai_employee_input" });
+        return;
+      }
+      payload.name = body.name.trim();
+    }
+    if (typeof body.handle === "string" && body.handle.trim()) payload.handle = body.handle.trim();
+    if (body.description !== undefined) {
+      if (typeof body.description !== "string" || body.description.length > 280) {
+        res.status(400).json({ error: "invalid_muse4ai_employee_input" });
+        return;
+      }
+      payload.description = body.description;
+    }
+    if (typeof body.avatar === "number" && Number.isInteger(body.avatar)) payload.avatar = body.avatar;
+    if (body.swap_mode !== undefined) {
+      if (body.swap_mode !== "merge" && body.swap_mode !== "clean") {
+        res.status(400).json({ error: "invalid_muse4ai_employee_input" });
+        return;
+      }
+      payload.swap_mode = body.swap_mode;
+    }
+    if (typeof body.auto_swap === "boolean") payload.auto_swap = body.auto_swap;
+    try {
+      const connection = requireConnection(ownerId);
+      const employee = await updateMuse4aiEmployee(connection, String(req.params.ref ?? ""), payload);
+      res.json({ employee });
+    } catch (error) {
+      sendConnectionError(res, error, true);
+    }
+  });
+
+  app.delete("/api/muse4ai/employees/:ref", requireAdminAuth, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ownerId = getOwnerAuth(req).userId;
+    try {
+      const connection = requireConnection(ownerId);
+      const result = await deleteMuse4aiEmployee(connection, String(req.params.ref ?? ""));
+      res.json(result);
+    } catch (error) {
+      sendConnectionError(res, error, true);
+    }
+  });
+
+  app.post("/api/muse4ai/employees/:ref/sync", requireAdminAuth, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ownerId = getOwnerAuth(req).userId;
+    try {
+      const connection = requireConnection(ownerId);
+      const result = await syncMuse4aiEmployee(connection, String(req.params.ref ?? ""));
+      res.json(result);
+    } catch (error) {
+      sendConnectionError(res, error, true);
+    }
+  });
+
+  app.post("/api/muse4ai/employees/:ref/account", requireAdminAuth, settingsJson, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ownerId = getOwnerAuth(req).userId;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const account = typeof body.account === "string" ? body.account.trim() : "";
+    if (!account) {
+      res.status(400).json({ error: "invalid_muse4ai_employee_input" });
+      return;
+    }
+    if (body.mode !== undefined && body.mode !== "merge" && body.mode !== "clean") {
+      res.status(400).json({ error: "invalid_muse4ai_employee_input" });
+      return;
+    }
+    const payload: SetMuse4aiEmployeeAccountInput = {
+      account,
+      ...(body.mode === "merge" || body.mode === "clean" ? { mode: body.mode } : {}),
+    };
+    try {
+      const connection = requireConnection(ownerId);
+      const result = await setMuse4aiEmployeeAccount(connection, String(req.params.ref ?? ""), payload);
+      res.json(result);
+    } catch (error) {
+      sendConnectionError(res, error, true);
+    }
+  });
+
+  app.delete("/api/muse4ai/employees/:ref/account", requireAdminAuth, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ownerId = getOwnerAuth(req).userId;
+    try {
+      const connection = requireConnection(ownerId);
+      const employee = await detachMuse4aiEmployeeAccount(connection, String(req.params.ref ?? ""));
+      res.json({ employee });
+    } catch (error) {
+      sendConnectionError(res, error, true);
     }
   });
 }

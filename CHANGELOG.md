@@ -8,6 +8,11 @@
 
 - Cập nhật khung chat ngay khi Relay lưu phản hồi hoặc lỗi của từng agent qua thông báo SSE. Dashboard tiếp tục làm mới định kỳ khi kết nối SSE bị gián đoạn.
 
+## [Unreleased] - Đồng bộ màn Agent với đặc tả OpenAPI Muse4AI
+
+- Bổ sung đầy đủ các trường `PATCH /v1/accounts/{ref}` trên màn Agent (`exec_mode`, `ui_max_concurrent` 1–5, `max_concurrent` 1–20, thay thế `cookies`, `force` khi đổi proxy lúc bận) và hiển thị cảnh báo `execution.http_state` (`degraded`/`down`).
+- Bổ sung API Relay (`/api/muse4ai/employees*`) và giao diện quản lý nhân viên Muse4AI (`GET/POST/PATCH/DELETE /v1/employees`, gắn/đổi/gỡ tài khoản `/account`, sao lưu `/sync`) ngay trong màn Agent.
+
 ## [Unreleased] - Chọn Muse4AI hoặc Muse2API khi đăng nhập
 
 - Thêm lựa chọn API theo phiên đăng nhập và màn chat văn bản Muse2API dành cho chủ workspace.

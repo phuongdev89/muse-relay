@@ -158,7 +158,8 @@ select {
   background-repeat: no-repeat;
   padding-right: 2.1rem;
 }
-input[type="checkbox"] { width: auto; accent-color: var(--color-accent); }
+input[type="checkbox"],
+input[type="radio"] { width: auto; padding: 0; accent-color: var(--color-accent); }
 
 /* ---- Brand Wordmark ---- */
 .wordmark {
@@ -687,6 +688,17 @@ body:has(#app-view) { position: fixed; inset: 0; width: 100%; }
 }
 .main:has(> .studio-canvas-mode) {
   padding: var(--space-sm) var(--space-md);
+}
+.body-build-footer {
+  flex: 0 0 auto;
+  margin-top: auto;
+  padding-top: 6px;
+  text-align: right;
+  color: var(--color-ink-3);
+  font: 0.6875rem/1.2 var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .room-pane, .overview-pane {
   position: relative;

@@ -36,6 +36,7 @@ import { DesktopAgentDocsTab } from "./DesktopAgentDocsView";
 import { ApiLogsTab } from "./ApiLogsView";
 import { KocAdminView } from "./KocAdminView";
 import { MigrationsView } from "./MigrationsView";
+import { Muse4aiProxiesView } from "./Muse4aiViews";
 import { UsersAdminView } from "./UsersAdminView";
 
 /** One pane-head per tab: the header carries the function's own title (the
@@ -43,6 +44,7 @@ import { UsersAdminView } from "./UsersAdminView";
  * Agents gets a dynamic sub (fleet counts), the rest a static one. */
 const TAB_HEAD: Record<ConsoleTab, { titleKey: I18nKey; subKey: I18nKey }> = {
   agents: { titleKey: "mc.tabAgents", subKey: "agents.sub" },
+  proxies: { titleKey: "mc.tabProxies", subKey: "mc.tabProxiesSub" },
   kocs: { titleKey: "mc.tabKocs", subKey: "kocs.sub" },
   migrations: { titleKey: "mc.tabMigrations", subKey: "mc.tabMigrationsSub" },
   keys: { titleKey: "mc.tabKeys", subKey: "keys.sub" },
@@ -52,10 +54,13 @@ const TAB_HEAD: Record<ConsoleTab, { titleKey: I18nKey; subKey: I18nKey }> = {
 
 /** Mission Control — the admin home. One section per room, selected by the
  * sidebar submenu (prop `tab`); the old in-page tab bar is gone. Sections:
- * Agents · Patches (Migrations) · API Keys (+ Request History) · API Docs · Users. */
+ * Agents · Proxies · Patches (Migrations) · API Keys (+ Request History) · API Docs · Users. */
 export function ConsoleView(props: {
   tab: ConsoleTab;
   m4aAgents?: (view: "cards" | "table", query: string) => React.ReactNode;
+  m4aReady?: boolean;
+  onConnectMuse4ai?: () => void;
+  onProxiesChanged?: () => void;
   currentUser?: OwnerUser;
   muses: Muse[];
   openaiAgents: OpenAIAgent[];
@@ -82,13 +87,16 @@ export function ConsoleView(props: {
   onMuseDeleted?: (recipient: string) => void;
   onOpenAIChanged: () => void;
 }) {
-  const { t } = useLang();
+  const { t, lang } = useLang();
+  const vi = lang === "vi";
   const { tab, onSwitchTab, inspectorOpen, onToggleInspector, ...restProps } = props;
   const x=useImageText();
   const [imageCreateOpen,setImageCreateOpen]=useState(false);
   const [oaiCreateOpen, setOaiCreateOpen] = useState(false);
   const [keysCreateOpen, setKeysCreateOpen] = useState(false);
   const [keysRefreshTick, setKeysRefreshTick] = useState(0);
+  const [proxiesCreateOpen, setProxiesCreateOpen] = useState(false);
+  const [proxiesRefreshTick, setProxiesRefreshTick] = useState(0);
   const [docsKey, setDocsKey] = useState<{ id: string; kind?: ApiKeyKind } | null>(null);
   const [kocCreateOpen, setKocCreateOpen] = useState(false);
   const [kocRefreshTick, setKocRefreshTick] = useState(0);
@@ -114,20 +122,22 @@ export function ConsoleView(props: {
         <div className="pane-head-actions">
           {tab === "agents" ? (
             <>
-              {!props.m4aAgents && <>
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => onSwitchTab("migrations")}
-              >
-                <WrenchIcon size={14} />
-                <span>{t("agents.patchesBtn")}</span>
-              </button>
-              <button type="button" className="btn-ghost" onClick={props.onAddMuse}>
-                <PlusIcon size={14} />
-                <span>{t("agents.addMuse")}</span>
-              </button>
-              </>}
+              {!props.m4aAgents && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => onSwitchTab("migrations")}
+                >
+                  <WrenchIcon size={14} />
+                  <span>{t("agents.patchesBtn")}</span>
+                </button>
+              )}
+              {props.onAddMuse && (
+                <button type="button" className="btn-ghost" onClick={props.onAddMuse}>
+                  <PlusIcon size={14} />
+                  <span>{t("agents.addMuse")}</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="btn"
@@ -141,6 +151,29 @@ export function ConsoleView(props: {
                 type="button"
                 className="btn-ghost"
                 onClick={props.onRefresh}
+                title={t("common.refresh")}
+                aria-label={t("common.refresh")}
+              >
+                <RefreshIcon size={14} />
+                <span className="hide-xs">{t("common.refresh")}</span>
+              </button>
+            </>
+          ) : tab === "proxies" ? (
+            <>
+              {props.m4aReady && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setProxiesCreateOpen(true)}
+                >
+                  <PlusIcon size={14} />
+                  <span>{vi ? "Thêm proxy" : "Add proxy"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => setProxiesRefreshTick((n) => n + 1)}
                 title={t("common.refresh")}
                 aria-label={t("common.refresh")}
               >
@@ -238,6 +271,18 @@ export function ConsoleView(props: {
           <AgentsAdminView {...restProps} openAIOnly={Boolean(props.m4aAgents)}
             renderM4aAgents={props.m4aAgents}
             muses={props.m4aAgents ? [] : props.muses} onAddOpenAI={() => setOaiCreateOpen(true)} />
+        </div>
+      )}
+      {tab === "proxies" && (
+        <div className="console-tab-panel" role="tabpanel" aria-label={t("mc.tabProxies")}>
+          <Muse4aiProxiesView
+            ready={Boolean(props.m4aReady)}
+            refreshTick={proxiesRefreshTick}
+            createOpen={proxiesCreateOpen}
+            onCloseCreate={() => setProxiesCreateOpen(false)}
+            onConnect={props.onConnectMuse4ai}
+            onChanged={props.onProxiesChanged}
+          />
         </div>
       )}
       {tab === "kocs" && (

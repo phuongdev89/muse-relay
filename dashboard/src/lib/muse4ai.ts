@@ -35,12 +35,16 @@ export interface Muse4aiAccount {
     stale: boolean;
   } | null;
   execution?: {
-    mode: string;
-    active_path: string | null;
-    http_state: string;
+    mode: "auto" | "http" | "ui" | string;
+    active_path: "http" | "ui" | "none" | string | null;
+    http_state: "unknown" | "healthy" | "degraded" | "down" | "off" | string;
+    reason?: string | null;
+    since?: string | null;
+    next_probe_at?: string | null;
     running_http: number;
     running_ui: number;
     max_concurrent: number;
+    ui_max_concurrent?: number;
   } | null;
 }
 
@@ -54,6 +58,7 @@ export interface Muse4aiProxy {
   health: "untested" | "testing" | "healthy" | "failed";
   exit_ip_masked: string | null;
   country: string | null;
+  region?: string | null;
   latency_ms: number | null;
   last_tested_at: string | null;
   last_error: string | null;
@@ -72,11 +77,66 @@ export interface CreateMuse4aiAccountInput {
 
 export interface UpdateMuse4aiAccountInput {
   alias?: string;
+  avatar?: number;
   proxy?: string;
   force?: boolean;
   media_when_staffed?: boolean;
   paused?: boolean;
+  exec_mode?: "auto" | "http" | "ui";
   max_concurrent?: number;
+  ui_max_concurrent?: number;
+  cookies?: string;
+}
+
+export interface Muse4aiEmployee {
+  id: string;
+  handle: string;
+  name: string;
+  description: string;
+  avatar: number;
+  status: string;
+  label: string;
+  has_account: boolean;
+  open_tasks: number;
+  running_tasks: number;
+  current_task: { id: string; title: string; status: string } | null;
+  last_backup_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  version: number;
+  account?: string | null;
+  account_trouble?: string | null;
+  suggested_account?: { alias: string; reason: string } | null;
+  swap_mode?: "merge" | "clean";
+  auto_swap?: boolean;
+  files?: number;
+  bytes?: number;
+  backup_error?: { message: string; at: string | null } | null;
+  progress?: { kind: string; step: number | null; done: number; total: number } | null;
+}
+
+export interface CreateMuse4aiEmployeeInput {
+  name: string;
+  handle?: string;
+  description?: string;
+  avatar?: number;
+  swap_mode?: "merge" | "clean";
+  auto_swap?: boolean;
+  account?: string;
+}
+
+export interface UpdateMuse4aiEmployeeInput {
+  name?: string;
+  handle?: string;
+  description?: string;
+  avatar?: number;
+  swap_mode?: "merge" | "clean";
+  auto_swap?: boolean;
+}
+
+export interface SetMuse4aiEmployeeAccountInput {
+  account: string;
+  mode?: "merge" | "clean";
 }
 
 export interface CreateMuse4aiProxyInput {
@@ -196,6 +256,69 @@ export async function testMuse4aiProxy(proxyId: string) {
     method: "POST",
   });
   return { proxy: (payload?.proxy as Muse4aiProxy | undefined) ?? null, error };
+}
+
+export async function listMuse4aiEmployees() {
+  const { payload, error } = await gatewayRequest("/api/muse4ai/employees");
+  return {
+    employees: Array.isArray(payload?.employees) ? payload.employees as Muse4aiEmployee[] : [],
+    error,
+  };
+}
+
+export async function createMuse4aiEmployee(input: CreateMuse4aiEmployeeInput) {
+  const { payload, error } = await gatewayRequest("/api/muse4ai/employees", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return { employee: (payload?.employee as Muse4aiEmployee | undefined) ?? null, error };
+}
+
+export async function updateMuse4aiEmployee(ref: string, input: UpdateMuse4aiEmployeeInput) {
+  const { payload, error } = await gatewayRequest(`/api/muse4ai/employees/${encodeURIComponent(ref)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+  return { employee: (payload?.employee as Muse4aiEmployee | undefined) ?? null, error };
+}
+
+export async function deleteMuse4aiEmployee(ref: string) {
+  const { payload, error } = await gatewayRequest(`/api/muse4ai/employees/${encodeURIComponent(ref)}`, {
+    method: "DELETE",
+  });
+  return { deleted: Boolean(payload?.deleted), id: String(payload?.id ?? ref), error };
+}
+
+export async function syncMuse4aiEmployee(ref: string) {
+  const { payload, error } = await gatewayRequest(`/api/muse4ai/employees/${encodeURIComponent(ref)}/sync`, {
+    method: "POST",
+  });
+  return {
+    changed: Boolean(payload?.changed),
+    changed_files: Number(payload?.changed_files ?? 0),
+    files: Number(payload?.files ?? 0),
+    employee: (payload?.employee as Muse4aiEmployee | undefined) ?? null,
+    error,
+  };
+}
+
+export async function setMuse4aiEmployeeAccount(ref: string, input: SetMuse4aiEmployeeAccountInput) {
+  const { payload, error } = await gatewayRequest(`/api/muse4ai/employees/${encodeURIComponent(ref)}/account`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return {
+    swap: (payload?.swap as Record<string, unknown> | undefined) ?? null,
+    employee: (payload?.employee as Muse4aiEmployee | undefined) ?? null,
+    error,
+  };
+}
+
+export async function detachMuse4aiEmployeeAccount(ref: string) {
+  const { payload, error } = await gatewayRequest(`/api/muse4ai/employees/${encodeURIComponent(ref)}/account`, {
+    method: "DELETE",
+  });
+  return { employee: (payload?.employee as Muse4aiEmployee | undefined) ?? null, error };
 }
 
 function directUrl(accountId: string) {

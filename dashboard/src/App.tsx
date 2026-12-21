@@ -112,6 +112,7 @@ export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectAgents, setProjectAgents] = useState<ProjectAgent[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [m4aCreateOpen, setM4aCreateOpen] = useState(false);
   const [active, setActive] = useState<ActiveRoom>(null);
   const activeStudioTool = active?.kind === "studio" ? active.toolId : null;
   const activeOffice = active?.kind === "office";
@@ -497,6 +498,8 @@ export default function App() {
       onAccountDeleted={isAdmin ? (deletedId) => {
         setM4aAccounts((accounts) => accounts.filter((account) => account.id !== deletedId));
       } : undefined}
+      createOpen={m4aCreateOpen}
+      onCloseCreate={() => setM4aCreateOpen(false)}
       viewMode={viewMode} query={query}
       onRefresh={viewMode ? undefined : () => void refreshM4aAccounts()} />
   );
@@ -669,6 +672,10 @@ export default function App() {
                 tab={active.tab}
                 currentUser={currentUser!}
                 m4aAgents={renderM4aAgents}
+                m4aReady={m4aReady}
+                onConnectMuse4ai={() => switchRoom({ kind: "settings" })}
+                onProxiesChanged={() => { if (m4aReady) void refreshM4aAccounts(); }}
+                onAddMuse={m4aReady && isAdmin ? () => setM4aCreateOpen(true) : undefined}
                 muses={muses}
                 openaiAgents={openaiAgents}
                 projectAgents={projectAgents}
@@ -725,7 +732,11 @@ export default function App() {
                 onConversationsChanged={() => void loadConversations()}
               />
             ) : renderM4aAgents()}
-
+            {import.meta.env.VITE_BUILD_COMMIT_LABEL && (
+              <footer className="body-build-footer" title={import.meta.env.VITE_BUILD_COMMIT_LABEL}>
+                {import.meta.env.VITE_BUILD_COMMIT_LABEL}
+              </footer>
+            )}
           </main>
 
           <InspectorPanel

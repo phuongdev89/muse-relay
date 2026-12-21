@@ -882,11 +882,6 @@ export function Sidebar(props: {
             </button>
           </div>
         </div>
-        {import.meta.env.VITE_BUILD_COMMIT_LABEL && (
-          <footer className="rail-build-label" title={import.meta.env.VITE_BUILD_COMMIT_LABEL}>
-            {import.meta.env.VITE_BUILD_COMMIT_LABEL}
-          </footer>
-        )}
       </aside>
     </>
   );
