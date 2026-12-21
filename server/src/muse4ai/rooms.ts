@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../db.js";
+import { studioAccountIds } from "./production.js";
 import { relayEvents } from "../events.js";
 import { legacyHelperEnabled } from "../env.js";
 import { readMuse4aiProjectRoster } from "../db/muse4aiProjectAgents.js";
@@ -322,12 +323,17 @@ function requestFor(d: Delivery): { prompt: string; conversationId?: string } | 
 
 function nativeRequestFor(d: Delivery): { prompt: string; conversationId?: string } | undefined {
   const membership = db.prepare(`
-    SELECT c.project_id FROM relay_m4a_room_members m
+    SELECT c.project_id, t.id AS studio_id, t.m4a_account_ids_json FROM relay_m4a_room_members m
     JOIN relay_conversations c ON c.group_id = m.group_id AND c.owner_id = ?
+    LEFT JOIN relay_tool_projects t ON t.owner_id = c.owner_id AND t.id = COALESCE(
+      (SELECT cm.project_id FROM relay_cinema_managers cm WHERE cm.conversation_id = c.id AND cm.owner_id = c.owner_id),
+      (SELECT s.project_id FROM relay_desk_production_sessions s WHERE s.group_id = c.group_id)
+    )
     WHERE m.group_id = ? AND m.account_id = ? COLLATE BINARY
     LIMIT 1
-  `).get(d.owner_id, d.group_id, d.recipient) as { project_id: string } | undefined;
-  const assigned = membership ? readMuse4aiProjectRoster(db, membership.project_id) : new Set<string>();
+  `).get(d.owner_id, d.group_id, d.recipient) as { project_id: string; studio_id: string | null; m4a_account_ids_json: string | null } | undefined;
+  const assigned = !membership ? new Set<string>() : membership.studio_id
+    ? studioAccountIds(membership.m4a_account_ids_json) : readMuse4aiProjectRoster(db, membership.project_id);
   if (!d.job_id && assigned !== null && !assigned.has(d.recipient)) {
     failDelivery(d, "muse4ai_room_member_removed");
     return;
@@ -367,7 +373,7 @@ async function uploadReferences(d: Delivery, connection?: Muse4aiConnection): Pr
   return uploaded;
 }
 
-async function boundedOutput(response: Response): Promise<Buffer> {
+export async function boundedMuse4aiOutput(response: Response): Promise<Buffer> {
   const maxBytes = MAX_GATEWAY_FILE_BYTES;
   const reader = response.body?.getReader();
   if (!reader) throw new Muse4aiApiError(400, "muse4ai_room_result_file_empty");
@@ -401,7 +407,7 @@ async function saveOutputs(
     }
     try {
       const response = await downloadMuse4aiAsset(output.asset_id, connection);
-      const buffer = await boundedOutput(response);
+      const buffer = await boundedMuse4aiOutput(response);
       if (!activeLease(d)) break;
       if (buffer.length !== output.bytes) {
         missing++;

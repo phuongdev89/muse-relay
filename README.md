@@ -33,7 +33,7 @@ Có thể đặt `MUSE2API_ACCOUNT_ID` để ghim tài khoản chat Muse2API. C�
 
 Chọn **Muse4AI** để vào Dashboard với Agents và Kênh trực tiếp. Chọn **Muse2API** bằng tài khoản chủ workspace để mở chat văn bản. Muse2API nối lượt khi gateway trả URL hội thoại trong trường `thread` của luồng SSE. Đăng xuất rồi đăng nhập lại để đổi chế độ.
 
-OpenAI Agent, agent tạo ảnh, KOC và quản lý người dùng có luồng riêng trong Dashboard. Tool Studio hỗ trợ mở và chỉnh sửa dự án, đồng thời có thể chọn tài khoản M4A cho project. Phát job production qua M4A vẫn bị giới hạn bởi [chính sách phân bổ](docs/production-dispatch-policy.vi.md).
+OpenAI Agent, agent tạo ảnh, KOC và quản lý người dùng có luồng riêng trong Dashboard. Tool Studio hỗ trợ mở và chỉnh sửa dự án, đồng thời có thể chọn tài khoản M4A cho project. Canvas phát job ảnh, video và mô tả mục tiêu qua Muse4AI theo [chính sách phân bổ](docs/production-dispatch-policy.vi.md). Với API Muse4AI hiện tại, tỉ lệ khung hình và thời lượng video được gửi như hướng dẫn trong prompt.
 
 ## API Keys
 

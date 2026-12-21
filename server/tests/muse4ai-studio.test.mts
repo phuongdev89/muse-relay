@@ -6,25 +6,50 @@ import { join } from "node:path";
 import test from "node:test";
 import express from "express";
 
-test("Studio migrates legacy rosters and accepts only current owner M4A accounts", async () => {
+test("Studio migrates legacy rosters and dispatches Canvas jobs and group chat to eligible M4A accounts", async () => {
   const temp = mkdtempSync(join(tmpdir(), "m4a-studio-"));
   const ownerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const legacyProject = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const legacyRecipient = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
   const upstreamKey = "test-m4a-studio-key";
   let accountIds = ["m4a-a", "m4a-b"];
-  const upstream = createServer((req, res) => {
+  const aliasFor = (id: string) => `${id}@example.test`;
+  const submissions: Array<{ kind: string; account: string; prompt: string; reference_ids?: string[] }> = [];
+  const upstream = createServer(async (req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.headers.authorization !== `Bearer ${upstreamKey}`) {
       res.writeHead(401).end("{}");
     } else if (req.url === "/v1/status") {
       res.end(JSON.stringify({
-        service: "muse4ai", version: "4.0.0", key: { scope: "staff" }, accounts: { items: [] },
+        service: "muse4ai", version: "4.0.0", key: { scope: "staff" },
+        capabilities: { image_from_text: true, image_edit: true, video_from_text: true, video_from_image: true, chat: true },
+        accounts: { items: accountIds.map((id, index) => ({
+          alias: aliasFor(id), group: "ready", quota: { weekly_used_percent: 80 - index * 60, stale: false, tier: "ok" },
+        })) },
       }));
     } else if (req.url === "/v1/accounts") {
       res.end(JSON.stringify({
-        accounts: accountIds.map((id) => ({ id, alias: id })),
+        accounts: accountIds.map((id) => ({ id, alias: aliasFor(id), group: "ready", media_rotation: true, max_concurrent: 3 })),
       }));
+    } else if (req.url === "/v1/references" && req.method === "POST") {
+      for await (const _chunk of req) { /* Drain the upload. */ }
+      res.end(JSON.stringify({ reference_id: "ref-123" }));
+    } else if (req.url === "/v1/jobs" && req.method === "POST") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const input = JSON.parse(Buffer.concat(chunks).toString()) as (typeof submissions)[number];
+      submissions.push(input);
+      const outputs = input.kind === "chat" ? [] : [{
+        asset_id: input.kind, available: true, filename: input.kind === "image" ? "frame.png" : "video.mp4",
+        bytes: 4, mime: input.kind === "image" ? "image/png" : "video/mp4",
+      }];
+      const text = input.prompt.startsWith("Describe in") ? '{"description":"<p>Scene summary</p>"}' : "Studio chat reply";
+      res.end(JSON.stringify({ jobs: [{
+        id: `job-${submissions.length}`, kind: input.kind, account: input.account, status: "succeeded",
+        conversation_id: `chat-${input.account}`, outputs, result: { text },
+      }] }));
+    } else if (req.url === "/v1/assets/image/content" || req.url === "/v1/assets/video/content") {
+      res.end("test");
     } else {
       res.writeHead(404).end("{}");
     }
@@ -61,12 +86,17 @@ test("Studio migrates legacy rosters and accepts only current owner M4A accounts
   migrateMuse4aiStudioRoster(db);
   assert.equal(db.pragma("integrity_check", { simple: true }), "ok");
 
-  const { mountTools } = await import("../src/tools.js");
+  const { mountOwnerApi } = await import("../src/ownerApi.js");
+  const { mountNativeM4aRoomMessages } = await import("../src/muse4ai/nativeRooms.js");
+  const { processMuse4aiRoomDelivery } = await import("../src/muse4ai/rooms.js");
+  const { mountTools, resolveInterruptedM4aCanvasJobs } = await import("../src/tools.js");
   await bootstrapOwnerUser();
   const app = express();
   mountAuth(app);
   mountMuse4aiSettings(app);
-  mountTools(app, { productionDispatchAvailable: false });
+  mountOwnerApi(app);
+  mountNativeM4aRoomMessages(app, express.json());
+  mountTools(app);
   const relay = app.listen(0, "127.0.0.1");
 
   try {
@@ -93,14 +123,49 @@ test("Studio migrates legacy rosters and accepts only current owner M4A accounts
     const oldProject = (await existing.json()).project;
     assert.deepEqual(oldProject.muse_recipients, []);
     assert.equal(oldProject.m4a_account_ids, null);
-    for (const kind of ["image", "video"]) {
-      for (const action of ["generate", "media-objective"]) {
-        const denied = await request(`${oldPath}/${action}`, "POST", { kind, prompt: "test" });
-        assert.equal(denied.status, 503);
-        assert.deepEqual(await denied.json(), { error: "m4a_production_dispatch_unavailable" });
-      }
+    assert.equal(oldProject.production_dispatch_available, true);
+
+    db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(
+      JSON.stringify({ scenes: [{ plan: { id: "test-scene" }, startFrame: {}, endFrame: {}, video: {} }] }),
+      legacyProject,
+    );
+    const image = await request(`${oldPath}/generate`, "POST", {
+      kind: "image", prompt: "A river at dusk", aspect_ratio: "16:9", count: 2,
+      target: { scene_index: 0, node_type: "start" },
+    });
+    assert.equal(image.status, 200, await image.clone().text());
+    const { results } = await image.json();
+    assert.deepEqual(results.map((result: { recipient: string }) => result.recipient), ["m4a-b", "m4a-a"]);
+    assert.ok(results.every((result: { file_paths: string[] }) => result.file_paths[0]?.startsWith("gw:")), JSON.stringify(results));
+    const video = await request(`${oldPath}/generate`, "POST", {
+      kind: "video", prompt: "Water flows", aspect_ratio: "16:9", duration_seconds: 8,
+      target: { scene_index: 0, node_type: "video" },
+      reference_file_paths: [results[0].file_paths[0]],
+    });
+    assert.equal(video.status, 200, await video.clone().text());
+    assert.ok((await video.json()).results[0].file_paths[0]?.startsWith("gw:"));
+    const saved = (await (await request(oldPath)).json()).project.state.scenes[0];
+    assert.ok(saved.startFrame.selected || saved.startFrame.candidates.length > 0);
+    assert.ok(saved.video.file_path || saved.video.candidates.length > 0);
+    const videoInput = submissions.find(job => job.kind === "video");
+    assert.deepEqual(videoInput?.reference_ids, ["ref-123"]);
+    assert.match(videoInput!.prompt, /16:9.*8 seconds/);
+    const objective = await request(`${oldPath}/media-objective`, "POST", {
+      kind: "video", language: "en", media_key: "test-video", prompt: "Water flows",
+    });
+    assert.equal(objective.status, 200, await objective.clone().text());
+    assert.deepEqual(await objective.json(), { description: "<p>Scene summary</p>" });
+
+    const groupId = oldProject.manager.group_id;
+    const groupEndpoint = `/api/m4a/groups/${groupId}/messages`;
+    for (const [prompt, expected] of [["First message", 2], ["Second message", 2], ["@m4a-a targeted", 1]] as const) {
+      const sent = await request(groupEndpoint, "POST", { prompt });
+      assert.equal(sent.status, 201, await sent.clone().text());
+      assert.equal((await sent.json()).message_ids.length, expected);
     }
-    assert.equal(oldProject.production_dispatch_available, false);
+    for (let i = 0; i < 5; i++) await processMuse4aiRoomDelivery();
+    const thread = await request(`/api/groups/${groupId}/thread`);
+    assert.equal((await thread.json()).results.length, 5);
 
     const draft = { tool_id: "cinemaflow", name: "New project" };
     assert.equal((await request(projects, "POST", { ...draft, m4a_account_ids: [legacyRecipient] })).status, 400);
@@ -110,6 +175,20 @@ test("Studio migrates legacy rosters and accepts only current owner M4A accounts
     assert.deepEqual(newProject.muse_recipients, []);
     assert.deepEqual(newProject.m4a_account_ids, ["m4a-a", "m4a-b"]);
     assert.ok(existsSync(join(temp, "studio-projects", newProject.id, "roles.md")));
+
+    db.prepare(`
+      INSERT INTO relay_tool_generation_jobs
+        (id, project_id, owner_id, scene_index, node_type, kind, status,
+          expected_count, jobs_meta_json, created_at, updated_at)
+      VALUES ('interrupted', ?, ?, 0, 'video', 'video', 'running',
+          1, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+    `).run(legacyProject, ownerId, JSON.stringify([
+      { index: 0, recipient: "m4a-b", muse_name: aliasFor("m4a-b"), m4a_connection_id: "pre-restart" },
+    ]));
+    resolveInterruptedM4aCanvasJobs();
+    assert.deepEqual(db.prepare("SELECT status, error FROM relay_tool_generation_jobs WHERE id = 'interrupted'").get(),
+      { status: "failed", error: "server_restarted" });
+    assert.ok((await (await request(oldPath)).json()).project.state.scenes[0].video.file_path);
 
     const patched = await request(oldPath, "PATCH", { m4a_account_ids: ["m4a-b"] });
     assert.equal(patched.status, 200, await patched.clone().text());

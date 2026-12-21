@@ -4197,6 +4197,26 @@ export function CinemaFlowCanvas(props: {
       ) {
         return [];
       }
+      if (!finishedJobId && res.error && res.items.length === 0) {
+        for (const candidate of [targetFrame.selected, ...targetFrame.candidates]) {
+          if (!candidate) continue;
+          deletedCandidateIdsRef.current.delete(candidate.id);
+          deletedCandidatePathsRef.current.delete(candidate.file_path);
+        }
+        const restored = scenesRef.current.map((scene, idx) => {
+          if (idx !== sceneIdx) return scene;
+          const frame = frameType === "start" ? scene.startFrame : scene.endFrame;
+          const next = {
+            ...frame, selected: targetFrame.selected, candidates: targetFrame.candidates,
+            isExactVisualReuse: targetFrame.isExactVisualReuse, isGenerating: false, error: res.error,
+          };
+          return frameType === "start" ? { ...scene, startFrame: next } : { ...scene, endFrame: next };
+        });
+        scenesRef.current = restored;
+        setScenes(restored);
+        toast(res.error);
+        return [];
+      }
       syncProjectCursor(res.updated_at, res.state_revision);
       if (res.stream_incomplete && finishedJobId && !ctrl.signal.aborted) {
         frameJobIdRef.current[frameKey] = finishedJobId;
@@ -5233,6 +5253,25 @@ export function CinemaFlowCanvas(props: {
         activeProjectIdRef.current !== targetProjectId ||
         vidTokenRef.current[vidKey] !== runToken
       ) {
+        return null;
+      }
+      if (!finishedJobId && res.error && res.items.length === 0) {
+        if (scene.video.file_path) deletedCandidatePathsRef.current.delete(scene.video.file_path);
+        for (const candidate of scene.video.candidates ?? []) {
+          deletedCandidateIdsRef.current.delete(candidate.id);
+          deletedCandidatePathsRef.current.delete(candidate.file_path);
+        }
+        const restored = scenesRef.current.map((current, idx) => idx !== sceneIdx ? current : {
+          ...current,
+          video: {
+            ...current.video, file_path: scene.video.file_path, candidates: scene.video.candidates,
+            muse_recipient: scene.video.muse_recipient, muse_name: scene.video.muse_name,
+            isRendering: false, error: res.error,
+          },
+        });
+        scenesRef.current = restored;
+        setScenes(restored);
+        toast(res.error);
         return null;
       }
       syncProjectCursor(res.updated_at, res.state_revision);

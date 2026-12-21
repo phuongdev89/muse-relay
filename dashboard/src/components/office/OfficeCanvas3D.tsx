@@ -308,13 +308,6 @@ interface GuestSocialVisit {
   served?: boolean;
 }
 
-interface SleepTransition {
-  until: number;
-  bed: { x: number; y: number; z: number; rot: number };
-  route: OfficeWaypoint[];
-  wpIndex: number;
-}
-
 const COLORS = [
   "#3b82f6",
   "#10b981",
@@ -464,7 +457,6 @@ export function OfficeCanvas3D({
   const leisurePlansRef = useRef(new Map<string, LeisurePlan>());
   const nextLeisureRef = useRef(new Map<string, number>());
   const resultDeliveriesRef = useRef(new Map<string, ResultDelivery>());
-  const sleepTransitionsRef = useRef(new Map<string, SleepTransition>());
   const deskReturnsRef = useRef(new Map<string, {
     route: OfficeWaypoint[];
     wpIndex: number;
@@ -693,7 +685,7 @@ export function OfficeCanvas3D({
       rot: pos.guardHome.rot,
       color: "#1e3a8a",
       head: "cap",
-      state: "sleep",
+      state: "idle",
     });
     const baristaActor = createChibi3D(scene, labelsEl, {
       id: "__barista__",
@@ -706,7 +698,7 @@ export function OfficeCanvas3D({
       hair: "#451a03",
       female: true,
       accessories: ["tray"],
-      state: pos.loungeGuests.length === 0 ? "sleep" : "idle",
+      state: "idle",
     });
 
     actorsRef.current.set("__director__", dirActor);
@@ -828,7 +820,7 @@ export function OfficeCanvas3D({
       for (const p of leisurePlansRef.current.values()) {
         if (p.kind === "restroom" || p.kind === "washFace") return true;
       }
-      // A visit can be interrupted by a sleep or task update while the actor is still inside.
+      // A visit can be interrupted by a task update while the actor is still inside.
       for (const actor of actorsRef.current.values()) {
         if (officeZone(actor.root.position, positions.floorPlan) === "restroom") return true;
       }
@@ -1638,9 +1630,9 @@ export function OfficeCanvas3D({
             actor.tz = visit.homePos.z;
             actor.tRot = visit.homeRot;
             actor.state = id === "__barista__"
-              ? (curPos.loungeGuests.length === 0 ? "sleep" : "idle")
+              ? ("idle")
               : id === "__guard__"
-                ? "sleep"
+                ? "idle"
                 : "sit";
             if (id === "__manager__") {
               managerRoutine.phase = "desk";
@@ -2461,7 +2453,7 @@ export function OfficeCanvas3D({
               stepResponderToward(responder, home, positions);
               responder.tRot = home.rot;
               const atPost = Math.hypot(home.x - responder.root.position.x, home.z - responder.root.position.z) < 0.25;
-              responder.state = atPost ? (hostReplies.has("__guard__") ? "receive" : "sleep") : "idle";
+              responder.state = atPost ? (hostReplies.has("__guard__") ? "receive" : "idle") : "idle";
             }
           }
         }
@@ -2559,41 +2551,7 @@ export function OfficeCanvas3D({
 
       // Staff resource deliveries are handled in advanceStaffResultDeliveries() before Boss departure checks.
 
-      // Sleep transitions into the dormitory
-      sleepTransitionsRef.current.forEach((transition, id) => {
-        const actor = actorsRef.current.get(id);
-        if (!actor) return;
-        const announcing = now < transition.until;
-        if (announcing) {
-          actor.tag.dataset.sleepPhase = "announcing";
-          actor.tx = actor.root.position.x;
-          actor.tz = actor.root.position.z;
-          actor.ty = actor.root.position.y;
-          actor.state = "idle";
-          setActorBubble(actor, "buồn ngủ quá đi ngủ thôi", "chat");
-        } else if (transition.wpIndex < transition.route.length) {
-          actor.tag.dataset.sleepPhase = "walking";
-          const wp = transition.route[transition.wpIndex]!;
-          actor.tx = wp.x;
-          actor.tz = wp.z;
-          actor.ty = 0;
-          actor.state = "idle";
-          setActorBubble(actor, null);
-          if (Math.hypot(actor.root.position.x - wp.x, actor.root.position.z - wp.z) < 0.2) {
-            transition.wpIndex += 1;
-          }
-        } else {
-          actor.tag.dataset.sleepPhase = "bed";
-          actor.tx = transition.bed.x;
-          actor.ty = transition.bed.y;
-          actor.tz = transition.bed.z;
-          actor.tRot = transition.bed.rot;
-          actor.state = "sleep";
-          setActorBubble(actor, null);
-        }
-      });
-
-      // Return to the desk after waking or an interrupted activity
+      // Return to the desk after an interrupted activity
       deskReturnsRef.current.forEach((wake, id) => {
         const actor = actorsRef.current.get(id);
         if (!actor) {
@@ -2656,7 +2614,6 @@ export function OfficeCanvas3D({
         const dz = actor.tz - actor.root.position.z;
         const dist = Math.hypot(dx, dz);
         let seatKind: "chair" | "sofa" | null = null;
-        let showZzz = false;
         const isWalking = dist > 0.08;
 
         if (isWalking) {
@@ -2709,8 +2666,6 @@ export function OfficeCanvas3D({
             if (isSeatedGuest) {
               seatKind = "sofa";
             } else {
-              const sleepTrans = sleepTransitionsRef.current.get(actor.id);
-              const isWalkingToSleep = Boolean(sleepTrans && now >= sleepTrans.until);
               const atBossChair =
                 actor.id === "__director__" &&
                 !npcVisit &&
@@ -2741,7 +2696,6 @@ export function OfficeCanvas3D({
                 myDesk &&
                   !leisure &&
                   !resultDeliveriesRef.current.has(actor.id) &&
-                  !isWalkingToSleep &&
                   !deskReturnsRef.current.has(actor.id) &&
                   Math.hypot(rx - myDesk.x, rz - myDesk.z) < 0.32,
               );
@@ -2752,20 +2706,7 @@ export function OfficeCanvas3D({
             }
           }
 
-          if (actor.state === "sleep" && actor.ty > 0.05) {
-            // Sleeping horizontally on Dormitory Bed mattress
-            actor.bodyGroup.rotation.x = -Math.PI / 2;
-            actor.bodyGroup.position.y = 0.18;
-            actor.legL.rotation.x = 0;
-            actor.legR.rotation.x = 0;
-            actor.shinL.rotation.x = 0;
-            actor.shinR.rotation.x = 0;
-            actor.armL.rotation.x = -0.12;
-            actor.armR.rotation.x = -0.12;
-            actor.forearmL.rotation.x = -0.25;
-            actor.forearmR.rotation.x = -0.25;
-            showZzz = true;
-          } else if (seatKind !== null) {
+          if (seatKind !== null) {
             // Seated ON TOP of chair (0.52) or lounge sofa (0.46) with chibi legs bent forward
             const seatLift = seatKind === "sofa" ? 0.16 : 0.22;
             actor.bodyGroup.position.y = seatLift;
@@ -2806,15 +2747,6 @@ export function OfficeCanvas3D({
               actor.forearmR.rotation.x = -0.95 + Math.sin(t * 3) * 0.06;
               actor.headGroup.rotation.x = 0.08;
               actor.headGroup.rotation.y = Math.sin(t * 1.5) * 0.1;
-            } else if (actor.state === "sleep") {
-              // Guard snoozing in chair — stays seated, never rotates -Math.PI/2!
-              actor.torsoGroup.rotation.x = 0.12;
-              actor.headGroup.rotation.x = 0.26 + Math.sin(t * 1.8) * 0.05;
-              actor.armL.rotation.x = -0.35;
-              actor.armR.rotation.x = -0.35;
-              actor.forearmL.rotation.x = -0.65;
-              actor.forearmR.rotation.x = -0.65;
-              showZzz = true;
             } else if (actor.state === "sad") {
               actor.torsoGroup.rotation.x = 0.16;
               actor.headGroup.rotation.x = 0.22;
@@ -2926,16 +2858,6 @@ export function OfficeCanvas3D({
               actor.forearmL.rotation.x = -0.2;
               actor.forearmR.rotation.x = -0.2;
               actor.bodyGroup.position.y = 0;
-            } else if (actor.state === "sleep") {
-              // Standing snooze (e.g., Barista behind counter when lounge has no guests)
-              actor.torsoGroup.rotation.x = 0.1;
-              actor.headGroup.rotation.x = 0.24 + Math.sin(t * 1.8) * 0.05;
-              actor.armL.rotation.x = -0.18;
-              actor.armR.rotation.x = -0.18;
-              actor.forearmL.rotation.x = -0.35;
-              actor.forearmR.rotation.x = -0.35;
-              actor.bodyGroup.position.y = 0;
-              showZzz = true;
             } else {
               actor.armL.rotation.x = -0.1;
               actor.armR.rotation.x = -0.1;
@@ -2953,11 +2875,6 @@ export function OfficeCanvas3D({
           shadowDirtyRef.current = true;
         }
 
-        const nextZzzDisplay = showZzz ? "block" : "none";
-        if (actor.zzzEl.style.display !== nextZzzDisplay) {
-          actor.zzzEl.style.display = nextZzzDisplay;
-        }
-
         const jobTimer = jobBubbleTimersRef.current.get(actor.id);
         if (
           jobTimer &&
@@ -2965,7 +2882,6 @@ export function OfficeCanvas3D({
           actor.tag.classList.contains("has-bubble") &&
           !leisurePlansRef.current.has(actor.id) &&
           !resultDeliveriesRef.current.has(actor.id) &&
-          !sleepTransitionsRef.current.has(actor.id) &&
           !npcRestroomVisitsRef.current.has(actor.id)
         ) {
           setActorBubble(actor, null);
@@ -3208,7 +3124,6 @@ export function OfficeCanvas3D({
       leisurePlansRef.current.clear();
       nextLeisureRef.current.clear();
       resultDeliveriesRef.current.clear();
-      sleepTransitionsRef.current.clear();
       deskReturnsRef.current.clear();
       npcRestroomVisitsRef.current.clear();
       nextNpcRestroomRef.current.clear();
@@ -3271,7 +3186,6 @@ export function OfficeCanvas3D({
     // Clear transient movement routes that pointed to old room coordinates
     leisurePlansRef.current.clear();
     resultDeliveriesRef.current.clear();
-    sleepTransitionsRef.current.clear();
     deskReturnsRef.current.clear();
     npcRestroomVisitsRef.current.clear();
     guestSocialVisitsRef.current.clear();
@@ -3467,19 +3381,14 @@ export function OfficeCanvas3D({
     // Sync Staff / Muses
     staffMembers.forEach((m, i) => {
       activeIds.add(m.id);
-      if (pos.desks.length === 0 || pos.beds.length === 0) return;
+      if (pos.desks.length === 0) return;
 
       const deskIdx =
         typeof m.desk_slot === "number" && Number.isFinite(m.desk_slot) && m.desk_slot >= 0
           ? Math.floor(m.desk_slot)
           : i;
-      const bunkIdx =
-        typeof m.bunk_slot === "number" && Number.isFinite(m.bunk_slot) && m.bunk_slot >= 0
-          ? Math.floor(m.bunk_slot)
-          : i;
       const deskSlot = deskIdx % pos.desks.length;
       const desk = pos.desks[deskSlot]!;
-      const bed = pos.beds[bunkIdx % pos.beds.length]!;
 
       const memberTask = activeTaskByMember.get(m.id) ?? null;
 
@@ -3503,15 +3412,6 @@ export function OfficeCanvas3D({
         m.live_status === "presenting";
       const isRejected =
         memberTask?.status === "rejected" || m.live_status === "error";
-      const isSleeping =
-        !isReceiving &&
-        !isWorking &&
-        !isPresenting &&
-        !isRejected &&
-        (m.activity_state === "offline" ||
-          m.live_status === "sleeping" ||
-          m.muse_online === false);
-
       const refKey = (m.member_ref || m.muse_id || "").toLowerCase();
       const usage = refKey ? usageReports?.get(refKey) : undefined;
       const rawQuota =
@@ -3523,22 +3423,20 @@ export function OfficeCanvas3D({
           : 85;
 
       let actor = actorsRef.current.get(m.id);
-      const isNewActor = !actor;
-      const wasOnBed = actor?.tag.dataset.sleepPhase === "bed";
       if (!actor) {
         actor = createChibi3D(scene, labelsEl, {
           id: m.id,
           name: m.display_name,
-          x: isSleeping ? bed.x : desk.x,
-          z: isSleeping ? bed.z : desk.z,
-          rot: isSleeping ? bed.rot : Math.PI,
+          x: desk.x,
+          z: desk.z,
+          rot: Math.PI,
           color: m.avatar_color || COLORS[i % COLORS.length],
           hair: HAIRS[i % HAIRS.length],
           head: i % 3 === 1 ? "ponytail" : "short",
           female: i % 3 === 1,
           quota,
           accessories: ["waterCup", "coffee", "snack"],
-          state: isSleeping ? "sleep" : "idle",
+          state: "idle",
         });
         actor.tag.style.pointerEvents = "auto";
         actor.tag.style.cursor = "pointer";
@@ -3578,7 +3476,7 @@ export function OfficeCanvas3D({
       let targetStackIndex = 0;
       if (stacks) {
         const jobCount =
-          isSleeping || isPresenting || isRejected
+          isPresenting || isRejected
             ? 0
             : Math.max(m.active_jobs_count ?? 0, isReceiving || isWorking ? 1 : 0);
         const desiredVisible = Math.min(stacks.length, Math.max(0, jobCount));
@@ -3625,8 +3523,7 @@ export function OfficeCanvas3D({
 
       if (
         !leisurePlansRef.current.has(m.id) &&
-        !resultDeliveriesRef.current.has(m.id) &&
-        !sleepTransitionsRef.current.has(m.id)
+        !resultDeliveriesRef.current.has(m.id)
       ) {
         if ((isReceiving || isWorking) && jobBubbleExpired) {
           setActorBubble(actor, null);
@@ -3635,34 +3532,20 @@ export function OfficeCanvas3D({
         }
       }
 
-      if (!isSleeping) {
-        const wasSleeping = sleepTransitionsRef.current.delete(m.id);
-        if (wasSleeping) {
-          if ((isReceiving || isWorking) && jobBubbleExpired) {
-            setActorBubble(actor, null);
-          } else {
-            setActorBubble(actor, m.bubble_text, m.bubble_kind);
-          }
-        }
-        delete actor.tag.dataset.sleepPhase;
-        if (
-          !isPresenting &&
-          !deskReturnsRef.current.has(m.id) &&
-          (
-            wasSleeping ||
-            (!leisurePlansRef.current.has(m.id) && officeZone(actor.root.position, pos.floorPlan) !== "work") ||
-            ((isWorking || isReceiving || isRejected) &&
-              (leisurePlansRef.current.has(m.id) || resultDeliveriesRef.current.has(m.id)))
-          )
-        ) {
-          deskReturnsRef.current.set(m.id, {
-            wpIndex: 0,
-            route: officeRoute(pos.floorPlan, actor.root.position, desk),
-            state: isRejected ? "sad" : isWorking || isPainting ? "work" : isReceiving ? "receive" : "idle",
-          });
-        }
-      } else {
-        deskReturnsRef.current.delete(m.id);
+      if (
+        !isPresenting &&
+        !deskReturnsRef.current.has(m.id) &&
+        (
+          (!leisurePlansRef.current.has(m.id) && officeZone(actor.root.position, pos.floorPlan) !== "work") ||
+          ((isWorking || isReceiving || isRejected) &&
+            (leisurePlansRef.current.has(m.id) || resultDeliveriesRef.current.has(m.id)))
+        )
+      ) {
+        deskReturnsRef.current.set(m.id, {
+          wpIndex: 0,
+          route: officeRoute(pos.floorPlan, actor.root.position, desk),
+          state: isRejected ? "sad" : isWorking || isPainting ? "work" : isReceiving ? "receive" : "idle",
+        });
       }
 
       const painting = isPainting && !isPresenting;
@@ -3676,7 +3559,6 @@ export function OfficeCanvas3D({
         !isWorking &&
         !isPresenting &&
         !isRejected &&
-        !isSleeping &&
         m.member_kind !== "human";
 
       if (canTakeBreak) {
@@ -3772,46 +3654,6 @@ export function OfficeCanvas3D({
           actor.state = "sad";
         }
         actor.docMesh.visible = true;
-      } else if (isSleeping) {
-        if (!sleepTransitionsRef.current.has(m.id)) {
-          if (isNewActor || wasOnBed) {
-            actor.root.position.set(bed.x, bed.y, bed.z);
-            actor.root.rotation.y = bed.rot;
-            actor.bodyGroup.rotation.x = bed.y > 0.05 ? -Math.PI / 2 : 0.12;
-            actor.bodyGroup.position.y = bed.y > 0.05 ? 0.18 : 0;
-            actor.legL.rotation.x = 0;
-            actor.legR.rotation.x = 0;
-            actor.shinL.rotation.x = 0;
-            actor.shinR.rotation.x = 0;
-            actor.tx = bed.x;
-            actor.ty = bed.y;
-            actor.tz = bed.z;
-            actor.tRot = bed.rot;
-            actor.state = "sleep";
-            actor.tag.dataset.sleepPhase = "bed";
-            actor.zzzEl.style.display = "block";
-            setActorBubble(actor, null);
-            sleepTransitionsRef.current.set(m.id, {
-              until: 0,
-              bed,
-              route: [],
-              wpIndex: 0,
-            });
-          } else {
-            const sleepRoute = officeRoute(pos.floorPlan, actor.root.position, bed);
-            sleepTransitionsRef.current.set(m.id, {
-              until: performance.now() / 1000 + 3,
-              bed,
-              route: sleepRoute,
-              wpIndex: 0,
-            });
-            actor.tx = actor.root.position.x;
-            actor.tz = actor.root.position.z;
-            actor.state = "idle";
-            setActorBubble(actor, "buồn ngủ quá đi ngủ thôi", "chat");
-          }
-        }
-        actor.docMesh.visible = false;
       } else {
         if (!isReturningToDesk && !leisurePlansRef.current.has(m.id) && !resultDeliveriesRef.current.has(m.id)) {
           actor.tx = desk.x;
@@ -3823,7 +3665,7 @@ export function OfficeCanvas3D({
         if (!resultDeliveriesRef.current.has(m.id)) actor.docMesh.visible = false;
       }
 
-      if (!isPresenting && (isWorking || isReceiving || isSleeping || isRejected)) {
+      if (!isPresenting && (isWorking || isReceiving || isRejected)) {
         resultDeliveriesRef.current.delete(m.id);
         delete actor.tag.dataset.delivery;
       }
@@ -3852,7 +3694,6 @@ export function OfficeCanvas3D({
         leisurePlansRef.current.delete(id);
         nextLeisureRef.current.delete(id);
         resultDeliveriesRef.current.delete(id);
-        sleepTransitionsRef.current.delete(id);
         deskReturnsRef.current.delete(id);
         npcRestroomVisitsRef.current.delete(id);
         nextNpcRestroomRef.current.delete(id);

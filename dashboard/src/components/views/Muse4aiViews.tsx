@@ -1,3 +1,4 @@
+import { museDisplayName } from "../../lib/museDisplayName";
 import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import { fmtFullTime, fmtTime } from "../../lib/format";
 import { mergeAttachmentFiles } from "../../lib/resources";
@@ -1226,7 +1227,7 @@ function Muse4aiAccountRoutingModal({ account, onClose, onSaved }: {
         onClose();
       }}>
         <div className="m4a-modal-head">
-          <h2 id="m4a-account-routing-title">{vi ? `Định tuyến · ${account.alias}` : `Routing · ${account.alias}`}</h2>
+          <h2 id="m4a-account-routing-title">{vi ? `Định tuyến · ${museDisplayName(account.alias)}` : `Routing · ${museDisplayName(account.alias)}`}</h2>
           <p className="m4a-modal-sub">
             {vi
               ? "Chọn các chế độ được phép chạy trên tài khoản này trong kênh trực tiếp."
@@ -1349,7 +1350,7 @@ function Muse4aiAccountEditModal({ account, proxies, onClose, onSaved, onDeleted
         onSaved(updated.account);
         onClose();
       }}>
-        <h2 id="m4a-account-edit-title">{t("m4a.editAccount", { name: account.alias })}</h2>
+        <h2 id="m4a-account-edit-title">{t("m4a.editAccount", { name: museDisplayName(account.alias) })}</h2>
 
         <div className="m4a-edit-row-2">
           <div className="m4a-field">
@@ -1576,7 +1577,7 @@ function Muse4aiEmployeeModal({ employeeToEdit, accounts, onClose, onSaved, onDe
                 onChange={(event) => setAccountRef(event.target.value)}>
                 <option value="">{vi ? "Chưa gắn tài khoản" : "No account yet"}</option>
                 {availableAccounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>{acc.alias}</option>
+                  <option key={acc.id} value={acc.id}>{museDisplayName(acc.alias)}</option>
                 ))}
               </select>
             </div>
@@ -1691,7 +1692,7 @@ function Muse4aiEmployeeAccountModal({ employee, accounts, onClose, onUpdated }:
               onChange={(event) => setAccountRef(event.target.value)}>
               {availableAccounts.map((acc) => (
                 <option key={acc.id} value={acc.id}>
-                  {acc.alias}{employee.suggested_account?.alias === acc.alias ? (vi ? " (Gợi ý)" : " (Suggested)") : ""}
+                  {museDisplayName(acc.alias)}{employee.suggested_account?.alias === acc.alias ? (vi ? " (Gợi ý)" : " (Suggested)") : ""}
                 </option>
               ))}
             </select>
@@ -1861,7 +1862,7 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
   function chatButton(account: Muse4aiAccount) {
     return (
       <button type="button" className="btn-ghost btn-sm agent-btn-primary m4a-with-icon"
-        aria-label={`${vi ? "Mở kênh trực tiếp" : "Open direct chat"} · ${account.alias}`}
+        aria-label={`${vi ? "Mở kênh trực tiếp" : "Open direct chat"} · ${museDisplayName(account.alias)}`}
         onClick={() => onOpen(account.id)}>
         <MessageIcon size={13} />{labels.chat}
       </button>
@@ -1875,12 +1876,12 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
         {onAccountSaved && (
           <>
             <button type="button" className="btn-ghost btn-sm m4a-with-icon"
-              aria-label={vi ? `Định tuyến · ${account.alias}` : `Routing · ${account.alias}`}
+              aria-label={vi ? `Định tuyến · ${museDisplayName(account.alias)}` : `Routing · ${museDisplayName(account.alias)}`}
               onClick={() => setAccountForRouting(account)}>
               <SlidersIcon size={13} />{vi ? "Định tuyến" : "Routing"}
             </button>
             <button type="button" className="btn-ghost btn-sm m4a-with-icon"
-              aria-label={t("m4a.editAccount", { name: account.alias })}
+              aria-label={t("m4a.editAccount", { name: museDisplayName(account.alias) })}
               onClick={() => setAccountToEdit(account)}>
               <EditIcon size={13} />{t("common.edit")}
             </button>
@@ -1940,9 +1941,9 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
               }`}>
                 <div className="agent-card-head">
                   <div className="fleet-identity">
-                    <AccountAvatar alias={account.alias} />
+                    <AccountAvatar alias={museDisplayName(account.alias)} />
                     <div className="fleet-name-wrap">
-                      <h4 className="fleet-name">{account.alias}</h4>
+                      <h4 className="fleet-name">{museDisplayName(account.alias)}</h4>
                       {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
                     </div>
                   </div>
@@ -1964,7 +1965,7 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
               <thead><tr>{Object.entries(labels).map(([key, label]) => <th key={key} scope="col">{label}</th>)}</tr></thead>
               <tbody>{visibleAccounts.map((account) => (
                 <tr key={account.id}>
-                  <th scope="row"><strong>{account.alias}</strong>
+                  <th scope="row"><strong>{museDisplayName(account.alias)}</strong>
                     {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
                   </th>
                   <td><AccountStatus account={account} vi={vi} /></td>
@@ -2224,8 +2225,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
     if (nearBottom.current) scrollToBottom();
   }, [latestUpdate, scrollToBottom]);
 
-  const pending = turns.some((turn) => !TERMINAL_TURN_STATUSES.has(turn.status));
-  const disabled = loading || Boolean(loadError) || pending || sending || allowedModes.length === 0;
+  const disabled = loading || Boolean(loadError) || sending || allowedModes.length === 0;
 
   function isFileDrag(event: DragEvent<HTMLElement>) {
     return Array.from(event.dataTransfer.types).includes("Files");
@@ -2255,7 +2255,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
   return (
     <section
       className="room-pane fade"
-      aria-label={t("museRoom.aria", { name: account.alias })}
+      aria-label={t("museRoom.aria", { name: museDisplayName(account.alias) })}
       onDragEnter={(event) => {
         if (!isFileDrag(event)) return;
         event.preventDefault();
@@ -2286,7 +2286,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
       <header className="pane-head">
         <div className="pane-title-group">
           <div className="pane-title-row">
-            <h2 title={account.alias}><MarqueeText text={account.alias} /></h2>
+            <h2 title={museDisplayName(account.alias)}><MarqueeText text={museDisplayName(account.alias)} /></h2>
             <AccountStatus account={account} vi={vi} />
           </div>
           {loadError && <span className="sub" role="alert">{t("museRoom.loadErr", { err: loadError })}</span>}
@@ -2317,7 +2317,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
               </div>
             )}
             {!loading && !loadError && turns.length === 0 && (
-              <div className="thread-empty">{t("museRoom.empty", { name: account.alias })}</div>
+              <div className="thread-empty">{t("museRoom.empty", { name: museDisplayName(account.alias) })}</div>
             )}
             {turns.map((turn) => {
               const processing = !TERMINAL_TURN_STATUSES.has(turn.status);
@@ -2333,7 +2333,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
                     <div className="body">{turn.prompt}</div>
                   </MessageBubble>
                   {(turn.text || files.length > 0 || turn.error || processing) && (
-                    <MessageBubble side="muse" who={account.alias}
+                    <MessageBubble side="muse" who={museDisplayName(account.alias)}
                       state={failed ? "failed" : processing ? "processing" : "done"}
                       failed={failed} copyValue={turn.text || undefined}>
                       {turn.text && <><MarkdownBody text={turn.text} /><UrlPreviews text={turn.text} /></>}
@@ -2351,7 +2351,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
                           {turn.error && <div className="statusline err">{turn.error}</div>}
                           {processing && (
                             <div className="body typing-dots" role="status"
-                              aria-label={t("museRoom.typingAria", { name: account.alias })}>
+                              aria-label={t("museRoom.typingAria", { name: museDisplayName(account.alias) })}>
                               <span /><span /><span />
                             </div>
                           )}
@@ -2372,7 +2372,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
         )}
       </div>
       <Composer
-        placeholder={t("museRoom.composerPlaceholder", { name: account.alias })}
+        placeholder={t("museRoom.composerPlaceholder", { name: museDisplayName(account.alias) })}
         onSend={send}
         allowedModes={allowedModes}
         hideOptions

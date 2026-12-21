@@ -1,3 +1,4 @@
+import { museDisplayName } from "../../lib/museDisplayName";
 import type { Muse4aiAccount } from "../../lib/muse4ai";
 import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useHideMuseEmail } from "../../lib/useMuseEmailPreference";
@@ -478,18 +479,6 @@ export function Sidebar(props: {
                     </NavigationLink>
                   );
                 })}
-                <NavigationLink
-                  room={{ kind: "settings" }}
-                  className={`conv-nav-item${active?.kind === "settings" ? " active" : ""}`}
-                  onClick={() => {
-                    if (mcFlyoutOpen) mcFlyoutTrigger.current?.focus();
-                    setMcFlyoutOpen(false);
-                    selectRoom({ kind: "settings" });
-                  }}
-                  title={t("sidebar.settings")}
-                >
-                  <span className="nm">{t("sidebar.settings")}</span>
-                </NavigationLink>
               </div>
             )}
           </div>}
@@ -767,11 +756,11 @@ export function Sidebar(props: {
                   room={{ kind: "m4a", accountId: account.id }}
                   className={`room${active?.kind === "m4a" && active.accountId === account.id ? " active" : ""}`}
                   onClick={() => selectRoom({ kind: "m4a", accountId: account.id })}
-                  title={account.alias}>
+                  title={museDisplayName(account.alias)}>
                   <span className="room-quota">
-                    <QuotaRing used={account.quota?.weekly_used_percent ?? null} museName={account.alias} />
+                    <QuotaRing used={account.quota?.weekly_used_percent ?? null} museName={museDisplayName(account.alias)} />
                   </span>
-                  <span className="nm"><MarqueeText text={account.alias} /></span>
+                  <span className="nm"><MarqueeText text={museDisplayName(account.alias)} /></span>
                 </NavigationLink>
               ))}
               {props.m4aAccounts?.length === 0 && <span className="rail-empty">
@@ -792,11 +781,11 @@ export function Sidebar(props: {
                     room={{ kind: "muse", recipient: m.recipient }}
                     className={`room${isMuseActive ? " active" : ""}`}
                     onClick={() => selectRoom({ kind: "muse", recipient: m.recipient })}
-                    title={`${m.name}${email ? ` (${email})` : ""} · ${conn.label} (${conn.detail})`}
+                    title={`${museDisplayName(m.name)}${email ? ` (${email})` : ""} · ${conn.label} (${conn.detail})`}
                   >
                     {(report || activeJobs > 0) && (
                       <span className={`room-quota${report ? "" : " room-quota-no-report"}`}>
-                        {report && <QuotaRing used={report.weeklyUsedPercent} remaining={report.weeklyRemainingPercent} museName={m.name} />}
+                        {report && <QuotaRing used={report.weeklyUsedPercent} remaining={report.weeklyRemainingPercent} museName={museDisplayName(m.name)} />}
                         {activeJobs > 0 && (
                           <span
                             className="room-quota-jobs"
@@ -809,7 +798,7 @@ export function Sidebar(props: {
                     )}
                     <span className="room-meta">
                       <span className="nm">
-                        <MarqueeText text={m.name} />
+                        <MarqueeText text={museDisplayName(m.name)} />
                       </span>
                       {email && (
                         <span className="room-sub">

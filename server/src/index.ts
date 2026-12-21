@@ -58,7 +58,7 @@ import {
   startLeaseSweeper,
   stopLeaseSweeper,
 } from "./relay/index.js";
-import { mountTools } from "./tools.js";
+import { mountTools, resolveInterruptedM4aCanvasJobs } from "./tools.js";
 import { registerOfficeRoutes } from "./office.js";
 import { mountCinemaManagers, startCinemaManagers, stopCinemaManagers } from "./cinemaManager.js";
 import { startUsageScheduler, stopUsageScheduler } from "./usageScheduler.js";
@@ -141,7 +141,7 @@ if (legacyHelperEnabled) {
 
 app.post("/api/openai/test", requireAdminAuth, jsonParser, handleOpenAITest);
 app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
-mountTools(app, { productionDispatchAvailable: legacyHelperEnabled });
+mountTools(app);
 mountAgents(app);
 if (legacyHelperEnabled) {
   mountOwnerDeskProduction(app);
@@ -221,6 +221,7 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 await bootstrapOwnerUser();
+resolveInterruptedM4aCanvasJobs();
 startMaintenance();
 const stopMuse4aiRooms = startMuse4aiRoomWorker();
 const stopMuse4aiDirect = startMuse4aiDirectWorker();

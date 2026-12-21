@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Canvas và hàng đợi chat Muse4AI
+
+- Phát job ảnh, video và mục tiêu node từ Canvas qua tài khoản Muse4AI thuộc project. Kết quả ảnh/video được lưu vào Gateway và cập nhật node qua luồng kết quả hiện tại.
+- Mở chat Muse4AI trong project Canvas và xếp hàng nhiều tin liên tiếp trong kênh trực tiếp. Migration thay unique index giới hạn một tin chờ bằng index tra hàng đợi theo kênh.
+- Gỡ menu Cài đặt khỏi sidebar, ẩn phần tên miền trong nhãn tên Muse và thay giường tầng trong Agent Office bằng khu vực làm việc chung.
+
 ## [Unreleased] - Commit trong menu tray Ubuntu
 
 - Hiển thị sáu ký tự đầu của commit và thời điểm commit đến giây theo giờ Việt Nam, lấy từ cùng thông tin build với Dashboard.

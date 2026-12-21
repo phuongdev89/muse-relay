@@ -1,3 +1,4 @@
+import { museDisplayName } from "../../lib/museDisplayName";
 import type { Muse4aiAccount } from "../../lib/muse4ai";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -176,10 +177,10 @@ export function StudioView(props: {
     if (!m4aAccounts) return legacyMuses;
     return m4aAccounts.map((account) => ({
       recipient: account.id,
-      name: account.alias,
+      name: museDisplayName(account.alias),
       cap_chat: true,
-      cap_image: account.media_rotation === true,
-      cap_video: account.media_rotation === true,
+      cap_image: account.media_rotation === true && account.modes?.image !== false,
+      cap_video: account.media_rotation === true && account.modes?.video !== false,
       setup_done: true,
       first_connected_at: null,
       last_claim_at: null,

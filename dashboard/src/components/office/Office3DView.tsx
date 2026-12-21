@@ -1,3 +1,4 @@
+import { museDisplayName } from "../../lib/museDisplayName";
 import { OfficeProductionLogs } from "./OfficeProductionLogs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchUsageReports, getOfficeFleet, type UsageReport } from "../../lib/api";
@@ -130,7 +131,11 @@ export function Office3DView({
   const room = snapshot?.room;
   const director = snapshot?.director ?? null;
   const members = useMemo<OfficeMember[]>(() => {
-    if (!m4aAccounts) return snapshot?.members ?? [];
+    if (!m4aAccounts) return (snapshot?.members ?? []).map(member => ({
+      ...member,
+      display_name: member.member_kind === "muse" ? museDisplayName(member.display_name) : member.display_name,
+      live_status: member.live_status === "sleeping" ? "idle_awake" : member.live_status,
+    }));
     const palette = ["#799ff3", "#52c5a2", "#e1a652", "#bd93ed", "#ee818e"];
     return m4aAccounts.map((account, index) => {
       const jobs = (account.execution?.running_http ?? 0) + (account.execution?.running_ui ?? 0);
@@ -139,7 +144,7 @@ export function Office3DView({
         project_id: "fleet",
         member_kind: "muse",
         member_ref: account.id,
-        display_name: account.alias,
+        display_name: museDisplayName(account.alias),
         login_handle: account.employee?.handle ?? account.alias,
         role_label: account.group ?? "",
         zone_id: "workroom",
@@ -150,7 +155,7 @@ export function Office3DView({
         mood_until: null,
         is_active: true,
         created_at: "",
-        live_status: jobs > 0 ? "working" : account.available === false ? "sleeping" : "idle_awake",
+        live_status: jobs > 0 ? "working" : "idle_awake",
         muse_online: account.available,
         active_jobs_count: jobs,
       };
@@ -187,16 +192,9 @@ export function Office3DView({
   const receivingCount = staffMembers.filter((m) => m.live_status === "receiving").length;
   const workingCount = staffMembers.filter(isMemberWorking).length;
   const presentingCount = staffMembers.filter((m) => m.live_status === "presenting").length;
-  const sleepingCount = staffMembers.filter(
-    (m) =>
-      m.live_status !== "receiving" &&
-      m.live_status !== "presenting" &&
-      !isMemberWorking(m) &&
-      (m.live_status === "sleeping" || m.muse_online === false),
-  ).length;
   const idleCount = Math.max(
     0,
-    staffMembers.length - receivingCount - workingCount - presentingCount - sleepingCount,
+    staffMembers.length - receivingCount - workingCount - presentingCount,
   );
 
   const selectedMember = useMemo(
@@ -234,7 +232,6 @@ export function Office3DView({
   statParts.push(t("office3d.stat.working", { count: workingCount }));
   if (presentingCount > 0) statParts.push(t("office3d.stat.presenting", { count: presentingCount }));
   statParts.push(t("office3d.stat.idle", { count: idleCount }));
-  statParts.push(t("office3d.stat.sleeping", { count: sleepingCount }));
   if (guests.length > 0) statParts.push(t("office3d.stat.guests", { count: guests.length }));
 
   return (

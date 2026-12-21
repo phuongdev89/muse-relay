@@ -99,7 +99,12 @@ test("direct channel submits chat, image and video to the selected M4A account a
     const body = await first.json();
     assert.deepEqual(await (await send("request-1", ["ref-1"])).json(), body);
     assert.equal((await send("request-1", ["ref-1"], "image")).status, 409);
-    assert.equal((await send("also-pending", [], "video")).status, 409);
+    db.exec("CREATE UNIQUE INDEX relay_m4a_direct_active ON relay_m4a_direct_turns(owner_id, agent_id) WHERE state = 'pending'");
+    migrateMuse4aiDirect(db);
+    assert.equal((await send("also-pending", [])).status, 201);
+    assert.equal(submissions.length, 0);
+    await processMuse4aiDirectTick();
+    assert.equal(submissions.length, 1);
     await processMuse4aiDirectTick();
     // An existing installation has chat history but no kind column.
     db.exec("ALTER TABLE relay_m4a_direct_turns DROP COLUMN kind");
@@ -115,6 +120,7 @@ test("direct channel submits chat, image and video to the selected M4A account a
     await processMuse4aiDirectTick();
     assert.deepEqual(submissions, [
       { kind: "chat", prompt: "request-1", account: "Test M4A", attachments: ["ref-1"] },
+      { kind: "chat", prompt: "also-pending", account: "Test M4A", conversation_id: "conv-1", attachments: [] },
       { kind: "image", prompt: "image-request", account: "Test M4A", reference_ids: ["ref-1"] },
       { kind: "video", prompt: "video-request", account: "Test M4A" },
       { kind: "chat", prompt: "request-2", account: "Test M4A", conversation_id: "conv-1", attachments: [] },
@@ -129,7 +135,7 @@ test("direct channel submits chat, image and video to the selected M4A account a
       items: Array<{ kind: string; status: string }>;
     };
     assert.deepEqual(items.map(({ kind, status }) => [kind, status]),
-      [["chat", "done"], ["image", "done"], ["video", "done"], ["chat", "done"]]);
+      [["chat", "done"], ["chat", "done"], ["image", "done"], ["video", "done"], ["chat", "done"]]);
     const output = direct + "/assets/asset-1";
     assert.equal((await fetch(output)).status, 401);
     assert.equal((await fetch(direct + "/assets/foreign-asset", { headers })).status, 404);

@@ -15,9 +15,6 @@ export function OfficeMissionBoardTab({
     m.live_status === "working" ||
     tasks.some((t) => t.assignee_member_id === m.id && t.status === "working");
   const working = members.filter(isMemberWorking).length;
-  const sleeping = members.filter(
-    (m) => !isMemberWorking(m) && (m.live_status === "sleeping" || m.muse_online === false),
-  ).length;
   const presenting = tasks.filter((t) => t.status === "needs_approval").length;
   const rejected = tasks.filter((t) => t.status === "rejected").length;
 
@@ -27,10 +24,6 @@ export function OfficeMissionBoardTab({
         <div className="office-kpi">
           <span className="office-kpi-val">{working}</span>
           <span className="office-kpi-lbl">Đang làm</span>
-        </div>
-        <div className="office-kpi">
-          <span className="office-kpi-val">{sleeping}</span>
-          <span className="office-kpi-lbl">Đang ngủ</span>
         </div>
         <div className="office-kpi">
           <span className="office-kpi-val">{presenting}</span>
@@ -62,13 +55,11 @@ export function OfficeMissionBoardTab({
               <tr key={m.id}>
                 <td>{m.display_name}</td>
                 <td>
-                  {m.live_status === "sleeping" || m.muse_online === false
-                    ? "Giường tầng"
-                    : m.live_status === "presenting" || m.live_status === "briefing"
+                  {m.live_status === "presenting" || m.live_status === "briefing"
                       ? "Phòng họp"
                       : "Phòng làm việc"}
                 </td>
-                <td>{m.live_status ?? (m.muse_online === false ? "sleeping" : "idle_awake")}</td>
+                <td>{m.live_status === "sleeping" ? "idle_awake" : m.live_status ?? "idle_awake"}</td>
               </tr>
             ))}
           </tbody>

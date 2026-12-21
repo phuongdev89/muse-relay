@@ -126,10 +126,6 @@ export function mountMuse4aiDirect(app: Express, jsonParser: RequestHandler): vo
         if (existing) return existing.prompt === prompt && existing.kind === kind && existing.attachments === serialized
           ? { status: 201, id: existing.id } : { status: 409, error: "idempotency_conflict" };
         if (!getEffectiveMuse4aiModes(owner, connection, account)[kind]) return { status: 403, error: "m4a_mode_disabled" };
-        if (db.prepare(`
-          SELECT 1 FROM relay_m4a_direct_turns WHERE owner_id = ? AND agent_id = ? AND state = 'pending'
-        `).get(owner, agent)) return { status: 409, error: "conversation_busy" };
-
         if (!current) db.prepare("INSERT INTO relay_m4a_direct_channels VALUES (?, ?, ?, NULL)")
           .run(owner, agent, connection.id);
         const id = randomUUID();
@@ -228,7 +224,12 @@ export async function processMuse4aiDirectTick(): Promise<void> {
     const turn = db.prepare(`
       SELECT t.*, c.connection_id, c.conversation_id FROM relay_m4a_direct_turns t
       JOIN relay_m4a_direct_channels c USING (owner_id, agent_id)
-      WHERE t.state = 'pending' AND t.next_at <= ? ORDER BY t.next_at, t.rowid LIMIT 1
+      WHERE t.state = 'pending' AND t.next_at <= ?
+      AND NOT EXISTS (
+        SELECT 1 FROM relay_m4a_direct_turns prior WHERE prior.owner_id = t.owner_id
+        AND prior.agent_id = t.agent_id AND prior.rowid < t.rowid AND prior.state = 'pending'
+      )
+      ORDER BY t.next_at, t.rowid LIMIT 1
     `).get(Date.now()) as Turn | undefined;
     if (!turn) return;
     // A crash can retry this turn using the same connection, request body and key.

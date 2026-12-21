@@ -72,7 +72,6 @@ export interface OfficePositions {
     screen: THREE.MeshStandardMaterial;
     progress: number;
   }>;
-  beds: Array<{ x: number; y: number; z: number; rot: number }>;
   plants: Array<{ x: number; z: number }>;
   windows: Array<{ x: number; z: number; view: THREE.Mesh }>;
 }
@@ -1691,8 +1690,8 @@ export function buildOfficeEnvironment(
   const floorPlan = officeFloorPlan(museCount, guestCount);
   const {
     minX, maxX, minZ, maxZ, officeW, officeD, grid: deskGrid,
-    splitX, dormX, workEndZ, bossEndZ, workW, dormW,
-    bedCols, lowerBedCount, loungeCols, entranceX,
+    splitX, meetingEndX, workEndZ, bossEndZ, workW, meetingWidth,
+    loungeCols, entranceX,
   } = floorPlan;
   const restroomZ = floorPlan.restroom.minZ;
 
@@ -1716,7 +1715,7 @@ export function buildOfficeEnvironment(
     map: makeWovenRugTexture("#dfd7cb", "#a89f91", "#8c7f70", 202),
     roughness: 0.92,
   });
-  const matDormCarpet = getSharedStdMat("dormCarpet", {
+  const matMeetingCarpet = getSharedStdMat("meetingCarpet", {
     map: makeWovenRugTexture("#cbd5e1", "#94a3b8", "#64748b", 303),
     roughness: 0.9,
   });
@@ -1845,8 +1844,8 @@ export function buildOfficeEnvironment(
   group.add(sBox(4.9, 0.028, 5.8, matBossCarpet, maxX - 3.5, 0.014, minZ + 3.7, false, true));
   group.add(box(6.4, 0.028, Math.max(3.6, maxZ - bossEndZ - 6.7), matLoungeCarpet,
     maxX - 3.6, 0.014, (bossEndZ + 4.8 + maxZ - 1.9) / 2, false, true));
-  group.add(box(dormW - 0.6, 0.028, maxZ - workEndZ - 0.6, matDormCarpet,
-    (minX + dormX) / 2, 0.014, (workEndZ + maxZ) / 2, false, true));
+  group.add(box(meetingWidth - 0.6, 0.028, maxZ - workEndZ - 0.6, matMeetingCarpet,
+    (minX + meetingEndX) / 2, 0.014, (workEndZ + maxZ) / 2, false, true));
 
   // ---- Back & Left Architectural Walls (major structural shadow casters) ----
   const wallH = 3.25;
@@ -3117,155 +3116,26 @@ export function buildOfficeEnvironment(
     }
   }
 
-  // ---- Right Side: Compact Dormitory Single Beds (InstancedMesh) + Restroom ----
-  const beds: OfficePositions["beds"] = [];
-  const matMattress = getSharedStdMat("mattress", { color: "#f8fafc", roughness: 0.88 });
-  const matSheetCollar = getSharedStdMat("sheetCollar", { color: "#ffffff", roughness: 0.82 });
-  const matPillow = getSharedStdMat("bedPillow", { color: "#ffffff", roughness: 0.8 });
-  const matSlipper = getSharedStdMat("slipper", { color: "#64748b", roughness: 0.85 });
-  const matBlanketBase = getSharedStdMat("blanketInstBase", { color: "#ffffff", roughness: 0.86 });
-  const blanketColors = ["#3b82f6", "#10b981", "#8b5cf6", "#ec4899", "#f59e0b"];
-
-  if (museCount > 0) {
-    const bedLegGeo = sCylGeo(0.04, 0.03, 0.2, 8);
-    const slipperGeo = sSphereGeo(0.055, 8, 6);
-    const bedLegsGeo = bakeMergedGeo(
-      [
-        { geo: bedLegGeo, pos: [-0.5, 0.1, -0.96] },
-        { geo: bedLegGeo, pos: [0.5, 0.1, -0.96] },
-        { geo: bedLegGeo, pos: [-0.5, 0.1, 0.96] },
-        { geo: bedLegGeo, pos: [0.5, 0.1, 0.96] },
-      ],
-      "bed:legs"
-    );
-    const bedWoodGeo = bakeMergedGeo(
-      [
-        { geo: sBoxGeo(1.14, 0.16, 2.04), pos: [0, 0.26, 0] },
-        { geo: sBoxGeo(1.18, 0.86, 0.09), pos: [0, 0.56, -0.99] },
-        { geo: sBoxGeo(1.16, 0.36, 0.07), pos: [0, 0.34, 1.0] },
-      ],
-      "bed:wood"
-    );
-    const bedPadGeo = sBoxGeo(1.02, 0.42, 0.05);
-    const bedMattressGeo = sRBoxGeo(1.04, 0.18, 1.9, 0.045);
-    const bedPillowGeo = sRBoxGeo(0.7, 0.14, 0.4, 0.055);
-    const bedBlanketGeo = sRBoxGeo(1.08, 0.13, 1.18, 0.045);
-    const bedCollarGeo = sBoxGeo(1.09, 0.045, 0.22);
-    const bedRugGeo = sBoxGeo(0.24, 0.016, 0.54);
-    const bedSlippersGeo = bakeMergedGeo(
-      [
-        { geo: slipperGeo, pos: [-0.59, 0.038, -0.16], scale: [1.3, 0.42, 0.78] },
-        { geo: slipperGeo, pos: [-0.59, 0.038, -0.02], scale: [1.3, 0.42, 0.78] },
-      ],
-      "bed:slippers"
-    );
-
-    const instBedLegs = new THREE.InstancedMesh(bedLegsGeo, matDarkWood, museCount);
-    const instBedWood = new THREE.InstancedMesh(bedWoodGeo, matWood, museCount);
-    instBedWood.castShadow = true;
-    const instBedPad = new THREE.InstancedMesh(bedPadGeo, matFeltDark, museCount);
-    const instBedMattress = new THREE.InstancedMesh(bedMattressGeo, matMattress, museCount);
-    const instBedPillow = new THREE.InstancedMesh(bedPillowGeo, matPillow, museCount);
-    const instBedBlanket = new THREE.InstancedMesh(bedBlanketGeo, matBlanketBase, museCount);
-    const instBedCollar = new THREE.InstancedMesh(bedCollarGeo, matSheetCollar, museCount);
-    const instBedRug = new THREE.InstancedMesh(bedRugGeo, matLoungeCarpet, museCount);
-    const instBedSlippers = new THREE.InstancedMesh(bedSlippersGeo, matSlipper, museCount);
-
-    const dummy = new THREE.Object3D();
-    const tmpColor = new THREE.Color();
-
-    for (let i = 0; i < museCount; i++) {
-      const upper = i >= lowerBedCount;
-      const bunkIndex = i % lowerBedCount;
-      const col = bunkIndex % bedCols;
-      const row = Math.floor(bunkIndex / bedCols);
-      const level = upper ? 1.12 : 0;
-      const bx = minX + 1.65 + col * Math.min(2.6, (dormW - 2.8) / Math.max(1, bedCols - 1));
-      const bz = workEndZ + floorPlan.bedStartZOffset + row * floorPlan.bedStepZ;
-
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(1, 1, 1);
-
-      dummy.position.set(bx, level, bz);
-      dummy.updateMatrix();
-      instBedLegs.setMatrixAt(i, dummy.matrix);
-      instBedWood.setMatrixAt(i, dummy.matrix);
-      if (upper) {
-        dummy.scale.setScalar(0);
-        dummy.updateMatrix();
-      }
-      instBedSlippers.setMatrixAt(i, dummy.matrix);
-      dummy.scale.setScalar(1);
-
-      dummy.position.set(bx, level + 0.68, bz - 0.96);
-      dummy.updateMatrix();
-      instBedPad.setMatrixAt(i, dummy.matrix);
-
-      dummy.position.set(bx, level + 0.42, bz);
-      dummy.updateMatrix();
-      instBedMattress.setMatrixAt(i, dummy.matrix);
-
-      dummy.position.set(bx, level + 0.56, bz - 0.68);
-      dummy.rotation.set(0.1, 0, 0);
-      dummy.updateMatrix();
-      instBedPillow.setMatrixAt(i, dummy.matrix);
-      dummy.rotation.set(0, 0, 0);
-
-      dummy.position.set(bx, level + 0.495, bz + 0.34);
-      dummy.updateMatrix();
-      instBedBlanket.setMatrixAt(i, dummy.matrix);
-      instBedBlanket.setColorAt(i, tmpColor.set(blanketColors[i % blanketColors.length]!));
-
-      dummy.position.set(bx, level + 0.555, bz - 0.16);
-      dummy.updateMatrix();
-      instBedCollar.setMatrixAt(i, dummy.matrix);
-
-      dummy.position.set(bx - 0.57, level + 0.022, bz - 0.1);
-      dummy.updateMatrix();
-      if (upper) {
-        dummy.scale.setScalar(0);
-        dummy.updateMatrix();
-      }
-      instBedRug.setMatrixAt(i, dummy.matrix);
-      if (upper) {
-        for (const x of [bx - 0.51, bx + 0.51]) {
-          for (const z of [bz - 0.95, bz + 0.95]) {
-            group.add(sBox(0.075, 1.65, 0.075, matDarkWood, x, 0.825, z));
-          }
-        }
-        group.add(sBox(0.075, 0.12, 1.75, matWood, bx + 0.51, 1.77, bz));
-        for (let rung = 1; rung <= 4; rung++) {
-          group.add(sBox(0.42, 0.055, 0.07, matWood, bx + 0.26, rung * 0.28, bz + 0.98));
-        }
-      }
-
-      // ~1.72m chibi rotated -Math.PI/2 lies right on top of the y=0.51 mattress with head centered on pillow (bz - 0.72)
-      beds.push({ x: bx, y: level + 0.52, z: bz + 0.52, rot: 0 });
-    }
-
-    const bedInstMeshes: THREE.InstancedMesh[] = [
-      instBedLegs,
-      instBedWood,
-      instBedPad,
-      instBedMattress,
-      instBedPillow,
-      instBedBlanket,
-      instBedCollar,
-      instBedRug,
-      instBedSlippers,
-    ];
-    for (let k = 0; k < bedInstMeshes.length; k++) {
-      const inst = bedInstMeshes[k]!;
-      inst.instanceMatrix.needsUpdate = true;
-      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-      inst.computeBoundingSphere();
-      group.add(inst);
+  // Shared project table in the former dormitory.
+  const projectTableX = (minX + meetingEndX) / 2;
+  const projectTableZ = (workEndZ + maxZ) / 2;
+  const tableWidth = Math.min(3.6, meetingWidth - 1.8);
+  group.add(box(tableWidth, 0.12, 1.25, matWood, projectTableX, 0.76, projectTableZ));
+  for (const side of [-1, 1]) {
+    group.add(box(0.13, 0.72, 0.95, matDarkWood,
+      projectTableX + side * (tableWidth / 2 - 0.2), 0.36, projectTableZ));
+    for (const offset of [-0.72, 0.72]) {
+      const x = projectTableX + offset;
+      const z = projectTableZ + side * 1.14;
+      group.add(box(0.53, 0.12, 0.53, matWood, x, 0.45, z));
+      group.add(box(0.53, 0.42, 0.09, matDarkWood, x, 0.69, z + side * 0.24));
+      group.add(box(0.38, 0.4, 0.36, matDarkWood, x, 0.20, z));
     }
   }
 
   // ---- Compact Architectural Restroom ("phòng vệ sinh") ----
   const restroomMaxX = splitX;
-  const restroomMinX = dormX;
+  const restroomMinX = meetingEndX;
   const restroomW = restroomMaxX - restroomMinX;
   const restroomDepth = maxZ - restroomZ;
   const matRestroomTile = getSharedStdMat("restroomTile", {
@@ -3509,7 +3379,6 @@ export function buildOfficeEnvironment(
       desks,
       deskStacks,
       deskDevices,
-      beds,
       plants,
       windows,
     },

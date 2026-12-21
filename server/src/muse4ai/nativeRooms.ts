@@ -5,10 +5,12 @@ import type { Express, RequestHandler } from "express";
 import { getOwnerAuth, requireOwnerAuth } from "../auth.js";
 import { db } from "../db.js";
 import { readMuse4aiProjectRoster } from "../db/muse4aiProjectAgents.js";
+import { getEffectiveMuse4aiModes } from "./accountModes.js";
+import { studioAccountIds } from "./production.js";
 import { isSubmitFrozen } from "../env.js";
 import { getGatewayFileForOwner } from "../files.js";
 import { parseMentionTargets } from "../relay/groups.js";
-import { listMuse4aiAccounts, type Muse4aiAccount } from "./client.js";
+import { listMuse4aiAccounts, Muse4aiApiError, type Muse4aiAccount } from "./client.js";
 import { submitMuse4aiRoomPost } from "./rooms.js";
 import { getMuse4aiConnection } from "./settingsStore.js";
 
@@ -82,6 +84,43 @@ export async function loadProjectM4aAccounts(projectId: string, ownerId: string)
   }
 }
 
+export async function syncStudioM4aGroup(
+  projectId: string, ownerId: string, groupId: string, conversationId: string,
+): Promise<void> {
+  const connection = getMuse4aiConnection(ownerId);
+  if (!connection) return;
+  const accounts = await listMuse4aiAccounts(connection);
+  if (getMuse4aiConnection(ownerId)?.id !== connection.id) return;
+  db.transaction(() => {
+    const project = db.prepare(`
+      SELECT m4a_account_ids_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?
+      AND (
+        EXISTS (SELECT 1 FROM relay_cinema_managers m WHERE m.project_id = ? AND m.owner_id = ?
+          AND m.group_id = ? AND m.conversation_id = ?)
+        OR EXISTS (SELECT 1 FROM relay_desk_production_sessions s WHERE s.project_id = ?
+          AND s.group_id = ?)
+      )
+    `).get(projectId, ownerId, projectId, ownerId, groupId, conversationId,
+      projectId, groupId) as { m4a_account_ids_json: string | null } | undefined;
+    const row = db.prepare("SELECT participants FROM relay_conversations WHERE id = ? AND owner_id = ? AND group_id = ?")
+      .get(conversationId, ownerId, groupId) as { participants: string } | undefined;
+    if (!project || !row) return;
+    const assigned = studioAccountIds(project.m4a_account_ids_json);
+    const members = accounts.filter(account => (!assigned || assigned.has(account.id)) &&
+      account.alias.toLowerCase() !== "all" && getEffectiveMuse4aiModes(ownerId, connection, account).chat)
+      .map(({ id, alias }) => ({ id, alias }));
+    const previous = loadNativeM4aGroupMembers(groupId, ownerId);
+    if (!isNativeM4aGroup(groupId) || JSON.stringify(members) !== JSON.stringify(previous)) {
+      setNativeM4aGroupMembers(groupId, ownerId, members);
+    }
+    const others = (JSON.parse(row.participants) as Array<{ kind: string }>).filter(person => person.kind !== "muse");
+    const participants = JSON.stringify([...others, ...members.map(({ id, alias }) => ({ kind: "muse", ref: id, name: alias }))]);
+    const mode = others.length > 0 ? (members.length > 0 ? "mixed" : "openai") : "muse_group";
+    db.prepare("UPDATE relay_conversations SET participants = ?, mode = ? WHERE id = ? AND owner_id = ? AND (participants <> ? OR mode <> ?)")
+      .run(participants, mode, conversationId, ownerId, participants, mode);
+  }).immediate();
+}
+
 export function selectNativeRoomAccounts(ids: unknown, available: NativeRoomAccount[]): NativeRoomAccount[] {
   if (!Array.isArray(ids) || ids.length < 1 || ids.length > 64 ||
     ids.some((id) => typeof id !== "string" || !id.trim() || id.length > 128) ||
@@ -151,10 +190,15 @@ export function mountNativeM4aRoomMessages(app: Express, jsonParser: RequestHand
       return;
     }
     const bound = db.prepare(`
-      SELECT c.project_id FROM relay_conversations c
+      SELECT c.project_id, t.id AS studio_id
+      FROM relay_conversations c
+      LEFT JOIN relay_tool_projects t ON t.owner_id = c.owner_id AND t.id = COALESCE(
+        (SELECT m.project_id FROM relay_cinema_managers m WHERE m.conversation_id = c.id AND m.owner_id = c.owner_id),
+        (SELECT s.project_id FROM relay_desk_production_sessions s WHERE s.group_id = c.group_id)
+      )
       JOIN relay_m4a_rooms r ON r.group_id = c.group_id
       WHERE c.group_id = ? AND c.owner_id = ? LIMIT 1
-    `).get(groupId, auth.userId) as { project_id: string } | undefined;
+    `).get(groupId, auth.userId) as { project_id: string; studio_id: string | null } | undefined;
     if (!bound) {
       res.status(404).json({ error: "group_not_found" });
       return;
@@ -167,21 +211,36 @@ export function mountNativeM4aRoomMessages(app: Express, jsonParser: RequestHand
       // stable IDs still belong to this project and directory.
       const members = loadNativeM4aGroupMembers(groupId, auth.userId);
       const roster = members.map(({ id, alias }) => ({ muse_recipient: id, name: alias }));
-      const names = ["all", ...members.map(({ alias }) => alias)]
+      const shortNames = members.map(({ alias }) => alias.replace(/(?<=\S)@[^\s@]+\.[^\s@]+$/, ""));
+      for (const [index, member] of members.entries()) {
+        const short = shortNames[index]!;
+        const key = short.toLowerCase();
+        if (short !== member.alias && key !== "all" &&
+            shortNames.filter(name => name.toLowerCase() === key).length === 1) {
+          roster.push({ muse_recipient: member.id, name: short });
+        }
+      }
+      const names = ["all", ...roster.map(({ name }) => name)]
         .sort((a, b) => b.length - a.length)
         .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
       const routing = new RegExp(`(^|[^\\p{L}\\p{N}_@])(@(?:${names.join("|")})(?![\\p{L}\\p{N}_]))`, "giu");
       const mentions = [...prompt.matchAll(routing)].map((match) => match[2]).join(" ");
       const named = parseMentionTargets(mentions, roster, null).map(({ recipient }) => recipient);
       const privatePrompt = prompt.replace(routing, "$1").trim();
-      const oneMemberDefault = members.length === 1 && mentions.length === 0;
+      const defaultToRoom = mentions.length === 0 && (members.length === 1 || bound.studio_id !== null);
       const matches = recordOnly ? [] : members.filter(({ id }) =>
-        oneMemberDefault || named.includes(id.toLowerCase()),
+        defaultToRoom || named.includes(id.toLowerCase()),
       );
       const nativeAccounts = new Map<string, string>();
       if (matches.length > 0) {
         if (!privatePrompt && paths.length === 0) throw new NativeRoomError(400, "invalid_m4a_group_message");
-        const accounts = await loadProjectM4aAccounts(bound.project_id, auth.userId);
+        const studio = bound.studio_id ? db.prepare("SELECT m4a_account_ids_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+          .get(bound.studio_id, auth.userId) as { m4a_account_ids_json: string | null } | undefined : undefined;
+        const assigned = studioAccountIds(studio?.m4a_account_ids_json);
+        const accounts = studio
+          ? (await listMuse4aiAccounts(connection)).filter(account => (!assigned || assigned.has(account.id)) &&
+            getEffectiveMuse4aiModes(auth.userId, connection, account).chat)
+          : await loadProjectM4aAccounts(bound.project_id, auth.userId);
         const current = new Map(accounts.map(({ id, alias }) => [id, alias]));
         for (const member of matches) {
           const alias = current.get(member.id);
@@ -210,7 +269,7 @@ export function mountNativeM4aRoomMessages(app: Express, jsonParser: RequestHand
       });
       res.status(result.status).json(result.body);
     } catch (error) {
-      if (!(error instanceof NativeRoomError)) throw error;
+      if (!(error instanceof NativeRoomError || error instanceof Muse4aiApiError)) throw error;
       res.status(error.status).json({ error: error.message });
     }
   });

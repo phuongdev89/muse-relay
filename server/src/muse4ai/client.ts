@@ -128,6 +128,10 @@ export async function getMuse4aiJob(id: string, connection?: Muse4aiConnection):
   return job;
 }
 
+export async function cancelMuse4aiJob(id: string, connection: Muse4aiConnection): Promise<void> {
+  await request(`/v1/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }, connection);
+}
+
 export async function uploadMuse4aiReference(bytes: Buffer, filename: string, connection?: Muse4aiConnection): Promise<string> {
   const response = await request("/v1/references", {
     method: "POST",

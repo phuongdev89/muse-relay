@@ -21,7 +21,7 @@ export interface OfficeWaypoint {
   z: number;
 }
 
-export type OfficeZone = "work" | "boss" | "lounge" | "dorm" | "restroom";
+export type OfficeZone = "work" | "boss" | "lounge" | "meeting" | "restroom";
 
 export const OFFICE_DESK_START_Z = 5.2;
 export const OFFICE_DESK_STEP_Z = 3.45;
@@ -32,23 +32,15 @@ export function officeFloorPlan(count: number, guestCount: number) {
   const restroomW = 5;
   const rightW = 13;
   const workW = Math.max(14, grid.width);
-  const dormW = workW - restroomW;
-  const lowerBedCount = Math.ceil(count / 2);
-  const bedCols = Math.max(1, Math.min(
-    Math.ceil(Math.sqrt(lowerBedCount * 1.5)),
-    Math.floor((dormW - 1.8) / 1.75),
-  ));
-  const bedRows = Math.ceil(lowerBedCount / bedCols);
-  const bedStartZOffset = 2.15;
-  const bedStepZ = 2.55;
-  const dormD = Math.max(5.4, 1.25 + bedRows * bedStepZ);
+  const meetingWidth = workW - restroomW;
+  const meetingDepth = 5.8;
   const loungeCols = 2;
   const loungeRows = Math.ceil(Math.max(guestCount, 1) / loungeCols);
   const workD = Math.max(14.8, OFFICE_DESK_START_Z + (grid.rows - 1) * OFFICE_DESK_STEP_Z + 3.4);
   const bossD = 8.8;
   const officeW = workW + rightW;
   const officeD = Math.max(
-    workD + dormD,
+    workD + meetingDepth,
     bossD + Math.max(12, 7.2 + loungeRows * 3.5),
   );
   const minX = -officeW / 2;
@@ -56,7 +48,7 @@ export function officeFloorPlan(count: number, guestCount: number) {
   const minZ = -officeD / 2;
   const maxZ = officeD / 2;
   const splitX = minX + workW;
-  const dormX = splitX - restroomW;
+  const meetingEndX = splitX - restroomW;
   const workEndZ = minZ + workD;
   const bossEndZ = minZ + bossD;
   const workAisleX = splitX - 1;
@@ -118,7 +110,7 @@ export function officeFloorPlan(count: number, guestCount: number) {
   const loungeSofaStartZ = bossEndZ + 6.15;
   const restroom = {
     minZ: Math.max(workEndZ + 2.3, maxZ - 3.3),
-    toilet: { x: dormX + 1.25, z: maxZ - 1.28, rot: Math.PI },
+    toilet: { x: meetingEndX + 1.25, z: maxZ - 1.28, rot: Math.PI },
     sink: { x: splitX - 1.35, z: maxZ - 1.32, rot: 0 },
     clearZ: maxZ - 2.08,
   };
@@ -128,15 +120,15 @@ export function officeFloorPlan(count: number, guestCount: number) {
     { zones: [], axis: "z", fixed: splitX, start: bossEndZ, end: workEndZ, door: 0, half: 0 },
     { zones: ["work", "lounge"], axis: "z", fixed: splitX, start: workEndZ, end: restroom.minZ, door: workEndZ + 1.25, half: 0.95 },
     { zones: ["boss", "lounge"], axis: "x", fixed: bossEndZ, start: splitX, end: maxX, door: bossLoungeDoorX, half: 0.95 },
-    { zones: ["work", "dorm"], axis: "x", fixed: workEndZ, start: minX, end: dormX, door: (minX + dormX) / 2, half: 0.95 },
-    { zones: ["work", "restroom"], axis: "x", fixed: restroom.minZ, start: dormX, end: splitX, door: dormX + 2.4, half: 0.9 },
-    { zones: [], axis: "z", fixed: dormX, start: workEndZ, end: maxZ, door: 0, half: 0 },
+    { zones: ["work", "meeting"], axis: "x", fixed: workEndZ, start: minX, end: meetingEndX, door: (minX + meetingEndX) / 2, half: 0.95 },
+    { zones: ["work", "restroom"], axis: "x", fixed: restroom.minZ, start: meetingEndX, end: splitX, door: meetingEndX + 2.4, half: 0.9 },
+    { zones: [], axis: "z", fixed: meetingEndX, start: workEndZ, end: maxZ, door: 0, half: 0 },
     { zones: [], axis: "z", fixed: splitX, start: restroom.minZ, end: maxZ, door: 0, half: 0 },
   ];
 
   return {
-    grid, workW, dormW, lowerBedCount, bedCols, bedRows, bedStartZOffset, bedStepZ, loungeCols, loungeRows,
-    officeW, officeD, minX, maxX, minZ, maxZ, splitX, dormX, workEndZ, bossEndZ,
+    grid, workW, meetingWidth, loungeCols, loungeRows,
+    officeW, officeD, minX, maxX, minZ, maxZ, splitX, meetingEndX, workEndZ, bossEndZ,
     bossLoungeDoorX, loungeAisleX, loungeSofaStartZ,
     workAisleX, workAisleZ, managerDesk, managerHome, managerFront, managerPatrol,
     entranceX: (splitX + maxX) / 2, restroom, walls,
@@ -148,7 +140,7 @@ export type OfficeFloorPlan = ReturnType<typeof officeFloorPlan>;
 export function officeZone({ x, z }: OfficeWaypoint, plan: OfficeFloorPlan): OfficeZone {
   if (x >= plan.splitX) return z < plan.bossEndZ ? "boss" : "lounge";
   if (z < plan.workEndZ) return "work";
-  if (x < plan.dormX) return "dorm";
+  if (x < plan.meetingEndX) return "meeting";
   return z < plan.restroom.minZ ? "work" : "restroom";
 }
 
@@ -165,8 +157,8 @@ export function officeDoor(plan: OfficeFloorPlan, from: OfficeZone, to: OfficeZo
 
 export function officeRoomRoute(from: OfficeZone, to: OfficeZone): OfficeZone[] {
   if (from === to) return [from];
-  if (from === "dorm") return [from, ...officeRoomRoute("work", to)];
-  if (to === "dorm") return officeRoomRoute(to, from).reverse();
+  if (from === "meeting") return [from, ...officeRoomRoute("work", to)];
+  if (to === "meeting") return officeRoomRoute(to, from).reverse();
   if (from === "restroom") return [from, ...officeRoomRoute("work", to)];
   if (to === "restroom") return officeRoomRoute(to, from).reverse();
   return [from, to];
@@ -251,27 +243,7 @@ function officeRoomLeg(
     };
     return [...besideSofas(from), ...besideSofas(to).reverse(), to];
   }
-  if (room === "dorm") {
-    const bedAisle = (point: OfficeWaypoint) => {
-      const depth = point.z - plan.workEndZ;
-      if (depth < 1.1) return plan.workEndZ + 0.85;
-      const row = Math.min(
-        Math.max(0, plan.bedRows - 1),
-        Math.max(0, Math.round((depth - (plan.bedStartZOffset + 0.52)) / plan.bedStepZ)),
-      );
-      return plan.workEndZ + plan.bedStartZOffset + 1.27 + row * plan.bedStepZ;
-    };
-    const startZ = bedAisle(from);
-    const endZ = bedAisle(to);
-    const sideX = plan.minX + 0.8;
-    return [
-      { x: from.x, z: startZ },
-      { x: sideX, z: startZ },
-      { x: sideX, z: endZ },
-      { x: to.x, z: endZ },
-      to,
-    ];
-  }
+
   // Both WC doors approach from the open area north of the fixtures.
   const { clearZ } = plan.restroom;
   return [{ x: from.x, z: clearZ }, { x: to.x, z: clearZ }, to];

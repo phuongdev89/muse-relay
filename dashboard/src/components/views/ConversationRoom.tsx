@@ -1,3 +1,4 @@
+import { museDisplayName } from "../../lib/museDisplayName";
 import type { Muse4aiAccount } from "../../lib/muse4ai";
 import { fmtRelativeAge } from "../../lib/format";
 import { useDashboardClock } from "../../lib/useDashboardClock";
@@ -361,6 +362,17 @@ export function ConversationRoom(props: {
 
   const imageAgents = useMemo(() => openaiAgents.filter(a => isImageAgent(a) && !a.archived_at && conversation.participants.some(p => p.kind === "openai" && p.ref === a.id)), [conversation.participants, openaiAgents]);
   const deskGroup = !nativeRoom && Boolean(conversation.group_id && conversation.desk_production_group);
+  const onConversationUpdatedRef = useRef(props.onConversationUpdated);
+  onConversationUpdatedRef.current = props.onConversationUpdated;
+  useEffect(() => {
+    const projectId = conversation.production_project_id;
+    if (nativeRoom || !props.legacyTransportReadOnly || !projectId) return;
+    let disposed = false;
+    void getToolProject(projectId).then(({ project }) => {
+      if (!disposed && project) onConversationUpdatedRef.current?.();
+    });
+    return () => { disposed = true; };
+  }, [conversation.id, conversation.production_project_id, nativeRoom, props.legacyTransportReadOnly]);
   const transportReadOnly = Boolean(!nativeRoom && props.legacyTransportReadOnly && (deskGroup || museParticipants.length > 0));
   const hasChatParticipants = !transportReadOnly && (deskGroup || museParticipants.length + openaiParticipants.length > 0);
   useEffect(() => { setImageMode(!hasChatParticipants); setImageSeed(null); setImageMembersOpen(false); }, [conversation.id, deskGroup]);
@@ -431,14 +443,27 @@ export function ConversationRoom(props: {
   const showMentions =
     museParticipants.length > 0 &&
     (conversation.mode === "muse_group" || conversation.mode === "mixed");
+  const museMentionParticipants = useMemo(() => {
+    if (!nativeRoom) return museParticipants;
+    const counts = new Map<string, number>();
+    for (const participant of museParticipants) {
+      const key = museDisplayName(participant.name).toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return museParticipants.map(participant => {
+      const name = museDisplayName(participant.name);
+      return name.toLowerCase() !== "all" && counts.get(name.toLowerCase()) === 1
+        ? { ...participant, name } : participant;
+    });
+  }, [museParticipants, nativeRoom]);
   const composerMentionNames = useMemo(
     () =>
       buildComposerMentionNames({
         mode: conversation.mode,
-        museParticipants,
+        museParticipants: museMentionParticipants,
         openaiParticipants,
       }),
-    [conversation.mode, museParticipants, openaiParticipants],
+    [conversation.mode, museMentionParticipants, openaiParticipants],
   );
   const bubbleMentionNames = useMemo(() => {
     const seen = new Set<string>();
@@ -2309,14 +2334,17 @@ export function ConversationRoom(props: {
   ) {
     const rawPrompt = params.prompt ?? "";
     const activeReplyTo = params.reply_to;
-    const mentionRoster = museParticipants.map((p) => p.name);
+    const mentionRoster = [...museParticipants, ...museMentionParticipants].map((p) => p.name);
     const spans = parseMentionSpans(rawPrompt, mentionRoster);
     const activeMuses = nativeRoom ? museParticipants : museParticipants.filter((p) => museByRef.has(p.ref));
     const hasAll = spans.some((s) => s.all);
     const taggedMuses = hasAll
       ? activeMuses
       : activeMuses.filter((p) =>
-          spans.some((s) => !s.all && s.name.toLowerCase() === p.name.toLowerCase()),
+          spans.some((s) => !s.all && (
+            s.name.toLowerCase() === p.name.toLowerCase() ||
+            museMentionParticipants.some(target => target.ref === p.ref && target.name.toLowerCase() === s.name.toLowerCase())
+          )),
         );
     const hasMuseTag = taggedMuses.length > 0;
 
@@ -3214,7 +3242,7 @@ export function ConversationRoom(props: {
             <MessageBubble
               key={it.id}
               side={it.side}
-              who={it.who}
+              who={it.side === "muse" && it.who ? museDisplayName(it.who) : it.who}
               headerBadge={it.notifyKind ? <NotifyKindBadge kind={it.notifyKind} /> : undefined}
               dotColor={it.dotColor}
               state={it.state}
@@ -3387,7 +3415,7 @@ export function ConversationRoom(props: {
         // (v8 mention rules) — block it in the composer with an inline error
         // and keep the text. Mixed rooms without a @tag still dispatch to the
         // OpenAI side (owner bubble appears), so they keep sending.
-        requireMention={!(nativeRoom && museParticipants.length === 1) && shouldRequireMention({
+        requireMention={!(nativeRoom && (museParticipants.length === 1 || conversation.production_project_id || conversation.desk_production_group)) && shouldRequireMention({
           mode: conversation.mode,
           deskGroup,
           openaiParticipantCount: openaiParticipants.length,

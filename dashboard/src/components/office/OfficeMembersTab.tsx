@@ -13,7 +13,7 @@ interface OfficeMembersTabProps {
 
 const STATE_LABELS: Record<string, string> = {
   working: "Đang gõ máy",
-  sleeping: "Đang ngủ ở giường tầng",
+  sleeping: "Đang rảnh",
   idle_awake: "Đang ngồi chơi",
   presenting: "Đang trình bày",
   briefing: "Đang họp giao việc",
@@ -46,7 +46,7 @@ export function OfficeMembersTab({
           activeTasks.some((t) => t.status === "working");
         const state = isWorking
           ? "working"
-          : (m.live_status ?? (m.muse_online === false ? "sleeping" : "idle_awake"));
+          : (m.live_status === "sleeping" ? "idle_awake" : m.live_status ?? "idle_awake");
         const report = usageReports?.get(m.member_ref.toLowerCase());
 
         return (

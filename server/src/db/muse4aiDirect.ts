@@ -27,7 +27,8 @@ export function migrateMuse4aiDirect(db: Database.Database): void {
       UNIQUE (owner_id, agent_id, request_id),
       FOREIGN KEY (owner_id, agent_id) REFERENCES relay_m4a_direct_channels ON DELETE CASCADE
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS relay_m4a_direct_active
+    DROP INDEX IF EXISTS relay_m4a_direct_active;
+    CREATE INDEX IF NOT EXISTS relay_m4a_direct_channel_pending
       ON relay_m4a_direct_turns(owner_id, agent_id) WHERE state = 'pending';
     CREATE INDEX IF NOT EXISTS relay_m4a_direct_due
       ON relay_m4a_direct_turns(next_at) WHERE state = 'pending';

@@ -5,7 +5,6 @@ export type ChibiState =
   | "idle"
   | "work"
   | "sit"
-  | "sleep"
   | "present"
   | "cheer"
   | "sad"
@@ -51,7 +50,6 @@ export interface ChibiActor {
   docMesh: THREE.Mesh;
   accessories: Partial<Record<ChibiAccessoryKind, THREE.Object3D>>;
   tag: HTMLDivElement;
-  zzzEl: HTMLElement;
   bubbleEl: HTMLDivElement;
   nameEl: HTMLDivElement;
   fillEl?: HTMLDivElement;
@@ -2033,7 +2031,7 @@ export function createChibi3D(
   root.position.set(cfg.x, 0, cfg.z);
   root.rotation.y = cfg.rot || 0;
 
-  // 1. Per-actor contact shadow material (opacity toggles per actor when elevated on bunk bed)
+  // Per-actor contact shadow material.
   const shadowMat = new THREE.MeshBasicMaterial({
     map: tex.contactShadow,
     transparent: true,
@@ -2253,11 +2251,6 @@ export function createChibi3D(
   bubbleDiv.style.display = "none";
   tag.appendChild(bubbleDiv);
 
-  const zzzDiv = document.createElement("div");
-  zzzDiv.className = "office-3d-zzz";
-  zzzDiv.style.display = "none";
-  zzzDiv.textContent = "Zzz";
-  tag.appendChild(zzzDiv);
 
   let fillDiv: HTMLDivElement | undefined;
   if (cfg.quota !== undefined) {
@@ -2300,7 +2293,6 @@ export function createChibi3D(
     docMesh,
     accessories,
     tag,
-    zzzEl: zzzDiv,
     bubbleEl: bubbleDiv,
     nameEl: nameDiv,
     fillEl: fillDiv,
