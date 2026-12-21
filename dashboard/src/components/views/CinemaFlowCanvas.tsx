@@ -1642,6 +1642,10 @@ export function CinemaFlowCanvas(props: {
   const [kocPickerCharId, setKocPickerCharId] = useState<string | null>(null);
   const [isAutoGenerating, setIsAutoGenerating] = useState(false);
   const [isBatchRendering, setIsBatchRendering] = useState(false);
+  const videoFileInputRef = useRef<HTMLInputElement>(null);
+  const videoUploadTargetRef = useRef<{ projectId: string; sceneId: string } | null>(null);
+  const videoUploadsRef = useRef(new Set<string>());
+  const [videoUploads, setVideoUploads] = useState<ReadonlySet<string>>(() => new Set());
   const [frameTotalMap, setFrameTotalMap] = useState<Record<string, number>>({});
   const [frameCompletedMap, setFrameCompletedMap] = useState<Record<string, number>>({});
   const [videoTotalMap, setVideoTotalMap] = useState<Record<string, number>>({});
@@ -4982,7 +4986,7 @@ export function CinemaFlowCanvas(props: {
         return null;
       }
       const scene = scenesRef.current[sceneIdx];
-      if (!scene) return null;
+      if (!scene || videoUploadsRef.current.has(JSON.stringify([project.id, scene.plan.id]))) return null;
       const vidStatus = getVideoDependencyStatus(
         sceneIdx,
         scenesRef.current,
@@ -5441,7 +5445,11 @@ export function CinemaFlowCanvas(props: {
     ],
   );
 
-  const handleSelectVideoCandidate = (sceneIdx: number, candidate: CinemaFlowMediaRef) => {
+  const handleSelectVideoCandidate = (
+    sceneIdx: number,
+    candidate: CinemaFlowMediaRef,
+    uploadedSceneId?: string,
+  ) => {
     const vidKey = `video_${sceneIdx}`;
     const wasRendering = Boolean(
       scenesRef.current[sceneIdx]?.video.isRendering ||
@@ -5455,7 +5463,7 @@ export function CinemaFlowCanvas(props: {
 
     setScenes((prev) =>
       prev.map((s, idx) =>
-        idx === sceneIdx
+        (uploadedSceneId === undefined ? idx === sceneIdx : s.plan.id === uploadedSceneId)
           ? {
               ...s,
               video: {
@@ -5466,14 +5474,65 @@ export function CinemaFlowCanvas(props: {
                 candidates: [],
                 isRendering: false,
                 error: null,
+                ...(uploadedSceneId !== undefined ? { lastRenderDuration: undefined } : {}),
               },
             }
           : s,
       ),
     );
-    setCandidateModal(null);
+    if (uploadedSceneId === undefined) setCandidateModal(null);
     if (wasRendering || cancelled) {
       toast(t("cf.earlyApprovedToast"));
+    }
+  };
+
+  const handleVideoFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    const target = videoUploadTargetRef.current;
+    event.target.value = "";
+    videoUploadTargetRef.current = null;
+    if (!file || !target || activeProjectIdRef.current !== target.projectId) return;
+
+    if (!/\.(mp4|webm|mov)$/i.test(file.name)) {
+      toast(t("cf.videoUploadFormat"));
+      return;
+    }
+
+    const uploadKey = JSON.stringify([target.projectId, target.sceneId]);
+    const sceneIdx = scenesRef.current.findIndex((scene) => scene.plan.id === target.sceneId);
+    const scene = scenesRef.current[sceneIdx];
+    if (!scene || scene.video.isRendering || isBatchRendering || videoUploadsRef.current.has(uploadKey)) return;
+
+    const vidKey = `video_${sceneIdx}`;
+    const token = vidTokenRef.current[vidKey];
+    videoUploadsRef.current.add(uploadKey);
+    setVideoUploads(new Set(videoUploadsRef.current));
+    try {
+      const uploaded = await uploadGatewayFile({
+        recipient: "owner",
+        threadId: target.projectId,
+        file,
+      });
+      if (!isMountedRef.current || activeProjectIdRef.current !== target.projectId) return;
+      const currentIdx = scenesRef.current.findIndex((item) => item.plan.id === target.sceneId);
+      const current = scenesRef.current[currentIdx];
+      if (!current || vidTokenRef.current[vidKey] !== token ||
+          current.video.isRendering || current.video.file_path !== scene.video.file_path) return;
+
+      if (!uploaded.file_path || !uploaded.mime_type?.startsWith("video/")) {
+        toast(t("res.uploadErr", { name: file.name, err: uploaded.error || t("cf.videoUploadFormat") }));
+        return;
+      }
+
+      handleSelectVideoCandidate(currentIdx, {
+        id: newUuid(),
+        file_path: uploaded.file_path,
+        muse_name: t("cf.videoUploadSource"),
+        created_at: new Date().toISOString(),
+      }, target.sceneId);
+    } finally {
+      videoUploadsRef.current.delete(uploadKey);
+      if (isMountedRef.current) setVideoUploads(new Set(videoUploadsRef.current));
     }
   };
 
@@ -8283,6 +8342,7 @@ export function CinemaFlowCanvas(props: {
 
                 {/* Tier 4: VIDEO */}
                 {(() => {
+                  const isUploadingVideo = videoUploads.has(JSON.stringify([project.id, scene.plan.id]));
                   const vidCandidates = scene.video.candidates ?? [];
                   const vidProgress = computeNodeCandidateProgress({
                     readyCount: vidCandidates.length,
@@ -8575,8 +8635,24 @@ export function CinemaFlowCanvas(props: {
 
                         <button
                           type="button"
+                          className="btn-ghost btn-sm cf-full-btn"
+                          disabled={isUploadingVideo || scene.video.isRendering || isBatchRendering}
+                          onClick={() => {
+                            videoUploadTargetRef.current = { projectId: project.id, sceneId: scene.plan.id };
+                            videoFileInputRef.current?.click();
+                          }}
+                        >
+                          {isUploadingVideo
+                            ? <span className="cf-spinner sm" aria-hidden="true" />
+                            : <UploadIcon size={12} />}
+                          <span>{t(isUploadingVideo ? "cf.uploadingFrame" : "cf.videoUploadBtn")}</span>
+                        </button>
+
+                        <button
+                          type="button"
                           className="btn btn-sm cf-full-btn"
                           disabled={
+                            isUploadingVideo ||
                             !vidStatus.canRender ||
                             Boolean(scene.video.isRendering) ||
                             isBatchRendering ||
@@ -8608,6 +8684,14 @@ export function CinemaFlowCanvas(props: {
           })}
         </div>
       </div>
+
+      <input
+        ref={videoFileInputRef}
+        type="file"
+        accept=".mp4,.webm,.mov"
+        className="cf-hidden-input"
+        onChange={(event) => void handleVideoFileChange(event)}
+      />
 
       {activePreview && (
         <CinemaFlowPreviewModal

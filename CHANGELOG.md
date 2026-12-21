@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Tải video lên Canvas thủ công
+
+- Cho phép tải tệp MP4, WebM hoặc MOV vào node video và lưu tệp làm video đã chọn của cảnh.
+
 ## [Unreleased] - Chat dự án trong Canvas
 
 - Ghi một tin giao việc vào chat dự án cho mỗi yêu cầu tạo ảnh, tạo video hoặc hỏi mục tiêu node. Các phương án của cùng một yêu cầu tạo ảnh hoặc video dùng chung tin giao việc.
