@@ -114,6 +114,10 @@ export default function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [m4aCreateOpen, setM4aCreateOpen] = useState(false);
   const [active, setActive] = useState<ActiveRoom>(null);
+  const [studioChat, setStudioChat] = useState<{ projectId: string; conversationId: string | null } | null>(null);
+  const [loadedStudioChatId, setLoadedStudioChatId] = useState<string | null>(null);
+  const studioChatId = active?.kind === "studio" && active.projectId === studioChat?.projectId
+    ? studioChat?.conversationId ?? null : null;
   const activeStudioTool = active?.kind === "studio" ? active.toolId : null;
   const activeOffice = active?.kind === "office";
   const studioUsesM4a = m4aSettings?.studio_provider !== "relay_helper";
@@ -198,6 +202,18 @@ export default function App() {
     setConversations(data);
     return data;
   }, []);
+
+  useEffect(() => {
+    if (!studioChatId || !ownerEmail) {
+      setLoadedStudioChatId(null);
+      return;
+    }
+    let cancelled = false;
+    void Promise.all([loadProjects(), loadProjectAgents(), loadConversations()]).finally(() => {
+      if (!cancelled) setLoadedStudioChatId(studioChatId);
+    });
+    return () => { cancelled = true; };
+  }, [studioChatId, ownerEmail, loadProjects, loadProjectAgents, loadConversations]);
 
   const loadFleet = useCallback(async () => {
     const { items, error } = await fetchFleetActivity(FLEET_ACTIVITY_PAGE_SIZE);
@@ -539,8 +555,41 @@ export default function App() {
                 ? activeProject.name
                 : t("app.navOverview");
 
-  const showInspector = active?.kind === "project" || active?.kind === "conversation";
+  const showInspector = active?.kind === "project" || active?.kind === "conversation" || active?.kind === "studio";
   const effectiveInspectorOpen = isDesktop ? desktopInspectorOpen : mobileInspectorOpen;
+
+  const studioConversation = studioChatId ? conversations.find(item => item.id === studioChatId) : undefined;
+  const studioConversationProject = studioConversation
+    ? projects.find(item => item.id === studioConversation.project_id)
+    : undefined;
+  const studioChatNode = active?.kind === "studio" && active.projectId
+    ? studioConversation && studioConversationProject ? (
+      <ConversationRoom
+        key={studioConversation.id}
+        project={studioConversationProject}
+        conversation={studioConversation}
+        projectAgents={projectAgents.filter(agent => agent.project_id === studioConversationProject.id)}
+        muses={muses}
+        openaiAgents={openaiAgents}
+        legacyTransportReadOnly={studioUsesM4a}
+        m4aAccounts={studioUsesM4a ? m4aAccounts : undefined}
+        inspectorOpen={false}
+        onToggleInspector={toggleInspector}
+        onPathsChange={setThreadPaths}
+        onConversationUpdated={() => void loadConversations()}
+        onConversationDeleted={onConversationDeleted}
+        onMessageSent={() => void loadFleet()}
+        embedded
+      />
+    ) : (
+      <div className="empty-inline-box" role="status">
+        {t(studioChat?.projectId === active.projectId && !studioChatId
+          ? "studio.chatEmptyState"
+          : studioChatId && loadedStudioChatId === studioChatId
+            ? "studio.chatUnavailableState" : "studio.chatLoadingState")}
+      </div>
+    )
+    : undefined;
 
   return (
     <div id="app-view" className={`fade${railCollapsed ? " rail-collapsed" : ""}`}>
@@ -625,30 +674,23 @@ export default function App() {
                 </section>
               )
             ) : active?.kind === "studio" ? (
-              <>
-                {studioUsesM4a && (
-                  <p className="m4a-studio-notice" role="status">
-                    {vi ? "Có thể mở và chỉnh sửa dự án. Phát job qua Muse4AI đang tạm khóa."
-                      : "You can open and edit projects. Dispatching jobs through Muse4AI is paused."}
-                  </p>
-                )}
-                <StudioView
-                  toolId={active.toolId}
-                  projectId={active.projectId}
-                  muses={muses}
-                  m4aAccounts={studioUsesM4a ? m4aAccounts : undefined}
-                  m4aAccountsError={studioUsesM4a ? m4aAccountsError : undefined}
-                  openaiAgents={openaiAgents}
-                  inspectorOpen={false}
-                  onToggleInspector={toggleInspector}
-                  onSelectProject={(projectId, opts) => switchRoom({
-                    kind: "studio",
-                    toolId: active.toolId,
-                    ...(projectId ? { projectId } : {}),
-                  }, opts)}
-                  onOpenAgentsTab={() => switchRoom({ kind: "agents", tab: "agents" })}
-                />
-              </>
+              <StudioView
+                toolId={active.toolId}
+                projectId={active.projectId}
+                muses={muses}
+                m4aAccounts={studioUsesM4a ? m4aAccounts : undefined}
+                m4aAccountsError={studioUsesM4a ? m4aAccountsError : undefined}
+                openaiAgents={openaiAgents}
+                inspectorOpen={effectiveInspectorOpen}
+                onToggleInspector={toggleInspector}
+                onManagerConversation={setStudioChat}
+                onSelectProject={(projectId, opts) => switchRoom({
+                  kind: "studio",
+                  toolId: active.toolId,
+                  ...(projectId ? { projectId } : {}),
+                }, opts)}
+                onOpenAgentsTab={() => switchRoom({ kind: "agents", tab: "agents" })}
+              />
             ) : active?.kind === "office" ? (
               <Suspense fallback={<div aria-busy="true" />}>
                 <Office3DView
@@ -744,6 +786,7 @@ export default function App() {
             mobileOpen={mobileInspectorOpen && showInspector}
             onCloseMobile={() => setMobileInspectorOpen(false)}
             active={active}
+            studioChatNode={studioChatNode}
             muse={null}
             museSummary={null}
             musesCount={0}

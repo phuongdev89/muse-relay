@@ -163,8 +163,8 @@ export function CanvasProjectHeader({
           </button>
         )}
         <button type="button" className={`btn-ghost btn-sm cf-header-icon${inspectorOpen ? " active" : ""}`}
-          onClick={onToggleInspector} aria-pressed={inspectorOpen} title={t("insp.titleStudio")}
-          aria-label={t("insp.titleStudio")}>
+          onClick={onToggleInspector} aria-pressed={inspectorOpen} title={vi ? "Chat dự án" : "Project chat"}
+          aria-label={vi ? "Chat dự án" : "Project chat"}>
           <PanelRightIcon size={15} />
         </button>
       </div>

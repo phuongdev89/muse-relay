@@ -67,6 +67,7 @@ import {
   getActiveManagerNodeTargets,
   harvestPausedManagerJobs,
   isCinemaManagerRunningOrWorking,
+  formatGroupedDispatchContent,
   logCinemaProjectMessage,
   logGroupedProjectDispatch,
   pauseCinemaManagerForHandoff,
@@ -4593,6 +4594,13 @@ async function generateMediaObjective(
     const account = reservation.selected[0]!;
     targetName = account.alias;
     targetRef = account.id;
+    safeLogManualProduction({
+      projectId: project.id,
+      ownerId: project.owner_id,
+      content: formatMediaObjectiveQuestion(kind, language, mediaKey, prompt, canvasMuseName(targetName)),
+      role: "owner",
+      preferDeskConversation: true,
+    });
     try {
       const job = await runM4aProduction({
         ownerId: project.owner_id, projectId: project.id, connection: reservation.connection, account, kind: "chat",
@@ -4655,6 +4663,7 @@ async function generateMediaObjective(
         ownerId: project.owner_id,
         content: formatMediaObjectiveQuestion(kind, language, mediaKey, prompt, targetName),
         role: "owner",
+        preferDeskConversation: !legacyHelperEnabled,
       });
       try {
         const result = await fetchOpenAIChatStreamed({
@@ -4714,6 +4723,7 @@ async function generateMediaObjective(
       ownerId: project.owner_id,
       content: chatText,
       role: "agent",
+      preferDeskConversation: !legacyHelperEnabled,
       name: targetName,
       agentRef: targetRef,
     });
@@ -5178,6 +5188,10 @@ function formatManualTargetLabel(
   return `${sceneLabel}/${nodeLabel}`;
 }
 
+function canvasMuseName(name: string): string {
+  return name.replace(/(?<=\S)@[^\s@]+\.[^\s@]+$/, "");
+}
+
 function safeLogManualProduction(opts: {
   projectId: string;
   ownerId: string;
@@ -5187,6 +5201,7 @@ function safeLogManualProduction(opts: {
   name?: string;
   agentRef?: string | null;
   jobId?: string;
+  preferDeskConversation?: boolean;
 }): void {
   try {
     logCinemaProjectMessage(opts);
@@ -6272,6 +6287,23 @@ export async function handleProjectGenerate(
     throw error;
   }
   const targetLabel = formatManualTargetLabel(target, kind);
+  if (native) {
+    const assignees = [...new Map(assignedMuses.map(muse => [
+      muse.recipient, { recipient: muse.recipient, name: canvasMuseName(muse.name) },
+    ])).values()];
+    safeLogManualProduction({
+      projectId: project.id,
+      ownerId: auth.userId,
+      role: "owner",
+      content: formatGroupedDispatchContent(
+        `tạo ${kind === "image" ? "ảnh" : "video"} ${targetLabel}${count > 1 ? ` (x${count})` : ""}`,
+        assignees,
+        prompt,
+      ),
+      paths: referencePaths,
+      preferDeskConversation: true,
+    });
+  }
   const requestBatchToken = detachedJobId ? `job:${detachedJobId}` : `req:${randomUUID()}`;
   const captureSnapshot = () => {
     try {
@@ -6341,7 +6373,7 @@ export async function handleProjectGenerate(
         recordWorkerSuccess(auth.userId, account.id);
         safeLogManualProduction({
           projectId: project.id, ownerId: auth.userId, role: "agent", name: account.alias,
-          agentRef: account.id, content: `Kết quả ${targetLabel}`, paths,
+          agentRef: account.id, content: `Kết quả ${targetLabel}`, paths, preferDeskConversation: true,
         });
         return { index: jobIndex, recipient: account.id, muse_name: account.alias, file_paths: paths, error: null, duration_ms: Date.now() - started };
       } catch (error) {
@@ -10286,6 +10318,19 @@ async function generateWebLlmNodeImage(
 
     if (checkProduction) checkProduction();
     else if (rejectManualDeskProduction(project, res, legacyCharacter || scopedCharId !== null)) return;
+    if (!checkProduction) {
+      safeLogManualProduction({
+        projectId: project.id,
+        ownerId,
+        role: "owner",
+        content: formatGroupedDispatchContent(
+          `tạo ảnh ${String(body.node_key).trim()}`,
+          [{ recipient: agent.id, name: agent.name }],
+          prompt,
+        ),
+        preferDeskConversation: !legacyHelperEnabled,
+      });
+    }
     const providerRes = await requestProviderImages({
       baseUrl: agent.base_url,
       apiKey: agent.api_key,

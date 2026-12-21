@@ -156,6 +156,19 @@ test("Studio migrates legacy rosters and dispatches Canvas jobs and group chat t
     assert.equal(objective.status, 200, await objective.clone().text());
     assert.deepEqual(await objective.json(), { description: "<p>Scene summary</p>" });
 
+    const projectChat = await request(`/api/conversations/${oldProject.manager.conversation_id}/openai-messages`);
+    assert.equal(projectChat.status, 200);
+    const { data: chatMessages } = await projectChat.json() as { data: Array<{ role: string; content: string; file_paths: string[] }> };
+    const ownerRequests = chatMessages.filter(message => message.role === "owner");
+    assert.equal(ownerRequests.length, 3);
+    const imageRequest = ownerRequests.find(message => message.content.includes("tạo ảnh S01/startFrame"));
+    assert.match(imageRequest?.content ?? "", /@m4a-b @m4a-a/);
+    assert.match(imageRequest?.content ?? "", /A river at dusk/);
+    const videoRequest = ownerRequests.find(message => message.content.includes("tạo video S01/video"));
+    assert.match(videoRequest?.content ?? "", /Water flows/);
+    assert.deepEqual(videoRequest?.file_paths, [results[0].file_paths[0]]);
+    assert.ok(ownerRequests.some(message => message.content.includes("Ask video objective (test-video)")));
+
     const groupId = oldProject.manager.group_id;
     const groupEndpoint = `/api/m4a/groups/${groupId}/messages`;
     for (const [prompt, expected] of [["First message", 2], ["Second message", 2], ["@m4a-a targeted", 1]] as const) {

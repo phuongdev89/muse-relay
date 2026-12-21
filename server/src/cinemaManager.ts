@@ -1,3 +1,4 @@
+import { readDeskProduction } from "./deskProduction.js";
 import {
   checkProductionQuotas,
   clearProjectAgentConsecutiveBlock,
@@ -1693,9 +1694,18 @@ export function logCinemaProjectMessage(opts: {
   agentRef?: string | null;
   exchangeId?: string;
   jobId?: string;
+  preferDeskConversation?: boolean;
 }): void {
   if (!projectExists(opts.projectId)) return;
-  const manager = ensureCinemaManagerConversation(opts.projectId, opts.ownerId, false);
+  const companion = ensureCinemaManagerConversation(opts.projectId, opts.ownerId, false);
+  const desk = opts.preferDeskConversation && db.prepare(
+    "SELECT 1 FROM relay_tool_projects WHERE id = ? AND owner_id = ? AND orchestrator = 'desk'",
+  ).get(opts.projectId, opts.ownerId) ? readDeskProduction(opts.projectId) : null;
+  const manager = desk?.conversation_id && desk.group_id && db.prepare(
+    "SELECT 1 FROM relay_conversations WHERE id = ? AND group_id = ? AND owner_id = ?",
+  ).get(desk.conversation_id, desk.group_id, opts.ownerId)
+    ? { ...companion, conversation_id: desk.conversation_id, group_id: desk.group_id }
+    : companion;
   log(
     manager,
     opts.content,
@@ -1706,6 +1716,7 @@ export function logCinemaProjectMessage(opts: {
     opts.exchangeId,
     opts.jobId,
   );
+  if (opts.preferDeskConversation) relayEvents.emitMuse4aiRoomUpdated(opts.ownerId, manager.group_id);
 }
 
 export function configureCinemaManager(projectId: string, ownerId: string, enabled: boolean): void {

@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Chat dự án trong Canvas
+
+- Ghi một tin giao việc vào chat dự án cho mỗi yêu cầu tạo ảnh, tạo video hoặc hỏi mục tiêu node. Các phương án của cùng một yêu cầu tạo ảnh hoặc video dùng chung tin giao việc.
+- Khôi phục thanh bên phải trên Canvas để mở và dùng chat dự án trong lúc chỉnh sửa.
+
 ## [Unreleased] - Reply và khung soạn chat nhóm
 
 - Reply tự gửi đến Muse đã trả lời và gộp các Muse được mention trong nội dung. Máy chủ xác minh tin được trích thuộc đúng nhóm.
