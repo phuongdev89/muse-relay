@@ -108,6 +108,11 @@ export function officeFloorPlan(count: number, guestCount: number) {
   const bossLoungeDoorX = splitX + 1.6;
   const loungeAisleX = splitX + 5.2;
   const loungeSofaStartZ = bossEndZ + 6.15;
+  const meetingTable = {
+    x: (minX + meetingEndX) / 2,
+    z: (workEndZ + maxZ) / 2,
+    width: Math.min(3.6, meetingWidth - 1.8),
+  };
   const restroom = {
     minZ: Math.max(workEndZ + 2.3, maxZ - 3.3),
     toilet: { x: meetingEndX + 1.25, z: maxZ - 1.28, rot: Math.PI },
@@ -131,7 +136,7 @@ export function officeFloorPlan(count: number, guestCount: number) {
     officeW, officeD, minX, maxX, minZ, maxZ, splitX, meetingEndX, workEndZ, bossEndZ,
     bossLoungeDoorX, loungeAisleX, loungeSofaStartZ,
     workAisleX, workAisleZ, managerDesk, managerHome, managerFront, managerPatrol,
-    entranceX: (splitX + maxX) / 2, restroom, walls,
+    entranceX: (splitX + maxX) / 2, meetingTable, restroom, walls,
   };
 }
 
@@ -242,6 +247,18 @@ function officeRoomLeg(
       return [{ x: point.x, z }, { x: plan.loungeAisleX, z }];
     };
     return [...besideSofas(from), ...besideSofas(to).reverse(), to];
+  }
+
+  if (room === "meeting") {
+    const { x, z, width } = plan.meetingTable;
+    const frontAisle = z - 1.65;
+    const aroundTable = (point: OfficeWaypoint) => {
+      if (point.z <= frontAisle) return [{ x: point.x, z: frontAisle }];
+      const side = point.x < x ? -1 : 1;
+      const aisle = x + side * (width / 2 + 0.38);
+      return [{ x: aisle, z: point.z }, { x: aisle, z: frontAisle }];
+    };
+    return [...aroundTable(from), ...aroundTable(to).reverse(), to];
   }
 
   // Both WC doors approach from the open area north of the fixtures.

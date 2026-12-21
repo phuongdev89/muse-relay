@@ -49,15 +49,14 @@ assert.equal(grid.columns, 5);
 assert.equal(grid.rows, 4);
 assert.deepEqual(grid.slot(0), { column: 1, row: 0 });
 assert.deepEqual(grid.slot(14), { column: 0, row: 3 });
-const dorm = officeFloorPlan(15, 2);
-assert.equal(dorm.bedCols, 4);
-assert.equal(dorm.bedRows, 2);
-assert.ok(dorm.maxZ - dorm.workEndZ < 7.0, "dorm vertical depth is reduced");
-assert.ok(dorm.maxZ - dorm.restroom.minZ <= 3.31, "restroom vertical depth is reduced");
+const compactOffice = officeFloorPlan(15, 2);
+assert.ok(compactOffice.maxZ - compactOffice.workEndZ < 7.0, "meeting area stays compact");
+assert.ok(compactOffice.maxZ - compactOffice.restroom.minZ <= 3.31, "restroom vertical depth is reduced");
+assert.equal(officeZone(compactOffice.meetingTable, compactOffice), "meeting");
 
 assert.deepEqual(officeRoomRoute("work", "lounge"), ["work", "lounge"]);
 assert.deepEqual(officeRoomRoute("lounge", "work"), ["lounge", "work"]);
-assert.deepEqual(officeRoomRoute("dorm", "lounge"), ["dorm", "work", "lounge"]);
+assert.deepEqual(officeRoomRoute("meeting", "lounge"), ["meeting", "work", "lounge"]);
 assert.deepEqual(officeRoomRoute("work", "restroom"), ["work", "restroom"]);
 assert.deepEqual(officeRoomRoute("lounge", "restroom"), ["lounge", "work", "restroom"]);
 assert.deepEqual(officeRoomRoute("restroom", "lounge"), ["restroom", "work", "lounge"]);
@@ -95,7 +94,7 @@ for (const [count, projectCount] of [[0, 0], [1, 1], [15, 2], [15, 12], [100, 20
     work: { x: plan.minX + 2.8, z: plan.minZ + OFFICE_DESK_START_Z },
     boss: { x: plan.maxX - 2.1, z: plan.minZ + 3.7 },
     lounge: { x: plan.entranceX, z: plan.maxZ - 1.2 },
-    dorm: { x: plan.minX + 1.65, z: plan.workEndZ + plan.bedStartZOffset + 0.52 },
+    meeting: { x: plan.minX + 1.65, z: plan.maxZ - 0.65 },
     restroom: plan.restroom.toilet,
   };
   assert.equal(plan.managerHome.rot, Math.PI / 2, "manager faces right");
@@ -212,23 +211,10 @@ for (const [count, projectCount] of [[0, 0], [1, 1], [15, 2], [15, 12], [100, 20
           );
         }
       }
-      if (officeZone(from, plan) === "dorm" && officeZone(to, plan) === "dorm" && count! > 0) {
-        const bedStepX = Math.min(2.6, (plan.dormW - 2.8) / Math.max(1, plan.bedCols - 1));
-        for (let bi = 0; bi < plan.lowerBedCount; bi++) {
-          const col = bi % plan.bedCols;
-          const row = Math.floor(bi / plan.bedCols);
-          const bx = plan.minX + 1.65 + col * bedStepX;
-          const bz = plan.workEndZ + plan.bedStartZOffset + row * plan.bedStepZ;
-          const isTargetBedHookup =
-            (i === route.length - 1 || i === 1) &&
-            (Math.hypot(to.x - bx, to.z - (bz + 0.52)) < 0.1 ||
-              Math.hypot(from.x - bx, from.z - (bz + 0.52)) < 0.1);
-          if (isTargetBedHookup) continue;
-          assert.ok(
-            !segmentHitsBox(from, to, bx - 0.57, bx + 0.57, bz - 1.02, bz + 1.02),
-            `dorm route clips bed: ${JSON.stringify({ from, to, bx, bz })}`,
-          );
-        }
+      if (officeZone(from, plan) === "meeting" && officeZone(to, plan) === "meeting") {
+        const table = plan.meetingTable;
+        assert.ok(!segmentHitsBox(from, to, table.x - table.width / 2, table.x + table.width / 2,
+          table.z - 1.41, table.z + 1.41), "route clears the shared table and seating");
       }
       if (officeZone(from, plan) === "boss" && officeZone(to, plan) === "boss") {
         assert.ok(
@@ -454,4 +440,4 @@ for (const random of [0, 0.5, 1]) {
   assert.equal(sixGuests.loungeRows, 3);
   assert.ok(fiveGuests.officeD > twoGuests.officeD, "lounge deepens as groupchat guests increase");
 }
-console.log("PASS: 0–100 workstation slots, checkerboard patrol, compact dorm/WC, 30s manager batching, guest social & WC cadence");
+console.log("PASS: 0–100 workstation slots, checkerboard patrol, compact meeting area/WC, 30s manager batching, guest social & WC cadence");

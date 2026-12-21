@@ -3117,9 +3117,7 @@ export function buildOfficeEnvironment(
   }
 
   // Shared project table in the former dormitory.
-  const projectTableX = (minX + meetingEndX) / 2;
-  const projectTableZ = (workEndZ + maxZ) / 2;
-  const tableWidth = Math.min(3.6, meetingWidth - 1.8);
+  const { x: projectTableX, z: projectTableZ, width: tableWidth } = floorPlan.meetingTable;
   group.add(box(tableWidth, 0.12, 1.25, matWood, projectTableX, 0.76, projectTableZ));
   for (const side of [-1, 1]) {
     group.add(box(0.13, 0.72, 0.95, matDarkWood,
