@@ -15,13 +15,14 @@ export function shouldConfirmObjectiveRegen(hasContent: boolean): boolean {
   return hasContent;
 }
 
-export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacterReference, manualGen = false }: {
+export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacterReference, manualGen = false, unavailableReason }: {
   projectId: string;
   mediaKey: string;
   prompt: string;
   kind: "image" | "video";
   hasCharacterReference: boolean;
   manualGen?: boolean;
+  unavailableReason?: string | null;
 }) {
   const { t, lang } = useLang();
   const [description, setDescription] = useState<string | null>(
@@ -39,7 +40,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
 
   const runDescribe = useCallback(async (force: boolean, signal?: AbortSignal) => {
     const trimmedPrompt = prompt.trim();
-    if (!trimmedPrompt) return;
+    if (!trimmedPrompt || unavailableReason) return;
     const targetProjectId = projectId;
     const targetMediaKey = mediaKey;
     let controller: AbortController | null = null;
@@ -69,7 +70,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
     }
     setError(result.error);
     setAsking(false);
-  }, [hasCharacterReference, kind, lang, mediaKey, projectId, prompt]);
+  }, [hasCharacterReference, kind, lang, mediaKey, projectId, prompt, unavailableReason]);
 
   useEffect(() => {
     return subscribeObjective(projectId, mediaKey, (nextDesc) => {
@@ -129,6 +130,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
 
       if (
         !manualGen &&
+        !unavailableReason &&
         result.description === null &&
         !result.error &&
         prompt.trim() &&
@@ -145,14 +147,14 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
         request.current = null;
       }
     };
-  }, [manualGen, mediaKey, projectId, prompt, runDescribe]);
+  }, [manualGen, mediaKey, projectId, prompt, runDescribe, unavailableReason]);
 
   const sanitizedHtml = useMemo(
     () => (description ? sanitizeObjectiveHtml(description) : ""),
     [description],
   );
 
-  const regenDisabled = !prompt.trim() || loading || asking;
+  const regenDisabled = Boolean(unavailableReason) || !prompt.trim() || loading || asking;
   const objectiveTitle = t(
     manualGen
       ? (kind === "image" ? "cf.branchImageObjective" : "cf.branchVideoObjective")
@@ -196,7 +198,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
               disabled={regenDisabled}
               onMouseDown={(e) => e.stopPropagation()}
               onClick={handleGenClick}
-              title={t("cf.regenObjective")}
+              title={unavailableReason ?? t("cf.regenObjective")}
               aria-label={manualGen && !sanitizedHtml ? `Gen ${objectiveTitle}` : t("cf.regenObjective")}
             >
               {manualGen && !sanitizedHtml ? (

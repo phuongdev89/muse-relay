@@ -29,6 +29,7 @@ export interface CinemaFlowPreviewModalProps {
   onTogglePreviousNode: () => void;
   previewObjective: { prompt: string; mediaKey: string } | null;
   hasCharacterReference: boolean;
+  objectiveUnavailableReason?: string | null;
   candidateNote?: string | null;
   actions: ReactNode;
   onNavigate: (media: CanvasPreviewMedia) => void;
@@ -53,6 +54,7 @@ export function CinemaFlowPreviewModal(props: CinemaFlowPreviewModalProps) {
     onTogglePreviousNode,
     previewObjective,
     hasCharacterReference,
+    objectiveUnavailableReason,
     candidateNote,
     actions,
     onNavigate,
@@ -288,6 +290,7 @@ export function CinemaFlowPreviewModal(props: CinemaFlowPreviewModalProps) {
             projectId={projectId}
             kind={activePreview.type}
             hasCharacterReference={hasCharacterReference}
+            unavailableReason={objectiveUnavailableReason}
             {...previewObjective}
           />
         )}

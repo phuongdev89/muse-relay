@@ -2739,6 +2739,8 @@ function parseToolProject(raw: unknown, activeJobsRaw?: unknown): ToolProject | 
     ...(r.m4a_account_ids === null ? { m4a_account_ids: null } : Array.isArray(r.m4a_account_ids) ? {
       m4a_account_ids: r.m4a_account_ids.filter((id): id is string => typeof id === "string"),
     } : {}),
+    production_dispatch_available: typeof r.production_dispatch_available === "boolean"
+      ? r.production_dispatch_available : undefined,
     status: r.status === "done" ? "done" : "active",
     state: parseToolProjectState(r.state ?? r.state_json),
     topic: typeof r.topic === "string" ? r.topic : undefined,

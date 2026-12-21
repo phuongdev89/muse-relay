@@ -1560,6 +1560,9 @@ export function CinemaFlowCanvas(props: {
   const { project, muses, openaiAgents, inspectorOpen, onToggleInspector, onBack, onEditAgents } =
     props;
   const { t, lang } = useLang();
+  const productionUnavailable = project.production_dispatch_available === false
+    ? t("cf.productionDispatchUnavailable")
+    : null;
   const isIngredients = isIngredientsTool(project.tool_id);
   const isDesk = isDeskOrchestrated(project);
   const [manager, setManager] = useState(project.manager);
@@ -2298,6 +2301,10 @@ export function CinemaFlowCanvas(props: {
   }, [nodePositions, pendingConnectFrom]);
 
   const handleGenerateAssetImages = async (idx: number) => {
+    if (productionUnavailable) {
+      toast(productionUnavailable);
+      return;
+    }
     const asset = assetsRef.current[idx];
     const prompt = asset?.prompt.trim() ?? "";
     if (!asset || !prompt || asset.isGenerating || managerRunning || imageCount <= 0) return;
@@ -2355,6 +2362,10 @@ export function CinemaFlowCanvas(props: {
   };
 
   const handleGenerateCharacterImages = async (charId: string) => {
+    if (productionUnavailable) {
+      toast(productionUnavailable);
+      return;
+    }
     const targetChar = charactersRef.current.find((c) => c.id === charId);
     const prompt = targetChar?.prompt.trim() ?? "";
     if (
@@ -3887,6 +3898,10 @@ export function CinemaFlowCanvas(props: {
       explicitCount?: number,
       waitForQuota = false,
     ): Promise<CinemaFlowMediaRef[]> => {
+      if (productionUnavailable) {
+        toast(productionUnavailable);
+        return [];
+      }
       const status = getFrameDependencyStatus(
         sceneIdx,
         frameType,
@@ -4396,6 +4411,7 @@ export function CinemaFlowCanvas(props: {
       cancelNodeJob,
       getFrameDependencyStatus,
       isIngredients,
+      productionUnavailable,
       project.id,
       saveSnapshotNow,
       syncProjectCursor,
@@ -4406,6 +4422,10 @@ export function CinemaFlowCanvas(props: {
   // Sequential pipeline runner
   const runSequentialPipeline = useCallback(
     async (startSceneIdx: number, startFrameType: "start" | "end") => {
+      if (productionUnavailable) {
+        toast(productionUnavailable);
+        return;
+      }
       cancelAutoRef.current = false;
       const myRunId = ++pipelineRunIdRef.current;
       setIsAutoGenerating(true);
@@ -4506,7 +4526,7 @@ export function CinemaFlowCanvas(props: {
         }
       }
     },
-    [getFrameDependencyStatus, handleGenerateCandidates],
+    [getFrameDependencyStatus, handleGenerateCandidates, productionUnavailable],
   );
 
   // Select candidate milestone (and resume sequential pipeline if enabled)
@@ -4937,6 +4957,10 @@ export function CinemaFlowCanvas(props: {
       sceneIdx: number,
       completedVideoOverrides?: ReadonlyMap<number, string>,
     ): Promise<string | null> => {
+      if (productionUnavailable) {
+        toast(productionUnavailable);
+        return null;
+      }
       const scene = scenesRef.current[sceneIdx];
       if (!scene) return null;
       const vidStatus = getVideoDependencyStatus(
@@ -5370,6 +5394,7 @@ export function CinemaFlowCanvas(props: {
       cancelNodeJob,
       defaultVideoDuration,
       getVideoDependencyStatus,
+      productionUnavailable,
       project.id,
       saveSnapshotNow,
       syncProjectCursor,
@@ -5495,6 +5520,10 @@ export function CinemaFlowCanvas(props: {
   };
 
   const handleRenderAllVideos = async () => {
+    if (productionUnavailable) {
+      toast(productionUnavailable);
+      return;
+    }
     cancelBatchVideoRef.current = false;
     const runId = ++batchRunIdRef.current;
     setIsBatchRendering(true);
@@ -8189,6 +8218,7 @@ export function CinemaFlowCanvas(props: {
                               kind="image"
                               hasCharacterReference={resolveCharacterRefPathsForTarget(characters, characterEdges, `start_${idx}`, assets).length > 0}
                               manualGen
+                              unavailableReason={productionUnavailable}
                             />
                             <MediaObjective
                               projectId={project.id}
@@ -8197,6 +8227,7 @@ export function CinemaFlowCanvas(props: {
                               kind="video"
                               hasCharacterReference={resolveCharacterRefPathsForTarget(characters, characterEdges, `video_${idx}`, assets).length > 0}
                               manualGen
+                              unavailableReason={productionUnavailable}
                             />
                           </div>
                         )}
@@ -8551,6 +8582,7 @@ export function CinemaFlowCanvas(props: {
           previousNodeOpen={previousNodeOpen}
           onTogglePreviousNode={() => setPreviousNodeOpen((cur) => !cur)}
           previewObjective={previewObjective}
+          objectiveUnavailableReason={productionUnavailable}
           hasCharacterReference={(() => {
             const nk = activePreview.nodeKey;
             if (!nk) return false;

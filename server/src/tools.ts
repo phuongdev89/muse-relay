@@ -209,6 +209,7 @@ export interface ToolProjectRecord {
   desk_operator: DeskOperatorSummary | null;
   muse_recipients: string[];
   m4a_account_ids?: string[] | null;
+  production_dispatch_available: boolean;
   state: Record<string, unknown>;
   state_revision: number;
   status: ToolProjectStatus;
@@ -719,6 +720,7 @@ function rowToProjectRecord(row: ToolProjectDbRow): ToolProjectRecord {
     ...(!legacyHelperEnabled ? {
       m4a_account_ids: row.m4a_account_ids_json == null ? null : parseMuseRecipients(row.m4a_account_ids_json),
     } : {}),
+    production_dispatch_available: legacyHelperEnabled,
     state,
     state_revision:
       typeof row.state_revision === "number" && Number.isFinite(row.state_revision)
@@ -10287,7 +10289,17 @@ function handleProjectEvents(req: Request, res: Response): void {
 }
 
 /** Mounts the fixed-tool project CRUD and CinemaFlow execution routes. */
-export function mountTools(app: Express): void {
+export function mountTools(
+  app: Express,
+  { productionDispatchAvailable = true } = {},
+): void {
+  if (!productionDispatchAvailable) {
+    app.post(
+      ["/api/tools/projects/:id/generate", "/api/tools/projects/:id/media-objective"],
+      requireOwnerAuth,
+      (_req, res) => { res.status(503).json({ error: "m4a_production_dispatch_unavailable" }); },
+    );
+  }
   const jsonParser = express.json({ limit: "10mb" });
   app.get("/api/tools/projects", requireOwnerAuth, handleListProjects);
   app.post(

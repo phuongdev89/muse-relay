@@ -66,7 +66,7 @@ test("Studio migrates legacy rosters and accepts only current owner M4A accounts
   const app = express();
   mountAuth(app);
   mountMuse4aiSettings(app);
-  mountTools(app);
+  mountTools(app, { productionDispatchAvailable: false });
   const relay = app.listen(0, "127.0.0.1");
 
   try {
@@ -93,6 +93,14 @@ test("Studio migrates legacy rosters and accepts only current owner M4A accounts
     const oldProject = (await existing.json()).project;
     assert.deepEqual(oldProject.muse_recipients, []);
     assert.equal(oldProject.m4a_account_ids, null);
+    for (const kind of ["image", "video"]) {
+      for (const action of ["generate", "media-objective"]) {
+        const denied = await request(`${oldPath}/${action}`, "POST", { kind, prompt: "test" });
+        assert.equal(denied.status, 503);
+        assert.deepEqual(await denied.json(), { error: "m4a_production_dispatch_unavailable" });
+      }
+    }
+    assert.equal(oldProject.production_dispatch_available, false);
 
     const draft = { tool_id: "cinemaflow", name: "New project" };
     assert.equal((await request(projects, "POST", { ...draft, m4a_account_ids: [legacyRecipient] })).status, 400);

@@ -1911,6 +1911,9 @@ export function CinemaFlowLlmCanvas(props: {
   const { project, muses, openaiAgents, inspectorOpen, onToggleInspector, onBack, onEditAgents } =
     props;
   const { t, lang } = useLang();
+  const productionUnavailable = project.production_dispatch_available === false
+    ? t("cf.productionDispatchUnavailable")
+    : null;
   const isIngredients = isIngredientsTool(project.tool_id);
   const isDesk = isDeskOrchestrated(project);
 
@@ -2282,6 +2285,10 @@ export function CinemaFlowLlmCanvas(props: {
   const [llmImageBusy, setLlmImageBusy] = useState(false);
 
   const handleGenerateCharacterImages = async (charId: string) => {
+    if (productionUnavailable) {
+      toast(productionUnavailable);
+      return;
+    }
     const targetChar = charactersRef.current.find((c) => c.id === charId);
     const prompt = targetChar?.prompt.trim() ?? "";
     if (
@@ -7172,6 +7179,7 @@ export function CinemaFlowLlmCanvas(props: {
                               kind="image"
                               hasCharacterReference={resolveCharacterRefPathsForTarget(characters, characterEdges, `start_${idx}`, assets).length > 0}
                               manualGen
+                              unavailableReason={productionUnavailable}
                             />
                             <MediaObjective
                               projectId={project.id}
@@ -7180,6 +7188,7 @@ export function CinemaFlowLlmCanvas(props: {
                               kind="video"
                               hasCharacterReference={resolveCharacterRefPathsForTarget(characters, characterEdges, `video_${idx}`, assets).length > 0}
                               manualGen
+                              unavailableReason={productionUnavailable}
                             />
                           </div>
                         )}
@@ -7472,6 +7481,7 @@ export function CinemaFlowLlmCanvas(props: {
           previousNodeOpen={previousNodeOpen}
           onTogglePreviousNode={() => setPreviousNodeOpen((cur) => !cur)}
           previewObjective={previewObjective}
+          objectiveUnavailableReason={productionUnavailable}
           hasCharacterReference={(() => {
             const nk = activePreview.nodeKey;
             if (!nk) return false;

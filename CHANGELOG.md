@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Tạo ảnh và video trên Canvas Muse4AI
+
+- Báo rõ khi Canvas chưa thể phát job ảnh hoặc video qua Muse4AI. Chặn trước khi cập nhật trạng thái các node để giữ kết quả hiện có và tắt yêu cầu tạo mục tiêu qua cùng luồng.
+
 ## [Unreleased] - Phản hồi theo từng agent trong chat nhóm Muse4AI
 
 - Cập nhật khung chat ngay khi Relay lưu phản hồi hoặc lỗi của từng agent qua thông báo SSE. Dashboard tiếp tục làm mới định kỳ khi kết nối SSE bị gián đoạn.

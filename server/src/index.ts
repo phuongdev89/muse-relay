@@ -119,11 +119,6 @@ if (!legacyHelperEnabled) {
     }
     res.status(410).json({ error: "relay_helper_retired" });
   });
-  app.post(
-    ["/api/tools/projects/:id/generate", "/api/tools/projects/:id/media-objective"],
-    requireOwnerAuth,
-    (_req, res) => { res.status(503).json({ error: "m4a_production_dispatch_unavailable" }); },
-  );
 }
 
 app.post(
@@ -146,7 +141,7 @@ if (legacyHelperEnabled) {
 
 app.post("/api/openai/test", requireAdminAuth, jsonParser, handleOpenAITest);
 app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
-mountTools(app);
+mountTools(app, { productionDispatchAvailable: legacyHelperEnabled });
 mountAgents(app);
 if (legacyHelperEnabled) {
   mountOwnerDeskProduction(app);
