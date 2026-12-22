@@ -1,10 +1,37 @@
 import { useEffect, useRef, useState } from "react";
-import { buildStoreZip, sanitizeReleaseFilenameBase, type StoreZipInput } from "../../lib/releaseZip";
+import { buildStoreZip, type StoreZipInput } from "../../lib/releaseZip";
 import type { TimelineConnectedVideo } from "../../lib/timelinePreview";
 import { DownloadIcon } from "../common/Icons";
 
-function filenameBase(clip: TimelineConnectedVideo) {
-  return `scene-${String(clip.orderNumber).padStart(2, "0")}-${sanitizeReleaseFilenameBase(clip.shortLabel).slice(0, 120)}`;
+export interface TimelineEmbedShot {
+  orderNumber: number;
+  shotIndex: number;
+  filePath: string;
+  ext: string;
+}
+
+function slugifyProjectName(name: string): string {
+  return name
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+}
+
+function resolveProjectSlug(projectName?: string): string {
+  const fromName = projectName ? slugifyProjectName(projectName) : "";
+  if (fromName) return fromName;
+  const fromQuery = new URLSearchParams(window.location.search).get("p")?.trim() ?? "";
+  return fromQuery ? slugifyProjectName(fromQuery) : "";
+}
+
+function sceneDownloadName(clip: TimelineConnectedVideo, projectSlug: string): string {
+  const num = String(clip.orderNumber).padStart(2, "0");
+  return `${projectSlug ? `${projectSlug}_` : ""}scene-${num}.mp4`;
 }
 
 const VIDEO_EXTENSIONS: Record<string, string> = {
@@ -16,11 +43,27 @@ const VIDEO_EXTENSIONS: Record<string, string> = {
   "video/x-msvideo": ".avi",
 };
 
-export function TimelineEmbedDownloads({ clips }: { clips: TimelineConnectedVideo[] }) {
-  const [progress, setProgress] = useState<number | null>(null);
+const IMAGE_EXTENSIONS: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+};
+
+export function TimelineEmbedDownloads({
+  clips,
+  shots = [],
+  projectName,
+}: {
+  clips: TimelineConnectedVideo[];
+  shots?: TimelineEmbedShot[];
+  projectName?: string;
+}) {
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState("");
   const request = useRef<AbortController | null>(null);
   const videos = clips.filter((clip) => clip.isReady);
+  const projectSlug = resolveProjectSlug(projectName);
 
   useEffect(() => () => request.current?.abort(), []);
 
@@ -29,26 +72,46 @@ export function TimelineEmbedDownloads({ clips }: { clips: TimelineConnectedVide
     const controller = new AbortController();
     request.current = controller;
     setError("");
-    setProgress(0);
+    const total = shots.length + videos.length;
+    setProgress({ done: 0, total });
 
     try {
       const entries: StoreZipInput[] = [];
-      for (const clip of videos) {
+
+      const orderedShots = [...shots].sort((a, b) => a.orderNumber - b.orderNumber || a.shotIndex - b.shotIndex);
+      for (const shot of orderedShots) {
+        const response = await fetch(shot.filePath, { signal: controller.signal });
+        if (!response.ok) throw new Error(`Không tải được shot cảnh ${shot.orderNumber} (HTTP ${response.status}).`);
+        const mime = response.headers.get("content-type")?.split(";")[0]?.trim();
+        const ext = IMAGE_EXTENSIONS[mime ?? ""] ?? (shot.ext || ".png");
+        const sceneNum = String(shot.orderNumber).padStart(2, "0");
+        entries.push({
+          filename: `shots/shot-S${sceneNum}-${shot.shotIndex}${ext}`,
+          data: new Uint8Array(await response.arrayBuffer()),
+        });
+        setProgress({ done: entries.length, total });
+      }
+
+      const orderedVideos = [...videos].sort((a, b) => a.orderNumber - b.orderNumber);
+      for (const clip of orderedVideos) {
         const response = await fetch(clip.filePath, { signal: controller.signal });
         if (!response.ok) throw new Error(`Không tải được cảnh ${clip.orderNumber} (HTTP ${response.status}).`);
         const mime = response.headers.get("content-type")?.split(";")[0]?.trim();
+        const ext = VIDEO_EXTENSIONS[mime ?? ""] ?? ".mp4";
+        const sceneNum = String(clip.orderNumber).padStart(2, "0");
         entries.push({
-          filename: filenameBase(clip) + (VIDEO_EXTENSIONS[mime ?? ""] ?? ".mp4"),
+          filename: `clips/clip-S${sceneNum}${ext}`,
           data: new Uint8Array(await response.arrayBuffer()),
         });
-        setProgress(entries.length);
+        setProgress({ done: entries.length, total });
       }
+
       if (controller.signal.aborted) return;
       const zip = buildStoreZip(entries);
       const url = URL.createObjectURL(new Blob([zip as Uint8Array<ArrayBuffer>], { type: "application/zip" }));
       const link = document.createElement("a");
       link.href = url;
-      link.download = "timeline-scenes.zip";
+      link.download = `${projectSlug || "timeline-scenes"}.zip`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -71,14 +134,18 @@ export function TimelineEmbedDownloads({ clips }: { clips: TimelineConnectedVide
         <h2>Tải video</h2>
         <button type="button" className="embed-zip-button" onClick={downloadZip} disabled={progress !== null}>
           <DownloadIcon size={16} />
-          {progress === null ? "Tải tất cả (.zip)" : `Đang đóng gói ${progress}/${videos.length}…`}
+          {progress === null ? "Tải tất cả (.zip)" : `Đang đóng gói ${progress.done}/${progress.total}…`}
         </button>
       </div>
       {error && <p role="alert">{error}</p>}
       <ul className="embed-scene-downloads">
         {videos.map((clip) => (
           <li key={clip.sceneIndex}>
-            <a href={clip.filePath} download={filenameBase(clip)} title={`Tải cảnh ${clip.orderNumber}: ${clip.shortLabel}`}>
+            <a
+              href={clip.filePath}
+              download={sceneDownloadName(clip, projectSlug)}
+              title={`Tải cảnh ${clip.orderNumber}: ${clip.shortLabel}`}
+            >
               <span>Cảnh {clip.orderNumber} · {clip.shortLabel}</span>
               <DownloadIcon size={15} />
             </a>

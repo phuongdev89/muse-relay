@@ -4749,6 +4749,12 @@ export async function getTimelineShareByCode(code: string): Promise<{
     isRendering: boolean;
     error: string | null;
   }>;
+  shots?: Array<{
+    orderNumber: number;
+    shotIndex: number;
+    filePath: string;
+    ext: string;
+  }>;
   noteToken?: string | null;
   expiresAt?: number;
   error?: string;
@@ -4762,6 +4768,7 @@ export async function getTimelineShareByCode(code: string): Promise<{
     return {
       projectName: typeof payload?.projectName === "string" ? payload.projectName : undefined,
       clips: Array.isArray(payload?.clips) ? (payload.clips as any[]) : [],
+      shots: Array.isArray(payload?.shots) ? (payload.shots as any[]) : [],
       noteToken: typeof payload?.noteToken === "string" ? payload.noteToken : null,
       expiresAt: typeof payload?.expiresAt === "number" ? payload.expiresAt : undefined,
     };

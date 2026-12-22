@@ -3,7 +3,7 @@ import { getTimelineShareByCode } from "../../lib/api";
 import { readTimelineEmbedPayload } from "../../lib/timelineEmbed";
 import type { TimelineConnectedVideo } from "../../lib/timelinePreview";
 import { TimelinePlayer } from "./TimelinePreviewNodeCard";
-import { TimelineEmbedDownloads } from "./TimelineEmbedDownloads";
+import { TimelineEmbedDownloads, type TimelineEmbedShot } from "./TimelineEmbedDownloads";
 import { TimelineEmbedNote } from "./TimelineEmbedNote";
 import { TimelineEmbedViewport } from "./TimelineEmbedViewport";
 import { TimelineEmbedTrack } from "./TimelineEmbedTrack";
@@ -13,7 +13,14 @@ import "./TimelineEmbed.css";
 type ShareState =
   | { status: "loading" }
   | { status: "error"; message: string }
-  | { status: "ready"; key: string; clips: TimelineConnectedVideo[]; noteToken: string | null; projectName?: string };
+  | {
+      status: "ready";
+      key: string;
+      clips: TimelineConnectedVideo[];
+      shots: TimelineEmbedShot[];
+      noteToken: string | null;
+      projectName?: string;
+    };
 
 export default function TimelineEmbed() {
   const embedRef = useRef<HTMLElement>(null);
@@ -52,6 +59,7 @@ export default function TimelineEmbed() {
           status: "ready",
           key: `s:${shortCode}`,
           clips: res.clips,
+          shots: res.shots ?? [],
           noteToken: res.noteToken ?? null,
           projectName: res.projectName,
         });
@@ -67,6 +75,7 @@ export default function TimelineEmbed() {
         status: "ready",
         key: hash,
         clips,
+        shots: [],
         noteToken,
       });
     } catch {
@@ -93,7 +102,7 @@ export default function TimelineEmbed() {
           </TimelineEmbedViewport>
         )}
       />
-      <TimelineEmbedDownloads key={`downloads-${state.key}`} clips={state.clips} />
+      <TimelineEmbedDownloads key={`downloads-${state.key}`} clips={state.clips} shots={state.shots} projectName={state.projectName} />
       <TimelineEmbedNote key={`note-${state.noteToken ?? "none"}`} noteToken={state.noteToken} />
     </main>
   );
