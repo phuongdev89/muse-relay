@@ -41,6 +41,8 @@ import {
   resolveAssetRefPathsForTarget,
   resolveScopedAssetsForTarget,
   sanitizeAssetList,
+  resolveNextSequentialStep,
+  shouldResumeSequentialOnSelect,
   shouldSkipSequentialFrame,
   validateReferenceLimit,
 } from "../studio/canvasAssets";
@@ -1734,6 +1736,8 @@ export function CinemaFlowCanvas(props: {
   const cancelAutoRef = useRef<boolean>(false);
   const cancelBatchVideoRef = useRef<boolean>(false);
   const pipelineRunIdRef = useRef<number>(0);
+  const isSequentialRunningRef = useRef<boolean>(false);
+  const activeSeqFrameKeyRef = useRef<string | null>(null);
   const batchRunIdRef = useRef<number>(0);
   const isMountedRef = useRef<boolean>(true);
   const activeProjectIdRef = useRef<string>(project.id);
@@ -1785,6 +1789,8 @@ export function CinemaFlowCanvas(props: {
    */
   const cleanupLocalListeners = useCallback((opts?: { keepPlanning?: boolean }) => {
     pipelineRunIdRef.current += 1;
+    isSequentialRunningRef.current = false;
+    activeSeqFrameKeyRef.current = null;
     batchRunIdRef.current += 1;
     cancelAutoRef.current = true;
     cancelBatchVideoRef.current = true;
@@ -1872,6 +1878,8 @@ export function CinemaFlowCanvas(props: {
   const stopSequentialPipeline = useCallback(() => {
     cancelAutoRef.current = true;
     pipelineRunIdRef.current += 1;
+    isSequentialRunningRef.current = false;
+    activeSeqFrameKeyRef.current = null;
     cancelAllFrameGenerations();
 
     const toCancel = new Set<string>(Object.values(frameJobIdRef.current));
@@ -4452,6 +4460,8 @@ export function CinemaFlowCanvas(props: {
       }
       cancelAutoRef.current = false;
       const myRunId = ++pipelineRunIdRef.current;
+      isSequentialRunningRef.current = true;
+      activeSeqFrameKeyRef.current = null;
       setIsAutoGenerating(true);
       let currentIdx = startSceneIdx;
       let currentType = startFrameType;
@@ -4515,12 +4525,16 @@ export function CinemaFlowCanvas(props: {
           );
           if (!status.canGenerate) break;
 
+          activeSeqFrameKeyRef.current = `${currentIdx}_${currentType}`;
           const cands = await handleGenerateCandidates(
             currentIdx,
             currentType,
             genCountRef.current,
             true,
           );
+          if (activeSeqFrameKeyRef.current === `${currentIdx}_${currentType}`) {
+            activeSeqFrameKeyRef.current = null;
+          }
           if (
             cancelAutoRef.current ||
             pipelineRunIdRef.current !== myRunId ||
@@ -4529,23 +4543,22 @@ export function CinemaFlowCanvas(props: {
             break;
           }
 
-          if (cands.length === 1) {
-            if (isIngredients) {
-              currentIdx += 1;
-              currentType = "start";
-            } else if (currentType === "start") {
-              currentType = "end";
-            } else {
-              currentIdx += 1;
-              currentType = "start";
-            }
-          } else {
-            // Multiple candidates returned — pause so user selects a milestone
+          const step = resolveNextSequentialStep({
+            currentIdx,
+            currentType,
+            isIngredients,
+            candidateCount: cands.length,
+          });
+          if (step.done) {
             break;
           }
+          currentIdx = step.nextIdx;
+          currentType = step.nextType;
         }
       } finally {
         if (pipelineRunIdRef.current === myRunId) {
+          isSequentialRunningRef.current = false;
+          activeSeqFrameKeyRef.current = null;
           setIsAutoGenerating(false);
         }
       }
@@ -4650,21 +4663,27 @@ export function CinemaFlowCanvas(props: {
       toast(t("cf.earlyApprovedToast"));
     }
 
-    if (autoSequentialRef.current) {
-      const total = scenesRef.current.length;
+    if (
+      shouldResumeSequentialOnSelect({
+        autoSequential: autoSequentialRef.current,
+        isIngredients,
+        frameType,
+        sceneIdx,
+        totalScenes: scenesRef.current.length,
+        isSequentialRunning: isSequentialRunningRef.current,
+        activeFrameKey: activeSeqFrameKeyRef.current,
+        wasGeneratingTarget: wasGenerating || cancelled,
+      })
+    ) {
       if (isIngStart) {
         const nextIdx = sceneIdx + 1;
-        if (nextIdx < total) {
-          window.setTimeout(() => void runSequentialPipeline(nextIdx, "start"), 120);
-        }
+        window.setTimeout(() => void runSequentialPipeline(nextIdx, "start"), 120);
       } else if (frameType === "start") {
         window.setTimeout(() => void runSequentialPipeline(sceneIdx, "end"), 120);
       } else {
         const nextIdx = sceneIdx + 1;
-        if (nextIdx < total) {
-          const nextType = canReuseNext ? "end" : "start";
-          window.setTimeout(() => void runSequentialPipeline(nextIdx, nextType), 120);
-        }
+        const nextType = canReuseNext ? "end" : "start";
+        window.setTimeout(() => void runSequentialPipeline(nextIdx, nextType), 120);
       }
     }
   };

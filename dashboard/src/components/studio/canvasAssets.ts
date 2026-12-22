@@ -987,3 +987,68 @@ export function shouldSkipSequentialFrame(
   }
   return Boolean(typeof frame.selected?.file_path === "string" && frame.selected.file_path.trim().length > 0);
 }
+
+/**
+ * Computes the next step for `runSequentialPipeline` after a node finishes generating candidates.
+ * In Ingredients mode, each node advances to the next scene even when multiple candidates are returned
+ * so users can review/select candidates later without stalling independent scenes.
+ */
+export function resolveNextSequentialStep(params: {
+  currentIdx: number;
+  currentType: "start" | "end";
+  isIngredients: boolean;
+  candidateCount: number;
+}): { done: boolean; nextIdx: number; nextType: "start" | "end" } {
+  const { currentIdx, currentType, isIngredients, candidateCount } = params;
+  if (candidateCount <= 0) {
+    return { done: true, nextIdx: currentIdx, nextType: currentType };
+  }
+  if (isIngredients) {
+    return { done: false, nextIdx: currentIdx + 1, nextType: "start" };
+  }
+  if (candidateCount === 1) {
+    if (currentType === "start") {
+      return { done: false, nextIdx: currentIdx, nextType: "end" };
+    }
+    return { done: false, nextIdx: currentIdx + 1, nextType: "start" };
+  }
+  return { done: true, nextIdx: currentIdx, nextType: currentType };
+}
+
+/**
+ * Determines whether selecting a candidate should trigger a new `runSequentialPipeline` run.
+ * Prevents interrupting an already-running Ingredients pipeline or spawning duplicate runs
+ * when the user approves a candidate on an earlier node mid-sequence.
+ */
+export function shouldResumeSequentialOnSelect(params: {
+  autoSequential: boolean;
+  isIngredients: boolean;
+  frameType: "start" | "end";
+  sceneIdx: number;
+  totalScenes: number;
+  isSequentialRunning: boolean;
+  activeFrameKey: string | null;
+  wasGeneratingTarget: boolean;
+}): boolean {
+  const {
+    autoSequential,
+    isIngredients,
+    frameType,
+    sceneIdx,
+    totalScenes,
+    isSequentialRunning,
+    activeFrameKey,
+    wasGeneratingTarget,
+  } = params;
+  if (!autoSequential) return false;
+  if (isIngredients && frameType === "start") {
+    if (sceneIdx + 1 >= totalScenes) return false;
+    if (isSequentialRunning) {
+      const targetKey = `${sceneIdx}_${frameType}`;
+      return wasGeneratingTarget && activeFrameKey === targetKey;
+    }
+    return true;
+  }
+  if (frameType === "start") return true;
+  return sceneIdx + 1 < totalScenes;
+}

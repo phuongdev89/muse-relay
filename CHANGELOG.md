@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Studio Ingredients tự gen ảnh tuần tự qua từng node
+
+- Tách helper `resolveNextSequentialStep` và `shouldResumeSequentialOnSelect` trong `dashboard/src/components/studio/canvasAssets.ts` và cập nhật `runSequentialPipeline` / `handleSelectCandidate` / `stopSequentialPipeline` trong `dashboard/src/components/views/CinemaFlowCanvas.tsx`: khi chạy tuần tự ở chế độ `ingredients`, mỗi node gen ảnh xong (kể cả khi trả nhiều candidate `x4`) tự động chuyển sang node kế tiếp mà không chờ chốt ảnh, đồng thời tránh phát trùng hoặc ngắt chuỗi khi người dùng chốt ảnh giữa lúc chuỗi đang chạy; giữ nguyên hành vi Start–End Frames và nút Dừng.
+- Bổ sung kiểm thử `server/tests/studio-ingredients-sequential.test.mts`.
+
 ## [Unreleased] - Ô chú thích tự lưu trên Timeline Embed
 
 - Thêm bảng `relay_timeline_embed_notes`, `relay_timeline_shares`, API cấp short link `/s/<code>` (redirect sang `/embed/timeline?p=<slug>&s=<code>`), API đọc/lưu chú thích (`/api/timeline-embed/note`) và ô nhập chú thích tự lưu trên Timeline Embed.
