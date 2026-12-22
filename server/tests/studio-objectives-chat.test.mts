@@ -507,3 +507,91 @@ test("SQLite migration adds prompt_sha1 column to pre-existing relay_tool_media_
     migDb.close();
   }
 });
+
+test("POST with stale prompt A after prompt B is saved and has objective returns 409, keeps B's objective, and never calls provider", async () => {
+  const { ownerId, sessionToken } = createOwnerAndSession();
+  let providerCalled = 0;
+  const fakeLlmServer = http.createServer((_req, res) => {
+    providerCalled += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ description: "<p>Should not be called</p>" }) } }],
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => fakeLlmServer.listen(0, "127.0.0.1", resolve));
+  const llmPort = (fakeLlmServer.address() as { port: number }).port;
+  const llmAgentId = randomUUID();
+  db.prepare(
+    "INSERT INTO relay_agents_openai (id, owner_id, name, base_url, model, api_key) VALUES (?, ?, 'Director', ?, 'gpt-test', 'sk-test')",
+  ).run(llmAgentId, ownerId, `http://127.0.0.1:${llmPort}/v1`);
+
+  const { projectId } = seedIngredientsProject(ownerId, [
+    { id: "S01", startPrompt: "Prompt B", videoPrompt: "Video B" },
+  ]);
+  db.prepare("UPDATE relay_tool_projects SET openai_agent_id = ?, orchestrator = 'desk' WHERE id = ?").run(
+    llmAgentId,
+    projectId,
+  );
+
+  const s1StartKey = JSON.stringify(["image", "start", "S01"]);
+  db.prepare(
+    "INSERT INTO relay_tool_media_objectives (project_id, media_key, description, prompt_sha1) VALUES (?, ?, ?, ?)",
+  ).run(projectId, s1StartKey, "<p>Objective B</p>", computeTrimmedPromptSha1("Prompt B"));
+
+  const app = express();
+  app.use(express.json({ limit: "2mb" }));
+  mountTools(app);
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // Non-force POST with stale Prompt A from an older tab
+    const postNonForce = await fetch(`${baseUrl}/api/tools/projects/${projectId}/media-objective`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify({
+        media_key: s1StartKey,
+        prompt: "Prompt A",
+        kind: "image",
+        language: "vi",
+        has_character_reference: false,
+      }),
+    });
+    assert.equal(postNonForce.status, 409);
+
+    // Force POST with stale Prompt A must also reject before touching DB or calling provider
+    const postForce = await fetch(`${baseUrl}/api/tools/projects/${projectId}/media-objective`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify({
+        media_key: s1StartKey,
+        prompt: "Prompt A",
+        kind: "image",
+        language: "vi",
+        has_character_reference: false,
+        force: true,
+      }),
+    });
+    assert.equal(postForce.status, 409);
+
+    assert.equal(providerCalled, 0);
+    const row = db
+      .prepare("SELECT description, prompt_sha1 FROM relay_tool_media_objectives WHERE project_id = ? AND media_key = ?")
+      .get(projectId, s1StartKey) as { description: string; prompt_sha1: string } | undefined;
+    assert.equal(row?.description, "<p>Objective B</p>");
+    assert.equal(row?.prompt_sha1, computeTrimmedPromptSha1("Prompt B"));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => fakeLlmServer.close(() => resolve()));
+  }
+});

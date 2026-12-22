@@ -4947,8 +4947,20 @@ async function handleCreateMediaObjective(req: Request, res: Response): Promise<
     return;
   }
   const promptSha1 = computePromptSha1(prompt);
+  const statePrompt = extractMediaObjectivePromptsFromState(project.state_json).get(mediaKey);
+  const stateSha1 =
+    statePrompt !== undefined && statePrompt.trim()
+      ? computePromptSha1(statePrompt)
+      : undefined;
+  if (statePrompt !== undefined && (!statePrompt.trim() || stateSha1 !== promptSha1)) {
+    res.status(409).json({ error: "stale_prompt_objective" });
+    return;
+  }
   if (!force) {
-    const existing = getMediaObjective(project.id, mediaKey, { stateSha1: promptSha1 });
+    const existing = getMediaObjective(project.id, mediaKey, {
+      querySha1: promptSha1,
+      stateSha1,
+    });
     if (existing) {
       res.json({ description: existing });
       return;
