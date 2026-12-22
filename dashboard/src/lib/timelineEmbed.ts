@@ -1,4 +1,6 @@
-import type { TimelineConnectedVideo } from "./timelinePreview";
+import { getConnectedTimelineVideos, type TimelineConnectedVideo } from "./timelinePreview";
+import { createTimelineEmbedToken, getResourceTempLink } from "./api";
+import type { CinemaFlowEdge, CinemaFlowSceneState } from "../types";
 
 export const TIMELINE_EMBED_PATH = "/embed/timeline";
 
@@ -89,4 +91,52 @@ export function readTimelineEmbedPayload(hash: string): TimelineEmbedPayload {
 
 export function readTimelineEmbed(hash: string): TimelineConnectedVideo[] {
   return readTimelineEmbedPayload(hash).clips;
+}
+
+export async function buildProjectTimelineEmbed(projectId: string, state: unknown): Promise<{
+  url: string;
+  expiresAt: number;
+  totalClips: number;
+  readyClips: number;
+}> {
+  const parsed = typeof state === "string" ? (JSON.parse(state) as unknown) : state;
+  const record = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  const scenes = Array.isArray(record.scenes)
+    ? (record.scenes as Pick<CinemaFlowSceneState, "plan" | "video">[])
+    : [];
+  const videoEdges = Array.isArray(record.videoEdges)
+    ? (record.videoEdges as CinemaFlowEdge[])
+    : [];
+
+  const connectedVideos = getConnectedTimelineVideos(scenes, videoEdges);
+  if (connectedVideos.length === 0) {
+    throw new Error("Project chưa có video nào nối vào Timeline.");
+  }
+  const readyVideos = connectedVideos.filter((v) => v.isReady && v.filePath);
+  if (readyVideos.length === 0) {
+    throw new Error("Timeline chưa có video hoàn thành để chia sẻ.");
+  }
+
+  const [links, noteTokenRes] = await Promise.all([
+    Promise.all(
+      readyVideos.map(async ({ filePath }) => {
+        const resource = await getResourceTempLink(filePath);
+        if (!resource.link) throw new Error(resource.error || "Không tạo được link video.");
+        return [filePath, resource.link] as const;
+      }),
+    ),
+    createTimelineEmbedToken(projectId),
+  ]);
+
+  const { url, expiresAt } = createTimelineEmbed(
+    connectedVideos,
+    Object.fromEntries(links),
+    noteTokenRes.token ?? null,
+  );
+  return {
+    url,
+    expiresAt,
+    totalClips: connectedVideos.length,
+    readyClips: readyVideos.length,
+  };
 }

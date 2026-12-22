@@ -4,6 +4,7 @@
 
 - Thêm bảng `relay_timeline_embed_notes`, API cấp token ký HMAC (`/api/tools/projects/:id/timeline-embed-token`) và API đọc/lưu chú thích (`/api/timeline-embed/note`).
 - Thêm ô nhập chú thích (`TimelineEmbedNote`) trong trang `/embed/timeline`, tự động tải từ DB và tự lưu sau khi ngừng gõ hoặc blur.
+- Thêm nút `Share Timeline` ngay tại danh sách project Tool Studio (`StudioView`) để lấy/copy link Timeline Embed mà không cần mở Canvas.
 
 ## [Unreleased] - Tự nhả danh sách khóa project sau 5 phút và cho phép HTTP cho Desktop sync
 
