@@ -4332,6 +4332,9 @@ const upsertMediaObjective = db.prepare(
 const deleteMediaObjective = db.prepare(
   "DELETE FROM relay_tool_media_objectives WHERE project_id = ? AND media_key = ?",
 );
+const deleteLegacyMediaObjectives = db.prepare(
+  "DELETE FROM relay_tool_media_objectives WHERE project_id = ? AND instr(media_key, ?) = 1",
+);
 const updateMediaObjectiveSha1 = db.prepare(
   "UPDATE relay_tool_media_objectives SET prompt_sha1 = ? WHERE project_id = ? AND media_key = ?",
 );
@@ -4348,6 +4351,13 @@ function getMediaObjectiveEpoch(key: string): number {
 
 function bumpMediaObjectiveEpoch(key: string): void {
   mediaObjectiveEpochs.set(key, getMediaObjectiveEpoch(key) + 1);
+}
+
+function getLegacyMediaObjectivePrefix(mediaKey: string): string | null {
+  if (!/^\["(?:image|video)","(?:start|end|asset|video)",/.test(mediaKey) || !mediaKey.endsWith("]")) {
+    return null;
+  }
+  return mediaKey.slice(0, -1) + ",";
 }
 
 function extractMediaObjectivePromptsFromState(stateJson: string): Map<string, string> {
@@ -4367,6 +4377,16 @@ function extractMediaObjectivePromptsFromState(stateJson: string): Map<string, s
       : (typeof plan?.startPrompt === "string" ? plan.startPrompt : "");
     result.set(JSON.stringify(["image", "start", sceneId]), startPrompt);
 
+    const endFrame = s.endFrame && typeof s.endFrame === "object" ? (s.endFrame as Record<string, unknown>) : null;
+    const endPrompt = typeof endFrame?.prompt === "string"
+      ? endFrame.prompt
+      : (typeof plan?.endPrompt === "string" ? plan.endPrompt : "");
+    if (endPrompt.trim()) {
+      result.set(JSON.stringify(["image", "end", sceneId]), endPrompt);
+    } else if (endFrame !== null) {
+      result.set(JSON.stringify(["image", "end", sceneId]), "");
+    }
+
     const videoObj = s.video && typeof s.video === "object" ? (s.video as Record<string, unknown>) : null;
     const videoPrompt = typeof videoObj?.customVideoPrompt === "string"
       ? videoObj.customVideoPrompt
@@ -4374,6 +4394,14 @@ function extractMediaObjectivePromptsFromState(stateJson: string): Map<string, s
     result.set(JSON.stringify(["video", "video", sceneId]), videoPrompt);
   }
   return result;
+}
+
+function deleteMediaObjectiveAndLegacy(projectId: string, mediaKey: string): void {
+  deleteMediaObjective.run(projectId, mediaKey);
+  const legacyPrefix = getLegacyMediaObjectivePrefix(mediaKey);
+  if (legacyPrefix) {
+    deleteLegacyMediaObjectives.run(projectId, legacyPrefix);
+  }
 }
 
 function pruneStaleMediaObjectivesForStateChange(
@@ -4390,9 +4418,16 @@ function pruneStaleMediaObjectivesForStateChange(
     const row = selectMediaObjective.get(projectId, mediaKey) as
       | { description: string; prompt_sha1: string | null }
       | undefined;
+    const legacyPrefix = getLegacyMediaObjectivePrefix(mediaKey);
+    const legacyRow = !row && legacyPrefix
+      ? (selectLegacyMediaObjective.get(projectId, legacyPrefix) as
+          | { description: string; prompt_sha1: string | null }
+          | undefined)
+      : undefined;
+
     if (!trimmedNext) {
-      if (row) {
-        deleteMediaObjective.run(projectId, mediaKey);
+      if (row || legacyRow) {
+        deleteMediaObjectiveAndLegacy(projectId, mediaKey);
       }
       if (prevPrompts.get(mediaKey)?.trim()) {
         bumpMediaObjectiveEpoch(key);
@@ -4406,19 +4441,26 @@ function pruneStaleMediaObjectivesForStateChange(
       bumpMediaObjectiveEpoch(key);
     }
 
-    if (!row) continue;
-    if (row.prompt_sha1) {
-      if (row.prompt_sha1 !== nextSha1) {
-        deleteMediaObjective.run(projectId, mediaKey);
-        bumpMediaObjectiveEpoch(key);
+    if (row) {
+      if (row.prompt_sha1) {
+        if (row.prompt_sha1 !== nextSha1) {
+          deleteMediaObjectiveAndLegacy(projectId, mediaKey);
+          bumpMediaObjectiveEpoch(key);
+        }
+      } else if (prevPrompt !== undefined) {
+        const prevSha1 = computePromptSha1(prevPrompt);
+        if (prevSha1 !== nextSha1) {
+          deleteMediaObjectiveAndLegacy(projectId, mediaKey);
+          bumpMediaObjectiveEpoch(key);
+        } else {
+          updateMediaObjectiveSha1.run(nextSha1, projectId, mediaKey);
+        }
       }
-    } else if (prevPrompt !== undefined) {
+    } else if (legacyRow && prevPrompt !== undefined) {
       const prevSha1 = computePromptSha1(prevPrompt);
-      if (prevSha1 !== nextSha1) {
-        deleteMediaObjective.run(projectId, mediaKey);
+      if (legacyRow.prompt_sha1 ? legacyRow.prompt_sha1 !== nextSha1 : prevSha1 !== nextSha1) {
+        deleteMediaObjectiveAndLegacy(projectId, mediaKey);
         bumpMediaObjectiveEpoch(key);
-      } else {
-        updateMediaObjectiveSha1.run(nextSha1, projectId, mediaKey);
       }
     }
   }
@@ -4546,29 +4588,38 @@ export function sanitizeObjectiveHtml(raw: string): string {
 function getMediaObjective(
   projectId: string,
   mediaKey: string,
-  expectedPromptSha1?: string,
+  opts?: { querySha1?: string; stateSha1?: string },
 ): string | null {
   const row = selectMediaObjective.get(projectId, mediaKey) as
     | { description: string; prompt_sha1: string | null }
     | undefined;
   if (row) {
-    if (expectedPromptSha1 && row.prompt_sha1 && row.prompt_sha1 !== expectedPromptSha1) {
-      deleteMediaObjective.run(projectId, mediaKey);
+    if (opts?.stateSha1 && row.prompt_sha1 && row.prompt_sha1 !== opts.stateSha1) {
+      deleteMediaObjectiveAndLegacy(projectId, mediaKey);
       bumpMediaObjectiveEpoch(`${projectId}:${mediaKey}`);
+      return null;
+    }
+    if (opts?.querySha1 && row.prompt_sha1 && row.prompt_sha1 !== opts.querySha1) {
+      // Read-only mismatch from an older tab: do NOT delete the newer objective in DB.
       return null;
     }
     return row.description;
   }
-  if (!/^\["(?:image|video)","(?:start|end|asset|video)",/.test(mediaKey) || !mediaKey.endsWith("]")) return null;
+  const legacyPrefix = getLegacyMediaObjectivePrefix(mediaKey);
+  if (!legacyPrefix) return null;
   // Previous keys added the file path after the node ID. Reuse the first saved objective for that node.
-  const legacyPrefix = mediaKey.slice(0, -1) + ",";
   const legacy = selectLegacyMediaObjective.get(projectId, legacyPrefix) as
     | { description: string; prompt_sha1: string | null }
     | undefined;
-  if (legacy && expectedPromptSha1 && legacy.prompt_sha1 && legacy.prompt_sha1 !== expectedPromptSha1) {
+  if (!legacy) return null;
+  if (opts?.stateSha1 && legacy.prompt_sha1 && legacy.prompt_sha1 !== opts.stateSha1) {
+    deleteMediaObjectiveAndLegacy(projectId, mediaKey);
     return null;
   }
-  return legacy?.description ?? null;
+  if (opts?.querySha1 && legacy.prompt_sha1 && legacy.prompt_sha1 !== opts.querySha1) {
+    return null;
+  }
+  return legacy.description;
 }
 
 function handleGetMediaObjective(req: Request, res: Response): void {
@@ -4581,15 +4632,16 @@ function handleGetMediaObjective(req: Request, res: Response): void {
   }
   const querySha1 = nonEmptyString(req.query.prompt_sha1)?.toLowerCase();
   const statePrompt = extractMediaObjectivePromptsFromState(project.state_json).get(mediaKey);
-  const expectedSha1 =
-    querySha1 ?? (statePrompt && statePrompt.trim() ? computePromptSha1(statePrompt) : undefined);
+  const stateSha1 =
+    statePrompt && statePrompt.trim() ? computePromptSha1(statePrompt) : undefined;
+  const expectedSha1 = querySha1 ?? stateSha1;
   const key = `${project.id}:${mediaKey}`;
   const pendingEntry = pendingMediaObjectives.get(key);
   const isPendingForCurrent = Boolean(
     pendingEntry && (!expectedSha1 || pendingEntry.promptSha1 === expectedSha1),
   );
   res.json({
-    description: getMediaObjective(project.id, mediaKey, expectedSha1),
+    description: getMediaObjective(project.id, mediaKey, { querySha1, stateSha1 }),
     pending: isPendingForCurrent,
   });
 }
@@ -4896,7 +4948,7 @@ async function handleCreateMediaObjective(req: Request, res: Response): Promise<
   }
   const promptSha1 = computePromptSha1(prompt);
   if (!force) {
-    const existing = getMediaObjective(project.id, mediaKey, promptSha1);
+    const existing = getMediaObjective(project.id, mediaKey, { stateSha1: promptSha1 });
     if (existing) {
       res.json({ description: existing });
       return;
@@ -4936,7 +4988,11 @@ async function handleCreateMediaObjective(req: Request, res: Response): Promise<
         } else {
           insertMediaObjective.run(project.id, mediaKey, description, promptSha1);
         }
-        return getMediaObjective(project.id, mediaKey, promptSha1) ?? description;
+        const legacyPrefix = getLegacyMediaObjectivePrefix(mediaKey);
+        if (legacyPrefix) {
+          deleteLegacyMediaObjectives.run(project.id, legacyPrefix);
+        }
+        return getMediaObjective(project.id, mediaKey, { stateSha1: promptSha1 }) ?? description;
       })
       .finally(() => {
         if (pendingMediaObjectives.get(key)?.promise === currentPromise) {

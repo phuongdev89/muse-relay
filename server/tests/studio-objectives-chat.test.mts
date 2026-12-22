@@ -388,3 +388,122 @@ test("Mention badge matcher highlights @Name and @all while preserving regular e
   const mentions = segs.filter((s) => s.type === "mention").map((s) => s.text);
   assert.deepEqual(mentions, ["@Alice", "@all"]);
 });
+
+test("GET with stale prompt_sha1 from another tab does not delete newer objective, legacy path-keyed NULL hash rows are pruned on prompt change, and END node prompts are tracked", async () => {
+  const { ownerId, sessionToken } = createOwnerAndSession();
+  const { projectId, state } = seedIngredientsProject(ownerId, [
+    { id: "S01", startPrompt: "Tab B new prompt", videoPrompt: "Video prompt" },
+    { id: "S02", startPrompt: "Legacy old prompt", videoPrompt: "V2" },
+  ]);
+  // Add an END frame prompt on S01 to verify END node scope as well
+  (state.scenes[0]!.endFrame as { prompt: string }).prompt = "Initial END prompt";
+  db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(
+    JSON.stringify(state),
+    projectId,
+  );
+
+  const s1StartKey = JSON.stringify(["image", "start", "S01"]);
+  const s1EndKey = JSON.stringify(["image", "end", "S01"]);
+  const s2StartKey = JSON.stringify(["image", "start", "S02"]);
+  const s2LegacyPathKey = JSON.stringify(["image", "start", "S02", "gw://legacy/old.png"]);
+
+  db.prepare(
+    "INSERT INTO relay_tool_media_objectives (project_id, media_key, description, prompt_sha1) VALUES (?, ?, ?, ?)",
+  ).run(projectId, s1StartKey, "<p>Tab B valid objective</p>", computeTrimmedPromptSha1("Tab B new prompt"));
+  db.prepare(
+    "INSERT INTO relay_tool_media_objectives (project_id, media_key, description, prompt_sha1) VALUES (?, ?, ?, ?)",
+  ).run(projectId, s1EndKey, "<p>END objective</p>", computeTrimmedPromptSha1("Initial END prompt"));
+  db.prepare(
+    "INSERT INTO relay_tool_media_objectives (project_id, media_key, description, prompt_sha1) VALUES (?, ?, ?, NULL)",
+  ).run(projectId, s2LegacyPathKey, "<p>Legacy path objective</p>");
+
+  const app = express();
+  app.use(express.json({ limit: "2mb" }));
+  mountTools(app);
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Stale tab A sends GET with old prompt_sha1 -> receives null, MUST NOT delete Tab B's valid objective
+    const staleSha1 = computeTrimmedPromptSha1("Tab A old prompt");
+    const staleGetRes = await fetch(
+      `${baseUrl}/api/tools/projects/${projectId}/media-objective?media_key=${encodeURIComponent(s1StartKey)}&prompt_sha1=${staleSha1}`,
+      { headers: { Authorization: `Bearer ${sessionToken}` } },
+    ).then((r) => r.json() as Promise<{ description: string | null }>);
+    assert.equal(staleGetRes.description, null);
+
+    // Tab B's valid objective is still intact
+    const validSha1 = computeTrimmedPromptSha1("Tab B new prompt");
+    const validGetRes = await fetch(
+      `${baseUrl}/api/tools/projects/${projectId}/media-objective?media_key=${encodeURIComponent(s1StartKey)}&prompt_sha1=${validSha1}`,
+      { headers: { Authorization: `Bearer ${sessionToken}` } },
+    ).then((r) => r.json() as Promise<{ description: string | null }>);
+    assert.equal(validGetRes.description, "<p>Tab B valid objective</p>");
+
+    // 2. Change S02 start prompt & S01 end prompt via PATCH -> legacy path-keyed NULL hash row and END row must be pruned
+    const nextState = structuredClone(state);
+    nextState.scenes[1]!.startFrame.prompt = "New S02 prompt";
+    (nextState.scenes[0]!.endFrame as { prompt: string }).prompt = "Changed END prompt";
+    const patchRes = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify({ state: nextState }),
+    });
+    assert.equal(patchRes.status, 200);
+
+    // Legacy path-keyed row must NOT reappear on GET
+    const s2GetRes = await fetch(
+      `${baseUrl}/api/tools/projects/${projectId}/media-objective?media_key=${encodeURIComponent(s2StartKey)}`,
+      { headers: { Authorization: `Bearer ${sessionToken}` } },
+    ).then((r) => r.json() as Promise<{ description: string | null }>);
+    assert.equal(s2GetRes.description, null);
+
+    // END row must also be pruned
+    const s1EndGetRes = await fetch(
+      `${baseUrl}/api/tools/projects/${projectId}/media-objective?media_key=${encodeURIComponent(s1EndKey)}`,
+      { headers: { Authorization: `Bearer ${sessionToken}` } },
+    ).then((r) => r.json() as Promise<{ description: string | null }>);
+    assert.equal(s1EndGetRes.description, null);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("SQLite migration adds prompt_sha1 column to pre-existing relay_tool_media_objectives without data loss", async () => {
+  const { default: Database } = await import("better-sqlite3");
+  const { initSchema } = await import("../src/db/schema.js");
+  const migDbPath = path.join(tempDir, "migration-check.db");
+  const migDb = new Database(migDbPath);
+  try {
+    // Seed legacy schema without prompt_sha1
+    migDb.exec(`
+      CREATE TABLE owner_users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'admin', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE relay_tool_projects (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, tool_id TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', openai_agent_id TEXT NOT NULL DEFAULT '', muse_recipients_json TEXT NOT NULL DEFAULT '[]', state_json TEXT NOT NULL DEFAULT '{}', state_revision INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', rr_cursors_json TEXT NOT NULL DEFAULT '{}', orchestrator TEXT NOT NULL DEFAULT 'cinema_manager', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE relay_tool_media_objectives (
+        project_id TEXT NOT NULL,
+        media_key TEXT NOT NULL,
+        description TEXT NOT NULL,
+        PRIMARY KEY (project_id, media_key)
+      );
+      INSERT INTO relay_tool_media_objectives (project_id, media_key, description) VALUES ('p-mig', '["image","start","S01"]', '<p>Existing</p>');
+    `);
+
+    initSchema(migDb);
+
+    const cols = migDb.prepare("PRAGMA table_info(relay_tool_media_objectives)").all() as Array<{ name: string }>;
+    assert.ok(cols.some((c) => c.name === "prompt_sha1"));
+
+    const row = migDb
+      .prepare("SELECT description, prompt_sha1 FROM relay_tool_media_objectives WHERE project_id = 'p-mig'")
+      .get() as { description: string; prompt_sha1: string | null } | undefined;
+    assert.equal(row?.description, "<p>Existing</p>");
+    assert.equal(row?.prompt_sha1, null);
+  } finally {
+    migDb.close();
+  }
+});
