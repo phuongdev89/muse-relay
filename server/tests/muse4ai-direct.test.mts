@@ -4,14 +4,21 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import sharp from "sharp";
 
 test("direct channel submits chat, image and video to the selected M4A account and streams its files", async () => {
   const temp = mkdtempSync(join(tmpdir(), "relay-direct-"));
   const submissions: Array<{
     kind: string; account: string; conversation_id?: string; attachments?: string[]; reference_ids?: string[];
   }> = [];
+  const webp = await sharp({ create: { width: 3, height: 2, channels: 3, background: "red" } }).webp().toBuffer();
   const upstream = createServer(async (req, res) => {
     assert.equal(req.headers.authorization, "Bearer m4a-test-key");
+    if (req.url === "/v1/assets/asset-webp/content") {
+      res.setHeader("Content-Type", "image/webp");
+      res.end(webp);
+      return;
+    }
     if (req.url === "/v1/assets/asset-1/content") {
       if (req.headers.range === "bytes=0-5") {
         res.writeHead(206, { "Content-Range": "bytes 0-5/13", "Accept-Ranges": "bytes", "Content-Length": 6 });
@@ -45,7 +52,10 @@ test("direct channel submits chat, image and video to the selected M4A account a
         id: `job-${submissions.length}`, kind: submission.kind, status: "succeeded",
         conversation_id: submission.kind === "chat" ? "conv-1" : "media-conversation",
         account: "Test M4A", result: { text: "response" },
-        outputs: [{ asset_id: "asset-1", available: true, filename: "result.txt", mime: "text/plain" }],
+        outputs: [
+          { asset_id: "asset-1", available: true, filename: "result.txt", mime: "text/plain" },
+          { asset_id: "asset-webp", available: true, filename: "result.webp", mime: "application/octet-stream" },
+        ],
       };
       res.end(JSON.stringify({ jobs: [job] }));
     } else {
@@ -154,6 +164,11 @@ test("direct channel submits chat, image and video to the selected M4A account a
     assert.equal(partial.status, 206);
     assert.equal(partial.headers.get("content-range"), "bytes 0-5/13");
     assert.equal(await partial.text(), "stored");
+    const webpPreview = await fetch(direct + "/assets/asset-webp?preview=1", { headers });
+    assert.equal(webpPreview.status, 200);
+    assert.equal(webpPreview.headers.get("content-type"), "image/webp");
+    assert.equal(webpPreview.headers.get("content-disposition"), null);
+    assert.deepEqual(Buffer.from(await webpPreview.arrayBuffer()), webp);
     assert.equal(db.prepare("SELECT COUNT(*) FROM relay_files").pluck().get(), 0);
     assert.deepEqual(readdirSync(temp), localFilesBeforeUpload);
   } finally {

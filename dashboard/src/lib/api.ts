@@ -537,8 +537,8 @@ export async function getResourceThumbUrl(
   const key = path.trim();
   if (!key) return null;
   const directUrl = directResourceUrl(key);
-  if (directUrl) return resourceKind(key) === "image" ? directUrl : null;
-  const cacheKey = `${variant}:${key}`;
+  if (directUrl && resourceKind(key) !== "image") return null;
+  const cacheKey = `${directUrl ? "direct" : variant}:${key}`;
   if (!opts?.force) {
     const cached = thumbCache.get(cacheKey);
     if (cached && Date.now() < cached.expiresAt) return cached.url;
@@ -548,7 +548,10 @@ export async function getResourceThumbUrl(
 
   const task = (async (): Promise<string | null> => {
     try {
-      const response = await fetch("/api/resources/thumb", {
+      const response = directUrl ? await fetch(directUrl, {
+        credentials: "same-origin",
+        headers: buildAuthHeaders(),
+      }) : await fetch("/api/resources/thumb", {
         method: "POST",
         credentials: "same-origin",
         headers: buildAuthHeaders({

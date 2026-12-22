@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Sửa preview WebP
+
+- Tải ảnh preview của agent bằng phiên xác thực Dashboard và MIME ảnh từ Muse4AI để hiển thị WebP trong gallery.
+
 ## [Unreleased] - Preview tài nguyên của agent
 
 - Khôi phục thumbnail, gallery xem ảnh, video và tài liệu trả về trong kênh chat trực tiếp Muse4AI, kèm tải xuống.

@@ -210,7 +210,9 @@ export function mountMuse4aiDirect(app: Express, jsonParser: RequestHandler): vo
       const remote = await downloadMuse4aiAsset(asset, connection, preview ? req.get("Range") : undefined);
       if (!remote.body) throw new Error("missing_asset_body");
       const metadata = JSON.parse(file.value) as OutputFile;
-      const mime = metadata.mime?.toLowerCase();
+      const upstreamMime = remote.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() ?? "";
+      const storedMime = metadata.mime?.split(";")[0]?.trim().toLowerCase() ?? "";
+      const mime = inlineMediaTypes.has(upstreamMime) ? upstreamMime : storedMime;
       const inline = preview && inlineMediaTypes.has(mime);
       if (!inline) res.attachment(metadata.name);
       res.setHeader("Content-Type", inline ? mime : "application/octet-stream");
