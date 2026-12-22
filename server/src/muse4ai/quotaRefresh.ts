@@ -78,21 +78,21 @@ export function resolveDesktopQuotaConfig(): DesktopQuotaConfigResult {
     return {
       ok: false,
       code: "muse4ai_quota_desktop_invalid_url",
-      reason: "MUSE4AI_DESKTOP_URL is not a valid URL; expected an https:// origin",
+      reason: "MUSE4AI_DESKTOP_URL is not a valid URL; expected an http:// or https:// origin",
     };
   }
-  if (url.protocol !== "https:") {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
     return {
       ok: false,
       code: "muse4ai_quota_desktop_invalid_url",
-      reason: `MUSE4AI_DESKTOP_URL must use https:// (got ${url.protocol}//)`,
+      reason: `MUSE4AI_DESKTOP_URL must use http:// or https:// (got ${url.protocol}//)`,
     };
   }
   if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
     return {
       ok: false,
       code: "muse4ai_quota_desktop_invalid_url",
-      reason: "MUSE4AI_DESKTOP_URL must be an https:// origin without path, query, hash, or credentials",
+      reason: "MUSE4AI_DESKTOP_URL must be an http:// or https:// origin without path, query, hash, or credentials",
     };
   }
   return { ok: true, origin: url, key };
