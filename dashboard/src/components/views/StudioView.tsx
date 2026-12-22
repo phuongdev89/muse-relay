@@ -17,6 +17,7 @@ import {
   isDeskOrchestrated,
   studioToolDescription,
 } from "../../lib/studioTools";
+import { buildProjectTimelineEmbed } from "../../lib/timelineEmbed";
 import { useDashboardClock } from "../../lib/useDashboardClock";
 import type {
   CinemaFlowProjectState,
@@ -30,6 +31,7 @@ import {
   EditIcon,
   ImageIcon,
   LayersIcon,
+  LinkIcon,
   PanelRightIcon,
   PlayIcon,
   PlusIcon,
@@ -172,6 +174,44 @@ export function StudioView(props: {
   const [deleteTarget, setDeleteTarget] = useState<ToolProject | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  const [sharingProjectId, setSharingProjectId] = useState<string | null>(null);
+  const [timelineShareModal, setTimelineShareModal] = useState<{
+    projectName: string;
+    url: string;
+    readyClips: number;
+    totalClips: number;
+  } | null>(null);
+
+  const handleShareTimeline = async (proj: ToolProject) => {
+    setSharingProjectId(proj.id);
+    try {
+      const detail = await getToolProject(proj.id);
+      if (detail.error || !detail.project) {
+        throw new Error(detail.error || "Không tải được thông tin project.");
+      }
+      const share = await buildProjectTimelineEmbed(proj.id, detail.project.state);
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(share.url);
+          copied = true;
+        }
+      } catch {
+        copied = false;
+      }
+      setTimelineShareModal({
+        projectName: proj.name,
+        url: share.url,
+        readyClips: share.readyClips,
+        totalClips: share.totalClips,
+      });
+      if (copied) toast("Đã copy link share Timeline");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Không tạo được link share Timeline.");
+    } finally {
+      setSharingProjectId(null);
+    }
+  };
 
   const muses = useMemo<Muse[]>(() => {
     if (!m4aAccounts) return legacyMuses;
@@ -972,6 +1012,17 @@ export function StudioView(props: {
                         )}
                         <button
                           type="button"
+                          className={`btn-ghost btn-sm${sharingProjectId === proj.id ? " is-loading" : ""}`}
+                          title="Lấy link share Timeline"
+                          aria-label="Lấy link share Timeline"
+                          disabled={sharingProjectId === proj.id}
+                          onClick={() => void handleShareTimeline(proj)}
+                        >
+                          <LinkIcon size={12} />
+                          <span>{sharingProjectId === proj.id ? "Đang tạo..." : "Share Timeline"}</span>
+                        </button>
+                        <button
+                          type="button"
                           className="btn-ghost btn-sm"
                           title={t("studio.editProject")}
                           aria-label={t("studio.editProject")}
@@ -1033,6 +1084,59 @@ export function StudioView(props: {
               onClick={() => setDeleteTarget(null)}
             >
               {t("common.cancel")}
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {timelineShareModal && (
+        <Modal
+          open
+          onClose={() => setTimelineShareModal(null)}
+          labelledBy="studio-share-timeline-title"
+        >
+          <h2 id="studio-share-timeline-title">
+            Link share Timeline · {timelineShareModal.projectName}
+          </h2>
+          <p className="lead">
+            Đã đóng gói {timelineShareModal.readyClips}/{timelineShareModal.totalClips} video trên Timeline (kèm ô chú thích tự lưu).
+          </p>
+          <input
+            type="text"
+            readOnly
+            value={timelineShareModal.url}
+            onFocus={(e) => e.currentTarget.select()}
+            aria-label="Link share Timeline"
+            style={{ width: "100%", marginBottom: 12 }}
+          />
+          <div className="actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                void navigator.clipboard?.writeText(timelineShareModal.url).then(
+                  () => toast("Đã copy link share Timeline"),
+                  () => toast("Không copy được tự động, hãy copy từ ô trên."),
+                );
+              }}
+            >
+              <LinkIcon size={13} />
+              <span>Copy link</span>
+            </button>
+            <a
+              href={timelineShareModal.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn-ghost"
+            >
+              Mở Timeline
+            </a>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => setTimelineShareModal(null)}
+            >
+              Đóng
             </button>
           </div>
         </Modal>
