@@ -4653,3 +4653,60 @@ export async function materializeKocRefs(
     error: null,
   };
 }
+
+export async function createTimelineEmbedToken(projectId: string): Promise<{ token?: string; expiresAt?: number; error?: string }> {
+  try {
+    const response = await fetch(`/api/tools/projects/${encodeURIComponent(projectId)}/timeline-embed-token`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: buildAuthHeaders(),
+    });
+    const payload = await readJsonPayload(response);
+    if (!response.ok) {
+      return { error: typeof payload?.error === "string" ? payload.error : `http_${response.status}` };
+    }
+    return {
+      token: typeof payload?.token === "string" ? payload.token : undefined,
+      expiresAt: typeof payload?.expiresAt === "number" ? payload.expiresAt : undefined,
+    };
+  } catch {
+    return { error: "network_error" };
+  }
+}
+
+export async function getTimelineEmbedNote(token: string): Promise<{ note?: string; updatedAt?: string | null; error?: string }> {
+  try {
+    const response = await fetch(`/api/timeline-embed/note?token=${encodeURIComponent(token)}`);
+    const payload = await readJsonPayload(response);
+    if (!response.ok) {
+      return { error: typeof payload?.error === "string" ? payload.error : `http_${response.status}` };
+    }
+    return {
+      note: typeof payload?.note === "string" ? payload.note : "",
+      updatedAt: typeof payload?.updatedAt === "string" ? payload.updatedAt : null,
+    };
+  } catch {
+    return { error: "network_error" };
+  }
+}
+
+export async function saveTimelineEmbedNote(token: string, note: string): Promise<{ ok?: boolean; note?: string; updatedAt?: string; error?: string }> {
+  try {
+    const response = await fetch("/api/timeline-embed/note", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token, note }),
+    });
+    const payload = await readJsonPayload(response);
+    if (!response.ok) {
+      return { error: typeof payload?.error === "string" ? payload.error : `http_${response.status}` };
+    }
+    return {
+      ok: true,
+      note: typeof payload?.note === "string" ? payload.note : note,
+      updatedAt: typeof payload?.updatedAt === "string" ? payload.updatedAt : undefined,
+    };
+  } catch {
+    return { error: "network_error" };
+  }
+}

@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Ô chú thích tự lưu trên Timeline Embed
+
+- Thêm bảng `relay_timeline_embed_notes`, API cấp token ký HMAC (`/api/tools/projects/:id/timeline-embed-token`) và API đọc/lưu chú thích (`/api/timeline-embed/note`).
+- Thêm ô nhập chú thích (`TimelineEmbedNote`) trong trang `/embed/timeline`, tự động tải từ DB và tự lưu sau khi ngừng gõ hoặc blur.
+
 ## [Unreleased] - Tự nhả danh sách khóa project sau 5 phút và cho phép HTTP cho Desktop sync
 
 - Tự động giải phóng bản ghi khóa tài khoản theo project (`relay_project_agent_exclusions`, gồm `failed_content_hashes_json` và `consecutive_blocked`) sau 5 phút kể từ lần ghi nhận lỗi gần nhất (`PROJECT_AGENT_EXCLUSION_TTL_MS`).

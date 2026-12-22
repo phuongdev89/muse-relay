@@ -17,9 +17,15 @@ function readVideoUrl(value: string) {
   return { path: url.pathname + url.search, expiresAt };
 }
 
+export type TimelineEmbedPayload = {
+  clips: TimelineConnectedVideo[];
+  noteToken: string | null;
+};
+
 export function createTimelineEmbed(
   videos: TimelineConnectedVideo[],
   urls: Record<string, string>,
+  noteToken?: string | null,
 ) {
   let expiresAt = Infinity;
   const clips = videos.map((video) => {
@@ -32,12 +38,12 @@ export function createTimelineEmbed(
     return [video.orderNumber, video.shortLabel, video.fallbackDurationSec, path];
   });
   const url = new URL(TIMELINE_EMBED_PATH, window.location.origin);
-  url.hash = encodeURIComponent(JSON.stringify(clips));
+  const payload = noteToken ? { v: 2, t: noteToken, c: clips } : clips;
+  url.hash = encodeURIComponent(JSON.stringify(payload));
   return { url: url.href, expiresAt };
 }
 
-export function readTimelineEmbed(hash: string): TimelineConnectedVideo[] {
-  const clips: unknown = JSON.parse(decodeURIComponent(hash.slice(1)));
+function parseClips(clips: unknown): TimelineConnectedVideo[] {
   if (!Array.isArray(clips) || clips.length === 0) throw new Error("Timeline trống.");
 
   let lastOrder = 0;
@@ -64,4 +70,23 @@ export function readTimelineEmbed(hash: string): TimelineConnectedVideo[] {
       error: null,
     };
   });
+}
+
+export function readTimelineEmbedPayload(hash: string): TimelineEmbedPayload {
+  const parsed: unknown = JSON.parse(decodeURIComponent(hash.slice(1)));
+  if (Array.isArray(parsed)) {
+    return { clips: parseClips(parsed), noteToken: null };
+  }
+  if (parsed && typeof parsed === "object") {
+    const record = parsed as { v?: unknown; t?: unknown; c?: unknown };
+    if (record.v === 2) {
+      const noteToken = typeof record.t === "string" && record.t.trim() ? record.t.trim() : null;
+      return { clips: parseClips(record.c), noteToken };
+    }
+  }
+  throw new Error("Timeline không hợp lệ.");
+}
+
+export function readTimelineEmbed(hash: string): TimelineConnectedVideo[] {
+  return readTimelineEmbedPayload(hash).clips;
 }

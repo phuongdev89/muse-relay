@@ -614,6 +614,12 @@ export function initSchema(db: Database.Database): void {
       updated_at TEXT NOT NULL,
       PRIMARY KEY (project_id, recipient)
     );
+
+    CREATE TABLE IF NOT EXISTS relay_timeline_embed_notes (
+      project_id TEXT PRIMARY KEY REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
+      note TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
   `);
   ensureColumn(
     db,
