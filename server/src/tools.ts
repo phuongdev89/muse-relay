@@ -148,7 +148,7 @@ const UUID_RE =
 export const FIXED_TOOL_IDS = new Set(["cinemaflow", "ingredients"]);
 const SUPPORTED_ASPECT_RATIOS = new Set(["9:16", "16:9", "1:1", "4:5", "3:4"]);
 const SCENE_ROLES = new Set(["hook", "setup", "body", "reward"]);
-const ASSET_KINDS = new Set(["product", "prop", "setting", "other"]);
+const ASSET_KINDS = new Set(["product", "prop", "background", "character", "setting", "other"]);
 
 const rawStoryboardTimeoutMs = Number(process.env.OPENAI_STORYBOARD_TIMEOUT_MS);
 const OPENAI_STORYBOARD_TIMEOUT_MS =
@@ -314,7 +314,7 @@ export interface ToolGenerationJobDbRow {
 
 const activeJobControllers = new Map<string, AbortController>();
 
-export type CinemaFlowAssetKind = "product" | "prop" | "setting" | "other";
+export type CinemaFlowAssetKind = "product" | "prop" | "background" | "character" | "setting" | "other";
 
 export interface CinemaFlowAssetPlan {
   id: string;
@@ -10152,6 +10152,556 @@ export function clearDeskCharacterReferences(projectId: string, ownerId: string,
   }).immediate();
   relayEvents.emitToolProjectUpdated(projectId, updated);
   return updated;
+}
+
+export interface DeskAssetNodeDto {
+  id: string;
+  node_key: string;
+  kind: CinemaFlowAssetKind;
+  name: string;
+  prompt: string;
+  asset_id: string | null;
+  file_path: string | null;
+  scene_ids: string[];
+}
+
+function normalizeDeskAssetNodeKind(raw: unknown): CinemaFlowAssetKind {
+  if (raw === undefined || raw === null) return "other";
+  if (typeof raw !== "string") throw new StudioError(400, "invalid_asset_kind");
+  const normalized = raw.trim().toLowerCase();
+  if (!ASSET_KINDS.has(normalized)) throw new StudioError(400, "invalid_asset_kind");
+  return normalized as CinemaFlowAssetKind;
+}
+
+function buildDeskAssetNodeDtos(state: Record<string, unknown>): DeskAssetNodeDto[] {
+  const assets = Array.isArray(state.assets) ? state.assets : [];
+  const scenes = Array.isArray(state.scenes) ? state.scenes : [];
+  const imageEdges = Array.isArray(state.imageEdges) ? state.imageEdges : [];
+
+  return assets.flatMap((rawAsset, idx): DeskAssetNodeDto[] => {
+    if (!isRecord(rawAsset)) return [];
+    const nodeKey = nonEmptyString(rawAsset.id) ?? `asset_${idx}`;
+    const uid = nonEmptyString(rawAsset.uid) ?? nodeKey;
+    const kind = normalizeDeskAssetNodeKind(rawAsset.kind ?? "other");
+    const name = (nonEmptyString(rawAsset.nameVi) ?? nonEmptyString(rawAsset.name) ?? `Tài sản ${idx + 1}`).slice(0, 120);
+    const prompt = typeof rawAsset.prompt === "string" ? rawAsset.prompt : "";
+    const selected = isRecord(rawAsset.selected) ? rawAsset.selected : null;
+    const assetId = selected && typeof selected.id === "string" && UUID_RE.test(selected.id)
+      ? selected.id.toLowerCase()
+      : null;
+    const filePath = selected ? nonEmptyString(selected.file_path) ?? null : null;
+
+    const sceneIds: string[] = [];
+    const seenScenes = new Set<string>();
+    const addSceneId = (sid: string | null | undefined) => {
+      if (!sid || seenScenes.has(sid)) return;
+      seenScenes.add(sid);
+      sceneIds.push(sid);
+    };
+
+    for (const edge of imageEdges) {
+      if (!isRecord(edge) || edge.from !== nodeKey || typeof edge.to !== "string") continue;
+      const m = /^start_(\d+)$/.exec(edge.to);
+      if (!m) continue;
+      const scene = scenes[Number(m[1])];
+      if (isRecord(scene) && isRecord(scene.plan)) {
+        addSceneId(nonEmptyString(scene.plan.id));
+      }
+    }
+    if (assetId) {
+      for (const scene of scenes) {
+        if (!isRecord(scene) || !isRecord(scene.plan)) continue;
+        const refs = Array.isArray(scene.plan.referenceAssetIds) ? scene.plan.referenceAssetIds : [];
+        if (refs.some((id) => typeof id === "string" && id.toLowerCase() === assetId)) {
+          addSceneId(nonEmptyString(scene.plan.id));
+        }
+      }
+    }
+
+    return [{
+      id: uid,
+      node_key: nodeKey,
+      kind,
+      name,
+      prompt,
+      asset_id: assetId,
+      file_path: filePath,
+      scene_ids: sceneIds,
+    }];
+  });
+}
+
+function resolveDeskAssetNodeRef(
+  projectId: string,
+  ownerId: string,
+  rawAssetId: unknown,
+  validatedMime?: string,
+): { assetId: string; refObj: Record<string, unknown> } {
+  if (typeof rawAssetId !== "string" || !UUID_RE.test(rawAssetId.trim())) {
+    throw new StudioError(400, "invalid_asset_id");
+  }
+  const normalizedAssetId = rawAssetId.trim().toLowerCase();
+  const assetRow = getDeskAsset(projectId, ownerId, normalizedAssetId);
+  if (!assetRow) {
+    throw new StudioError(404, "asset_not_found", "Referenced asset was not found in this project", {
+      asset_id: normalizedAssetId,
+    });
+  }
+  const effectiveMime = (validatedMime ?? assetRow.mime_type ?? "").toLowerCase();
+  if (!effectiveMime || !CHARACTER_REFERENCE_MIME_TYPES.has(effectiveMime) || assetRow.kind === "export") {
+    throw new StudioError(400, "invalid_asset_image");
+  }
+  return {
+    assetId: normalizedAssetId,
+    refObj: {
+      id: assetRow.asset_id,
+      file_path: `gw://${assetRow.id}/${assetRow.filename}`,
+      muse_recipient: "",
+      muse_name: "Desk",
+      created_at: assetRow.attached_at,
+    },
+  };
+}
+
+function syncStoryboardAssetsFromState(
+  state: Record<string, unknown>,
+  assets: Record<string, unknown>[],
+): Record<string, unknown> {
+  const prevStoryboard = isRecord(state.storyboard) ? state.storyboard : {};
+  const storyboardAssets: CinemaFlowAssetPlan[] = assets.map((asset, idx) => ({
+    id: `asset_${idx}`,
+    nameVi: (nonEmptyString(asset.nameVi) ?? `Tài sản ${idx + 1}`).slice(0, 120),
+    kind: normalizeDeskAssetNodeKind(asset.kind ?? "other"),
+    prompt: typeof asset.prompt === "string" ? asset.prompt : "",
+    ...(asset.usesCharacterRef === true ? { usesCharacterRef: true } : {}),
+  }));
+  return {
+    ...state,
+    assets,
+    storyboard: {
+      ...prevStoryboard,
+      assets: storyboardAssets,
+    },
+  };
+}
+
+function attachAssetNodeToScenes(opts: {
+  state: Record<string, unknown>;
+  toolId: string;
+  nodeKey: string;
+  assetId: string;
+  rawSceneIds: unknown;
+}): { state: Record<string, unknown>; attachedSceneIds: string[] } {
+  const { state, toolId, nodeKey, assetId, rawSceneIds } = opts;
+  if (!Array.isArray(rawSceneIds)) {
+    throw new StudioError(400, "invalid_scene_ids", "scene_ids must be an array of scene IDs");
+  }
+  const scenes = Array.isArray(state.scenes) ? [...state.scenes] : [];
+  const maxRefs = toolId === "ingredients" ? 5 : 2;
+  const attachedSceneIds: string[] = [];
+  const sceneIndices: number[] = [];
+
+  for (const rawId of rawSceneIds) {
+    if (typeof rawId !== "string" || !rawId.trim()) {
+      throw new StudioError(400, "invalid_scene_id", "Each scene_ids entry must be a non-empty string");
+    }
+    const sceneId = rawId.trim();
+    const sceneIdx = findStudioScene(state, sceneId);
+    if (sceneIdx < 0) {
+      throw new StudioError(404, "scene_not_found", `Scene '${sceneId}' was not found in this project`, {
+        scene_id: sceneId,
+      });
+    }
+    const canonicalId = isRecord(scenes[sceneIdx]) && isRecord(scenes[sceneIdx].plan)
+      ? (nonEmptyString(scenes[sceneIdx].plan.id) ?? sceneId)
+      : sceneId;
+    if (!attachedSceneIds.includes(canonicalId)) {
+      attachedSceneIds.push(canonicalId);
+      sceneIndices.push(sceneIdx);
+    }
+  }
+
+  for (const sceneIdx of sceneIndices) {
+    const scene = scenes[sceneIdx];
+    if (!isRecord(scene)) continue;
+    const plan = isRecord(scene.plan) ? scene.plan : {};
+    const prevRefs = Array.isArray(plan.referenceAssetIds)
+      ? plan.referenceAssetIds.filter((id): id is string => typeof id === "string")
+      : [];
+    const alreadyHas = prevRefs.some((id) => id.toLowerCase() === assetId.toLowerCase());
+    if (!alreadyHas) {
+      if (prevRefs.length + 1 > maxRefs) {
+        const sid = nonEmptyString(plan.id) ?? `scene_${sceneIdx + 1}`;
+        throw new StudioError(
+          400,
+          "reference_asset_limit_exceeded",
+          `Reference asset count (${prevRefs.length + 1}) exceeds max_reference_assets (${maxRefs})`,
+          { max_reference_assets: maxRefs, received_count: prevRefs.length + 1, scene_id: sid },
+        );
+      }
+      scenes[sceneIdx] = {
+        ...scene,
+        plan: {
+          ...plan,
+          referenceAssetIds: [...prevRefs, assetId],
+        },
+      };
+    }
+  }
+
+  const prevEdges = Array.isArray(state.imageEdges) ? [...state.imageEdges] : [];
+  for (const sceneIdx of sceneIndices) {
+    const toKey = `start_${sceneIdx}`;
+    const hasEdge = prevEdges.some(
+      (edge) => isRecord(edge) && edge.from === nodeKey && edge.to === toKey,
+    );
+    if (!hasEdge) {
+      prevEdges.push({ id: `img-${nodeKey}-${toKey}`, from: nodeKey, to: toKey });
+    }
+  }
+
+  return {
+    state: {
+      ...state,
+      scenes,
+      imageEdges: prevEdges,
+    },
+    attachedSceneIds,
+  };
+}
+
+function findAssetNodeIndex(assets: Record<string, unknown>[], nodeId: string): number {
+  const trimmed = nodeId.trim();
+  const byUid = assets.findIndex((a) => nonEmptyString(a.uid)?.toLowerCase() === trimmed.toLowerCase());
+  if (byUid >= 0) return byUid;
+  const byKey = assets.findIndex((a, idx) => (nonEmptyString(a.id) ?? `asset_${idx}`).toLowerCase() === trimmed.toLowerCase());
+  return byKey;
+}
+
+export function listDeskAssetNodes(projectId: string, ownerId: string) {
+  const project = getStudioProjectRow(projectId, ownerId);
+  const state = parseJsonObject(project.state_json);
+  return {
+    project_id: project.id,
+    state_revision: project.state_revision,
+    asset_nodes: buildDeskAssetNodeDtos(state),
+  };
+}
+
+export function createDeskAssetNode(
+  projectId: string,
+  ownerId: string,
+  raw: unknown,
+  validatedMime?: string,
+) {
+  if (!isRecord(raw)) throw new StudioError(400, "invalid_body");
+  const kind = normalizeDeskAssetNodeKind(raw.kind);
+  if (raw.name !== undefined && raw.name !== null && typeof raw.name !== "string") {
+    throw new StudioError(400, "invalid_asset_name");
+  }
+  if (raw.prompt !== undefined && raw.prompt !== null && typeof raw.prompt !== "string") {
+    throw new StudioError(400, "invalid_prompt");
+  }
+  const prompt = typeof raw.prompt === "string" ? raw.prompt.trim().slice(0, MAX_PROMPT_CHARS) : "";
+  const hasAssetId = raw.asset_id !== undefined && raw.asset_id !== null;
+  if (!hasAssetId && !prompt) {
+    throw new StudioError(400, "invalid_asset_node_request", "Pass asset_id or prompt");
+  }
+  if (raw.scene_ids !== undefined && !hasAssetId) {
+    throw new StudioError(400, "asset_required_for_scenes", "scene_ids requires an attached asset_id");
+  }
+
+  const updated = db.transaction(() => {
+    const project = getStudioProjectRow(projectId, ownerId);
+    if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
+    ensureStudioProductionIdle(projectId, ownerId);
+    const state = parseJsonObject(project.state_json);
+    const prevAssets = Array.isArray(state.assets)
+      ? state.assets.filter((item): item is Record<string, unknown> => isRecord(item))
+      : [];
+    if (prevAssets.length >= MAX_ASSET_COUNT) {
+      throw new StudioError(400, "asset_limit_exceeded", `At most ${MAX_ASSET_COUNT} asset nodes are supported`);
+    }
+
+    const nodeKey = `asset_${prevAssets.length}`;
+    const uid = randomUUID();
+    const name = nonEmptyString(raw.name)?.slice(0, 120) ?? `Tài sản ${prevAssets.length + 1}`;
+    const resolved = hasAssetId ? resolveDeskAssetNodeRef(projectId, ownerId, raw.asset_id, validatedMime) : null;
+    const newAsset: Record<string, unknown> = {
+      uid,
+      id: nodeKey,
+      nameVi: name,
+      kind,
+      prompt,
+      candidates: resolved ? [resolved.refObj] : [],
+      selected: resolved ? resolved.refObj : null,
+    };
+    const nextAssets = [...prevAssets, newAsset];
+    let nextState = syncStoryboardAssetsFromState(state, nextAssets);
+    let attachedSceneIds: string[] = [];
+    if (raw.scene_ids !== undefined && resolved) {
+      const attached = attachAssetNodeToScenes({
+        state: nextState,
+        toolId: project.tool_id,
+        nodeKey,
+        assetId: resolved.assetId,
+        rawSceneIds: raw.scene_ids,
+      });
+      nextState = attached.state;
+      attachedSceneIds = attached.attachedSceneIds;
+    }
+
+    const stateRevision = project.state_revision + 1;
+    const updatedAt = new Date().toISOString();
+    updateProjectStateStmt.run(JSON.stringify(nextState), stateRevision, updatedAt, projectId, ownerId);
+    db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
+      .run(stateRevision, projectId, ownerId);
+
+    const dtos = buildDeskAssetNodeDtos(nextState);
+    const createdDto = dtos.find((d) => d.id === uid) ?? dtos[dtos.length - 1]!;
+    return {
+      project_id: projectId,
+      state_revision: stateRevision,
+      updated_at: updatedAt,
+      asset_node: createdDto,
+      attached_scene_ids: attachedSceneIds,
+    };
+  }).immediate();
+
+  relayEvents.emitToolProjectUpdated(projectId, updated);
+  return {
+    project_id: updated.project_id,
+    state_revision: updated.state_revision,
+    asset_node: updated.asset_node,
+    attached_scene_ids: updated.attached_scene_ids,
+  };
+}
+
+export function updateDeskAssetNode(
+  projectId: string,
+  ownerId: string,
+  nodeId: string,
+  raw: unknown,
+  validatedMime?: string,
+) {
+  if (!isRecord(raw)) throw new StudioError(400, "invalid_body");
+  if (raw.name !== undefined && raw.name !== null && typeof raw.name !== "string") {
+    throw new StudioError(400, "invalid_asset_name");
+  }
+  if (raw.prompt !== undefined && raw.prompt !== null && typeof raw.prompt !== "string") {
+    throw new StudioError(400, "invalid_prompt");
+  }
+
+  const updated = db.transaction(() => {
+    const project = getStudioProjectRow(projectId, ownerId);
+    if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
+    ensureStudioProductionIdle(projectId, ownerId);
+    const state = parseJsonObject(project.state_json);
+    const prevAssets = Array.isArray(state.assets)
+      ? state.assets.filter((item): item is Record<string, unknown> => isRecord(item))
+      : [];
+    const idx = findAssetNodeIndex(prevAssets, nodeId);
+    if (idx < 0) throw new StudioError(404, "asset_node_not_found");
+
+    const current = prevAssets[idx]!;
+    const uid = nonEmptyString(current.uid) ?? randomUUID();
+    const nodeKey = nonEmptyString(current.id) ?? `asset_${idx}`;
+    const kind = raw.kind !== undefined ? normalizeDeskAssetNodeKind(raw.kind) : normalizeDeskAssetNodeKind(current.kind ?? "other");
+    const name = raw.name !== undefined
+      ? (nonEmptyString(raw.name)?.slice(0, 120) ?? `Tài sản ${idx + 1}`)
+      : (nonEmptyString(current.nameVi) ?? `Tài sản ${idx + 1}`);
+    const prompt = raw.prompt !== undefined
+      ? (typeof raw.prompt === "string" ? raw.prompt.trim().slice(0, MAX_PROMPT_CHARS) : "")
+      : (typeof current.prompt === "string" ? current.prompt : "");
+
+    const prevSelected = isRecord(current.selected) ? current.selected : null;
+    const prevAssetId = prevSelected && typeof prevSelected.id === "string" && UUID_RE.test(prevSelected.id)
+      ? prevSelected.id.toLowerCase()
+      : null;
+    const prevCandidates = Array.isArray(current.candidates) ? current.candidates : [];
+
+    let selected: unknown = prevSelected;
+    let candidates: unknown[] = prevCandidates;
+    let effectiveAssetId = prevAssetId;
+
+    if (raw.asset_id !== undefined && raw.asset_id !== null) {
+      const resolved = resolveDeskAssetNodeRef(projectId, ownerId, raw.asset_id, validatedMime);
+      selected = resolved.refObj;
+      candidates = mergeCandidatesByPath(prevCandidates, [resolved.refObj]);
+      effectiveAssetId = resolved.assetId;
+    }
+
+    let nextState = { ...state };
+    if (prevAssetId && effectiveAssetId && prevAssetId !== effectiveAssetId) {
+      const usedByOther = prevAssets.some((other, oIdx) => {
+        if (oIdx === idx || !isRecord(other.selected)) return false;
+        return typeof other.selected.id === "string" && other.selected.id.toLowerCase() === prevAssetId;
+      });
+      if (!usedByOther && Array.isArray(nextState.scenes)) {
+        nextState.scenes = nextState.scenes.map((scene) => {
+          if (!isRecord(scene) || !isRecord(scene.plan) || !Array.isArray(scene.plan.referenceAssetIds)) return scene;
+          const nextRefs: string[] = [];
+          for (const id of scene.plan.referenceAssetIds) {
+            if (typeof id !== "string") continue;
+            const mapped = id.toLowerCase() === prevAssetId ? effectiveAssetId! : id;
+            if (!nextRefs.some((existing) => existing.toLowerCase() === mapped.toLowerCase())) {
+              nextRefs.push(mapped);
+            }
+          }
+          return { ...scene, plan: { ...scene.plan, referenceAssetIds: nextRefs } };
+        });
+      }
+    }
+
+    const nextAssets = prevAssets.map((asset, aIdx) =>
+      aIdx === idx
+        ? { ...asset, uid, id: nodeKey, nameVi: name, kind, prompt, candidates, selected }
+        : asset,
+    );
+    nextState = syncStoryboardAssetsFromState(nextState, nextAssets);
+
+    let attachedSceneIds: string[] = [];
+    if (raw.scene_ids !== undefined) {
+      if (!effectiveAssetId) {
+        throw new StudioError(400, "asset_required_for_scenes", "scene_ids requires an attached asset_id");
+      }
+      const attached = attachAssetNodeToScenes({
+        state: nextState,
+        toolId: project.tool_id,
+        nodeKey,
+        assetId: effectiveAssetId,
+        rawSceneIds: raw.scene_ids,
+      });
+      nextState = attached.state;
+      attachedSceneIds = attached.attachedSceneIds;
+    }
+
+    const stateRevision = project.state_revision + 1;
+    const updatedAt = new Date().toISOString();
+    updateProjectStateStmt.run(JSON.stringify(nextState), stateRevision, updatedAt, projectId, ownerId);
+    db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
+      .run(stateRevision, projectId, ownerId);
+
+    const dtos = buildDeskAssetNodeDtos(nextState);
+    const updatedDto = dtos.find((d) => d.id === uid) ?? dtos[idx]!;
+    return {
+      project_id: projectId,
+      state_revision: stateRevision,
+      updated_at: updatedAt,
+      asset_node: updatedDto,
+      attached_scene_ids: attachedSceneIds,
+    };
+  }).immediate();
+
+  relayEvents.emitToolProjectUpdated(projectId, updated);
+  return {
+    project_id: updated.project_id,
+    state_revision: updated.state_revision,
+    asset_node: updated.asset_node,
+    attached_scene_ids: updated.attached_scene_ids,
+  };
+}
+
+export function deleteDeskAssetNode(projectId: string, ownerId: string, nodeId: string) {
+  const updated = db.transaction(() => {
+    const project = getStudioProjectRow(projectId, ownerId);
+    if (project.orchestrator !== "desk") throw new StudioError(409, "cinema_manager_controls_production");
+    ensureStudioProductionIdle(projectId, ownerId);
+    const state = parseJsonObject(project.state_json);
+    const prevAssets = Array.isArray(state.assets)
+      ? state.assets.filter((item): item is Record<string, unknown> => isRecord(item))
+      : [];
+    const idx = findAssetNodeIndex(prevAssets, nodeId);
+    if (idx < 0) throw new StudioError(404, "asset_node_not_found");
+
+    const removed = prevAssets[idx]!;
+    const removedUid = nonEmptyString(removed.uid) ?? nonEmptyString(removed.id) ?? `asset_${idx}`;
+    const removedAssetId = isRecord(removed.selected) && typeof removed.selected.id === "string" && UUID_RE.test(removed.selected.id)
+      ? removed.selected.id.toLowerCase()
+      : null;
+
+    const remainingAssets: Record<string, unknown>[] = prevAssets
+      .filter((_, aIdx) => aIdx !== idx)
+      .map((asset, newIdx) => ({ ...asset, id: `asset_${newIdx}` }));
+
+    const remapKey = (key: string): string | null => {
+      const m = /^asset_(\d+)$/.exec(key);
+      if (!m) return key;
+      const num = Number(m[1]);
+      if (num === idx) return null;
+      return num > idx ? `asset_${num - 1}` : key;
+    };
+
+    const nextImageEdges: unknown[] = [];
+    if (Array.isArray(state.imageEdges)) {
+      for (const edge of state.imageEdges) {
+        if (!isRecord(edge) || typeof edge.from !== "string" || typeof edge.to !== "string") continue;
+        const from = remapKey(edge.from);
+        const to = remapKey(edge.to);
+        if (!from || !to) continue;
+        nextImageEdges.push(from === edge.from && to === edge.to ? edge : { ...edge, from, to });
+      }
+    }
+
+    const nextNodePositions: Record<string, unknown> = {};
+    if (isRecord(state.nodePositions)) {
+      for (const [key, pos] of Object.entries(state.nodePositions)) {
+        const mapped = remapKey(key);
+        if (!mapped) continue;
+        nextNodePositions[mapped] = pos;
+      }
+    }
+
+    let nextScenes = Array.isArray(state.scenes) ? state.scenes : [];
+    if (removedAssetId) {
+      const usedByOther = remainingAssets.some((other) => {
+        if (!isRecord(other.selected)) return false;
+        return typeof other.selected.id === "string" && other.selected.id.toLowerCase() === removedAssetId;
+      });
+      if (!usedByOther) {
+        nextScenes = nextScenes.map((scene) => {
+          if (!isRecord(scene) || !isRecord(scene.plan) || !Array.isArray(scene.plan.referenceAssetIds)) return scene;
+          const filtered = scene.plan.referenceAssetIds.filter(
+            (id) => typeof id !== "string" || id.toLowerCase() !== removedAssetId,
+          );
+          return filtered.length === scene.plan.referenceAssetIds.length
+            ? scene
+            : { ...scene, plan: { ...scene.plan, referenceAssetIds: filtered } };
+        });
+      }
+    }
+
+    const nextState = syncStoryboardAssetsFromState({
+      ...state,
+      scenes: nextScenes,
+      imageEdges: nextImageEdges,
+      nodePositions: nextNodePositions,
+    }, remainingAssets);
+
+    const stateRevision = project.state_revision + 1;
+    const updatedAt = new Date().toISOString();
+    updateProjectStateStmt.run(JSON.stringify(nextState), stateRevision, updatedAt, projectId, ownerId);
+    db.prepare("UPDATE relay_tool_projects SET desk_storyboard_revision = ? WHERE id = ? AND owner_id = ?")
+      .run(stateRevision, projectId, ownerId);
+
+    return {
+      ok: true as const,
+      project_id: projectId,
+      deleted_node_id: removedUid,
+      state_revision: stateRevision,
+      updated_at: updatedAt,
+      asset_nodes: buildDeskAssetNodeDtos(nextState),
+    };
+  }).immediate();
+
+  relayEvents.emitToolProjectUpdated(projectId, updated);
+  return {
+    ok: updated.ok,
+    project_id: updated.project_id,
+    deleted_node_id: updated.deleted_node_id,
+    state_revision: updated.state_revision,
+    asset_nodes: updated.asset_nodes,
+  };
 }
 
 export function updateDeskProjectConfig(

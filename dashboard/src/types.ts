@@ -431,7 +431,7 @@ export function parseConsoleTab(raw: string | undefined): ConsoleTab {
 
 export type CinemaFlowSceneRole = "hook" | "setup" | "body" | "reward";
 
-export type CinemaFlowAssetKind = "product" | "prop" | "setting" | "other";
+export type CinemaFlowAssetKind = "product" | "prop" | "background" | "character" | "setting" | "other";
 
 export interface CinemaFlowAssetPlan {
   uid?: string;

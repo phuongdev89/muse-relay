@@ -18,7 +18,11 @@ import {
 import {
   attachDeskCharacterReference,
   clearDeskCharacterReferences,
+  createDeskAssetNode,
+  deleteDeskAssetNode,
+  listDeskAssetNodes,
   setDeskCharacterPrompt,
+  updateDeskAssetNode,
   updateDeskProjectConfig,
   createStudioProject,
   enqueueDeskStudioJob,
@@ -59,6 +63,34 @@ function handleStudioRoute(handler: (req: Request, res: Response) => void | Prom
       throw error;
     }
   };
+}
+
+async function validateDeskImageAssetMime(
+  projectId: string,
+  ownerId: string,
+  rawAssetId: unknown,
+  invalidErrorCode: string,
+): Promise<{ assetId: string; validatedMime?: string }> {
+  if (typeof rawAssetId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawAssetId.trim())) {
+    throw new DeskError(400, "invalid_asset_id");
+  }
+  const normalizedAssetId = rawAssetId.trim().toLowerCase();
+  const asset = getDeskAsset(projectId, ownerId, normalizedAssetId);
+  if (!asset) throw new DeskError(404, "asset_not_found");
+  if (asset.kind === "export") throw new DeskError(400, invalidErrorCode);
+  const rawMime = (asset.mime_type ?? "").toLowerCase();
+  if (["image/png", "image/jpeg", "image/jpg", "image/webp"].includes(rawMime)) {
+    return { assetId: normalizedAssetId };
+  }
+  const gwPath = `gw://${asset.id}/${asset.filename}`;
+  const maxBytes = 20 * 1024 * 1024;
+  try {
+    const file = readGatewayFileBuffer(gwPath, maxBytes);
+    const raster = await validateRasterImage(file.buffer, maxBytes, 40_000_000);
+    return { assetId: normalizedAssetId, validatedMime: raster.mimeType };
+  } catch {
+    throw new DeskError(400, invalidErrorCode);
+  }
 }
 
 export function mountDeskStudio(router: Router): void {
@@ -248,6 +280,68 @@ export function mountDeskStudio(router: Router): void {
     res.json(result);
   }));
 
+  router.get("/projects/:id/asset-nodes", handleStudioRoute((req, res) => {
+    const projectId = String(req.params.id);
+    const { ownerId } = deskPrincipal(req);
+    const result = listDeskAssetNodes(projectId, ownerId);
+    deskAudit(req, "asset_node.list", projectId);
+    res.json(result);
+  }));
+
+  router.post("/projects/:id/asset-nodes", handleStudioRoute(async (req, res) => {
+    const body: unknown = req.body;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new DeskError(400, "invalid_body");
+    }
+    const input = body as Record<string, unknown>;
+    const projectId = String(req.params.id);
+    const { ownerId } = deskPrincipal(req);
+    let validatedMime: string | undefined;
+    if (input.asset_id !== undefined && input.asset_id !== null) {
+      const checked = await validateDeskImageAssetMime(projectId, ownerId, input.asset_id, "invalid_asset_image");
+      validatedMime = checked.validatedMime;
+    }
+    guardDeskProductionWrite(req);
+    deskCreate(req, res, "asset_node.create", req.body, () => {
+      const created = createDeskAssetNode(projectId, ownerId, req.body, validatedMime);
+      return {
+        status: 201,
+        body: created,
+        resourceId: created.asset_node.id,
+      };
+    });
+  }));
+
+  router.patch("/projects/:id/asset-nodes/:nodeId", handleStudioRoute(async (req, res) => {
+    const body: unknown = req.body;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new DeskError(400, "invalid_body");
+    }
+    const input = body as Record<string, unknown>;
+    const projectId = String(req.params.id);
+    const nodeId = String(req.params.nodeId);
+    const { ownerId } = deskPrincipal(req);
+    let validatedMime: string | undefined;
+    if (input.asset_id !== undefined && input.asset_id !== null) {
+      const checked = await validateDeskImageAssetMime(projectId, ownerId, input.asset_id, "invalid_asset_image");
+      validatedMime = checked.validatedMime;
+    }
+    guardDeskProductionWrite(req);
+    const result = updateDeskAssetNode(projectId, ownerId, nodeId, req.body, validatedMime);
+    deskAudit(req, "asset_node.update", result.asset_node.id);
+    res.json(result);
+  }));
+
+  router.delete("/projects/:id/asset-nodes/:nodeId", handleStudioRoute((req, res) => {
+    const projectId = String(req.params.id);
+    const nodeId = String(req.params.nodeId);
+    const { ownerId } = deskPrincipal(req);
+    guardDeskProductionWrite(req);
+    const result = deleteDeskAssetNode(projectId, ownerId, nodeId);
+    deskAudit(req, "asset_node.delete", result.deleted_node_id);
+    res.json(result);
+  }));
+
   router.patch("/projects/:id/config", handleStudioRoute((req, res) => {
     const body: unknown = req.body;
     if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -325,7 +419,7 @@ export function mountDeskStudio(router: Router): void {
     if (project.orchestrator !== "desk") throw new DeskError(409, "cinema_manager_controls_production");
     const { target_key, file_path, message_id, asset_id, name, kind, prompt } = req.body ?? {};
     const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const VALID_ASSET_KINDS = new Set(["product", "prop", "setting", "other"]);
+    const VALID_ASSET_KINDS = new Set(["product", "prop", "background", "character", "setting", "other"]);
 
     if (message_id !== undefined) {
       if (typeof message_id !== "string" || !message_id.trim()) {

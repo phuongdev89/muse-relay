@@ -55,7 +55,9 @@ export function validateReferenceLimit(
 }
 
 function sanitizeAssetKind(raw: unknown): CinemaFlowAssetKind {
-  return raw === "product" || raw === "prop" || raw === "setting" ? raw : "other";
+  return raw === "product" || raw === "prop" || raw === "background" || raw === "character" || raw === "setting"
+    ? raw
+    : "other";
 }
 
 export function sanitizeAssetList(
