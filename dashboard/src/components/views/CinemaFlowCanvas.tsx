@@ -43,6 +43,7 @@ import {
   sanitizeAssetList,
   resolveNextSequentialStep,
   shouldResumeSequentialOnSelect,
+  shouldRunScheduledSequentialResume,
   shouldSkipSequentialFrame,
   validateReferenceLimit,
 } from "../studio/canvasAssets";
@@ -1738,6 +1739,7 @@ export function CinemaFlowCanvas(props: {
   const pipelineRunIdRef = useRef<number>(0);
   const isSequentialRunningRef = useRef<boolean>(false);
   const activeSeqFrameKeyRef = useRef<string | null>(null);
+  const pendingSeqTimerRef = useRef<number | null>(null);
   const batchRunIdRef = useRef<number>(0);
   const isMountedRef = useRef<boolean>(true);
   const activeProjectIdRef = useRef<string>(project.id);
@@ -1791,6 +1793,10 @@ export function CinemaFlowCanvas(props: {
     pipelineRunIdRef.current += 1;
     isSequentialRunningRef.current = false;
     activeSeqFrameKeyRef.current = null;
+    if (pendingSeqTimerRef.current !== null) {
+      window.clearTimeout(pendingSeqTimerRef.current);
+      pendingSeqTimerRef.current = null;
+    }
     batchRunIdRef.current += 1;
     cancelAutoRef.current = true;
     cancelBatchVideoRef.current = true;
@@ -1880,6 +1886,10 @@ export function CinemaFlowCanvas(props: {
     pipelineRunIdRef.current += 1;
     isSequentialRunningRef.current = false;
     activeSeqFrameKeyRef.current = null;
+    if (pendingSeqTimerRef.current !== null) {
+      window.clearTimeout(pendingSeqTimerRef.current);
+      pendingSeqTimerRef.current = null;
+    }
     cancelAllFrameGenerations();
 
     const toCancel = new Set<string>(Object.values(frameJobIdRef.current));
@@ -4675,16 +4685,33 @@ export function CinemaFlowCanvas(props: {
         wasGeneratingTarget: wasGenerating || cancelled,
       })
     ) {
-      if (isIngStart) {
-        const nextIdx = sceneIdx + 1;
-        window.setTimeout(() => void runSequentialPipeline(nextIdx, "start"), 120);
-      } else if (frameType === "start") {
-        window.setTimeout(() => void runSequentialPipeline(sceneIdx, "end"), 120);
-      } else {
-        const nextIdx = sceneIdx + 1;
-        const nextType = canReuseNext ? "end" : "start";
-        window.setTimeout(() => void runSequentialPipeline(nextIdx, nextType), 120);
+      if (pendingSeqTimerRef.current !== null) {
+        window.clearTimeout(pendingSeqTimerRef.current);
+        pendingSeqTimerRef.current = null;
       }
+      const scheduledRunId = pipelineRunIdRef.current;
+      const nextIdx = isIngStart || frameType === "end" ? sceneIdx + 1 : sceneIdx;
+      const nextType: "start" | "end" = isIngStart
+        ? "start"
+        : frameType === "start"
+          ? "end"
+          : canReuseNext
+            ? "end"
+            : "start";
+      pendingSeqTimerRef.current = window.setTimeout(() => {
+        pendingSeqTimerRef.current = null;
+        if (
+          !shouldRunScheduledSequentialResume({
+            autoSequential: autoSequentialRef.current,
+            scheduledRunId,
+            currentRunId: pipelineRunIdRef.current,
+            isSequentialRunning: isSequentialRunningRef.current,
+          })
+        ) {
+          return;
+        }
+        void runSequentialPipeline(nextIdx, nextType);
+      }, 120);
     }
   };
 

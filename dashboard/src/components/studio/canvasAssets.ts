@@ -1052,3 +1052,20 @@ export function shouldResumeSequentialOnSelect(params: {
   if (frameType === "start") return true;
   return sceneIdx + 1 < totalScenes;
 }
+
+/**
+ * Guards a delayed (120ms) sequential resume callback so a stale timer cannot
+ * restart the pipeline after Stop, Auto-Sequential toggle-off, or a newer run.
+ */
+export function shouldRunScheduledSequentialResume(params: {
+  autoSequential: boolean;
+  scheduledRunId: number;
+  currentRunId: number;
+  isSequentialRunning: boolean;
+}): boolean {
+  return (
+    params.autoSequential &&
+    params.scheduledRunId === params.currentRunId &&
+    !params.isSequentialRunning
+  );
+}

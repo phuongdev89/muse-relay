@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   resolveNextSequentialStep,
   shouldResumeSequentialOnSelect,
+  shouldRunScheduledSequentialResume,
   shouldSkipSequentialFrame,
 } from "../../dashboard/src/components/studio/canvasAssets.ts";
 
@@ -203,4 +204,72 @@ test("Start-End Frames preserves pause on multi-candidate (x4) and advances on s
     }),
     true,
   );
+});
+
+test("Early approve -> Stop or Auto-Sequential off -> delayed callback expires -> does not start next node or interrupt new run", async () => {
+  const scheduledQueue: Array<() => void> = [];
+  const startedNodes: number[] = [];
+  let autoSequential = true;
+  let runId = 1;
+  let isSequentialRunning = false;
+
+  // 1. Early approve on node 0 schedules a 120ms callback
+  const scheduledRunId1 = runId;
+  scheduledQueue.push(() => {
+    if (
+      shouldRunScheduledSequentialResume({
+        autoSequential,
+        scheduledRunId: scheduledRunId1,
+        currentRunId: runId,
+        isSequentialRunning,
+      })
+    ) {
+      startedNodes.push(1);
+    }
+  });
+
+  // User clicks Stop before 120ms expires (increments runId)
+  runId += 1;
+  isSequentialRunning = false;
+  scheduledQueue.shift()!();
+  assert.deepEqual(startedNodes, []);
+
+  // 2. Early approve -> user toggles Auto Sequential off before 120ms expires
+  const scheduledRunId2 = runId;
+  scheduledQueue.push(() => {
+    if (
+      shouldRunScheduledSequentialResume({
+        autoSequential,
+        scheduledRunId: scheduledRunId2,
+        currentRunId: runId,
+        isSequentialRunning,
+      })
+    ) {
+      startedNodes.push(1);
+    }
+  });
+  autoSequential = false;
+  scheduledQueue.shift()!();
+  assert.deepEqual(startedNodes, []);
+
+  // 3. Early approve -> user starts a new run before 120ms expires -> stale callback must not interrupt or start duplicate
+  autoSequential = true;
+  const scheduledRunId3 = runId;
+  scheduledQueue.push(() => {
+    if (
+      shouldRunScheduledSequentialResume({
+        autoSequential,
+        scheduledRunId: scheduledRunId3,
+        currentRunId: runId,
+        isSequentialRunning,
+      })
+    ) {
+      startedNodes.push(1);
+    }
+  });
+  // New run starts
+  runId += 1;
+  isSequentialRunning = true;
+  scheduledQueue.shift()!();
+  assert.deepEqual(startedNodes, []);
 });
