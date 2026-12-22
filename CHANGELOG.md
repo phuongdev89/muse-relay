@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Kế hoạch Desk qua Muse4AI
+
+- Thêm kế hoạch khôi phục API Desk và chuyển thực thi job Desk sang Muse4AI.
+
 ## [Unreleased] - Chi tiết thẻ agent Muse4AI
 
 - Thẻ agent có ô theo dõi slot HTTP/UI, thanh token bổ sung, nhãn proxy và đồng hồ từ lần hoạt động cuối. Avatar dùng ảnh gốc Muse4AI khi có chỉ số từ Desktop.
