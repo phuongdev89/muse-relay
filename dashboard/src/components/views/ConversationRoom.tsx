@@ -477,14 +477,25 @@ export function ConversationRoom(props: {
       seen.add(key);
       names.push(trimmed);
     };
-    for (const p of conversation.participants) {
-      const liveName =
-        p.kind === "muse" ? museByRef.get(p.ref)?.name : oaiByRef.get(p.ref)?.name;
-      add(liveName);
+    for (const p of museMentionParticipants) {
       add(p.name);
     }
+    for (const p of conversation.participants) {
+      const liveName =
+        p.kind === "muse"
+          ? (m4aByRef.get(p.ref)?.alias ?? museByRef.get(p.ref)?.name)
+          : oaiByRef.get(p.ref)?.name;
+      if (liveName) {
+        add(liveName);
+        if (nativeRoom) add(museDisplayName(liveName));
+      }
+      add(p.name);
+      if (p.kind === "muse" && nativeRoom) {
+        add(museDisplayName(p.name));
+      }
+    }
     return names.length > 0 ? names : undefined;
-  }, [conversation.participants, museByRef, oaiByRef]);
+  }, [conversation.participants, m4aByRef, museByRef, museMentionParticipants, nativeRoom, oaiByRef]);
   const renderBubbleText = (text: string) => {
     const parts = text.split(/(\[\[ref:[^\]]+\]\])/g);
     const nodes: import("react").ReactNode[] = [];

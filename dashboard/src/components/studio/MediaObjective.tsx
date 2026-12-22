@@ -4,7 +4,9 @@ import { useLang } from "../../lib/i18n";
 import { EyeIcon, RefreshIcon, XIcon } from "../common/Icons";
 import { Modal } from "../common/ui";
 import {
+  computeTrimmedPromptSha1,
   getCachedObjective,
+  invalidateCachedObjective,
   setCachedObjective,
   subscribeObjective,
 } from "./mediaObjectiveStore";
@@ -25,11 +27,12 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   unavailableReason?: string | null;
 }) {
   const { t, lang } = useLang();
+  const promptSha1 = useMemo(() => computeTrimmedPromptSha1(prompt), [prompt]);
   const [description, setDescription] = useState<string | null>(
-    () => getCachedObjective(projectId, mediaKey) ?? null,
+    () => getCachedObjective(projectId, mediaKey, promptSha1) ?? null,
   );
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(() => getCachedObjective(projectId, mediaKey) === undefined);
+  const [loading, setLoading] = useState(() => getCachedObjective(projectId, mediaKey, promptSha1) === undefined);
   const [asking, setAsking] = useState(false);
   const [viewOpen, setViewOpen] = useState(false);
   const [confirmRegenOpen, setConfirmRegenOpen] = useState(false);
@@ -37,12 +40,16 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   const confirmTitleId = useId();
   const request = useRef<AbortController | null>(null);
   const autoRequestedKey = useRef<string | null>(null);
+  const latestPromptSha1Ref = useRef<string>(promptSha1);
+  latestPromptSha1Ref.current = promptSha1;
+  const prevPromptSha1Ref = useRef<string>(promptSha1);
 
   const runDescribe = useCallback(async (force: boolean, signal?: AbortSignal) => {
     const trimmedPrompt = prompt.trim();
     if (!trimmedPrompt || unavailableReason) return;
     const targetProjectId = projectId;
     const targetMediaKey = mediaKey;
+    const requestSha1 = computeTrimmedPromptSha1(trimmedPrompt);
     let controller: AbortController | null = null;
     let activeSignal = signal;
     if (!activeSignal) {
@@ -56,16 +63,15 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
     const result = await describeToolMediaObjective(targetProjectId, {
       media_key: targetMediaKey,
       prompt: trimmedPrompt,
+      prompt_sha1: requestSha1,
       kind,
       language: lang,
       has_character_reference: hasCharacterReference,
       ...(force ? { force: true } : {}),
     }, activeSignal);
+    if (activeSignal.aborted || latestPromptSha1Ref.current !== requestSha1) return;
     if (result.description) {
-      setCachedObjective(targetProjectId, targetMediaKey, result.description);
-    }
-    if (activeSignal.aborted) return;
-    if (result.description) {
+      setCachedObjective(targetProjectId, targetMediaKey, result.description, requestSha1);
       setDescription(result.description);
     }
     setError(result.error);
@@ -81,29 +87,34 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   }, [mediaKey, projectId]);
 
   useEffect(() => {
+    if (prevPromptSha1Ref.current !== promptSha1) {
+      prevPromptSha1Ref.current = promptSha1;
+      invalidateCachedObjective(projectId, mediaKey);
+    }
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
-    const compositeKey = `${projectId}:${mediaKey}`;
-    const cached = getCachedObjective(projectId, mediaKey);
+    const compositeKey = `${projectId}:${mediaKey}:${promptSha1}`;
+    const expectedSha1 = promptSha1;
+    const cached = getCachedObjective(projectId, mediaKey, expectedSha1);
     setDescription(cached ?? null);
     setError(null);
     setLoading(cached === undefined);
     setAsking(false);
 
-    void getToolMediaObjective(projectId, mediaKey, controller.signal).then(async (result) => {
-      if (controller.signal.aborted) return;
+    void getToolMediaObjective(projectId, mediaKey, controller.signal, expectedSha1).then(async (result) => {
+      if (controller.signal.aborted || latestPromptSha1Ref.current !== expectedSha1) return;
       if (result.description) {
-        setCachedObjective(projectId, mediaKey, result.description);
+        setCachedObjective(projectId, mediaKey, result.description, expectedSha1);
       }
-      setDescription(result.description ?? getCachedObjective(projectId, mediaKey) ?? null);
+      setDescription(result.description ?? getCachedObjective(projectId, mediaKey, expectedSha1) ?? null);
       setError(result.error);
       setLoading(false);
 
       if (result.pending) {
         setAsking(true);
         let latest = result;
-        while (latest.pending && !controller.signal.aborted) {
+        while (latest.pending && !controller.signal.aborted && latestPromptSha1Ref.current === expectedSha1) {
           await new Promise<void>((resolve) => {
             const timer = window.setTimeout(resolve, 1500);
             controller.signal.addEventListener(
@@ -115,11 +126,11 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
               { once: true },
             );
           });
-          if (controller.signal.aborted) return;
-          latest = await getToolMediaObjective(projectId, mediaKey, controller.signal);
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || latestPromptSha1Ref.current !== expectedSha1) return;
+          latest = await getToolMediaObjective(projectId, mediaKey, controller.signal, expectedSha1);
+          if (controller.signal.aborted || latestPromptSha1Ref.current !== expectedSha1) return;
           if (latest.description) {
-            setCachedObjective(projectId, mediaKey, latest.description);
+            setCachedObjective(projectId, mediaKey, latest.description, expectedSha1);
             setDescription(latest.description);
           }
           setError(latest.error);
@@ -147,7 +158,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
         request.current = null;
       }
     };
-  }, [manualGen, mediaKey, projectId, prompt, runDescribe, unavailableReason]);
+  }, [manualGen, mediaKey, projectId, promptSha1, runDescribe, unavailableReason]);
 
   const sanitizedHtml = useMemo(
     () => (description ? sanitizeObjectiveHtml(description) : ""),

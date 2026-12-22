@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - Studio: gen tất cả mục tiêu, đồng bộ SHA-1 prompt, WebP & badge mention
+
+- Thêm nút “Gen tất cả mục tiêu” trong nhóm thao tác node gia phả (`dashboard/src/components/views/CinemaFlowCanvas.tsx` + `collectEligibleObjectiveTargets` trong `canvasAssets.ts`) để tạo mục tiêu cho toàn bộ node ảnh/video đủ điều kiện có prompt, chặn phát trùng và giữ giới hạn production.
+- Thêm `prompt_sha1` cho bảng `relay_tool_media_objectives` (`server/src/db/schema.ts`, `server/src/tools.ts`) và `mediaObjectiveStore.ts` / `MediaObjective.tsx`: xóa mục tiêu khi SHA-1 của prompt sau `trim()` đổi, giữ nguyên khi chỉ đổi khoảng trắng đầu/cuối, chặn kết quả gen cũ trả về muộn ghi lại, và đối chiếu mục tiêu cũ chưa có hash qua prompt lưu trước khi chỉnh sửa.
+- Hỗ trợ preview `.webp` kể cả khi thiếu MIME trong `server/src/resources.ts` (`handleResourceThumb`) và `dashboard/src/components/chat/Composer.tsx`.
+- Đồng bộ `bubbleMentionNames` trong `dashboard/src/components/views/ConversationRoom.tsx` để hiển thị badge mention (`@Name`, `@all`) trong tin nhắn đã gửi như v2.
+- Bổ sung kiểm thử `server/tests/studio-objectives-chat.test.mts`.
+
 ## [Unreleased] - Studio Ingredients tự gen ảnh tuần tự qua từng node
 
 - Tách helper `resolveNextSequentialStep` và `shouldResumeSequentialOnSelect` trong `dashboard/src/components/studio/canvasAssets.ts` và cập nhật `runSequentialPipeline` / `handleSelectCandidate` / `stopSequentialPipeline` trong `dashboard/src/components/views/CinemaFlowCanvas.tsx`: khi chạy tuần tự ở chế độ `ingredients`, mỗi node gen ảnh xong (kể cả khi trả nhiều candidate `x4`) tự động chuyển sang node kế tiếp mà không chờ chốt ảnh, đồng thời tránh phát trùng hoặc ngắt chuỗi khi người dùng chốt ảnh giữa lúc chuỗi đang chạy; giữ nguyên hành vi Start–End Frames và nút Dừng.

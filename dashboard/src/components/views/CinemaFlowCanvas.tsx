@@ -26,6 +26,10 @@ import {
   getBottomPortWorldPos,
   getTopPortWorldPos,
 } from "../studio/canvasEdgeGeom";
+import {
+  computeTrimmedPromptSha1,
+  setCachedObjective,
+} from "../studio/mediaObjectiveStore";
 import { MediaObjective } from "../studio/MediaObjective";
 import {
   MAX_VIDEO_REF_PATHS,
@@ -41,6 +45,7 @@ import {
   resolveAssetRefPathsForTarget,
   resolveScopedAssetsForTarget,
   sanitizeAssetList,
+  collectEligibleObjectiveTargets,
   resolveNextSequentialStep,
   shouldResumeSequentialOnSelect,
   shouldRunScheduledSequentialResume,
@@ -84,6 +89,7 @@ import {
   approveCinemaResource,
   controlCinemaManager,
   generateNodeLlmImage,
+  describeToolMediaObjective,
   getToolProject,
   fetchToolProjectJobs,
   generateToolMediaStream,
@@ -1750,6 +1756,10 @@ export function CinemaFlowCanvas(props: {
   const genAbortRef = useRef<Record<string, AbortController>>({});
   const vidTokenRef = useRef<Record<string, number>>({});
   const vidAbortRef = useRef<Record<string, AbortController>>({});
+  const [generatingAllObjectives, setGeneratingAllObjectives] = useState(false);
+  const [objectivesProgress, setObjectivesProgress] = useState<{ done: number; total: number } | null>(null);
+  const generatingAllObjectivesRef = useRef<boolean>(false);
+  const allObjectivesAbortRef = useRef<AbortController | null>(null);
   const planningAbortRef = useRef<AbortController | null>(null);
   const frameJobIdRef = useRef<Record<string, string>>({});
   const vidJobIdRef = useRef<Record<string, string>>({});
@@ -1800,6 +1810,11 @@ export function CinemaFlowCanvas(props: {
     batchRunIdRef.current += 1;
     cancelAutoRef.current = true;
     cancelBatchVideoRef.current = true;
+    if (allObjectivesAbortRef.current) {
+      allObjectivesAbortRef.current.abort();
+      allObjectivesAbortRef.current = null;
+    }
+    generatingAllObjectivesRef.current = false;
     if (planningAbortRef.current) {
       planningAbortRef.current.abort();
       planningAbortRef.current = null;
@@ -4460,6 +4475,80 @@ export function CinemaFlowCanvas(props: {
       syncTrackedJobs,
     ],
   );
+
+  const handleGenerateAllObjectives = useCallback(async () => {
+    if (productionUnavailable) {
+      toast(productionUnavailable);
+      return;
+    }
+    if (generatingAllObjectivesRef.current) return;
+    const targets = collectEligibleObjectiveTargets({
+      scenes: scenesRef.current,
+      characters: charactersRef.current,
+      characterEdges: characterEdgesRef.current,
+      assets: assetsRef.current,
+    });
+    if (targets.length === 0) return;
+
+    generatingAllObjectivesRef.current = true;
+    allObjectivesAbortRef.current?.abort();
+    const controller = new AbortController();
+    allObjectivesAbortRef.current = controller;
+    setGeneratingAllObjectives(true);
+    setObjectivesProgress({ done: 0, total: targets.length });
+
+    let succeeded = 0;
+    let failed = 0;
+    try {
+      for (let i = 0; i < targets.length; i += 1) {
+        if (controller.signal.aborted || !isMountedRef.current) break;
+        const target = targets[i]!;
+        const res = await describeToolMediaObjective(
+          project.id,
+          {
+            media_key: target.mediaKey,
+            prompt: target.prompt,
+            prompt_sha1: target.promptSha1,
+            kind: target.kind,
+            language: lang,
+            has_character_reference: target.hasCharacterReference,
+            force: true,
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted || !isMountedRef.current) break;
+        const liveScene = scenesRef.current.find((s) => s.plan.id === target.sceneId);
+        const livePrompt = liveScene
+          ? target.kind === "image"
+            ? liveScene.startFrame.prompt
+            : (liveScene.video.customVideoPrompt ?? liveScene.plan.videoPrompt)
+          : "";
+        if (res.description && computeTrimmedPromptSha1(livePrompt) === target.promptSha1) {
+          setCachedObjective(project.id, target.mediaKey, res.description, target.promptSha1);
+          succeeded += 1;
+        } else if (!res.description) {
+          failed += 1;
+        }
+        setObjectivesProgress({ done: i + 1, total: targets.length });
+      }
+      if (!controller.signal.aborted && isMountedRef.current) {
+        if (failed > 0) {
+          toast(t("cf.genAllObjectivesPartial", { ok: succeeded, total: targets.length, failed }));
+        } else if (succeeded > 0) {
+          toast(t("cf.genAllObjectivesDone", { count: succeeded }));
+        }
+      }
+    } finally {
+      if (allObjectivesAbortRef.current === controller) {
+        allObjectivesAbortRef.current = null;
+      }
+      generatingAllObjectivesRef.current = false;
+      if (isMountedRef.current) {
+        setGeneratingAllObjectives(false);
+        setObjectivesProgress(null);
+      }
+    }
+  }, [lang, productionUnavailable, project.id, t]);
 
   // Sequential pipeline runner
   const runSequentialPipeline = useCallback(
@@ -7510,6 +7599,30 @@ export function CinemaFlowCanvas(props: {
                     <EyeIcon size={12} />
                     <span>{t("cf.sampleJson")}</span>
                   </button>
+                  {isIngredients && scenes.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm"
+                      disabled={
+                        generatingAllObjectives ||
+                        Boolean(productionUnavailable) ||
+                        scenes.every(
+                          (s) =>
+                            !s.startFrame.prompt.trim() &&
+                            !(s.video.customVideoPrompt ?? s.plan.videoPrompt).trim(),
+                        )
+                      }
+                      title={productionUnavailable ?? t("cf.genAllObjectivesBtn")}
+                      onClick={() => void handleGenerateAllObjectives()}
+                    >
+                      <WandIcon size={12} />
+                      <span>
+                        {generatingAllObjectives && objectivesProgress
+                          ? t("cf.genAllObjectivesRunning", objectivesProgress)
+                          : t("cf.genAllObjectivesBtn")}
+                      </span>
+                    </button>
+                  )}
                 </div>
 
                 {jsonStatus && (

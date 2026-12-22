@@ -9,7 +9,8 @@ import type {
   CinemaFlowSceneState,
   CinemaFlowStoryboard,
 } from "../../types";
-import { getCachedObjective, setCachedObjective } from "./mediaObjectiveStore";
+import { resolveCharacterRefPathsForTarget } from "./canvasCharacters";
+import { computeTrimmedPromptSha1, getCachedObjective, setCachedObjective } from "./mediaObjectiveStore";
 
 export const MAX_IMAGE_REF_PATHS = 4;
 export const MAX_VIDEO_REF_PATHS = 5;
@@ -1068,4 +1069,66 @@ export function shouldRunScheduledSequentialResume(params: {
     params.scheduledRunId === params.currentRunId &&
     !params.isSequentialRunning
   );
+}
+
+export interface ObjectiveGenTarget {
+  sceneIndex: number;
+  sceneId: string;
+  mediaKey: string;
+  kind: "image" | "video";
+  prompt: string;
+  promptSha1: string;
+  hasCharacterReference: boolean;
+}
+
+/**
+ * Collects all eligible image (`start`) and video (`video`) objective targets
+ * from `scenes` that have a non-empty prompt after trim.
+ */
+export function collectEligibleObjectiveTargets(params: {
+  scenes: ReadonlyArray<CinemaFlowSceneState>;
+  characters: ReadonlyArray<CinemaFlowCharacterState>;
+  characterEdges: ReadonlyArray<CinemaFlowEdge>;
+  assets: ReadonlyArray<CinemaFlowAssetState>;
+}): ObjectiveGenTarget[] {
+  const targets: ObjectiveGenTarget[] = [];
+  params.scenes.forEach((scene, idx) => {
+    const startPrompt = scene.startFrame.prompt.trim();
+    if (startPrompt) {
+      targets.push({
+        sceneIndex: idx,
+        sceneId: scene.plan.id,
+        mediaKey: JSON.stringify(["image", "start", scene.plan.id]),
+        kind: "image",
+        prompt: startPrompt,
+        promptSha1: computeTrimmedPromptSha1(startPrompt),
+        hasCharacterReference:
+          resolveCharacterRefPathsForTarget(
+            [...params.characters],
+            [...params.characterEdges],
+            `start_${idx}`,
+            [...params.assets],
+          ).length > 0,
+      });
+    }
+    const videoPrompt = (scene.video.customVideoPrompt ?? scene.plan.videoPrompt).trim();
+    if (videoPrompt) {
+      targets.push({
+        sceneIndex: idx,
+        sceneId: scene.plan.id,
+        mediaKey: JSON.stringify(["video", "video", scene.plan.id]),
+        kind: "video",
+        prompt: videoPrompt,
+        promptSha1: computeTrimmedPromptSha1(videoPrompt),
+        hasCharacterReference:
+          resolveCharacterRefPathsForTarget(
+            [...params.characters],
+            [...params.characterEdges],
+            `video_${idx}`,
+            [...params.assets],
+          ).length > 0,
+      });
+    }
+  });
+  return targets;
 }

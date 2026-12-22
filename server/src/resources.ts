@@ -327,7 +327,8 @@ export async function handleResourceThumb(
     return;
   }
   const mime = (record.mime_type || "").toLowerCase();
-  if (!mime.startsWith("image/")) {
+  const isImageByExt = /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(record.filename || "");
+  if (!mime.startsWith("image/") && !isImageByExt) {
     res.status(404).json({ error: "unsupported_thumbnail_type" });
     return;
   }

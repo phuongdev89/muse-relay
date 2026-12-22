@@ -215,7 +215,7 @@ export function Composer(props: {
   useEffect(() => {
     const next = new Map<File, string>();
     for (const file of attachedFiles) {
-      if (file.type.startsWith("image/")) {
+      if (file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|avif|svg)$/i.test(file.name)) {
         next.set(file, URL.createObjectURL(file));
       }
     }
