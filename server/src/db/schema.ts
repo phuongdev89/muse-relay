@@ -620,6 +620,16 @@ export function initSchema(db: Database.Database): void {
       note TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS relay_timeline_shares (
+      code TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
+      owner_id TEXT NOT NULL,
+      project_name TEXT NOT NULL,
+      clips_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
   `);
   ensureColumn(
     db,

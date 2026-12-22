@@ -18,6 +18,7 @@ import {
   studioToolDescription,
 } from "../../lib/studioTools";
 import { buildProjectTimelineEmbed } from "../../lib/timelineEmbed";
+import { copyTextToClipboard } from "../../lib/clipboard";
 import { useDashboardClock } from "../../lib/useDashboardClock";
 import type {
   CinemaFlowProjectState,
@@ -190,15 +191,7 @@ export function StudioView(props: {
         throw new Error(detail.error || "Không tải được thông tin project.");
       }
       const share = await buildProjectTimelineEmbed(proj.id, detail.project.state);
-      let copied = false;
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(share.url);
-          copied = true;
-        }
-      } catch {
-        copied = false;
-      }
+      const copied = await copyTextToClipboard(share.url);
       setTimelineShareModal({
         projectName: proj.name,
         url: share.url,
@@ -1114,10 +1107,9 @@ export function StudioView(props: {
               type="button"
               className="btn"
               onClick={() => {
-                void navigator.clipboard?.writeText(timelineShareModal.url).then(
-                  () => toast("Đã copy link share Timeline"),
-                  () => toast("Không copy được tự động, hãy copy từ ô trên."),
-                );
+                void copyTextToClipboard(timelineShareModal.url).then((ok) => {
+                  toast(ok ? "Đã copy link share Timeline" : "Không copy được tự động, hãy copy từ ô trên.");
+                });
               }}
             >
               <LinkIcon size={13} />

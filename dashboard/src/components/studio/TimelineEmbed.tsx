@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { getTimelineShareByCode } from "../../lib/api";
 import { readTimelineEmbedPayload } from "../../lib/timelineEmbed";
+import type { TimelineConnectedVideo } from "../../lib/timelinePreview";
 import { TimelinePlayer } from "./TimelinePreviewNodeCard";
 import { TimelineEmbedDownloads } from "./TimelineEmbedDownloads";
 import { TimelineEmbedNote } from "./TimelineEmbedNote";
@@ -8,33 +10,91 @@ import { TimelineEmbedTrack } from "./TimelineEmbedTrack";
 import "../views/CinemaFlowCanvas.css";
 import "./TimelineEmbed.css";
 
+type ShareState =
+  | { status: "loading" }
+  | { status: "error"; message: string }
+  | { status: "ready"; key: string; clips: TimelineConnectedVideo[]; noteToken: string | null; projectName?: string };
+
 export default function TimelineEmbed() {
   const embedRef = useRef<HTMLElement>(null);
-  const [hash, setHash] = useState(() => window.location.hash);
+  const [locationKey, setLocationKey] = useState(() => `${window.location.search}|${window.location.hash}`);
+
   useEffect(() => {
-    const update = () => setHash(window.location.hash);
+    const update = () => setLocationKey(`${window.location.search}|${window.location.hash}`);
     window.addEventListener("hashchange", update);
-    return () => window.removeEventListener("hashchange", update);
+    window.addEventListener("popstate", update);
+    return () => {
+      window.removeEventListener("hashchange", update);
+      window.removeEventListener("popstate", update);
+    };
   }, []);
-  try {
-    const { clips, noteToken } = readTimelineEmbedPayload(hash);
-    return (
-      <main ref={embedRef} className="cf-timeline-embed" aria-label="Preview Timeline">
-        <TimelinePlayer
-          key={hash}
-          connectedVideos={clips}
-          renderTrackDetails={(track) => <TimelineEmbedTrack {...track} />}
-          wrapTrack={(track, progressPercent) => (
-            <TimelineEmbedViewport fullscreenTarget={embedRef} progressPercent={progressPercent} sceneCount={clips.length}>
-              {track}
-            </TimelineEmbedViewport>
-          )}
-        />
-        <TimelineEmbedDownloads key={`downloads-${hash}`} clips={clips} />
-        <TimelineEmbedNote key={`note-${noteToken ?? "none"}`} noteToken={noteToken} />
-      </main>
-    );
-  } catch {
-    return <main className="cf-timeline-embed" role="alert">Link embed không hợp lệ hoặc đã hết hạn.</main>;
+
+  const [state, setState] = useState<ShareState>({ status: "loading" });
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const shortCode = params.get("s")?.trim() ?? "";
+    const hash = window.location.hash;
+
+    if (shortCode) {
+      let cancelled = false;
+      setState({ status: "loading" });
+      void getTimelineShareByCode(shortCode).then((res) => {
+        if (cancelled) return;
+        if (res.error || !res.clips || res.clips.length === 0) {
+          setState({ status: "error", message: "Link embed không hợp lệ hoặc đã hết hạn." });
+          return;
+        }
+        if (res.projectName) {
+          document.title = `${res.projectName} · Preview Timeline`;
+        }
+        setState({
+          status: "ready",
+          key: `s:${shortCode}`,
+          clips: res.clips,
+          noteToken: res.noteToken ?? null,
+          projectName: res.projectName,
+        });
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    try {
+      const { clips, noteToken } = readTimelineEmbedPayload(hash);
+      setState({
+        status: "ready",
+        key: hash,
+        clips,
+        noteToken,
+      });
+    } catch {
+      setState({ status: "error", message: "Link embed không hợp lệ hoặc đã hết hạn." });
+    }
+  }, [locationKey]);
+
+  if (state.status === "loading") {
+    return <main className="cf-timeline-embed" role="status">Đang tải timeline…</main>;
   }
+  if (state.status === "error") {
+    return <main className="cf-timeline-embed" role="alert">{state.message}</main>;
+  }
+
+  return (
+    <main ref={embedRef} className="cf-timeline-embed" aria-label={state.projectName ? `Preview Timeline · ${state.projectName}` : "Preview Timeline"}>
+      <TimelinePlayer
+        key={state.key}
+        connectedVideos={state.clips}
+        renderTrackDetails={(track) => <TimelineEmbedTrack {...track} />}
+        wrapTrack={(track, progressPercent) => (
+          <TimelineEmbedViewport fullscreenTarget={embedRef} progressPercent={progressPercent} sceneCount={state.clips.length}>
+            {track}
+          </TimelineEmbedViewport>
+        )}
+      />
+      <TimelineEmbedDownloads key={`downloads-${state.key}`} clips={state.clips} />
+      <TimelineEmbedNote key={`note-${state.noteToken ?? "none"}`} noteToken={state.noteToken} />
+    </main>
+  );
 }

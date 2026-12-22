@@ -9,8 +9,9 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { createTimelineEmbed } from "../../lib/timelineEmbed";
-import { createTimelineEmbedToken, getResourceTempLink } from "../../lib/api";
+import { createTimelineEmbed, createTimelineShareFromClips } from "../../lib/timelineEmbed";
+import { copyTextToClipboard } from "../../lib/clipboard";
+import { getResourceTempLink } from "../../lib/api";
 import { computeBufferPriorityOrder, TimelineBlobCache } from "../../lib/timelineBuffer";
 import {
   buildTimelineSegments,
@@ -718,12 +719,17 @@ export function TimelinePlayer({ connectedVideos, node, renderTrackDetails, wrap
     setIsCreatingShare(true);
     setShareStatus("");
     try {
+      if (node?.projectId) {
+        const res = await createTimelineShareFromClips(node.projectId, connectedVideos);
+        setShare({ url: res.url, expiresAt: res.expiresAt });
+        return;
+      }
       const [links, noteTokenRes] = await Promise.all([
         Promise.all(readyVideos.map(async ({ filePath }) => {
           const resource = await getResourceTempLink(filePath);
           return [filePath, resource.link ?? ""] as const;
         })),
-        node?.projectId ? createTimelineEmbedToken(node.projectId) : Promise.resolve({} as { token?: string }),
+        Promise.resolve({} as { token?: string }),
       ]);
       setShare(createTimelineEmbed(connectedVideos, Object.fromEntries(links), noteTokenRes.token ?? null));
     } catch {
@@ -873,12 +879,8 @@ export function TimelinePlayer({ connectedVideos, node, renderTrackDetails, wrap
             </label>
             <div className="cf-row-actions">
               <button type="button" className="btn btn-xs" onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText(share.url);
-                  setShareStatus("Đã sao chép link embed.");
-                } catch {
-                  setShareStatus("Chọn và sao chép link trong ô phía trên.");
-                }
+                const ok = await copyTextToClipboard(share.url);
+                setShareStatus(ok ? "Đã sao chép link embed." : "Chọn và sao chép link trong ô phía trên.");
               }}>Sao chép</button>
               <button type="button" className="btn-ghost btn-xs" onClick={() => {
                 setShare(null);

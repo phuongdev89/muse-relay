@@ -5659,7 +5659,7 @@ export function CinemaFlowLlmCanvas(props: {
         onAddAsset={managerRunning ? undefined : handleAddAsset}
         onAddTimeline={deskRunning || timelinePreviewNode ? undefined : handleAddTimelinePreviewNode}
         onAddRelease={deskRunning || releaseNode ? undefined : handleAddReleaseNode}
-        doneAction={deskRunning ? null : <ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} confirmChange />}
+        doneAction={deskRunning ? null : <ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} />}
         agentName={isDesk
           ? formatDeskOperator(project)
           : manager?.active_controller_slot === 2 && secondaryControllerLabel

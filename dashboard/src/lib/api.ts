@@ -4710,3 +4710,62 @@ export async function saveTimelineEmbedNote(token: string, note: string): Promis
     return { error: "network_error" };
   }
 }
+
+export async function createTimelineShareLink(
+  projectId: string,
+  clips: Array<{ orderNumber: number; shortLabel: string; duration: number; filePath: string }>,
+): Promise<{ code?: string; shortPath?: string; expiresAt?: number; error?: string }> {
+  try {
+    const response = await fetch(`/api/tools/projects/${encodeURIComponent(projectId)}/timeline-share`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: buildAuthHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ clips }),
+    });
+    const payload = await readJsonPayload(response);
+    if (!response.ok) {
+      return { error: typeof payload?.error === "string" ? payload.error : `http_${response.status}` };
+    }
+    return {
+      code: typeof payload?.code === "string" ? payload.code : undefined,
+      shortPath: typeof payload?.shortPath === "string" ? payload.shortPath : undefined,
+      expiresAt: typeof payload?.expiresAt === "number" ? payload.expiresAt : undefined,
+    };
+  } catch {
+    return { error: "network_error" };
+  }
+}
+
+export async function getTimelineShareByCode(code: string): Promise<{
+  projectName?: string;
+  clips?: Array<{
+    sceneIndex: number;
+    orderNumber: number;
+    shortLabel: string;
+    nodeName: string;
+    filePath: string;
+    fallbackDurationSec: number;
+    isReady: boolean;
+    isRendering: boolean;
+    error: string | null;
+  }>;
+  noteToken?: string | null;
+  expiresAt?: number;
+  error?: string;
+}> {
+  try {
+    const response = await fetch(`/api/timeline-embed/share/${encodeURIComponent(code)}`);
+    const payload = await readJsonPayload(response);
+    if (!response.ok) {
+      return { error: typeof payload?.error === "string" ? payload.error : `http_${response.status}` };
+    }
+    return {
+      projectName: typeof payload?.projectName === "string" ? payload.projectName : undefined,
+      clips: Array.isArray(payload?.clips) ? (payload.clips as any[]) : [],
+      noteToken: typeof payload?.noteToken === "string" ? payload.noteToken : null,
+      expiresAt: typeof payload?.expiresAt === "number" ? payload.expiresAt : undefined,
+    };
+  } catch {
+    return { error: "network_error" };
+  }
+}
