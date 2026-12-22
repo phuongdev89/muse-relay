@@ -84,6 +84,10 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
       const id = `acc-${accounts.length + 1}`;
       const proxyInput = typeof body?.proxy === "string" ? body.proxy : "direct";
       const assignedProxy = proxyInput === "random" ? proxies[0] : proxies.find((p) => p.id === proxyInput || p.label === proxyInput);
+      if (assignedProxy && assignedProxy.health !== "healthy") {
+        res.writeHead(409).end('{"code":"no_proxy"}');
+        return;
+      }
       const created = {
         id,
         alias: String(body?.alias ?? ""),
@@ -184,7 +188,7 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
       // Simulate M4A contract: failed proxy test returns HTTP 200 with health: "failed"
       const tested = {
         ...proxies[idx],
-        health: "failed",
+        health: id === "px-1" ? "healthy" : "failed",
         latency_ms: null,
         last_tested_at: "2026-12-20T17:15:00Z",
         last_error: "ECONNREFUSED",
@@ -232,8 +236,8 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
   process.env.OWNER_EMAIL = "owner@example.test";
   process.env.OWNER_PASSWORD = "owner-password";
   process.env.OWNER_PASSWORD_HASH = "";
-  process.env.MUSE4AI_BASE_URL = "";
-  process.env.MUSE4AI_API_KEY = "";
+  process.env.MUSE4AI_BASE_URL = endpoint;
+  process.env.MUSE4AI_API_KEY = key;
 
   const { closeDb } = await import("../src/db.js");
   const { bootstrapOwnerUser, mountAuth } = await import("../src/auth.js");
@@ -264,9 +268,6 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
-
-    // Save M4A connection
-    assert.equal((await api("/settings", "PUT", { endpoint, apiKey: key })).status, 200);
 
     // 1. Edit alias WITHOUT sending `proxy` -> Relay must preserve current `px-1` instead of letting M4A reset to Direct
     const renameRes = await api("/accounts/acc-1", "PATCH", { alias: "Renamed Account" });
@@ -307,6 +308,14 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
     const browserData = await browserRes.json() as { account: { id: string; state: string; proxy_id: string | null } };
     assert.equal(browserData.account.state, "draft");
     assert.equal(browserData.account.proxy_id, "px-1");
+
+    proxies[0] = { ...proxies[0], health: "untested" };
+    const explicitRes = await api("/accounts", "POST", { alias: "Explicit Proxy", proxy: "px-1" });
+    assert.equal(explicitRes.status, 201);
+    assert.equal((await explicitRes.json() as { account: { proxy_id: string } }).account.proxy_id, "px-1");
+    const preflight = upstreamRequests.findIndex((r) => r.url === "/v1/proxies/px-1/test");
+    assert.ok(preflight >= 0);
+    assert.equal(upstreamRequests[preflight + 1]?.body?.proxy, "px-1");
 
     const cookieRes = await api("/accounts", "POST", { alias: "Cookie Acc", mode: "cookie", cookies: secretCookie });
     assert.equal(cookieRes.status, 201);

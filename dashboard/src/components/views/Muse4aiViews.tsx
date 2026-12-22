@@ -183,7 +183,10 @@ function Muse4aiCreateAccountModal({ proxies, onClose, onCreated }: {
         });
         setSaving(false);
         if (!result.account || result.error) {
-          setError(result.error || t("api.failed"));
+          setError(result.error === "muse4ai_selected_proxy_unhealthy"
+            ? (vi ? "Proxy đã chọn chưa kết nối được. Kiểm tra lại proxy rồi thử lại."
+              : "The selected proxy could not connect. Check the proxy and try again.")
+            : result.error || t("api.failed"));
           return;
         }
         toast(mode === "browser"

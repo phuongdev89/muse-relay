@@ -42,6 +42,7 @@ import { startMuse4aiPrivateChat, stopMuse4aiPrivateChat } from "./muse4ai/priva
 import { mountNativeM4aRoomMessages } from "./muse4ai/nativeRooms.js";
 import { startMuse4aiRoomWorker } from "./muse4ai/rooms.js";
 import { mountMuse2api } from "./muse2api.js";
+import { startMuse4aiQuotaRefresh } from "./muse4ai/quotaRefresh.js";
 import { mountMuse4aiSettings } from "./muse4ai/settings.js";
 import { mountMuse4aiDirect, startMuse4aiDirectWorker } from "./muse4ai/direct.js";
 import {
@@ -225,6 +226,7 @@ resolveInterruptedM4aCanvasJobs();
 startMaintenance();
 const stopMuse4aiRooms = startMuse4aiRoomWorker();
 const stopMuse4aiDirect = startMuse4aiDirectWorker();
+const stopMuse4aiQuotaRefresh = startMuse4aiQuotaRefresh();
 startImageJobs();
 if (legacyHelperEnabled) {
   startMuse4aiPrivateChat();
@@ -265,6 +267,7 @@ function handleShutdown(signal: string): void {
   });
   stopMuse4aiRooms();
   stopMuse4aiDirect();
+  stopMuse4aiQuotaRefresh();
   stopLeaseSweeper();
   stopPatchSyncLoop();
   stopUsageScheduler();

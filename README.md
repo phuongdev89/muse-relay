@@ -31,6 +31,8 @@ Mở Dashboard trên cổng `PORT` trong `.env`, mặc định là `3000`. Khi p
 
 Có thể đặt `MUSE2API_ACCOUNT_ID` để ghim tài khoản chat Muse2API. Cấu hình môi trường thuộc workspace được chỉ định bởi `RELAY_OWNER_ID`, hoặc workspace chủ duy nhất trong DB. Relay đọc cấu hình Muse4AI cũ theo workspace trong thời gian chuyển tiếp khi cả hai biến M4A còn trống. Khi chuyển sang `.env`, dùng cùng địa chỉ và key để tiếp tục các kênh Muse4AI hiện có.
 
+Để Relay tự đọc lại hạn mức, đặt `MUSE4AI_DESKTOP_URL` thành origin HTTPS của cùng máy Muse4AI Desktop và `MUSE4AI_DESKTOP_MIRROR_KEY` thành khóa **Đồng bộ máy khách** của máy đó. Node.js cần tin cậy chứng chỉ HTTPS của Desktop. Relay đợi một giờ từ hoạt động gần nhất do Desktop báo hoặc lần đọc hạn mức gần nhất, rồi lần lượt kiểm tra từng tài khoản đang rảnh, cách nhau ít nhất một phút.
+
 Chọn **Muse4AI** để vào Dashboard với Agents và Kênh trực tiếp. Chọn **Muse2API** bằng tài khoản chủ workspace để mở chat văn bản. Muse2API nối lượt khi gateway trả URL hội thoại trong trường `thread` của luồng SSE. Đăng xuất rồi đăng nhập lại để đổi chế độ.
 
 OpenAI Agent, agent tạo ảnh, KOC và quản lý người dùng có luồng riêng trong Dashboard. Tool Studio hỗ trợ mở và chỉnh sửa dự án, đồng thời có thể chọn tài khoản M4A cho project. Canvas phát job ảnh, video và mô tả mục tiêu qua Muse4AI theo [chính sách phân bổ](docs/production-dispatch-policy.vi.md). Với API Muse4AI hiện tại, tỉ lệ khung hình và thời lượng video được gửi như hướng dẫn trong prompt.

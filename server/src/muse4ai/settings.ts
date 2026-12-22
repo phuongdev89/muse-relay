@@ -139,6 +139,15 @@ export function mountMuse4aiSettings(app: Express): void {
         ...(typeof body.media_when_staffed === "boolean" ? { media_when_staffed: body.media_when_staffed } : {}),
       };
       const connection = requireConnection(ownerId);
+      if (payload.proxy && !["direct", "random"].includes(payload.proxy.toLowerCase())) {
+        const proxies = await listMuse4aiProxies(connection);
+        const proxy = proxies.find((item) => item.id === payload.proxy) ??
+          proxies.find((item) => item.label.toLocaleLowerCase("vi") === payload.proxy?.toLocaleLowerCase("vi"));
+        if (!proxy) throw new Muse4aiApiError(404, "not_found");
+        const checked = proxy.health === "healthy" ? proxy : await testMuse4aiProxy(connection, proxy.id);
+        if (checked.health !== "healthy") throw new Muse4aiApiError(409, "muse4ai_selected_proxy_unhealthy");
+        payload.proxy = proxy.id;
+      }
       const created = await createMuse4aiAccount(connection, payload);
       const status = await getMuse4aiStatus(connection).catch(() => undefined);
       res.status(201).json({ account: accountWithModes(ownerId, connection, hydrateMuse4aiAccount(created, status)) });
