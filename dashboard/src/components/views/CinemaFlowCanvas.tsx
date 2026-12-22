@@ -6619,7 +6619,7 @@ export function CinemaFlowCanvas(props: {
         onAddAsset={managerRunning ? undefined : handleAddAsset}
         onAddTimeline={timelinePreviewNode ? undefined : handleAddTimelinePreviewNode}
         onAddRelease={releaseNode ? undefined : handleAddReleaseNode}
-        doneAction={<ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} confirmChange />}
+        doneAction={<ProjectDoneButton project={project} onUpdated={props.onProjectUpdated} />}
         agentName={isDesk
           ? formatDeskOperator(project)
           : selectedController?.name ?? (assignedOpenai ? `${assignedOpenai.name} (${assignedOpenai.model})` : t("studio.missingAgent"))}

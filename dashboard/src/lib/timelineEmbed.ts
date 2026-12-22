@@ -1,5 +1,5 @@
 import { getConnectedTimelineVideos, type TimelineConnectedVideo } from "./timelinePreview";
-import { createTimelineEmbedToken, getResourceTempLink } from "./api";
+import { createTimelineShareLink } from "./api";
 import type { CinemaFlowEdge, CinemaFlowSceneState } from "../types";
 
 export const TIMELINE_EMBED_PATH = "/embed/timeline";
@@ -93,6 +93,44 @@ export function readTimelineEmbed(hash: string): TimelineConnectedVideo[] {
   return readTimelineEmbedPayload(hash).clips;
 }
 
+export async function createTimelineShareFromClips(
+  projectId: string,
+  connectedVideos: TimelineConnectedVideo[],
+): Promise<{
+  url: string;
+  expiresAt: number;
+  totalClips: number;
+  readyClips: number;
+}> {
+  if (connectedVideos.length === 0) {
+    throw new Error("Project chưa có video nào nối vào Timeline.");
+  }
+  const readyVideos = connectedVideos.filter((v) => v.isReady && v.filePath);
+  if (readyVideos.length === 0) {
+    throw new Error("Timeline chưa có video hoàn thành để chia sẻ.");
+  }
+
+  const res = await createTimelineShareLink(
+    projectId,
+    connectedVideos.map((v) => ({
+      orderNumber: v.orderNumber,
+      shortLabel: v.shortLabel,
+      duration: v.fallbackDurationSec,
+      filePath: v.isReady ? v.filePath : "",
+    })),
+  );
+  if (res.error || !res.shortPath) {
+    throw new Error(res.error || "Không tạo được link share Timeline.");
+  }
+  const url = new URL(res.shortPath, window.location.origin);
+  return {
+    url: url.href,
+    expiresAt: res.expiresAt ?? Date.now() + 7 * 24 * 3600 * 1000,
+    totalClips: connectedVideos.length,
+    readyClips: readyVideos.length,
+  };
+}
+
 export async function buildProjectTimelineEmbed(projectId: string, state: unknown): Promise<{
   url: string;
   expiresAt: number;
@@ -109,34 +147,5 @@ export async function buildProjectTimelineEmbed(projectId: string, state: unknow
     : [];
 
   const connectedVideos = getConnectedTimelineVideos(scenes, videoEdges);
-  if (connectedVideos.length === 0) {
-    throw new Error("Project chưa có video nào nối vào Timeline.");
-  }
-  const readyVideos = connectedVideos.filter((v) => v.isReady && v.filePath);
-  if (readyVideos.length === 0) {
-    throw new Error("Timeline chưa có video hoàn thành để chia sẻ.");
-  }
-
-  const [links, noteTokenRes] = await Promise.all([
-    Promise.all(
-      readyVideos.map(async ({ filePath }) => {
-        const resource = await getResourceTempLink(filePath);
-        if (!resource.link) throw new Error(resource.error || "Không tạo được link video.");
-        return [filePath, resource.link] as const;
-      }),
-    ),
-    createTimelineEmbedToken(projectId),
-  ]);
-
-  const { url, expiresAt } = createTimelineEmbed(
-    connectedVideos,
-    Object.fromEntries(links),
-    noteTokenRes.token ?? null,
-  );
-  return {
-    url,
-    expiresAt,
-    totalClips: connectedVideos.length,
-    readyClips: readyVideos.length,
-  };
+  return createTimelineShareFromClips(projectId, connectedVideos);
 }

@@ -2,9 +2,9 @@
 
 ## [Unreleased] - Ô chú thích tự lưu trên Timeline Embed
 
-- Thêm bảng `relay_timeline_embed_notes`, API cấp token ký HMAC (`/api/tools/projects/:id/timeline-embed-token`) và API đọc/lưu chú thích (`/api/timeline-embed/note`).
-- Thêm ô nhập chú thích (`TimelineEmbedNote`) trong trang `/embed/timeline`, tự động tải từ DB và tự lưu sau khi ngừng gõ hoặc blur.
-- Thêm nút `Share Timeline` ngay tại danh sách project Tool Studio (`StudioView`) để lấy/copy link Timeline Embed mà không cần mở Canvas.
+- Thêm bảng `relay_timeline_embed_notes`, `relay_timeline_shares`, API cấp short link `/s/<code>` (redirect sang `/embed/timeline?p=<slug>&s=<code>`), API đọc/lưu chú thích (`/api/timeline-embed/note`) và ô nhập chú thích tự lưu trên Timeline Embed.
+- Thêm nút `Share Timeline` ngay tại danh sách project Tool Studio (`StudioView`) và sửa nút copy link hoạt động ổn định cả trên HTTP (fallback `execCommand`).
+- Bỏ `window.confirm` trên `ProjectDoneButton` trong Canvas để nút đánh dấu Done hoạt động ổn định trong mọi ngữ cảnh trình duyệt/webview.
 
 ## [Unreleased] - Tự nhả danh sách khóa project sau 5 phút và cho phép HTTP cho Desktop sync
 
