@@ -28,6 +28,7 @@ import {
 } from "../studio/canvasEdgeGeom";
 import {
   computeTrimmedPromptSha1,
+  executeObjectiveDescribeWithSave,
   setCachedObjective,
 } from "../studio/mediaObjectiveStore";
 import { MediaObjective } from "../studio/MediaObjective";
@@ -3299,13 +3300,13 @@ export function CinemaFlowCanvas(props: {
     onBack();
   };
 
-  const saveBeforeDeskResume = async () => {
+  const saveBeforeDeskResume = useCallback(async () => {
     await saveQueueRef.current;
     if (!isMountedRef.current || activeProjectIdRef.current !== project.id) return t("api.failed");
     if (serializedSnapshotRef.current === lastSavedSnapshotRef.current) return null;
     const result = await saveSnapshotNow(persistableSnapshotRef.current, serializedSnapshotRef.current);
     return result.project ? null : result.error ?? t("api.failed");
-  };
+  }, [project.id, saveSnapshotNow, t]);
 
   const handleRefreshDeliveryNodes = useCallback(async () => {
     if (isRefreshingDeliveryNodes) return;
@@ -4500,6 +4501,18 @@ export function CinemaFlowCanvas(props: {
     let succeeded = 0;
     let failed = 0;
     try {
+      const saveBeforeBatch = await executeObjectiveDescribeWithSave({
+        beforeSave: saveBeforeDeskResume,
+        isStale: () => controller.signal.aborted || !isMountedRef.current,
+        runPost: async () => true,
+      });
+      if (!saveBeforeBatch.ok) {
+        if (saveBeforeBatch.saveError && isMountedRef.current) {
+          toast(saveBeforeBatch.saveError);
+        }
+        return;
+      }
+
       for (let i = 0; i < targets.length; i += 1) {
         if (controller.signal.aborted || !isMountedRef.current) break;
         const target = targets[i]!;
@@ -4548,7 +4561,7 @@ export function CinemaFlowCanvas(props: {
         setObjectivesProgress(null);
       }
     }
-  }, [lang, productionUnavailable, project.id, t]);
+  }, [lang, productionUnavailable, project.id, saveBeforeDeskResume, t]);
 
   // Sequential pipeline runner
   const runSequentialPipeline = useCallback(
@@ -8477,6 +8490,7 @@ export function CinemaFlowCanvas(props: {
                               hasCharacterReference={resolveCharacterRefPathsForTarget(characters, characterEdges, `start_${idx}`, assets).length > 0}
                               manualGen
                               unavailableReason={productionUnavailable}
+                              beforeDescribe={saveBeforeDeskResume}
                             />
                             <MediaObjective
                               projectId={project.id}
@@ -8486,6 +8500,7 @@ export function CinemaFlowCanvas(props: {
                               hasCharacterReference={resolveCharacterRefPathsForTarget(characters, characterEdges, `video_${idx}`, assets).length > 0}
                               manualGen
                               unavailableReason={productionUnavailable}
+                              beforeDescribe={saveBeforeDeskResume}
                             />
                           </div>
                         )}

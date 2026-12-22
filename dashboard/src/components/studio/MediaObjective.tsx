@@ -5,6 +5,7 @@ import { EyeIcon, RefreshIcon, XIcon } from "../common/Icons";
 import { Modal } from "../common/ui";
 import {
   computeTrimmedPromptSha1,
+  executeObjectiveDescribeWithSave,
   getCachedObjective,
   invalidateCachedObjective,
   setCachedObjective,
@@ -17,7 +18,7 @@ export function shouldConfirmObjectiveRegen(hasContent: boolean): boolean {
   return hasContent;
 }
 
-export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacterReference, manualGen = false, unavailableReason }: {
+export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacterReference, manualGen = false, unavailableReason, beforeDescribe }: {
   projectId: string;
   mediaKey: string;
   prompt: string;
@@ -25,6 +26,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
   hasCharacterReference: boolean;
   manualGen?: boolean;
   unavailableReason?: string | null;
+  beforeDescribe?: () => Promise<string | null>;
 }) {
   const { t, lang } = useLang();
   const promptSha1 = useMemo(() => computeTrimmedPromptSha1(prompt), [prompt]);
@@ -60,15 +62,27 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
     }
     setAsking(true);
     setError(null);
-    const result = await describeToolMediaObjective(targetProjectId, {
-      media_key: targetMediaKey,
-      prompt: trimmedPrompt,
-      prompt_sha1: requestSha1,
-      kind,
-      language: lang,
-      has_character_reference: hasCharacterReference,
-      ...(force ? { force: true } : {}),
-    }, activeSignal);
+    const outcome = await executeObjectiveDescribeWithSave({
+      beforeSave: beforeDescribe,
+      isStale: () => activeSignal.aborted || latestPromptSha1Ref.current !== requestSha1,
+      runPost: () =>
+        describeToolMediaObjective(targetProjectId, {
+          media_key: targetMediaKey,
+          prompt: trimmedPrompt,
+          prompt_sha1: requestSha1,
+          kind,
+          language: lang,
+          has_character_reference: hasCharacterReference,
+          ...(force ? { force: true } : {}),
+        }, activeSignal),
+    });
+    if (!outcome.ok) {
+      if (outcome.stale) return;
+      setError(outcome.saveError ?? null);
+      setAsking(false);
+      return;
+    }
+    const result = outcome.result;
     if (activeSignal.aborted || latestPromptSha1Ref.current !== requestSha1) return;
     if (result.description) {
       setCachedObjective(targetProjectId, targetMediaKey, result.description, requestSha1);
@@ -76,7 +90,7 @@ export function MediaObjective({ projectId, mediaKey, prompt, kind, hasCharacter
     }
     setError(result.error);
     setAsking(false);
-  }, [hasCharacterReference, kind, lang, mediaKey, projectId, prompt, unavailableReason]);
+  }, [beforeDescribe, hasCharacterReference, kind, lang, mediaKey, projectId, prompt, unavailableReason]);
 
   useEffect(() => {
     return subscribeObjective(projectId, mediaKey, (nextDesc) => {

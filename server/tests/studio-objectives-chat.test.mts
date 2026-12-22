@@ -24,6 +24,7 @@ const { collectEligibleObjectiveTargets } = await import(
 const {
   clearObjectiveCacheForTests,
   computeTrimmedPromptSha1,
+  executeObjectiveDescribeWithSave,
   getCachedObjective,
   invalidateCachedObjective,
   setCachedObjective,
@@ -594,4 +595,51 @@ test("POST with stale prompt A after prompt B is saved and has objective returns
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await new Promise<void>((resolve) => fakeLlmServer.close(() => resolve()));
   }
+});
+
+test("executeObjectiveDescribeWithSave waits for snapshot save before single or batch POST and aborts POST on save failure", async () => {
+  // 1. Single-node gen waits for save before POST
+  const events: string[] = [];
+  const singleRes = await executeObjectiveDescribeWithSave({
+    beforeSave: async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      events.push("saved");
+      return null;
+    },
+    runPost: async () => {
+      events.push("post-single");
+      return { description: "<p>OK</p>" };
+    },
+  });
+  assert.equal(singleRes.ok, true);
+  assert.deepEqual(events, ["saved", "post-single"]);
+
+  // 2. Batch gen waits for save before dispatching any POST
+  const batchEvents: string[] = [];
+  const batchGate = await executeObjectiveDescribeWithSave({
+    beforeSave: async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      batchEvents.push("saved-batch");
+      return null;
+    },
+    runPost: async () => {
+      batchEvents.push("post-1");
+      batchEvents.push("post-2");
+      return true;
+    },
+  });
+  assert.equal(batchGate.ok, true);
+  assert.deepEqual(batchEvents, ["saved-batch", "post-1", "post-2"]);
+
+  // 3. Save failure prevents POST from firing
+  let postCalledOnFail = false;
+  const failedRes = await executeObjectiveDescribeWithSave({
+    beforeSave: async () => "save_conflict",
+    runPost: async () => {
+      postCalledOnFail = true;
+      return { description: "<p>Never</p>" };
+    },
+  });
+  assert.deepEqual(failedRes, { ok: false, saveError: "save_conflict" });
+  assert.equal(postCalledOnFail, false);
 });

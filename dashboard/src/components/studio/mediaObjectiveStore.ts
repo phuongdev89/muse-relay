@@ -154,3 +154,22 @@ export function clearObjectiveCacheForTests(): void {
   objectiveCache.clear();
   listenersByKey.clear();
 }
+
+/**
+ * Ensures any dirty Studio snapshot is persisted before dispatching a
+ * `POST /media-objective` request, aborting if the save fails or prompt becomes stale.
+ */
+export async function executeObjectiveDescribeWithSave<T>(params: {
+  beforeSave?: () => Promise<string | null>;
+  isStale?: () => boolean;
+  runPost: () => Promise<T>;
+}): Promise<{ ok: true; result: T } | { ok: false; saveError?: string; stale?: true }> {
+  if (params.beforeSave) {
+    const saveError = await params.beforeSave();
+    if (params.isStale?.()) return { ok: false, stale: true };
+    if (saveError) return { ok: false, saveError };
+  }
+  if (params.isStale?.()) return { ok: false, stale: true };
+  const result = await params.runPost();
+  return { ok: true, result };
+}
