@@ -3248,3 +3248,36 @@ select.cf-llm-image-select {
     font-size: 0.65rem;
   }
 }
+
+.cf-timeline-share {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.cf-timeline-share label {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.cf-timeline-share input {
+  min-width: 0;
+  width: 100%;
+}
+
+.cf-timeline-embed {
+  width: 100%;
+  max-width: 1200px;
+  max-height: 100dvh;
+  overflow: auto;
+  margin-inline: auto;
+}
+
+.cf-timeline-embed .cf-node-timeline {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.cf-timeline-embed .cf-timeline-stage {
+  max-height: 75dvh;
+}

@@ -8,6 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { createTimelineEmbed } from "../../lib/timelineEmbed";
 import { getResourceTempLink } from "../../lib/api";
 import { computeBufferPriorityOrder, TimelineBlobCache } from "../../lib/timelineBuffer";
 import {
@@ -20,11 +21,12 @@ import {
   TIMELINE_MAX_WIDTH,
   TIMELINE_MIN_WIDTH,
   TIMELINE_NODE_KEY,
+  type TimelineConnectedVideo,
 } from "../../lib/timelinePreview";
 import type { CinemaFlowEdge, CinemaFlowNodePosition, CinemaFlowSceneState } from "../../types";
 import { LinkIcon, PauseIcon, PlayIcon, RefreshIcon, TrashIcon, VideoIcon } from "../common/Icons";
 
-export function TimelinePreviewNodeCard(props: {
+type TimelineNodeProps = {
   position: CinemaFlowNodePosition;
   width: number;
   zoom?: number;
@@ -41,13 +43,24 @@ export function TimelinePreviewNodeCard(props: {
   onRefresh?: () => void | Promise<void>;
   onDelete?: () => void;
   onResizeWidth?: (nextWidth: number) => void;
+};
+
+export function TimelinePreviewNodeCard(props: TimelineNodeProps) {
+  const connectedVideos = useMemo(
+    () => getConnectedTimelineVideos(props.scenes, props.videoEdges),
+    [props.scenes, props.videoEdges],
+  );
+  return <TimelinePlayer connectedVideos={connectedVideos} node={props} />;
+}
+
+export function TimelinePlayer({ connectedVideos, node }: {
+  connectedVideos: TimelineConnectedVideo[];
+  node?: TimelineNodeProps;
 }) {
   const {
     position,
-    width,
+    width = TIMELINE_MIN_WIDTH,
     zoom = 1,
-    scenes,
-    videoEdges,
     isPortCompatible,
     isPortHovered,
     isRefreshing = false,
@@ -58,12 +71,7 @@ export function TimelinePreviewNodeCard(props: {
     onRefresh,
     onDelete,
     onResizeWidth,
-  } = props;
-
-  const connectedVideos = useMemo(
-    () => getConnectedTimelineVideos(scenes, videoEdges),
-    [scenes, videoEdges],
-  );
+  } = node ?? {};
   const readyVideos = useMemo(
     () => connectedVideos.filter((item) => item.isReady),
     [connectedVideos],
@@ -72,12 +80,16 @@ export function TimelinePreviewNodeCard(props: {
     () => connectedVideos.filter((item) => !item.isReady),
     [connectedVideos],
   );
-  const unconnectedCount = Math.max(0, scenes.length - connectedVideos.length);
+  const unconnectedCount = Math.max(0, (node?.scenes.length ?? 0) - connectedVideos.length);
 
-  const [urlByPath, setUrlByPath] = useState<Record<string, string>>({});
+  const [urlByPath, setUrlByPath] = useState<Record<string, string>>(() => node ? {} : Object.fromEntries(
+    readyVideos.map(({ filePath }) => [filePath, filePath]),
+  ));
   const [errByPath, setErrByPath] = useState<Record<string, string>>({});
   const [actualDurations, setActualDurations] = useState<Record<string, number>>({});
-  const inFlightPathsRef = useRef<Set<string>>(new Set());
+  const [share, setShare] = useState<ReturnType<typeof createTimelineEmbed> | null>(null);
+  const [isCreatingShare, setIsCreatingShare] = useState(false);
+  const [shareStatus, setShareStatus] = useState("");
 
   const blobCacheRef = useRef<TimelineBlobCache | null>(null);
   if (!blobCacheRef.current) {
@@ -116,52 +128,33 @@ export function TimelinePreviewNodeCard(props: {
     };
   }, []);
 
+  const isEmbed = !node;
   useEffect(() => {
+    if (isEmbed) return;
     let cancelled = false;
-    const missingPaths = readyVideos
-      .map((v) => v.filePath)
-      .filter((p) => !urlByPath[p] && !inFlightPathsRef.current.has(p));
-
+    const missingPaths = [...new Set(readyVideos.map((video) => video.filePath))]
+      .filter((path) => !urlByPath[path] && !errByPath[path]);
     if (missingPaths.length === 0) return;
 
-    for (const path of missingPaths) {
-      inFlightPathsRef.current.add(path);
-      void getResourceTempLink(path)
-        .then((res) => {
-          if (cancelled) return;
-          if (res.link) {
+    void Promise.all(missingPaths.map(async (path) => [path, await getResourceTempLink(path)] as const))
+      .then((results) => {
+        if (cancelled) return;
+        const links: Record<string, string> = {};
+        const errors: Record<string, string> = {};
+        for (const [path, result] of results) {
+          if (result.link) {
             failedBufferPathsRef.current.delete(path);
             budgetSkippedPathsRef.current.delete(path);
-            setUrlByPath((prev) => (prev[path] === res.link ? prev : { ...prev, [path]: res.link! }));
-            setErrByPath((prev) => {
-              if (!(path in prev)) return prev;
-              const next = { ...prev };
-              delete next[path];
-              return next;
-            });
+            links[path] = result.link;
           } else {
-            setErrByPath((prev) => ({
-              ...prev,
-              [path]: res.error || "Không lấy được link video",
-            }));
+            errors[path] = result.error || "Không lấy được link video";
           }
-        })
-        .catch(() => {
-          if (cancelled) return;
-          setErrByPath((prev) => ({
-            ...prev,
-            [path]: "Lỗi tải link video",
-          }));
-        })
-        .finally(() => {
-          inFlightPathsRef.current.delete(path);
-        });
-    }
-
-    return () => {
-      cancelled = true;
-    };
-  }, [readyVideos, urlByPath]);
+        }
+        setUrlByPath((prev) => ({ ...prev, ...links }));
+        setErrByPath((prev) => ({ ...prev, ...errors }));
+      });
+    return () => { cancelled = true; };
+  }, [isEmbed, readyVideos, urlByPath, errByPath]);
 
   const { segments, totalDurationSec } = useMemo(
     () => buildTimelineSegments(connectedVideos, actualDurations),
@@ -674,6 +667,23 @@ export function TimelinePreviewNodeCard(props: {
     resizeStartRef.current = null;
   }, []);
 
+  const handleShare = async () => {
+    setIsCreatingShare(true);
+    setShareStatus("");
+    try {
+      const links = await Promise.all(readyVideos.map(async ({ filePath }) => {
+        const resource = await getResourceTempLink(filePath);
+        return [filePath, resource.link ?? ""] as const;
+      }));
+      setShare(createTimelineEmbed(connectedVideos, Object.fromEntries(links)));
+    } catch {
+      setShare(null);
+      setShareStatus("Không tạo được link embed. Hãy làm mới Timeline rồi thử lại.");
+    } finally {
+      setIsCreatingShare(false);
+    }
+  };
+
   const progressPct =
     totalDurationSec > 0 ? Math.min(100, Math.max(0, (globalTimeSec / totalDurationSec) * 100)) : 0;
 
@@ -681,69 +691,107 @@ export function TimelinePreviewNodeCard(props: {
     <div
       className={`cf-node cf-node-timeline${readyVideos.length > 0 ? " ready" : ""}`}
       style={{
-        left: position.x,
-        top: position.y,
-        width: clampTimelineWidth(width) ?? width,
+        left: position?.x,
+        top: position?.y,
+        width: node ? clampTimelineWidth(width) ?? width : "100%",
       }}
     >
-      <button
-        type="button"
-        className={`cf-port cf-port-in-top cf-port-timeline${isPortCompatible ? " compatible" : ""}${isPortHovered ? " hovered" : ""}`}
-        data-port-in={TIMELINE_NODE_KEY}
-        disabled={!onInputPortClick}
-        onMouseDown={(e) => e.stopPropagation()}
-        onClick={(e) => {
-          e.stopPropagation();
-          onInputPortClick?.(e);
-        }}
-        title="Nhận kết nối từ cổng dưới các node Video"
-        aria-label="Cổng vào node Preview Timeline"
-      />
+      {node && (
+        <>
+          <button
+            type="button"
+            className={`cf-port cf-port-in-top cf-port-timeline${isPortCompatible ? " compatible" : ""}${isPortHovered ? " hovered" : ""}`}
+            data-port-in={TIMELINE_NODE_KEY}
+            disabled={!onInputPortClick}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onInputPortClick?.(e);
+            }}
+            title="Nhận kết nối từ cổng dưới các node Video"
+            aria-label="Cổng vào node Preview Timeline"
+          />
 
-      <div className="cf-node-head" data-drag-node={TIMELINE_NODE_KEY}>
-        <span className="cf-node-title">
-          <VideoIcon size={13} />
-          <span>Preview Timeline</span>
-        </span>
-        <div className="cf-row-actions">
-          <span className={`cf-node-badge ${segments.length > 0 ? "ok" : "purple"}`}>
-            {readyVideos.length}/{connectedVideos.length} sẵn sàng
-          </span>
-          {onRefresh && (
-            <button
-              type="button"
-              className="btn-ghost btn-xs cf-node-refresh-btn nodrag"
-              disabled={isRefreshing}
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                void onRefresh();
-              }}
-              title={isRefreshing ? "Đang tải lại..." : "Làm mới dữ liệu Preview Timeline"}
-              aria-label={isRefreshing ? "Đang tải lại..." : "Làm mới dữ liệu Preview Timeline"}
-            >
-              <RefreshIcon size={12} className={isRefreshing ? "cf-spin" : undefined} />
-            </button>
-          )}
-          {onDelete && (
-            <button
-              type="button"
-              className="btn-ghost btn-xs cf-release-del-btn nodrag"
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                onDelete();
-              }}
-              title="Xóa node Preview Timeline"
-              aria-label="Xóa node Preview Timeline"
-            >
-              <TrashIcon size={12} />
-            </button>
-          )}
-        </div>
-      </div>
+          <div className="cf-node-head" data-drag-node={TIMELINE_NODE_KEY}>
+            <span className="cf-node-title">
+              <VideoIcon size={13} />
+              <span>Preview Timeline</span>
+            </span>
+            <div className="cf-row-actions">
+              <span className={`cf-node-badge ${segments.length > 0 ? "ok" : "purple"}`}>
+                {readyVideos.length}/{connectedVideos.length} sẵn sàng
+              </span>
+              <button
+                type="button"
+                className="btn-ghost btn-xs nodrag"
+                disabled={readyVideos.length === 0 || isCreatingShare}
+                aria-expanded={Boolean(share)}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={handleShare}
+              >
+                {isCreatingShare ? "Đang tạo link…" : "Share"}
+              </button>
+              {onRefresh && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs cf-node-refresh-btn nodrag"
+                  disabled={isRefreshing}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void onRefresh();
+                  }}
+                  title={isRefreshing ? "Đang tải lại..." : "Làm mới dữ liệu Preview Timeline"}
+                  aria-label={isRefreshing ? "Đang tải lại..." : "Làm mới dữ liệu Preview Timeline"}
+                >
+                  <RefreshIcon size={12} className={isRefreshing ? "cf-spin" : undefined} />
+                </button>
+              )}
+              {onDelete && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs cf-release-del-btn nodrag"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDelete();
+                  }}
+                  title="Xóa node Preview Timeline"
+                  aria-label="Xóa node Preview Timeline"
+                >
+                  <TrashIcon size={12} />
+                </button>
+              )}
+            </div>
+          </div>
+        </>
+      )}
 
       <div className="cf-node-body nodrag" onMouseDown={(e) => e.stopPropagation()}>
+        {share && (
+          <div className="cf-timeline-share">
+            <label>
+              Link embed
+              <input value={share.url} readOnly onFocus={(e) => e.currentTarget.select()} />
+            </label>
+            <div className="cf-row-actions">
+              <button type="button" className="btn btn-xs" onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(share.url);
+                  setShareStatus("Đã sao chép link embed.");
+                } catch {
+                  setShareStatus("Chọn và sao chép link trong ô phía trên.");
+                }
+              }}>Sao chép</button>
+              <button type="button" className="btn-ghost btn-xs" onClick={() => {
+                setShare(null);
+                setShareStatus("");
+              }}>Đóng</button>
+            </div>
+            <small>Ai có link đều xem được đến {new Date(share.expiresAt).toLocaleString("vi-VN")}.</small>
+          </div>
+        )}
+        {shareStatus && <small role="status">{shareStatus}</small>}
         {isRefreshing && (
           <div className="cf-node-refresh-status" role="status">
             Đang tải lại dữ liệu...
@@ -780,6 +828,11 @@ export function TimelinePreviewNodeCard(props: {
                   onSeeked={handleActiveVideoSeeked}
                   onTimeUpdate={handleActiveVideoTimeUpdate}
                   onEnded={handleActiveVideoEnded}
+                  onError={() => {
+                    if (!activeSegment) return;
+                    setIsPlaying(false);
+                    setErrByPath((prev) => ({ ...prev, [activeSegment.filePath]: "Không phát được clip." }));
+                  }}
                 />
               ) : (
                 <div className="cf-timeline-stage-msg">Đang tải clip...</div>
@@ -867,7 +920,7 @@ export function TimelinePreviewNodeCard(props: {
               </div>
             </div>
 
-            {pendingVideos.length > 0 && (
+            {node && pendingVideos.length > 0 && (
               <div className="cf-timeline-pending-note">
                 Chưa sẵn sàng (tự chèn đúng thứ tự khi xong):{" "}
                 {pendingVideos.map((v) => `#${v.orderNumber} ${v.shortLabel}`).join(", ")}

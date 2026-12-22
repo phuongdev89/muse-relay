@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Share Preview Timeline
+
+- Tạo link embed có hạn cho các clip nối vào Timeline trong Canvas. Trang embed mở trực tiếp chỉ với player và thanh timeline kéo tua.
+
 ## [Unreleased] - Tải video lên Canvas thủ công
 
 - Cho phép tải tệp MP4, WebM hoặc MOV vào node video và lưu tệp làm video đã chọn của cảnh.

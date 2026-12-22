@@ -5,6 +5,7 @@ import { RefreshIcon, StarIcon } from "./components/common/Icons";
 import { loadRuntimeConfig } from "./lib/config";
 import { getStoredLang, translate } from "./lib/i18n";
 import { applyTheme, getStoredTheme } from "./lib/theme";
+import { TIMELINE_EMBED_PATH } from "./lib/timelineEmbed";
 import { installMobilePwaGuards } from "./lib/mobilePwa";
 import "./styles/tokens.css";
 import "./styles/app.css";
@@ -100,6 +101,13 @@ async function boot() {
   document.documentElement.lang = getStoredLang();
 
   const root = createRoot(document.getElementById("root")!);
+
+  if (window.location.pathname === TIMELINE_EMBED_PATH) {
+    const { default: TimelineEmbed } = await import("./components/studio/TimelineEmbed");
+    document.title = "Preview Timeline";
+    root.render(<StrictMode><TimelineEmbed /></StrictMode>);
+    return;
+  }
 
   // Dev-only QA harness: ?mock=1 serves fixture data via a fetch intercept —
   // no login, no backend. import.meta.env.DEV folds to `false` in
