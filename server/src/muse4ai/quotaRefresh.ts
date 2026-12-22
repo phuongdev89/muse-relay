@@ -97,7 +97,7 @@ export function startMuse4aiQuotaRefresh(): () => void {
   const attempts = new Map<string, number>();
 
   let timer: ReturnType<typeof setTimeout>;
-  async function check(): Promise<void> {
+  const check = async (): Promise<void> => {
     try {
       const snapshot = await command("app.snapshot", {}, stop.signal) as { accounts?: DesktopAccount[] } | undefined;
       if (!Array.isArray(snapshot?.accounts)) throw new Error("invalid_snapshot");
@@ -114,7 +114,7 @@ export function startMuse4aiQuotaRefresh(): () => void {
     } finally {
       if (!stop.signal.aborted) timer = setTimeout(() => void check(), POLL_MS).unref();
     }
-  }
+  };
   timer = setTimeout(() => void check(), POLL_MS).unref();
   return () => {
     clearTimeout(timer);
