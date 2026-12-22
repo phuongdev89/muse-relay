@@ -1,6 +1,6 @@
 export class Muse4aiQuotaError extends Error {
-  constructor(readonly status: number, readonly code: string) {
-    super(code);
+  constructor(readonly status: number, readonly code: string, message = code) {
+    super(message);
   }
 }
 
@@ -43,26 +43,72 @@ export function selectAccountForQuotaRefresh(
   return next;
 }
 
-function desktopQuotaClient() {
+export type DesktopQuotaConfigResult =
+  | { ok: true; origin: URL; key: string }
+  | { ok: false; code: "muse4ai_quota_desktop_unconfigured" | "muse4ai_quota_desktop_invalid_url"; reason: string };
+
+export function resolveDesktopQuotaConfig(): DesktopQuotaConfigResult {
   const endpoint = process.env.MUSE4AI_DESKTOP_URL?.trim();
   const key = process.env.MUSE4AI_DESKTOP_MIRROR_KEY?.trim();
-  if (!endpoint || !key) return null;
+  if (!endpoint && !key) {
+    return {
+      ok: false,
+      code: "muse4ai_quota_desktop_unconfigured",
+      reason: "MUSE4AI_DESKTOP_URL and MUSE4AI_DESKTOP_MIRROR_KEY are not configured",
+    };
+  }
+  if (!endpoint) {
+    return {
+      ok: false,
+      code: "muse4ai_quota_desktop_unconfigured",
+      reason: "MUSE4AI_DESKTOP_URL is not configured",
+    };
+  }
+  if (!key) {
+    return {
+      ok: false,
+      code: "muse4ai_quota_desktop_unconfigured",
+      reason: "MUSE4AI_DESKTOP_MIRROR_KEY is not configured",
+    };
+  }
   let url: URL;
   try {
     url = new URL(endpoint);
   } catch {
-    return null;
+    return {
+      ok: false,
+      code: "muse4ai_quota_desktop_invalid_url",
+      reason: "MUSE4AI_DESKTOP_URL is not a valid URL; expected an https:// origin",
+    };
   }
-  if (url.protocol !== "https:" || url.username || url.password ||
-      url.pathname !== "/" || url.search || url.hash) return null;
+  if (url.protocol !== "https:") {
+    return {
+      ok: false,
+      code: "muse4ai_quota_desktop_invalid_url",
+      reason: `MUSE4AI_DESKTOP_URL must use https:// (got ${url.protocol}//)`,
+    };
+  }
+  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    return {
+      ok: false,
+      code: "muse4ai_quota_desktop_invalid_url",
+      reason: "MUSE4AI_DESKTOP_URL must be an https:// origin without path, query, hash, or credentials",
+    };
+  }
+  return { ok: true, origin: url, key };
+}
 
-  const commandUrl = new URL("/v1/desktop/command", url);
+function desktopQuotaClient() {
+  const config = resolveDesktopQuotaConfig();
+  if (!config.ok) return null;
+
+  const commandUrl = new URL("/v1/desktop/command", config.origin);
   return async function command(name: "app.snapshot" | "account.readQuota", input: { id?: string }, signal?: AbortSignal): Promise<unknown> {
     const timeout = AbortSignal.timeout(90_000);
     try {
       const response = await fetch(commandUrl, {
         method: "POST",
-        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+        headers: { Authorization: `Bearer ${config.key}`, "Content-Type": "application/json" },
         body: JSON.stringify({ command: name, input }),
         redirect: "error",
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -102,19 +148,23 @@ export async function getDesktopAccountDetails() {
 }
 
 export async function refreshMuse4aiQuota(accountId: string): Promise<void> {
+  const config = resolveDesktopQuotaConfig();
+  if (!config.ok) throw new Muse4aiQuotaError(503, config.code, config.reason);
   const command = desktopQuotaClient();
   if (!command) throw new Muse4aiQuotaError(503, "muse4ai_quota_desktop_unconfigured");
   await command("account.readQuota", { id: accountId });
 }
 
 export function startMuse4aiQuotaRefresh(): () => void {
-  const command = desktopQuotaClient();
-  if (!command) {
+  const config = resolveDesktopQuotaConfig();
+  if (!config.ok) {
     if (process.env.MUSE4AI_DESKTOP_URL || process.env.MUSE4AI_DESKTOP_MIRROR_KEY) {
-      console.warn("[muse4ai] quota refresh requires a Desktop HTTPS origin and mirror key");
+      console.warn(`[muse4ai] quota refresh disabled (${config.code}): ${config.reason}`);
     }
     return () => {};
   }
+  const command = desktopQuotaClient();
+  if (!command) return () => {};
   const stop = new AbortController();
   const attempts = new Map<string, number>();
 

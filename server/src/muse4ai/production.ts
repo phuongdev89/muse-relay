@@ -91,7 +91,11 @@ export async function reserveM4aProduction(
     const available = candidates.filter(candidate => candidate.activeLoad < candidate.cap);
     const fresh = count > 1 || slot ? available.filter(candidate => !used.has(candidate.item.id.toLowerCase())) : [];
     const first = sortByDispatchPolicy(fresh.length ? fresh : available)[0];
-    if (!first) throw new Muse4aiApiError(409, "no_m4a_production_slot");
+    if (!first) {
+      throw new Muse4aiApiError(409, "no_m4a_production_slot", {
+        busyOnly: candidates.length > 0,
+      });
+    }
     first.activeLoad = (first.activeLoad ?? 0) + 1;
     selected.push(first.item);
     used.add(first.item.id.toLowerCase());
@@ -100,6 +104,41 @@ export async function reserveM4aProduction(
   if (slot) slot.onSelected(selected[0]!, connection);
   const inFlight = reserveInFlightDispatchSlots(ownerId, slot ? [] : selected.map(account => account.id));
   return { connection, selected, inFlight };
+}
+
+export async function reserveM4aProductionWithWait(
+  ownerId: string,
+  assigned: Set<string> | null,
+  kind: "chat" | "image" | "video",
+  count: number,
+  hasReferences = false,
+  project?: { id: string; contentHash: string },
+  options?: {
+    waitTimeoutMs?: number;
+    signal?: AbortSignal;
+    waitForSlot?: (maxWaitMs: number, signal?: AbortSignal) => Promise<unknown>;
+  },
+) {
+  const waitTimeoutMs = options?.waitTimeoutMs ?? 15_000;
+  const deadline = Date.now() + waitTimeoutMs;
+  for (;;) {
+    try {
+      return await reserveM4aProduction(ownerId, assigned, kind, count, hasReferences, project);
+    } catch (error) {
+      if (
+        !(error instanceof Muse4aiApiError) ||
+        error.code !== "no_m4a_production_slot" ||
+        !error.busyOnly ||
+        !options?.waitForSlot
+      ) {
+        throw error;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw error;
+      options.signal?.throwIfAborted();
+      await options.waitForSlot(Math.min(2_000, remaining), options.signal);
+    }
+  }
 }
 
 function assertM4aConnection(ownerId: string, connection: Muse4aiConnection): void {

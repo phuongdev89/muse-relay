@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Sửa làm mới quota Desktop và retry ảnh M4A
+
+- Phân biệt `muse4ai_quota_desktop_unconfigured` với `muse4ai_quota_desktop_invalid_url` khi `MUSE4AI_DESKTOP_URL` dùng HTTP hoặc sai định dạng origin HTTPS.
+- Phân tích `Retry-After` / `retryAfterS` từ Muse4AI (`429 rate_limited`) và backoff có giới hạn khi gọi API an toàn lặp lại (`GET`, `HEAD`, `POST` kèm `Idempotency-Key`), tránh nhân đôi job.
+- Bổ sung chờ slot có giới hạn (`reserveM4aProductionWithWait`) cho nhánh Canvas thủ công và ảnh nhân vật khi worker hợp lệ chỉ đang bận tạm thời (`busyOnly`).
+
 ## [Unreleased] - Sửa preview WebP
 
 - Tải ảnh preview của agent bằng phiên xác thực Dashboard và MIME ảnh từ Muse4AI để hiển thị WebP trong gallery.

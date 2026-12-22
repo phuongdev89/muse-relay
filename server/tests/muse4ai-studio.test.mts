@@ -220,6 +220,56 @@ test("Studio migrates legacy rosters and dispatches Canvas jobs and group chat t
     const reset = await request(oldPath, "PATCH", { m4a_account_ids: null });
     assert.equal(reset.status, 200, await reset.clone().text());
     assert.equal((await reset.json()).project.m4a_account_ids, null);
+
+    // Verify reserveM4aProductionWithWait waits when eligible worker is at cap, and fails fast when none are eligible
+    const { reserveM4aProduction, reserveM4aProductionWithWait } = await import("../src/muse4ai/production.js");
+    const { Muse4aiApiError } = await import("../src/muse4ai/client.js");
+    const heldList: Array<Awaited<ReturnType<typeof reserveM4aProduction>>> = [];
+    for (;;) {
+      try {
+        heldList.push(await reserveM4aProduction(ownerId, new Set(["m4a-b"]), "image", 1));
+      } catch (err) {
+        if (err instanceof Muse4aiApiError && err.code === "no_m4a_production_slot" && err.busyOnly) break;
+        throw err;
+      }
+    }
+    let waitCalls = 0;
+    try {
+      const waited = await reserveM4aProductionWithWait(
+        ownerId, new Set(["m4a-b"]), "image", 1, false, undefined,
+        {
+          waitTimeoutMs: 2_000,
+          waitForSlot: async () => {
+            waitCalls += 1;
+            for (const h of heldList) h.inFlight.releaseAll();
+          },
+        },
+      );
+      try {
+        assert.equal(waitCalls, 1);
+        assert.equal(waited.selected[0]?.id, "m4a-b");
+      } finally {
+        waited.inFlight.releaseAll();
+      }
+    } finally {
+      for (const h of heldList) h.inFlight.releaseAll();
+    }
+
+    let emptyWaitCalls = 0;
+    await assert.rejects(
+      () =>
+        reserveM4aProductionWithWait(
+          ownerId, new Set(["m4a-nonexistent"]), "image", 1, false, undefined,
+          {
+            waitTimeoutMs: 2_000,
+            waitForSlot: async () => {
+              emptyWaitCalls += 1;
+            },
+          },
+        ),
+      (err: unknown) => err instanceof Muse4aiApiError && err.code === "no_m4a_production_slot",
+    );
+    assert.equal(emptyWaitCalls, 0);
   } finally {
     await Promise.all([
       new Promise<void>((resolve) => relay.close(() => resolve())),

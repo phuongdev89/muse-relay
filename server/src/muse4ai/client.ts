@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { muse4aiEnvironmentConnection, type Muse4aiConnection } from "./settingsStore.js";
 
 export interface Muse4aiOutput {
@@ -61,9 +62,39 @@ export function muse4aiJobMatchesAccount(job: Muse4aiJob, alias: string): boolea
 }
 
 export class Muse4aiApiError extends Error {
-  constructor(readonly status: number, readonly code: string) {
+  readonly retryAfterMs?: number;
+  readonly busyOnly?: boolean;
+
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    options?: { retryAfterMs?: number; busyOnly?: boolean },
+  ) {
     super(code);
+    this.retryAfterMs = options?.retryAfterMs;
+    this.busyOnly = options?.busyOnly;
   }
+}
+
+const MAX_429_RETRIES = 2;
+const MAX_429_WAIT_MS = 15_000;
+
+function parseRetryAfterMs(response: Response, body: unknown): number | undefined {
+  const header = response.headers.get("retry-after")?.trim();
+  if (header) {
+    const seconds = Number(header);
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1_000);
+    const parsedDate = Date.parse(header);
+    if (Number.isFinite(parsedDate)) return Math.max(0, parsedDate - Date.now());
+  }
+  if (body && typeof body === "object") {
+    const record = body as Record<string, unknown>;
+    const raw = record.retryAfterS ?? record.retry_after_s;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+      return Math.ceil(raw * 1_000);
+    }
+  }
+  return undefined;
 }
 
 async function request(
@@ -74,18 +105,28 @@ async function request(
   if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${connection.apiKey}`);
-  const response = await fetch(new URL(path, connection.origin), {
-    ...init,
-    headers,
-    redirect: "error",
-    signal: init.signal ?? AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) {
+  const method = (init.method ?? "GET").toUpperCase();
+  const canRetry429 = method === "GET" || method === "HEAD" || headers.has("Idempotency-Key");
+  const url = new URL(path, connection.origin);
+
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await fetch(url, {
+      ...init,
+      headers,
+      redirect: "error",
+      signal: init.signal ?? AbortSignal.timeout(30_000),
+    });
+    if (response.ok) return response;
     const body = await response.json().catch(() => null);
     const code = typeof body?.code === "string" && /^[a-z0-9_]{1,80}$/.test(body.code) ? body.code : "request_failed";
-    throw new Muse4aiApiError(response.status, code);
+    const retryAfterMs = parseRetryAfterMs(response, body);
+    if (response.status === 429 && canRetry429 && attempt < MAX_429_RETRIES) {
+      const waitMs = Math.min(Math.max(250, retryAfterMs ?? 1_000), MAX_429_WAIT_MS);
+      await delay(waitMs, undefined, { signal: init.signal ?? undefined });
+      continue;
+    }
+    throw new Muse4aiApiError(response.status, code, { retryAfterMs });
   }
-  return response;
 }
 
 interface Muse4aiNewJob {

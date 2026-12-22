@@ -47,7 +47,7 @@ import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { isSubmitFrozen, legacyHelperEnabled } from "./env.js";
 import { cancelMuse4aiJob, downloadMuse4aiAsset, getMuse4aiJob, listMuse4aiAccounts, Muse4aiApiError, muse4aiJobMatchesAccount, type Muse4aiAccount, type Muse4aiJob } from "./muse4ai/client.js";
-import { M4aTerminalJobError, reserveM4aProduction, runM4aProduction, studioAccountIds, type M4aProductionRequest } from "./muse4ai/production.js";
+import { M4aTerminalJobError, reserveM4aProduction, reserveM4aProductionWithWait, runM4aProduction, studioAccountIds, type M4aProductionRequest } from "./muse4ai/production.js";
 import { boundedMuse4aiOutput } from "./muse4ai/rooms.js";
 import { syncStudioM4aGroup } from "./muse4ai/nativeRooms.js";
 import { getMuse4aiConnection, type Muse4aiConnection } from "./muse4ai/settingsStore.js";
@@ -6101,10 +6101,24 @@ export async function handleProjectGenerate(
     if (legacyHelperEnabled) {
       assignment = await acquireGenerationMusesAsync(project, kind, count, true, false, undefined, manualContentHash);
     } else {
-      native = await reserveM4aProduction(
-        auth.userId, studioAccountIds(project.m4a_account_ids_json), kind, count, referencePaths.length > 0,
-        { id: project.id, contentHash: manualContentHash },
-      );
+      const waitController = new AbortController();
+      const onClose = () => {
+        if (!res.writableFinished) waitController.abort(new Error("client_disconnected"));
+      };
+      res.once("close", onClose);
+      try {
+        native = await reserveM4aProductionWithWait(
+          auth.userId, studioAccountIds(project.m4a_account_ids_json), kind, count, referencePaths.length > 0,
+          { id: project.id, contentHash: manualContentHash },
+          {
+            waitTimeoutMs: 15_000,
+            signal: waitController.signal,
+            waitForSlot: (ms, sig) => relayEvents.waitForProductionSlot(auth.userId, ms, sig),
+          },
+        );
+      } finally {
+        res.off("close", onClose);
+      }
       assignment = {
         assigned: native.selected.map(account => ({
           id: account.id, recipient: account.id, name: account.alias,
@@ -9233,9 +9247,13 @@ async function runDeskM4aSlot(
         } catch (error) {
           if (signal.aborted || deadline.aborted || error instanceof M4aTerminalJobError) throw error;
           // A network error can occur after the provider accepted the POST. Keep the same worker and exact body.
-          const transient = !(error instanceof Muse4aiApiError) || error.status >= 500 || error.status === 429;
-          if (!slot.m4a_request || !transient || deskStudioDraining) throw error;
-          await relayEvents.waitForProductionSlot(ownerId, 2_000, jobSignal);
+          const isRateLimit = error instanceof Muse4aiApiError && error.status === 429;
+          const transient = !(error instanceof Muse4aiApiError) || error.status >= 500 || isRateLimit;
+          if ((!slot.m4a_request && !isRateLimit) || !transient || deskStudioDraining) throw error;
+          const waitMs = isRateLimit
+            ? Math.min(Math.max(2_000, error.retryAfterMs ?? 2_000), 15_000)
+            : 2_000;
+          await relayEvents.waitForProductionSlot(ownerId, waitMs, jobSignal);
         }
       }
       const files = await saveDeskM4aOutputs({ ownerId, connection, job, kind, threadId: spec.conversationId, signal: jobSignal });
@@ -10127,8 +10145,12 @@ export async function generateDeskCharacterReference(
   let jobResults: GenerateJobResult[];
   try {
     const contentHash = computeDispatchContentHash({ kind: "image", prompt, refPaths: [] });
-    const native = await reserveM4aProduction(
+    const native = await reserveM4aProductionWithWait(
       ownerId, preferred ? new Set([preferred]) : roster, "image", count, false, { id: projectId, contentHash },
+      {
+        waitTimeoutMs: 15_000,
+        waitForSlot: (ms, sig) => relayEvents.waitForProductionSlot(ownerId, ms, sig),
+      },
     );
     try {
       checkProduction();

@@ -138,7 +138,10 @@ export function mountMuse4aiSettings(app: Express): void {
       res.json({ account: accountWithModes(ownerId, connection, account) });
     } catch (error) {
       if (error instanceof Muse4aiQuotaError) {
-        res.status(error.status).json({ error: error.code });
+        res.status(error.status).json({
+          error: error.code,
+          ...(error.message && error.message !== error.code ? { message: error.message } : {}),
+        });
       } else {
         sendConnectionError(res, error, true);
       }
