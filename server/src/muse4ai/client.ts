@@ -99,30 +99,32 @@ function parseRetryAfterMs(response: Response, body: unknown): number | undefine
 
 async function request(
   path: string,
-  init: RequestInit = {},
+  init: RequestInit & { retryOn429?: boolean } = {},
   connection = muse4aiEnvironmentConnection,
 ): Promise<Response> {
   if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
-  const headers = new Headers(init.headers);
+  const { retryOn429, ...fetchInit } = init;
+  const headers = new Headers(fetchInit.headers);
   headers.set("Authorization", `Bearer ${connection.apiKey}`);
-  const method = (init.method ?? "GET").toUpperCase();
-  const canRetry429 = method === "GET" || method === "HEAD" || headers.has("Idempotency-Key");
+  const method = (fetchInit.method ?? "GET").toUpperCase();
+  const canRetry429 = method === "GET" || method === "HEAD" || headers.has("Idempotency-Key") || Boolean(retryOn429);
   const url = new URL(path, connection.origin);
 
   for (let attempt = 0; ; attempt += 1) {
     const response = await fetch(url, {
-      ...init,
+      ...fetchInit,
       headers,
       redirect: "error",
-      signal: init.signal ?? AbortSignal.timeout(30_000),
+      signal: fetchInit.signal ?? AbortSignal.timeout(30_000),
     });
     if (response.ok) return response;
     const body = await response.json().catch(() => null);
     const code = typeof body?.code === "string" && /^[a-z0-9_]{1,80}$/.test(body.code) ? body.code : "request_failed";
     const retryAfterMs = parseRetryAfterMs(response, body);
     if (response.status === 429 && canRetry429 && attempt < MAX_429_RETRIES) {
-      const waitMs = Math.min(Math.max(250, retryAfterMs ?? 1_000), MAX_429_WAIT_MS);
-      await delay(waitMs, undefined, { signal: init.signal ?? undefined });
+      const baseWaitMs = Math.min(Math.max(250, retryAfterMs ?? 1_000), MAX_429_WAIT_MS);
+      const waitMs = Math.min(baseWaitMs + Math.floor(Math.random() * 250), MAX_429_WAIT_MS);
+      await delay(waitMs, undefined, { signal: fetchInit.signal ?? undefined });
       continue;
     }
     throw new Muse4aiApiError(response.status, code, { retryAfterMs });
@@ -181,6 +183,7 @@ export async function uploadMuse4aiReference(bytes: Buffer, filename: string, co
       "X-File-Name": encodeURIComponent(filename),
     },
     body: new Uint8Array(bytes),
+    retryOn429: true,
   }, connection);
   const result = await response.json() as { reference_id?: string };
   if (!result.reference_id) throw new Error("muse4ai_invalid_reference");

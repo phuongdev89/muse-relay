@@ -159,6 +159,7 @@ export async function runM4aProduction(input: {
   ownerId: string; connection: Muse4aiConnection; account: Pick<Muse4aiAccount, "id" | "alias">; kind: "chat" | "image" | "video";
   projectId: string; prompt: string; paths?: string[]; idempotencyKey: string; signal: AbortSignal;
   onJobCreated?: (id: string) => void;
+  referenceCache?: Map<string, Promise<string>>;
   durable?: {
     request?: M4aProductionRequest;
     jobId?: string;
@@ -187,8 +188,20 @@ export async function runM4aProduction(input: {
       signal.throwIfAborted();
       assertM4aConnection(ownerId, connection);
       if (!getGatewayFileForOwner(path, ownerId)) throw new Muse4aiApiError(404, "file_not_found");
+      const cached = input.referenceCache?.get(path);
+      if (cached) {
+        attachments.push(await cached);
+        continue;
+      }
       const { buffer, name } = readGatewayFileBuffer(path);
-      attachments.push(await uploadMuse4aiReference(buffer, name, connection));
+      const uploadPromise = uploadMuse4aiReference(buffer, name, connection);
+      input.referenceCache?.set(path, uploadPromise);
+      try {
+        attachments.push(await uploadPromise);
+      } catch (err) {
+        input.referenceCache?.delete(path);
+        throw err;
+      }
     }
     signal.throwIfAborted();
     assertM4aConnection(ownerId, connection);

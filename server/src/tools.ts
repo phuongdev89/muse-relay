@@ -6214,6 +6214,7 @@ export async function handleProjectGenerate(
     }
   };
 
+  const batchReferenceCache = new Map<string, Promise<string>>();
   const startJob = (
     targetMuse: MuseRow,
     jobIndex: number,
@@ -6246,6 +6247,7 @@ export async function handleProjectGenerate(
         const job = await runM4aProduction({
           ownerId: auth.userId, projectId: project.id, connection: native.connection, account, kind, prompt: nativePrompt,
           paths: prepared.refs, idempotencyKey: `relay-${requestBatchToken}-${jobIndex}`, signal: jobSignal,
+          referenceCache: batchReferenceCache,
           onJobCreated: detachedJobId ? remoteId => {
             const saved = db.prepare(`
               UPDATE relay_tool_generation_jobs
