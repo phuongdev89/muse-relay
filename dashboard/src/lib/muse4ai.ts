@@ -188,6 +188,14 @@ export async function listMuse4aiAccounts() {
   };
 }
 
+export async function refreshMuse4aiAccountQuota(accountId: string) {
+  const { payload, error } = await gatewayRequest(
+    `/api/muse4ai/accounts/${encodeURIComponent(accountId)}/quota/refresh`,
+    { method: "POST" },
+  );
+  return { account: (payload?.account as Muse4aiAccount | undefined) ?? null, error };
+}
+
 export async function saveMuse4aiAccountModes(accountId: string, modes: Muse4aiModes) {
   const { payload, error } = await gatewayRequest(
     `/api/muse4ai/accounts/${encodeURIComponent(accountId)}/modes`,

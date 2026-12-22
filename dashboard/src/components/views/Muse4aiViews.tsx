@@ -16,6 +16,7 @@ import {
   listMuse4aiEmployees,
   listMuse4aiProxies,
   readDirectTurns,
+  refreshMuse4aiAccountQuota,
   saveMuse4aiAccountModes,
   sendDirectTurn,
   setMuse4aiEmployeeAccount,
@@ -1781,7 +1782,26 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
   const [employeeToEdit, setEmployeeToEdit] = useState<Muse4aiEmployee | null>(null);
   const [employeeForAccount, setEmployeeForAccount] = useState<Muse4aiEmployee | null>(null);
   const [syncingEmployeeId, setSyncingEmployeeId] = useState<string | null>(null);
+  const [quotaFeedback, setQuotaFeedback] = useState<Record<string, { phase: "loading" | "success" | "error"; text: string }>>({});
   const canManage = Boolean(onAccountSaved);
+
+  async function refreshQuota(account: Muse4aiAccount) {
+    const setFeedback = (phase: "loading" | "success" | "error", text: string) => {
+      setQuotaFeedback((current) => ({ ...current, [account.id]: { phase, text } }));
+    };
+    setFeedback("loading", vi ? "Đang đọc hạn mức…" : "Reading quota…");
+    const result = await refreshMuse4aiAccountQuota(account.id);
+    if (result.account && !result.error) {
+      onAccountSaved?.(result.account);
+      setFeedback("success", vi ? "Đã cập nhật hạn mức" : "Quota updated");
+    } else if (result.error === "muse4ai_quota_desktop_unconfigured") {
+      setFeedback("error", vi ? "Relay chưa cấu hình đồng bộ Desktop." : "Desktop sync is not configured in Relay.");
+    } else if (result.error === "muse4ai_quota_account_busy") {
+      setFeedback("error", vi ? "Tài khoản đang bận." : "Account is busy.");
+    } else {
+      setFeedback("error", vi ? "Không đọc được hạn mức." : "Could not read quota.");
+    }
+  }
 
   const loadProxies = useCallback(async () => {
     if (!canManage) return;
@@ -1831,19 +1851,45 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
   function quota(account: Muse4aiAccount) {
     const used = account.quota?.weekly_used_percent;
     const percent = typeof used === "number" ? Math.min(100, Math.max(0, used)) : null;
+    const feedback = quotaFeedback[account.id];
+    const busy = feedback?.phase === "loading";
+    const refreshLabel = vi ? "Đọc lại hạn mức" : "Refresh quota";
+    const resetAt = account.quota?.weekly_resets_at ? new Date(account.quota.weekly_resets_at) : null;
+    const resetDate = resetAt && Number.isFinite(resetAt.getTime())
+      ? resetAt.toLocaleDateString(lang, { day: "numeric", month: "short", year: "numeric" })
+      : null;
     return (
       <div className="m4a-agent-quota">
         <div className="m4a-quota-label">
-          <span>{labels.quota}</span><strong>{percent === null ? "—" : `${percent}%`}</strong>
+          <span>{labels.quota}</span>
+          <div className="m4a-quota-actions">
+            <strong>{percent === null ? "—" : `${percent}%`}</strong>
+            {canManage && (
+              <button
+                className="m4a-quota-refresh"
+                type="button"
+                title={refreshLabel}
+                aria-label={`${refreshLabel} · ${museDisplayName(account.alias)}`}
+                aria-busy={busy}
+                disabled={busy}
+                onClick={() => void refreshQuota(account)}
+              >
+                <RefreshIcon size={14} />
+              </button>
+            )}
+          </div>
         </div>
         {percent !== null && <progress aria-label={labels.quota} value={percent} max={100} />}
-        {account.quota?.stale && <small>{vi ? "Số liệu cũ" : "Stale data"}</small>}
-        {account.quota?.weekly_resets_at && (
-          <small>{vi ? "Đặt lại" : "Resets"} · {new Date(account.quota.weekly_resets_at).toLocaleString(lang)}</small>
+        {(resetDate || account.quota?.stale) && (
+          <div className="m4a-quota-meta">
+            {resetDate && <span>{vi ? "Đặt lại" : "Resets"} <time dateTime={account.quota?.weekly_resets_at ?? undefined}>{resetDate}</time></span>}
+            {account.quota?.stale && <span className="m4a-quota-stale">{vi ? "Số liệu cũ" : "Stale data"}</span>}
+          </div>
         )}
         {account.quota?.additional_remaining_label && (
           <small>{vi ? "Token bổ sung" : "Additional tokens"} · {account.quota.additional_remaining_label}</small>
         )}
+        <small className="m4a-quota-feedback" data-phase={feedback?.phase} role="status">{feedback?.text}</small>
       </div>
     );
   }

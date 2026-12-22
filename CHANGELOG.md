@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Làm mới hạn mức theo tài khoản
+
+- Thêm nút đọc lại hạn mức trên thẻ và bảng agent Muse4AI, với phản hồi riêng từng tài khoản. Hiển thị ngày đặt lại của tuần.
+
 ## [Unreleased] - Hạn mức và proxy Muse4AI
 
 - Relay có thể đọc lại hạn mức theo từng tài khoản qua quyền đồng bộ Desktop. Lịch chờ một giờ tính từ hoạt động hoặc lần đọc gần nhất và chỉ đọc một tài khoản mỗi lượt.

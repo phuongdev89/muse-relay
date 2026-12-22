@@ -1,5 +1,5 @@
 import { json, type Express, type Response } from "express";
-import { getOwnerAuth, requireAdminAuth, requireOwnerAuth } from "../auth.js";
+import { getOwnerAuth, isMuseApiWorkspace, requireAdminAuth, requireOwnerAuth } from "../auth.js";
 import { legacyHelperEnabled } from "../env.js";
 import {
   createMuse4aiAccount,
@@ -31,6 +31,7 @@ import {
   type UpdateMuse4aiProxyInput,
 } from "./client.js";
 import { getConfiguredMuse4aiModes, getEffectiveMuse4aiModes, saveMuse4aiAccountModes } from "./accountModes.js";
+import { Muse4aiQuotaError, refreshMuse4aiQuota } from "./quotaRefresh.js";
 import { normalizeMuseCookiesInput } from "./cookies.js";
 import {
   describeMuse4aiSettings,
@@ -105,6 +106,37 @@ export function mountMuse4aiSettings(app: Express): void {
     if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
     return connection;
   };
+
+  app.post("/api/muse4ai/accounts/:accountId/quota/refresh", requireAdminAuth, async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const ownerId = getOwnerAuth(req).userId;
+    if (!isMuseApiWorkspace(ownerId)) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    try {
+      const connection = requireConnection(ownerId);
+      const accountId = String(req.params.accountId);
+      if (!(await listMuse4aiAccounts(connection)).some((account) => account.id === accountId)) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+
+      await refreshMuse4aiQuota(accountId);
+      const account = (await listMuse4aiAccounts(connection)).find((item) => item.id === accountId);
+      if (!account || getMuse4aiConnection(ownerId)?.id !== connection.id) {
+        res.status(409).json({ error: "muse4ai_connection_changed" });
+        return;
+      }
+      res.json({ account: accountWithModes(ownerId, connection, account) });
+    } catch (error) {
+      if (error instanceof Muse4aiQuotaError) {
+        res.status(error.status).json({ error: error.code });
+      } else {
+        sendConnectionError(res, error, true);
+      }
+    }
+  });
 
   app.post("/api/muse4ai/accounts", requireAdminAuth, accountCreateJson, async (req, res) => {
     res.setHeader("Cache-Control", "no-store");

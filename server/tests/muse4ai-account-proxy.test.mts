@@ -70,7 +70,7 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
         key: { scope: "staff" },
         capabilities: { chat: true, image_from_text: true, video_from_text: true },
         limits: { chat_prompt_max_chars: 32000 },
-        accounts: { items: accounts.map((a) => ({ alias: a.alias, waiting_until: null, quota: { stale: false } })) },
+        accounts: { items: accounts.map((a) => ({ alias: a.alias, waiting_until: null, quota: { stale: false, weekly_used_percent: a.weekly_used_percent ?? 12 } })) },
       }));
       return;
     }
@@ -369,6 +369,40 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
     const listJson = await listRes.json() as { accounts: Array<{ id: string; modes: Record<string, boolean> }> };
     const acc1 = listJson.accounts.find((a) => a.id === "acc-1");
     assert.deepEqual(acc1?.modes, { chat: true, image: false, video: true });
+
+    const quotaPath = "/accounts/acc-1/quota/refresh";
+    delete process.env.MUSE4AI_DESKTOP_URL;
+    delete process.env.MUSE4AI_DESKTOP_MIRROR_KEY;
+    const unconfigured = await api(quotaPath, "POST");
+    assert.equal(unconfigured.status, 503);
+    assert.equal((await unconfigured.json()).error, "muse4ai_quota_desktop_unconfigured");
+
+    const originalFetch = globalThis.fetch;
+    const quotaRequests: unknown[] = [];
+    process.env.MUSE4AI_DESKTOP_URL = "https://desktop.example.test";
+    process.env.MUSE4AI_DESKTOP_MIRROR_KEY = "test-mirror-key";
+    globalThis.fetch = async (input, init) => {
+      if (String(input) !== "https://desktop.example.test/v1/desktop/command") return originalFetch(input, init);
+      quotaRequests.push(JSON.parse(String(init?.body)));
+      assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer test-mirror-key");
+      const account = accounts.find((item) => item.id === "acc-1");
+      assert.ok(account);
+      account.weekly_used_percent = 37;
+      return Response.json({ ok: true, data: account });
+    };
+    try {
+      assert.equal((await api("/accounts/unknown/quota/refresh", "POST")).status, 404);
+      assert.deepEqual(quotaRequests, []);
+      const refreshed = await api(quotaPath, "POST");
+      assert.equal(refreshed.status, 200);
+      const result = await refreshed.json() as { account: { quota: { weekly_used_percent: number } } };
+      assert.equal(result.account.quota.weekly_used_percent, 37);
+      assert.deepEqual(quotaRequests, [{ command: "account.readQuota", input: { id: "acc-1" } }]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      delete process.env.MUSE4AI_DESKTOP_URL;
+      delete process.env.MUSE4AI_DESKTOP_MIRROR_KEY;
+    }
 
     // 6. Delete account
     assert.equal((await api(`/accounts/${browserData.account.id}?force=true`, "DELETE")).status, 200);

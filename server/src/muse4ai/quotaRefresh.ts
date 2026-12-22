@@ -1,3 +1,9 @@
+export class Muse4aiQuotaError extends Error {
+  constructor(readonly status: number, readonly code: string) {
+    super(code);
+  }
+}
+
 const HOUR_MS = 60 * 60_000;
 // At most one quota read each minute, even when every account is overdue.
 const POLL_MS = 60_000;
@@ -35,44 +41,65 @@ export function selectAccountForQuotaRefresh(
   return next;
 }
 
-export function startMuse4aiQuotaRefresh(): () => void {
+function desktopQuotaClient() {
   const endpoint = process.env.MUSE4AI_DESKTOP_URL?.trim();
   const key = process.env.MUSE4AI_DESKTOP_MIRROR_KEY?.trim();
-  if (!endpoint && !key) return () => {};
-
+  if (!endpoint || !key) return null;
   let url: URL;
   try {
-    if (!endpoint || !key) throw new Error();
     url = new URL(endpoint);
-    if (url.protocol !== "https:" || url.username || url.password ||
-        url.pathname !== "/" || url.search || url.hash) throw new Error();
   } catch {
-    console.warn("[muse4ai] quota refresh requires a Desktop HTTPS origin and mirror key");
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) return null;
+
+  const commandUrl = new URL("/v1/desktop/command", url);
+  return async function command(name: "app.snapshot" | "account.readQuota", input: { id?: string }, signal?: AbortSignal): Promise<unknown> {
+    const timeout = AbortSignal.timeout(90_000);
+    try {
+      const response = await fetch(commandUrl, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ command: name, input }),
+        redirect: "error",
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      if (!response.ok) throw new Muse4aiQuotaError(502, "muse4ai_quota_desktop_unavailable");
+      const result = await response.json() as { ok?: boolean; code?: string; data?: unknown };
+      if (result.ok !== true) {
+        if (result.code === "busy") throw new Muse4aiQuotaError(409, "muse4ai_quota_account_busy");
+        throw new Muse4aiQuotaError(409, "muse4ai_quota_read_failed");
+      }
+      return result.data;
+    } catch (error) {
+      if (error instanceof Muse4aiQuotaError) throw error;
+      throw new Muse4aiQuotaError(502, "muse4ai_quota_desktop_unavailable");
+    }
+  };
+}
+
+export async function refreshMuse4aiQuota(accountId: string): Promise<void> {
+  const command = desktopQuotaClient();
+  if (!command) throw new Muse4aiQuotaError(503, "muse4ai_quota_desktop_unconfigured");
+  await command("account.readQuota", { id: accountId });
+}
+
+export function startMuse4aiQuotaRefresh(): () => void {
+  const command = desktopQuotaClient();
+  if (!command) {
+    if (process.env.MUSE4AI_DESKTOP_URL || process.env.MUSE4AI_DESKTOP_MIRROR_KEY) {
+      console.warn("[muse4ai] quota refresh requires a Desktop HTTPS origin and mirror key");
+    }
     return () => {};
   }
-
   const stop = new AbortController();
   const attempts = new Map<string, number>();
-  const commandUrl = new URL("/v1/desktop/command", url);
-
-  async function command(name: "app.snapshot" | "account.readQuota", input: { id?: string }): Promise<unknown> {
-    const response = await fetch(commandUrl, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ command: name, input }),
-      redirect: "error",
-      signal: AbortSignal.any([stop.signal, AbortSignal.timeout(90_000)]),
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const result = await response.json() as { ok?: boolean; data?: unknown };
-    if (result.ok !== true) throw new Error("command_failed");
-    return result.data;
-  }
 
   let timer: ReturnType<typeof setTimeout>;
   async function check(): Promise<void> {
     try {
-      const snapshot = await command("app.snapshot", {}) as { accounts?: DesktopAccount[] } | undefined;
+      const snapshot = await command("app.snapshot", {}, stop.signal) as { accounts?: DesktopAccount[] } | undefined;
       if (!Array.isArray(snapshot?.accounts)) throw new Error("invalid_snapshot");
       const ids = new Set(snapshot.accounts.map((account) => account.id));
       for (const id of attempts.keys()) if (!ids.has(id)) attempts.delete(id);
@@ -80,7 +107,7 @@ export function startMuse4aiQuotaRefresh(): () => void {
       const account = selectAccountForQuotaRefresh(snapshot.accounts, now, attempts);
       if (account) {
         attempts.set(account.id, now);
-        await command("account.readQuota", { id: account.id });
+        await command("account.readQuota", { id: account.id }, stop.signal);
       }
     } catch {
       if (!stop.signal.aborted) console.warn("[muse4ai] scheduled quota check failed");
