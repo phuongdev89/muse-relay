@@ -270,3 +270,86 @@
 .embed-scene-downloads svg {
   flex-shrink: 0;
 }
+
+.cf-timeline-embed:fullscreen,
+.cf-timeline-embed.embed-expanded {
+  width: 100%;
+  max-width: none;
+  height: 100dvh;
+  margin: 0;
+}
+
+.cf-timeline-embed.embed-expanded {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+}
+
+.cf-timeline-embed:fullscreen .cf-timeline-stage,
+.cf-timeline-embed.embed-expanded .cf-timeline-stage {
+  max-height: max(90px, min(70dvh, calc(100dvh - 260px)));
+}
+
+.embed-timeline-editor,
+.embed-track-viewport {
+  min-width: 0;
+}
+
+.embed-timeline-tools {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 8px;
+}
+
+.embed-zoom-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.embed-timeline-tools button {
+  min-width: 40px;
+  min-height: 36px;
+  padding: 4px 10px;
+  border: 1px solid var(--embed-line);
+  border-radius: 6px;
+  background: var(--embed-panel);
+  color: var(--embed-text);
+  font: inherit;
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.embed-timeline-tools button:hover:not(:disabled) {
+  border-color: var(--embed-accent);
+}
+
+.embed-timeline-tools button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.embed-track-viewport {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-color: #52647a var(--embed-panel);
+  scrollbar-width: thin;
+}
+
+.embed-track-width {
+  min-width: 100%;
+}
+
+.embed-track-viewport .cf-timeline-track:focus-visible {
+  outline-offset: -2px;
+}
+
+.embed-track-pan {
+  display: block;
+  width: 100%;
+  margin: 7px 0 0;
+  accent-color: var(--embed-accent);
+  cursor: ew-resize;
+}

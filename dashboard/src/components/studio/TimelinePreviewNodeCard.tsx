@@ -62,10 +62,11 @@ export type TimelineTrackDetails = {
   blobUrlByPath: Record<string, string>;
 };
 
-export function TimelinePlayer({ connectedVideos, node, renderTrackDetails }: {
+export function TimelinePlayer({ connectedVideos, node, renderTrackDetails, wrapTrack }: {
   connectedVideos: TimelineConnectedVideo[];
   node?: TimelineNodeProps;
   renderTrackDetails?: (track: TimelineTrackDetails) => ReactNode;
+  wrapTrack?: (track: ReactNode, progressPercent: number) => ReactNode;
 }) {
   const {
     position,
@@ -711,6 +712,53 @@ export function TimelinePlayer({ connectedVideos, node, renderTrackDetails }: {
   const progressPct =
     totalDurationSec > 0 ? Math.min(100, Math.max(0, (globalTimeSec / totalDurationSec) * 100)) : 0;
 
+  const track = (
+    <div
+      ref={trackRef}
+      className={`cf-timeline-track${isScrubbing ? " scrubbing" : ""}`}
+      role="slider"
+      tabIndex={0}
+      aria-label="Thanh timeline video"
+      aria-valuemin={0}
+      aria-valuemax={Number(totalDurationSec.toFixed(2))}
+      aria-valuenow={Number(globalTimeSec.toFixed(2))}
+      onPointerDown={handleTrackPointerDown}
+      onPointerMove={handleTrackPointerMove}
+      onPointerUp={handleTrackPointerUp}
+      onPointerCancel={handleTrackPointerUp}
+      onKeyDown={handleTrackKeyDown}
+    >
+      {renderTrackDetails ? renderTrackDetails({
+        segments, totalDurationSec, activeSegmentIndex, blobUrlByPath,
+      }) : (
+        <div className="cf-timeline-segments">
+          {segments.map((seg, idx) => {
+            const widthPct = totalDurationSec > 0 ? (seg.durationSec / totalDurationSec) * 100 : 0;
+            const isActive = idx === activeSegmentIndex;
+            const isBuffered = !seg.isGap && Boolean(blobUrlByPath[seg.filePath]);
+            return (
+              <div
+                key={seg.sceneIndex}
+                className={`cf-timeline-seg${seg.isGap ? " gap" : ""}${isActive ? " active" : ""}${idx % 2 === 1 ? " alt" : ""}${isBuffered ? " buffered" : ""}`}
+                style={{ width: `${widthPct}%` }}
+                title={`#${seg.orderNumber} ${seg.nodeName} (${seg.durationSec.toFixed(1)}s)${seg.isGap ? " · Chờ chốt video" : isBuffered ? " · Đã đệm" : ""}`}
+              >
+                <span className="cf-timeline-seg-label">
+                  {seg.orderNumber}.{seg.shortLabel}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="cf-timeline-progress" style={{ width: `${progressPct}%` }} />
+      <div className="cf-timeline-playhead" style={{ left: `${progressPct}%` }}>
+        <div className="cf-timeline-playhead-knob" />
+      </div>
+    </div>
+  );
+
   return (
     <div
       className={`cf-node cf-node-timeline${readyVideos.length > 0 ? " ready" : ""}`}
@@ -904,50 +952,7 @@ export function TimelinePlayer({ connectedVideos, node, renderTrackDetails }: {
               </span>
             </div>
 
-            <div
-              ref={trackRef}
-              className={`cf-timeline-track${isScrubbing ? " scrubbing" : ""}`}
-              role="slider"
-              tabIndex={0}
-              aria-label="Thanh timeline video"
-              aria-valuemin={0}
-              aria-valuemax={Number(totalDurationSec.toFixed(2))}
-              aria-valuenow={Number(globalTimeSec.toFixed(2))}
-              onPointerDown={handleTrackPointerDown}
-              onPointerMove={handleTrackPointerMove}
-              onPointerUp={handleTrackPointerUp}
-              onPointerCancel={handleTrackPointerUp}
-              onKeyDown={handleTrackKeyDown}
-            >
-              {renderTrackDetails ? renderTrackDetails({
-                segments, totalDurationSec, activeSegmentIndex, blobUrlByPath,
-              }) : (
-                <div className="cf-timeline-segments">
-                  {segments.map((seg, idx) => {
-                    const widthPct = totalDurationSec > 0 ? (seg.durationSec / totalDurationSec) * 100 : 0;
-                    const isActive = idx === activeSegmentIndex;
-                    const isBuffered = !seg.isGap && Boolean(blobUrlByPath[seg.filePath]);
-                    return (
-                      <div
-                        key={seg.sceneIndex}
-                        className={`cf-timeline-seg${seg.isGap ? " gap" : ""}${isActive ? " active" : ""}${idx % 2 === 1 ? " alt" : ""}${isBuffered ? " buffered" : ""}`}
-                        style={{ width: `${widthPct}%` }}
-                        title={`#${seg.orderNumber} ${seg.nodeName} (${seg.durationSec.toFixed(1)}s)${seg.isGap ? " · Chờ chốt video" : isBuffered ? " · Đã đệm" : ""}`}
-                      >
-                        <span className="cf-timeline-seg-label">
-                          {seg.orderNumber}.{seg.shortLabel}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              <div className="cf-timeline-progress" style={{ width: `${progressPct}%` }} />
-              <div className="cf-timeline-playhead" style={{ left: `${progressPct}%` }}>
-                <div className="cf-timeline-playhead-knob" />
-              </div>
-            </div>
+            {wrapTrack ? wrapTrack(track, progressPct) : track}
 
             {node && pendingVideos.length > 0 && (
               <div className="cf-timeline-pending-note">

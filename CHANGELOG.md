@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Toàn màn hình và zoom Timeline embed
+
+- Mở trang Timeline embed ở chế độ toàn màn hình, phóng timeline từ 1× đến 16× và cuộn ngang bằng chuột, trackpad hoặc thanh điều hướng.
+
 ## [Unreleased] - Điều khiển và tải video trên Timeline embed
 
 - Trang Timeline embed có thanh tua lớn với vạch thời gian, phân cảnh, waveform âm thanh khi trình duyệt đọc được, phím Space và tải từng cảnh hoặc toàn bộ cảnh sẵn sàng dưới dạng ZIP.

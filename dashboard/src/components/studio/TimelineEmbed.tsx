@@ -1,12 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { readTimelineEmbed } from "../../lib/timelineEmbed";
 import { TimelinePlayer } from "./TimelinePreviewNodeCard";
 import { TimelineEmbedDownloads } from "./TimelineEmbedDownloads";
+import { TimelineEmbedViewport } from "./TimelineEmbedViewport";
 import { TimelineEmbedTrack } from "./TimelineEmbedTrack";
 import "../views/CinemaFlowCanvas.css";
 import "./TimelineEmbed.css";
 
 export default function TimelineEmbed() {
+  const embedRef = useRef<HTMLElement>(null);
   const [hash, setHash] = useState(() => window.location.hash);
   useEffect(() => {
     const update = () => setHash(window.location.hash);
@@ -16,8 +18,17 @@ export default function TimelineEmbed() {
   try {
     const clips = readTimelineEmbed(hash);
     return (
-      <main className="cf-timeline-embed" aria-label="Preview Timeline">
-        <TimelinePlayer key={hash} connectedVideos={clips} renderTrackDetails={(track) => <TimelineEmbedTrack {...track} />} />
+      <main ref={embedRef} className="cf-timeline-embed" aria-label="Preview Timeline">
+        <TimelinePlayer
+          key={hash}
+          connectedVideos={clips}
+          renderTrackDetails={(track) => <TimelineEmbedTrack {...track} />}
+          wrapTrack={(track, progressPercent) => (
+            <TimelineEmbedViewport fullscreenTarget={embedRef} progressPercent={progressPercent}>
+              {track}
+            </TimelineEmbedViewport>
+          )}
+        />
         <TimelineEmbedDownloads key={`downloads-${hash}`} clips={clips} />
       </main>
     );
