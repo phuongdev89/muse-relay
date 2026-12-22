@@ -31,10 +31,73 @@ function slugifyProjectName(name: string): string {
   return name
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
+    .slice(0, 60);
+}
+
+interface TimelineShareShot {
+  orderNumber: number;
+  shotIndex: number;
+  filePath: string;
+  ext: string;
+}
+
+function extractFramePaths(frame: unknown): string[] {
+  if (!frame || typeof frame !== "object") return [];
+  const f = frame as Record<string, unknown>;
+  const out: string[] = [];
+  if (Array.isArray(f.selectedImages) && f.selectedImages.length > 0) {
+    for (const item of f.selectedImages) {
+      if (item && typeof item === "object" && typeof (item as { file_path?: unknown }).file_path === "string") {
+        out.push((item as { file_path: string }).file_path.trim());
+      }
+    }
+  } else if (f.selected && typeof f.selected === "object" && typeof (f.selected as { file_path?: unknown }).file_path === "string") {
+    out.push((f.selected as { file_path: string }).file_path.trim());
+  }
+  return out.filter(Boolean);
+}
+
+function extractProjectShots(projectId: string, orderNumbers: number[]): TimelineShareShot[] {
+  if (orderNumbers.length === 0) return [];
+  const projectRow = db
+    .prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?")
+    .get(projectId) as { state_json?: string } | undefined;
+  if (!projectRow?.state_json) return [];
+
+  let scenes: unknown[] = [];
+  try {
+    const state = JSON.parse(projectRow.state_json) as { scenes?: unknown };
+    if (Array.isArray(state?.scenes)) scenes = state.scenes;
+  } catch {
+    return [];
+  }
+
+  const shots: TimelineShareShot[] = [];
+  for (const orderNumber of orderNumbers) {
+    const scene = scenes[orderNumber - 1];
+    if (!scene || typeof scene !== "object") continue;
+    const s = scene as Record<string, unknown>;
+    const rawPaths = [...extractFramePaths(s.startFrame), ...extractFramePaths(s.endFrame)];
+    const uniquePaths = Array.from(new Set(rawPaths));
+    let shotIndex = 0;
+    for (const gwPath of uniquePaths) {
+      const parsed = parseGatewayFilePath(gwPath);
+      if (!parsed) continue;
+      const signedPath = buildGatewayApiProxyUrl(parsed.fileId);
+      if (!signedPath) continue;
+      shotIndex += 1;
+      const dotIdx = parsed.filename.lastIndexOf(".");
+      const rawExt = dotIdx >= 0 ? parsed.filename.slice(dotIdx).toLowerCase() : "";
+      const ext = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : ".png";
+      shots.push({ orderNumber, shotIndex, filePath: signedPath, ext });
+    }
+  }
+  return shots;
 }
 
 function generateShareCode(): string {
@@ -210,11 +273,16 @@ export function mountTimelineEmbedNotes(app: Express): void {
       };
     });
 
+    const shots = extractProjectShots(
+      row.project_id,
+      clips.map((c) => c.orderNumber),
+    );
     const noteToken = buildTimelineEmbedNoteToken(row.project_id)?.token ?? null;
     res.setHeader("Cache-Control", "no-store");
     res.json({
       projectName: row.project_name,
       clips,
+      shots,
       noteToken,
       expiresAt: Date.parse(row.expires_at),
     });

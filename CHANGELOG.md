@@ -5,6 +5,7 @@
 - Thêm bảng `relay_timeline_embed_notes`, `relay_timeline_shares`, API cấp short link `/s/<code>` (redirect sang `/embed/timeline?p=<slug>&s=<code>`), API đọc/lưu chú thích (`/api/timeline-embed/note`) và ô nhập chú thích tự lưu trên Timeline Embed.
 - Thêm nút `Share Timeline` ngay tại danh sách project Tool Studio (`StudioView`) và sửa nút copy link hoạt động ổn định cả trên HTTP (fallback `execCommand`).
 - Bỏ `window.confirm` trên `ProjectDoneButton` trong Canvas để nút đánh dấu Done hoạt động ổn định trong mọi ngữ cảnh trình duyệt/webview.
+- Đặt tên tệp tải lẻ trên Timeline Embed theo `<slug>_scene-<số>.mp4` và tệp `.zip` theo `<slug>.zip` gồm 2 thư mục `shots/shot-S<NN>-<idx>.<ext>` và `clips/clip-S<NN>.mp4`.
 
 ## [Unreleased] - Tự nhả danh sách khóa project sau 5 phút và cho phép HTTP cho Desktop sync
 
