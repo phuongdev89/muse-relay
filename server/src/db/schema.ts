@@ -142,6 +142,7 @@ export function initSchema(db: Database.Database): void {
       project_id TEXT NOT NULL REFERENCES relay_tool_projects(id) ON DELETE CASCADE,
       media_key TEXT NOT NULL,
       description TEXT NOT NULL,
+      prompt_sha1 TEXT,
       PRIMARY KEY (project_id, media_key)
     );
 
@@ -674,6 +675,7 @@ export function initSchema(db: Database.Database): void {
   ensureColumn(db, "relay_tool_projects", "desk_agent_name", "TEXT");
   ensureColumn(db, "relay_tool_projects", "desk_agent_model", "TEXT");
   ensureColumn(db, "relay_tool_projects", "desk_credential_id", "TEXT");
+  ensureColumn(db, "relay_tool_media_objectives", "prompt_sha1", "TEXT");
   ensureColumn(db, "relay_desk_credentials", "token_secret", "TEXT");
   ensureColumn(db, "relay_tool_projects", "orchestrator", "TEXT NOT NULL DEFAULT 'cinema_manager' CHECK (orchestrator IN ('cinema_manager', 'desk'))");
   ensureColumn(db, "relay_tool_generation_jobs", "desk_launch_json", "TEXT");

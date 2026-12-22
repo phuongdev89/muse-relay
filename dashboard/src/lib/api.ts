@@ -3016,8 +3016,16 @@ export async function controlDeskProduction(
   return { production, error: error ?? (production ? null : tNow("api.invalidJson")) };
 }
 
-export async function getToolMediaObjective(projectId: string, mediaKey: string, signal: AbortSignal) {
-  const query = new URLSearchParams({ media_key: mediaKey });
+export async function getToolMediaObjective(
+  projectId: string,
+  mediaKey: string,
+  signal: AbortSignal,
+  promptSha1?: string,
+) {
+  const query = new URLSearchParams({
+    media_key: mediaKey,
+    ...(promptSha1 ? { prompt_sha1: promptSha1 } : {}),
+  });
   const { payload, error } = await gatewayRequest(
     `/api/tools/projects/${encodeURIComponent(projectId)}/media-objective?${query}`,
     { signal },
@@ -3034,6 +3042,7 @@ export async function describeToolMediaObjective(
   input: {
     media_key: string;
     prompt: string;
+    prompt_sha1?: string;
     kind: "image" | "video";
     language: "vi" | "en";
     has_character_reference: boolean;

@@ -26,6 +26,11 @@ import {
   getBottomPortWorldPos,
   getTopPortWorldPos,
 } from "../studio/canvasEdgeGeom";
+import {
+  computeTrimmedPromptSha1,
+  executeObjectiveDescribeWithSave,
+  setCachedObjective,
+} from "../studio/mediaObjectiveStore";
 import { MediaObjective } from "../studio/MediaObjective";
 import {
   MAX_VIDEO_REF_PATHS,
@@ -41,6 +46,10 @@ import {
   resolveAssetRefPathsForTarget,
   resolveScopedAssetsForTarget,
   sanitizeAssetList,
+  collectEligibleObjectiveTargets,
+  resolveNextSequentialStep,
+  shouldResumeSequentialOnSelect,
+  shouldRunScheduledSequentialResume,
   shouldSkipSequentialFrame,
   validateReferenceLimit,
 } from "../studio/canvasAssets";
@@ -81,6 +90,7 @@ import {
   approveCinemaResource,
   controlCinemaManager,
   generateNodeLlmImage,
+  describeToolMediaObjective,
   getToolProject,
   fetchToolProjectJobs,
   generateToolMediaStream,
@@ -1734,6 +1744,9 @@ export function CinemaFlowCanvas(props: {
   const cancelAutoRef = useRef<boolean>(false);
   const cancelBatchVideoRef = useRef<boolean>(false);
   const pipelineRunIdRef = useRef<number>(0);
+  const isSequentialRunningRef = useRef<boolean>(false);
+  const activeSeqFrameKeyRef = useRef<string | null>(null);
+  const pendingSeqTimerRef = useRef<number | null>(null);
   const batchRunIdRef = useRef<number>(0);
   const isMountedRef = useRef<boolean>(true);
   const activeProjectIdRef = useRef<string>(project.id);
@@ -1744,6 +1757,10 @@ export function CinemaFlowCanvas(props: {
   const genAbortRef = useRef<Record<string, AbortController>>({});
   const vidTokenRef = useRef<Record<string, number>>({});
   const vidAbortRef = useRef<Record<string, AbortController>>({});
+  const [generatingAllObjectives, setGeneratingAllObjectives] = useState(false);
+  const [objectivesProgress, setObjectivesProgress] = useState<{ done: number; total: number } | null>(null);
+  const generatingAllObjectivesRef = useRef<boolean>(false);
+  const allObjectivesAbortRef = useRef<AbortController | null>(null);
   const planningAbortRef = useRef<AbortController | null>(null);
   const frameJobIdRef = useRef<Record<string, string>>({});
   const vidJobIdRef = useRef<Record<string, string>>({});
@@ -1785,9 +1802,20 @@ export function CinemaFlowCanvas(props: {
    */
   const cleanupLocalListeners = useCallback((opts?: { keepPlanning?: boolean }) => {
     pipelineRunIdRef.current += 1;
+    isSequentialRunningRef.current = false;
+    activeSeqFrameKeyRef.current = null;
+    if (pendingSeqTimerRef.current !== null) {
+      window.clearTimeout(pendingSeqTimerRef.current);
+      pendingSeqTimerRef.current = null;
+    }
     batchRunIdRef.current += 1;
     cancelAutoRef.current = true;
     cancelBatchVideoRef.current = true;
+    if (allObjectivesAbortRef.current) {
+      allObjectivesAbortRef.current.abort();
+      allObjectivesAbortRef.current = null;
+    }
+    generatingAllObjectivesRef.current = false;
     if (planningAbortRef.current) {
       planningAbortRef.current.abort();
       planningAbortRef.current = null;
@@ -1872,6 +1900,12 @@ export function CinemaFlowCanvas(props: {
   const stopSequentialPipeline = useCallback(() => {
     cancelAutoRef.current = true;
     pipelineRunIdRef.current += 1;
+    isSequentialRunningRef.current = false;
+    activeSeqFrameKeyRef.current = null;
+    if (pendingSeqTimerRef.current !== null) {
+      window.clearTimeout(pendingSeqTimerRef.current);
+      pendingSeqTimerRef.current = null;
+    }
     cancelAllFrameGenerations();
 
     const toCancel = new Set<string>(Object.values(frameJobIdRef.current));
@@ -3266,13 +3300,13 @@ export function CinemaFlowCanvas(props: {
     onBack();
   };
 
-  const saveBeforeDeskResume = async () => {
+  const saveBeforeDeskResume = useCallback(async () => {
     await saveQueueRef.current;
     if (!isMountedRef.current || activeProjectIdRef.current !== project.id) return t("api.failed");
     if (serializedSnapshotRef.current === lastSavedSnapshotRef.current) return null;
     const result = await saveSnapshotNow(persistableSnapshotRef.current, serializedSnapshotRef.current);
     return result.project ? null : result.error ?? t("api.failed");
-  };
+  }, [project.id, saveSnapshotNow, t]);
 
   const handleRefreshDeliveryNodes = useCallback(async () => {
     if (isRefreshingDeliveryNodes) return;
@@ -4443,6 +4477,92 @@ export function CinemaFlowCanvas(props: {
     ],
   );
 
+  const handleGenerateAllObjectives = useCallback(async () => {
+    if (productionUnavailable) {
+      toast(productionUnavailable);
+      return;
+    }
+    if (generatingAllObjectivesRef.current) return;
+    const targets = collectEligibleObjectiveTargets({
+      scenes: scenesRef.current,
+      characters: charactersRef.current,
+      characterEdges: characterEdgesRef.current,
+      assets: assetsRef.current,
+    });
+    if (targets.length === 0) return;
+
+    generatingAllObjectivesRef.current = true;
+    allObjectivesAbortRef.current?.abort();
+    const controller = new AbortController();
+    allObjectivesAbortRef.current = controller;
+    setGeneratingAllObjectives(true);
+    setObjectivesProgress({ done: 0, total: targets.length });
+
+    let succeeded = 0;
+    let failed = 0;
+    try {
+      const saveBeforeBatch = await executeObjectiveDescribeWithSave({
+        beforeSave: saveBeforeDeskResume,
+        isStale: () => controller.signal.aborted || !isMountedRef.current,
+        runPost: async () => true,
+      });
+      if (!saveBeforeBatch.ok) {
+        if (saveBeforeBatch.saveError && isMountedRef.current) {
+          toast(saveBeforeBatch.saveError);
+        }
+        return;
+      }
+
+      for (let i = 0; i < targets.length; i += 1) {
+        if (controller.signal.aborted || !isMountedRef.current) break;
+        const target = targets[i]!;
+        const res = await describeToolMediaObjective(
+          project.id,
+          {
+            media_key: target.mediaKey,
+            prompt: target.prompt,
+            prompt_sha1: target.promptSha1,
+            kind: target.kind,
+            language: lang,
+            has_character_reference: target.hasCharacterReference,
+            force: true,
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted || !isMountedRef.current) break;
+        const liveScene = scenesRef.current.find((s) => s.plan.id === target.sceneId);
+        const livePrompt = liveScene
+          ? target.kind === "image"
+            ? liveScene.startFrame.prompt
+            : (liveScene.video.customVideoPrompt ?? liveScene.plan.videoPrompt)
+          : "";
+        if (res.description && computeTrimmedPromptSha1(livePrompt) === target.promptSha1) {
+          setCachedObjective(project.id, target.mediaKey, res.description, target.promptSha1);
+          succeeded += 1;
+        } else if (!res.description) {
+          failed += 1;
+        }
+        setObjectivesProgress({ done: i + 1, total: targets.length });
+      }
+      if (!controller.signal.aborted && isMountedRef.current) {
+        if (failed > 0) {
+          toast(t("cf.genAllObjectivesPartial", { ok: succeeded, total: targets.length, failed }));
+        } else if (succeeded > 0) {
+          toast(t("cf.genAllObjectivesDone", { count: succeeded }));
+        }
+      }
+    } finally {
+      if (allObjectivesAbortRef.current === controller) {
+        allObjectivesAbortRef.current = null;
+      }
+      generatingAllObjectivesRef.current = false;
+      if (isMountedRef.current) {
+        setGeneratingAllObjectives(false);
+        setObjectivesProgress(null);
+      }
+    }
+  }, [lang, productionUnavailable, project.id, saveBeforeDeskResume, t]);
+
   // Sequential pipeline runner
   const runSequentialPipeline = useCallback(
     async (startSceneIdx: number, startFrameType: "start" | "end") => {
@@ -4452,6 +4572,8 @@ export function CinemaFlowCanvas(props: {
       }
       cancelAutoRef.current = false;
       const myRunId = ++pipelineRunIdRef.current;
+      isSequentialRunningRef.current = true;
+      activeSeqFrameKeyRef.current = null;
       setIsAutoGenerating(true);
       let currentIdx = startSceneIdx;
       let currentType = startFrameType;
@@ -4515,12 +4637,16 @@ export function CinemaFlowCanvas(props: {
           );
           if (!status.canGenerate) break;
 
+          activeSeqFrameKeyRef.current = `${currentIdx}_${currentType}`;
           const cands = await handleGenerateCandidates(
             currentIdx,
             currentType,
             genCountRef.current,
             true,
           );
+          if (activeSeqFrameKeyRef.current === `${currentIdx}_${currentType}`) {
+            activeSeqFrameKeyRef.current = null;
+          }
           if (
             cancelAutoRef.current ||
             pipelineRunIdRef.current !== myRunId ||
@@ -4529,23 +4655,22 @@ export function CinemaFlowCanvas(props: {
             break;
           }
 
-          if (cands.length === 1) {
-            if (isIngredients) {
-              currentIdx += 1;
-              currentType = "start";
-            } else if (currentType === "start") {
-              currentType = "end";
-            } else {
-              currentIdx += 1;
-              currentType = "start";
-            }
-          } else {
-            // Multiple candidates returned — pause so user selects a milestone
+          const step = resolveNextSequentialStep({
+            currentIdx,
+            currentType,
+            isIngredients,
+            candidateCount: cands.length,
+          });
+          if (step.done) {
             break;
           }
+          currentIdx = step.nextIdx;
+          currentType = step.nextType;
         }
       } finally {
         if (pipelineRunIdRef.current === myRunId) {
+          isSequentialRunningRef.current = false;
+          activeSeqFrameKeyRef.current = null;
           setIsAutoGenerating(false);
         }
       }
@@ -4650,22 +4775,45 @@ export function CinemaFlowCanvas(props: {
       toast(t("cf.earlyApprovedToast"));
     }
 
-    if (autoSequentialRef.current) {
-      const total = scenesRef.current.length;
-      if (isIngStart) {
-        const nextIdx = sceneIdx + 1;
-        if (nextIdx < total) {
-          window.setTimeout(() => void runSequentialPipeline(nextIdx, "start"), 120);
-        }
-      } else if (frameType === "start") {
-        window.setTimeout(() => void runSequentialPipeline(sceneIdx, "end"), 120);
-      } else {
-        const nextIdx = sceneIdx + 1;
-        if (nextIdx < total) {
-          const nextType = canReuseNext ? "end" : "start";
-          window.setTimeout(() => void runSequentialPipeline(nextIdx, nextType), 120);
-        }
+    if (
+      shouldResumeSequentialOnSelect({
+        autoSequential: autoSequentialRef.current,
+        isIngredients,
+        frameType,
+        sceneIdx,
+        totalScenes: scenesRef.current.length,
+        isSequentialRunning: isSequentialRunningRef.current,
+        activeFrameKey: activeSeqFrameKeyRef.current,
+        wasGeneratingTarget: wasGenerating || cancelled,
+      })
+    ) {
+      if (pendingSeqTimerRef.current !== null) {
+        window.clearTimeout(pendingSeqTimerRef.current);
+        pendingSeqTimerRef.current = null;
       }
+      const scheduledRunId = pipelineRunIdRef.current;
+      const nextIdx = isIngStart || frameType === "end" ? sceneIdx + 1 : sceneIdx;
+      const nextType: "start" | "end" = isIngStart
+        ? "start"
+        : frameType === "start"
+          ? "end"
+          : canReuseNext
+            ? "end"
+            : "start";
+      pendingSeqTimerRef.current = window.setTimeout(() => {
+        pendingSeqTimerRef.current = null;
+        if (
+          !shouldRunScheduledSequentialResume({
+            autoSequential: autoSequentialRef.current,
+            scheduledRunId,
+            currentRunId: pipelineRunIdRef.current,
+            isSequentialRunning: isSequentialRunningRef.current,
+          })
+        ) {
+          return;
+        }
+        void runSequentialPipeline(nextIdx, nextType);
+      }, 120);
     }
   };
 
@@ -7464,6 +7612,30 @@ export function CinemaFlowCanvas(props: {
                     <EyeIcon size={12} />
                     <span>{t("cf.sampleJson")}</span>
                   </button>
+                  {isIngredients && scenes.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm"
+                      disabled={
+                        generatingAllObjectives ||
+                        Boolean(productionUnavailable) ||
+                        scenes.every(
+                          (s) =>
+                            !s.startFrame.prompt.trim() &&
+                            !(s.video.customVideoPrompt ?? s.plan.videoPrompt).trim(),
+                        )
+                      }
+                      title={productionUnavailable ?? t("cf.genAllObjectivesBtn")}
+                      onClick={() => void handleGenerateAllObjectives()}
+                    >
+                      <WandIcon size={12} />
+                      <span>
+                        {generatingAllObjectives && objectivesProgress
+                          ? t("cf.genAllObjectivesRunning", objectivesProgress)
+                          : t("cf.genAllObjectivesBtn")}
+                      </span>
+                    </button>
+                  )}
                 </div>
 
                 {jsonStatus && (
@@ -8318,6 +8490,7 @@ export function CinemaFlowCanvas(props: {
                               hasCharacterReference={resolveCharacterRefPathsForTarget(characters, characterEdges, `start_${idx}`, assets).length > 0}
                               manualGen
                               unavailableReason={productionUnavailable}
+                              beforeDescribe={saveBeforeDeskResume}
                             />
                             <MediaObjective
                               projectId={project.id}
@@ -8327,6 +8500,7 @@ export function CinemaFlowCanvas(props: {
                               hasCharacterReference={resolveCharacterRefPathsForTarget(characters, characterEdges, `video_${idx}`, assets).length > 0}
                               manualGen
                               unavailableReason={productionUnavailable}
+                              beforeDescribe={saveBeforeDeskResume}
                             />
                           </div>
                         )}

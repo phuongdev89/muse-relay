@@ -9,7 +9,8 @@ import type {
   CinemaFlowSceneState,
   CinemaFlowStoryboard,
 } from "../../types";
-import { getCachedObjective, setCachedObjective } from "./mediaObjectiveStore";
+import { resolveCharacterRefPathsForTarget } from "./canvasCharacters";
+import { computeTrimmedPromptSha1, getCachedObjective, setCachedObjective } from "./mediaObjectiveStore";
 
 export const MAX_IMAGE_REF_PATHS = 4;
 export const MAX_VIDEO_REF_PATHS = 5;
@@ -986,4 +987,148 @@ export function shouldSkipSequentialFrame(
     }
   }
   return Boolean(typeof frame.selected?.file_path === "string" && frame.selected.file_path.trim().length > 0);
+}
+
+/**
+ * Computes the next step for `runSequentialPipeline` after a node finishes generating candidates.
+ * In Ingredients mode, each node advances to the next scene even when multiple candidates are returned
+ * so users can review/select candidates later without stalling independent scenes.
+ */
+export function resolveNextSequentialStep(params: {
+  currentIdx: number;
+  currentType: "start" | "end";
+  isIngredients: boolean;
+  candidateCount: number;
+}): { done: boolean; nextIdx: number; nextType: "start" | "end" } {
+  const { currentIdx, currentType, isIngredients, candidateCount } = params;
+  if (candidateCount <= 0) {
+    return { done: true, nextIdx: currentIdx, nextType: currentType };
+  }
+  if (isIngredients) {
+    return { done: false, nextIdx: currentIdx + 1, nextType: "start" };
+  }
+  if (candidateCount === 1) {
+    if (currentType === "start") {
+      return { done: false, nextIdx: currentIdx, nextType: "end" };
+    }
+    return { done: false, nextIdx: currentIdx + 1, nextType: "start" };
+  }
+  return { done: true, nextIdx: currentIdx, nextType: currentType };
+}
+
+/**
+ * Determines whether selecting a candidate should trigger a new `runSequentialPipeline` run.
+ * Prevents interrupting an already-running Ingredients pipeline or spawning duplicate runs
+ * when the user approves a candidate on an earlier node mid-sequence.
+ */
+export function shouldResumeSequentialOnSelect(params: {
+  autoSequential: boolean;
+  isIngredients: boolean;
+  frameType: "start" | "end";
+  sceneIdx: number;
+  totalScenes: number;
+  isSequentialRunning: boolean;
+  activeFrameKey: string | null;
+  wasGeneratingTarget: boolean;
+}): boolean {
+  const {
+    autoSequential,
+    isIngredients,
+    frameType,
+    sceneIdx,
+    totalScenes,
+    isSequentialRunning,
+    activeFrameKey,
+    wasGeneratingTarget,
+  } = params;
+  if (!autoSequential) return false;
+  if (isIngredients && frameType === "start") {
+    if (sceneIdx + 1 >= totalScenes) return false;
+    if (isSequentialRunning) {
+      const targetKey = `${sceneIdx}_${frameType}`;
+      return wasGeneratingTarget && activeFrameKey === targetKey;
+    }
+    return true;
+  }
+  if (frameType === "start") return true;
+  return sceneIdx + 1 < totalScenes;
+}
+
+/**
+ * Guards a delayed (120ms) sequential resume callback so a stale timer cannot
+ * restart the pipeline after Stop, Auto-Sequential toggle-off, or a newer run.
+ */
+export function shouldRunScheduledSequentialResume(params: {
+  autoSequential: boolean;
+  scheduledRunId: number;
+  currentRunId: number;
+  isSequentialRunning: boolean;
+}): boolean {
+  return (
+    params.autoSequential &&
+    params.scheduledRunId === params.currentRunId &&
+    !params.isSequentialRunning
+  );
+}
+
+export interface ObjectiveGenTarget {
+  sceneIndex: number;
+  sceneId: string;
+  mediaKey: string;
+  kind: "image" | "video";
+  prompt: string;
+  promptSha1: string;
+  hasCharacterReference: boolean;
+}
+
+/**
+ * Collects all eligible image (`start`) and video (`video`) objective targets
+ * from `scenes` that have a non-empty prompt after trim.
+ */
+export function collectEligibleObjectiveTargets(params: {
+  scenes: ReadonlyArray<CinemaFlowSceneState>;
+  characters: ReadonlyArray<CinemaFlowCharacterState>;
+  characterEdges: ReadonlyArray<CinemaFlowEdge>;
+  assets: ReadonlyArray<CinemaFlowAssetState>;
+}): ObjectiveGenTarget[] {
+  const targets: ObjectiveGenTarget[] = [];
+  params.scenes.forEach((scene, idx) => {
+    const startPrompt = scene.startFrame.prompt.trim();
+    if (startPrompt) {
+      targets.push({
+        sceneIndex: idx,
+        sceneId: scene.plan.id,
+        mediaKey: JSON.stringify(["image", "start", scene.plan.id]),
+        kind: "image",
+        prompt: startPrompt,
+        promptSha1: computeTrimmedPromptSha1(startPrompt),
+        hasCharacterReference:
+          resolveCharacterRefPathsForTarget(
+            [...params.characters],
+            [...params.characterEdges],
+            `start_${idx}`,
+            [...params.assets],
+          ).length > 0,
+      });
+    }
+    const videoPrompt = (scene.video.customVideoPrompt ?? scene.plan.videoPrompt).trim();
+    if (videoPrompt) {
+      targets.push({
+        sceneIndex: idx,
+        sceneId: scene.plan.id,
+        mediaKey: JSON.stringify(["video", "video", scene.plan.id]),
+        kind: "video",
+        prompt: videoPrompt,
+        promptSha1: computeTrimmedPromptSha1(videoPrompt),
+        hasCharacterReference:
+          resolveCharacterRefPathsForTarget(
+            [...params.characters],
+            [...params.characterEdges],
+            `video_${idx}`,
+            [...params.assets],
+          ).length > 0,
+      });
+    }
+  });
+  return targets;
 }
