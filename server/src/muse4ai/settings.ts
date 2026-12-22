@@ -311,8 +311,22 @@ export function mountMuse4aiSettings(app: Express): void {
     };
     try {
       const connection = requireConnection(ownerId);
-      const proxy = await createMuse4aiProxy(connection, payload);
-      res.status(201).json({ proxy });
+      // Desktop only tests saved proxy IDs. Remove a newly created, unused proxy if its test fails.
+      const created = await createMuse4aiProxy(connection, payload);
+      const checked = await testMuse4aiProxy(connection, created.id).catch(() => null);
+      if (checked?.health === "healthy") {
+        res.status(201).json({ proxy: checked });
+        return;
+      }
+      const current = await listMuse4aiProxies(connection)
+        .then((proxies) => proxies.find((proxy) => proxy.id === created.id))
+        .catch(() => null);
+      if (current === undefined) throw new Muse4aiApiError(409, "muse4ai_proxy_test_failed");
+      if (current && current.account_count === 0 && ["failed", "untested"].includes(current.health)) {
+        const removed = await deleteMuse4aiProxy(connection, created.id).catch(() => null);
+        if (removed?.deleted) throw new Muse4aiApiError(409, "muse4ai_proxy_test_failed");
+      }
+      throw new Muse4aiApiError(409, "muse4ai_proxy_test_unconfirmed");
     } catch (error) {
       sendConnectionError(res, error, true);
     }

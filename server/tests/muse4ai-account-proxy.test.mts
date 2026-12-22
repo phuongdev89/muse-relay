@@ -188,7 +188,7 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
       // Simulate M4A contract: failed proxy test returns HTTP 200 with health: "failed"
       const tested = {
         ...proxies[idx],
-        health: id === "px-1" ? "healthy" : "failed",
+        health: proxies[idx].host === "127.0.0.3" ? "failed" : "healthy",
         latency_ms: null,
         last_tested_at: "2026-12-20T17:15:00Z",
         last_error: "ECONNREFUSED",
@@ -341,6 +341,14 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
     const createdPx = JSON.parse(createPxText) as { proxy: { id: string; has_auth: boolean } };
     assert.equal(createdPx.proxy.has_auth, true);
 
+    assert.equal(proxies.find((proxy) => proxy.id === createdPx.proxy.id)?.health, "healthy");
+    const rejected = await api("/proxies", "POST", { host: "127.0.0.3", port: 1080 });
+    assert.equal(rejected.status, 409);
+    assert.equal((await rejected.json() as { error: string }).error, "muse4ai_proxy_test_failed");
+    assert.ok(!proxies.some((proxy) => proxy.host === "127.0.0.3"));
+
+    const stored = proxies.find((proxy) => proxy.id === createdPx.proxy.id)!;
+    stored.host = "127.0.0.3"; // A previously healthy, saved proxy can later fail.
     const testPxRes = await api(`/proxies/${createdPx.proxy.id}/test`, "POST");
     assert.equal(testPxRes.status, 200);
     const testPx = await testPxRes.json() as { proxy: { health: string; last_error: string | null } };

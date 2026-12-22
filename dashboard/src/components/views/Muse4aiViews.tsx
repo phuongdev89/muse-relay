@@ -380,6 +380,17 @@ function Muse4aiProxyModal({ proxyToEdit, onClose, onSaved }: {
     toast(vi ? "Đã tự tách thông tin proxy." : "Parsed proxy string.");
   }
 
+  function proxyError(code?: string | null) {
+    if (code === "muse4ai_proxy_test_failed") {
+      return vi ? "Proxy không qua kiểm tra kết nối." : "The proxy failed its connection test.";
+    }
+    if (code === "muse4ai_proxy_test_unconfirmed") {
+      return vi ? "Chưa xác nhận được kết nối. Kiểm tra danh sách proxy trước khi thử lại."
+        : "Connection could not be confirmed. Check the proxy list before retrying.";
+    }
+    return code || t("api.failed");
+  }
+
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (busy) return;
@@ -417,7 +428,7 @@ function Muse4aiProxyModal({ proxyToEdit, onClose, onSaved }: {
           addedCount += 1;
         } else {
           failedLines.push(raw);
-          failErrors.push(`${raw} (${res.error || t("api.failed")})`);
+          failErrors.push(`${i + 1}. ${proxyError(res.error)}`);
         }
         setBulkProgress({ done: i + 1, total: validBulk.length });
       }
@@ -467,7 +478,7 @@ function Muse4aiProxyModal({ proxyToEdit, onClose, onSaved }: {
       });
     setBusy(false);
     if (!result.proxy || result.error) {
-      setError(result.error || t("api.failed"));
+      setError(proxyError(result.error));
       return;
     }
     toast(proxyToEdit
