@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Desk qua Muse4AI
+
+- Mở Desk API và cấp credential theo quyền project. Job Desk ảnh và video dùng kết nối Muse4AI của workspace, với cùng quy tắc phân bổ như Canvas.
+- Lưu trạng thái từng candidate để tiếp tục theo dõi job Muse4AI sau khi Relay khởi động lại. Job Desk Helper đang dở được đánh dấu gián đoạn.
+- Yêu cầu chọn roster Muse4AI cho project cũ còn roster Helper chưa ánh xạ. Công bố khả năng tham chiếu ảnh và hướng dẫn thời lượng trong prompt qua Desk capabilities.
+
 ## [Unreleased] - Kế hoạch Desk qua Muse4AI
 
 - Thêm kế hoạch khôi phục API Desk và chuyển thực thi job Desk sang Muse4AI.

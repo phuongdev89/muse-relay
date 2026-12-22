@@ -19,6 +19,7 @@ import {
 } from "./deskProduction.js";
 import { storeDeskGroupMessage } from "./deskGroupMessages.js";
 import { relayEvents } from "./events.js";
+import { syncStudioM4aGroup } from "./muse4ai/nativeRooms.js";
 import { stableStringify } from "./relay/crypto.js";
 
 function productionRoute(handler: (req: Request, res: Response) => void) {
@@ -44,7 +45,7 @@ export function guardDeskProductionWrite(req: Request): void {
 }
 
 export function mountDeskProduction(router: Router): void {
-  router.post("/projects/:id/production/start", productionRoute((req, res) => {
+  router.post("/projects/:id/production/start", async (req, res) => {
     const { id: credentialId, ownerId } = deskPrincipal(req);
     const projectId = String(req.params.id);
     const operator = deskOperatorFromRequest(req);
@@ -58,9 +59,14 @@ export function mountDeskProduction(router: Router): void {
       deskAudit(req, "production.start", projectId);
       return started;
     }).immediate();
+    const groupId = result.production.group_id;
+    const conversationId = result.production.conversation_id;
+    if (groupId && conversationId) {
+      await syncStudioM4aGroup(projectId, ownerId, groupId, conversationId).catch(() => {});
+    }
     relayEvents.emitToolProjectUpdated(projectId);
     res.json(result);
-  }));
+  });
 
   router.post("/projects/:id/production/heartbeat", productionRoute((req, res) => {
     const { id: credentialId, ownerId } = deskPrincipal(req);

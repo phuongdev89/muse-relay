@@ -122,8 +122,12 @@ test("Studio migrates legacy rosters and dispatches Canvas jobs and group chat t
     assert.equal(existing.status, 200, await existing.clone().text());
     const oldProject = (await existing.json()).project;
     assert.deepEqual(oldProject.muse_recipients, []);
-    assert.equal(oldProject.m4a_account_ids, null);
+    assert.deepEqual(oldProject.m4a_account_ids, []);
     assert.equal(oldProject.production_dispatch_available, true);
+
+    const confirmed = await request(oldPath, "PATCH", { m4a_account_ids: ["m4a-a", "m4a-b"] });
+    assert.equal(confirmed.status, 200, await confirmed.clone().text());
+    assert.deepEqual((await confirmed.json()).project.m4a_account_ids, ["m4a-a", "m4a-b"]);
 
     db.prepare("UPDATE relay_tool_projects SET state_json = ? WHERE id = ?").run(
       JSON.stringify({ scenes: [{ plan: { id: "test-scene" }, startFrame: {}, endFrame: {}, video: {} }] }),

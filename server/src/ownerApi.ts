@@ -1872,6 +1872,10 @@ export function mountOwnerApi(app: Express): void {
           claim_muse_id: m.claim_muse_id ?? null,
           created_at: m.created_at,
         }));
+        const deskDeliveryIds = new Set(messages.filter(m => m.params.desk_agent_delivery === true).map(m => m.id));
+        for (const post of posts) {
+          if (deskDeliveryIds.has(post.message_id)) post.from_kind = "muse";
+        }
 
         const rawResults = db
           .prepare(

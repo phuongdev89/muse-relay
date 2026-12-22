@@ -142,10 +142,10 @@ if (legacyHelperEnabled) {
 
 app.post("/api/openai/test", requireAdminAuth, jsonParser, handleOpenAITest);
 app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
+mountOwnerDeskProduction(app);
 mountTools(app);
 mountAgents(app);
 if (legacyHelperEnabled) {
-  mountOwnerDeskProduction(app);
   registerOfficeRoutes(app);
   mountCinemaManagers(app);
   mountPatches(app);
@@ -166,7 +166,7 @@ mountKocs(app);
 // before the static dashboard fallback.
 mountApiKeys(app);
 mountGateway(app);
-mountDeskCredentials(app, legacyHelperEnabled);
+mountDeskCredentials(app);
 mountStudioResources(app);
 
 const desk = express.Router();
@@ -180,7 +180,7 @@ mountDeskProduction(desk);
 mountDeskStudio(desk);
 mountDeskResources(desk);
 desk.use(handleDeskError);
-if (legacyHelperEnabled) app.use("/api/desk/v1", desk);
+app.use("/api/desk/v1", desk);
 
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "not_found" });
@@ -228,13 +228,13 @@ const stopMuse4aiRooms = startMuse4aiRoomWorker();
 const stopMuse4aiDirect = startMuse4aiDirectWorker();
 const stopMuse4aiQuotaRefresh = startMuse4aiQuotaRefresh();
 startImageJobs();
+startDeskStudioJobs();
 if (legacyHelperEnabled) {
   startMuse4aiPrivateChat();
   startPatchSyncLoop();
   startLeaseSweeper();
   startUsageScheduler();
   startCinemaManagers();
-  startDeskStudioJobs();
 }
 const stopProductionVerbose = legacyHelperEnabled ? startProductionVerbose() : () => {};
 

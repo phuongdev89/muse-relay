@@ -11,7 +11,7 @@ import { getEffectiveMuse4aiModes } from "./accountModes.js";
 import {
   cancelMuse4aiJob, createMuse4aiJob, getMuse4aiJob, getMuse4aiStatus,
   listMuse4aiAccounts, Muse4aiApiError, muse4aiJobMatchesAccount, uploadMuse4aiReference,
-  type Muse4aiAccount,
+  type Muse4aiAccount, type Muse4aiJob,
 } from "./client.js";
 import { getMuse4aiConnection, type Muse4aiConnection } from "./settingsStore.js";
 
@@ -24,6 +24,12 @@ export function studioAccountIds(raw: string | null | undefined): Set<string> | 
 export async function reserveM4aProduction(
   ownerId: string, assigned: Set<string> | null, kind: "chat" | "image" | "video", count: number,
   hasReferences = false, project?: { id: string; contentHash: string },
+  slot?: {
+    excluded: ReadonlySet<string>;
+    preferred?: string;
+    usedInJob: () => ReadonlySet<string>;
+    onSelected: (account: Muse4aiAccount, connection: Muse4aiConnection) => void;
+  },
 ) {
   const connection = getMuse4aiConnection(ownerId);
   if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
@@ -33,6 +39,10 @@ export async function reserveM4aProduction(
   if (status.capabilities?.[capability] !== true) throw new Muse4aiApiError(422, "capability_unavailable");
   const accounts = await listMuse4aiAccounts(connection, status);
   assertM4aConnection(ownerId, connection);
+  if (assigned?.size === 0) throw new Muse4aiApiError(409, "m4a_roster_required");
+  if (slot?.preferred && !accounts.some(account => account.id === slot.preferred && (!assigned || assigned.has(account.id)))) {
+    throw new Muse4aiApiError(400, "invalid_preferred_agent");
+  }
   const loads = getActiveProductionLoadMap(ownerId);
   const speeds = kind === "chat" ? new Map<string, number>() : getAgentLatestSpeedMap(ownerId, kind);
   const filtered = project ? filterEligibleByProjectFailureExclusion(
@@ -54,7 +64,7 @@ export async function reserveM4aProduction(
   `).all(ownerId) as { recipient: string; score: number }[]).map(row => [row.recipient, row.score]));
   const candidates = eligible.flatMap(account => {
     const { id, alias, quota, execution } = account;
-    if ((assigned && !assigned.has(id)) ||
+    if ((assigned && !assigned.has(id)) || slot?.excluded.has(id.toLowerCase()) ||
         alias.toLowerCase() === "auto" || !["ready", "busy"].includes(account.group) ||
         (kind !== "chat" && !account.media_rotation) ||
         !getEffectiveMuse4aiModes(ownerId, connection, account)[kind] || isWorkerInCooldown(ownerId, id)) return [];
@@ -70,23 +80,26 @@ export async function reserveM4aProduction(
       latestSpeedMs: recentSpeeds.get(id.toLowerCase()) ?? speeds.get(id.toLowerCase()) ?? Infinity,
       latestQaScore: scores.get(id.toLowerCase()) ?? -1,
       activeLoad: Math.max(loads.get(id.toLowerCase()) ?? 0, (execution?.running_http ?? 0) + (execution?.running_ui ?? 0)),
+      preferred: slot?.preferred?.toLowerCase() === id.toLowerCase(),
       cap: Math.min(MAX_ACTIVE_TASKS_PER_AGENT, account.max_concurrent || MAX_ACTIVE_TASKS_PER_AGENT),
       randomOrder: Math.random(),
     }];
   });
   const selected: Muse4aiAccount[] = [];
-  const used = new Set<string>();
+  const used = new Set(slot?.usedInJob());
   while (selected.length < count) {
     const available = candidates.filter(candidate => candidate.activeLoad < candidate.cap);
-    const fresh = count > 1 ? available.filter(candidate => !used.has(candidate.item.id)) : [];
+    const fresh = count > 1 || slot ? available.filter(candidate => !used.has(candidate.item.id.toLowerCase())) : [];
     const first = sortByDispatchPolicy(fresh.length ? fresh : available)[0];
     if (!first) throw new Muse4aiApiError(409, "no_m4a_production_slot");
     first.activeLoad = (first.activeLoad ?? 0) + 1;
     selected.push(first.item);
-    used.add(first.item.id);
+    used.add(first.item.id.toLowerCase());
   }
   if (project && filtered) consumeProjectConsecutiveExclusions(project.id, filtered.skippedConsecutive);
-  return { connection, selected, inFlight: reserveInFlightDispatchSlots(ownerId, selected.map(account => account.id)) };
+  if (slot) slot.onSelected(selected[0]!, connection);
+  const inFlight = reserveInFlightDispatchSlots(ownerId, slot ? [] : selected.map(account => account.id));
+  return { connection, selected, inFlight };
 }
 
 function assertM4aConnection(ownerId: string, connection: Muse4aiConnection): void {
@@ -95,34 +108,66 @@ function assertM4aConnection(ownerId: string, connection: Muse4aiConnection): vo
   }
 }
 
+export interface M4aProductionRequest {
+  prompt: string;
+  attachments: string[];
+  idempotencyKey: string;
+}
+
+export class M4aTerminalJobError extends Muse4aiApiError {}
+
 export async function runM4aProduction(input: {
-  ownerId: string; connection: Muse4aiConnection; account: Muse4aiAccount; kind: "chat" | "image" | "video";
+  ownerId: string; connection: Muse4aiConnection; account: Pick<Muse4aiAccount, "id" | "alias">; kind: "chat" | "image" | "video";
   projectId: string; prompt: string; paths?: string[]; idempotencyKey: string; signal: AbortSignal;
   onJobCreated?: (id: string) => void;
+  durable?: {
+    request?: M4aProductionRequest;
+    jobId?: string;
+    prepare: (request: M4aProductionRequest) => void;
+  };
 }) {
   const { ownerId, connection, account, kind, idempotencyKey, signal } = input;
-  const attachments: string[] = [];
-  for (const path of input.paths ?? []) {
+  let job: Muse4aiJob;
+  if (input.durable?.jobId) {
+    assertM4aConnection(ownerId, connection);
+    job = await getMuse4aiJob(input.durable.jobId, connection);
+  } else if (input.durable?.request) {
     signal.throwIfAborted();
     assertM4aConnection(ownerId, connection);
-    if (!getGatewayFileForOwner(path, ownerId)) throw new Muse4aiApiError(404, "file_not_found");
-    const { buffer, name } = readGatewayFileBuffer(path);
-    attachments.push(await uploadMuse4aiReference(buffer, name, connection));
+    // An alias can be reassigned after a restart. Never submit a replay to another account.
+    const current = (await listMuse4aiAccounts(connection)).find(candidate => candidate.id === account.id);
+    if (!current || current.alias !== account.alias) {
+      throw new Muse4aiApiError(409, "m4a_production_account_changed");
+    }
+    signal.throwIfAborted();
+    assertM4aConnection(ownerId, connection);
+    job = await createMuse4aiJob({ kind, account: account.alias, ...input.durable.request }, connection);
+  } else {
+    const attachments: string[] = [];
+    for (const path of input.paths ?? []) {
+      signal.throwIfAborted();
+      assertM4aConnection(ownerId, connection);
+      if (!getGatewayFileForOwner(path, ownerId)) throw new Muse4aiApiError(404, "file_not_found");
+      const { buffer, name } = readGatewayFileBuffer(path);
+      attachments.push(await uploadMuse4aiReference(buffer, name, connection));
+    }
+    signal.throwIfAborted();
+    assertM4aConnection(ownerId, connection);
+    const current = (await listMuse4aiAccounts(connection)).find(candidate => candidate.id === account.id);
+    const roster = db.prepare("SELECT m4a_account_ids_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+      .get(input.projectId, ownerId) as { m4a_account_ids_json: string | null } | undefined;
+    if (!current || current.alias !== account.alias || !roster ||
+        (studioAccountIds(roster.m4a_account_ids_json)?.has(account.id) === false) ||
+        !getEffectiveMuse4aiModes(ownerId, connection, current)[kind] ||
+        (kind !== "chat" && !current.media_rotation)) {
+      throw new Muse4aiApiError(409, "m4a_production_account_changed");
+    }
+    signal.throwIfAborted();
+    assertM4aConnection(ownerId, connection);
+    const request = { prompt: input.prompt, attachments, idempotencyKey };
+    input.durable?.prepare(request);
+    job = await createMuse4aiJob({ kind, account: account.alias, ...request }, connection);
   }
-  signal.throwIfAborted();
-  assertM4aConnection(ownerId, connection);
-  const current = (await listMuse4aiAccounts(connection)).find(candidate => candidate.id === account.id);
-  const roster = db.prepare("SELECT m4a_account_ids_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
-    .get(input.projectId, ownerId) as { m4a_account_ids_json: string | null } | undefined;
-  if (!current || current.alias !== account.alias || !roster ||
-      (studioAccountIds(roster.m4a_account_ids_json)?.has(account.id) === false) ||
-      !getEffectiveMuse4aiModes(ownerId, connection, current)[kind] ||
-      (kind !== "chat" && !current.media_rotation)) {
-    throw new Muse4aiApiError(409, "m4a_production_account_changed");
-  }
-  signal.throwIfAborted();
-  assertM4aConnection(ownerId, connection);
-  let job = await createMuse4aiJob({ kind, account: account.alias, prompt: input.prompt, attachments, idempotencyKey }, connection);
   try {
     if (!muse4aiJobMatchesAccount(job, account.alias)) throw new Muse4aiApiError(502, "muse4ai_job_mismatch");
     input.onJobCreated?.(job.id);
@@ -134,13 +179,13 @@ export async function runM4aProduction(input: {
       }
       if (job.status === "succeeded") return job;
       if (job.status !== "queued" && job.status !== "running") {
-        throw new Muse4aiApiError(502, job.error?.code ?? `m4a_${job.status}`);
+        throw new M4aTerminalJobError(502, job.error?.code ?? `m4a_${job.status}`);
       }
       await delay(1_500, undefined, { signal });
       job = await getMuse4aiJob(job.id, connection);
     }
   } catch (error) {
-    if ((job.status === "running" || job.status === "queued") && muse4aiJobMatchesAccount(job, account.alias)) {
+    if (!input.durable && (job.status === "running" || job.status === "queued") && muse4aiJobMatchesAccount(job, account.alias)) {
       await cancelMuse4aiJob(job.id, connection).catch(() => {});
     }
     throw error;

@@ -10,9 +10,11 @@ export function migrateMuse4aiStudioRoster(db: Database.Database): void {
     }
 
     if (legacyHelperEnabled) return;
+    // An empty M4A roster requires a new selection. NULL would allow every account.
     db.exec(`
       UPDATE relay_tool_projects
-      SET muse_recipients_json = '[]',
+      SET m4a_account_ids_json = COALESCE(m4a_account_ids_json, '[]'),
+          muse_recipients_json = '[]',
           rr_cursors_json = '{"image":0,"video":0,"chat":0}'
       WHERE muse_recipients_json <> '[]';
 

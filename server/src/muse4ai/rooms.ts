@@ -168,6 +168,7 @@ export function submitMuse4aiRoomPost(input: {
   return {
     status: 201,
     body: {
+      id,
       group_id: groupId,
       message_ids: saved.length ? saved : [id],
       status: saved.length ? "pending" : "done",
@@ -327,7 +328,8 @@ function nativeRequestFor(d: Delivery): { prompt: string; conversationId?: strin
     JOIN relay_conversations c ON c.group_id = m.group_id AND c.owner_id = ?
     LEFT JOIN relay_tool_projects t ON t.owner_id = c.owner_id AND t.id = COALESCE(
       (SELECT cm.project_id FROM relay_cinema_managers cm WHERE cm.conversation_id = c.id AND cm.owner_id = c.owner_id),
-      (SELECT s.project_id FROM relay_desk_production_sessions s WHERE s.group_id = c.group_id)
+      (SELECT s.project_id FROM relay_desk_production_sessions s WHERE s.group_id = c.group_id),
+      (SELECT g.project_id FROM relay_desk_project_groups g WHERE g.group_id = c.group_id)
     )
     WHERE m.group_id = ? AND m.account_id = ? COLLATE BINARY
     LIMIT 1

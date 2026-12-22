@@ -4,7 +4,12 @@ import { sha256Hex } from "./apikeys.js";
 import { getOwnerAuth, requireAdminAuth } from "./auth.js";
 import { DeskProductionError } from "./deskProduction.js";
 import { db, insertUsageRow } from "./db.js";
-import { isMuseLive } from "./gateway.js";
+import { getEffectiveMuse4aiModes } from "./muse4ai/accountModes.js";
+import { getMuse4aiStatus, listMuse4aiAccounts, Muse4aiApiError } from "./muse4ai/client.js";
+import { NativeRoomError } from "./muse4ai/nativeRooms.js";
+import { studioAccountIds } from "./muse4ai/production.js";
+import { getMuse4aiConnection } from "./muse4ai/settingsStore.js";
+import { parseTokenMagnitude } from "./productionQuota.js";
 import { buildDeskQualityPresets } from "./productionSettings.js";
 
 interface DeskPrincipal {
@@ -149,6 +154,14 @@ export const requireDeskProject: RequestHandler = (req, _res, next) => {
   next();
 };
 
+export function assertDeskProjectWrite(req: Request): void {
+  const principal = deskPrincipal(req);
+  if (credentialRow("c.id", principal.id)?.owner_id !== principal.ownerId) {
+    throw new DeskError(401, "invalid_desk_credential");
+  }
+  checkProjectScope(principal, req.params.id, true);
+}
+
 export const requireDeskProjectCreate: RequestHandler = (req, _res, next) => {
   if (!deskPrincipal(req).canCreateProjects) throw new DeskError(403, "project_create_required");
   next();
@@ -237,43 +250,46 @@ export function deskCreate(
   return result.created;
 }
 
-export const deskCapabilities: RequestHandler = (req, res) => {
+export const deskCapabilities: RequestHandler = async (req, res) => {
   const principal = deskPrincipal(req);
-  const projects = db.prepare(
-    `SELECT g.project_id, g.scope FROM relay_desk_project_grants g JOIN relay_tool_projects p ON p.id = g.project_id
+  const grants = db.prepare(
+    `SELECT g.project_id, g.scope, p.m4a_account_ids_json, p.muse_recipients_json
+     FROM relay_desk_project_grants g JOIN relay_tool_projects p ON p.id = g.project_id
      WHERE g.credential_id = ? AND p.owner_id = ? AND p.tool_id IN ('cinemaflow', 'ingredients') ORDER BY g.project_id`,
-  ).all(principal.id, principal.ownerId);
-  const available = db.prepare(
-    "SELECT MAX(cap_image) AS image, MAX(cap_video) AS video FROM relay_muses WHERE owner_id = ? AND token_hash IS NOT NULL",
-  ).get(principal.ownerId) as { image: number | null; video: number | null };
-  const museRows = db.prepare(
-    `SELECT recipient, name, cap_chat, cap_image, cap_video, setup_done, last_claim_at, token_rotated_at
-     FROM relay_muses
-     WHERE owner_id = ? AND token_hash IS NOT NULL
-     ORDER BY created_at ASC, recipient ASC`,
-  ).all(principal.ownerId) as Array<{
-    recipient: string;
-    name: string;
-    cap_chat: number;
-    cap_image: number;
-    cap_video: number;
-    setup_done: number;
-    last_claim_at: string | null;
-    token_rotated_at: string | null;
+  ).all(principal.id, principal.ownerId) as Array<{
+    project_id: string; scope: string; m4a_account_ids_json: string | null; muse_recipients_json: string | null;
   }>;
-  const muses = museRows.map((row) => ({
-    recipient: row.recipient,
-    name: row.name,
-    cap_chat: Boolean(row.cap_chat),
-    cap_image: Boolean(row.cap_image),
-    cap_video: Boolean(row.cap_video),
-    setup_done: Boolean(row.setup_done),
-    online: isMuseLive({
-      setup_done: Boolean(row.setup_done),
-      last_claim_at: row.last_claim_at,
-      token_rotated_at: row.token_rotated_at,
-    }),
-  }));
+  const projects = grants.map(({ project_id, scope }) => ({ project_id, scope }));
+  const rosters = grants.flatMap(grant =>
+    grant.m4a_account_ids_json === null && studioAccountIds(grant.muse_recipients_json)?.size
+      ? [] : [studioAccountIds(grant.m4a_account_ids_json)]);
+  const connection = getMuse4aiConnection(principal.ownerId);
+  const canUseRoster = principal.canCreateProjects || rosters.length > 0;
+  const status = connection && canUseRoster ? await getMuse4aiStatus(connection) : null;
+  const accounts = connection && status ? await listMuse4aiAccounts(connection, status) : [];
+  if (connection && getMuse4aiConnection(principal.ownerId)?.id !== connection.id) {
+    throw new DeskError(409, "muse4ai_connection_changed");
+  }
+  const muses = accounts.flatMap(account => {
+    if (!connection || account.alias.toLowerCase() === "auto" ||
+        (!principal.canCreateProjects && !rosters.some(roster => !roster || roster.has(account.id)))) return [];
+    const modes = getEffectiveMuse4aiModes(principal.ownerId, connection, account);
+    const { quota } = account;
+    const online = ["ready", "busy"].includes(account.group) && Boolean(quota && !quota.stale &&
+      quota.tier !== "exhausted" && (
+        (quota.weekly_used_percent !== null && quota.weekly_used_percent < 100) ||
+        (parseTokenMagnitude(quota.additional_remaining_label) ?? 0) > 0
+      ));
+    return [{
+      recipient: account.id,
+      name: account.alias,
+      cap_chat: modes.chat && status?.capabilities?.chat === true,
+      cap_image: modes.image && account.media_rotation,
+      cap_video: modes.video && account.media_rotation,
+      setup_done: ["ready", "busy"].includes(account.group),
+      online,
+    }];
+  });
   const capableImageCount = muses.filter((m) => m.cap_image).length;
   const liveImageCount = muses.filter((m) => m.cap_image && m.online).length;
   const capableVideoCount = muses.filter((m) => m.cap_video).length;
@@ -285,13 +301,48 @@ export const deskCapabilities: RequestHandler = (req, res) => {
     liveVideoCount,
   });
   res.json({
+    api_version: "1.0.0",
     can_create_projects: principal.canCreateProjects,
+    orchestrators: ["desk"],
+    groups_enabled: muses.some(muse => muse.cap_chat && muse.setup_done),
+    polling_interval_ms: 2000,
+    idempotency_ttl_seconds: 86400,
+    idempotency_retention: "credential_lifetime",
     supports_frame_candidate_review: true,
-    supports_character_reference: true,
+    supports_character_reference: capableImageCount > 0 && status?.capabilities?.image_from_text === true,
     quality_presets,
     projects,
-    media: Object.entries(available).filter(([, enabled]) => enabled === 1).map(([kind]) => kind),
+    media: [...(capableImageCount ? ["image"] : []), ...(capableVideoCount ? ["video"] : [])],
     muses,
+    available_agents: muses.map(muse => ({
+      id: muse.recipient,
+      name: muse.name,
+      capabilities: (["chat", "image", "video"] as const).filter(kind => muse[`cap_${kind}`]),
+      live: muse.online,
+    })),
+    image: {
+      enabled: capableImageCount > 0,
+      supports_text: status?.capabilities?.image_from_text === true && capableImageCount > 0,
+      max_reference_assets: status?.capabilities?.image_edit === true && capableImageCount > 0 ? 50 : 0,
+      max_file_size_mb: 20,
+      max_prompt_chars: 4000,
+      supported_aspect_ratios: ["9:16", "16:9", "1:1", "4:5", "3:4"],
+      aspect_ratio_mode: "prompt",
+    },
+    video: {
+      enabled: capableVideoCount > 0,
+      supports_text: status?.capabilities?.video_from_text === true && capableVideoCount > 0,
+      max_reference_assets: status?.capabilities?.video_from_image === true && capableVideoCount > 0 ? 5 : 0,
+      max_file_size_mb: 20,
+      supports_start_end_frames: false,
+      supports_frame_references: status?.capabilities?.video_from_image === true && capableVideoCount > 0,
+      supported_durations_seconds: [4, 5, 6, 7, 8, 9, 10],
+      max_duration_seconds: 10,
+      supported_aspect_ratios: ["9:16", "16:9", "1:1", "4:5", "3:4"],
+      duration_mode: "prompt",
+      aspect_ratio_mode: "prompt",
+    },
+    ...(connection ? {} : { provider_error: "muse4ai_unconfigured" }),
   });
 };
 
@@ -304,7 +355,7 @@ interface CredentialSummary {
   revoked_at: string | null;
 }
 
-export function mountDeskCredentials(app: Express, canIssue = true): void {
+export function mountDeskCredentials(app: Express): void {
   const router = express.Router();
   router.use(requireAdminAuth, express.json({ limit: "16kb" }), (_req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
@@ -317,13 +368,12 @@ export function mountDeskCredentials(app: Express, canIssue = true): void {
        FROM relay_desk_credentials WHERE owner_id = ? ORDER BY created_at DESC, id`,
     ).all(getOwnerAuth(req).userId) as CredentialSummary[];
     res.json({
-      can_issue: canIssue,
+      can_issue: true,
       credentials: rows.map((row) => ({ ...row, can_create_projects: Boolean(row.can_create_projects) })),
     });
   });
 
   router.post("/", (req, res) => {
-    if (!canIssue) throw new DeskError(410, "relay_helper_retired");
     const { userId, actorId } = getOwnerAuth(req);
     const { name, can_create_projects: canCreate = false } = req.body ?? {};
     if (typeof name !== "string" || !name.trim() || name.trim().length > 64 || typeof canCreate !== "boolean") {
@@ -344,7 +394,6 @@ export function mountDeskCredentials(app: Express, canIssue = true): void {
   });
 
   router.put("/:id/projects/:projectId", (req, res) => {
-    if (!canIssue) throw new DeskError(410, "relay_helper_retired");
     const { userId, actorId } = getOwnerAuth(req);
     const { id, projectId } = req.params;
     const scope: unknown = req.body?.scope;
@@ -398,15 +447,14 @@ export function mountDeskCredentials(app: Express, canIssue = true): void {
 
 export const handleDeskError: express.ErrorRequestHandler = (error, _req, res, next) => {
   if (res.headersSent) return next(error);
-  if (error instanceof DeskProductionError) {
-    res.status(error.status).json({ error: error.code });
-    return;
-  }
-  if (error instanceof DeskError) {
+  if (error instanceof DeskError || error instanceof DeskProductionError || error instanceof Muse4aiApiError || error instanceof NativeRoomError) {
+    const code = error instanceof NativeRoomError ? error.message : error.code;
     res.status(error.status).json({
-      error: error.code,
-      ...(error.message && error.message !== error.code ? { message: error.message } : {}),
-      ...(error.details ? { details: error.details } : {}),
+      error: code,
+      code,
+      message: error instanceof DeskError ? error.message : code,
+      retryable: code === "no_m4a_production_slot" || error.status === 429 || error.status >= 500,
+      ...(error instanceof DeskError && error.details ? { details: error.details } : {}),
     });
     return;
   }

@@ -358,12 +358,17 @@ export function recordTrustedDeskOwnerMessage(ownerId: string, groupId: string, 
   db.prepare(`
     INSERT OR IGNORE INTO relay_desk_production_inbox (id, project_id, session_id, group_id, text, can_produce, authorized_sequence, created_at)
     SELECT p.message_id, s.project_id, s.id, p.group_id, ?, (s.state = 'active' AND s.expires_ms > ?), s.command_sequence, p.created_at
-    FROM relay_group_posts p
+    FROM (
+      SELECT message_id, group_id, owner_id, from_kind, created_at FROM relay_group_posts WHERE message_id = ?
+      UNION ALL
+      SELECT id, group_id, owner_id, sender_kind, created_at FROM relay_v3_room_posts
+        WHERE id = ? AND json_extract(params, '$.desk_agent_delivery') IS NOT 1
+    ) p
     JOIN relay_desk_production_sessions s ON s.group_id = p.group_id
     JOIN relay_tool_projects t ON t.id = s.project_id AND t.owner_id = p.owner_id
     WHERE p.message_id = ? AND p.owner_id = ? AND p.group_id = ?
       AND p.from_kind = 'owner' AND t.orchestrator = 'desk' AND s.state IN ('active', 'paused')
-  `).run(text, Date.now(), id, ownerId, groupId);
+  `).run(text, Date.now(), id, id, id, ownerId, groupId);
 }
 
 export function reserveDeskMessageEffect(messageId: string, requestHash: string): void {

@@ -12,6 +12,7 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "muse-desk-canvas-sync-"));
 process.env.RELAY_DB_PATH = path.join(tmpDir, "test-relay.db");
 process.env.RELAY_SIGNING_SECRET = "desk-canvas-image-sync-test-secret";
 process.env.FREEZE_SUBMIT = "false";
+process.env.RELAY_OWNER_ID = "";
 
 const { db, dbPath } = await import("../src/db.js");
 const { sha256Hex } = await import("../src/relay/crypto.js");

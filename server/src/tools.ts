@@ -46,11 +46,11 @@ import { randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { isSubmitFrozen, legacyHelperEnabled } from "./env.js";
-import { cancelMuse4aiJob, downloadMuse4aiAsset, listMuse4aiAccounts, Muse4aiApiError } from "./muse4ai/client.js";
-import { reserveM4aProduction, runM4aProduction, studioAccountIds } from "./muse4ai/production.js";
+import { cancelMuse4aiJob, downloadMuse4aiAsset, getMuse4aiJob, listMuse4aiAccounts, Muse4aiApiError, muse4aiJobMatchesAccount, type Muse4aiAccount, type Muse4aiJob } from "./muse4ai/client.js";
+import { M4aTerminalJobError, reserveM4aProduction, runM4aProduction, studioAccountIds, type M4aProductionRequest } from "./muse4ai/production.js";
 import { boundedMuse4aiOutput } from "./muse4ai/rooms.js";
 import { syncStudioM4aGroup } from "./muse4ai/nativeRooms.js";
-import { getMuse4aiConnection } from "./muse4ai/settingsStore.js";
+import { getMuse4aiConnection, type Muse4aiConnection } from "./muse4ai/settingsStore.js";
 import { attachDeskAsset, getDeskAsset, listDeskAssets, registerDeskOutputAsset, resolveDeskAssetPath } from "./deskAssetStore.js";
 import { deskProductionLocksOwner, readDeskProduction, type DeskProduction } from "./deskProduction.js";
 import type { DeskOperatorRequestInfo } from "./deskAuth.js";
@@ -255,6 +255,11 @@ export interface GenerationJobMeta {
   muse_name: string;
   message_id?: string;
   image_job_id?: string;
+  m4a_connection_id?: string;
+  m4a_job_id?: string;
+  m4a_cancelled?: boolean;
+  m4a_request?: M4aProductionRequest;
+  m4a_tried?: string[];
   reassigned?: boolean;
   updated_at?: string;
 }
@@ -481,6 +486,18 @@ function parseJobsMetaJson(raw: string): GenerationJobMeta[] {
         muse_name: typeof item.muse_name === "string" ? item.muse_name : "",
         ...(messageId ? { message_id: messageId } : {}),
         ...(imageJobId ? { image_job_id: imageJobId } : {}),
+        ...(typeof item.m4a_connection_id === "string" ? { m4a_connection_id: item.m4a_connection_id } : {}),
+        ...(typeof item.m4a_job_id === "string" ? { m4a_job_id: item.m4a_job_id } : {}),
+        ...(item.m4a_cancelled === true ? { m4a_cancelled: true } : {}),
+        ...(isRecord(item.m4a_request) && typeof item.m4a_request.prompt === "string" &&
+          typeof item.m4a_request.idempotencyKey === "string" && Array.isArray(item.m4a_request.attachments) &&
+          item.m4a_request.attachments.every((id) => typeof id === "string")
+          ? { m4a_request: {
+            prompt: item.m4a_request.prompt,
+            idempotencyKey: item.m4a_request.idempotencyKey,
+            attachments: item.m4a_request.attachments,
+          } } : {}),
+        ...(Array.isArray(item.m4a_tried) ? { m4a_tried: item.m4a_tried.filter((id) => typeof id === "string") } : {}),
         ...(reassigned ? { reassigned: true } : {}),
         ...(updatedAt ? { updated_at: updatedAt } : {}),
       });
@@ -510,7 +527,11 @@ function rowToGenerationJob(row: ToolGenerationJobDbRow): ToolGenerationJob {
     status,
     expected_count: row.expected_count,
     results: parseResultsJson(row.results_json),
-    jobs: parseJobsMetaJson(row.jobs_meta_json),
+    jobs: parseJobsMetaJson(row.jobs_meta_json).map((slot) => ({
+      index: slot.index, recipient: slot.recipient, muse_name: slot.muse_name,
+      message_id: slot.message_id, image_job_id: slot.image_job_id,
+      reassigned: slot.reassigned, updated_at: slot.updated_at,
+    })),
     last_state_revision:
       typeof row.last_state_revision === "number" && Number.isFinite(row.last_state_revision)
         ? row.last_state_revision
@@ -967,6 +988,7 @@ function abortJobControllers(jobIds: string[]): void {
       }
       activeJobControllers.delete(id);
     }
+    reconcileCancelledDeskM4aJob(id);
   }
 }
 
@@ -2814,7 +2836,7 @@ export class StudioError extends Error {
 
 export type StudioOrchestrator = "desk" | "cinema_manager";
 
-async function validateStudioM4aRoster(ownerId: string, input: unknown): Promise<string | null> {
+export async function validateStudioM4aRoster(ownerId: string, input: unknown): Promise<string | null> {
   if (input !== null && (
     !Array.isArray(input) || input.some((id) => typeof id !== "string" || !id.trim()) ||
     new Set(input).size !== input.length
@@ -5735,141 +5757,6 @@ const expireTimedOutRelayMessageTx = db.transaction(
   },
 );
 
-const releaseDeskJobSlotForRetryTx = db.transaction(
-  (jobId: string, projectId: string, ownerId: string, slotIndex: number): boolean => {
-    const current = getStudioJobRow(projectId, ownerId, jobId);
-    if (!current || (current.status !== "queued" && current.status !== "running")) return false;
-    const meta = parseJobsMetaJson(current.jobs_meta_json);
-    const targetSlot = meta.find((item) => item.index === slotIndex);
-    if (targetSlot?.message_id) {
-      expireTimedOutRelayMessageTx.immediate(targetSlot.message_id, ownerId, "slot_reassigned");
-    }
-    const now = new Date().toISOString();
-    const updatedMeta = meta.map((item) =>
-      item.index === slotIndex
-        ? { index: item.index, recipient: "", muse_name: "", reassigned: true, updated_at: now }
-        : item,
-    );
-    db.prepare(
-      "UPDATE relay_tool_generation_jobs SET jobs_meta_json = ?, updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
-    ).run(JSON.stringify(updatedMeta), now, jobId, projectId, ownerId);
-    return true;
-  },
-);
-
-type ReserveSingleSlotResult =
-  | { status: "reserved"; muse: MuseRow }
-  | { status: "wait"; nextCooldownMs: number | null }
-  | { status: "exhausted" }
-  | { status: "aborted" };
-
-const reserveSingleDeskSlotTx = db.transaction(
-  (opts: {
-    jobId: string;
-    projectId: string;
-    ownerId: string;
-    kind: "image" | "video";
-    slotIndex: number;
-    excludedRecipients?: ReadonlySet<string>;
-    preferredRecipient?: string;
-    contentHash?: string;
-    consumeConsecutive?: boolean;
-  }): ReserveSingleSlotResult => {
-    const current = getStudioJobRow(opts.projectId, opts.ownerId, opts.jobId);
-    if (!current || (current.status !== "queued" && current.status !== "running")) {
-      return { status: "aborted" };
-    }
-    const project = getStudioProjectRow(opts.projectId, opts.ownerId);
-    const excluded = opts.excludedRecipients;
-    const capable = resolveConfiguredProjectMuses(project).filter(
-      (muse) =>
-        museSupportsKind(muse, opts.kind) &&
-        !(excluded?.has(muse.recipient.toLowerCase()) ?? false),
-    );
-    const liveCapable = capable.filter((muse) => isMuseLive(muse));
-    if (liveCapable.length === 0) return { status: "exhausted" };
-    const { eligible } = selectNonExhaustedAgents(opts.ownerId, liveCapable);
-    if (eligible.length === 0) return { status: "exhausted" };
-
-    const meta = parseJobsMetaJson(current.jobs_meta_json);
-    const results = parseResultsJson(current.results_json);
-    const usedInJob = new Set<string>();
-    for (const item of meta) {
-      if (item.index !== opts.slotIndex && item.recipient.trim()) {
-        usedInJob.add(item.recipient.toLowerCase());
-      }
-    }
-    for (const res of results) {
-      if (
-        res.index !== opts.slotIndex &&
-        res.recipient.trim() &&
-        res.file_paths.some((p) => typeof p === "string" && p.trim().length > 0)
-      ) {
-        usedInJob.add(res.recipient.toLowerCase());
-      }
-    }
-
-    const isMultiCandidateJob = Math.max(current.expected_count, meta.length) > 1;
-    const picked = reserveMuseRoundRobinTx.immediate(
-      opts.projectId,
-      opts.ownerId,
-      opts.kind,
-      eligible,
-      1,
-      opts.preferredRecipient,
-      usedInJob,
-      isMultiCandidateJob,
-      opts.contentHash,
-      opts.consumeConsecutive ?? true,
-    );
-    if (!picked) return { status: "aborted" };
-    const muse = picked[0];
-    if (!muse) {
-      const failureCheck = filterEligibleByProjectFailureExclusion(
-        opts.projectId,
-        eligible,
-        opts.contentHash,
-      );
-      if (
-        (failureCheck.eligible.length === 0 && failureCheck.skippedConsecutive.length === 0) ||
-        (eligible.length <= 1 && failureCheck.eligible.length === 0)
-      ) {
-        return { status: "exhausted" };
-      }
-      const earliestExpiry = getEarliestCooldownExpiryMs(
-        opts.ownerId,
-        eligible.map((m) => m.recipient),
-      );
-      return {
-        status: "wait",
-        nextCooldownMs:
-          earliestExpiry !== null
-            ? Math.max(50, earliestExpiry - Date.now())
-            : failureCheck.skippedConsecutive.length > 0
-              ? 10
-              : null,
-      };
-    }
-
-    const now = new Date().toISOString();
-    const updatedMeta = meta.map((item) =>
-      item.index === opts.slotIndex
-        ? {
-            index: item.index,
-            recipient: muse.recipient,
-            muse_name: muse.name,
-            ...(item.reassigned ? { reassigned: true } : {}),
-            updated_at: now,
-          }
-        : item,
-    );
-    db.prepare(
-      "UPDATE relay_tool_generation_jobs SET jobs_meta_json = ?, updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
-    ).run(JSON.stringify(updatedMeta), now, opts.jobId, opts.projectId, opts.ownerId);
-    return { status: "reserved", muse };
-  },
-);
-
 function assignGenerationMuses(
   project: ToolProjectDbRow,
   kind: "image" | "video",
@@ -6765,7 +6652,7 @@ function ensureStudioProductionIdle(projectId: string, ownerId: string): void {
 }
 
 export const patchDeskStudioProject = db.transaction(
-  (projectId: string, ownerId: string, raw: unknown, deskOperator?: DeskOperatorRequestInfo): ToolProjectRecord => {
+  (projectId: string, ownerId: string, raw: unknown, deskOperator?: DeskOperatorRequestInfo, m4aAccountIdsJson?: string | null): ToolProjectRecord => {
     if (!isRecord(raw)) throw new StudioError(400, "invalid_body");
     const current = getStudioProjectRow(projectId, ownerId);
     const orchestrator = parseStudioOrchestrator(raw.orchestrator, current.orchestrator);
@@ -6793,6 +6680,10 @@ export const patchDeskStudioProject = db.transaction(
       const controllers = new Set([manager?.controller_recipient, manager?.secondary_controller_recipient]);
       recipients = JSON.stringify(check.recipients.filter((recipient) => !controllers.has(recipient)));
     }
+    if (m4aAccountIdsJson !== undefined) {
+      ensureStudioProductionIdle(projectId, ownerId);
+      recipients = "[]";
+    }
     if (raw.llm_managed !== undefined && typeof raw.llm_managed !== "boolean") {
       throw new StudioError(400, "invalid_llm_managed");
     }
@@ -6807,6 +6698,7 @@ export const patchDeskStudioProject = db.transaction(
       description: description.trim(),
       openaiAgentId: agentId,
       museRecipientsJson: recipients,
+      m4aAccountIdsJson,
       orchestrator,
       llmManaged,
       now: new Date().toISOString(),
@@ -7723,7 +7615,15 @@ export type DeskJobErrorCode =
   | "worker_quota_exceeded"
   | "worker_timeout"
   | "upstream_error"
-  | "generation_failed";
+  | "generation_failed"
+  | "muse4ai_unconfigured"
+  | "muse4ai_connection_changed"
+  | "capability_unavailable"
+  | "m4a_roster_required"
+  | "no_m4a_production_slot"
+  | "desk_job_interrupted"
+  | "provider_error"
+  | "m4a_media_prompt_too_long";
 
 export interface ClassifiedDeskJobError {
   code: DeskJobErrorCode;
@@ -7764,6 +7664,21 @@ export function classifyDeskJobError(rawError: string | null | undefined): Class
   const raw = typeof rawError === "string" ? rawError.trim() : "";
   const lower = raw.toLowerCase();
   const sanitized = sanitizeDiagnosticMessage(raw);
+  const nativeErrors = {
+    muse4ai_unconfigured: ["Muse4AI is not configured for this workspace.", true],
+    muse4ai_connection_changed: ["The Muse4AI connection changed during this job.", false],
+    capability_unavailable: ["Muse4AI does not support this generation mode.", false],
+    m4a_roster_required: ["Confirm the project's Muse4AI roster first.", true],
+    no_m4a_production_slot: ["No eligible Muse4AI worker became available.", true],
+    desk_job_interrupted: ["Desk generation was interrupted before Relay could verify the outcome.", true],
+    provider_error: ["Muse4AI reported a generation failure.", true],
+    m4a_media_prompt_too_long: ["The prompt with aspect and duration guidance exceeds 4000 characters.", false],
+  } as const;
+  if (Object.hasOwn(nativeErrors, lower)) {
+    const code = lower as keyof typeof nativeErrors;
+    const [message, retryable] = nativeErrors[code];
+    return { code, message, retryable };
+  }
   const genericSignals = new Set(["", "muse_job_failed", "muse_generation_failed", "generation_failed"]);
 
   if (
@@ -8246,6 +8161,8 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
   if (project.status === "done") throw new StudioError(409, "project_done");
   if (isCinemaManagerRunningOrWorking(projectId)) throw new StudioError(409, "production_busy");
   if (deskStudioDraining || isSubmitFrozen()) throw new StudioError(503, "submit_frozen");
+  if (!getMuse4aiConnection(ownerId)) throw new StudioError(503, "muse4ai_unconfigured");
+  const roster = checkedDeskM4aRoster(project);
   const state = parseJsonObject(project.state_json);
   const kind = raw.kind;
   if (kind !== "image" && kind !== "video") throw new StudioError(400, "invalid_kind");
@@ -8344,19 +8261,29 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     SUPPORTED_ASPECT_RATIOS.has(videoAspectRatio) ? videoAspectRatio : config.aspect_ratio;
   const aspectRatio = raw.aspect_ratio ?? projectAspectRatio;
   if (typeof aspectRatio !== "string" || !SUPPORTED_ASPECT_RATIOS.has(aspectRatio)) throw new StudioError(400, "invalid_aspect_ratio");
-  const { allCapable, capable, preferredRecipient, excludeRecipients } = validateProjectAgentSelection(project, kind, {
-    preferredAgent: raw.preferred_agent,
-    excludeAgentIds: raw.exclude_agent_ids,
-  });
+  const preferredRecipient = raw.preferred_agent;
+  if (preferredRecipient !== undefined &&
+      (typeof preferredRecipient !== "string" || !preferredRecipient.trim() || (roster && !roster.has(preferredRecipient)))) {
+    throw new StudioError(400, "invalid_preferred_agent");
+  }
+  const excludeRecipients = raw.exclude_agent_ids ?? [];
+  if (!Array.isArray(excludeRecipients) || excludeRecipients.some((id) =>
+    typeof id !== "string" || !id.trim() || (roster && !roster.has(id)),
+  )) {
+    throw new StudioError(400, "invalid_exclude_agent_ids");
+  }
+  if (preferredRecipient && excludeRecipients.includes(preferredRecipient)) {
+    throw new StudioError(400, "preferred_agent_excluded");
+  }
   const countOmitted = raw.count === undefined || raw.count === null;
   const rawCount = countOmitted ? (kind === "video" ? config.video_count : config.image_count) : raw.count;
-  const countLimit = Math.max(10, parseMuseRecipients(project.muse_recipients_json).length);
+  const countLimit = Math.max(10, roster?.size ?? 0);
   if (typeof rawCount !== "number" || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > countLimit) {
     throw new StudioError(400, "invalid_count");
   }
   let count: number = rawCount;
   const requiredMinWorkers =
-    config.quality_tier === "strict" ? computeStrictMinWorkers(allCapable.length) : 1;
+    config.quality_tier === "strict" ? computeStrictMinWorkers(roster?.size ?? count) : 1;
   if (config.quality_tier === "strict" && countOmitted) {
     count = Math.max(count, requiredMinWorkers);
   }
@@ -8395,7 +8322,7 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     throw new StudioError(409, "video_references_changed");
   }
   const rawAssetIds = approvedRefs ?? requestedRefs ?? [];
-  const maxRefs = kind === "image" ? Number.POSITIVE_INFINITY : videoMode === "frames" ? 2 : 5;
+  const maxRefs = kind === "image" ? 50 : videoMode === "frames" ? 2 : 5;
   const assetIds = validateDeskReferenceAssetIds({
     projectId,
     ownerId,
@@ -8438,6 +8365,10 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     raw.review_candidates !== undefined
       ? raw.review_candidates === true
       : config.qa_mode !== "none";
+  deskM4aPrompt(
+    prompt, aspectRatio, videoMode ? { mode: videoMode, duration: durationSeconds } : undefined,
+    kind === "image" && count > 1 && !reviewCandidates ? count - 1 : undefined,
+  );
   if (topUp) {
     if (nodeType === "asset") {
       if (isRecord(assetNode) && hasValidSelectedMedia(assetNode)) {
@@ -8486,19 +8417,11 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
       ...(videoMode ? { video_mode: videoMode } : {}),
     });
   }
-  const liveCapable = capable.filter((muse) => isMuseLive(muse));
-  if (liveCapable.length === 0) {
-    throw new StudioError(503, "no_live_muse", `No Live Muse available for ${kind} generation (${capable.length} capable Muse(s) are standby or offline)`);
-  }
-  const { eligible: eligibleCapable } = selectNonExhaustedAgents(project.owner_id, liveCapable);
-  if (!eligibleCapable.length) {
-    throw new StudioError(409, "agent_quota_exhausted", "Các agent khả dụng đã hết hạn mức.");
-  }
-
   const jobId = randomUUID();
-  const excludedSet = new Set(excludeRecipients.map((r) => r.toLowerCase()));
   const companion = ensureCinemaManagerConversation(projectId, ownerId, false);
   const spec: DeskLaunch = {
+    provider: "muse4ai",
+    contentHash: computeDispatchContentHash({ kind, prompt, refPaths: mergedRefs }),
     prompt, aspectRatio, durationSeconds,
     reviewCandidates,
     topUp,
@@ -8510,7 +8433,7 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     ...(preferredRecipient ? { preferredAgentRecipient: preferredRecipient } : {}),
     ...(excludeRecipients.length > 0 ? { excludeAgentRecipients: excludeRecipients } : {}),
     referenceAssetIds: [...new Set<string>(assetIds)],
-    characterReferencePaths: scopedCharRefs,
+    characterReferencePaths: [...new Set([...scopedCharRefs, ...scopedAssetRefs])],
     ...(videoMode ? { videoMode } : {}),
     ...(nodeType === "asset" && assetNode && targetAssetUid
       ? {
@@ -8590,40 +8513,6 @@ export function enqueueDeskStudioJob(projectId: string, ownerId: string, raw: un
     });
     db.prepare("UPDATE relay_tool_generation_jobs SET desk_launch_json = ? WHERE id = ?")
       .run(JSON.stringify(spec), jobId);
-    const deskContentHash = computeDispatchContentHash({
-      kind,
-      prompt,
-      refPaths: [...explicitReferencePaths, ...scopedCharRefs],
-    });
-    let reservedAny = false;
-    for (let index = 0; index < count; index++) {
-      const slotResult = reserveSingleDeskSlotTx.immediate({
-        jobId,
-        projectId,
-        ownerId,
-        kind,
-        slotIndex: index,
-        excludedRecipients: excludedSet,
-        preferredRecipient,
-        contentHash: deskContentHash,
-        consumeConsecutive: index === count - 1,
-      });
-      if (slotResult.status === "reserved") {
-        reservedAny = true;
-      } else {
-        if (reservedAny && index < count - 1) {
-          const { skippedConsecutive } = filterEligibleByProjectFailureExclusion(
-            projectId,
-            eligibleCapable,
-            deskContentHash,
-          );
-          if (skippedConsecutive.length > 0) {
-            consumeProjectConsecutiveExclusions(projectId, skippedConsecutive);
-          }
-        }
-        break;
-      }
-    }
   }).immediate();
   return { jobId, launch: () => scheduleDeskStudioJob(jobId) };
 }
@@ -8932,6 +8821,7 @@ export const selectDeskStudioFrame = db.transaction(
         db.prepare(
           "UPDATE relay_tool_generation_jobs SET status = 'done', updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
         ).run(now, job.id, projectId, ownerId);
+        abortJobControllers([job.id]);
       }
       updateProjectStateStmt.run(
         JSON.stringify({ ...state, assets }),
@@ -9055,6 +8945,7 @@ export const selectDeskStudioFrame = db.transaction(
       db.prepare(
         "UPDATE relay_tool_generation_jobs SET status = 'done', updated_at = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
       ).run(now, job.id, projectId, ownerId);
+      abortJobControllers([job.id]);
     }
     updateProjectStateStmt.run(
       JSON.stringify({ ...state, scenes }), project.state_revision + 1,
@@ -9097,6 +8988,8 @@ function resolveAssetTargetIndex(
 }
 
 interface DeskLaunch {
+  provider?: "muse4ai";
+  contentHash?: string;
   prompt: string;
   aspectRatio: string;
   durationSeconds: number;
@@ -9123,180 +9016,310 @@ relayEvents.onRelayShutdown(() => {
   deskStudioDraining = true;
 });
 
+function deskM4aPrompt(
+  prompt: string, aspectRatio: string, video?: { mode: "frames" | "ingredients"; duration: number }, variationIndex?: number,
+): string {
+  const guidance = [`Aspect ratio ${aspectRatio}.`];
+  if (video) {
+    guidance.push(`Target duration ${video.duration} seconds.`);
+    if (video.mode === "frames") {
+      guidance.push("Use the first reference for the opening frame and the second for the closing frame.");
+    }
+  }
+  const content = variationIndex === undefined ? prompt : injectShotVariation(prompt, ` (shot angle variation ${variationIndex + 1})`);
+  const result = `${guidance.join(" ")}\n\n${content}`;
+  if (result.length > 4000) throw new StudioError(400, "m4a_media_prompt_too_long");
+  return result;
+}
+
+async function saveDeskM4aOutputs(opts: {
+  ownerId: string; connection: Muse4aiConnection; job: Muse4aiJob;
+  kind: "image" | "video"; threadId: string; signal: AbortSignal;
+}): Promise<string[]> {
+  const { ownerId, connection, job, kind, threadId, signal } = opts;
+  const files: string[] = [];
+  for (const output of job.outputs) {
+    signal.throwIfAborted();
+    if (!output.available || !output.mime.startsWith(`${kind}/`)) continue;
+    if (getMuse4aiConnection(ownerId)?.id !== connection.id) throw new Error("muse4ai_connection_changed");
+    const response = await downloadMuse4aiAsset(output.asset_id, connection);
+    const buffer = await boundedMuse4aiOutput(response);
+    signal.throwIfAborted();
+    if (getMuse4aiConnection(ownerId)?.id !== connection.id) throw new Error("muse4ai_connection_changed");
+    if (buffer.length !== output.bytes) continue;
+    files.push(saveGatewayFile({
+      ownerId, uploaderKind: "api", threadId, filename: output.filename ?? output.asset_id,
+      mimeType: output.mime, buffer, expectedSha256: output.sha256 || undefined,
+    }).gwPath);
+  }
+  if (!files.length) throw new Error("m4a_media_output_missing");
+  return files;
+}
+
+function checkedDeskM4aRoster(project: ToolProjectDbRow): Set<string> | null {
+  const roster = studioAccountIds(project.m4a_account_ids_json);
+  if (roster?.size === 0 || (!roster && parseMuseRecipients(project.muse_recipients_json).length > 0)) {
+    throw new StudioError(409, "m4a_roster_required");
+  }
+  return roster;
+}
+
+function saveDeskM4aSlot(row: ToolGenerationJobDbRow, slot: GenerationJobMeta, allowCancelled = false): void {
+  const saved = db.prepare(`
+    UPDATE relay_tool_generation_jobs
+    SET jobs_meta_json = json_set(jobs_meta_json, ?, json(?)), updated_at = ?
+    WHERE id = ? AND project_id = ? AND owner_id = ?
+      AND (status = 'running' OR (? AND status IN ('cancelled','done')))
+  `).run(`$[${slot.index}]`, JSON.stringify(slot), slot.updated_at, row.id, row.project_id, row.owner_id, Number(allowCancelled));
+  if (!saved.changes) throw new StudioError(409, "job_cancelled");
+}
+
+const deskM4aCancellations = new Map<string, Promise<void>>();
+
+function reconcileCancelledDeskM4aJob(jobId: string): void {
+  const row = db.prepare(`
+    SELECT * FROM relay_tool_generation_jobs
+    WHERE id = ? AND status IN ('cancelled','done') AND json_extract(desk_launch_json, '$.provider') = 'muse4ai'
+  `).get(jobId) as ToolGenerationJobDbRow | undefined;
+  if (!row) return;
+  const completed = new Set(parseResultsJson(row.results_json).map((result) => result.index));
+  for (const slot of parseJobsMetaJson(row.jobs_meta_json)) {
+    if (!slot.m4a_job_id || slot.m4a_cancelled || completed.has(slot.index)) continue;
+    void cancelDeskM4aSlot(row, slot).catch(() => {});
+  }
+}
+
+async function cancelDeskM4aSlot(row: ToolGenerationJobDbRow, slot: GenerationJobMeta): Promise<void> {
+  const connection = getMuse4aiConnection(row.owner_id);
+  const remoteId = slot.m4a_job_id;
+  if (!remoteId || slot.m4a_cancelled || connection?.id !== slot.m4a_connection_id || !connection) return;
+  const key = `${row.id}:${slot.index}:${remoteId}`;
+  const pending = deskM4aCancellations.get(key);
+  if (pending) return pending;
+  const cancel = (async () => {
+    const remote = await getMuse4aiJob(remoteId, connection);
+    if (remote.kind !== row.kind || !muse4aiJobMatchesAccount(remote, slot.muse_name)) return;
+    if (remote.status === "queued" || remote.status === "running") {
+      try {
+        await cancelMuse4aiJob(remoteId, connection);
+      } catch (error) {
+        if (!(error instanceof Muse4aiApiError) || error.status !== 409) throw error;
+        const current = await getMuse4aiJob(remoteId, connection);
+        if (current.status === "queued" || current.status === "running") throw error;
+      }
+    }
+    const now = new Date().toISOString();
+    db.prepare(`
+      UPDATE relay_tool_generation_jobs
+      SET jobs_meta_json = json_set(jobs_meta_json, ?, json('true')), updated_at = ?
+      WHERE id = ? AND project_id = ? AND owner_id = ?
+        AND json_extract(jobs_meta_json, ?) = ?
+    `).run(`$[${slot.index}].m4a_cancelled`, now, row.id, row.project_id, row.owner_id, `$[${slot.index}].m4a_job_id`, remoteId);
+  })();
+  deskM4aCancellations.set(key, cancel);
+  try {
+    await cancel;
+  } finally {
+    deskM4aCancellations.delete(key);
+  }
+}
+
+async function runDeskM4aSlot(
+  row: ToolGenerationJobDbRow, spec: DeskLaunch, index: number, signal: AbortSignal,
+): Promise<GenerateJobResult> {
+  const { id: jobId, owner_id: ownerId, project_id: projectId } = row;
+  const kind = row.kind === "video" ? "video" : "image";
+  const initialSlot = parseJobsMetaJson(row.jobs_meta_json).find((entry) => entry.index === index);
+  if (!initialSlot) throw new Error("desk_job_interrupted");
+  let slot = initialSlot;
+  const excluded = new Set((spec.excludeAgentRecipients ?? []).map((id) => id.toLowerCase()));
+  const tried = new Set(slot.m4a_tried ?? []);
+  const started = Date.now();
+  let lastError: unknown;
+  const attemptTime = getProjectJobTimeoutMs(projectId, ownerId);
+
+  while (!signal.aborted && !deskStudioDraining) {
+    let account: Pick<Muse4aiAccount, "id" | "alias"> = { id: slot.recipient, alias: slot.muse_name };
+    let connection = getMuse4aiConnection(ownerId);
+    if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
+    if (slot.m4a_connection_id && slot.m4a_connection_id !== connection.id) {
+      throw new Muse4aiApiError(409, "muse4ai_connection_changed");
+    }
+    const paths = slot.m4a_request || slot.m4a_job_id ? [] : [
+      ...spec.referenceAssetIds.map((id) => resolveDeskAssetPath(projectId, ownerId, id)),
+      ...(spec.characterReferencePaths ?? []),
+    ];
+    if (paths.some((path) => !path || !getGatewayFileForOwner(path, ownerId))) {
+      throw new StudioError(404, "asset_not_found");
+    }
+    const refs = [...new Set(paths.filter((path): path is string => Boolean(path)))];
+    const contentHash = spec.contentHash ?? computeDispatchContentHash({ kind, prompt: spec.prompt, refPaths: refs });
+    let roster: Set<string> | null;
+    try {
+      roster = checkedDeskM4aRoster(getStudioProjectRow(projectId, ownerId));
+      if (slot.recipient && roster && !roster.has(slot.recipient)) throw new StudioError(409, "m4a_production_account_changed");
+    } catch (error) {
+      await cancelDeskM4aSlot(row, slot).catch(() => {});
+      throw error;
+    }
+    if (!slot.recipient) {
+      try {
+        await reserveM4aProduction(ownerId, roster, kind, 1, refs.length > 0, {
+          id: projectId, contentHash,
+        }, {
+          excluded: new Set([...excluded, ...tried]),
+          preferred: spec.preferredAgentRecipient,
+          usedInJob: () => {
+            const fresh = getStudioJobRow(projectId, ownerId, jobId);
+            if (row.expected_count <= 1 || !fresh) return new Set();
+            return new Set(parseJobsMetaJson(fresh.jobs_meta_json)
+              .filter((entry) => entry.index !== index && entry.recipient)
+              .map((entry) => entry.recipient.toLowerCase()));
+          },
+          onSelected(picked, selectedConnection) {
+            signal.throwIfAborted();
+            if (deskStudioDraining) throw new Error("desk_job_interrupted");
+            const latestRoster = checkedDeskM4aRoster(getStudioProjectRow(projectId, ownerId));
+            if (latestRoster && !latestRoster.has(picked.id)) throw new StudioError(409, "m4a_production_account_changed");
+            account = picked;
+            connection = selectedConnection;
+            slot = {
+              ...slot, recipient: account.id, muse_name: account.alias,
+              m4a_connection_id: connection.id, updated_at: new Date().toISOString(),
+            };
+            saveDeskM4aSlot(row, slot);
+            relayEvents.emitToolProjectUpdated(projectId);
+          },
+        });
+      } catch (error) {
+        if (!(error instanceof Muse4aiApiError) || error.code !== "no_m4a_production_slot") throw error;
+        const remaining = started + DESK_SLOT_WAIT_TIMEOUT_MS - Date.now();
+        if (remaining <= 0) throw lastError ?? error;
+        await relayEvents.waitForProductionSlot(ownerId, Math.min(5_000, remaining), signal);
+        continue;
+      }
+    }
+    const nativePrompt = deskM4aPrompt(
+      spec.prompt, spec.aspectRatio, spec.videoMode ? { mode: spec.videoMode, duration: spec.durationSeconds } : undefined,
+      kind === "image" && row.expected_count > 1 && !spec.reviewCandidates ? index : undefined,
+    );
+    const deadline = AbortSignal.timeout(attemptTime);
+    const attemptConnection = connection;
+    const jobSignal = AbortSignal.any([signal, deadline]);
+    const resume = async () => runM4aProduction({
+      ownerId, projectId, connection: attemptConnection, account, kind, prompt: nativePrompt, paths: refs,
+      idempotencyKey: `desk-${jobId}-${index}-${tried.size}`,
+      signal: jobSignal,
+      durable: {
+        request: slot.m4a_request,
+        jobId: slot.m4a_job_id,
+        prepare(request) {
+          slot = { ...slot, m4a_request: request, updated_at: new Date().toISOString() };
+          saveDeskM4aSlot(row, slot);
+        },
+      },
+      onJobCreated(remoteId) {
+        if (slot.m4a_job_id === remoteId) return;
+        slot = { ...slot, m4a_job_id: remoteId, updated_at: new Date().toISOString() };
+        saveDeskM4aSlot(row, slot, true);
+      },
+    });
+    try {
+      let job: Awaited<ReturnType<typeof resume>>;
+      for (;;) {
+        try {
+          job = await resume();
+          break;
+        } catch (error) {
+          if (signal.aborted || deadline.aborted || error instanceof M4aTerminalJobError) throw error;
+          // A network error can occur after the provider accepted the POST. Keep the same worker and exact body.
+          const transient = !(error instanceof Muse4aiApiError) || error.status >= 500 || error.status === 429;
+          if (!slot.m4a_request || !transient || deskStudioDraining) throw error;
+          await relayEvents.waitForProductionSlot(ownerId, 2_000, jobSignal);
+        }
+      }
+      const files = await saveDeskM4aOutputs({ ownerId, connection, job, kind, threadId: spec.conversationId, signal: jobSignal });
+      recordWorkerSuccess(ownerId, account.id);
+      safeLogManualProduction({
+        projectId, ownerId, role: "agent", name: account.alias, agentRef: account.id,
+        content: `Kết quả ${formatManualTargetLabel({ scene_index: row.scene_index, node_type: row.node_type as GenerationNodeType }, kind)}`,
+        paths: files, preferDeskConversation: true,
+      });
+      return { index, recipient: account.id, muse_name: account.alias, file_paths: files, error: null, duration_ms: Date.now() - started };
+    } catch (error) {
+      if (signal.aborted || deadline.aborted) await cancelDeskM4aSlot(row, slot).catch(() => {});
+      if (signal.aborted) throw new Error("job_cancelled");
+      if (deadline.aborted) throw new Error(slot.m4a_request && !slot.m4a_job_id ? "desk_job_interrupted" : "worker_timeout");
+      if (!(error instanceof M4aTerminalJobError) || !classifyDeskJobError(error.code).retryable) throw error;
+      if (tried.size >= MAX_DESK_FAILOVER_HOPS) throw error;
+      recordWorkerInfraFailure(ownerId, account.id, Date.now());
+      lastError = error;
+      tried.add(account.id.toLowerCase());
+      slot = { index, recipient: "", muse_name: "", m4a_tried: [...tried], reassigned: true, updated_at: new Date().toISOString() };
+      saveDeskM4aSlot(row, slot);
+      relayEvents.emitProductionSlotReleased(ownerId);
+      relayEvents.emitToolProjectUpdated(projectId);
+    }
+  }
+  throw new Error(signal.aborted ? "job_cancelled" : "desk_job_interrupted");
+}
+
 function scheduleDeskStudioJob(jobId: string): void {
   setImmediate(() => {
     if (deskStudioDraining || activeJobControllers.has(jobId)) return;
     const row = db.prepare(
       "SELECT * FROM relay_tool_generation_jobs WHERE id = ? AND status IN ('queued', 'running') AND desk_launch_json IS NOT NULL",
     ).get(jobId) as ToolGenerationJobDbRow | undefined;
-    if (!row?.desk_launch_json) return;
+    if (!row) return;
 
     const projectId = row.project_id;
     const ownerId = row.owner_id;
-    const spec = JSON.parse(row.desk_launch_json) as DeskLaunch;
-    const existingResults = new Map(parseResultsJson(row.results_json).map((result) => [result.index, result]));
-    const agents = parseJobsMetaJson(row.jobs_meta_json);
-    const assigned = agents.map((agent) => ({
-      recipient: agent.recipient,
-      name: agent.muse_name,
-    } as MuseRow));
+    const spec = parseDeskLaunchSafe(row.desk_launch_json);
+    const results = new Map(parseResultsJson(row.results_json).map((result) => [result.index, result]));
+    const slots = parseJobsMetaJson(row.jobs_meta_json);
     const target: GenerationTarget = { scene_index: row.scene_index, node_type: row.node_type as GenerationNodeType };
-    const kind = row.kind === "video" ? "video" : "image";
-    const refPaths = spec.referenceAssetIds.map((id) => resolveDeskAssetPath(projectId, ownerId, id));
-    const explicitReferencePaths = refPaths.filter((filePath): filePath is string => Boolean(filePath));
-    const launchReferencePaths = [
-      ...new Set([
-        ...explicitReferencePaths,
-        ...(spec.characterReferencePaths ?? []).filter((filePath) => Boolean(getGatewayFileForOwner(filePath, ownerId))),
-      ]),
-    ];
-    const maxLaunchRefs = kind === "image" ? Number.POSITIVE_INFINITY : spec.videoMode === "frames" ? 2 : 5;
-    if (Number.isFinite(maxLaunchRefs) && launchReferencePaths.length > maxLaunchRefs) {
-      finalizeGenJobRowStmt.run(
-        "failed",
-        "[]",
-        "reference_asset_limit_exceeded",
-        new Date().toISOString(),
-        jobId,
-        projectId,
-        ownerId,
-      );
+    db.prepare("UPDATE relay_tool_generation_jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'")
+      .run(new Date().toISOString(), jobId);
+    if (spec?.provider !== "muse4ai") {
+      for (const slot of slots) {
+        if (results.has(slot.index)) continue;
+        if (slot.message_id) expireTimedOutRelayMessageTx.immediate(slot.message_id, ownerId, "job_cancelled");
+      }
+      finalizeGenerationJobTx.immediate(jobId, projectId, ownerId, target, Array.from({ length: row.expected_count }, (_, index) =>
+        results.get(index) ?? {
+          index, recipient: slots[index]?.recipient ?? "", muse_name: slots[index]?.muse_name ?? "",
+          file_paths: [], error: "desk_job_interrupted",
+        },
+      ));
       relayEvents.emitToolProjectUpdated(projectId);
       return;
     }
     const controller = new AbortController();
     activeJobControllers.set(jobId, controller);
-    db.prepare("UPDATE relay_tool_generation_jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'")
-      .run(new Date().toISOString(), jobId);
     relayEvents.emitToolProjectUpdated(projectId);
-
-    const startJob = async (initialAgent: MuseRow, index: number): Promise<GenerateJobResult> => {
-      const completed = existingResults.get(index);
-      if (completed) return completed;
-      let currentAgent = initialAgent;
-      let messageId = agents[index]?.message_id;
-      const triedRecipients = new Set<string>(
-        (spec.excludeAgentRecipients ?? []).map((r) => r.toLowerCase()),
-      );
-      if (currentAgent.recipient.trim()) {
-        triedRecipients.add(currentAgent.recipient.toLowerCase());
-      }
-      let lastError = "upstream_error";
-
-      const slotContentHash = computeDispatchContentHash({
-        kind,
-        prompt: spec.prompt,
-        refPaths: launchReferencePaths,
-      });
-      const acquireSlot = async (): Promise<{ ok: true; muse: MuseRow } | { ok: false; error: string }> => {
-        const waitDeadline = Date.now() + DESK_SLOT_WAIT_TIMEOUT_MS;
-        while (!controller.signal.aborted && !deskStudioDraining) {
-          const res = reserveSingleDeskSlotTx.immediate({
-            jobId,
-            projectId,
-            ownerId,
-            kind,
-            slotIndex: index,
-            excludedRecipients: triedRecipients,
-            preferredRecipient: spec.preferredAgentRecipient,
-            contentHash: slotContentHash,
-          });
-          if (res.status === "reserved") {
-            relayEvents.emitToolProjectUpdated(projectId);
-            return { ok: true, muse: res.muse };
-          }
-          if (res.status === "aborted") {
-            return { ok: false, error: "job_cancelled" };
-          }
-          if (res.status === "exhausted") {
-            return { ok: false, error: lastError };
-          }
-          const remainingMs = waitDeadline - Date.now();
-          if (remainingMs <= 0) {
-            return { ok: false, error: lastError };
-          }
-          const waitMs = Math.min(res.nextCooldownMs ?? 5_000, remainingMs);
-          await relayEvents.waitForProductionSlot(ownerId, waitMs, controller.signal);
-        }
-        return { ok: false, error: "client_disconnected" };
-      };
-
-      for (let hop = 0; hop <= MAX_DESK_FAILOVER_HOPS; hop++) {
-        if (!currentAgent.recipient.trim()) {
-          const acquired = await acquireSlot();
-          if (!acquired.ok) {
-            return toGenerateErrorResult(index, currentAgent, new Error(acquired.error));
-          }
-          currentAgent = acquired.muse;
-          triedRecipients.add(currentAgent.recipient.toLowerCase());
-          messageId = undefined;
-        }
-
-        const live = resolveMuseModelSync(ownerId, currentAgent.recipient);
-        let attemptResult: GenerateJobResult;
-        if (!messageId && (!live || refPaths.some((path) => !path))) {
-          attemptResult = toGenerateErrorResult(
-            index,
-            currentAgent,
-            new Error(!live ? "agent_unavailable" : "asset_not_found"),
-          );
-        } else {
-          attemptResult = await runSingleMuseGenerationJob({
-            ownerId, projectId, targetLabel: formatManualTargetLabel(target, kind),
-            conversationId: spec.conversationId, jobIndex: index,
-            varyShot: !spec.reviewCandidates && row.expected_count > 1,
-            kind, prompt: spec.prompt, aspectRatio: spec.aspectRatio, durationSeconds: spec.durationSeconds,
-            refPaths: launchReferencePaths,
-            videoMode: spec.videoMode,
-            targetMuse: live ?? currentAgent, detachedJobId: jobId, batchToken: `job:${jobId}`, signal: controller.signal, resumeMessageId: messageId,
-          });
-        }
-
-        if (attemptResult.file_paths.some((p) => typeof p === "string" && p.trim().length > 0)) {
-          recordWorkerSuccess(ownerId, currentAgent.recipient);
-          return attemptResult;
-        }
-
-        const classified = classifyDeskJobError(attemptResult.error);
-        if (!classified.retryable || controller.signal.aborted) {
-          return attemptResult;
-        }
-
-        recordWorkerInfraFailure(
-          ownerId,
-          currentAgent.recipient,
-          Date.now(),
-          undefined,
-          getStudioJobRow(projectId, ownerId, jobId)
-            ? parseJobsMetaJson(getStudioJobRow(projectId, ownerId, jobId)!.jobs_meta_json).find(
-                (item) => item.index === index,
-              )?.message_id
-            : undefined,
-        );
-        lastError = attemptResult.error || classified.code;
-
-        if (hop >= MAX_DESK_FAILOVER_HOPS) {
-          return attemptResult;
-        }
-        const currentJob = getStudioJobRow(projectId, ownerId, jobId);
-        if (!currentJob || currentJob.status !== "running") {
-          return attemptResult;
-        }
-        if (!releaseDeskJobSlotForRetryTx.immediate(jobId, projectId, ownerId, index)) {
-          return attemptResult;
-        }
-        currentAgent = { recipient: "", name: "" } as MuseRow;
-        messageId = undefined;
-        relayEvents.emitToolProjectUpdated(projectId);
-      }
-      return toGenerateErrorResult(index, currentAgent, new Error(lastError));
-    };
     void runDetachedGeneration({
-      ownerId, projectId, target, jobId, assignedMuses: assigned, startJob,
+      ownerId, projectId, target, jobId,
+      assignedMuses: Array.from({ length: row.expected_count }, (_, index) => ({
+        recipient: slots[index]?.recipient ?? "", name: slots[index]?.muse_name ?? "",
+      } as MuseRow)),
+      startJob: async (agent, index) => {
+        const previous = results.get(index);
+        if (previous) return previous;
+        try {
+          return await runDeskM4aSlot(row, spec, index, controller.signal);
+        } catch (error) {
+          const current = getStudioJobRow(projectId, ownerId, jobId);
+          const slot = current && parseJobsMetaJson(current.jobs_meta_json).find((entry) => entry.index === index);
+          return toGenerateErrorResult(index, slot ? { recipient: slot.recipient, name: slot.muse_name } as MuseRow : agent, error);
+        }
+      },
       snapshotConversationId: spec.conversationId,
-      completedIndices: new Set(existingResults.keys()),
+      completedIndices: new Set(results.keys()),
+      preserveOnShutdown: true,
     }).catch(() => {
-      finalizeGenJobRowStmt.run("failed", "[]", "generation_worker_failed", new Date().toISOString(), jobId, projectId, ownerId);
+      const current = getStudioJobRow(projectId, ownerId, jobId);
+      if (current?.status !== "running") return;
+      finalizeGenJobRowStmt.run("failed", current.results_json, "generation_worker_failed", new Date().toISOString(), jobId, projectId, ownerId);
       relayEvents.emitToolProjectUpdated(projectId);
     });
   });
@@ -9333,8 +9356,15 @@ export function resolveInterruptedM4aCanvasJobs(): void {
   }
 }
 
-/** A server restart resumes linked messages and dispatches only slots without a relay message. */
+/** Resume provider slots or mark abandoned Helper jobs interrupted. */
 export function startDeskStudioJobs(): void {
+  const cancelled = db.prepare(`
+    SELECT id FROM relay_tool_generation_jobs j
+    WHERE j.status IN ('cancelled','done') AND json_extract(j.desk_launch_json, '$.provider') = 'muse4ai'
+      AND EXISTS (SELECT 1 FROM json_each(j.jobs_meta_json)
+        WHERE json_extract(value, '$.m4a_job_id') IS NOT NULL AND json_extract(value, '$.m4a_cancelled') IS NULL)
+  `).all() as Array<{ id: string }>;
+  for (const row of cancelled) reconcileCancelledDeskM4aJob(row.id);
   const rows = db.prepare(
     "SELECT id FROM relay_tool_generation_jobs WHERE status IN ('queued', 'running') AND desk_launch_json IS NOT NULL",
   ).all() as Array<{ id: string }>;
@@ -9350,11 +9380,13 @@ async function runDetachedGeneration(opts: {
   startJob: (agent: MuseRow, index: number) => Promise<GenerateJobResult>;
   snapshotConversationId: string;
   completedIndices?: ReadonlySet<number>;
+  preserveOnShutdown?: boolean;
 }) {
   const { ownerId, projectId, target, jobId } = opts;
   try {
     const results = await Promise.all(opts.assignedMuses.map(async (agent, index) => {
       const result = await opts.startJob(agent, index).catch((error: unknown) => toGenerateErrorResult(index, agent, error));
+      if (opts.preserveOnShutdown && deskStudioDraining && result.file_paths.length === 0) return result;
       const merge = opts.completedIndices?.has(index) ? null : mergeGenerationResultTx.immediate(jobId, projectId, ownerId, target, result);
       if (result.file_paths.length > 0 || !isWorkerInCooldown(ownerId, result.recipient)) {
         relayEvents.emitProductionSlotReleased(ownerId);
@@ -9362,6 +9394,7 @@ async function runDetachedGeneration(opts: {
       if (merge) relayEvents.emitToolProjectUpdated(projectId, merge);
       return result;
     }));
+    if (opts.preserveOnShutdown && deskStudioDraining) return { results, finalize: null };
     try {
       captureProductionConversation(opts.snapshotConversationId, ownerId);
     } catch {
@@ -10076,45 +10109,70 @@ export async function generateDeskCharacterReference(
   const targetFromKey = resolveDeskTargetCharacterFromKey(state, characterId);
   const targetExistingCount = readTargetCharacterState(state, targetFromKey).images.length;
   if (targetExistingCount >= 2) throw new StudioError(409, "character_reference_limit");
-  if (req.body.agent_id !== undefined || resolveImageAgentForNode(ownerId, undefined, state.imageAgentId).ok) {
-    const nodeKey = characterId !== undefined && characterId !== null && characterId !== "" ? targetFromKey : "character";
-    await generateWebLlmNodeImage({ ...req.body, node_key: nodeKey }, res, project, ownerId, checkProduction);
-    return;
-  }
-
   if (deskStudioDraining || isSubmitFrozen()) throw new StudioError(503, "submit_frozen");
+  const roster = checkedDeskM4aRoster(project);
+  const preferred = req.body.agent_id;
+  if (preferred !== undefined && (typeof preferred !== "string" || !preferred.trim() || (roster && !roster.has(preferred)))) {
+    throw new StudioError(400, "invalid_agent_id");
+  }
   const rawCount = req.body.count ?? state.genCountPerNode ?? 1;
   const count = Math.max(1, Math.min(Number.isInteger(Number(rawCount)) ? Number(rawCount) : 1, 10));
-  const assignment = await acquireGenerationMusesAsync(project, "image", count, false);
-  const workers = assignment.assigned;
-  if (workers.length === 0) {
-    assignment.inFlight.releaseAll();
-    throw new StudioError(503, "no_live_muse");
-  }
-  let jobResults: Array<{ worker: MuseRow; result: GenerateJobResult }>;
+  const aspectRatio = typeof state.aspectRatio === "string" && SUPPORTED_ASPECT_RATIOS.has(state.aspectRatio)
+    ? state.aspectRatio : "1:1";
+  const makePrompt = (index: number) => deskM4aPrompt(
+    prompt, aspectRatio, undefined, count > 1 ? index : undefined,
+  );
+  makePrompt(count - 1);
+  activeStudioImageRequests.set(projectId, (activeStudioImageRequests.get(projectId) ?? 0) + 1);
+  let jobResults: GenerateJobResult[];
   try {
-    checkProduction();
-    const conversation = ensureCinemaManagerConversation(projectId, ownerId, false);
-    const aspectRatio = typeof state.aspectRatio === "string" ? state.aspectRatio : "1:1";
-    const charRefBatchToken = `req:${randomUUID()}`;
-    jobResults = await Promise.all(
-      workers.map((worker, idx) =>
-        runSingleMuseGenerationJob({
-          ownerId, projectId, conversationId: conversation.conversation_id,
-          targetLabel: "Character reference", jobIndex: idx, varyShot: count > 1,
-          kind: "image", prompt, aspectRatio, durationSeconds: 5,
-          refPaths: [], targetMuse: worker,
-          batchToken: charRefBatchToken,
-          onMessagePersisted: () => assignment.inFlight.releaseRecipient(worker.recipient),
-        }).then((result) => ({ worker, result })),
-      ),
+    const contentHash = computeDispatchContentHash({ kind: "image", prompt, refPaths: [] });
+    const native = await reserveM4aProduction(
+      ownerId, preferred ? new Set([preferred]) : roster, "image", count, false, { id: projectId, contentHash },
     );
+    try {
+      checkProduction();
+      const conversation = ensureCinemaManagerConversation(projectId, ownerId, false);
+      const batchId = randomUUID();
+      jobResults = await Promise.all(native.selected.map(async (account, index): Promise<GenerateJobResult> => {
+        const signal = AbortSignal.timeout(getProjectJobTimeoutMs(projectId, ownerId));
+        const started = Date.now();
+        try {
+          const job = await runM4aProduction({
+            ownerId, projectId, connection: native.connection, account, kind: "image",
+            prompt: makePrompt(index), idempotencyKey: `desk-char-${batchId}-${index}`, signal,
+          });
+          const paths = await saveDeskM4aOutputs({
+            ownerId, connection: native.connection, job, kind: "image", threadId: conversation.conversation_id, signal,
+          });
+          recordWorkerSuccess(ownerId, account.id);
+          return {
+            index, recipient: account.id, muse_name: account.alias, file_paths: paths, error: null, duration_ms: Date.now() - started,
+          };
+        } catch (error) {
+          if (error instanceof M4aTerminalJobError && classifyDeskJobError(error.code).retryable) {
+            recordWorkerInfraFailure(ownerId, account.id, Date.now());
+          }
+          return toGenerateErrorResult(index, { recipient: account.id, name: account.alias } as MuseRow, error);
+        } finally {
+          native.inFlight.releaseRecipient(account.id);
+          relayEvents.emitProductionSlotReleased(ownerId);
+        }
+      }));
+    } finally {
+      native.inFlight.releaseAll();
+    }
+  } catch (error) {
+    if (error instanceof Muse4aiApiError) throw new StudioError(error.status, error.code);
+    throw error;
   } finally {
-    assignment.inFlight.releaseAll();
+    const remaining = (activeStudioImageRequests.get(projectId) ?? 1) - 1;
+    if (remaining > 0) activeStudioImageRequests.set(projectId, remaining);
+    else activeStudioImageRequests.delete(projectId);
   }
   checkProduction();
   const generated: Array<{ imageId: string; candidate: Record<string, unknown> }> = [];
-  for (const { worker, result } of jobResults) {
+  for (const result of jobResults) {
     const filePath = result.file_paths[0];
     if (!filePath) continue;
     const image = getGatewayFileForOwner(filePath, ownerId);
@@ -10123,18 +10181,24 @@ export async function generateDeskCharacterReference(
       imageId: image.id,
       candidate: {
         id: randomUUID(), file_path: filePath,
-        muse_recipient: worker.recipient, muse_name: worker.name, created_at: new Date().toISOString(),
+        muse_recipient: result.recipient, muse_name: result.muse_name, created_at: new Date().toISOString(),
       },
     });
   }
   if (generated.length === 0) {
-    const firstErr = jobResults.find((j) => j.result.error)?.result.error;
+    const firstErr = jobResults.find((entry) => entry.error)?.error;
     throw new StudioError(502, firstErr ?? "image_generation_failed");
   }
   let lastResult: Record<string, unknown> = {};
-  const toAttach = generated.slice(0, Math.max(0, 2 - targetExistingCount));
+  const latest = parseJsonObject(getStudioProjectRow(projectId, ownerId).state_json);
+  if (resolveDeskTargetCharacterFromKey(latest, targetFromKey) !== targetFromKey) {
+    throw new StudioError(409, "character_target_changed");
+  }
+  const available = 2 - readTargetCharacterState(latest, targetFromKey).images.length;
+  if (available <= 0) throw new StudioError(409, "character_reference_limit");
+  const toAttach = generated.slice(0, available);
   for (const item of toAttach) {
-    lastResult = finishGeneratedCharacterReference(projectId, ownerId, item.imageId, item.candidate, prompt, characterId);
+    lastResult = finishGeneratedCharacterReference(projectId, ownerId, item.imageId, item.candidate, prompt, targetFromKey);
   }
   res.json({
     ...lastResult,

@@ -589,7 +589,7 @@ test("validation errors: duration_seconds, prompts, unknown scene, stale revisio
     assert.equal(res.json.error, "invalid_duration_seconds");
   }
 
-  for (const badPrompt of ["", "   ", 123, "x".repeat(4001)]) {
+  for (const badPrompt of ["", "   ", 123, "x".repeat(6001)]) {
     const res = await patchScene(f, "scene-2", { expected_revision: 0, start_prompt: badPrompt });
     assert.equal(res.status, 400);
     assert.equal(res.json.error, "invalid_scene_text");

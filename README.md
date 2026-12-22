@@ -47,6 +47,17 @@ Tạo key trong màn **API Keys** của Relay và dùng nó trong header `Author
 | `POST /v1/chat/completions` | Chat văn bản theo định dạng tương thích OpenAI, có hỗ trợ truyền phản hồi dạng luồng |
 | `GET /v1/openapi.json` | Đọc hợp đồng API của Relay |
 
+## Muse Desk
+
+Chủ workspace cấp Desk credential và quyền theo project trong Dashboard. Muse Desk CLI gửi credential bằng `Authorization: Bearer …` đến `/api/desk/v1`. Relay dùng kết nối Muse4AI của workspace và roster của project để phát job. Project cũ còn roster Helper chưa ánh xạ cần chọn lại tài khoản Muse4AI. CLI đọc `/api/desk/v1/capabilities` để biết kiểu job và khả năng tham chiếu đang có. Muse4AI nhận ảnh tham chiếu và hướng dẫn thời lượng trong prompt.
+
+Kiểm thử hợp đồng với Muse4AI giả lập và SQLite tạm sau khi build server. Bộ kiểm thử cần `ffmpeg` và `ffprobe` trên `PATH`.
+
+```bash
+npm --prefix server run build
+node server/node_modules/tsx/dist/cli.mjs scripts/desk-m4a-tests.mts
+```
+
 ## Dữ liệu và vận hành
 
 Relay dùng SQLite để lưu người dùng, cấu hình kết nối, dự án, lịch sử và ánh xạ hội thoại. DB mặc định ở `data/relay.db`. Dùng `RELAY_DB_PATH` khi cần vị trí riêng. Muse4AI giữ tệp và tham chiếu của kênh trực tiếp. Relay kiểm tra quyền trước khi chuyển tệp kết quả cho người dùng. Các luồng khác, như tài nguyên dự án và agent tạo ảnh, có thể dùng kho tệp Relay.

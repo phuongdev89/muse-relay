@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { Express, RequestHandler } from "express";
 import { getOwnerAuth, requireOwnerAuth } from "../auth.js";
 import { db } from "../db.js";
+import { isDeskProductionGroup, recordTrustedDeskOwnerMessage } from "../deskProduction.js";
 import { readMuse4aiProjectRoster } from "../db/muse4aiProjectAgents.js";
 import { getEffectiveMuse4aiModes } from "./accountModes.js";
 import { studioAccountIds } from "./production.js";
@@ -85,6 +86,25 @@ export async function loadProjectM4aAccounts(projectId: string, ownerId: string)
   }
 }
 
+export async function loadStudioM4aChatAccounts(projectId: string, ownerId: string) {
+  const project = db.prepare("SELECT m4a_account_ids_json, muse_recipients_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?")
+    .get(projectId, ownerId) as { m4a_account_ids_json: string | null; muse_recipients_json: string } | undefined;
+  if (!project) throw new NativeRoomError(404, "project_not_found");
+  const assigned = studioAccountIds(project.m4a_account_ids_json);
+  if (!assigned && studioAccountIds(project.muse_recipients_json)?.size) {
+    throw new NativeRoomError(409, "m4a_roster_required");
+  }
+  const connection = getMuse4aiConnection(ownerId);
+  if (!connection) throw new NativeRoomError(503, "muse4ai_unconfigured");
+  const accounts = (await listMuse4aiAccounts(connection)).filter(account =>
+    (!assigned || assigned.has(account.id)) && !["all", "auto"].includes(account.alias.toLowerCase()) &&
+    getEffectiveMuse4aiModes(ownerId, connection, account).chat);
+  if (getMuse4aiConnection(ownerId)?.id !== connection.id) {
+    throw new NativeRoomError(409, "muse4ai_connection_changed");
+  }
+  return { connection, accounts, roster: project.m4a_account_ids_json };
+}
+
 export async function syncStudioM4aGroup(
   projectId: string, ownerId: string, groupId: string, conversationId: string,
 ): Promise<void> {
@@ -94,7 +114,7 @@ export async function syncStudioM4aGroup(
   if (getMuse4aiConnection(ownerId)?.id !== connection.id) return;
   db.transaction(() => {
     const project = db.prepare(`
-      SELECT m4a_account_ids_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?
+      SELECT m4a_account_ids_json, muse_recipients_json FROM relay_tool_projects WHERE id = ? AND owner_id = ?
       AND (
         EXISTS (SELECT 1 FROM relay_cinema_managers m WHERE m.project_id = ? AND m.owner_id = ?
           AND m.group_id = ? AND m.conversation_id = ?)
@@ -102,15 +122,18 @@ export async function syncStudioM4aGroup(
           AND s.group_id = ?)
       )
     `).get(projectId, ownerId, projectId, ownerId, groupId, conversationId,
-      projectId, groupId) as { m4a_account_ids_json: string | null } | undefined;
+      projectId, groupId) as { m4a_account_ids_json: string | null; muse_recipients_json: string } | undefined;
     const row = db.prepare("SELECT participants FROM relay_conversations WHERE id = ? AND owner_id = ? AND group_id = ?")
       .get(conversationId, ownerId, groupId) as { participants: string } | undefined;
     if (!project || !row) return;
     const assigned = studioAccountIds(project.m4a_account_ids_json);
-    const members = accounts.filter(account => (!assigned || assigned.has(account.id)) &&
+    const requiresConfirmation = !assigned && Boolean(studioAccountIds(project.muse_recipients_json)?.size);
+    const members = accounts.filter(account => !requiresConfirmation && (!assigned || assigned.has(account.id)) &&
       account.alias.toLowerCase() !== "all" && getEffectiveMuse4aiModes(ownerId, connection, account).chat)
       .map(({ id, alias }) => ({ id, alias }));
     const previous = loadNativeM4aGroupMembers(groupId, ownerId);
+    if (db.prepare("SELECT 1 FROM relay_desk_project_groups WHERE project_id = ? AND group_id = ?")
+      .get(projectId, groupId) && isNativeM4aGroup(groupId)) return;
     if (!isNativeM4aGroup(groupId) || JSON.stringify(members) !== JSON.stringify(previous)) {
       setNativeM4aGroupMembers(groupId, ownerId, members);
     }
@@ -195,7 +218,8 @@ export function mountNativeM4aRoomMessages(app: Express, jsonParser: RequestHand
       FROM relay_conversations c
       LEFT JOIN relay_tool_projects t ON t.owner_id = c.owner_id AND t.id = COALESCE(
         (SELECT m.project_id FROM relay_cinema_managers m WHERE m.conversation_id = c.id AND m.owner_id = c.owner_id),
-        (SELECT s.project_id FROM relay_desk_production_sessions s WHERE s.group_id = c.group_id)
+        (SELECT s.project_id FROM relay_desk_production_sessions s WHERE s.group_id = c.group_id),
+        (SELECT g.project_id FROM relay_desk_project_groups g WHERE g.group_id = c.group_id)
       )
       JOIN relay_m4a_rooms r ON r.group_id = c.group_id
       WHERE c.group_id = ? AND c.owner_id = ? LIMIT 1
@@ -232,7 +256,8 @@ export function mountNativeM4aRoomMessages(app: Express, jsonParser: RequestHand
         ? replyTo.message_id : undefined;
       const replyRecipient = resolveGroupReplyMuse(auth.userId, groupId, replyId);
       const defaultToRoom = !replyId && mentions.length === 0 && (members.length === 1 || bound.studio_id !== null);
-      const matches = recordOnly ? [] : members.filter(({ id }) =>
+      const deskGroup = isDeskProductionGroup(auth.userId, groupId);
+      const matches = recordOnly || deskGroup ? [] : members.filter(({ id }) =>
         defaultToRoom || id.toLowerCase() === replyRecipient || named.includes(id.toLowerCase()),
       );
       const nativeAccounts = new Map<string, string>();
@@ -264,14 +289,21 @@ export function mountNativeM4aRoomMessages(app: Express, jsonParser: RequestHand
         ? { sender: replyTo.sender.slice(0, 100), excerpt: replyTo.excerpt.slice(0, 500), ...(replyId ? { message_id: replyId } : {}) }
         : undefined;
       if (quote) params.reply_to = quote;
-      const result = submitMuse4aiRoomPost({
-        groupId, ownerId: auth.userId, ownerName: auth.displayName, text: prompt,
-        params,
-        targets: matches.map(({ id, alias }) => ({ kind: "muse", recipient: id, name: alias })),
-        referencesByRecipient: Object.fromEntries(matches.map(({ id }) => [id, paths])),
-        dispatchKey: requestId,
-        native: { connectionId: connection.id, accounts: nativeAccounts, prompt: prependReplyQuote(privatePrompt, quote) },
-      });
+      const result = db.transaction(() => {
+        const result = submitMuse4aiRoomPost({
+          groupId, ownerId: auth.userId, ownerName: auth.displayName, text: prompt,
+          params,
+          targets: matches.map(({ id, alias }) => ({ kind: "muse", recipient: id, name: alias })),
+          referencesByRecipient: Object.fromEntries(matches.map(({ id }) => [id, paths])),
+          dispatchKey: requestId,
+          native: { connectionId: connection.id, accounts: nativeAccounts, prompt: prependReplyQuote(privatePrompt, quote) },
+        });
+        if (deskGroup && auth.actorId === auth.userId && typeof result.body.id === "string" && prompt.trim()) {
+          recordTrustedDeskOwnerMessage(auth.userId, groupId, result.body.id, prompt.trim());
+        }
+        return result;
+      }).immediate();
+      if (result.status === 201 && deskGroup) relayEvents.emitMuse4aiRoomUpdated(auth.userId, groupId);
       res.status(result.status).json(result.body);
     } catch (error) {
       if (!(error instanceof NativeRoomError || error instanceof Muse4aiApiError)) throw error;
