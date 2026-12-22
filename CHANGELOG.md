@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Điều khiển và tải video trên Timeline embed
+
+- Trang Timeline embed có thanh tua lớn với vạch thời gian, phân cảnh, waveform âm thanh khi trình duyệt đọc được, phím Space và tải từng cảnh hoặc toàn bộ cảnh sẵn sàng dưới dạng ZIP.
+
 ## [Unreleased] - Share Preview Timeline
 
 - Tạo link embed có hạn cho các clip nối vào Timeline trong Canvas. Trang embed mở trực tiếp chỉ với player và thanh timeline kéo tua.

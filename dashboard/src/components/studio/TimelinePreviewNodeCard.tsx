@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
@@ -22,6 +23,7 @@ import {
   TIMELINE_MIN_WIDTH,
   TIMELINE_NODE_KEY,
   type TimelineConnectedVideo,
+  type TimelineSegment,
 } from "../../lib/timelinePreview";
 import type { CinemaFlowEdge, CinemaFlowNodePosition, CinemaFlowSceneState } from "../../types";
 import { LinkIcon, PauseIcon, PlayIcon, RefreshIcon, TrashIcon, VideoIcon } from "../common/Icons";
@@ -53,9 +55,17 @@ export function TimelinePreviewNodeCard(props: TimelineNodeProps) {
   return <TimelinePlayer connectedVideos={connectedVideos} node={props} />;
 }
 
-export function TimelinePlayer({ connectedVideos, node }: {
+export type TimelineTrackDetails = {
+  segments: TimelineSegment[];
+  totalDurationSec: number;
+  activeSegmentIndex: number;
+  blobUrlByPath: Record<string, string>;
+};
+
+export function TimelinePlayer({ connectedVideos, node, renderTrackDetails }: {
   connectedVideos: TimelineConnectedVideo[];
   node?: TimelineNodeProps;
+  renderTrackDetails?: (track: TimelineTrackDetails) => ReactNode;
 }) {
   const {
     position,
@@ -451,6 +461,20 @@ export function TimelinePlayer({ connectedVideos, node }: {
     totalDurationSec,
   ]);
 
+  useEffect(() => {
+    if (!isEmbed) return;
+    const handleSpace = (event: KeyboardEvent) => {
+      if (event.code !== "Space" || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.target instanceof Element && event.target.closest(
+        "button, a, input, textarea, select, summary, [contenteditable], [role=slider]",
+      )) return;
+      event.preventDefault();
+      if (!event.repeat) handleTogglePlay();
+    };
+    window.addEventListener("keydown", handleSpace);
+    return () => window.removeEventListener("keydown", handleSpace);
+  }, [handleTogglePlay, isEmbed]);
+
   const applyMeasuredDuration = useCallback((filePath: string, duration: number) => {
     if (!Number.isFinite(duration) || duration <= 0) return;
     setActualDurations((prev) => {
@@ -619,7 +643,7 @@ export function TimelinePlayer({ connectedVideos, node }: {
       if (segments.length === 0 || totalDurationSec <= 0) return;
       if (e.key === " " || e.key === "Enter") {
         e.preventDefault();
-        handleTogglePlay();
+        if (!isEmbed || !e.repeat) handleTogglePlay();
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         seekToGlobalTime(globalTimeSec - 1);
@@ -634,7 +658,7 @@ export function TimelinePlayer({ connectedVideos, node }: {
         seekToGlobalTime(totalDurationSec);
       }
     },
-    [globalTimeSec, handleTogglePlay, seekToGlobalTime, segments.length, totalDurationSec],
+    [globalTimeSec, handleTogglePlay, isEmbed, seekToGlobalTime, segments.length, totalDurationSec],
   );
 
   const resizeStartRef = useRef<{ startX: number; startWidth: number } | null>(null);
@@ -857,7 +881,8 @@ export function TimelinePlayer({ connectedVideos, node }: {
                 type="button"
                 className="btn btn-xs cf-timeline-play-btn"
                 onClick={handleTogglePlay}
-                title={isPlaying ? "Tạm dừng" : "Phát timeline"}
+                title={`${isPlaying ? "Tạm dừng" : "Phát timeline"}${isEmbed ? " (Space)" : ""}`}
+                aria-keyshortcuts={isEmbed ? "Space" : undefined}
                 aria-label={isPlaying ? "Tạm dừng" : "Phát timeline"}
               >
                 {isPlaying ? <PauseIcon size={13} /> : <PlayIcon size={13} />}
@@ -894,25 +919,29 @@ export function TimelinePlayer({ connectedVideos, node }: {
               onPointerCancel={handleTrackPointerUp}
               onKeyDown={handleTrackKeyDown}
             >
-              <div className="cf-timeline-segments">
-                {segments.map((seg, idx) => {
-                  const widthPct = totalDurationSec > 0 ? (seg.durationSec / totalDurationSec) * 100 : 0;
-                  const isActive = idx === activeSegmentIndex;
-                  const isBuffered = !seg.isGap && Boolean(blobUrlByPath[seg.filePath]);
-                  return (
-                    <div
-                      key={seg.sceneIndex}
-                      className={`cf-timeline-seg${seg.isGap ? " gap" : ""}${isActive ? " active" : ""}${idx % 2 === 1 ? " alt" : ""}${isBuffered ? " buffered" : ""}`}
-                      style={{ width: `${widthPct}%` }}
-                      title={`#${seg.orderNumber} ${seg.nodeName} (${seg.durationSec.toFixed(1)}s)${seg.isGap ? " · Chờ chốt video" : isBuffered ? " · Đã đệm" : ""}`}
-                    >
-                      <span className="cf-timeline-seg-label">
-                        {seg.orderNumber}.{seg.shortLabel}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
+              {renderTrackDetails ? renderTrackDetails({
+                segments, totalDurationSec, activeSegmentIndex, blobUrlByPath,
+              }) : (
+                <div className="cf-timeline-segments">
+                  {segments.map((seg, idx) => {
+                    const widthPct = totalDurationSec > 0 ? (seg.durationSec / totalDurationSec) * 100 : 0;
+                    const isActive = idx === activeSegmentIndex;
+                    const isBuffered = !seg.isGap && Boolean(blobUrlByPath[seg.filePath]);
+                    return (
+                      <div
+                        key={seg.sceneIndex}
+                        className={`cf-timeline-seg${seg.isGap ? " gap" : ""}${isActive ? " active" : ""}${idx % 2 === 1 ? " alt" : ""}${isBuffered ? " buffered" : ""}`}
+                        style={{ width: `${widthPct}%` }}
+                        title={`#${seg.orderNumber} ${seg.nodeName} (${seg.durationSec.toFixed(1)}s)${seg.isGap ? " · Chờ chốt video" : isBuffered ? " · Đã đệm" : ""}`}
+                      >
+                        <span className="cf-timeline-seg-label">
+                          {seg.orderNumber}.{seg.shortLabel}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="cf-timeline-progress" style={{ width: `${progressPct}%` }} />
               <div className="cf-timeline-playhead" style={{ left: `${progressPct}%` }}>

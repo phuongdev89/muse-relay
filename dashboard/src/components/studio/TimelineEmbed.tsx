@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
 import { readTimelineEmbed } from "../../lib/timelineEmbed";
 import { TimelinePlayer } from "./TimelinePreviewNodeCard";
+import { TimelineEmbedDownloads } from "./TimelineEmbedDownloads";
+import { TimelineEmbedTrack } from "./TimelineEmbedTrack";
 import "../views/CinemaFlowCanvas.css";
+import "./TimelineEmbed.css";
 
 export default function TimelineEmbed() {
   const [hash, setHash] = useState(() => window.location.hash);
@@ -14,7 +17,8 @@ export default function TimelineEmbed() {
     const clips = readTimelineEmbed(hash);
     return (
       <main className="cf-timeline-embed" aria-label="Preview Timeline">
-        <TimelinePlayer key={hash} connectedVideos={clips} />
+        <TimelinePlayer key={hash} connectedVideos={clips} renderTrackDetails={(track) => <TimelineEmbedTrack {...track} />} />
+        <TimelineEmbedDownloads key={`downloads-${hash}`} clips={clips} />
       </main>
     );
   } catch {
