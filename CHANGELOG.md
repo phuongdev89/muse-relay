@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Timeline embed tràn chiều rộng
+
+- Mở rộng player và timeline theo toàn bộ chiều rộng cửa sổ hoặc iframe ở chế độ xem mặc định.
+
 ## [Unreleased] - Toàn màn hình và zoom Timeline embed
 
 - Mở trang Timeline embed ở chế độ toàn màn hình, phóng timeline từ 1× đến 16× và cuộn ngang bằng chuột, trackpad hoặc thanh điều hướng.
