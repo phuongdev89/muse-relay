@@ -175,6 +175,39 @@ export async function cancelMuse4aiJob(id: string, connection: Muse4aiConnection
   await request(`/v1/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }, connection);
 }
 
+const MIME_TO_EXT: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/avif": "avif",
+  "image/svg+xml": "svg",
+  "video/mp4": "mp4",
+  "video/webm": "webm",
+  "video/quicktime": "mov",
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/wav": "wav",
+  "audio/ogg": "ogg",
+  "application/pdf": "pdf",
+  "application/json": "json",
+  "text/plain": "txt",
+  "text/csv": "csv",
+  "text/markdown": "md",
+};
+
+/** Appends a file extension derived from `mime` when `filename` lacks one. */
+export function ensureFilenameExtension(filename: string, mime?: string | null): string {
+  const trimmed = filename.trim();
+  if (!trimmed) return trimmed;
+  const lastSegment = trimmed.split("/").pop() ?? trimmed;
+  if (/\.[a-z0-9]{1,10}$/i.test(lastSegment)) return trimmed;
+  const normalizedMime = (mime ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  const ext = MIME_TO_EXT[normalizedMime];
+  return ext ? `${trimmed}.${ext}` : trimmed;
+}
+
 export async function uploadMuse4aiReference(bytes: Buffer, filename: string, connection?: Muse4aiConnection): Promise<string> {
   const response = await request("/v1/references", {
     method: "POST",

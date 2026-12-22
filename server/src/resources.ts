@@ -226,6 +226,7 @@ export async function handleResourceTempLink(
     link,
     name: record.filename,
     size: record.size_bytes,
+    mime_type: record.mime_type,
     path: `gw://${record.id}/${record.filename}`,
   });
 }

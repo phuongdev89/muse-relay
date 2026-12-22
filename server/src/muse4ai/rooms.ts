@@ -16,6 +16,7 @@ import { GROUP_TURN_LIMIT, loadGroupRoster, parseMentionTargets, type GroupFanou
 import {
   createMuse4aiChat,
   downloadMuse4aiAsset,
+  ensureFilenameExtension,
   getMuse4aiJob,
   listMuse4aiAccounts,
   Muse4aiApiError,
@@ -417,7 +418,7 @@ async function saveOutputs(
       }
       paths.push(saveGatewayFile({
         ownerId: d.owner_id, uploaderKind: "api", threadId: d.group_id,
-        filename: output.filename || output.asset_id, mimeType: output.mime, buffer,
+        filename: ensureFilenameExtension(output.filename || output.asset_id, output.mime), mimeType: output.mime, buffer,
         expectedSha256: output.sha256 || undefined,
       }).gwPath);
     } catch (err) {

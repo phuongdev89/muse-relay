@@ -450,14 +450,6 @@ function rememberDims(path: string, d: { w: number; h: number }): void {
 
 function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
   const { lang, t } = useLang();
-  const kind = resourceKind(path);
-  const previewKind = previewKindOf(path);
-  const isDocPreviewable =
-    previewKind === "md" ||
-    previewKind === "text" ||
-    previewKind === "json" ||
-    previewKind === "pdf" ||
-    previewKind === "binary";
   const [temp, setTemp] = useState<ResourceTempLinkResult | null>(null);
   const [thumbUrl, setThumbUrl] = useState<string | null | undefined>(undefined);
   const [fullReady, setFullReady] = useState(false);
@@ -466,6 +458,15 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
   );
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const { downloading, download } = useResourceDownload(path, fileName(path));
+  const extKind = resourceKind(path);
+  const kind = resourceKind(path, temp?.mime_type);
+  const previewKind = previewKindOf(path, temp?.mime_type);
+  const isDocPreviewable =
+    previewKind === "md" ||
+    previewKind === "text" ||
+    previewKind === "json" ||
+    previewKind === "pdf" ||
+    previewKind === "binary";
 
   useEffect(() => {
     let cancelled = false;
@@ -473,16 +474,22 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
     setThumbUrl(undefined);
     setFullReady(false);
     setDims(dimsByPath.get(path) ?? null);
-    if (kind !== "image") {
+    if (extKind !== "image") {
       void getResourceTempLink(path).then((res) => {
         if (!cancelled) setTemp(res);
       });
     }
-    if (kind === "image" || kind === "video") {
-      void getResourceThumbUrl(path, "card").then((url) => {
-        if (!cancelled) setThumbUrl(url);
-      });
-    }
+    return () => {
+      cancelled = true;
+    };
+  }, [path, extKind]);
+
+  useEffect(() => {
+    if (kind !== "image" && kind !== "video") return;
+    let cancelled = false;
+    void getResourceThumbUrl(path, "card").then((url) => {
+      if (!cancelled) setThumbUrl(url);
+    });
     return () => {
       cancelled = true;
     };
@@ -582,7 +589,7 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
             )}
             {kind === "image" && thumbUrl === null && (
               <span className="res-media-fallback" aria-label={name}>
-                <ResourceKindIcon path={path} size={24} />
+                <ResourceKindIcon path={path} mimeType={temp?.mime_type} size={24} />
                 <span>{name}</span>
               </span>
             )}
@@ -606,12 +613,12 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
           aria-label={t("res.previewModalTitle", { name })}
         >
           <span className="res-doc-badge" aria-hidden="true">
-            <ResourceKindIcon path={path} size={16} />
+            <ResourceKindIcon path={path} mimeType={temp?.mime_type} size={16} />
           </span>
           <span className="res-card-info-meta">
             <span className="res-name" title={name}>{name}</span>
             <span className="res-kind">
-              {resourceLabel(path, lang)}
+              {resourceLabel(path, lang, temp?.mime_type)}
               {temp?.size != null ? ` · ${fmtFileSize(temp.size, lang)}` : ""}
             </span>
           </span>
@@ -620,7 +627,7 @@ function ResourceCard({ path, onOpen }: { path: string; onOpen: () => void }) {
         <div className="res-card-info">
           <span className="res-name" title={name}>{name}</span>
           <span className="res-kind">
-            {resourceLabel(path, lang)}
+            {resourceLabel(path, lang, temp?.mime_type)}
             {temp?.size != null ? ` · ${fmtFileSize(temp.size, lang)}` : ""}
           </span>
         </div>
@@ -713,8 +720,9 @@ export function ResourceGallery({
   const clamped = Math.min(Math.max(index, 0), total - 1);
   const path = paths[clamped];
   const name = fileName(path);
-  const previewKind = previewKindOf(path);
-  const temp = previewKind === "image" ? null : (thumbs.get(path) ?? null);
+  const extPreviewKind = previewKindOf(path);
+  const temp = extPreviewKind === "image" ? null : (thumbs.get(path) ?? null);
+  const previewKind = previewKindOf(path, temp?.mime_type);
   const { downloading, download } = useResourceDownload(path, name);
 
   // Prefetch cached preview/card thumbs for images, and temp links ONLY for
@@ -723,17 +731,24 @@ export function ResourceGallery({
   useEffect(() => {
     let cancelled = false;
     const force = attempt > 0;
+    const prefetchImageThumbs = (p: string) => {
+      void getResourceThumbUrl(p, "preview", { force }).then((url) => {
+        if (!cancelled) setImagePreviewUrls((prev) => new Map(prev).set(p, url));
+      });
+      void getResourceThumbUrl(p, "card", { force }).then((url) => {
+        if (!cancelled) setImageCardUrls((prev) => new Map(prev).set(p, url));
+      });
+    };
     for (const p of pathsKey.split("\n")) {
       if (previewKindOf(p) === "image") {
-        void getResourceThumbUrl(p, "preview", { force }).then((url) => {
-          if (!cancelled) setImagePreviewUrls((prev) => new Map(prev).set(p, url));
-        });
-        void getResourceThumbUrl(p, "card", { force }).then((url) => {
-          if (!cancelled) setImageCardUrls((prev) => new Map(prev).set(p, url));
-        });
+        prefetchImageThumbs(p);
       } else {
         void getResourceTempLink(p).then((res) => {
-          if (!cancelled) setThumbs((prev) => new Map(prev).set(p, res));
+          if (cancelled) return;
+          setThumbs((prev) => new Map(prev).set(p, res));
+          if (res.mime_type && previewKindOf(p, res.mime_type) === "image") {
+            prefetchImageThumbs(p);
+          }
         });
       }
     }
@@ -821,7 +836,8 @@ export function ResourceGallery({
   );
 
   const renderBody = (bodyPath: string, stale: boolean) => {
-    if (previewKindOf(bodyPath) === "image") {
+    const tt = thumbs.get(bodyPath) ?? null;
+    if (previewKindOf(bodyPath, tt?.mime_type) === "image") {
       const previewUrl = imagePreviewUrls.get(bodyPath);
       const imgPhase = previewUrl === undefined ? "loading" : previewUrl ? "ready" : "error";
       return (
@@ -834,11 +850,11 @@ export function ResourceGallery({
           downloadSlot={downloadSlot}
           pdfActionsRef={stale ? staleActionsRef : printRef}
           sizeHint={null}
+          mimeType={tt?.mime_type ?? null}
           onReady={stale ? undefined : markReady}
         />
       );
     }
-    const tt = thumbs.get(bodyPath) ?? null;
     return (
       <ResourcePreviewBody
         key={bodyPath}
@@ -850,6 +866,7 @@ export function ResourceGallery({
         downloadSlot={downloadSlot}
         pdfActionsRef={stale ? staleActionsRef : printRef}
         sizeHint={tt?.size ?? null}
+        mimeType={tt?.mime_type ?? null}
         onReady={stale ? undefined : markReady}
       />
     );
@@ -891,7 +908,7 @@ export function ResourceGallery({
         </span>
         <span className="res-chrome-sep" aria-hidden="true">·</span>
         <span className="res-lightbox-sub">
-          {resourceLabel(path, lang)}
+          {resourceLabel(path, lang, temp?.mime_type)}
           {temp?.size != null ? ` · ${fmtFileSize(temp.size, lang)}` : ""}
         </span>
         {total > 1 && (
@@ -974,7 +991,7 @@ export function ResourceGallery({
         <div className={chromeClass("res-filmstrip")} ref={stripRef}>
           {paths.map((p, i) => {
             const tt = thumbs.get(p) ?? null;
-            const k = previewKindOf(p);
+            const k = previewKindOf(p, tt?.mime_type);
             const thumbLink = tt?.link ?? null;
             const imgThumb = k === "image" ? (imageCardUrls.get(p) ?? imagePreviewUrls.get(p) ?? null) : null;
             return (
@@ -993,7 +1010,7 @@ export function ResourceGallery({
                   <video src={thumbLink} preload="metadata" muted playsInline tabIndex={-1} />
                 ) : (
                   <span className="res-thumb-chip" aria-hidden="true">
-                    <ResourceKindIcon path={p} size={22} />
+                    <ResourceKindIcon path={p} mimeType={tt?.mime_type} size={22} />
                   </span>
                 )}
               </button>

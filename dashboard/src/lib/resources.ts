@@ -19,6 +19,16 @@ const EXT_KIND: Record<string, ResourceKind> = {
   zip: "archive", rar: "archive", "7z": "archive", tar: "archive", gz: "archive",
 };
 
+const MIME_KIND: Record<string, ResourceKind> = {
+  "application/pdf": "document",
+  "text/markdown": "document",
+  "text/plain": "document",
+  "application/json": "document",
+  "text/csv": "spreadsheet",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "spreadsheet",
+  "application/zip": "archive",
+};
+
 const KIND_KEY: Record<ResourceKind, I18nKey> = {
   image: "res.image",
   video: "res.video",
@@ -39,12 +49,23 @@ export function isGatewayPath(path: string): boolean {
   return path.trim().startsWith("gw://");
 }
 
-export function resourceKind(path: string): ResourceKind {
-  return EXT_KIND[extOf(path)] ?? "other";
+export function resourceKind(path: string, mimeType?: string | null): ResourceKind {
+  const byExt = EXT_KIND[extOf(path)];
+  if (byExt) return byExt;
+  const mime = (mimeType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!mime) return "other";
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  return MIME_KIND[mime] ?? "other";
 }
 
-export function resourceLabel(path: string, lang: Lang = getStoredLang()): string {
-  return translate(lang, KIND_KEY[resourceKind(path)]);
+export function resourceLabel(
+  path: string,
+  lang: Lang = getStoredLang(),
+  mimeType?: string | null,
+): string {
+  return translate(lang, KIND_KEY[resourceKind(path, mimeType)]);
 }
 
 /** Last path segment, for card titles. */

@@ -11,6 +11,7 @@ import {
 import {
   createMuse4aiChat,
   downloadMuse4aiAsset,
+  ensureFilenameExtension,
   getMuse4aiJob,
   muse4aiAccountFor,
   muse4aiConfigured,
@@ -208,7 +209,7 @@ async function cacheOutputFiles(turn: PrivateTurn, job: Muse4aiJob): Promise<{ p
   const paths: string[] = [];
   const errors: string[] = [];
   for (const output of job.outputs) {
-    const filename = output.filename || output.asset_id;
+    const filename = ensureFilenameExtension(output.filename || output.asset_id, output.mime);
     if (!output.available || output.bytes > MAX_GATEWAY_FILE_BYTES) {
       errors.push(filename);
       continue;

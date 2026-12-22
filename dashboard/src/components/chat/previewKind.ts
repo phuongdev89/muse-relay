@@ -41,13 +41,18 @@ function extOf(path: string): string {
 
 /** Modal body renderer for a resource path (image/video/audio stream directly;
  * pdf streams a blob; md/json/text-ish fetch text; unknown kinds sniff binary). */
-export function previewKindOf(path: string): PreviewKind {
-  const kind = resourceKind(path);
+export function previewKindOf(path: string, mimeType?: string | null): PreviewKind {
+  const kind = resourceKind(path, mimeType);
   if (kind === "image" || kind === "video" || kind === "audio") return kind;
   const ext = extOf(path);
   if (ext === "pdf") return "pdf";
   if (ext === "md" || ext === "markdown") return "md";
   if (ext === "json") return "json";
   if (CODEISH_EXTS.has(ext)) return "text";
+  const mime = (mimeType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mime === "application/pdf") return "pdf";
+  if (mime === "text/markdown") return "md";
+  if (mime === "application/json") return "json";
+  if (mime.startsWith("text/")) return "text";
   return "binary";
 }

@@ -501,8 +501,14 @@ export function UploadIcon({ size = 14, className, style }: IconProps) {
   );
 }
 
-export function ResourceKindIcon({ path, size = 18, className, style }: { path: string } & IconProps) {
-  const kind: ResourceKind = resourceKind(path);
+export function ResourceKindIcon({
+  path,
+  mimeType,
+  size = 18,
+  className,
+  style,
+}: { path: string; mimeType?: string | null } & IconProps) {
+  const kind: ResourceKind = resourceKind(path, mimeType);
   switch (kind) {
     case "image":
       return <ImageIcon size={size} className={className} style={style} />;

@@ -46,7 +46,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { isSubmitFrozen, legacyHelperEnabled } from "./env.js";
-import { cancelMuse4aiJob, downloadMuse4aiAsset, getMuse4aiJob, listMuse4aiAccounts, Muse4aiApiError, muse4aiJobMatchesAccount, type Muse4aiAccount, type Muse4aiJob } from "./muse4ai/client.js";
+import { cancelMuse4aiJob, downloadMuse4aiAsset, ensureFilenameExtension, getMuse4aiJob, listMuse4aiAccounts, Muse4aiApiError, muse4aiJobMatchesAccount, type Muse4aiAccount, type Muse4aiJob } from "./muse4ai/client.js";
 import { M4aTerminalJobError, reserveM4aProduction, reserveM4aProductionWithWait, runM4aProduction, studioAccountIds, type M4aProductionRequest } from "./muse4ai/production.js";
 import { boundedMuse4aiOutput } from "./muse4ai/rooms.js";
 import { syncStudioM4aGroup } from "./muse4ai/nativeRooms.js";
@@ -6482,7 +6482,7 @@ export async function handleProjectGenerate(
           if (buffer.length !== output.bytes) continue;
           paths.push(saveGatewayFile({
             ownerId: auth.userId, uploaderKind: "api", threadId: companion.conversation_id,
-            filename: output.filename ?? output.asset_id, mimeType: output.mime, buffer,
+            filename: ensureFilenameExtension(output.filename || output.asset_id, output.mime), mimeType: output.mime, buffer,
             expectedSha256: output.sha256 || undefined,
           }).gwPath);
         }
@@ -9278,7 +9278,7 @@ async function saveDeskM4aOutputs(opts: {
     if (getMuse4aiConnection(ownerId)?.id !== connection.id) throw new Error("muse4ai_connection_changed");
     if (buffer.length !== output.bytes) continue;
     files.push(saveGatewayFile({
-      ownerId, uploaderKind: "api", threadId, filename: output.filename ?? output.asset_id,
+      ownerId, uploaderKind: "api", threadId, filename: ensureFilenameExtension(output.filename || output.asset_id, output.mime),
       mimeType: output.mime, buffer, expectedSha256: output.sha256 || undefined,
     }).gwPath);
   }

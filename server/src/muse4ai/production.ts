@@ -9,7 +9,7 @@ import {
 } from "../productionQuota.js";
 import { getEffectiveMuse4aiModes } from "./accountModes.js";
 import {
-  cancelMuse4aiJob, createMuse4aiJob, getMuse4aiJob, getMuse4aiStatus,
+  cancelMuse4aiJob, createMuse4aiJob, ensureFilenameExtension, getMuse4aiJob, getMuse4aiStatus,
   listMuse4aiAccounts, Muse4aiApiError, muse4aiJobMatchesAccount, uploadMuse4aiReference,
   type Muse4aiAccount, type Muse4aiJob,
 } from "./client.js";
@@ -193,8 +193,8 @@ export async function runM4aProduction(input: {
         attachments.push(await cached);
         continue;
       }
-      const { buffer, name } = readGatewayFileBuffer(path);
-      const uploadPromise = uploadMuse4aiReference(buffer, name, connection);
+      const { buffer, name, mimeType } = readGatewayFileBuffer(path);
+      const uploadPromise = uploadMuse4aiReference(buffer, ensureFilenameExtension(name, mimeType), connection);
       input.referenceCache?.set(path, uploadPromise);
       try {
         attachments.push(await uploadPromise);

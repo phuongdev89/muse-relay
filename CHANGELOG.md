@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Sửa đuôi tệp đầu ra Muse4AI và preview đính kèm không đuôi trong chat
+
+- Thêm helper `ensureFilenameExtension` trong `server/src/muse4ai/client.ts`: tự động gắn đuôi tệp từ MIME (`image/webp`, `video/mp4`, v.v.) khi lưu đầu ra Muse4AI thiếu `output.filename` (như `saveDeskM4aOutputs`, `server/src/tools.ts`, `privateChat.ts`, `rooms.ts`) và khi tải tệp tham chiếu lên `POST /v1/references` trong `server/src/muse4ai/production.ts`.
+- Trả thêm `mime_type` trong `POST /api/resources/temp-link` (`server/src/resources.ts`, `dashboard/src/lib/api.ts`) và dùng `mimeType` làm fallback phân loại trong `resourceKind`, `resourceLabel`, `previewKindOf`, `ResourceKindIcon`, `ResourceCard`, `MediaLightbox`, `ResourcePreviewBody` để các tệp `gw://` cũ không có đuôi tệp (như project `155821ba` node S05) vẫn hiển thị đúng định dạng và mở được xem trước trong khung chat.
+- Bổ sung kiểm thử `server/tests/m4a-extensionless-ref-preview.test.mts`.
+
 ## [Unreleased] - Studio: gen tất cả mục tiêu, đồng bộ SHA-1 prompt, WebP & badge mention
 
 - Thêm nút “Gen tất cả mục tiêu” trong nhóm thao tác node gia phả (`dashboard/src/components/views/CinemaFlowCanvas.tsx` + `collectEligibleObjectiveTargets` trong `canvasAssets.ts`) để tạo mục tiêu cho toàn bộ node ảnh/video đủ điều kiện có prompt, chặn phát trùng và giữ giới hạn production.
