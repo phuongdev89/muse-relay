@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Tự nhả danh sách khóa project sau 5 phút và cho phép HTTP cho Desktop sync
+
+- Tự động giải phóng bản ghi khóa tài khoản theo project (`relay_project_agent_exclusions`, gồm `failed_content_hashes_json` và `consecutive_blocked`) sau 5 phút kể từ lần ghi nhận lỗi gần nhất (`PROJECT_AGENT_EXCLUSION_TTL_MS`).
+- Cho phép `MUSE4AI_DESKTOP_URL` sử dụng cả `http://` và `https://` trong [`resolveDesktopQuotaConfig`](server/src/muse4ai/quotaRefresh.ts) và hiển thị rõ lỗi `muse4ai_quota_desktop_invalid_url` / `muse4ai_quota_desktop_unavailable` trên UI Agents.
+
 ## [Unreleased] - Sửa làm mới quota Desktop và retry ảnh M4A
 
 - Phân biệt `muse4ai_quota_desktop_unconfigured` với `muse4ai_quota_desktop_invalid_url` khi `MUSE4AI_DESKTOP_URL` dùng HTTP hoặc sai định dạng origin HTTPS.

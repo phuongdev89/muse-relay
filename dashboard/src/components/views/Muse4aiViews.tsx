@@ -1839,6 +1839,10 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
     } else if (result.error === "muse4ai_quota_desktop_unconfigured") {
       setFeedback("error", vi ? "Relay chưa cấu hình đồng bộ Desktop." : "Desktop sync is not configured in Relay.");
       return "unconfigured";
+    } else if (result.error === "muse4ai_quota_desktop_invalid_url") {
+      setFeedback("error", vi ? "URL đồng bộ Desktop không hợp lệ." : "Desktop sync URL is invalid.");
+    } else if (result.error === "muse4ai_quota_desktop_unavailable") {
+      setFeedback("error", vi ? "Không kết nối được Muse4AI Desktop." : "Could not reach Muse4AI Desktop.");
     } else if (result.error === "muse4ai_quota_account_busy") {
       setFeedback("error", vi ? "Tài khoản đang bận." : "Account is busy.");
     } else {

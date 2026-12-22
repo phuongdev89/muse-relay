@@ -571,6 +571,13 @@ export function computeDispatchContentHash(opts: {
   return createHash("sha256").update(normalized).digest("hex");
 }
 
+export const PROJECT_AGENT_EXCLUSION_TTL_MS = 5 * 60_000;
+
+const deleteExpiredProjectExclusionsStmt = db.prepare(
+  `DELETE FROM relay_project_agent_exclusions
+   WHERE project_id = ? AND last_failed_at_ms <= ?`,
+);
+
 const selectProjectExclusionsStmt = db.prepare(
   `SELECT LOWER(recipient) AS recipient, failed_content_hashes_json, consecutive_blocked
    FROM relay_project_agent_exclusions
@@ -660,12 +667,14 @@ export function clearProjectAgentConsecutiveBlock(
   }
 }
 
-/** Returns per-recipient exclusion state for `projectId`. */
+/** Returns per-recipient exclusion state for `projectId`, auto-releasing entries older than 5 minutes. */
 export function getProjectAgentExclusionsMap(
   projectId: string,
+  nowMs = Date.now(),
 ): Map<string, ProjectAgentExclusionState> {
   const map = new Map<string, ProjectAgentExclusionState>();
   if (!projectId) return map;
+  deleteExpiredProjectExclusionsStmt.run(projectId, nowMs - PROJECT_AGENT_EXCLUSION_TTL_MS);
   const rows = selectProjectExclusionsStmt.all(projectId) as Array<{
     recipient: string;
     failed_content_hashes_json: string;

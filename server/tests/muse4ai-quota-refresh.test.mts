@@ -33,7 +33,7 @@ test("quota refresh waits an hour from activity or quota read and picks one olde
   assert.equal(selectAccountForQuotaRefresh(accounts, now, attempts), undefined);
 });
 
-test("resolveDesktopQuotaConfig distinguishes missing config from non-HTTPS or malformed URL", async () => {
+test("resolveDesktopQuotaConfig distinguishes missing config from non-HTTP(S) or malformed URL", async () => {
   const prevUrl = process.env.MUSE4AI_DESKTOP_URL;
   const prevKey = process.env.MUSE4AI_DESKTOP_MIRROR_KEY;
   try {
@@ -43,13 +43,13 @@ test("resolveDesktopQuotaConfig distinguishes missing config from non-HTTPS or m
     assert.equal(missing.ok, false);
     if (!missing.ok) assert.equal(missing.code, "muse4ai_quota_desktop_unconfigured");
 
-    process.env.MUSE4AI_DESKTOP_URL = "http://127.0.0.1:47821";
+    process.env.MUSE4AI_DESKTOP_URL = "ftp://127.0.0.1:47821";
     process.env.MUSE4AI_DESKTOP_MIRROR_KEY = "msk_test_dummy";
-    const httpUrl = resolveDesktopQuotaConfig();
-    assert.equal(httpUrl.ok, false);
-    if (!httpUrl.ok) {
-      assert.equal(httpUrl.code, "muse4ai_quota_desktop_invalid_url");
-      assert.match(httpUrl.reason, /https:\/\//);
+    const ftpUrl = resolveDesktopQuotaConfig();
+    assert.equal(ftpUrl.ok, false);
+    if (!ftpUrl.ok) {
+      assert.equal(ftpUrl.code, "muse4ai_quota_desktop_invalid_url");
+      assert.match(ftpUrl.reason, /http:\/\/ or https:\/\//);
     }
     await assert.rejects(
       () => refreshMuse4aiQuota("acc-1"),
@@ -58,6 +58,11 @@ test("resolveDesktopQuotaConfig distinguishes missing config from non-HTTPS or m
         err.status === 503 &&
         err.code === "muse4ai_quota_desktop_invalid_url",
     );
+
+    process.env.MUSE4AI_DESKTOP_URL = "http://127.0.0.1:47821";
+    const validHttp = resolveDesktopQuotaConfig();
+    assert.equal(validHttp.ok, true);
+    if (validHttp.ok) assert.equal(validHttp.origin.origin, "http://127.0.0.1:47821");
 
     process.env.MUSE4AI_DESKTOP_URL = "https://127.0.0.1:47822/extra";
     const withPath = resolveDesktopQuotaConfig();

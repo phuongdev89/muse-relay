@@ -204,31 +204,39 @@ test("3. Single-agent polling without dispatch never consumes consecutive_blocke
   const hashX = computeDispatchContentHash({ kind: "video", prompt: "Prompt X", refPaths: [] });
   const hashY = computeDispatchContentHash({ kind: "video", prompt: "Prompt Y", refPaths: [] });
 
-  recordProjectAgentFailure(projectId, onlyAgent.recipient, hashX, 3000);
+  const baseNow = Date.now();
+  recordProjectAgentFailure(projectId, onlyAgent.recipient, hashX, baseNow);
 
   // Repeated polls when no dispatch occurs must NOT consume consecutive_blocked
   assert.deepEqual(reserveMuseRoundRobinTx(projectId, ownerId, "video", muses as any, 1, undefined, undefined, undefined, hashY), []);
   assert.deepEqual(reserveMuseRoundRobinTx(projectId, ownerId, "video", muses as any, 1, undefined, undefined, undefined, hashY), []);
-  assert.equal(getProjectAgentExclusionsMap(projectId).get(onlyAgent.recipient)?.consecutiveBlocked, true);
+  assert.equal(getProjectAgentExclusionsMap(projectId, baseNow + 1000).get(onlyAgent.recipient)?.consecutiveBlocked, true);
 
-  // Late success from an older job (dispatched at t=1000 < failedAt=3000) must NOT clear newer consecutive_blocked
-  clearProjectAgentConsecutiveBlock(projectId, onlyAgent.recipient, 1000);
-  assert.equal(getProjectAgentExclusionsMap(projectId).get(onlyAgent.recipient)?.consecutiveBlocked, true);
+  // Late success from an older job (dispatched before failedAt) must NOT clear newer consecutive_blocked
+  clearProjectAgentConsecutiveBlock(projectId, onlyAgent.recipient, baseNow - 2000);
+  assert.equal(getProjectAgentExclusionsMap(projectId, baseNow + 1000).get(onlyAgent.recipient)?.consecutiveBlocked, true);
   assert.deepEqual(reserveMuseRoundRobinTx(projectId, ownerId, "video", muses as any, 1, undefined, undefined, undefined, hashY), []);
+
+  // After 5 minutes (PROJECT_AGENT_EXCLUSION_TTL_MS), both failedHashes and consecutiveBlocked auto-release
+  assert.equal(getProjectAgentExclusionsMap(projectId, baseNow + 5 * 60_000).size, 0);
+  assert.equal(
+    reserveMuseRoundRobinTx(projectId, ownerId, "video", muses as any, 1, undefined, undefined, undefined, hashX)?.[0]?.recipient,
+    onlyAgent.recipient,
+  );
 
   // Once another agent B actually takes a turn, consecutive_blocked is consumed for A
   const { ownerId: owner2, projectId: p2, muses: twoMuses } = seedProjectAndMuses(2);
   const [agentA2, agentB2] = twoMuses as [typeof muses[0], typeof muses[0]];
 
-  // Two concurrent jobs on agentA2: jobOld dispatched at t=1000, jobNew fails at t=3000, jobOld succeeds late at t=4000
-  recordProjectAgentFailure(p2, agentA2.recipient, hashX, 3000);
-  clearProjectAgentConsecutiveBlock(p2, agentA2.recipient, 1000);
-  assert.equal(getProjectAgentExclusionsMap(p2).get(agentA2.recipient)?.consecutiveBlocked, true);
+  // Two concurrent jobs on agentA2: jobOld dispatched earlier, jobNew fails at baseNow, jobOld succeeds late
+  recordProjectAgentFailure(p2, agentA2.recipient, hashX, baseNow);
+  clearProjectAgentConsecutiveBlock(p2, agentA2.recipient, baseNow - 2000);
+  assert.equal(getProjectAgentExclusionsMap(p2, baseNow + 1000).get(agentA2.recipient)?.consecutiveBlocked, true);
 
   // Next turn with different content Y must go to agentB2 (not agentA2), consuming agentA2's 1-turn sit-out
   const turnAfter = reserveMuseRoundRobinTx(p2, owner2, "video", twoMuses as any, 1, undefined, undefined, undefined, hashY);
   assert.equal(turnAfter?.[0]?.recipient, agentB2.recipient);
-  assert.equal(getProjectAgentExclusionsMap(p2).get(agentA2.recipient)?.consecutiveBlocked, false);
+  assert.equal(getProjectAgentExclusionsMap(p2, baseNow + 1000).get(agentA2.recipient)?.consecutiveBlocked, false);
 
   // Turn after that with different content Y allows agentA2 again
   const turnNext = reserveMuseRoundRobinTx(p2, owner2, "video", twoMuses as any, 1, undefined, undefined, undefined, hashY);
@@ -240,17 +248,17 @@ test("3. Single-agent polling without dispatch never consumes consecutive_blocke
   assert.equal(hOrder1, hOrder2);
 
   for (let i = 0; i < 70; i++) {
-    recordProjectAgentFailure(p2, agentA2.recipient, `hash-${i}`, 5000 + i);
+    recordProjectAgentFailure(p2, agentA2.recipient, `hash-${i}`, baseNow + i);
   }
-  const allHashes = getProjectAgentExclusionsMap(p2).get(agentA2.recipient)?.failedHashes;
+  const allHashes = getProjectAgentExclusionsMap(p2, baseNow + 1000).get(agentA2.recipient)?.failedHashes;
   assert.ok(allHashes?.has("hash-0"), "First failed hash must not be evicted past 64");
   assert.ok(allHashes?.has("hash-69"), "Latest failed hash must be present");
 
   // Case: Two agents A and B fail simultaneously -> pool >=2 has 0 eligible -> neither is dispatched immediately
   const { ownerId: owner3, projectId: p3, muses: twoMuses3 } = seedProjectAndMuses(2);
   const [a3, b3] = twoMuses3 as [typeof muses[0], typeof muses[0]];
-  recordProjectAgentFailure(p3, a3.recipient, hashX, 6000);
-  recordProjectAgentFailure(p3, b3.recipient, hashX, 6001);
+  recordProjectAgentFailure(p3, a3.recipient, hashX, baseNow);
+  recordProjectAgentFailure(p3, b3.recipient, hashX, baseNow + 1);
   assert.deepEqual(
     reserveMuseRoundRobinTx(p3, owner3, "video", twoMuses3 as any, 1, undefined, undefined, undefined, hashY),
     [],
@@ -268,17 +276,17 @@ test("3. Single-agent polling without dispatch never consumes consecutive_blocke
     }),
     undefined,
   );
-  assert.equal(getProjectAgentExclusionsMap(p3).get(a3.recipient)?.consecutiveBlocked, true);
-  assert.equal(getProjectAgentExclusionsMap(p3).get(b3.recipient)?.consecutiveBlocked, true);
+  assert.equal(getProjectAgentExclusionsMap(p3, baseNow + 1000).get(a3.recipient)?.consecutiveBlocked, true);
+  assert.equal(getProjectAgentExclusionsMap(p3, baseNow + 1000).get(b3.recipient)?.consecutiveBlocked, true);
 
   // Case: A just failed (consecutive_blocked) and B is excluded for same content (hashX) -> A must NOT be dispatched
   const { ownerId: owner4, projectId: p4, muses: twoMuses4 } = seedProjectAndMuses(2);
   const [a4, b4] = twoMuses4 as [typeof muses[0], typeof muses[0]];
-  recordProjectAgentFailure(p4, b4.recipient, hashX, 7000);
+  recordProjectAgentFailure(p4, b4.recipient, hashX, baseNow);
   // Clear B's consecutive_blocked (e.g. another turn passed), leaving B excluded ONLY for hashX
-  clearProjectAgentConsecutiveBlock(p4, b4.recipient, 7000);
+  clearProjectAgentConsecutiveBlock(p4, b4.recipient, baseNow);
   // Now A fails on hashY -> A has consecutive_blocked=true
-  recordProjectAgentFailure(p4, a4.recipient, hashY, 7100);
+  recordProjectAgentFailure(p4, a4.recipient, hashY, baseNow + 100);
   assert.deepEqual(
     reserveMuseRoundRobinTx(p4, owner4, "video", twoMuses4 as any, 1, undefined, undefined, undefined, hashX),
     [],
@@ -296,7 +304,7 @@ test("3. Single-agent polling without dispatch never consumes consecutive_blocke
     }),
     undefined,
   );
-  assert.equal(getProjectAgentExclusionsMap(p4).get(a4.recipient)?.consecutiveBlocked, true);
+  assert.equal(getProjectAgentExclusionsMap(p4, baseNow + 1000).get(a4.recipient)?.consecutiveBlocked, true);
 });
 
 test("5. Schema upgrade from real main (f6dea66) DB creates relay_project_agent_exclusions and preserves data across restart", () => {
@@ -348,7 +356,7 @@ test("5. Schema upgrade from real main (f6dea66) DB creates relay_project_agent_
       const { initSchema } = await import("./server/src/db/schema.js");
       const { recordProjectAgentFailure } = await import("./server/src/productionQuota.js");
       initSchema(db);
-      recordProjectAgentFailure(${JSON.stringify(projId)}, ${JSON.stringify(rec)}, ${JSON.stringify(hash)}, 99999);
+      recordProjectAgentFailure(${JSON.stringify(projId)}, ${JSON.stringify(rec)}, ${JSON.stringify(hash)}, Date.now());
       db.close();
       `,
     ],
