@@ -899,6 +899,49 @@ export function buildGatewayMuseSignedUrl(
   return cleanBase ? `${cleanBase}${rel}` : rel;
 }
 
+function signTimelineEmbedNoteToken(projectId: string, expUnix: number): string {
+  const secret = fileSigningKey();
+  if (!secret) throw new Error("file_signing_unavailable");
+  return createHmac("sha256", secret)
+    .update(`timeline-embed-note-v1|${projectId}|${expUnix}`)
+    .digest("hex");
+}
+
+/** Builds a signed token (`<projectId>.<expUnix>.<sigHex>`) for reading/writing timeline embed notes. */
+export function buildTimelineEmbedNoteToken(
+  projectId: string,
+  ttlSec = FILE_TOKEN_TTL_SEC,
+): { token: string; expiresAt: number } | null {
+  if (!fileSigningKey() || !UUID_RE.test(projectId)) return null;
+  const cleanId = projectId.trim().toLowerCase();
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const sig = signTimelineEmbedNoteToken(cleanId, exp);
+  return { token: `${cleanId}.${exp}.${sig}`, expiresAt: exp * 1000 };
+}
+
+/** Verifies a timeline embed note token and returns the normalized projectId if valid and unexpired. */
+export function verifyTimelineEmbedNoteToken(token: string): string | null {
+  const secret = fileSigningKey();
+  if (!secret || typeof token !== "string") return null;
+  const parts = token.trim().split(".");
+  if (parts.length !== 3) return null;
+  const [projectId, expRaw, sigHex] = parts;
+  if (!projectId || !UUID_RE.test(projectId) || !expRaw || !/^\d+$/.test(expRaw) || !sigHex || !/^[0-9a-f]{64}$/.test(sigHex)) {
+    return null;
+  }
+  const expUnix = Number(expRaw);
+  if (!Number.isSafeInteger(expUnix) || expUnix + FILE_TOKEN_LEEWAY_SEC < Math.floor(Date.now() / 1000)) {
+    return null;
+  }
+  const cleanId = projectId.toLowerCase();
+  const expected = Buffer.from(signTimelineEmbedNoteToken(cleanId, expUnix), "hex");
+  const presented = Buffer.from(sigHex, "hex");
+  if (expected.length !== presented.length || !timingSafeEqual(expected, presented)) {
+    return null;
+  }
+  return cleanId;
+}
+
 /** Streams a local gateway file with HTTP Range support (`200` or `206`). */
 export function streamGatewayFileToResponse(
   req: Request,

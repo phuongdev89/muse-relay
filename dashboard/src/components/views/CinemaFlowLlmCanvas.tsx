@@ -6000,6 +6000,7 @@ export function CinemaFlowLlmCanvas(props: {
 
           {timelinePreviewNode && (
             <TimelinePreviewNodeCard
+              projectId={project.id}
               position={getNodePos(TIMELINE_NODE_KEY)}
               width={timelinePreviewNode.width ?? TIMELINE_CARD_WIDTH}
               zoom={transform.zoom}

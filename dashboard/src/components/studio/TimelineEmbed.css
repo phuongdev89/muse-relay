@@ -359,3 +359,65 @@
   accent-color: var(--embed-accent);
   cursor: ew-resize;
 }
+
+.embed-note-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--embed-border);
+  background: var(--embed-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.embed-note-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.embed-note-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--embed-ink);
+}
+
+.embed-note-status {
+  font-size: 12px;
+  color: var(--embed-muted);
+}
+
+.embed-note-status.saved {
+  color: #16a34a;
+}
+
+.embed-note-status.error {
+  color: #dc2626;
+}
+
+.embed-note-input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 74px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--embed-border);
+  background: var(--embed-bg);
+  color: var(--embed-ink);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.embed-note-input:focus {
+  outline: 2px solid var(--embed-accent);
+  outline-offset: 1px;
+}
+
+.embed-note-input:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}

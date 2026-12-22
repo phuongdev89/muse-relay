@@ -56,6 +56,7 @@ import { deskProductionLocksOwner, readDeskProduction, type DeskProduction } fro
 import type { DeskOperatorRequestInfo } from "./deskAuth.js";
 import { relayEvents } from "./events.js";
 import { listCinemaJobDtos } from "./cinemaJobs.js";
+import { mountTimelineEmbedNotes } from "./timelineEmbedNotes.js";
 import {
   abortCinemaManager,
   buildCinemaManagerGroupRules,
@@ -10578,6 +10579,7 @@ function handleProjectEvents(req: Request, res: Response): void {
 /** Mounts the fixed-tool project CRUD and CinemaFlow execution routes. */
 export function mountTools(app: Express): void {
   const jsonParser = express.json({ limit: "10mb" });
+  mountTimelineEmbedNotes(app);
   app.get("/api/tools/projects", requireOwnerAuth, handleListProjects);
   app.post(
     "/api/tools/projects",

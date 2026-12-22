@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { readTimelineEmbed } from "../../lib/timelineEmbed";
+import { readTimelineEmbedPayload } from "../../lib/timelineEmbed";
 import { TimelinePlayer } from "./TimelinePreviewNodeCard";
 import { TimelineEmbedDownloads } from "./TimelineEmbedDownloads";
+import { TimelineEmbedNote } from "./TimelineEmbedNote";
 import { TimelineEmbedViewport } from "./TimelineEmbedViewport";
 import { TimelineEmbedTrack } from "./TimelineEmbedTrack";
 import "../views/CinemaFlowCanvas.css";
@@ -16,7 +17,7 @@ export default function TimelineEmbed() {
     return () => window.removeEventListener("hashchange", update);
   }, []);
   try {
-    const clips = readTimelineEmbed(hash);
+    const { clips, noteToken } = readTimelineEmbedPayload(hash);
     return (
       <main ref={embedRef} className="cf-timeline-embed" aria-label="Preview Timeline">
         <TimelinePlayer
@@ -30,6 +31,7 @@ export default function TimelineEmbed() {
           )}
         />
         <TimelineEmbedDownloads key={`downloads-${hash}`} clips={clips} />
+        <TimelineEmbedNote key={`note-${noteToken ?? "none"}`} noteToken={noteToken} />
       </main>
     );
   } catch {

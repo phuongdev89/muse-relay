@@ -10,7 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { createTimelineEmbed } from "../../lib/timelineEmbed";
-import { getResourceTempLink } from "../../lib/api";
+import { createTimelineEmbedToken, getResourceTempLink } from "../../lib/api";
 import { computeBufferPriorityOrder, TimelineBlobCache } from "../../lib/timelineBuffer";
 import {
   buildTimelineSegments,
@@ -29,6 +29,7 @@ import type { CinemaFlowEdge, CinemaFlowNodePosition, CinemaFlowSceneState } fro
 import { LinkIcon, PauseIcon, PlayIcon, RefreshIcon, TrashIcon, VideoIcon } from "../common/Icons";
 
 type TimelineNodeProps = {
+  projectId?: string;
   position: CinemaFlowNodePosition;
   width: number;
   zoom?: number;
@@ -717,11 +718,14 @@ export function TimelinePlayer({ connectedVideos, node, renderTrackDetails, wrap
     setIsCreatingShare(true);
     setShareStatus("");
     try {
-      const links = await Promise.all(readyVideos.map(async ({ filePath }) => {
-        const resource = await getResourceTempLink(filePath);
-        return [filePath, resource.link ?? ""] as const;
-      }));
-      setShare(createTimelineEmbed(connectedVideos, Object.fromEntries(links)));
+      const [links, noteTokenRes] = await Promise.all([
+        Promise.all(readyVideos.map(async ({ filePath }) => {
+          const resource = await getResourceTempLink(filePath);
+          return [filePath, resource.link ?? ""] as const;
+        })),
+        node?.projectId ? createTimelineEmbedToken(node.projectId) : Promise.resolve({} as { token?: string }),
+      ]);
+      setShare(createTimelineEmbed(connectedVideos, Object.fromEntries(links), noteTokenRes.token ?? null));
     } catch {
       setShare(null);
       setShareStatus("Không tạo được link embed. Hãy làm mới Timeline rồi thử lại.");
