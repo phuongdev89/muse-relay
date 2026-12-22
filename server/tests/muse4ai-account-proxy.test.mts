@@ -383,14 +383,29 @@ test("M4A account & proxy CRUD, preserve proxy on alias edit, failed proxy test 
     process.env.MUSE4AI_DESKTOP_MIRROR_KEY = "test-mirror-key";
     globalThis.fetch = async (input, init) => {
       if (String(input) !== "https://desktop.example.test/v1/desktop/command") return originalFetch(input, init);
-      quotaRequests.push(JSON.parse(String(init?.body)));
+      const command = JSON.parse(String(init?.body));
       assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer test-mirror-key");
+      if (command.command === "app.snapshot") {
+        return Response.json({ ok: true, data: { accounts: [
+          { id: "acc-1", alias: "Direct Account", avatar: 5, lastActiveAt: 1_790_000_000_000 },
+          { id: browserData.account.id, alias: "Different Account", avatar: 7, lastActiveAt: 1_790_000_000_000 },
+        ] } });
+      }
+      quotaRequests.push(command);
       const account = accounts.find((item) => item.id === "acc-1");
       assert.ok(account);
       account.weekly_used_percent = 37;
       return Response.json({ ok: true, data: account });
     };
     try {
+      const listing = await api("/accounts");
+      assert.equal(listing.status, 200);
+      const { accounts: listed } = await listing.json() as {
+        accounts: Array<{ id: string; avatar?: number; last_active_at?: number }>;
+      };
+      assert.equal(listed.find((account) => account.id === "acc-1")?.avatar, 5);
+      assert.equal(listed.find((account) => account.id === "acc-1")?.last_active_at, 1_790_000_000_000);
+      assert.equal(listed.find((account) => account.id === browserData.account.id)?.avatar, undefined);
       assert.equal((await api("/accounts/unknown/quota/refresh", "POST")).status, 404);
       assert.deepEqual(quotaRequests, []);
       const refreshed = await api(quotaPath, "POST");

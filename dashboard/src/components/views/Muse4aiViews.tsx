@@ -33,7 +33,7 @@ import {
   type Muse4aiProxy,
   type Muse4aiTurn,
 } from "../../lib/muse4ai";
-import { ActivityIcon, ArrowDownIcon, BotIcon, DownloadIcon, EditIcon, LockIcon, MessageIcon, PaperclipIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon, TrashIcon, UsersIcon, XIcon } from "../common/Icons";
+import { ActivityIcon, ArrowDownIcon, BotIcon, DownloadIcon, EditIcon, LinkIcon, LockIcon, MessageIcon, PaperclipIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon, TrashIcon, UsersIcon, XIcon } from "../common/Icons";
 import { Composer } from "../chat/Composer";
 import { MarkdownBody } from "../chat/MarkdownBody";
 import { MessageBubble, UrlPreviews } from "../chat/MessageBubble";
@@ -50,9 +50,41 @@ const ACCOUNT_LABELS: Record<string, [string, string]> = {
   paused: ["Tạm dừng", "Paused"],
 };
 
-function AccountAvatar({ alias }: { alias: string }) {
+function AccountAvatar({ alias, avatar }: { alias: string; avatar?: number }) {
+  if (typeof avatar === "number" && Number.isSafeInteger(avatar) && avatar >= 0) {
+    return <img className="m4a-avatar" src={`/m4a-avatars/a${avatar % 8}.png`} width={42} height={42} loading="lazy" alt="" />;
+  }
   const initials = alias.trim().split(/[\s._-]+/u).slice(0, 2).map((part) => Array.from(part)[0]).join("");
   return <span className="m4a-avatar" aria-hidden="true">{initials || <BotIcon />}</span>;
+}
+
+function AccountRoute({ account, now, vi }: { account: Muse4aiAccount; now: number; vi: boolean }) {
+  const activeAt = account.last_active_at;
+  const elapsed = typeof activeAt === "number" && Number.isFinite(activeAt) && activeAt > 0
+    ? Math.floor(Math.max(0, now - activeAt) / 1000)
+    : null;
+  const timer = elapsed === null ? null : [
+    Math.floor(elapsed / 3600),
+    Math.floor(elapsed / 60) % 60,
+    elapsed % 60,
+  ].map((value) => String(value).padStart(2, "0")).join(":");
+  const proxy = account.is_direct ? "Direct" : account.proxy_label ||
+    (account.proxy_id ? (vi ? "Đã gán proxy" : "Proxy assigned") : (vi ? "Chưa gán proxy" : "No proxy"));
+
+  return (
+    <div className="m4a-agent-route">
+      <span className="m4a-agent-proxy" data-assigned={Boolean(account.proxy_id || account.is_direct)} title={proxy}>
+        <LinkIcon size={12} />
+        <span>{proxy}</span>
+      </span>
+      {timer && (
+        <span className="m4a-agent-clock" title={new Date(activeAt ?? 0).toLocaleString()}>
+          <span>{vi ? "Hoạt động trước" : "Last active"}</span>
+          <span role="timer">{timer}</span>
+        </span>
+      )}
+    </div>
+  );
 }
 
 function AccountStatus({ account, vi }: { account: Muse4aiAccount; vi: boolean }) {
@@ -1783,7 +1815,17 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
   const [employeeForAccount, setEmployeeForAccount] = useState<Muse4aiEmployee | null>(null);
   const [syncingEmployeeId, setSyncingEmployeeId] = useState<string | null>(null);
   const [quotaFeedback, setQuotaFeedback] = useState<Record<string, { phase: "loading" | "success" | "error"; text: string }>>({});
+  const [batchQuota, setBatchQuota] = useState<{ done: number; total: number } | null>(null);
+  const [batchMessage, setBatchMessage] = useState("");
+  const [now, setNow] = useState(Date.now);
   const canManage = Boolean(onAccountSaved);
+  const hasActivityTimes = accounts.some((account) => Boolean(account.last_active_at));
+
+  useEffect(() => {
+    if (!hasActivityTimes) return;
+    const clock = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(clock);
+  }, [hasActivityTimes]);
 
   async function refreshQuota(account: Muse4aiAccount) {
     const setFeedback = (phase: "loading" | "success" | "error", text: string) => {
@@ -1794,12 +1836,35 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
     if (result.account && !result.error) {
       onAccountSaved?.(result.account);
       setFeedback("success", vi ? "Đã cập nhật hạn mức" : "Quota updated");
+      return "updated";
     } else if (result.error === "muse4ai_quota_desktop_unconfigured") {
       setFeedback("error", vi ? "Relay chưa cấu hình đồng bộ Desktop." : "Desktop sync is not configured in Relay.");
+      return "unconfigured";
     } else if (result.error === "muse4ai_quota_account_busy") {
       setFeedback("error", vi ? "Tài khoản đang bận." : "Account is busy.");
     } else {
       setFeedback("error", vi ? "Không đọc được hạn mức." : "Could not read quota.");
+    }
+  }
+
+  async function refreshAllQuota() {
+    const total = accounts.length;
+    let updated = 0;
+    setBatchMessage("");
+    setBatchQuota({ done: 0, total });
+    try {
+      for (const [index, account] of accounts.entries()) {
+        const result = await refreshQuota(account);
+        if (result === "unconfigured") {
+          setBatchMessage(vi ? "Relay chưa cấu hình đồng bộ Desktop." : "Desktop sync is not configured in Relay.");
+          return;
+        }
+        if (result === "updated") updated += 1;
+        setBatchQuota({ done: index + 1, total });
+      }
+      setBatchMessage(vi ? `Đã cập nhật ${updated}/${total} tài khoản` : `Updated ${updated}/${total} accounts`);
+    } finally {
+      setBatchQuota(null);
     }
   }
 
@@ -1844,13 +1909,17 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
   };
 
   function agentDetails(account: Muse4aiAccount) {
-    const proxyText = account.proxy_label || (account.is_direct ? "Direct" : null);
-    return [account.employee?.name, account.quota?.plan, proxyText].filter(Boolean).join(" · ");
+    return [account.employee?.name, account.quota?.plan].filter(Boolean).join(" · ");
   }
 
   function quota(account: Muse4aiAccount) {
     const used = account.quota?.weekly_used_percent;
     const percent = typeof used === "number" ? Math.min(100, Math.max(0, used)) : null;
+    const extraUsed = account.quota?.additional_used_percent;
+    const extraLeft = typeof extraUsed === "number" && Number.isFinite(extraUsed)
+      ? Math.min(100, Math.max(0, 100 - extraUsed))
+      : null;
+    const extraLabel = vi ? "Token bổ sung" : "Additional tokens";
     const feedback = quotaFeedback[account.id];
     const busy = feedback?.phase === "loading";
     const refreshLabel = vi ? "Đọc lại hạn mức" : "Refresh quota";
@@ -1871,7 +1940,7 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
                 title={refreshLabel}
                 aria-label={`${refreshLabel} · ${museDisplayName(account.alias)}`}
                 aria-busy={busy}
-                disabled={busy}
+                disabled={busy || Boolean(batchQuota)}
                 onClick={() => void refreshQuota(account)}
               >
                 <RefreshIcon size={14} />
@@ -1886,8 +1955,14 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
             {account.quota?.stale && <span className="m4a-quota-stale">{vi ? "Số liệu cũ" : "Stale data"}</span>}
           </div>
         )}
-        {account.quota?.additional_remaining_label && (
-          <small>{vi ? "Token bổ sung" : "Additional tokens"} · {account.quota.additional_remaining_label}</small>
+        {(extraLeft !== null || account.quota?.additional_remaining_label) && (
+          <div className="m4a-extra-quota">
+            <div className="m4a-quota-label">
+              <span>{extraLabel}</span>
+              <strong>{account.quota?.additional_remaining_label ?? `${extraLeft}%`}</strong>
+            </div>
+            {extraLeft !== null && <progress aria-label={extraLabel} value={extraLeft} max={100} />}
+          </div>
         )}
         <small className="m4a-quota-feedback" data-phase={feedback?.phase} role="status">{feedback?.text}</small>
       </div>
@@ -1897,14 +1972,22 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
   function jobs(account: Muse4aiAccount) {
     const execution = account.execution;
     const httpWarning = execution && (execution.http_state === "degraded" || execution.http_state === "down");
+    const running = execution ? execution.running_http + execution.running_ui : 0;
+    const slots = execution ? Math.min(50, Math.max(0, execution.max_concurrent, running)) : 0;
     return (
       <div className="m4a-agent-execution">
         {execution && (
-          <span>
-            {execution.running_http + execution.running_ui}/{execution.max_concurrent}
-            {execution.active_path && ` · ${execution.active_path}`}
-            {execution.mode && ` (${execution.mode})`}
-          </span>
+          <div className="m4a-job-meter">
+            <div className="m4a-job-label">
+              <span>{running}/{execution.max_concurrent} {vi ? "đang chạy" : "running"}</span>
+              <span>{execution.active_path && execution.active_path !== "none" ? execution.active_path.toUpperCase() : execution.mode}</span>
+            </div>
+            <div className="m4a-job-slots" aria-hidden="true">
+              {Array.from({ length: slots }, (_, index) => (
+                <span key={index} data-load={index < execution.running_http ? "http" : index < running ? "ui" : "idle"} />
+              ))}
+            </div>
+          </div>
         )}
         {httpWarning && (
           <small className="m4a-exec-warn">
@@ -1962,7 +2045,21 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
     <div className="m4a-agents-stack">
       <section className="ov-section m4a-agent-section" aria-labelledby="m4a-accounts-heading">
         <header className="ov-section-head">
-          <h3 id="m4a-accounts-heading">{vi ? "Tài khoản Muse4AI" : "Muse4AI accounts"} ({accounts.length})</h3>
+          <div className="m4a-accounts-title">
+            <h3 id="m4a-accounts-heading">{vi ? "Tài khoản Muse4AI" : "Muse4AI accounts"} ({accounts.length})</h3>
+            {canManage && accounts.length > 0 && (
+              <button type="button" className="btn-ghost btn-sm m4a-with-icon m4a-quota-all"
+                aria-busy={Boolean(batchQuota)}
+                disabled={Boolean(batchQuota) || Object.values(quotaFeedback).some(({ phase }) => phase === "loading")}
+                onClick={() => void refreshAllQuota()}>
+                <RefreshIcon size={14} />
+                {batchQuota
+                  ? (vi ? `Đang đọc quota ${batchQuota.done}/${batchQuota.total}` : `Reading quota ${batchQuota.done}/${batchQuota.total}`)
+                  : (vi ? "Làm mới quota tất cả" : "Refresh all quotas")}
+              </button>
+            )}
+            <span className="m4a-batch-feedback" role="status">{batchMessage}</span>
+          </div>
           <div className="m4a-agent-actions">
             {viewMode === undefined && accounts.length > 0 && (
               <div className="filter-bar" role="group" aria-label={t("agents.viewMode")}>
@@ -2001,7 +2098,7 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
               }`}>
                 <div className="agent-card-head">
                   <div className="fleet-identity">
-                    <AccountAvatar alias={museDisplayName(account.alias)} />
+                    <AccountAvatar alias={museDisplayName(account.alias)} avatar={account.avatar} />
                     <div className="fleet-name-wrap">
                       <h4 className="fleet-name">{museDisplayName(account.alias)}</h4>
                       {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
@@ -2010,6 +2107,7 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
                   <AccountStatus account={account} vi={vi} />
                 </div>
                 <div className="agent-meta-block">
+                  <AccountRoute account={account} now={now} vi={vi} />
                   {quota(account)}
                   <div className="agent-meta-pair m4a-agent-job-line">
                     <span className="agent-meta-k">{labels.jobs}</span>{jobs(account)}
@@ -2025,8 +2123,15 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
               <thead><tr>{Object.entries(labels).map(([key, label]) => <th key={key} scope="col">{label}</th>)}</tr></thead>
               <tbody>{visibleAccounts.map((account) => (
                 <tr key={account.id}>
-                  <th scope="row"><strong>{museDisplayName(account.alias)}</strong>
-                    {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
+                  <th scope="row">
+                    <div className="fleet-identity">
+                      <AccountAvatar alias={museDisplayName(account.alias)} avatar={account.avatar} />
+                      <div className="fleet-name-wrap">
+                        <strong>{museDisplayName(account.alias)}</strong>
+                        {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
+                        <AccountRoute account={account} now={now} vi={vi} />
+                      </div>
+                    </div>
                   </th>
                   <td><AccountStatus account={account} vi={vi} /></td>
                   <td>{quota(account)}</td>

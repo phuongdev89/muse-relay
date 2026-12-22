@@ -187,6 +187,8 @@ interface Muse4aiAccountStatus {
 interface Muse4aiAccountRecord {
   id: string;
   alias: string;
+  avatar?: number;
+  last_active_at?: number;
   group: string;
   state: string;
   proxy_id?: string | null;
@@ -316,6 +318,8 @@ export async function listMuse4aiAccounts(
     return {
       id: record.id,
       alias: record.alias,
+      avatar: record.avatar,
+      last_active_at: record.last_active_at,
       account: record.alias,
       group: record.group,
       state: record.state,

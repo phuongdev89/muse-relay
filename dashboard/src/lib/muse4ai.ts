@@ -13,6 +13,8 @@ export interface Muse4aiSettings {
 export interface Muse4aiAccount {
   id: string;
   alias: string;
+  avatar?: number;
+  last_active_at?: number;
   group: string;
   modes?: Muse4aiModes;
   configured_modes?: Muse4aiModes;
@@ -32,6 +34,7 @@ export interface Muse4aiAccount {
     weekly_used_percent: number | null;
     weekly_resets_at: string | null;
     additional_remaining_label: string | null;
+    additional_used_percent?: number | null;
     stale: boolean;
   } | null;
   execution?: {

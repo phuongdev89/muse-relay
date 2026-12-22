@@ -10,6 +10,8 @@ const POLL_MS = 60_000;
 
 interface DesktopAccount {
   id: string;
+  alias?: string;
+  avatar?: number;
   state: string;
   lastActiveAt?: number | null;
   currentJobId?: string | null;
@@ -77,6 +79,26 @@ function desktopQuotaClient() {
       throw new Muse4aiQuotaError(502, "muse4ai_quota_desktop_unavailable");
     }
   };
+}
+
+export async function getDesktopAccountDetails() {
+  const command = desktopQuotaClient();
+  const details = new Map<string, { alias: string; avatar?: number; last_active_at?: number }>();
+  if (!command) return details;
+
+  const snapshot = await command("app.snapshot", {}, AbortSignal.timeout(3_000))
+    .catch(() => null) as { accounts?: DesktopAccount[] } | null;
+  if (!Array.isArray(snapshot?.accounts)) return details;
+  for (const account of snapshot.accounts) {
+    if (typeof account.id !== "string" || typeof account.alias !== "string") continue;
+    details.set(account.id, {
+      alias: account.alias,
+      ...(typeof account.avatar === "number" && Number.isSafeInteger(account.avatar) && account.avatar >= 0 ? { avatar: account.avatar } : {}),
+      ...(typeof account.lastActiveAt === "number" && Number.isFinite(account.lastActiveAt) &&
+        account.lastActiveAt > 0 ? { last_active_at: account.lastActiveAt } : {}),
+    });
+  }
+  return details;
 }
 
 export async function refreshMuse4aiQuota(accountId: string): Promise<void> {

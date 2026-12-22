@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Chi tiết thẻ agent Muse4AI
+
+- Thẻ agent có ô theo dõi slot HTTP/UI, thanh token bổ sung, nhãn proxy và đồng hồ từ lần hoạt động cuối. Avatar dùng ảnh gốc Muse4AI khi có chỉ số từ Desktop.
+- Nút làm mới quota tất cả gửi từng yêu cầu theo thứ tự và báo số tài khoản đã cập nhật.
+
 ## [Unreleased] - Làm mới hạn mức theo tài khoản
 
 - Thêm nút đọc lại hạn mức trên thẻ và bảng agent Muse4AI, với phản hồi riêng từng tài khoản. Hiển thị ngày đặt lại của tuần.

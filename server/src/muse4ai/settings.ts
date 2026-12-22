@@ -31,7 +31,7 @@ import {
   type UpdateMuse4aiProxyInput,
 } from "./client.js";
 import { getConfiguredMuse4aiModes, getEffectiveMuse4aiModes, saveMuse4aiAccountModes } from "./accountModes.js";
-import { Muse4aiQuotaError, refreshMuse4aiQuota } from "./quotaRefresh.js";
+import { getDesktopAccountDetails, Muse4aiQuotaError, refreshMuse4aiQuota } from "./quotaRefresh.js";
 import { normalizeMuseCookiesInput } from "./cookies.js";
 import {
   describeMuse4aiSettings,
@@ -88,9 +88,16 @@ export function mountMuse4aiSettings(app: Express): void {
       const connection = getMuse4aiConnection(ownerId);
       if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
       const status = await getMuse4aiStatus(connection);
-      const accounts = await listMuse4aiAccounts(connection, status);
+      const [accounts, desktopDetails] = await Promise.all([
+        listMuse4aiAccounts(connection, status),
+        isMuseApiWorkspace(ownerId) ? getDesktopAccountDetails() : null,
+      ]);
       res.json({
-        accounts: accounts.map((account) => accountWithModes(ownerId, connection, account)),
+        accounts: accounts.map((account) => {
+          const details = desktopDetails?.get(account.id);
+          const record = accountWithModes(ownerId, connection, account);
+          return details?.alias === account.alias ? { ...record, ...details } : record;
+        }),
         version: status.version,
         capabilities: status.capabilities,
         limits: status.limits,

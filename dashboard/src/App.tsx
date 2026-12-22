@@ -506,7 +506,7 @@ export default function App() {
     <Muse4aiAccountsView accounts={m4aAccounts} error={m4aAccountsError} loading={m4aAccountsLoading}
       onOpen={(accountId) => switchRoom({ kind: "m4a", accountId })}
       onAccountSaved={isAdmin ? (saved) => {
-        setM4aAccounts((accounts) => accounts.map((account) => account.id === saved.id ? saved : account));
+        setM4aAccounts((accounts) => accounts.map((account) => account.id === saved.id ? { ...account, ...saved } : account));
       } : undefined}
       onAccountCreated={isAdmin ? (created) => {
         setM4aAccounts((accounts) => [...accounts.filter((a) => a.id !== created.id), created]);
