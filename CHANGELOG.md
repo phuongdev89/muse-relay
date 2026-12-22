@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Ảnh dự phòng trong Preview Timeline
+
+- Player trong node Preview Timeline hiển thị ảnh đã chốt khi cảnh chưa có video, giữ thời lượng cảnh và để trống khi chưa chốt ảnh.
+
 ## [Unreleased] - Timeline embed tràn chiều rộng
 
 - Mở rộng player và timeline theo toàn bộ chiều rộng cửa sổ hoặc iframe ở chế độ xem mặc định. Timeline nhiều cảnh cuộn ngang ngay ở mức 1×.

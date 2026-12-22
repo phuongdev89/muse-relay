@@ -33,7 +33,7 @@ type TimelineNodeProps = {
   width: number;
   zoom?: number;
   portInYOffset?: number;
-  scenes: Pick<CinemaFlowSceneState, "plan" | "video">[];
+  scenes: Pick<CinemaFlowSceneState, "plan" | "video" | "startFrame" | "endFrame">[];
   videoEdges: CinemaFlowEdge[];
   isPortCompatible: boolean;
   isPortHovered: boolean;
@@ -210,6 +210,27 @@ export function TimelinePlayer({ connectedVideos, node, renderTrackDetails, wrap
   );
   const activeSegment = resolved?.segment ?? null;
   const activeSegmentIndex = resolved?.segmentIndex ?? -1;
+
+  const activeScene = activeSegment?.isGap ? node?.scenes[activeSegment.sceneIndex] : undefined;
+  const activeImagePath =
+    activeScene?.startFrame.selectedImages?.find((image) => image.file_path.trim())?.file_path.trim() ||
+    activeScene?.startFrame.selected?.file_path.trim() ||
+    activeScene?.endFrame.selected?.file_path.trim();
+  const activeImageUrl = activeImagePath && !errByPath[activeImagePath] ? urlByPath[activeImagePath] : undefined;
+
+  useEffect(() => {
+    if (!activeImagePath || urlByPath[activeImagePath] || errByPath[activeImagePath]) return;
+    let cancelled = false;
+    void getResourceTempLink(activeImagePath).then(({ link, error }) => {
+      if (cancelled) return;
+      if (link) {
+        setUrlByPath((prev) => ({ ...prev, [activeImagePath]: link }));
+      } else {
+        setErrByPath((prev) => ({ ...prev, [activeImagePath]: error || "Không lấy được link ảnh" }));
+      }
+    });
+    return () => { cancelled = true; };
+  }, [activeImagePath, urlByPath, errByPath, refreshSignal]);
 
   // Priority-based pre-buffering: current clip (0) -> 2 neighbors (1) -> background clips (2)
   useEffect(() => {
@@ -881,7 +902,15 @@ export function TimelinePlayer({ connectedVideos, node, renderTrackDetails, wrap
         ) : (
           <>
             <div className="cf-timeline-stage">
-              {activeSegment?.isGap ? (
+              {activeImagePath && activeImageUrl ? (
+                <img
+                  key={activeImagePath}
+                  src={activeImageUrl}
+                  alt={`Ảnh đã chốt · Cảnh ${activeSegment?.orderNumber}`}
+                  className="cf-timeline-still"
+                  onError={() => setErrByPath((prev) => ({ ...prev, [activeImagePath]: "Không tải được ảnh." }))}
+                />
+              ) : activeSegment?.isGap ? (
                 <div className="cf-timeline-stage-msg cf-timeline-stage-gap">
                   Chưa có video — đang chờ chốt phương án
                 </div>

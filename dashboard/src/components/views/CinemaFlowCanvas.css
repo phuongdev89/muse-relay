@@ -2671,7 +2671,8 @@ select.cf-llm-image-select {
   justify-content: center;
 }
 
-.cf-timeline-video {
+.cf-timeline-video,
+.cf-timeline-still {
   width: 100%;
   height: 100%;
   object-fit: contain;
