@@ -1,18 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 
 const ZOOM_LEVELS = [1, 2, 4, 8, 16];
+const BASE_PIXELS_PER_SCENE = 120;
 
 export function TimelineEmbedViewport({
-  children, fullscreenTarget, progressPercent,
+  children, fullscreenTarget, progressPercent, sceneCount,
 }: {
   children: ReactNode;
   fullscreenTarget: RefObject<HTMLElement>;
   progressPercent: number;
+  sceneCount: number;
 }) {
   const viewport = useRef<HTMLDivElement>(null);
   const zoomAnchor = useRef<{ ratio: number; offset: number } | null>(null);
   const [zoomIndex, setZoomIndex] = useState(0);
   const [pan, setPan] = useState(0);
+  const [hasOverflow, setHasOverflow] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const zoom = ZOOM_LEVELS[zoomIndex]!;
@@ -43,7 +46,8 @@ export function TimelineEmbedViewport({
 
     const syncPan = () => {
       const max = element.scrollWidth - element.clientWidth;
-      setPan(max > 0 ? element.scrollLeft / max : 0);
+      setHasOverflow(max > 1);
+      setPan(max > 1 ? element.scrollLeft / max : 0);
     };
     const wheel = (event: WheelEvent) => {
       // Let the browser handle trackpad horizontal and Shift-wheel normally.
@@ -60,6 +64,7 @@ export function TimelineEmbedViewport({
 
     const observer = new ResizeObserver(syncPan);
     observer.observe(element);
+    if (element.firstElementChild) observer.observe(element.firstElementChild);
     element.addEventListener("scroll", syncPan, { passive: true });
     element.addEventListener("wheel", wheel, { passive: false });
     syncPan();
@@ -128,9 +133,14 @@ export function TimelineEmbedViewport({
         </button>
       </div>
       <div className="embed-track-viewport" ref={viewport}>
-        <div className="embed-track-width" style={{ width: `${zoom * 100}%` }}>{children}</div>
+        <div
+          className="embed-track-width"
+          style={{ width: `max(${zoom * 100}%, ${sceneCount * BASE_PIXELS_PER_SCENE * zoom}px)` }}
+        >
+          {children}
+        </div>
       </div>
-      {zoom > 1 && (
+      {hasOverflow && (
         <input
           type="range"
           className="embed-track-pan"

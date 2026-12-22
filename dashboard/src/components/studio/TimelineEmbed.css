@@ -82,7 +82,7 @@
 
 .embed-track-details {
   display: grid;
-  grid-template-rows: 33px 1fr;
+  grid-template: 33px 1fr / minmax(0, 1fr);
   height: 100%;
 }
 
@@ -118,11 +118,12 @@
 .embed-track-scenes {
   display: flex;
   min-height: 0;
+  min-width: 0;
 }
 
 .embed-track-scene {
   display: grid;
-  grid-template-rows: 34px 1fr;
+  grid-template: 34px 1fr / minmax(0, 1fr);
   box-sizing: border-box;
   min-width: 0;
   background: #1a2937;

@@ -24,7 +24,7 @@ export default function TimelineEmbed() {
           connectedVideos={clips}
           renderTrackDetails={(track) => <TimelineEmbedTrack {...track} />}
           wrapTrack={(track, progressPercent) => (
-            <TimelineEmbedViewport fullscreenTarget={embedRef} progressPercent={progressPercent}>
+            <TimelineEmbedViewport fullscreenTarget={embedRef} progressPercent={progressPercent} sceneCount={clips.length}>
               {track}
             </TimelineEmbedViewport>
           )}
