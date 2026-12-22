@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Preview tài nguyên của agent
+
+- Khôi phục thumbnail, gallery xem ảnh, video và tài liệu trả về trong kênh chat trực tiếp Muse4AI, kèm tải xuống.
+
 ## [Unreleased] - Desk qua Muse4AI
 
 - Mở Desk API và cấp credential theo quyền project. Job Desk ảnh và video dùng kết nối Muse4AI của workspace, với cùng quy tắc phân bổ như Canvas.

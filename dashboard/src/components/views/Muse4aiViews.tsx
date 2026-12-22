@@ -1,7 +1,7 @@
 import { museDisplayName } from "../../lib/museDisplayName";
 import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import { fmtFullTime, fmtTime } from "../../lib/format";
-import { mergeAttachmentFiles } from "../../lib/resources";
+import { directResourcePath, mergeAttachmentFiles } from "../../lib/resources";
 import { newUuid } from "../../lib/uuid";
 import { useLang } from "../../lib/i18n";
 import {
@@ -12,7 +12,6 @@ import {
   deleteMuse4aiEmployee,
   deleteMuse4aiProxy,
   detachMuse4aiEmployeeAccount,
-  directAssetUrl,
   listMuse4aiEmployees,
   listMuse4aiProxies,
   readDirectTurns,
@@ -33,10 +32,10 @@ import {
   type Muse4aiProxy,
   type Muse4aiTurn,
 } from "../../lib/muse4ai";
-import { ActivityIcon, ArrowDownIcon, BotIcon, DownloadIcon, EditIcon, LinkIcon, LockIcon, MessageIcon, PaperclipIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon, TrashIcon, UsersIcon, XIcon } from "../common/Icons";
+import { ActivityIcon, ArrowDownIcon, BotIcon, EditIcon, LinkIcon, LockIcon, MessageIcon, PaperclipIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon, TrashIcon, UsersIcon, XIcon } from "../common/Icons";
 import { Composer } from "../chat/Composer";
 import { MarkdownBody } from "../chat/MarkdownBody";
-import { MessageBubble, UrlPreviews } from "../chat/MessageBubble";
+import { MessageBubble, ResourceCards, UrlPreviews } from "../chat/MessageBubble";
 import { MarqueeText } from "../common/MarqueeText";
 import type { ActionMode, MessageParams, RelayMessageAction } from "../../types";
 import { ErrorMsg, Modal, toast } from "../common/ui";
@@ -2502,11 +2501,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
                       state={failed ? "failed" : processing ? "processing" : "done"}
                       failed={failed} copyValue={turn.text || undefined}>
                       {turn.text && <><MarkdownBody text={turn.text} /><UrlPreviews text={turn.text} /></>}
-                      {files.map((file) => (
-                        <a className="m4a-file-link m4a-with-icon" key={file.id} href={directAssetUrl(account.id, file.id)}>
-                          <DownloadIcon />{file.name}
-                        </a>
-                      ))}
+                      <ResourceCards paths={files.map(file => directResourcePath(account.id, file.id, file.name))} />
                       {turn.error === "m4a_needs_review" ? (
                         <div className="statusline" role="status">
                           {vi ? "Cần kiểm tra trong Muse4AI." : "Review in Muse4AI."}

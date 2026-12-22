@@ -44,6 +44,12 @@ interface OutputFile {
   mime: string;
 }
 
+const inlineMediaTypes = new Set([
+  "image/png", "image/jpeg", "image/webp", "image/gif", "image/avif",
+  "video/mp4", "video/webm", "video/quicktime",
+  "audio/mpeg", "audio/mp4", "audio/wav", "audio/webm", "audio/ogg", "audio/flac",
+]);
+
 const baseRoute = "/api/m4a/direct/:id";
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -200,11 +206,19 @@ export function mountMuse4aiDirect(app: Express, jsonParser: RequestHandler): vo
       return;
     }
     try {
-      const remote = await downloadMuse4aiAsset(asset, connection);
+      const preview = req.query.preview === "1";
+      const remote = await downloadMuse4aiAsset(asset, connection, preview ? req.get("Range") : undefined);
       if (!remote.body) throw new Error("missing_asset_body");
       const metadata = JSON.parse(file.value) as OutputFile;
-      res.attachment(metadata.name);
-      res.setHeader("Content-Type", "application/octet-stream");
+      const mime = metadata.mime?.toLowerCase();
+      const inline = preview && inlineMediaTypes.has(mime);
+      if (!inline) res.attachment(metadata.name);
+      res.setHeader("Content-Type", inline ? mime : "application/octet-stream");
+      res.status(remote.status);
+      for (const header of ["Accept-Ranges", "Content-Range", "Content-Length"]) {
+        const value = remote.headers.get(header);
+        if (value && !(header === "Content-Length" && remote.headers.has("Content-Encoding"))) res.setHeader(header, value);
+      }
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Cache-Control", "private, no-store");
       await pipeline(Readable.fromWeb(remote.body as import("node:stream/web").ReadableStream), res);

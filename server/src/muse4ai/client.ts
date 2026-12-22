@@ -146,8 +146,8 @@ export async function uploadMuse4aiReference(bytes: Buffer, filename: string, co
   return result.reference_id;
 }
 
-export function downloadMuse4aiAsset(id: string, connection?: Muse4aiConnection): Promise<Response> {
-  return request(`/v1/assets/${encodeURIComponent(id)}/content`, {}, connection);
+export function downloadMuse4aiAsset(id: string, connection?: Muse4aiConnection, range?: string): Promise<Response> {
+  return request(`/v1/assets/${encodeURIComponent(id)}/content`, range ? { headers: { Range: range } } : {}, connection);
 }
 
 interface Muse4aiQuota {

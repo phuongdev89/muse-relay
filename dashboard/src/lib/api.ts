@@ -1,4 +1,5 @@
 import { sha256HexPure } from "./sha256";
+import { directResourceUrl, resourceKind } from "./resources";
 import { parseDeskProduction } from "./deskProduction";
 import type {
   ImageAgentConfig,
@@ -535,6 +536,8 @@ export async function getResourceThumbUrl(
 ): Promise<string | null> {
   const key = path.trim();
   if (!key) return null;
+  const directUrl = directResourceUrl(key);
+  if (directUrl) return resourceKind(key) === "image" ? directUrl : null;
   const cacheKey = `${variant}:${key}`;
   if (!opts?.force) {
     const cached = thumbCache.get(cacheKey);
@@ -583,6 +586,8 @@ async function readJsonPayload(res: Response): Promise<Record<string, unknown> |
 
 export function getResourceTempLink(path: string): Promise<ResourceTempLinkResult> {
   const key = path.trim();
+  const directUrl = directResourceUrl(key);
+  if (directUrl) return Promise.resolve({ link: directUrl });
   const cached = tempLinkCache.get(key);
   if (cached && Date.now() < cached.expiresAt) {
     return Promise.resolve(cached.res);

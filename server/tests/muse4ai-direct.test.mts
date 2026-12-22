@@ -13,6 +13,11 @@ test("direct channel submits chat, image and video to the selected M4A account a
   const upstream = createServer(async (req, res) => {
     assert.equal(req.headers.authorization, "Bearer m4a-test-key");
     if (req.url === "/v1/assets/asset-1/content") {
+      if (req.headers.range === "bytes=0-5") {
+        res.writeHead(206, { "Content-Range": "bytes 0-5/13", "Accept-Ranges": "bytes", "Content-Length": 6 });
+        res.end("stored");
+        return;
+      }
       res.end("stored in M4A");
       return;
     }
@@ -140,6 +145,15 @@ test("direct channel submits chat, image and video to the selected M4A account a
     assert.equal((await fetch(output)).status, 401);
     assert.equal((await fetch(direct + "/assets/foreign-asset", { headers })).status, 404);
     assert.equal(await (await fetch(output, { headers })).text(), "stored in M4A");
+    assert.equal((await fetch(output + "?preview=1")).status, 401);
+    assert.equal((await fetch(direct + "/assets/foreign-asset?preview=1", { headers })).status, 404);
+    const preview = await fetch(output + "?preview=1", { headers });
+    assert.match(preview.headers.get("content-disposition") ?? "", /^attachment/);
+    assert.equal(await preview.text(), "stored in M4A");
+    const partial = await fetch(output + "?preview=1", { headers: { ...headers, Range: "bytes=0-5" } });
+    assert.equal(partial.status, 206);
+    assert.equal(partial.headers.get("content-range"), "bytes 0-5/13");
+    assert.equal(await partial.text(), "stored");
     assert.equal(db.prepare("SELECT COUNT(*) FROM relay_files").pluck().get(), 0);
     assert.deepEqual(readdirSync(temp), localFilesBeforeUpload);
   } finally {

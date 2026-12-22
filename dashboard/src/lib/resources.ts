@@ -52,6 +52,17 @@ export function fileName(path: string): string {
   return path.trim().split("/").filter(Boolean).pop() ?? path;
 }
 
+export function directResourcePath(accountId: string, assetId: string, name: string): string {
+  const filename = name.replace(/[\\/\r\n]/g, "_");
+  return `m4a://${encodeURIComponent(accountId)}/${encodeURIComponent(assetId)}/${filename}`;
+}
+
+export function directResourceUrl(path: string): string | null {
+  const match = /^m4a:\/\/([\w-]+)\/([\w-]+)\/.+$/.exec(path);
+  if (!match) return null;
+  return `/api/m4a/direct/${match[1]}/assets/${match[2]}?preview=1`;
+}
+
 const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif"]);
 const URL_RE = /https?:\/\/[^\s<>"')\]]+/g;
 
