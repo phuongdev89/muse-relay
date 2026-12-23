@@ -2,17 +2,17 @@ import { useLang } from "../../lib/i18n";
 import { RefreshIcon, XIcon } from "../common/Icons";
 import {
   formatSlotErrorReason,
+  formatSlotStateDetail,
   type CanvasJobSlotRow,
 } from "./canvasJobProgress";
 
 export function CanvasJobPlaceholderCard({
   row,
-  onStopTracking,
   onResubmit,
   onCancelRemote,
 }: {
   row: CanvasJobSlotRow;
-  onStopTracking: (row: CanvasJobSlotRow) => void;
+  onStopTracking?: (row: CanvasJobSlotRow) => void;
   onResubmit: (row: CanvasJobSlotRow) => void;
   onCancelRemote: (row: CanvasJobSlotRow) => void;
 }) {
@@ -29,12 +29,20 @@ export function CanvasJobPlaceholderCard({
       ? t("cf.jobStatusNeedsReview")
       : row.status === "running"
         ? t("cf.jobStatusRunning")
-        : t("cf.jobStatusQueued");
+        : row.status === "succeeded"
+          ? t("cf.jobStatusSucceeded")
+          : row.status === "failed"
+            ? t("cf.jobStatusFailed")
+            : row.status === "cancelled"
+              ? t("cf.jobStatusCancelled")
+              : t("cf.jobStatusQueued");
+  const stateDetail = formatSlotStateDetail(row.status, row.state);
 
   return (
     <div
       className={`cf-cand-tile cf-job-placeholder-card${isNeedsReview ? " is-needs-review" : ""}`}
       data-slot-status={row.status}
+      data-slot-state={row.state ?? ""}
       data-slot-index={row.index}
       data-m4a-job-id={row.m4aJobId ?? ""}
       aria-live="polite"
@@ -42,50 +50,34 @@ export function CanvasJobPlaceholderCard({
       <div className="cf-job-card-head">
         <span className="cf-job-progress-index">{idTag}</span>
         <div className="cf-job-progress-actions">
-          {isNeedsReview ? (
-            <>
-              <button
-                type="button"
-                className="cf-job-action-btn resubmit"
-                aria-label={t("cf.jobSlotResubmit")}
-                title={t("cf.jobSlotResubmit")}
-                disabled={isBusy}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onResubmit(row);
-                }}
-              >
-                <RefreshIcon size={12} />
-              </button>
-              <button
-                type="button"
-                className="cf-job-action-btn cancel"
-                aria-label={t("cf.jobSlotCancelRemote")}
-                title={t("cf.jobSlotCancelRemote")}
-                disabled={isBusy}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onCancelRemote(row);
-                }}
-              >
-                <XIcon size={12} />
-              </button>
-            </>
-          ) : (
+          {isNeedsReview && (
             <button
               type="button"
-              className="cf-job-action-btn cancel"
-              aria-label={t("cf.jobSlotStopTracking")}
-              title={t("cf.jobSlotStopTracking")}
+              className="cf-job-action-btn resubmit"
+              aria-label={t("cf.jobSlotResubmit")}
+              title={t("cf.jobSlotResubmit")}
               disabled={isBusy}
               onClick={(e) => {
                 e.stopPropagation();
-                onStopTracking(row);
+                onResubmit(row);
               }}
             >
-              <XIcon size={12} />
+              <RefreshIcon size={12} />
             </button>
           )}
+          <button
+            type="button"
+            className="cf-job-action-btn cancel"
+            aria-label={t("cf.jobSlotCancelRemote")}
+            title={t("cf.jobSlotCancelRemote")}
+            disabled={isBusy}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCancelRemote(row);
+            }}
+          >
+            <XIcon size={12} />
+          </button>
         </div>
       </div>
 
@@ -95,7 +87,9 @@ export function CanvasJobPlaceholderCard({
         ) : (
           <span className="cf-job-review-dot" aria-hidden="true" />
         )}
-        <span className="cf-job-progress-status">{statusLabel}</span>
+        <span className="cf-job-progress-status">
+          {stateDetail ? `${statusLabel} (${stateDetail})` : statusLabel}
+        </span>
         {row.museName && (
           <span className="cf-job-progress-muse" title={row.museName}>
             {row.museName}

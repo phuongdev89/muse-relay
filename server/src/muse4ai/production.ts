@@ -228,7 +228,7 @@ export async function runM4aProduction(input: {
     input.onJobCreated?.(job.id);
     let lastStatusKey = "";
     const notifyStatus = (currentJob: Muse4aiJob) => {
-      const nextKey = `${currentJob.status}:${currentJob.error?.code ?? ""}:${currentJob.error?.message ?? ""}`;
+      const nextKey = `${currentJob.status}:${currentJob.state ?? ""}:${currentJob.error?.code ?? ""}:${currentJob.error?.message ?? ""}`;
       if (nextKey === lastStatusKey) return;
       lastStatusKey = nextKey;
       input.onStatusChange?.(currentJob);

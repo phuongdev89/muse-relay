@@ -1884,6 +1884,7 @@ export function CinemaFlowCanvas(props: {
   const sseOwnedJobIdsRef = useRef<Set<string>>(new Set());
   const trackedJobIdsRef = useRef<Set<string>>(new Set());
   const cancelledJobIdsRef = useRef<Set<string>>(new Set());
+  const remoteCancelPendingKeysRef = useRef<Set<string>>(new Set());
   const processedTerminalJobIdsRef = useRef<Set<string>>(new Set());
   const [hasTrackedJobs, setHasTrackedJobs] = useState<boolean>(false);
 
@@ -3497,8 +3498,18 @@ export function CinemaFlowCanvas(props: {
 
   const handleCancelRemoteSlot = useCallback(
     async (row: CanvasJobSlotRow) => {
-      if (!row.jobId || row.pendingAction !== null) return;
+      if (row.pendingAction !== null) return;
       const targetProjectId = activeProjectIdRef.current;
+      if (!row.jobId) {
+        const pendingKey = pendingSlotIdentityKey(row.nodeKey, row.runToken, row.index);
+        locallyCancelledSlotKeysRef.current.add(pendingKey);
+        remoteCancelPendingKeysRef.current.add(pendingKey);
+        const nextRows = slotRowsRef.current.filter((r) => r.key !== row.key);
+        slotRowsRef.current = nextRows;
+        setSlotRows(nextRows);
+        clearNodeBusyStateIfEmpty(row.nodeKey, nextRows);
+        return;
+      }
       setSlotRows((prev) =>
         prev.map((r) => (r.key === row.key ? { ...r, pendingAction: "cancel" } : r)),
       );
@@ -3519,6 +3530,7 @@ export function CinemaFlowCanvas(props: {
         toast(res.error || tNow("api.failed"));
         return;
       }
+      locallyCancelledSlotKeysRef.current.add(slotIdentityKey(row.jobId, row.index));
       const nextRows = slotRowsRef.current.filter((r) => r.key !== row.key);
       slotRowsRef.current = nextRows;
       setSlotRows(nextRows);
@@ -4478,14 +4490,19 @@ export function CinemaFlowCanvas(props: {
                   locallyCancelledSlotKeysRef.current,
                 );
                 for (const idx of bound.cancelledIndicesToNotify) {
+                  const pendingKey = pendingSlotIdentityKey(nodeKey, runToken, idx);
                   locallyCancelledSlotKeysRef.current.add(slotIdentityKey(jobId, idx));
-                  void stopTrackingAndSyncRace(
-                    targetProjectId,
-                    jobId,
-                    idx,
-                    nodeKey,
-                    pendingSlotIdentityKey(nodeKey, runToken, idx),
-                  );
+                  if (remoteCancelPendingKeysRef.current.delete(pendingKey)) {
+                    void cancelToolProjectJobSlot(targetProjectId, jobId, idx);
+                  } else {
+                    void stopTrackingAndSyncRace(
+                      targetProjectId,
+                      jobId,
+                      idx,
+                      nodeKey,
+                      pendingKey,
+                    );
+                  }
                 }
                 return bound.rows;
               });
@@ -4513,6 +4530,7 @@ export function CinemaFlowCanvas(props: {
                 {
                   m4aJobId: ev.m4a_job_id,
                   status: ev.status,
+                  state: ev.state,
                   error: ev.error,
                 },
                 locallyCancelledSlotKeysRef.current,
@@ -5751,14 +5769,19 @@ export function CinemaFlowCanvas(props: {
                     locallyCancelledSlotKeysRef.current,
                   );
                   for (const idx of bound.cancelledIndicesToNotify) {
+                    const pendingKey = pendingSlotIdentityKey(vidKey, runToken, idx);
                     locallyCancelledSlotKeysRef.current.add(slotIdentityKey(jobId, idx));
-                    void stopTrackingAndSyncRace(
-                      targetProjectId,
-                      jobId,
-                      idx,
-                      vidKey,
-                      pendingSlotIdentityKey(vidKey, runToken, idx),
-                    );
+                    if (remoteCancelPendingKeysRef.current.delete(pendingKey)) {
+                      void cancelToolProjectJobSlot(targetProjectId, jobId, idx);
+                    } else {
+                      void stopTrackingAndSyncRace(
+                        targetProjectId,
+                        jobId,
+                        idx,
+                        vidKey,
+                        pendingKey,
+                      );
+                    }
                   }
                   return bound.rows;
                 });

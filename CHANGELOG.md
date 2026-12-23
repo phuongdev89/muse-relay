@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - Cập nhật 6 status/14 state M4A trên Canvas và typing/cancel/resubmit trong chat Tool Studio
+
+- Mở rộng `Muse4aiJob` (`server/src/muse4ai/client.ts`) với đủ 14 `state` M4A và hàm `resolveMuse4aiJobStatus` ánh xạ về 6 `status` (`queued`, `running`, `needs_review`, `succeeded`, `failed`, `cancelled`); cập nhật `runM4aProduction` (`server/src/muse4ai/production.ts`) để phát `onStatusChange` mỗi khi `state` hoặc `status` đổi.
+- Cập nhật `GenerationJobMeta` và `handleProjectGenerate` trong `server/src/tools.ts` để lưu và phát SSE `slot_status` kèm `state` và phát `emitToolProjectUpdated` ngay khi khởi tạo job; mở rộng `POST /api/tools/projects/:id/jobs/:jobId/slots/:index/cancel` cho phép hủy cả slot `queued` và `running` bên cạnh `needs_review` (trả `409 slot_not_cancelable` nếu đã kết thúc).
+- Cập nhật `dashboard/src/types.ts`, `dashboard/src/lib/api.ts`, `dashboard/src/lib/i18n.ts`, `canvasJobProgress.ts`, `CanvasJobPlaceholderCard` (`CanvasJobProgressList.tsx`) và `CinemaFlowCanvas.tsx` để ánh xạ đủ 14 `state` về 6 `status`, hiển thị chi tiết `state`, và cho phép hủy job trên Muse4AI khi đang `queued`, `running` hoặc `needs_review`.
+- Nối `active_jobs` và `subscribeToolProjectEvents` vào `ConversationRoom.tsx` cho mọi cuộc hội thoại gắn `production_project_id`: hiển thị typing của đúng agent nhận job khi `queued`/`running`, dừng typing khi `needs_review` hoặc kết thúc, cập nhật trạng thái theo bảng ánh xạ, và hỗ trợ nút Hủy (`queued`/`running`/`needs_review`) hoặc Gửi lại (`needs_review`).
+- Bổ sung kiểm thử trong `server/tests/canvas-job-progress.test.mts`.
+
 ## [Unreleased] - Modal preview luôn có nút Xóa, xóa ảnh giữa batch và badge phụ thuộc một hàng
 
 - Bổ sung nút Xóa (`handleDeletePreviewMedia` + `removeImageFromAsset` / `removeImageFromFrame` trong `canvasAssets.ts`) cho `previewMedia` ảnh trong `CinemaFlowCanvas.tsx`: xóa ảnh tài sản khỏi cả `selected` và `candidates` nếu trùng, với Start/End ngoài Ingredients chỉ xóa ảnh đang xem mà giữ các phương án khác và job đang chạy; phạm vi hóa dấu xóa theo node (`deleted_node_paths` / `deletedNodePathsRef`), remap theo chỉ số mới qua `remapDeletedNodePathsAfterAssetDelete` và truyền `deleted_asset_ids` (`deletedAssetIdsRef`) để `preserveStaleAssetsAndCharacters` (`server/src/tools.ts`) hợp nhất theo định danh ổn định, không chèn lại node tài sản đã xóa (đầu, giữa, cuối, duy nhất) và vẫn giữ toàn bộ tài sản thêm đồng thời từ server dù cùng hay khác chiều dài danh sách.

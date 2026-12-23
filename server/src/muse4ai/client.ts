@@ -10,10 +10,61 @@ export interface Muse4aiOutput {
   available: boolean;
 }
 
+export type Muse4aiJobStatus =
+  | "queued"
+  | "running"
+  | "needs_review"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+export type Muse4aiJobState =
+  | "queued"
+  | "held"
+  | "retry_wait"
+  | "preparing"
+  | "submitting"
+  | "submitted"
+  | "generating"
+  | "checking_history"
+  | "downloading"
+  | "download_retry"
+  | "needs_review"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export const MUSE4AI_STATE_TO_STATUS: Record<Muse4aiJobState, Muse4aiJobStatus> = {
+  queued: "queued",
+  held: "queued",
+  retry_wait: "queued",
+  preparing: "queued",
+  submitting: "running",
+  submitted: "running",
+  generating: "running",
+  checking_history: "running",
+  downloading: "running",
+  download_retry: "running",
+  needs_review: "needs_review",
+  completed: "succeeded",
+  failed: "failed",
+  cancelled: "cancelled",
+};
+
+export function resolveMuse4aiJobStatus(
+  job: Pick<Muse4aiJob, "status" | "state">,
+): Muse4aiJobStatus {
+  if (job.state && job.state in MUSE4AI_STATE_TO_STATUS) {
+    return MUSE4AI_STATE_TO_STATUS[job.state];
+  }
+  return job.status;
+}
+
 export interface Muse4aiJob {
   id: string;
   kind: "chat" | "image" | "video";
-  status: "queued" | "running" | "needs_review" | "succeeded" | "failed" | "cancelled";
+  status: Muse4aiJobStatus;
+  state?: Muse4aiJobState;
   account?: string | null;
   conversation_id: string | null;
   result: { text: string } | null;

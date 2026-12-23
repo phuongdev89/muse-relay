@@ -22,10 +22,14 @@ import {
   applySlotStatusToRows,
   bindStartedJobToRows,
   buildNodeGridItems,
+  buildProjectChatSlotEntries,
   createPendingSlotRows,
   formatSlotErrorReason,
+  formatSlotStateDetail,
+  M4A_STATE_TO_STATUS,
   pendingSlotIdentityKey,
   reconcileToolJobsIntoSlotRows,
+  resolveSlotStatus,
   slotIdentityKey,
 } from "../../dashboard/src/components/studio/canvasJobProgress.ts";
 
