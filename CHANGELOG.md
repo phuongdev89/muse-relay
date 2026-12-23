@@ -12,6 +12,7 @@
   - Bổ sung phím `Delete` xóa nhanh phương án đang preview trong `CinemaFlowCanvas.tsx` (bỏ qua khi đang gõ trong input/textarea/select/contentEditable hoặc khi node bị khóa), và cho phép đổi tên trực tiếp node tài sản (`asset_i`) bên cạnh node nhân vật.
   - Sửa treo progress ảnh x4 (`0/1 xong…`) bằng cách xóa `frameTotalMap`/`frameCompletedMap` và `videoTotalMap`/`videoCompletedMap` khi SSE `onDone` kết thúc và tính `readyCount` đúng cho node Ingredients (`ingredientImages.length`).
   - Thêm nút khóa/mở khóa node ảnh và video (`locked` trên `CinemaFlowFrameState`/`CinemaFlowVideoState`, `UnlockIcon` trong `Icons.tsx`), chặn xóa/tạo thêm trên UI và trả `409 node_locked` trên server (`handleProjectGenerate`, `handleGenerateLlmNodeImage`) trong khi vẫn cho phép preview, làm tham chiếu và nhận kết quả từ job đã phát trước khi khóa.
+  - Bổ sung đồng bộ realtime cho `CinemaFlowCanvas.tsx` qua `subscribeToolProjectEvents` (hỗ trợ `onReconnect`, gộp request tránh đua khi cập nhật liên tiếp, cập nhật thêm/sửa/xóa `assets`, `scenes`, `edges`, `characters` từ Desk CLI mà vẫn giữ nguyên chỉnh sửa chưa lưu trên Canvas); bổ sung kiểm thử `server/tests/desk-canvas-realtime.test.mts`.
 
 ## [Unreleased] - Modal preview luôn có nút Xóa, xóa ảnh giữa batch và badge phụ thuộc một hàng
 

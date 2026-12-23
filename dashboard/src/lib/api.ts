@@ -3319,6 +3319,7 @@ export function subscribeToolProjectEvents(
   projectId: string,
   callbacks: {
     onUpdate: (event: ToolProjectUpdateEvent) => void;
+    onReconnect?: () => void;
     onError?: (err: unknown) => void;
   },
 ): () => void {
@@ -3332,6 +3333,7 @@ export function subscribeToolProjectEvents(
       ...(typeof obj.updated_at === "string" ? { updated_at: obj.updated_at } : {}),
     }),
     callbacks.onError,
+    callbacks.onReconnect,
   );
 }
 
@@ -3343,11 +3345,13 @@ function subscribeUpdates(
   path: string,
   onUpdate: (data: Record<string, unknown>) => void,
   onError?: (err: unknown) => void,
+  onReconnect?: () => void,
 ): () => void {
   const controller = new AbortController();
   let stopped = false;
   let retryTimer: number | null = null;
   let backoffMs = 1000;
+  let hasConnectedOnce = false;
 
   const connect = async () => {
     if (stopped || controller.signal.aborted) return;
@@ -3374,6 +3378,10 @@ function subscribeUpdates(
       }
 
       backoffMs = 1500;
+      if (hasConnectedOnce) {
+        onReconnect?.();
+      }
+      hasConnectedOnce = true;
       await readSseJsonStream(res.body, (eventName, parsed) => {
         if (stopped || controller.signal.aborted) return;
         if (eventName !== "update") return;

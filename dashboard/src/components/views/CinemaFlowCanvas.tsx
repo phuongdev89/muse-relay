@@ -102,6 +102,7 @@ import {
   generateToolStoryboard,
   resubmitToolProjectJobSlot,
   stopTrackingToolProjectJobSlot,
+  subscribeToolProjectEvents,
   updateToolProject,
   uploadGatewayFile,
 } from "../../lib/api";
@@ -3680,19 +3681,9 @@ export function CinemaFlowCanvas(props: {
     return result.project ? null : result.error ?? t("api.failed");
   }, [project.id, saveSnapshotNow, t]);
 
-  const handleRefreshDeliveryNodes = useCallback(async () => {
-    if (isRefreshingDeliveryNodes) return;
-    const targetProjectId = project.id;
-    setIsRefreshingDeliveryNodes(true);
-    setDeliveryRefreshError(null);
-    try {
-      const res = await getToolProject(targetProjectId);
-      if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
-      if (res.error || !res.project) {
-        setDeliveryRefreshError(res.error || tNow("api.failed"));
-        return;
-      }
-      const fresh = res.project;
+  const applyServerProjectUpdate = useCallback(
+    (fresh: ToolProject) => {
+      if ((fresh.state_revision ?? 0) < (stateRevisionRef.current ?? 0)) return;
       if (fresh.state) {
         const freshState = hydrateState(fresh.state, isIngredients);
         const activeTargets = new Set(
@@ -3705,11 +3696,56 @@ export function CinemaFlowCanvas(props: {
           serverAssets: freshState.assets ?? [],
           lastSavedSnapshotObj: lastSavedSnapshotObjRef.current,
           deletedPaths: deletedCandidatePathsRef.current,
+          deletedAssetIds: deletedAssetIdsRef.current,
           activeTargets,
         });
-        if (merged.savedSnapshotChanged) {
-          lastSavedSnapshotObjRef.current = merged.nextSavedSnapshotObj;
-          lastSavedSnapshotRef.current = JSON.stringify(merged.nextSavedSnapshotObj);
+        let nextSnapshotObj = merged.nextSavedSnapshotObj;
+        let snapshotChanged = merged.savedSnapshotChanged;
+
+        if (
+          JSON.stringify(imageEdgesRef.current) === JSON.stringify(lastSavedSnapshotObjRef.current.imageEdges ?? []) &&
+          JSON.stringify(freshState.imageEdges ?? []) !== JSON.stringify(imageEdgesRef.current)
+        ) {
+          const nextEdges = freshState.imageEdges ?? [];
+          imageEdgesRef.current = nextEdges;
+          setImageEdges(nextEdges);
+          nextSnapshotObj = { ...nextSnapshotObj, imageEdges: nextEdges };
+          snapshotChanged = true;
+        }
+        if (
+          JSON.stringify(videoEdgesRef.current) === JSON.stringify(lastSavedSnapshotObjRef.current.videoEdges ?? []) &&
+          JSON.stringify(freshState.videoEdges ?? []) !== JSON.stringify(videoEdgesRef.current)
+        ) {
+          const nextVEdges = freshState.videoEdges ?? [];
+          videoEdgesRef.current = nextVEdges;
+          setVideoEdges(nextVEdges);
+          nextSnapshotObj = { ...nextSnapshotObj, videoEdges: nextVEdges };
+          snapshotChanged = true;
+        }
+        if (
+          JSON.stringify(charactersRef.current) === JSON.stringify(lastSavedSnapshotObjRef.current.characters ?? []) &&
+          JSON.stringify(freshState.characters ?? []) !== JSON.stringify(charactersRef.current)
+        ) {
+          const nextChars = freshState.characters ?? [];
+          charactersRef.current = nextChars;
+          setCharacters(nextChars);
+          nextSnapshotObj = { ...nextSnapshotObj, characters: nextChars };
+          snapshotChanged = true;
+        }
+        if (
+          JSON.stringify(characterEdgesRef.current) === JSON.stringify(lastSavedSnapshotObjRef.current.characterEdges ?? []) &&
+          JSON.stringify(freshState.characterEdges ?? []) !== JSON.stringify(characterEdgesRef.current)
+        ) {
+          const nextCEdges = freshState.characterEdges ?? [];
+          characterEdgesRef.current = nextCEdges;
+          setCharacterEdges(nextCEdges);
+          nextSnapshotObj = { ...nextSnapshotObj, characterEdges: nextCEdges };
+          snapshotChanged = true;
+        }
+
+        if (snapshotChanged) {
+          lastSavedSnapshotObjRef.current = nextSnapshotObj;
+          lastSavedSnapshotRef.current = JSON.stringify(nextSnapshotObj);
         }
         if (merged.scenesChanged) {
           scenesRef.current = merged.scenes;
@@ -3725,6 +3761,73 @@ export function CinemaFlowCanvas(props: {
       if (fresh.active_jobs && fresh.active_jobs.length > 0) {
         applyJobBatch(fresh.active_jobs, fresh);
       }
+    },
+    [applyJobBatch, isIngredients, syncProjectCursor],
+  );
+
+  useEffect(() => {
+    const targetProjectId = project.id;
+    let cancelled = false;
+    let inFlight = false;
+    let pendingRefresh = false;
+
+    const refreshFromEvent = async () => {
+      if (cancelled || activeProjectIdRef.current !== targetProjectId) return;
+      if (inFlight) {
+        pendingRefresh = true;
+        return;
+      }
+      inFlight = true;
+      try {
+        do {
+          pendingRefresh = false;
+          const res = await getToolProject(targetProjectId);
+          if (cancelled || !isMountedRef.current || activeProjectIdRef.current !== targetProjectId) {
+            return;
+          }
+          if (res.project) {
+            applyServerProjectUpdate(res.project);
+            setTimelineRefreshSignal((n) => n + 1);
+          }
+        } while (pendingRefresh && !cancelled);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const unsub = subscribeToolProjectEvents(targetProjectId, {
+      onUpdate: (ev) => {
+        if (
+          ev.state_revision !== undefined &&
+          ev.state_revision <= (stateRevisionRef.current ?? 0)
+        ) {
+          return;
+        }
+        void refreshFromEvent();
+      },
+      onReconnect: () => {
+        void refreshFromEvent();
+      },
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [applyServerProjectUpdate, project.id]);
+
+  const handleRefreshDeliveryNodes = useCallback(async () => {
+    if (isRefreshingDeliveryNodes) return;
+    const targetProjectId = project.id;
+    setIsRefreshingDeliveryNodes(true);
+    setDeliveryRefreshError(null);
+    try {
+      const res = await getToolProject(targetProjectId);
+      if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+      if (res.error || !res.project) {
+        setDeliveryRefreshError(res.error || tNow("api.failed"));
+        return;
+      }
+      applyServerProjectUpdate(res.project);
       setTimelineRefreshSignal((n) => n + 1);
     } catch (err) {
       if (isMountedRef.current && activeProjectIdRef.current === targetProjectId) {

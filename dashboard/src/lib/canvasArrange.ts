@@ -427,6 +427,7 @@ export function mergeRefreshedProjectMedia(params: {
   serverAssets: CinemaFlowAssetState[];
   lastSavedSnapshotObj: CinemaFlowProjectState;
   deletedPaths: ReadonlySet<string>;
+  deletedAssetIds?: ReadonlySet<string>;
   activeTargets?: ReadonlySet<string>;
 }): {
   scenes: CinemaFlowSceneState[];
@@ -443,6 +444,7 @@ export function mergeRefreshedProjectMedia(params: {
     serverAssets,
     lastSavedSnapshotObj,
     deletedPaths,
+    deletedAssetIds,
     activeTargets,
   } = params;
 
@@ -637,16 +639,51 @@ export function mergeRefreshedProjectMedia(params: {
     };
   });
 
-  // Merge asset media updates while keeping local asset names/prompts/kinds
+  // Merge asset media + metadata updates while keeping unsaved local edits
   const serverAssetById = new Map(serverAssets.map((a) => [a.id, a]));
   const savedAssetById = new Map((lastSavedSnapshotObj.assets ?? []).map((a) => [a.id, a]));
   let assetsChanged = false;
-  const nextSavedAssets = (lastSavedSnapshotObj.assets ?? []).map((a) => ({ ...a }));
+  const nextSavedAssets: CinemaFlowAssetState[] = serverAssets.map((srvAsset) => ({
+    ...srvAsset,
+    selected:
+      srvAsset.selected && !deletedPaths.has(srvAsset.selected.file_path)
+        ? srvAsset.selected
+        : null,
+    candidates: (srvAsset.candidates ?? []).filter(
+      (c) => c.file_path && !deletedPaths.has(c.file_path),
+    ),
+    isGenerating: false,
+    error: srvAsset.error ?? null,
+  }));
+  if (
+    JSON.stringify(lastSavedSnapshotObj.assets ?? []) !== JSON.stringify(nextSavedAssets)
+  ) {
+    savedSnapshotChanged = true;
+  }
 
-  const nextAssets = prevAssets.map((localAsset, idx) => {
-    const srvAsset = serverAssetById.get(localAsset.id) ?? serverAssets[idx];
-    if (!srvAsset) return localAsset;
-    const savedAsset = savedAssetById.get(localAsset.id) ?? nextSavedAssets[idx];
+  const seenAssetIds = new Set<string>();
+  const nextAssets: CinemaFlowAssetState[] = [];
+  for (let idx = 0; idx < prevAssets.length; idx += 1) {
+    const localAsset = prevAssets[idx]!;
+    const srvAsset = serverAssetById.get(localAsset.id);
+    const savedAsset = savedAssetById.get(localAsset.id);
+    if (!srvAsset) {
+      // Removed on server: drop if it existed in last saved snapshot and wasn't locally modified
+      const localEdited =
+        !savedAsset ||
+        localAsset.nameVi !== savedAsset.nameVi ||
+        localAsset.prompt !== savedAsset.prompt ||
+        localAsset.kind !== savedAsset.kind ||
+        (localAsset.selected?.file_path ?? null) !== (savedAsset.selected?.file_path ?? null);
+      if (savedAsset && !localEdited) {
+        assetsChanged = true;
+        continue;
+      }
+      seenAssetIds.add(localAsset.id);
+      nextAssets.push(localAsset);
+      continue;
+    }
+    seenAssetIds.add(localAsset.id);
     const mergedCandidates = mergeCandidatesByDeleted(
       localAsset.candidates ?? [],
       srvAsset.candidates ?? [],
@@ -660,42 +697,65 @@ export function mergeRefreshedProjectMedia(params: {
     const savedSelPath = savedAsset?.selected?.file_path ?? null;
     const localDirty = localSelPath !== savedSelPath;
     const nextSelected =
-      !localDirty && srvSel && srvSel.file_path !== localSelPath
+      !localDirty && srvSel?.file_path !== localSelPath
         ? srvSel
         : (!localAsset.selected && srvSel ? srvSel : localAsset.selected);
+    const nextNameVi =
+      savedAsset && localAsset.nameVi === savedAsset.nameVi && srvAsset.nameVi !== localAsset.nameVi
+        ? srvAsset.nameVi
+        : localAsset.nameVi;
+    const nextKind =
+      savedAsset && localAsset.kind === savedAsset.kind && srvAsset.kind !== localAsset.kind
+        ? srvAsset.kind
+        : localAsset.kind;
+    const nextPrompt =
+      savedAsset && localAsset.prompt === savedAsset.prompt && srvAsset.prompt !== localAsset.prompt
+        ? srvAsset.prompt
+        : localAsset.prompt;
     const nextError = nextSelected ? null : (srvAsset.error ?? localAsset.error ?? null);
-
-    if (savedAsset && nextSavedAssets[idx]) {
-      const updatedSavedAsset: CinemaFlowAssetState = {
-        ...savedAsset,
-        selected: srvSel,
-        candidates: (srvAsset.candidates ?? []).filter(
-          (c) => c.file_path && !deletedPaths.has(c.file_path),
-        ),
-        isGenerating: false,
-        error: srvAsset.error ?? null,
-      };
-      if (JSON.stringify(savedAsset) !== JSON.stringify(updatedSavedAsset)) {
-        nextSavedAssets[idx] = updatedSavedAsset;
-        savedSnapshotChanged = true;
-      }
-    }
 
     const candsChanged =
       mergedCandidates.length !== (localAsset.candidates ?? []).length ||
       mergedCandidates.some((c, i) => c.file_path !== localAsset.candidates?.[i]?.file_path);
     const selChanged = (nextSelected?.file_path ?? null) !== localSelPath;
+    const metaChanged =
+      nextNameVi !== localAsset.nameVi ||
+      nextKind !== localAsset.kind ||
+      nextPrompt !== localAsset.prompt;
     const errChanged = (localAsset.error ?? null) !== nextError;
-    if (!candsChanged && !selChanged && !errChanged) return localAsset;
+    if (!candsChanged && !selChanged && !metaChanged && !errChanged) {
+      nextAssets.push(localAsset);
+      continue;
+    }
 
     assetsChanged = true;
-    return {
+    nextAssets.push({
       ...localAsset,
+      nameVi: nextNameVi,
+      kind: nextKind,
+      prompt: nextPrompt,
       candidates: mergedCandidates,
       selected: nextSelected,
       error: nextError,
-    };
-  });
+    });
+  }
+
+  for (const srvAsset of serverAssets) {
+    if (seenAssetIds.has(srvAsset.id) || deletedAssetIds?.has(srvAsset.id)) continue;
+    assetsChanged = true;
+    nextAssets.push({
+      ...srvAsset,
+      selected:
+        srvAsset.selected && !deletedPaths.has(srvAsset.selected.file_path)
+          ? srvAsset.selected
+          : null,
+      candidates: (srvAsset.candidates ?? []).filter(
+        (c) => c.file_path && !deletedPaths.has(c.file_path),
+      ),
+      isGenerating: false,
+      error: srvAsset.error ?? null,
+    });
+  }
 
   return {
     scenes: nextScenes,
@@ -706,7 +766,9 @@ export function mergeRefreshedProjectMedia(params: {
       ? {
           ...lastSavedSnapshotObj,
           scenes: nextSavedScenes,
-          ...(lastSavedSnapshotObj.assets ? { assets: nextSavedAssets } : {}),
+          ...(lastSavedSnapshotObj.assets || nextSavedAssets.length > 0
+            ? { assets: nextSavedAssets }
+            : {}),
         }
       : lastSavedSnapshotObj,
     savedSnapshotChanged,
