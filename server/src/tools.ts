@@ -10231,6 +10231,26 @@ function buildDeskAssetNodeDtos(state: Record<string, unknown>): DeskAssetNodeDt
   });
 }
 
+export interface DeskSceneReferenceDto {
+  scene_id: string;
+  reference_asset_ids: string[];
+}
+
+function buildDeskSceneReferences(state: Record<string, unknown>): DeskSceneReferenceDto[] {
+  const scenes = Array.isArray(state.scenes) ? state.scenes : [];
+  const out: DeskSceneReferenceDto[] = [];
+  for (const scene of scenes) {
+    if (!isRecord(scene) || !isRecord(scene.plan)) continue;
+    const sceneId = nonEmptyString(scene.plan.id);
+    if (!sceneId) continue;
+    const refs = Array.isArray(scene.plan.referenceAssetIds)
+      ? scene.plan.referenceAssetIds.filter((id): id is string => typeof id === "string" && UUID_RE.test(id))
+      : [];
+    out.push({ scene_id: sceneId, reference_asset_ids: refs });
+  }
+  return out;
+}
+
 function resolveDeskAssetNodeRef(
   projectId: string,
   ownerId: string,
@@ -10385,6 +10405,7 @@ export function listDeskAssetNodes(projectId: string, ownerId: string) {
     project_id: project.id,
     state_revision: project.state_revision,
     asset_nodes: buildDeskAssetNodeDtos(state),
+    scene_references: buildDeskSceneReferences(state),
   };
 }
 
@@ -10464,6 +10485,8 @@ export function createDeskAssetNode(
       state_revision: stateRevision,
       updated_at: updatedAt,
       asset_node: createdDto,
+      asset_nodes: dtos,
+      scene_references: buildDeskSceneReferences(nextState),
       attached_scene_ids: attachedSceneIds,
     };
   }).immediate();
@@ -10473,6 +10496,8 @@ export function createDeskAssetNode(
     project_id: updated.project_id,
     state_revision: updated.state_revision,
     asset_node: updated.asset_node,
+    asset_nodes: updated.asset_nodes,
+    scene_references: updated.scene_references,
     attached_scene_ids: updated.attached_scene_ids,
   };
 }
@@ -10589,6 +10614,8 @@ export function updateDeskAssetNode(
       state_revision: stateRevision,
       updated_at: updatedAt,
       asset_node: updatedDto,
+      asset_nodes: dtos,
+      scene_references: buildDeskSceneReferences(nextState),
       attached_scene_ids: attachedSceneIds,
     };
   }).immediate();
@@ -10598,6 +10625,8 @@ export function updateDeskAssetNode(
     project_id: updated.project_id,
     state_revision: updated.state_revision,
     asset_node: updated.asset_node,
+    asset_nodes: updated.asset_nodes,
+    scene_references: updated.scene_references,
     attached_scene_ids: updated.attached_scene_ids,
   };
 }
@@ -10691,6 +10720,7 @@ export function deleteDeskAssetNode(projectId: string, ownerId: string, nodeId: 
       state_revision: stateRevision,
       updated_at: updatedAt,
       asset_nodes: buildDeskAssetNodeDtos(nextState),
+      scene_references: buildDeskSceneReferences(nextState),
     };
   }).immediate();
 
@@ -10701,6 +10731,7 @@ export function deleteDeskAssetNode(projectId: string, ownerId: string, nodeId: 
     deleted_node_id: updated.deleted_node_id,
     state_revision: updated.state_revision,
     asset_nodes: updated.asset_nodes,
+    scene_references: updated.scene_references,
   };
 }
 
