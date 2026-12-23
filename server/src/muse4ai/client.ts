@@ -175,6 +175,12 @@ export async function cancelMuse4aiJob(id: string, connection: Muse4aiConnection
   await request(`/v1/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }, connection);
 }
 
+export async function resubmitMuse4aiJob(id: string, connection: Muse4aiConnection): Promise<Muse4aiJob | null> {
+  const response = await request(`/v1/jobs/${encodeURIComponent(id)}/resubmit`, { method: "POST" }, connection);
+  const body = await response.json().catch(() => null);
+  return body && typeof body === "object" && typeof (body as Muse4aiJob).id === "string" ? (body as Muse4aiJob) : null;
+}
+
 const MIME_TO_EXT: Record<string, string> = {
   "image/png": "png",
   "image/jpeg": "jpg",

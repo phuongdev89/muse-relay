@@ -47,6 +47,9 @@ import type {
   SpeakerContext,
   ThreadItem,
   ToolGenerationJob,
+  ToolGenerationJobSlot,
+  ToolGenerationSlotError,
+  ToolGenerationSlotStatus,
   ToolProject,
   ToolProjectDeskOperator,
   ToolProjectOrchestrator,
@@ -2589,6 +2592,26 @@ function parseToolProjectState(raw: unknown): Record<string, unknown> | CinemaFl
   return null;
 }
 
+function parseSlotStatus(raw: unknown): ToolGenerationSlotStatus | undefined {
+  return raw === "queued" ||
+    raw === "running" ||
+    raw === "needs_review" ||
+    raw === "succeeded" ||
+    raw === "failed" ||
+    raw === "cancelled"
+    ? raw
+    : undefined;
+}
+
+function parseSlotError(raw: unknown): ToolGenerationSlotError | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const code = typeof obj.code === "string" ? obj.code.trim() : "";
+  const message = typeof obj.message === "string" ? obj.message.trim() : "";
+  if (!code && !message) return null;
+  return { code, message };
+}
+
 function parseToolGenerationJob(raw: unknown): ToolGenerationJob | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -2608,13 +2631,24 @@ function parseToolGenerationJob(raw: unknown): ToolGenerationJob | null {
     : Array.isArray(r.jobs_meta)
       ? r.jobs_meta
       : [];
-  const jobs = rawJobs
+  const jobs: ToolGenerationJobSlot[] = rawJobs
     .filter((j): j is Record<string, unknown> => Boolean(j) && typeof j === "object")
-    .map((j, idx) => ({
-      index: typeof j.index === "number" && Number.isFinite(j.index) ? j.index : idx,
-      recipient: typeof j.recipient === "string" ? j.recipient : "",
-      muse_name: typeof j.muse_name === "string" ? j.muse_name : "",
-    }));
+    .map((j, idx) => {
+      const m4aJobId = typeof j.m4a_job_id === "string" && j.m4a_job_id.trim()
+        ? j.m4a_job_id.trim()
+        : undefined;
+      const status = parseSlotStatus(j.status);
+      const error = parseSlotError(j.error);
+      return {
+        index: typeof j.index === "number" && Number.isFinite(j.index) ? j.index : idx,
+        recipient: typeof j.recipient === "string" ? j.recipient : "",
+        muse_name: typeof j.muse_name === "string" ? j.muse_name : "",
+        ...(m4aJobId ? { m4a_job_id: m4aJobId } : {}),
+        ...(status ? { status } : {}),
+        ...(error ? { error } : {}),
+        ...(j.local_cancelled === true ? { local_cancelled: true } : {}),
+      };
+    });
   const results = Array.isArray(r.results)
     ? r.results
         .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
@@ -3087,6 +3121,8 @@ export async function updateToolProject(
     status?: ToolProjectStatus;
     state?: CinemaFlowProjectState | Record<string, unknown>;
     deleted_candidate_paths?: string[];
+    deleted_node_paths?: Record<string, string[]>;
+    deleted_asset_ids?: string[];
     base_updated_at?: string;
     base_state_revision?: number;
   },
@@ -3486,9 +3522,18 @@ export interface ToolStreamDoneMeta {
   state_revision?: number;
 }
 
+export interface ToolStreamSlotStatus {
+  job_id?: string;
+  index: number;
+  m4a_job_id?: string;
+  status: ToolGenerationSlotStatus;
+  error: ToolGenerationSlotError | null;
+}
+
 export interface GenerateToolMediaStreamCallbacks {
   waitForQuota?: boolean;
   onStarted?: (jobs: ToolStreamStartedJob[], jobId?: string) => void;
+  onSlotStatus?: (event: ToolStreamSlotStatus) => void;
   onResult?: (item: ToolStreamResultItem) => void;
   onDone?: (meta: ToolStreamDoneMeta) => void;
   signal?: AbortSignal;
@@ -3735,6 +3780,24 @@ export async function generateToolMediaStream(
         return;
       }
 
+      if (eventName === "slot_status" && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        const index = typeof obj.index === "number" && Number.isFinite(obj.index) ? obj.index : -1;
+        const status = parseSlotStatus(obj.status);
+        if (index >= 0 && status) {
+          callbacks?.onSlotStatus?.({
+            job_id: typeof obj.job_id === "string" && obj.job_id.trim() ? obj.job_id.trim() : jobId,
+            index,
+            m4a_job_id: typeof obj.m4a_job_id === "string" && obj.m4a_job_id.trim()
+              ? obj.m4a_job_id.trim()
+              : undefined,
+            status,
+            error: parseSlotError(obj.error),
+          });
+        }
+        return;
+      }
+
       if (eventName === "result") {
         sawResultEvent = true;
         const item = appendGenerateResultEntry(parsed, items, file_paths, jobErrors);
@@ -3914,6 +3977,59 @@ export async function cancelToolProjectJob(
   );
   if (error) return { ok: false, error };
   return { ok: payload?.ok !== false, error: null };
+}
+
+export interface ToolJobSlotActionResult {
+  ok: boolean;
+  job: ToolGenerationJob | null;
+  error: string | null;
+  code: string | null;
+}
+
+function parseToolJobSlotActionResponse(
+  payload: Record<string, unknown> | null,
+  error: string | null,
+): ToolJobSlotActionResult {
+  const job = payload?.job ? parseToolGenerationJob(payload.job) : null;
+  const code = typeof payload?.error === "string" && payload.error.trim() ? payload.error.trim() : null;
+  if (error) return { ok: false, job, error, code };
+  return { ok: payload?.ok !== false, job, error: null, code };
+}
+
+export async function stopTrackingToolProjectJobSlot(
+  projectId: string,
+  jobId: string,
+  index: number,
+): Promise<ToolJobSlotActionResult> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/slots/${index}/stop-tracking`,
+    { method: "POST" },
+  );
+  return parseToolJobSlotActionResponse(payload, error);
+}
+
+export async function resubmitToolProjectJobSlot(
+  projectId: string,
+  jobId: string,
+  index: number,
+): Promise<ToolJobSlotActionResult> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/slots/${index}/resubmit`,
+    { method: "POST" },
+  );
+  return parseToolJobSlotActionResponse(payload, error);
+}
+
+export async function cancelToolProjectJobSlot(
+  projectId: string,
+  jobId: string,
+  index: number,
+): Promise<ToolJobSlotActionResult> {
+  const { payload, error } = await gatewayRequest(
+    `/api/tools/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/slots/${index}/cancel`,
+    { method: "POST" },
+  );
+  return parseToolJobSlotActionResponse(payload, error);
 }
 
 export async function cancelAllToolProjectJobs(

@@ -619,7 +619,7 @@
   pointer-events: auto;
   border-radius: 14px;
   background: var(--color-paper-2);
-  border: 2px solid var(--color-rule-strong);
+  border: 2.5px solid var(--color-rule-strong);
   box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
@@ -632,23 +632,23 @@
 }
 
 .cf-node-config-img {
-  border-color: rgba(56, 189, 248, 0.45);
+  border-color: rgba(56, 189, 248, 0.72);
 }
 
 .cf-node-config-vid {
-  border-color: rgba(168, 85, 247, 0.45);
+  border-color: rgba(168, 85, 247, 0.72);
 }
 
 .cf-node-char {
-  border-color: rgba(236, 72, 153, 0.45);
+  border-color: rgba(236, 72, 153, 0.72);
 }
 
 .cf-node-branch {
-  border-color: var(--color-accent-border);
+  border-color: rgba(245, 158, 11, 0.68);
 }
 
 .cf-node-asset {
-  border-color: rgba(20, 184, 166, 0.5);
+  border-color: rgba(20, 184, 166, 0.78);
 }
 
 .cf-asset-title-text {
@@ -659,11 +659,15 @@
 }
 
 .cf-node-frame.frame-start {
-  border-color: rgba(56, 189, 248, 0.42);
+  border-color: rgba(56, 189, 248, 0.75);
 }
 
 .cf-node-frame.frame-end {
-  border-color: rgba(168, 85, 247, 0.42);
+  border-color: rgba(168, 85, 247, 0.75);
+}
+
+.cf-node-video {
+  border-color: rgba(245, 158, 11, 0.62);
 }
 
 .cf-node-video.ready {
@@ -1209,6 +1213,93 @@
   color: #be185d;
 }
 
+.cf-dep-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 0.25rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 0.18rem 0.28rem;
+  border-radius: 6px;
+  background: var(--color-paper-3);
+  border: 1px solid var(--color-rule);
+}
+
+.cf-dep-row::-webkit-scrollbar {
+  display: none;
+}
+
+.cf-dep-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  max-width: 8.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0.08rem 0.38rem;
+  border-radius: 999px;
+  font: 600 0.62rem var(--font-mono);
+  border: 1px solid transparent;
+}
+
+.cf-dep-badge.kind-start {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #38bdf8;
+}
+
+[data-theme="light"] .cf-dep-badge.kind-start {
+  color: #0369a1;
+}
+
+.cf-dep-badge.kind-end {
+  background: rgba(168, 85, 247, 0.14);
+  border-color: rgba(168, 85, 247, 0.5);
+  color: #c084fc;
+}
+
+[data-theme="light"] .cf-dep-badge.kind-end {
+  color: #7e22ce;
+}
+
+.cf-dep-badge.kind-video {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #fbbf24;
+}
+
+[data-theme="light"] .cf-dep-badge.kind-video {
+  color: #b45309;
+}
+
+.cf-dep-badge.kind-char {
+  background: rgba(236, 72, 153, 0.14);
+  border-color: rgba(236, 72, 153, 0.48);
+  color: #f472b6;
+}
+
+[data-theme="light"] .cf-dep-badge.kind-char {
+  color: #be185d;
+}
+
+.cf-dep-badge.kind-asset {
+  background: rgba(20, 184, 166, 0.14);
+  border-color: rgba(20, 184, 166, 0.5);
+  color: #2dd4bf;
+}
+
+[data-theme="light"] .cf-dep-badge.kind-asset {
+  color: #0f766e;
+}
+
+.cf-dep-badge.kind-neutral {
+  background: var(--color-paper-2);
+  border-color: var(--color-rule-strong);
+  color: var(--color-ink-2);
+}
+
 .cf-video-stage {
   height: 12rem;
 }
@@ -1336,6 +1427,120 @@
   align-items: center;
   gap: 0.3rem;
   font: 600 0.64rem var(--font-mono);
+}
+
+.cf-job-placeholder-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  width: 100%;
+  height: 100%;
+  padding: 0.32rem 0.36rem;
+  border-radius: 7px;
+  border: 1px dashed var(--color-rule-strong, rgba(255, 255, 255, 0.2));
+  background: var(--color-surface-2, rgba(0, 0, 0, 0.18));
+  font: 500 0.64rem var(--font-mono);
+  cursor: default;
+}
+
+.cf-job-placeholder-card.is-needs-review {
+  border-style: solid;
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.cf-job-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem;
+  width: 100%;
+}
+
+.cf-job-card-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 0.18rem;
+  flex: 1;
+  min-height: 0;
+  padding: 0.1rem 0.15rem;
+  overflow: hidden;
+}
+
+.cf-job-review-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex: none;
+}
+
+.cf-job-progress-index {
+  flex: none;
+  opacity: 0.78;
+}
+
+.cf-job-progress-status {
+  flex: none;
+  font-weight: 600;
+}
+
+.cf-job-progress-muse {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.72;
+}
+
+.cf-job-progress-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  margin-left: auto;
+  flex: none;
+}
+
+.cf-job-action-btn {
+  display: grid;
+  place-items: center;
+  width: 1.35rem;
+  height: 1.35rem;
+  border-radius: 4px;
+  border: 1px solid var(--color-rule-strong, rgba(255, 255, 255, 0.16));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.cf-job-action-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.cf-job-action-btn.resubmit:hover:not(:disabled) {
+  border-color: rgba(59, 130, 246, 0.6);
+  color: #60a5fa;
+}
+
+.cf-job-action-btn.cancel:hover:not(:disabled) {
+  border-color: rgba(239, 68, 68, 0.6);
+  color: #f87171;
+}
+
+.cf-job-action-btn:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+
+.cf-job-progress-error {
+  font-size: 0.62rem;
+  color: #fbbf24;
+  word-break: break-word;
+  line-height: 1.25;
 }
 
 .cf-cand-pagination {

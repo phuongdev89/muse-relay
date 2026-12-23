@@ -3,6 +3,7 @@ import type {
   CinemaFlowAssetState,
   CinemaFlowCharacterState,
   CinemaFlowEdge,
+  CinemaFlowFrameState,
   CinemaFlowMediaRef,
   CinemaFlowNodePosition,
   CinemaFlowProjectState,
@@ -130,6 +131,25 @@ export function remapAssetKeysAfterDelete(
   }
 
   return { edges: nextEdges, nodePositions: nextPositions };
+}
+
+export function remapDeletedNodePathsAfterAssetDelete(
+  deletedIdx: number,
+  deletedNodePaths: ReadonlyMap<string, Set<string>>,
+): Map<string, Set<string>> {
+  const next = new Map<string, Set<string>>();
+  for (const [key, set] of deletedNodePaths.entries()) {
+    if (set.size === 0) continue;
+    const mapped = remapAssetKey(key, deletedIdx);
+    if (!mapped) continue;
+    const existing = next.get(mapped);
+    if (existing) {
+      for (const path of set) existing.add(path);
+    } else {
+      next.set(mapped, new Set(set));
+    }
+  }
+  return next;
 }
 
 function toPersistedAsset(asset: CinemaFlowAssetState, deletedPaths: ReadonlySet<string>): CinemaFlowAssetState {
@@ -392,6 +412,104 @@ export function resolveAssetRefPathsForTarget(
     }
   }
   return paths;
+}
+
+export type DependencyBadgeKind = "start" | "end" | "video" | "char" | "asset" | "neutral";
+
+export interface DependencyBadgeItem {
+  key: string;
+  kind: DependencyBadgeKind;
+  label: string;
+}
+
+export function inferPredecessorBadgeKind(label: string): DependencyBadgeKind {
+  const clean = label.trim();
+  if (/_(START|IMAGES)$/i.test(clean)) return "start";
+  if (/_END$/i.test(clean)) return "end";
+  if (/_VIDEO$/i.test(clean)) return "video";
+  return "neutral";
+}
+
+export function buildNodeDependencyBadges(opts: {
+  predecessorLabels?: ReadonlyArray<string>;
+  scopedCharacters?: ReadonlyArray<{ id: string; nameVi: string }>;
+  scopedAssets?: ReadonlyArray<{ index: number; asset: { id: string; nameVi: string } }>;
+}): DependencyBadgeItem[] {
+  const badges: DependencyBadgeItem[] = [];
+  const seen = new Set<string>();
+  const push = (kind: DependencyBadgeKind, rawLabel: string) => {
+    const label = rawLabel.trim();
+    if (!label) return;
+    const dedupeKey = `${kind}:${label.toLowerCase()}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    badges.push({ key: dedupeKey, kind, label });
+  };
+
+  for (const label of opts.predecessorLabels ?? []) {
+    push(inferPredecessorBadgeKind(label), label);
+  }
+  for (const ch of opts.scopedCharacters ?? []) {
+    push("char", ch.nameVi);
+  }
+  for (const { asset } of opts.scopedAssets ?? []) {
+    push("asset", asset.nameVi);
+  }
+  return badges;
+}
+
+export function removeImageFromAsset(
+  asset: CinemaFlowAssetState,
+  targetPath: string,
+): { nextAsset: CinemaFlowAssetState; removedIds: string[] } {
+  const cleanPath = targetPath.trim();
+  const removedIds: string[] = [];
+  if (asset.selected?.file_path?.trim() === cleanPath) {
+    removedIds.push(asset.selected.id);
+  }
+  const nextCandidates = asset.candidates.filter((c) => {
+    if (c.file_path?.trim() === cleanPath) {
+      removedIds.push(c.id);
+      return false;
+    }
+    return true;
+  });
+  return {
+    nextAsset: {
+      ...asset,
+      selected: asset.selected?.file_path?.trim() === cleanPath ? null : asset.selected,
+      candidates: nextCandidates,
+    },
+    removedIds,
+  };
+}
+
+export function removeImageFromFrame(
+  frame: CinemaFlowFrameState,
+  targetPath: string,
+): { nextFrame: CinemaFlowFrameState; removedIds: string[] } {
+  const cleanPath = targetPath.trim();
+  const removedIds: string[] = [];
+  const selectedMatches = frame.selected?.file_path?.trim() === cleanPath;
+  if (selectedMatches && frame.selected) {
+    removedIds.push(frame.selected.id);
+  }
+  const nextCandidates = frame.candidates.filter((c) => {
+    if (c.file_path?.trim() === cleanPath) {
+      removedIds.push(c.id);
+      return false;
+    }
+    return true;
+  });
+  return {
+    nextFrame: {
+      ...frame,
+      selected: selectedMatches ? null : frame.selected,
+      candidates: nextCandidates,
+      ...(selectedMatches ? { isExactVisualReuse: false } : {}),
+    },
+    removedIds,
+  };
 }
 
 export interface CanvasExtraProjectSettings {

@@ -576,6 +576,29 @@ export interface CinemaFlowProjectState {
   timelinePreview?: CinemaFlowTimelinePreviewState | null;
 }
 
+export type ToolGenerationSlotStatus =
+  | "queued"
+  | "running"
+  | "needs_review"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+export interface ToolGenerationSlotError {
+  code: string;
+  message: string;
+}
+
+export interface ToolGenerationJobSlot {
+  index: number;
+  recipient: string;
+  muse_name: string;
+  m4a_job_id?: string;
+  status?: ToolGenerationSlotStatus;
+  error?: ToolGenerationSlotError | null;
+  local_cancelled?: boolean;
+}
+
 export interface ToolGenerationJob {
   id: string;
   project_id: string;
@@ -584,7 +607,7 @@ export interface ToolGenerationJob {
   kind: "image" | "video";
   status: "running" | "done" | "failed" | "cancelled";
   expected_count: number;
-  jobs: { index: number; recipient: string; muse_name: string }[];
+  jobs: ToolGenerationJobSlot[];
   results: {
     index: number;
     recipient: string;

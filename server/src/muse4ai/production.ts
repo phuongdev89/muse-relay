@@ -159,6 +159,9 @@ export async function runM4aProduction(input: {
   ownerId: string; connection: Muse4aiConnection; account: Pick<Muse4aiAccount, "id" | "alias">; kind: "chat" | "image" | "video";
   projectId: string; prompt: string; paths?: string[]; idempotencyKey: string; signal: AbortSignal;
   onJobCreated?: (id: string) => void;
+  onStatusChange?: (job: Muse4aiJob) => void;
+  waitWhileNeedsReview?: (job: Muse4aiJob, signal: AbortSignal) => Promise<void>;
+  cancelRemoteOnAbort?: boolean | (() => boolean);
   referenceCache?: Map<string, Promise<string>>;
   durable?: {
     request?: M4aProductionRequest;
@@ -223,13 +226,27 @@ export async function runM4aProduction(input: {
   try {
     if (!muse4aiJobMatchesAccount(job, account.alias)) throw new Muse4aiApiError(502, "muse4ai_job_mismatch");
     input.onJobCreated?.(job.id);
+    let lastStatusKey = "";
+    const notifyStatus = (currentJob: Muse4aiJob) => {
+      const nextKey = `${currentJob.status}:${currentJob.error?.code ?? ""}:${currentJob.error?.message ?? ""}`;
+      if (nextKey === lastStatusKey) return;
+      lastStatusKey = nextKey;
+      input.onStatusChange?.(currentJob);
+    };
     for (;;) {
       signal.throwIfAborted();
       assertM4aConnection(ownerId, connection);
       if (job.kind !== kind || ((job.account || job.status === "succeeded") && !muse4aiJobMatchesAccount(job, account.alias))) {
         throw new Muse4aiApiError(502, "muse4ai_job_mismatch");
       }
+      notifyStatus(job);
       if (job.status === "succeeded") return job;
+      if (job.status === "needs_review" && input.waitWhileNeedsReview) {
+        await input.waitWhileNeedsReview(job, signal);
+        signal.throwIfAborted();
+        job = await getMuse4aiJob(job.id, connection);
+        continue;
+      }
       if (job.status !== "queued" && job.status !== "running") {
         throw new M4aTerminalJobError(502, job.error?.code ?? `m4a_${job.status}`);
       }
@@ -237,7 +254,10 @@ export async function runM4aProduction(input: {
       job = await getMuse4aiJob(job.id, connection);
     }
   } catch (error) {
-    if (!input.durable && (job.status === "running" || job.status === "queued") && muse4aiJobMatchesAccount(job, account.alias)) {
+    const allowCancel = typeof input.cancelRemoteOnAbort === "function"
+      ? input.cancelRemoteOnAbort()
+      : (input.cancelRemoteOnAbort ?? true);
+    if (!input.durable && allowCancel && (job.status === "running" || job.status === "queued") && muse4aiJobMatchesAccount(job, account.alias)) {
       await cancelMuse4aiJob(job.id, connection).catch(() => {});
     }
     throw error;

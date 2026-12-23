@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased] - Modal preview luôn có nút Xóa, xóa ảnh giữa batch và badge phụ thuộc một hàng
+
+- Bổ sung nút Xóa (`handleDeletePreviewMedia` + `removeImageFromAsset` / `removeImageFromFrame` trong `canvasAssets.ts`) cho `previewMedia` ảnh trong `CinemaFlowCanvas.tsx`: xóa ảnh tài sản khỏi cả `selected` và `candidates` nếu trùng, với Start/End ngoài Ingredients chỉ xóa ảnh đang xem mà giữ các phương án khác và job đang chạy; phạm vi hóa dấu xóa theo node (`deleted_node_paths` / `deletedNodePathsRef`), remap theo chỉ số mới qua `remapDeletedNodePathsAfterAssetDelete` và truyền `deleted_asset_ids` (`deletedAssetIdsRef`) để `preserveStaleAssetsAndCharacters` (`server/src/tools.ts`) hợp nhất theo định danh ổn định, không chèn lại node tài sản đã xóa (đầu, giữa, cuối, duy nhất) và vẫn giữ toàn bộ tài sản thêm đồng thời từ server dù cùng hay khác chiều dài danh sách.
+- Nối `resolveScopedAssetsForTarget` vào node ảnh (`start_i`/`end_i`) và `video_i` để hiển thị tài sản kế thừa từ `branch_i`/`root`, gộp phụ thuộc (node trước, nhân vật, tài sản) thành một hàng badge (`buildNodeDependencyBadges` trong `canvasAssets.ts`, `.cf-dep-row` / `.cf-dep-badge` trong `CinemaFlowCanvas.css`) theo màu node nguồn (`S*_IMAGES` xanh dương, `S*_END` tím, `S*_VIDEO` vàng cam, nhân vật hồng, tài sản xanh ngọc) có khử trùng, và tăng độ đậm viền node.
+
+## [Unreleased] - Gộp một lưới ảnh cho node Ingredients và giữ thứ tự slot khi hoàn tất
+
+- Gộp hai tab Phương án và Ảnh đã chọn trong node Ingredients (`dashboard/src/components/views/CinemaFlowCanvas.tsx`, `dashboard/src/lib/studioTools.ts`) thành một lưới `CanvasCandidateGrid` duy nhất: hợp nhất và khử trùng `candidates`, `selectedImages` và `selected` khi mở project cũ, cho phép giữ tạm trên 5 ảnh (như gen x10) để người dùng tự xóa trong khi vẫn giữ giới hạn tối đa 5 ảnh khi tạo video và hiển thị cảnh báo vượt mức.
+- Sửa lỗi đổi vị trí ảnh khi lượt gen hoàn tất (kể cả khi kết quả về lệch thứ tự): thêm `reorderBatchCandidatesBySlot` trong `finalizeGenerationJobTx` (`server/src/tools.ts`) và `mergeRefsInBatchSlotOrder` + sắp theo `index` trong `extractRefsFromGenerationJob` (`CinemaFlowCanvas.tsx`).
+
+## [Unreleased] - Hiển thị tiến độ từng job ảnh/video trong Canvas và xử lý needs_review
+
+- Bổ sung `resubmitMuse4aiJob` trong `server/src/muse4ai/client.ts` và các tùy chọn `onStatusChange`, `waitWhileNeedsReview`, `cancelRemoteOnAbort` trong `runM4aProduction` (`server/src/muse4ai/production.ts`) để theo dõi trạng thái từng slot M4A (`queued`, `running`, `needs_review`, `succeeded`, `failed`, `cancelled`) và dừng tạm ở `needs_review` mà không hủy job M4A khi người dùng hủy theo dõi cục bộ.
+- Mở rộng `GenerationJobMeta` và `handleProjectGenerate` trong `server/src/tools.ts`, bổ sung các endpoint `POST /api/tools/projects/:id/jobs/:jobId/slots/:index/stop-tracking` (hủy theo dõi cục bộ, bỏ qua kết quả đến muộn ở `mergeGenerationResultTx` / `finalizeGenerationJobTx` và giữ các slot còn lại tiếp tục), `/resubmit` (gọi `POST /v1/jobs/{id}/resubmit` trên cùng job ID, đưa về `queued`), và `/cancel` (gọi `POST /v1/jobs/{id}/cancel` khi ở `needs_review`), kèm kiểm tra quyền sở hữu project/job/account và giữ nguyên trạng thái khi M4A báo lỗi.
+- Thêm `dashboard/src/components/studio/canvasJobProgress.ts`, `CanvasJobPlaceholderCard` (`CanvasJobProgressList.tsx`), cập nhật `dashboard/src/types.ts`, `dashboard/src/lib/api.ts`, `dashboard/src/lib/i18n.ts` và `CinemaFlowCanvas.tsx` (+ `CinemaFlowCanvas.css`) để hiển thị ngay các khung chờ cùng kích thước thẻ kết quả (gồm 3 khung khi gen x3), thay thế đúng vị trí khi kết quả về lệch thứ tự, đặt nhóm mới phía trên kết quả cũ, giữ Cancel cục bộ trước `needs_review` (kèm khôi phục khung nếu gặp race `409 slot_needs_review`) và Resubmit/Cancel qua REST M4A khi ở `needs_review`.
+- Bổ sung kiểm thử `server/tests/canvas-job-progress.test.mts`.
+
 ## [Unreleased] - Hỗ trợ Desk Asset Node độc lập trên Studio/Gateway
 
 - Bổ sung `supports_asset_nodes: true` trong `GET /api/desk/v1/capabilities` (`server/src/deskAuth.ts`) và mở rộng `ASSET_KINDS` / `CinemaFlowAssetKind` hỗ trợ thêm `background` và `character` bên cạnh `prop`, `product`, `setting`, `other`.
