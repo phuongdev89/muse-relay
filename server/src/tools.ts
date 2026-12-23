@@ -3547,31 +3547,18 @@ function preserveStaleAssetsAndCharacters(
         if (typeof raw.uid === "string" && raw.uid.trim()) srvAssetByUid.set(raw.uid.trim(), raw);
         if (typeof raw.id === "string" && raw.id.trim()) srvAssetById.set(raw.id.trim(), raw);
       }
-      const maxLen = Math.max(srvAssets.length, cliAssets.length);
-      for (let i = 0; i < maxLen; i++) {
+      const matchedSrvRefs = new Set<Record<string, unknown>>();
+      for (let i = 0; i < cliAssets.length; i++) {
         const cliAsset = cliAssets[i];
         const rawSrvAtIdx = srvAssets[i];
-        if (!isRecord(cliAsset)) {
-          if (i >= cliAssets.length && rawSrvAtIdx !== undefined) {
-            const srvUid = isRecord(rawSrvAtIdx) && typeof rawSrvAtIdx.uid === "string" ? rawSrvAtIdx.uid.trim() : "";
-            const srvId = isRecord(rawSrvAtIdx) && typeof rawSrvAtIdx.id === "string" ? rawSrvAtIdx.id.trim() : "";
-            const isExplicitlyDeleted = Boolean(
-              (srvUid && deletedAssetIds?.has(srvUid)) ||
-              (srvId && deletedAssetIds?.has(srvId)),
-            );
-            const matchedInCli = cliAssets.some(
-              (c) => isRecord(c) && ((srvUid && c.uid === srvUid) || (srvId && c.id === srvId)),
-            );
-            if (!isExplicitlyDeleted && !matchedInCli) mergedAssets.push(rawSrvAtIdx);
-          }
-          continue;
-        }
+        if (!isRecord(cliAsset)) continue;
         const cliUid = typeof cliAsset.uid === "string" ? cliAsset.uid.trim() : "";
         const cliId = typeof cliAsset.id === "string" ? cliAsset.id.trim() : "";
         const matchedSrv =
           (cliUid ? srvAssetByUid.get(cliUid) : undefined) ??
           (cliId ? srvAssetById.get(cliId) : undefined) ??
           (isRecord(rawSrvAtIdx) &&
+          !matchedSrvRefs.has(rawSrvAtIdx) &&
           !(typeof rawSrvAtIdx.uid === "string" && cliUid && rawSrvAtIdx.uid.trim() !== cliUid) &&
           !(typeof rawSrvAtIdx.id === "string" && cliId && rawSrvAtIdx.id.trim() !== cliId)
             ? rawSrvAtIdx
@@ -3580,6 +3567,7 @@ function preserveStaleAssetsAndCharacters(
           mergedAssets.push(cliAsset);
           continue;
         }
+        matchedSrvRefs.add(matchedSrv);
         const srvAsset = matchedSrv;
         const nextAsset: Record<string, unknown> = { ...cliAsset };
         const assetKey = `asset_${i}`;
@@ -3600,6 +3588,17 @@ function preserveStaleAssetsAndCharacters(
           nextAsset.candidates = cliCands;
         }
         mergedAssets.push(nextAsset);
+      }
+      for (const rawSrv of srvAssets) {
+        if (!isRecord(rawSrv) || matchedSrvRefs.has(rawSrv)) continue;
+        const srvUid = typeof rawSrv.uid === "string" ? rawSrv.uid.trim() : "";
+        const srvId = typeof rawSrv.id === "string" ? rawSrv.id.trim() : "";
+        const isExplicitlyDeleted = Boolean(
+          (srvUid && deletedAssetIds?.has(srvUid)) ||
+          (srvId && deletedAssetIds?.has(srvId)),
+        );
+        if (isExplicitlyDeleted) continue;
+        mergedAssets.push(rawSrv);
       }
       setNext({ assets: mergedAssets });
     }

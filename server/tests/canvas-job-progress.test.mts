@@ -924,6 +924,29 @@ test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs
     }).then((r) => r.json()) as { project: { state: { assets: Array<{ id: string }> } } };
     assert.deepEqual(reloadedFinalAssets.project.state.assets, []);
 
+    // 11) Same-length & different-length stale merge: [A,B] -> server adds E ([A,B,E]), client deletes B & adds C,D ([A,C,D]) -> [A,C,D,E]
+    const seedAB = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        state: { ...reloaded.project.state, assets: [mkAsset("A"), mkAsset("B"), mkAsset("E")] },
+      }),
+    }).then((r) => r.json()) as { project: { state_revision: number } };
+    const patchSameLen = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        state: { ...reloaded.project.state, assets: [mkAsset("A"), mkAsset("C"), mkAsset("D")] },
+        deleted_asset_ids: ["uid-B", "B"],
+        base_state_revision: Math.max(0, seedAB.project.state_revision - 1),
+      }),
+    });
+    assert.equal(patchSameLen.status, 200);
+    const reloadedSameLen = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }).then((r) => r.json()) as { project: { state: { assets: Array<{ id: string }> } } };
+    assert.deepEqual(reloadedSameLen.project.state.assets.map((a) => a.id), ["A", "C", "D", "E"]);
+
     sseController.abort();
     await genRes.body?.cancel().catch(() => {});
     await videoRes.body?.cancel().catch(() => {});
