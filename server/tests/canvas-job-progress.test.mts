@@ -7,6 +7,10 @@ import test from "node:test";
 import express from "express";
 
 import {
+  MAX_INGREDIENTS_IMAGES,
+  resolveIngredientImages,
+} from "../../dashboard/src/lib/studioTools.ts";
+import {
   applySlotResultToRows,
   applySlotStatusToRows,
   bindStartedJobToRows,
@@ -141,6 +145,24 @@ test("canvasJobProgress pure helpers: gen x3 immediate rows, pre-ID cancel, need
   assert.equal(reconciled[0]?.resultRef?.file_path, "gw://1/v.mp4");
   assert.equal(reconciled[1]?.index, 2);
   assert.equal(reconciled[1]?.status, "needs_review");
+
+  // Unified Ingredients gallery: merges old candidates + selectedImages + selected, dedupes, and keeps 10 images
+  const tenImages = Array.from({ length: 10 }, (_, i) => ({
+    id: `img-${i}`,
+    file_path: `gw://ing/${i}.png`,
+    created_at: "",
+  }));
+  const mergedGallery = resolveIngredientImages({
+    candidates: [tenImages[0]!, tenImages[1]!, tenImages[2]!],
+    selectedImages: [tenImages[1]!, ...tenImages.slice(3)],
+    selected: tenImages[0]!,
+  });
+  assert.equal(MAX_INGREDIENTS_IMAGES, 5);
+  assert.equal(mergedGallery.length, 10);
+  assert.deepEqual(
+    mergedGallery.map((m) => m.file_path),
+    tenImages.map((m) => m.file_path),
+  );
 });
 
 test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs_review resubmit/cancel, 409 error, and isolation", async () => {
@@ -218,7 +240,7 @@ test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs
           asset_id: `asset-${id}`,
           available: true,
           filename: input.kind === "image" ? `${id}.png` : `${id}.mp4`,
-          bytes: 4,
+          bytes: Buffer.byteLength(`content-${id}`),
           mime: input.kind === "image" ? "image/png" : "video/mp4",
         }],
       };
@@ -272,8 +294,11 @@ test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs
       res.end(JSON.stringify({ ...job, conversation_id: null, result: null, note: null }));
       return;
     }
-    if (/^\/v1\/assets\/[^/]+\/content$/.exec(url)) {
-      res.end("test");
+    const assetMatch = /^\/v1\/assets\/([^/]+)\/content$/.exec(url);
+    if (assetMatch) {
+      const assetId = decodeURIComponent(assetMatch[1]!);
+      const jobId = assetId.replace(/^asset-/, "");
+      res.end(`content-${jobId}`);
       return;
     }
     res.writeHead(404).end("{}");
@@ -475,6 +500,14 @@ test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs
     assert.equal(finalResults.find((r) => r.index === 1)?.file_paths.length ?? 0, 0);
     assert.equal(finalResults.find((r) => r.index === 2)?.file_paths.length, 1);
     assert.equal(m4aCancelCalls.length, 0);
+
+    // Verify server state reordered out-of-order candidates (slot 2 arrived first, then slot 0) into slot order [0, 2]
+    const finalProj = db.prepare("SELECT state_json FROM relay_tool_projects WHERE id = ?").get(projectId) as { state_json: string };
+    const finalState = JSON.parse(finalProj.state_json) as { scenes: Array<{ startFrame: { candidates: Array<{ file_path: string }> } }> };
+    const finalCandPaths = finalState.scenes[0]!.startFrame.candidates.map((c) => c.file_path);
+    assert.equal(finalCandPaths.length, 2, `got candidates=${JSON.stringify(finalState.scenes[0]!.startFrame)} results=${finalJob.results_json}`);
+    assert.ok(finalCandPaths[0]!.endsWith(`${slot0M4aId}.png`), `expected slot 0 first, got ${finalCandPaths[0]}`);
+    assert.ok(finalCandPaths[1]!.endsWith(`${slot2M4aId}.png`), `expected slot 2 second, got ${finalCandPaths[1]}`);
 
     // 7) Video job: needs_review -> remote Cancel calls POST /v1/jobs/{id}/cancel
     const videoRes = await fetch(`${baseUrl}/api/tools/projects/${projectId}/generate`, {

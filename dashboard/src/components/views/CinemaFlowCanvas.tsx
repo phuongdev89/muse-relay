@@ -1,4 +1,4 @@
-import { CanvasCandidateGrid, IngredientsMediaGallery } from "../studio/CanvasCandidateGrid";
+import { CanvasCandidateGrid } from "../studio/CanvasCandidateGrid";
 import { DeskProductionControls, type DeskCanvasProductionControls } from "../studio/DeskProductionControls";
 import {
   type CanvasPreviewMedia,
@@ -903,6 +903,27 @@ function buildPersistableSnapshot(params: {
   };
 }
 
+function mergeRefsInBatchSlotOrder(
+  existingRefs: CinemaFlowMediaRef[],
+  newlyArrived: CinemaFlowMediaRef[],
+  batchSlotByPath: ReadonlyMap<string, number>,
+): CinemaFlowMediaRef[] {
+  const combined = dedupeMediaRefs([...existingRefs, ...newlyArrived]);
+  if (batchSlotByPath.size === 0) return combined;
+  const inBatch: Array<{ ref: CinemaFlowMediaRef; slot: number }> = [];
+  const rest: CinemaFlowMediaRef[] = [];
+  for (const ref of combined) {
+    const slot = batchSlotByPath.get(ref.file_path);
+    if (slot !== undefined) {
+      inBatch.push({ ref, slot });
+    } else {
+      rest.push(ref);
+    }
+  }
+  inBatch.sort((a, b) => a.slot - b.slot);
+  return [...inBatch.map((entry) => entry.ref), ...rest];
+}
+
 function extractRefsFromGenerationJob(
   job: ToolGenerationJob,
   nowIso: string,
@@ -915,7 +936,7 @@ function extractRefsFromGenerationJob(
       .filter((slot) => slot.local_cancelled || slot.status === "cancelled")
       .map((slot) => slot.index),
   );
-  for (const entry of job.results) {
+  for (const entry of [...job.results].sort((a, b) => a.index - b.index)) {
     if (
       cancelledBySlot.has(entry.index) ||
       locallyCancelledSlotKeys?.has(slotIdentityKey(job.id, entry.index))
@@ -1124,10 +1145,6 @@ function applyJobsToScenesAndSnapshot(params: {
         if (srvFrame?.candidates.length) {
           mergedCands = alignMediaRefsWithServer(mergedCands, srvFrame.candidates);
         }
-        const totalJobFiles = job.results.reduce(
-          (sum, r) => sum + r.file_paths.filter((p) => p.trim().length > 0).length,
-          0,
-        );
         if (job.status === "running") {
           nextFrame = {
             ...frame,
@@ -1136,32 +1153,16 @@ function applyJobsToScenesAndSnapshot(params: {
             error: null,
           };
         } else if (job.status === "done") {
-          if (
-            mergedCands.length === 1 &&
-            (job.expected_count <= 1 || totalJobFiles <= 1) &&
-            existingImgs.length < MAX_INGREDIENTS_IMAGES
-          ) {
-            const nextImgs = dedupeMediaRefs([...existingImgs, mergedCands[0]!]).slice(
-              0,
-              MAX_INGREDIENTS_IMAGES,
-            );
-            nextFrame = {
-              ...frame,
-              selectedImages: nextImgs,
-              selected: nextImgs[0] ?? null,
-              candidates: [],
-              isGenerating: false,
-              isExactVisualReuse: false,
-              error: null,
-            };
-          } else {
-            nextFrame = {
-              ...frame,
-              candidates: mergedCands,
-              isGenerating: false,
-              error: mergedCands.length === 0 ? job.error || null : null,
-            };
-          }
+          const nextImgs = dedupeMediaRefs([...mergedCands, ...existingImgs]);
+          nextFrame = {
+            ...frame,
+            selectedImages: nextImgs,
+            selected: nextImgs[0] ?? null,
+            candidates: [],
+            isGenerating: false,
+            isExactVisualReuse: false,
+            error: nextImgs.length === 0 ? job.error || null : null,
+          };
         } else if (job.status === "failed") {
           nextFrame = {
             ...frame,
@@ -4216,16 +4217,18 @@ export function CinemaFlowCanvas(props: {
       genTokenRef.current[frameKey] = runToken;
 
       const isIngStart = isIngredients && frameType === "start";
-      if (!isIngStart && targetFrame.selected) {
-        deletedCandidateIdsRef.current.add(targetFrame.selected.id);
-        if (targetFrame.selected.file_path) {
-          deletedCandidatePathsRef.current.add(targetFrame.selected.file_path);
+      if (!isIngStart) {
+        if (targetFrame.selected) {
+          deletedCandidateIdsRef.current.add(targetFrame.selected.id);
+          if (targetFrame.selected.file_path) {
+            deletedCandidatePathsRef.current.add(targetFrame.selected.file_path);
+          }
         }
-      }
-      for (const c of targetFrame.candidates) {
-        deletedCandidateIdsRef.current.add(c.id);
-        if (c.file_path) {
-          deletedCandidatePathsRef.current.add(c.file_path);
+        for (const c of targetFrame.candidates) {
+          deletedCandidateIdsRef.current.add(c.id);
+          if (c.file_path) {
+            deletedCandidatePathsRef.current.add(c.file_path);
+          }
         }
       }
 
@@ -4241,6 +4244,8 @@ export function CinemaFlowCanvas(props: {
         const nextFrame = isIngStart
           ? {
               ...baseFrame,
+              selectedImages: resolveIngredientImages(baseFrame),
+              selected: resolveIngredientImages(baseFrame)[0] ?? null,
               isGenerating: true,
               error: null,
               candidates: [],
@@ -4303,6 +4308,7 @@ export function CinemaFlowCanvas(props: {
 
       const streamedRefs: CinemaFlowMediaRef[] = [];
       const seenPaths = new Set<string>();
+      const batchSlotByPath = new Map<string, number>();
       let completedAgents = 0;
       let startedJobId: string | undefined;
 
@@ -4422,6 +4428,7 @@ export function CinemaFlowCanvas(props: {
               };
               streamedRefs.push(ref);
               newlyArrived.push(ref);
+              batchSlotByPath.set(p, item.index);
             }
             if (startedJobId) {
               setSlotRows((prev) =>
@@ -4444,25 +4451,19 @@ export function CinemaFlowCanvas(props: {
                   const existingImgs = resolveIngredientImages(baseFrame);
                   const existingPaths = new Set(existingImgs.map((img) => img.file_path));
                   const freshCands = newlyArrived.filter((c) => !existingPaths.has(c.file_path));
-                  if (freshCands.length > 0) {
-                    const nextImgs = dedupeMediaRefs([...existingImgs, ...freshCands]);
-                    return {
-                      ...s,
-                      startFrame: {
-                        ...baseFrame,
-                        selectedImages: nextImgs,
-                        selected: nextImgs[0] ?? null,
-                        candidates: [],
-                        isExactVisualReuse: false,
-                        error: null,
-                      },
-                    };
-                  }
+                  const nextImgs = mergeRefsInBatchSlotOrder(
+                    existingImgs,
+                    freshCands,
+                    batchSlotByPath,
+                  );
                   return {
                     ...s,
                     startFrame: {
                       ...baseFrame,
-                      candidates: [...baseFrame.candidates, ...freshCands],
+                      selectedImages: nextImgs,
+                      selected: nextImgs[0] ?? null,
+                      candidates: [],
+                      isExactVisualReuse: false,
                       error: null,
                     },
                   };
@@ -4481,7 +4482,11 @@ export function CinemaFlowCanvas(props: {
                       }
                     : {
                         ...baseFrame,
-                        candidates: [...baseFrame.candidates, ...newlyArrived],
+                        candidates: mergeRefsInBatchSlotOrder(
+                          baseFrame.candidates,
+                          newlyArrived,
+                          batchSlotByPath,
+                        ),
                         error: null,
                       };
                 return frameType === "start"
@@ -4653,35 +4658,21 @@ export function CinemaFlowCanvas(props: {
                 !deletedCandidateIdsRef.current.has(c.id) &&
                 !deletedCandidatePathsRef.current.has(c.file_path),
             );
-            if (
-              combined.length === 1 &&
-              (count === 1 || streamedRefs.length <= 1) &&
-              existingImgs.length < MAX_INGREDIENTS_IMAGES
-            ) {
-              const nextImgs = dedupeMediaRefs([...existingImgs, combined[0]!]).slice(
-                0,
-                MAX_INGREDIENTS_IMAGES,
-              );
-              return {
-                ...s,
-                startFrame: {
-                  ...baseFrame,
-                  selectedImages: nextImgs,
-                  selected: nextImgs[0] ?? null,
-                  candidates: [],
-                  isGenerating: false,
-                  isExactVisualReuse: false,
-                  error: null,
-                },
-              };
-            }
+            const nextImgs = mergeRefsInBatchSlotOrder(
+              existingImgs,
+              combined,
+              batchSlotByPath,
+            );
             return {
               ...s,
               startFrame: {
                 ...baseFrame,
+                selectedImages: nextImgs,
+                selected: nextImgs[0] ?? null,
+                candidates: [],
                 isGenerating: false,
-                error: combined.length === 0 && streamedRefs.length === 0 ? res.error || res.notes || null : null,
-                candidates: combined,
+                isExactVisualReuse: false,
+                error: nextImgs.length === 0 && streamedRefs.length === 0 ? res.error || res.notes || null : null,
               },
             };
           }
@@ -4977,16 +4968,6 @@ export function CinemaFlowCanvas(props: {
     candidate: CinemaFlowMediaRef,
   ) => {
     const isIngStart = isIngredients && frameType === "start";
-    if (isIngStart) {
-      const existingImgs = resolveIngredientImages(scenesRef.current[sceneIdx]?.startFrame);
-      if (
-        !existingImgs.some((img) => img.file_path === candidate.file_path) &&
-        existingImgs.length >= MAX_INGREDIENTS_IMAGES
-      ) {
-        toast(t("cf.ingredientsMaxWarn"));
-        return;
-      }
-    }
 
     const frameKey = `${sceneIdx}_${frameType}`;
     const wasGenerating = Boolean(
@@ -5016,10 +4997,7 @@ export function CinemaFlowCanvas(props: {
           const base = frameType === "start" ? s.startFrame : s.endFrame;
           if (isIngStart) {
             const existingImgs = resolveIngredientImages(base);
-            const nextImgs = dedupeMediaRefs([...existingImgs, candidate]).slice(
-              0,
-              MAX_INGREDIENTS_IMAGES,
-            );
+            const nextImgs = dedupeMediaRefs([...existingImgs, candidate]);
             const remainingCands = base.candidates.filter(
               (c) => c.id !== candidate.id && c.file_path !== candidate.file_path,
             );
@@ -5192,18 +5170,21 @@ export function CinemaFlowCanvas(props: {
     );
   };
 
-  const handleRemoveIngredientImage = (sceneIdx: number, imgIdx: number) => {
+  const handleRemoveIngredientImage = (sceneIdx: number, imgIdx: number, targetRef?: CinemaFlowMediaRef) => {
     const targetFrame = scenesRef.current[sceneIdx]?.startFrame;
     if (!targetFrame) return;
     const current = resolveIngredientImages(targetFrame);
-    const removed = current[imgIdx];
+    const removed = targetRef ?? current[imgIdx];
     if (removed) {
       deletedCandidateIdsRef.current.add(removed.id);
       if (removed.file_path) {
         deletedCandidatePathsRef.current.add(removed.file_path);
       }
     }
-    const nextImgs = current.filter((_, i) => i !== imgIdx);
+    const removedPath = removed?.file_path?.trim();
+    const nextImgs = current.filter((item, i) =>
+      removedPath ? item.file_path.trim() !== removedPath : i !== imgIdx,
+    );
     setScenes((prev) =>
       prev.map((s, idx) =>
         idx === sceneIdx
@@ -5213,7 +5194,9 @@ export function CinemaFlowCanvas(props: {
                 ...s.startFrame,
                 selectedImages: nextImgs,
                 selected: nextImgs[0] ?? null,
+                candidates: [],
                 isExactVisualReuse: false,
+                error: null,
               },
             }
           : s,
@@ -5286,16 +5269,7 @@ export function CinemaFlowCanvas(props: {
     }
 
     if (isIngredients && frameType === "start") {
-      const existingImgs = resolveIngredientImages(scenesRef.current[sceneIndex]?.startFrame);
-      const remaining = Math.max(0, MAX_INGREDIENTS_IMAGES - existingImgs.length);
-      if (remaining <= 0) {
-        toast(t("cf.ingredientsMaxWarn"));
-        return;
-      }
-      if (pickedFiles.length > remaining) {
-        toast(t("cf.ingredientsMaxWarn"));
-      }
-      const filesToUpload = pickedFiles.slice(0, remaining);
+      const filesToUpload = pickedFiles;
       setScenes((prev) =>
         prev.map((s, idx) =>
           idx === sceneIndex
@@ -5331,7 +5305,7 @@ export function CinemaFlowCanvas(props: {
           const nextImgs = dedupeMediaRefs([
             ...resolveIngredientImages(base),
             ...uploadedRefs,
-          ]).slice(0, MAX_INGREDIENTS_IMAGES);
+          ]);
           return {
             ...s,
             startFrame: {
@@ -5340,6 +5314,7 @@ export function CinemaFlowCanvas(props: {
               error: uploadedRefs.length === 0 ? lastUploadErr : null,
               selectedImages: nextImgs,
               selected: nextImgs[0] ?? null,
+              candidates: [],
               isExactVisualReuse: false,
             },
           };
@@ -5571,6 +5546,7 @@ export function CinemaFlowCanvas(props: {
 
       const streamedRefs: CinemaFlowMediaRef[] = [];
       const seenPaths = new Set<string>();
+      const batchSlotByPath = new Map<string, number>();
       let startedJobId: string | undefined;
       let res: Awaited<ReturnType<typeof generateToolMediaStream>>;
       try {
@@ -5692,6 +5668,7 @@ export function CinemaFlowCanvas(props: {
                 };
                 streamedRefs.push(ref);
                 newlyArrived.push(ref);
+                batchSlotByPath.set(p, item.index);
               }
               if (startedJobId) {
                 setSlotRows((prev) =>
@@ -5725,7 +5702,11 @@ export function CinemaFlowCanvas(props: {
                         }
                       : {
                           ...s.video,
-                          candidates: [...(s.video.candidates ?? []), ...newlyArrived],
+                          candidates: mergeRefsInBatchSlotOrder(
+                            s.video.candidates ?? [],
+                            newlyArrived,
+                            batchSlotByPath,
+                          ),
                           error: null,
                         };
                   return { ...s, video: nextVideo };
@@ -8303,7 +8284,7 @@ export function CinemaFlowCanvas(props: {
               const totalExpected = frameProgress.total;
               const frameGridItems = buildNodeGridItems(
                 slotRowsByNodeKey[nodeKey] ?? [],
-                frame.candidates,
+                isIngNode ? ingredientImages : frame.candidates,
               );
               return (
                 <div
@@ -8370,8 +8351,7 @@ export function CinemaFlowCanvas(props: {
                         className="btn-ghost btn-sm cf-full-btn"
                         disabled={
                           Boolean(isUploading) ||
-                          isManagedUploading ||
-                          ingredientCount >= MAX_INGREDIENTS_IMAGES
+                          isManagedUploading
                         }
                         onClick={() => handleTriggerFrameUpload(idx, frameType)}
                       >
@@ -8412,176 +8392,93 @@ export function CinemaFlowCanvas(props: {
                       );
                     })()}
 
+                    {isIngNode && ingredientCount > MAX_INGREDIENTS_IMAGES && (
+                      <div className="cf-dep-bar cf-dep-bar-warn" title={t("cf.ingredientsTooManyHint", { count: ingredientCount })}>
+                        <span>{t("cf.ingredientsTooManyHint", { count: ingredientCount })}</span>
+                      </div>
+                    )}
+
                     <div className="cf-frame-stage">
                       {isIngNode ? (
-                        ingredientCount > 0 || frameGridItems.length > 0 ? (
-                          <IngredientsMediaGallery
-                            key={frameGridItems.length > 0 ? "review" : "approved"}
-                            approved={ingredientCount > 0 && (
-                              <div
-                                className={`cf-ingredients-grid count-${Math.min(3, ingredientCount)}`}
-                              >
-                                {ingredientImages.map((img, imgIdx) => (
-                                  <div
-                                    key={`${img.id}-${imgIdx}`}
-                                    className="cf-ingredient-tile"
-                                    onClick={() =>
-                                      setPreviewMedia({
-                                        file_path: img.file_path,
-                                        type: "image",
-                                        nodeKey: `start_${idx}`,
-                                        title:
-                                          ingredientCount > 1
-                                            ? `${label} #${imgIdx + 1}`
-                                            : label,
-                                        museName: img.muse_name,
-                                      })
+                        frameGridItems.length > 0 ? (
+                          <CanvasCandidateGrid
+                            items={frameGridItems}
+                            renderItem={(item, gridIdx) => {
+                              if (item.kind === "placeholder") {
+                                return (
+                                  <CanvasJobPlaceholderCard
+                                    key={item.key}
+                                    row={item.slotRow}
+                                    onStopTracking={handleStopTrackingSlot}
+                                    onResubmit={handleResubmitSlot}
+                                    onCancelRemote={handleCancelRemoteSlot}
+                                  />
+                                );
+                              }
+                              const cand = item.candidate;
+                              const cIdx = item.candidateIndex >= 0 ? item.candidateIndex : gridIdx;
+                              const openIngImg = () =>
+                                setPreviewMedia({
+                                  file_path: cand.file_path,
+                                  type: "image",
+                                  nodeKey: `start_${idx}`,
+                                  title: `${label} #${cIdx + 1}`,
+                                  museName: cand.muse_name,
+                                });
+                              return (
+                                <div
+                                  key={cand.id || cand.file_path}
+                                  role="button"
+                                  tabIndex={0}
+                                  className="cf-cand-tile"
+                                  onClick={openIngImg}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" || e.key === " ") {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      openIngImg();
                                     }
-                                  >
-                                    <ResourceThumbImage
-                                      path={img.file_path}
-                                      alt={`${label} #${imgIdx + 1}`}
-                                    />
-                                    <span className="cf-cand-idx">#{imgIdx + 1}</span>
-                                    <div className="cf-ingredient-tile-actions">
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setPreviewMedia({
-                                            file_path: img.file_path,
-                                            type: "image",
-                                            nodeKey: `start_${idx}`,
-                                            title:
-                                              ingredientCount > 1
-                                                ? `${label} #${imgIdx + 1}`
-                                                : label,
-                                            museName: img.muse_name,
-                                          });
-                                        }}
-                                        title="Zoom"
-                                        aria-label="Zoom"
-                                      >
-                                        <EyeIcon size={11} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          void downloadGatewayFile(
-                                            img.file_path,
-                                            `${label}_${imgIdx + 1}.png`,
-                                          );
-                                        }}
-                                        title={t("res.download")}
-                                        aria-label={t("res.download")}
-                                      >
-                                        <DownloadIcon size={11} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="danger"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          handleRemoveIngredientImage(idx, imgIdx);
-                                        }}
-                                        title={t("common.delete")}
-                                        aria-label={t("common.delete")}
-                                      >
-                                        <XIcon size={11} />
-                                      </button>
-                                    </div>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                            candidates={frameGridItems.length > 0 && (
-                              <CanvasCandidateGrid
-                                items={frameGridItems}
-                                renderItem={(item, gridIdx) => {
-                                  if (item.kind === "placeholder") {
-                                    return (
-                                      <CanvasJobPlaceholderCard
-                                        key={item.key}
-                                        row={item.slotRow}
-                                        onStopTracking={handleStopTrackingSlot}
-                                        onResubmit={handleResubmitSlot}
-                                        onCancelRemote={handleCancelRemoteSlot}
-                                      />
-                                    );
-                                  }
-                                  const cand = item.candidate;
-                                  const cIdx = item.candidateIndex >= 0 ? item.candidateIndex : gridIdx;
-                                  const openCand = () =>
-                                    setCandidateModal({
-                                      kind: "frame",
-                                      sceneIndex: idx,
-                                      frameType,
-                                      candidateIndex: cIdx,
-                                      candidate: cand,
-                                    });
-                                  return (
-                                    <div
-                                      key={cand.id}
-                                      role="button"
-                                      tabIndex={0}
-                                      className="cf-cand-tile"
-                                      onClick={openCand}
-                                      onKeyDown={(e) => {
-                                        if (e.key === "Enter" || e.key === " ") {
-                                          e.preventDefault();
-                                          e.stopPropagation();
-                                          openCand();
-                                        }
+                                  }}
+                                >
+                                  <ResourceThumbImage
+                                    path={cand.file_path}
+                                    alt={`${label} #${cIdx + 1}`}
+                                  />
+                                  {cand.muse_name && (
+                                    <span className="cf-muse-pill sm">{cand.muse_name}</span>
+                                  )}
+                                  <span className="cf-cand-idx">#{cIdx + 1}</span>
+                                  {!managerRunning && (
+                                    <button
+                                      type="button"
+                                      className="cf-cand-del"
+                                      disabled={candidateApprovalBusy || llmImageBusy}
+                                      aria-label={t("common.delete")}
+                                      title={t("common.delete")}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleRemoveIngredientImage(idx, cIdx, cand);
                                       }}
                                     >
-                                      <ResourceThumbImage
-                                        path={cand.file_path}
-                                        alt={`${label} #${cIdx + 1}`}
-                                      />
-                                      {cand.muse_name && (
-                                        <span className="cf-muse-pill sm">{cand.muse_name}</span>
-                                      )}
-                                      <span className="cf-cand-idx">#{cIdx + 1}</span>
-                                      {!managerRunning && item.candidateIndex >= 0 && (
-                                        <button
-                                          type="button"
-                                          className="cf-cand-del"
-                                          disabled={candidateApprovalBusy || llmImageBusy}
-                                          aria-label={t("cf.candidateDeleteBtn")}
-                                          title={t("cf.candidateDeleteBtn")}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            handleDeleteCandidate({
-                                              kind: "frame",
-                                              sceneIndex: idx,
-                                              frameType,
-                                              candidateIndex: cIdx,
-                                              candidate: cand,
-                                            });
-                                          }}
-                                        >
-                                          <XIcon size={11} />
-                                        </button>
-                                      )}
-                                    </div>
-                                  );
-                                }}
-                                progress={
-                                  frame.isGenerating && (
-                                    <>
-                                      <span className="cf-spinner sm" aria-hidden="true" />
-                                      <span>
-                                        {t("cf.generatingProgress", {
-                                          ready: frameProgress.ready,
-                                          total: totalExpected,
-                                        })}
-                                      </span>
-                                    </>
-                                  )
-                                }
-                              />
-                            )}
+                                      <XIcon size={11} />
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            }}
+                            progress={
+                              frame.isGenerating && (
+                                <>
+                                  <span className="cf-spinner sm" aria-hidden="true" />
+                                  <span>
+                                    {t("cf.generatingProgress", {
+                                      ready: frameProgress.ready,
+                                      total: totalExpected,
+                                    })}
+                                  </span>
+                                </>
+                              )
+                            }
                           />
                         ) : frame.isGenerating && (slotRowsByNodeKey[nodeKey]?.length ?? 0) === 0 ? (
                           <div className="cf-media-placeholder">

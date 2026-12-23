@@ -1524,6 +1524,31 @@ const mergeGenerationResultTx = db.transaction(
   },
 );
 
+function reorderBatchCandidatesBySlot(
+  candidates: Array<Record<string, unknown>>,
+  stampedResults: GenerateJobResult[],
+): Array<Record<string, unknown>> {
+  if (candidates.length <= 1) return candidates;
+  const batchSlotByPath = new Map<string, number>();
+  for (const r of [...stampedResults].sort((a, b) => a.index - b.index)) {
+    for (const p of r.file_paths) {
+      const clean = typeof p === "string" ? p.trim() : "";
+      if (clean && !batchSlotByPath.has(clean)) batchSlotByPath.set(clean, r.index);
+    }
+  }
+  if (batchSlotByPath.size === 0) return candidates;
+  const inBatch: Array<{ item: Record<string, unknown>; slot: number }> = [];
+  const rest: Array<Record<string, unknown>> = [];
+  for (const c of candidates) {
+    const p = typeof c.file_path === "string" ? c.file_path.trim() : "";
+    const slot = p ? batchSlotByPath.get(p) : undefined;
+    if (slot !== undefined) inBatch.push({ item: c, slot });
+    else rest.push(c);
+  }
+  inBatch.sort((a, b) => a.slot - b.slot);
+  return [...inBatch.map((e) => e.item), ...rest];
+}
+
 const finalizeGenerationJobTx = db.transaction(
   (
     jobId: string,
@@ -1692,7 +1717,12 @@ const finalizeGenerationJobTx = db.transaction(
     if (target.node_type === "start" || target.node_type === "end") {
       const frameKey = target.node_type === "start" ? "startFrame" : "endFrame";
       const existingFrame = isRecord(scene[frameKey]) ? scene[frameKey] : {};
-      const candidates = extractMediaRefObjects(existingFrame.candidates);
+      const rawCandidates = extractMediaRefObjects(existingFrame.candidates);
+      const candidates = reorderBatchCandidatesBySlot(rawCandidates, stampedResults);
+      if (candidates.some((c, i) => c !== rawCandidates[i])) {
+        scene[frameKey] = { ...existingFrame, candidates };
+        stateModified = true;
+      }
       const hasSelected = hasValidSelectedMedia(existingFrame);
       const totalProducedFiles = results.reduce(
         (sum, r) => sum + r.file_paths.filter((p) => typeof p === "string" && p.trim().length > 0).length,
@@ -1762,7 +1792,12 @@ const finalizeGenerationJobTx = db.transaction(
       }
     } else {
       const existingVideo = isRecord(scene.video) ? scene.video : {};
-      const candidates = extractMediaRefObjects(existingVideo.candidates);
+      const rawCandidates = extractMediaRefObjects(existingVideo.candidates);
+      const candidates = reorderBatchCandidatesBySlot(rawCandidates, stampedResults);
+      if (candidates.some((c, i) => c !== rawCandidates[i])) {
+        scene.video = { ...existingVideo, candidates };
+        stateModified = true;
+      }
       const hasVideoPath = Boolean(nonEmptyString(existingVideo.file_path));
       const totalProducedFiles = results.reduce(
         (sum, r) => sum + r.file_paths.filter((p) => typeof p === "string" && p.trim().length > 0).length,

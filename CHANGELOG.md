@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Gộp một lưới ảnh cho node Ingredients và giữ thứ tự slot khi hoàn tất
+
+- Gộp hai tab Phương án và Ảnh đã chọn trong node Ingredients (`dashboard/src/components/views/CinemaFlowCanvas.tsx`, `dashboard/src/lib/studioTools.ts`) thành một lưới `CanvasCandidateGrid` duy nhất: hợp nhất và khử trùng `candidates`, `selectedImages` và `selected` khi mở project cũ, cho phép giữ tạm trên 5 ảnh (như gen x10) để người dùng tự xóa trong khi vẫn giữ giới hạn tối đa 5 ảnh khi tạo video và hiển thị cảnh báo vượt mức.
+- Sửa lỗi đổi vị trí ảnh khi lượt gen hoàn tất (kể cả khi kết quả về lệch thứ tự): thêm `reorderBatchCandidatesBySlot` trong `finalizeGenerationJobTx` (`server/src/tools.ts`) và `mergeRefsInBatchSlotOrder` + sắp theo `index` trong `extractRefsFromGenerationJob` (`CinemaFlowCanvas.tsx`).
+
 ## [Unreleased] - Hiển thị tiến độ từng job ảnh/video trong Canvas và xử lý needs_review
 
 - Bổ sung `resubmitMuse4aiJob` trong `server/src/muse4ai/client.ts` và các tùy chọn `onStatusChange`, `waitWhileNeedsReview`, `cancelRemoteOnAbort` trong `runM4aProduction` (`server/src/muse4ai/production.ts`) để theo dõi trạng thái từng slot M4A (`queued`, `running`, `needs_review`, `succeeded`, `failed`, `cancelled`) và dừng tạm ở `needs_review` mà không hủy job M4A khi người dùng hủy theo dõi cục bộ.

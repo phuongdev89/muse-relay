@@ -86,18 +86,19 @@ export function dedupeMediaRefs(refs: CinemaFlowMediaRef[]): CinemaFlowMediaRef[
 
 export function resolveIngredientImages(
   frame:
-    | Pick<CinemaFlowFrameState, "selectedImages" | "selected" | "candidates" | "isGenerating">
+    | Pick<CinemaFlowFrameState, "selectedImages" | "selected" | "candidates">
     | undefined,
 ): CinemaFlowMediaRef[] {
   if (!frame) return [];
-  if (Array.isArray(frame.selectedImages) && frame.selectedImages.length > 0) {
-    return dedupeMediaRefs(frame.selectedImages);
+  const combined: CinemaFlowMediaRef[] = [];
+  if (Array.isArray(frame.candidates)) {
+    combined.push(...frame.candidates);
+  }
+  if (Array.isArray(frame.selectedImages)) {
+    combined.push(...frame.selectedImages);
   }
   if (frame.selected?.file_path?.trim()) {
-    return [frame.selected];
+    combined.push(frame.selected);
   }
-  if (!frame.isGenerating && frame.candidates.length === 1 && frame.candidates[0]?.file_path?.trim()) {
-    return [frame.candidates[0]];
-  }
-  return [];
+  return dedupeMediaRefs(combined);
 }
