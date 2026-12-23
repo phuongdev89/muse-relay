@@ -2783,7 +2783,14 @@ function normalizeSceneRole(raw: unknown, idx: number, total: number): CinemaFlo
 }
 
 function normalizeAssetKind(raw: unknown): CinemaFlowAssetKind {
-  if (raw === "product" || raw === "prop" || raw === "setting" || raw === "other") {
+  if (
+    raw === "product" ||
+    raw === "prop" ||
+    raw === "background" ||
+    raw === "character" ||
+    raw === "setting" ||
+    raw === "other"
+  ) {
     return raw;
   }
   return "other";

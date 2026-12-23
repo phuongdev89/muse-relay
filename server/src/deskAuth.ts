@@ -310,6 +310,7 @@ export const deskCapabilities: RequestHandler = async (req, res) => {
     idempotency_retention: "credential_lifetime",
     supports_frame_candidate_review: true,
     supports_character_reference: capableImageCount > 0 && status?.capabilities?.image_from_text === true,
+    supports_asset_nodes: true,
     quality_presets,
     projects,
     media: [...(capableImageCount ? ["image"] : []), ...(capableVideoCount ? ["video"] : [])],

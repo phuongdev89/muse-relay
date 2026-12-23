@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Hỗ trợ Desk Asset Node độc lập trên Studio/Gateway
+
+- Bổ sung `supports_asset_nodes: true` trong `GET /api/desk/v1/capabilities` (`server/src/deskAuth.ts`) và mở rộng `ASSET_KINDS` / `CinemaFlowAssetKind` hỗ trợ thêm `background` và `character` bên cạnh `prop`, `product`, `setting`, `other`.
+- Thêm CRUD `GET/POST /api/desk/v1/projects/:id/asset-nodes` và `PATCH/DELETE /api/desk/v1/projects/:id/asset-nodes/:nodeId` (`server/src/deskStudio.ts`, `server/src/tools.ts`): hỗ trợ tạo node từ `asset_id` hoặc `prompt`, gắn vào `scene_ids` (đồng bộ `referenceAssetIds` và `imageEdges`, kiểm tra `max_reference_assets`, `scene_not_found`, `asset_not_found`), idempotency khi retry, đổi ảnh, xóa node kèm re-index, và trả về cùng snapshot `asset_nodes`, `scene_references`, `state_revision`.
+- Bổ sung kiểm thử `server/tests/desk-asset-nodes.test.mts`.
+
 ## [Unreleased] - Studio: gen tất cả mục tiêu, đồng bộ SHA-1 prompt, WebP & badge mention
 
 - Thêm nút “Gen tất cả mục tiêu” trong nhóm thao tác node gia phả (`dashboard/src/components/views/CinemaFlowCanvas.tsx` + `collectEligibleObjectiveTargets` trong `canvasAssets.ts`) để tạo mục tiêu cho toàn bộ node ảnh/video đủ điều kiện có prompt, chặn phát trùng và giữ giới hạn production.
