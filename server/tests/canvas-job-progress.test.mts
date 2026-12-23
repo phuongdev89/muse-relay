@@ -286,6 +286,70 @@ test("canvasJobProgress pure helpers: gen x3 immediate rows, pre-ID cancel, need
     new Set(["gw://f/1.png"]),
   );
   assert.deepEqual(doneReconciled.map((r) => r.index), [1]);
+
+  // Node-scoped delete: two nodes sharing the same file_path, deleting on start_0 preserves start_1
+  const sharedPath = "gw://shared/reused.png";
+  const nodeDeleted = new Map<string, Set<string>>([["start_0", new Set([sharedPath])]]);
+  const sharedCand0 = { id: "s0", file_path: sharedPath, created_at: "" };
+  const sharedCand1 = { id: "s1", file_path: sharedPath, created_at: "" };
+  assert.deepEqual(
+    buildNodeGridItems([], [sharedCand0], nodeDeleted.get("start_0")),
+    [],
+  );
+  assert.deepEqual(
+    buildNodeGridItems([], [sharedCand1], nodeDeleted.get("start_1")).map((g) => g.kind === "candidate" ? g.candidate.file_path : ""),
+    [sharedPath],
+  );
+  const scopedReconciled = reconcileToolJobsIntoSlotRows(
+    [],
+    [
+      {
+        id: "job-s0",
+        project_id: "p1",
+        scene_index: 0,
+        node_type: "start",
+        kind: "image",
+        status: "running",
+        expected_count: 2,
+        jobs: [
+          { index: 0, recipient: "a", muse_name: "A", status: "succeeded" },
+          { index: 1, recipient: "b", muse_name: "B", status: "running" },
+        ],
+        results: [{ index: 0, recipient: "a", muse_name: "A", file_paths: [sharedPath], error: null }],
+        error: null,
+        created_at: "",
+        updated_at: "",
+      },
+      {
+        id: "job-s1",
+        project_id: "p1",
+        scene_index: 1,
+        node_type: "start",
+        kind: "image",
+        status: "running",
+        expected_count: 2,
+        jobs: [
+          { index: 0, recipient: "a", muse_name: "A", status: "succeeded" },
+          { index: 1, recipient: "b", muse_name: "B", status: "running" },
+        ],
+        results: [{ index: 0, recipient: "a", muse_name: "A", file_paths: [sharedPath], error: null }],
+        error: null,
+        created_at: "",
+        updated_at: "",
+      },
+    ],
+    new Set(),
+    undefined,
+    nodeDeleted,
+  );
+  assert.deepEqual(
+    scopedReconciled.map((r) => [r.nodeKey, r.index, r.resultRef?.file_path ?? null]),
+    [
+      ["start_0", 1, null],
+      ["start_1", 0, sharedPath],
+      ["start_1", 1, null],
+    ],
+  );
 });
 
 test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs_review resubmit/cancel, 409 error, and isolation", async () => {
@@ -679,6 +743,54 @@ test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs
       const row = db.prepare("SELECT status FROM relay_tool_generation_jobs WHERE id = ?").get(vidJobRow.id) as { status: string } | undefined;
       return row?.status === "cancelled";
     });
+
+    // 8) Node-scoped delete on PATCH /api/tools/projects/:id + reload preserves shared path on sibling node
+    const sharedFile = "gw://shared/common.png";
+    const projBefore = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }).then((r) => r.json()) as { project: { state_revision: number; state: { scenes: Array<Record<string, unknown>> } } };
+    const seededState = {
+      scenes: [
+        {
+          ...projBefore.project.state.scenes[0],
+          startFrame: { selected: { id: "sf-0", file_path: sharedFile }, candidates: [], isGenerating: false, error: null },
+          endFrame: { selected: { id: "ef-0", file_path: sharedFile }, candidates: [], isGenerating: false, error: null },
+        },
+      ],
+    };
+    const seedRes = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({ state: seededState, base_state_revision: projBefore.project.state_revision }),
+    }).then((r) => r.json()) as { project: { state_revision: number } };
+
+    // Delete sharedFile ONLY from start_0 with stale base_state_revision (simulating concurrent sync)
+    const deletedState = {
+      scenes: [
+        {
+          ...seededState.scenes[0],
+          startFrame: { selected: null, candidates: [], isGenerating: false, error: null },
+        },
+      ],
+    };
+    const patchDelRes = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        state: deletedState,
+        deleted_node_paths: { start_0: [sharedFile] },
+        base_state_revision: Math.max(0, seedRes.project.state_revision - 1),
+      }),
+    });
+    assert.equal(patchDelRes.status, 200);
+
+    // Reload project and verify start_0 is cleared while end_0 keeps sharedFile
+    const reloaded = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }).then((r) => r.json()) as { project: { state: { scenes: Array<{ startFrame: { selected: { file_path: string } | null }; endFrame: { selected: { file_path: string } | null } }> } } };
+    assert.equal(reloaded.project.state.scenes[0]!.startFrame.selected, null);
+    assert.equal(reloaded.project.state.scenes[0]!.endFrame.selected?.file_path, sharedFile);
+
     sseController.abort();
     await genRes.body?.cancel().catch(() => {});
     await videoRes.body?.cancel().catch(() => {});

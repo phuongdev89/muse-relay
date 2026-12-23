@@ -225,6 +225,7 @@ export function reconcileToolJobsIntoSlotRows(
   jobs: ToolGenerationJob[],
   locallyCancelledSlotKeys: ReadonlySet<string>,
   deletedPaths?: ReadonlySet<string>,
+  deletedNodePaths?: ReadonlyMap<string, ReadonlySet<string>>,
   nowIso = new Date().toISOString(),
 ): CanvasJobSlotRow[] {
   if (jobs.length === 0) return prevRows;
@@ -251,7 +252,7 @@ export function reconcileToolJobsIntoSlotRows(
       const prev = existingByKey.get(idKey);
       const res = resultByIndex.get(index);
       const firstPath = res?.file_paths.find((p) => p.trim().length > 0)?.trim();
-      if (firstPath && deletedPaths?.has(firstPath)) {
+      if (firstPath && (deletedPaths?.has(firstPath) || deletedNodePaths?.get(nodeKey)?.has(firstPath))) {
         continue;
       }
       if (firstPath) {

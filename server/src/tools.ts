@@ -3502,10 +3502,30 @@ function handleCancelAllProjectJobs(req: Request, res: Response): void {
   });
 }
 
+function isPathDeletedForNode(
+  nodeKey: string,
+  filePath: string,
+  deletedCandidatePaths: ReadonlySet<string>,
+  deletedNodePaths?: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  const clean = filePath.trim();
+  if (!clean) return false;
+  return deletedCandidatePaths.has(clean) || Boolean(deletedNodePaths?.get(nodeKey)?.has(clean));
+}
+
+function hasDeletedPathsForNode(
+  nodeKey: string,
+  deletedCandidatePaths: ReadonlySet<string>,
+  deletedNodePaths?: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  return deletedCandidatePaths.size > 0 || (deletedNodePaths?.get(nodeKey)?.size ?? 0) > 0;
+}
+
 function preserveStaleAssetsAndCharacters(
   existingState: Record<string, unknown>,
   incomingState: Record<string, unknown>,
   deletedCandidatePaths: ReadonlySet<string>,
+  deletedNodePaths?: ReadonlyMap<string, ReadonlySet<string>>,
 ): Record<string, unknown> {
   let next: Record<string, unknown> = incomingState;
   const setNext = (patch: Record<string, unknown>) => {
@@ -3532,20 +3552,21 @@ function preserveStaleAssetsAndCharacters(
           continue;
         }
         const nextAsset: Record<string, unknown> = { ...cliAsset };
+        const assetKey = `asset_${i}`;
         const srvSelPath = extractSelectedFilePath(srvAsset);
         const cliSelPath = extractSelectedFilePath(cliAsset);
-        if (!cliSelPath && srvSelPath && !deletedCandidatePaths.has(srvSelPath)) {
+        if (!cliSelPath && srvSelPath && !isPathDeletedForNode(assetKey, srvSelPath, deletedCandidatePaths, deletedNodePaths)) {
           nextAsset.selected = srvAsset.selected;
         }
         const srvCands = extractMediaRefObjects(srvAsset.candidates).filter(
-          (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+          (c) => !isPathDeletedForNode(assetKey, String(c.file_path ?? ""), deletedCandidatePaths, deletedNodePaths),
         );
         const cliCands = extractMediaRefObjects(cliAsset.candidates).filter(
-          (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+          (c) => !isPathDeletedForNode(assetKey, String(c.file_path ?? ""), deletedCandidatePaths, deletedNodePaths),
         );
         if (srvCands.length > 0) {
           nextAsset.candidates = mergeCandidatesByPath(cliCands, srvCands);
-        } else if (deletedCandidatePaths.size > 0 && Array.isArray(cliAsset.candidates)) {
+        } else if (hasDeletedPathsForNode(assetKey, deletedCandidatePaths, deletedNodePaths) && Array.isArray(cliAsset.candidates)) {
           nextAsset.candidates = cliCands;
         }
         mergedAssets.push(nextAsset);
@@ -3613,7 +3634,7 @@ function preserveStaleAssetsAndCharacters(
   return next;
 }
 
-function mergeIncomingProjectState(
+export function mergeIncomingProjectState(
   projectId: string,
   ownerId: string,
   existingStateRaw: string,
@@ -3622,6 +3643,7 @@ function mergeIncomingProjectState(
   baseUpdatedAt: string | undefined,
   deletedCandidatePaths: ReadonlySet<string> = new Set(),
   latestStateRevision?: number,
+  deletedNodePaths: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
 ): Record<string, unknown> {
   const jobTargets = (
     baseStateRevision !== undefined
@@ -3666,7 +3688,7 @@ function mergeIncomingProjectState(
     latestStateRevision !== undefined &&
     baseStateRevision < latestStateRevision;
   const baseMerged = isStaleRevision
-    ? preserveStaleAssetsAndCharacters(existingState, incomingWithCharacters, deletedCandidatePaths)
+    ? preserveStaleAssetsAndCharacters(existingState, incomingWithCharacters, deletedCandidatePaths, deletedNodePaths)
     : incomingWithCharacters;
 
   if (jobTargets.length === 0) {
@@ -3738,22 +3760,23 @@ function mergeIncomingProjectState(
       if (!srvFrame || !cliFrame) continue;
 
       const nextFrame: Record<string, unknown> = { ...cliFrame };
+      const frameNodeKey = `${nodeType}_${sceneIndex}`;
       const cliHasSelected = hasValidSelectedMedia(cliFrame);
       const srvHasSelected = hasValidSelectedMedia(srvFrame);
       const cliCandidates = extractMediaRefObjects(cliFrame.candidates).filter(
-        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+        (c) => !isPathDeletedForNode(frameNodeKey, String(c.file_path ?? ""), deletedCandidatePaths, deletedNodePaths),
       );
       const srvCandidates = extractMediaRefObjects(srvFrame.candidates).filter(
-        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+        (c) => !isPathDeletedForNode(frameNodeKey, String(c.file_path ?? ""), deletedCandidatePaths, deletedNodePaths),
       );
       const cliSelectedImages = extractMediaRefObjects(cliFrame.selectedImages).filter(
-        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+        (c) => !isPathDeletedForNode(frameNodeKey, String(c.file_path ?? ""), deletedCandidatePaths, deletedNodePaths),
       );
       const srvSelectedImages = extractMediaRefObjects(srvFrame.selectedImages).filter(
-        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+        (c) => !isPathDeletedForNode(frameNodeKey, String(c.file_path ?? ""), deletedCandidatePaths, deletedNodePaths),
       );
 
-      if (!cliHasSelected && srvHasSelected && !deletedCandidatePaths.has(String((srvFrame.selected as Record<string, unknown>)?.file_path ?? ""))) {
+      if (!cliHasSelected && srvHasSelected && !isPathDeletedForNode(frameNodeKey, String((srvFrame.selected as Record<string, unknown>)?.file_path ?? ""), deletedCandidatePaths, deletedNodePaths)) {
         nextFrame.selected = srvFrame.selected;
         if (srvFrame.isExactVisualReuse === true) {
           nextFrame.isExactVisualReuse = true;
@@ -3762,7 +3785,7 @@ function mergeIncomingProjectState(
       if (nodeType === "start") {
         if (cliSelectedImages.length === 0 && srvSelectedImages.length > 0) {
           nextFrame.selectedImages = srvSelectedImages;
-        } else if (deletedCandidatePaths.size > 0 && Array.isArray(cliFrame.selectedImages)) {
+        } else if (hasDeletedPathsForNode(frameNodeKey, deletedCandidatePaths, deletedNodePaths) && Array.isArray(cliFrame.selectedImages)) {
           nextFrame.selectedImages = cliSelectedImages;
         }
       }
@@ -3772,7 +3795,7 @@ function mergeIncomingProjectState(
         (!cliHasSelected && !hasValidSelectedMedia(nextFrame) && srvCandidates.length > 0)
       ) {
         nextFrame.candidates = mergeCandidatesByPath(cliCandidates, srvCandidates);
-      } else if (deletedCandidatePaths.size > 0) {
+      } else if (hasDeletedPathsForNode(frameNodeKey, deletedCandidatePaths, deletedNodePaths)) {
         nextFrame.candidates = cliCandidates;
       }
 
@@ -3828,16 +3851,17 @@ function mergeIncomingProjectState(
       if (!srvVideo || !cliVideo) continue;
 
       const nextVideo: Record<string, unknown> = { ...cliVideo };
+      const videoNodeKey = `video_${sceneIndex}`;
       const cliPath = nonEmptyString(cliVideo.file_path);
       const srvPath = nonEmptyString(srvVideo.file_path);
       const cliCandidates = extractMediaRefObjects(cliVideo.candidates).filter(
-        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+        (c) => !isPathDeletedForNode(videoNodeKey, String(c.file_path ?? ""), deletedCandidatePaths, deletedNodePaths),
       );
       const srvCandidates = extractMediaRefObjects(srvVideo.candidates).filter(
-        (c) => !deletedCandidatePaths.has(String(c.file_path ?? "")),
+        (c) => !isPathDeletedForNode(videoNodeKey, String(c.file_path ?? ""), deletedCandidatePaths, deletedNodePaths),
       );
 
-      if ((!cliPath || deskCompleted) && srvPath && !deletedCandidatePaths.has(srvPath)) {
+      if ((!cliPath || deskCompleted) && srvPath && !isPathDeletedForNode(videoNodeKey, srvPath, deletedCandidatePaths, deletedNodePaths)) {
         nextVideo.file_path = srvPath;
         for (const key of ["asset_id", "muse_recipient", "muse_name", "lastRenderDuration"]) {
           if (srvVideo[key] === undefined) delete nextVideo[key];
@@ -3851,7 +3875,7 @@ function mergeIncomingProjectState(
         (!cliPath && !nonEmptyString(nextVideo.file_path) && srvCandidates.length > 0)
       ) {
         nextVideo.candidates = mergeCandidatesByPath(cliCandidates, srvCandidates);
-      } else if (deletedCandidatePaths.size > 0) {
+      } else if (hasDeletedPathsForNode(videoNodeKey, deletedCandidatePaths, deletedNodePaths)) {
         nextVideo.candidates = cliCandidates;
       }
 
@@ -4009,6 +4033,7 @@ export const updateProjectTx = db.transaction(
     m4aAccountIdsJson?: string | null;
     incomingState?: Record<string, unknown>;
     deletedCandidatePaths?: ReadonlySet<string>;
+    deletedNodePaths?: ReadonlyMap<string, ReadonlySet<string>>;
     productionSettings?: Record<string, unknown>;
     baseStateRevision?: number;
     baseUpdatedAt?: string;
@@ -4037,6 +4062,7 @@ export const updateProjectTx = db.transaction(
         opts.baseUpdatedAt,
         opts.deletedCandidatePaths ?? new Set(),
         latest.state_revision,
+        opts.deletedNodePaths ?? new Map(),
       );
       const stored = parseJsonObject(latest.state_json);
       for (const key of PROTECTED_PROJECT_STATE_KEYS) {
@@ -4461,6 +4487,20 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
       }
     }
   }
+  const deletedNodePaths = new Map<string, Set<string>>();
+  if (isRecord(req.body.deleted_node_paths)) {
+    for (const [rawKey, rawList] of Object.entries(req.body.deleted_node_paths)) {
+      const nodeKey = rawKey.trim();
+      if (!nodeKey || !Array.isArray(rawList)) continue;
+      const set = new Set<string>();
+      for (const rawPath of rawList) {
+        if (typeof rawPath === "string" && rawPath.trim()) {
+          set.add(rawPath.trim());
+        }
+      }
+      if (set.size > 0) deletedNodePaths.set(nodeKey, set);
+    }
+  }
   const primaryControllerInput = legacyHelperEnabled ? req.body.controller_recipient : undefined;
   const secondaryControllerInput = legacyHelperEnabled ? req.body.secondary_controller_recipient : undefined;
   const existingMgr = cinemaManagerInfo(existing.id);
@@ -4566,6 +4606,7 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
     m4aAccountIdsJson,
     incomingState,
     deletedCandidatePaths,
+    deletedNodePaths,
     productionSettings,
     baseStateRevision,
     baseUpdatedAt,

@@ -1041,6 +1041,17 @@ function toPersistedVideo(
   };
 }
 
+function mergedNodeDeletedSet(
+  globalDeleted: ReadonlySet<string>,
+  deletedNodePaths: ReadonlyMap<string, ReadonlySet<string>> | undefined,
+  nodeKey: string,
+): ReadonlySet<string> {
+  const nodeSet = deletedNodePaths?.get(nodeKey);
+  if (!nodeSet || nodeSet.size === 0) return globalDeleted;
+  if (globalDeleted.size === 0) return nodeSet;
+  return new Set([...globalDeleted, ...nodeSet]);
+}
+
 function applyJobsToScenesAndSnapshot(params: {
   prevScenes: CinemaFlowSceneState[];
   jobs: ToolGenerationJob[];
@@ -1049,6 +1060,7 @@ function applyJobsToScenesAndSnapshot(params: {
   autoReuse: boolean;
   isIngredients?: boolean;
   deletedPaths: ReadonlySet<string>;
+  deletedNodePaths?: ReadonlyMap<string, ReadonlySet<string>>;
   locallyCancelledSlotKeys?: ReadonlySet<string>;
   lastSavedSnapshotObj: CinemaFlowProjectState;
   nowIso: string;
@@ -1066,6 +1078,7 @@ function applyJobsToScenesAndSnapshot(params: {
     autoReuse,
     isIngredients = false,
     deletedPaths,
+    deletedNodePaths,
     locallyCancelledSlotKeys,
     lastSavedSnapshotObj,
     nowIso,
@@ -1124,8 +1137,13 @@ function applyJobsToScenesAndSnapshot(params: {
     if (idx < 0 || idx >= nextScenes.length) continue;
     const scene = nextScenes[idx]!;
     const srvScene = serverState?.scenes[idx];
+    const jobDeletedPaths = mergedNodeDeletedSet(
+      deletedPaths,
+      deletedNodePaths,
+      `${job.node_type}_${idx}`,
+    );
     const arrivedRefs = extractRefsFromGenerationJob(job, nowIso, locallyCancelledSlotKeys).filter(
-      (r) => !deletedPaths.has(r.file_path),
+      (r) => !jobDeletedPaths.has(r.file_path),
     );
 
     if (job.node_type === "start" || job.node_type === "end") {
@@ -1140,9 +1158,9 @@ function applyJobsToScenesAndSnapshot(params: {
         let mergedCands = mergeUniqueMediaRefs(
           frame.candidates,
           srvFrame?.candidates ?? [],
-          deletedPaths,
+          jobDeletedPaths,
         );
-        mergedCands = mergeUniqueMediaRefs(mergedCands, arrivedRefs, deletedPaths).filter(
+        mergedCands = mergeUniqueMediaRefs(mergedCands, arrivedRefs, jobDeletedPaths).filter(
           (c) => !existingPaths.has(c.file_path),
         );
         if (srvFrame?.candidates.length) {
@@ -1189,14 +1207,14 @@ function applyJobsToScenesAndSnapshot(params: {
         let mergedCands = mergeUniqueMediaRefs(
           frame.candidates,
           srvFrame?.candidates ?? [],
-          deletedPaths,
+          jobDeletedPaths,
         );
-        mergedCands = mergeUniqueMediaRefs(mergedCands, arrivedRefs, deletedPaths);
+        mergedCands = mergeUniqueMediaRefs(mergedCands, arrivedRefs, jobDeletedPaths);
         if (srvFrame?.candidates.length) {
           mergedCands = alignMediaRefsWithServer(mergedCands, srvFrame.candidates);
         }
         if (job.status === "done" && srvFrame) {
-          if (srvFrame.selected && !deletedPaths.has(srvFrame.selected.file_path)) {
+          if (srvFrame.selected && !jobDeletedPaths.has(srvFrame.selected.file_path)) {
             nextFrame = {
               ...frame,
               selected: srvFrame.selected,
@@ -1318,14 +1336,14 @@ function applyJobsToScenesAndSnapshot(params: {
       let mergedCands = mergeUniqueMediaRefs(
         vid.candidates ?? [],
         srvVid?.candidates ?? [],
-        deletedPaths,
+        jobDeletedPaths,
       );
-      mergedCands = mergeUniqueMediaRefs(mergedCands, arrivedRefs, deletedPaths);
+      mergedCands = mergeUniqueMediaRefs(mergedCands, arrivedRefs, jobDeletedPaths);
       if (srvVid?.candidates?.length) {
         mergedCands = alignMediaRefsWithServer(mergedCands, srvVid.candidates);
       }
       if (job.status === "done" && srvVid) {
-        if (srvVid.file_path && !deletedPaths.has(srvVid.file_path)) {
+        if (srvVid.file_path && !jobDeletedPaths.has(srvVid.file_path)) {
           nextVid = {
             ...vid,
             file_path: srvVid.file_path,
@@ -1423,6 +1441,7 @@ function mergeServerAddedResources(params: {
   snapshotSent: CinemaFlowProjectState;
   serverState: CinemaFlowProjectState;
   deletedPaths: ReadonlySet<string>;
+  deletedNodePaths?: ReadonlyMap<string, ReadonlySet<string>>;
   lastSavedSnapshotObj: CinemaFlowProjectState;
 }): {
   scenes: CinemaFlowSceneState[];
@@ -1430,7 +1449,7 @@ function mergeServerAddedResources(params: {
   nextSavedSnapshotObj: CinemaFlowProjectState;
   savedSnapshotChanged: boolean;
 } {
-  const { prevScenes, snapshotSent, serverState, deletedPaths, lastSavedSnapshotObj } = params;
+  const { prevScenes, snapshotSent, serverState, deletedPaths, deletedNodePaths, lastSavedSnapshotObj } = params;
   const count = Math.min(prevScenes.length, serverState.scenes.length);
   const nextScenes = prevScenes.map((s) => ({ ...s }));
   const nextSavedScenes = lastSavedSnapshotObj.scenes.map((s) => ({ ...s }));
@@ -1446,18 +1465,23 @@ function mergeServerAddedResources(params: {
       const localFrame = isStart ? localScene.startFrame : localScene.endFrame;
       const srvFrame = isStart ? srvScene.startFrame : srvScene.endFrame;
       const sentFrame = sentScene ? (isStart ? sentScene.startFrame : sentScene.endFrame) : undefined;
+      const nodeDeleted = mergedNodeDeletedSet(
+        deletedPaths,
+        deletedNodePaths,
+        `${isStart ? "start" : "end"}_${i}`,
+      );
 
       const srvSel = srvFrame.selected;
       const addedSelected =
         srvSel &&
         sentFrame?.selected?.file_path !== srvSel.file_path &&
-        !deletedPaths.has(srvSel.file_path)
+        !nodeDeleted.has(srvSel.file_path)
           ? srvSel
           : null;
 
       const sentCandPaths = new Set((sentFrame?.candidates ?? []).map((c) => c.file_path));
       const addedCands = srvFrame.candidates.filter(
-        (c) => !sentCandPaths.has(c.file_path) && !deletedPaths.has(c.file_path),
+        (c) => !sentCandPaths.has(c.file_path) && !nodeDeleted.has(c.file_path),
       );
 
       if (!addedSelected && addedCands.length === 0) return;
@@ -1476,7 +1500,7 @@ function mergeServerAddedResources(params: {
         } else if (addedCands.length > 0) {
           nextFrame = {
             ...localFrame,
-            candidates: mergeUniqueMediaRefs(localFrame.candidates, addedCands, deletedPaths),
+            candidates: mergeUniqueMediaRefs(localFrame.candidates, addedCands, nodeDeleted),
             error: null,
           };
         }
@@ -1512,15 +1536,16 @@ function mergeServerAddedResources(params: {
     const localVid = localScene.video;
     const srvVid = srvScene.video;
     const sentVid = sentScene?.video;
+    const vidDeleted = mergedNodeDeletedSet(deletedPaths, deletedNodePaths, `video_${i}`);
     const addedVidPath =
       srvVid.file_path &&
       sentVid?.file_path !== srvVid.file_path &&
-      !deletedPaths.has(srvVid.file_path)
+      !vidDeleted.has(srvVid.file_path)
         ? srvVid.file_path
         : null;
     const sentVidCandPaths = new Set((sentVid?.candidates ?? []).map((c) => c.file_path));
     const addedVidCands = (srvVid.candidates ?? []).filter(
-      (c) => !sentVidCandPaths.has(c.file_path) && !deletedPaths.has(c.file_path),
+      (c) => !sentVidCandPaths.has(c.file_path) && !vidDeleted.has(c.file_path),
     );
 
     if (addedVidPath || addedVidCands.length > 0) {
@@ -1797,6 +1822,42 @@ export function CinemaFlowCanvas(props: {
   activeProjectIdRef.current = project.id;
   const deletedCandidateIdsRef = useRef<Set<string>>(new Set());
   const deletedCandidatePathsRef = useRef<Set<string>>(new Set());
+  const deletedNodePathsRef = useRef<Map<string, Set<string>>>(new Map());
+
+  const markDeletedForNode = useCallback((nodeKey: string, filePath?: string | null) => {
+    const clean = filePath?.trim();
+    if (!clean) return;
+    let set = deletedNodePathsRef.current.get(nodeKey);
+    if (!set) {
+      set = new Set<string>();
+      deletedNodePathsRef.current.set(nodeKey, set);
+    }
+    set.add(clean);
+  }, []);
+
+  const unmarkDeletedForNode = useCallback((nodeKey: string, filePath?: string | null) => {
+    const clean = filePath?.trim();
+    if (!clean) return;
+    deletedNodePathsRef.current.get(nodeKey)?.delete(clean);
+  }, []);
+
+  const isDeletedForNode = useCallback((nodeKey: string, filePath?: string | null): boolean => {
+    const clean = filePath?.trim();
+    if (!clean) return false;
+    return (
+      deletedCandidatePathsRef.current.has(clean) ||
+      Boolean(deletedNodePathsRef.current.get(nodeKey)?.has(clean))
+    );
+  }, []);
+
+  const serializeDeletedNodePaths = useCallback((): Record<string, string[]> | undefined => {
+    if (deletedNodePathsRef.current.size === 0) return undefined;
+    const out: Record<string, string[]> = {};
+    for (const [nodeKey, set] of deletedNodePathsRef.current.entries()) {
+      if (set.size > 0) out[nodeKey] = Array.from(set);
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }, []);
   const genTokenRef = useRef<Record<string, number>>({});
   const genAbortRef = useRef<Record<string, AbortController>>({});
   const vidTokenRef = useRef<Record<string, number>>({});
@@ -2894,6 +2955,7 @@ export function CinemaFlowCanvas(props: {
     processedTerminalJobIdsRef.current.clear();
     deletedCandidateIdsRef.current.clear();
     deletedCandidatePathsRef.current.clear();
+    deletedNodePathsRef.current.clear();
     setFrameTotalMap({});
     setFrameCompletedMap({});
     setVideoTotalMap({});
@@ -3062,11 +3124,13 @@ export function CinemaFlowCanvas(props: {
           return { project: null, error: null };
         }
         setSaveStatus("saving");
+        const serializedNodeDeletes = serializeDeletedNodePaths();
         const res = await updateToolProject(targetProjectId, {
           state: snapshotObj,
           ...(deletedCandidatePathsRef.current.size > 0
             ? { deleted_candidate_paths: Array.from(deletedCandidatePathsRef.current) }
             : {}),
+          ...(serializedNodeDeletes ? { deleted_node_paths: serializedNodeDeletes } : {}),
           ...(projectUpdatedAtRef.current ? { base_updated_at: projectUpdatedAtRef.current } : {}),
           ...(typeof stateRevisionRef.current === "number"
             ? { base_state_revision: stateRevisionRef.current }
@@ -3090,6 +3154,7 @@ export function CinemaFlowCanvas(props: {
             snapshotSent: snapshotObj,
             serverState,
             deletedPaths: deletedCandidatePathsRef.current,
+            deletedNodePaths: deletedNodePathsRef.current,
             lastSavedSnapshotObj: snapshotObj,
           });
           if (merged.savedSnapshotChanged) {
@@ -3214,6 +3279,7 @@ export function CinemaFlowCanvas(props: {
           applicableJobs,
           locallyCancelledSlotKeysRef.current,
           deletedCandidatePathsRef.current,
+          deletedNodePathsRef.current,
         ),
       );
 
@@ -3225,6 +3291,7 @@ export function CinemaFlowCanvas(props: {
         autoReuse: autoReuseRef.current,
         isIngredients,
         deletedPaths: deletedCandidatePathsRef.current,
+        deletedNodePaths: deletedNodePathsRef.current,
         locallyCancelledSlotKeys: locallyCancelledSlotKeysRef.current,
         lastSavedSnapshotObj: lastSavedSnapshotObjRef.current,
         nowIso,
@@ -3290,7 +3357,7 @@ export function CinemaFlowCanvas(props: {
         if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
         if (syncedJob) {
           setSlotRows((prev) =>
-            reconcileToolJobsIntoSlotRows(prev, [syncedJob], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current),
+            reconcileToolJobsIntoSlotRows(prev, [syncedJob], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current, deletedNodePathsRef.current),
           );
           if (!sseOwnedJobIdsRef.current.has(jobId) && !trackedJobIdsRef.current.has(jobId)) {
             trackedJobIdsRef.current.add(jobId);
@@ -3304,7 +3371,7 @@ export function CinemaFlowCanvas(props: {
 
       if (res.job) {
         setSlotRows((prev) =>
-          reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current),
+          reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current, deletedNodePathsRef.current),
         );
       }
       if (res.error) toast(res.error);
@@ -3349,7 +3416,7 @@ export function CinemaFlowCanvas(props: {
       if (!res.ok || res.error) {
         if (res.job) {
           setSlotRows((prev) =>
-            reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current).map((r) =>
+            reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current, deletedNodePathsRef.current).map((r) =>
               r.key === row.key ? { ...r, pendingAction: null } : r,
             ),
           );
@@ -3388,7 +3455,7 @@ export function CinemaFlowCanvas(props: {
       if (!res.ok || res.error) {
         if (res.job) {
           setSlotRows((prev) =>
-            reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current).map((r) =>
+            reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current, deletedNodePathsRef.current).map((r) =>
               r.key === row.key ? { ...r, pendingAction: null } : r,
             ),
           );
@@ -4225,13 +4292,13 @@ export function CinemaFlowCanvas(props: {
         if (targetFrame.selected) {
           deletedCandidateIdsRef.current.add(targetFrame.selected.id);
           if (targetFrame.selected.file_path) {
-            deletedCandidatePathsRef.current.add(targetFrame.selected.file_path);
+            markDeletedForNode(nodeKey, targetFrame.selected.file_path);
           }
         }
         for (const c of targetFrame.candidates) {
           deletedCandidateIdsRef.current.add(c.id);
           if (c.file_path) {
-            deletedCandidatePathsRef.current.add(c.file_path);
+            markDeletedForNode(nodeKey, c.file_path);
           }
         }
       }
@@ -4422,7 +4489,7 @@ export function CinemaFlowCanvas(props: {
             for (const p of item.file_paths) {
               if (seenPaths.has(p)) continue;
               seenPaths.add(p);
-              if (deletedCandidatePathsRef.current.has(p)) continue;
+              if (isDeletedForNode(nodeKey, p)) continue;
               const ref: CinemaFlowMediaRef = {
                 id: newUuid(),
                 file_path: p,
@@ -4533,7 +4600,7 @@ export function CinemaFlowCanvas(props: {
         for (const candidate of [targetFrame.selected, ...targetFrame.candidates]) {
           if (!candidate) continue;
           deletedCandidateIdsRef.current.delete(candidate.id);
-          deletedCandidatePathsRef.current.delete(candidate.file_path);
+          unmarkDeletedForNode(nodeKey, candidate.file_path);
         }
         const restored = scenesRef.current.map((scene, idx) => {
           if (idx !== sceneIdx) return scene;
@@ -4605,12 +4672,12 @@ export function CinemaFlowCanvas(props: {
       const survivingRefs = streamedRefs.filter(
         (ref) =>
           !deletedCandidateIdsRef.current.has(ref.id) &&
-          !deletedCandidatePathsRef.current.has(ref.file_path),
+          !isDeletedForNode(nodeKey, ref.file_path),
       );
       const survivingFallback = fallbackRefs.filter(
         (ref) =>
           !deletedCandidateIdsRef.current.has(ref.id) &&
-          !deletedCandidatePathsRef.current.has(ref.file_path),
+          !isDeletedForNode(nodeKey, ref.file_path),
       );
 
       if (res.notes && survivingRefs.length > 0) {
@@ -4620,7 +4687,7 @@ export function CinemaFlowCanvas(props: {
       const preExisting = (curFrame?.candidates ?? []).filter(
         (c) =>
           !deletedCandidateIdsRef.current.has(c.id) &&
-          !deletedCandidatePathsRef.current.has(c.file_path),
+          !isDeletedForNode(nodeKey, c.file_path),
       );
       if (survivingRefs.length === 0 && preExisting.length === 0) {
         const errMsg =
@@ -4660,7 +4727,7 @@ export function CinemaFlowCanvas(props: {
               (c) =>
                 !existingPaths.has(c.file_path) &&
                 !deletedCandidateIdsRef.current.has(c.id) &&
-                !deletedCandidatePathsRef.current.has(c.file_path),
+                !isDeletedForNode(nodeKey, c.file_path),
             );
             const nextImgs = mergeRefsInBatchSlotOrder(
               existingImgs,
@@ -4692,7 +4759,7 @@ export function CinemaFlowCanvas(props: {
           ).filter(
             (c) =>
               !deletedCandidateIdsRef.current.has(c.id) &&
-              !deletedCandidatePathsRef.current.has(c.file_path),
+              !isDeletedForNode(nodeKey, c.file_path),
           );
           const autoSelectSole =
             combined.length === 1 && (count === 1 || streamedRefs.length <= 1);
@@ -5103,8 +5170,9 @@ export function CinemaFlowCanvas(props: {
 
     deletedCandidateIdsRef.current.add(candidate.id);
     if (candidate.file_path) {
-      deletedCandidatePathsRef.current.add(candidate.file_path);
-      setSlotRows((prev) => prev.filter((r) => !r.resultRef || r.resultRef.file_path !== candidate.file_path));
+      const targetNodeKey = `${frameType}_${sceneIndex}`;
+      markDeletedForNode(targetNodeKey, candidate.file_path);
+      setSlotRows((prev) => prev.filter((r) => r.nodeKey !== targetNodeKey || !r.resultRef || r.resultRef.file_path !== candidate.file_path));
     }
 
     const removeCandidate = (items: CinemaFlowMediaRef[]) => items.filter(item =>
@@ -5141,16 +5209,17 @@ export function CinemaFlowCanvas(props: {
       frameType === "start"
         ? scenesRef.current[sceneIdx]?.startFrame
         : scenesRef.current[sceneIdx]?.endFrame;
+    const targetNodeKey = `${frameType}_${sceneIdx}`;
     if (targetFrame?.selected) {
       deletedCandidateIdsRef.current.add(targetFrame.selected.id);
       if (targetFrame.selected.file_path) {
-        deletedCandidatePathsRef.current.add(targetFrame.selected.file_path);
+        markDeletedForNode(targetNodeKey, targetFrame.selected.file_path);
       }
     }
     for (const c of targetFrame?.candidates ?? []) {
       deletedCandidateIdsRef.current.add(c.id);
       if (c.file_path) {
-        deletedCandidatePathsRef.current.add(c.file_path);
+        markDeletedForNode(targetNodeKey, c.file_path);
       }
     }
 
@@ -5185,12 +5254,13 @@ export function CinemaFlowCanvas(props: {
     if (removed) {
       deletedCandidateIdsRef.current.add(removed.id);
       if (removed.file_path) {
-        deletedCandidatePathsRef.current.add(removed.file_path);
+        markDeletedForNode(`start_${sceneIdx}`, removed.file_path);
       }
     }
     const removedPath = removed?.file_path?.trim();
     if (removedPath) {
-      setSlotRows((prev) => prev.filter((r) => !r.resultRef || r.resultRef.file_path !== removedPath));
+      const targetNodeKey = `start_${sceneIdx}`;
+      setSlotRows((prev) => prev.filter((r) => r.nodeKey !== targetNodeKey || !r.resultRef || r.resultRef.file_path !== removedPath));
     }
     const nextImgs = current.filter((item, i) =>
       removedPath ? item.file_path.trim() !== removedPath : i !== imgIdx,
@@ -5482,12 +5552,12 @@ export function CinemaFlowCanvas(props: {
       vidTokenRef.current[vidKey] = runToken;
 
       if (scene.video.file_path) {
-        deletedCandidatePathsRef.current.add(scene.video.file_path);
+        markDeletedForNode(vidKey, scene.video.file_path);
       }
       for (const c of scene.video.candidates ?? []) {
         deletedCandidateIdsRef.current.add(c.id);
         if (c.file_path) {
-          deletedCandidatePathsRef.current.add(c.file_path);
+          markDeletedForNode(vidKey, c.file_path);
         }
       }
 
@@ -5668,7 +5738,7 @@ export function CinemaFlowCanvas(props: {
               for (const p of item.file_paths) {
                 if (seenPaths.has(p)) continue;
                 seenPaths.add(p);
-                if (deletedCandidatePathsRef.current.has(p)) continue;
+                if (isDeletedForNode(vidKey, p)) continue;
                 const ref: CinemaFlowMediaRef = {
                   id: newUuid(),
                   file_path: p,
@@ -5761,10 +5831,10 @@ export function CinemaFlowCanvas(props: {
         setSlotRows((prev) =>
           prev.filter((r) => !(r.nodeKey === vidKey && r.runToken === runToken)),
         );
-        if (scene.video.file_path) deletedCandidatePathsRef.current.delete(scene.video.file_path);
+        if (scene.video.file_path) unmarkDeletedForNode(vidKey, scene.video.file_path);
         for (const candidate of scene.video.candidates ?? []) {
           deletedCandidateIdsRef.current.delete(candidate.id);
-          deletedCandidatePathsRef.current.delete(candidate.file_path);
+          unmarkDeletedForNode(vidKey, candidate.file_path);
         }
         const restored = scenesRef.current.map((current, idx) => idx !== sceneIdx ? current : {
           ...current,
@@ -5840,12 +5910,12 @@ export function CinemaFlowCanvas(props: {
       const survivingRefs = streamedRefs.filter(
         (ref) =>
           !deletedCandidateIdsRef.current.has(ref.id) &&
-          !deletedCandidatePathsRef.current.has(ref.file_path),
+          !isDeletedForNode(vidKey, ref.file_path),
       );
       const survivingFallback = fallbackRefs.filter(
         (ref) =>
           !deletedCandidateIdsRef.current.has(ref.id) &&
-          !deletedCandidatePathsRef.current.has(ref.file_path),
+          !isDeletedForNode(vidKey, ref.file_path),
       );
 
       if (res.notes && survivingRefs.length > 0) {
@@ -5855,7 +5925,7 @@ export function CinemaFlowCanvas(props: {
       const preExistingVidCands = (curVideo?.candidates ?? []).filter(
         (c) =>
           !deletedCandidateIdsRef.current.has(c.id) &&
-          !deletedCandidatePathsRef.current.has(c.file_path),
+          !isDeletedForNode(vidKey, c.file_path),
       );
       if (survivingRefs.length === 0 && preExistingVidCands.length === 0) {
         const errMsg =
@@ -5895,7 +5965,7 @@ export function CinemaFlowCanvas(props: {
           ).filter(
             (c) =>
               !deletedCandidateIdsRef.current.has(c.id) &&
-              !deletedCandidatePathsRef.current.has(c.file_path),
+              !isDeletedForNode(vidKey, c.file_path),
           );
           if (combined.length === 0) {
             return {
@@ -6052,8 +6122,9 @@ export function CinemaFlowCanvas(props: {
     if (!removed) return;
     deletedCandidateIdsRef.current.add(removed.id);
     if (removed.file_path) {
-      deletedCandidatePathsRef.current.add(removed.file_path);
-      setSlotRows((prev) => prev.filter((r) => !r.resultRef || r.resultRef.file_path !== removed.file_path));
+      const targetNodeKey = `video_${sceneIdx}`;
+      markDeletedForNode(targetNodeKey, removed.file_path);
+      setSlotRows((prev) => prev.filter((r) => r.nodeKey !== targetNodeKey || !r.resultRef || r.resultRef.file_path !== removed.file_path));
     }
     const remaining = (targetVideo.candidates ?? []).filter(
       (item, i) => i !== candIdx && (item.id !== removed.id || item.file_path !== removed.file_path),
@@ -6094,12 +6165,12 @@ export function CinemaFlowCanvas(props: {
 
     const targetVideo = scenesRef.current[sceneIdx]?.video;
     if (targetVideo?.file_path) {
-      deletedCandidatePathsRef.current.add(targetVideo.file_path);
+      markDeletedForNode(`video_${sceneIdx}`, targetVideo.file_path);
     }
     for (const c of targetVideo?.candidates ?? []) {
       deletedCandidateIdsRef.current.add(c.id);
       if (c.file_path) {
-        deletedCandidatePathsRef.current.add(c.file_path);
+        markDeletedForNode(`video_${sceneIdx}`, c.file_path);
       }
     }
 
@@ -6695,8 +6766,8 @@ export function CinemaFlowCanvas(props: {
         const { nextAsset, removedIds } = removeImageFromAsset(targetAsset, targetPath);
         for (const id of removedIds) deletedCandidateIdsRef.current.add(id);
         if (removedIds.length > 0 || targetAsset.selected?.file_path === targetPath) {
-          deletedCandidatePathsRef.current.add(targetPath);
-          setSlotRows((prev) => prev.filter((r) => !r.resultRef || r.resultRef.file_path !== targetPath));
+          markDeletedForNode(`asset_${assetIdx}`, targetPath);
+          setSlotRows((prev) => prev.filter((r) => r.nodeKey !== `asset_${assetIdx}` || !r.resultRef || r.resultRef.file_path !== targetPath));
           setAssets((prev) => prev.map((a, i) => (i === assetIdx ? nextAsset : a)));
         }
       }
@@ -6745,10 +6816,11 @@ export function CinemaFlowCanvas(props: {
             ? scenesRef.current[sceneIdx]?.startFrame
             : scenesRef.current[sceneIdx]?.endFrame;
         if (targetFrame) {
+          const targetNodeKey = `${frameType}_${sceneIdx}`;
           const { nextFrame, removedIds } = removeImageFromFrame(targetFrame, targetPath);
           for (const id of removedIds) deletedCandidateIdsRef.current.add(id);
-          deletedCandidatePathsRef.current.add(targetPath);
-          setSlotRows((prev) => prev.filter((r) => !r.resultRef || r.resultRef.file_path !== targetPath));
+          markDeletedForNode(targetNodeKey, targetPath);
+          setSlotRows((prev) => prev.filter((r) => r.nodeKey !== targetNodeKey || !r.resultRef || r.resultRef.file_path !== targetPath));
           setScenes((prev) =>
             prev.map((s, idx) =>
               idx === sceneIdx
@@ -8393,7 +8465,7 @@ export function CinemaFlowCanvas(props: {
               const frameGridItems = buildNodeGridItems(
                 slotRowsByNodeKey[nodeKey] ?? [],
                 isIngNode ? ingredientImages : frame.candidates,
-                deletedCandidatePathsRef.current,
+                mergedNodeDeletedSet(deletedCandidatePathsRef.current, deletedNodePathsRef.current, nodeKey),
               );
               return (
                 <div
@@ -8942,7 +9014,7 @@ export function CinemaFlowCanvas(props: {
                   const vidGridItems = buildNodeGridItems(
                     slotRowsByNodeKey[`video_${idx}`] ?? [],
                     vidCandidates,
-                    deletedCandidatePathsRef.current,
+                    mergedNodeDeletedSet(deletedCandidatePathsRef.current, deletedNodePathsRef.current, `video_${idx}`),
                   );
                   return (
                     <div

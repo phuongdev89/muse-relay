@@ -3121,6 +3121,7 @@ export async function updateToolProject(
     status?: ToolProjectStatus;
     state?: CinemaFlowProjectState | Record<string, unknown>;
     deleted_candidate_paths?: string[];
+    deleted_node_paths?: Record<string, string[]>;
     base_updated_at?: string;
     base_state_revision?: number;
   },
