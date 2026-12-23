@@ -1,9 +1,47 @@
 import type {
   CinemaFlowMediaRef,
   ToolGenerationJob,
+  ToolGenerationJobSlot,
   ToolGenerationSlotError,
+  ToolGenerationSlotState,
   ToolGenerationSlotStatus,
 } from "../../types";
+
+export const M4A_STATE_TO_STATUS: Record<ToolGenerationSlotState, ToolGenerationSlotStatus> = {
+  queued: "queued",
+  held: "queued",
+  retry_wait: "queued",
+  preparing: "queued",
+  submitting: "running",
+  submitted: "running",
+  generating: "running",
+  checking_history: "running",
+  downloading: "running",
+  download_retry: "running",
+  needs_review: "needs_review",
+  completed: "succeeded",
+  failed: "failed",
+  cancelled: "cancelled",
+};
+
+export function resolveSlotStatus(
+  status?: ToolGenerationSlotStatus | null,
+  state?: ToolGenerationSlotState | string | null,
+): ToolGenerationSlotStatus {
+  if (state && state in M4A_STATE_TO_STATUS) {
+    return M4A_STATE_TO_STATUS[state as ToolGenerationSlotState];
+  }
+  return status ?? "queued";
+}
+
+export function formatSlotStateDetail(
+  status: ToolGenerationSlotStatus,
+  state?: string | null,
+): string {
+  const clean = state?.trim() ?? "";
+  if (!clean || clean === status) return "";
+  return clean;
+}
 
 export interface CanvasJobSlotRow {
   key: string;
@@ -14,6 +52,7 @@ export interface CanvasJobSlotRow {
   m4aJobId: string | null;
   museName: string;
   status: ToolGenerationSlotStatus;
+  state?: ToolGenerationSlotState | string | null;
   error: ToolGenerationSlotError | null;
   pendingAction: "resubmit" | "cancel" | null;
   resultRef?: CinemaFlowMediaRef | null;
@@ -66,6 +105,7 @@ export function createPendingSlotRows(
     m4aJobId: null,
     museName: "",
     status: "queued" as const,
+    state: "queued",
     error: null,
     pendingAction: null,
     resultRef: null,
@@ -83,6 +123,7 @@ export function bindStartedJobToRows(
     muse_name: string;
     m4a_job_id?: string;
     status?: ToolGenerationSlotStatus;
+    state?: string | null;
   }>,
   locallyCancelledPendingKeys: ReadonlySet<string>,
 ): { rows: CanvasJobSlotRow[]; cancelledIndicesToNotify: number[] } {
@@ -101,13 +142,15 @@ export function bindStartedJobToRows(
         continue;
       }
       const started = startedByIndex.get(row.index);
+      const status = resolveSlotStatus(started?.status ?? row.status, started?.state ?? row.state);
       nextRows.push({
         ...row,
         key: slotIdentityKey(jobId, row.index),
         jobId,
         m4aJobId: started?.m4a_job_id ?? row.m4aJobId,
         museName: started?.muse_name || row.museName,
-        status: started?.status ?? row.status,
+        status,
+        state: started?.state ?? row.state ?? status,
       });
     } else {
       nextRows.push(row);
@@ -123,6 +166,7 @@ export function bindStartedJobToRows(
     }
     const idKey = slotIdentityKey(jobId, started.index);
     if (nextRows.some((r) => r.key === idKey)) continue;
+    const startedStatus = resolveSlotStatus(started.status, started.state);
     nextRows.push({
       key: idKey,
       nodeKey,
@@ -131,7 +175,8 @@ export function bindStartedJobToRows(
       index: started.index,
       m4aJobId: started.m4a_job_id ?? null,
       museName: started.muse_name ?? "",
-      status: started.status ?? "queued",
+      status: startedStatus,
+      state: started.state ?? startedStatus,
       error: null,
       pendingAction: null,
       resultRef: null,
@@ -156,18 +201,20 @@ export function applySlotStatusToRows(
   patch: {
     m4aJobId?: string;
     status: ToolGenerationSlotStatus;
+    state?: string | null;
     error: ToolGenerationSlotError | null;
   },
   locallyCancelledSlotKeys: ReadonlySet<string>,
 ): CanvasJobSlotRow[] {
   const idKey = slotIdentityKey(jobId, index);
+  const resolvedStatus = resolveSlotStatus(patch.status, patch.state);
   if (locallyCancelledSlotKeys.has(idKey)) {
     return pruneFinishedBatch(
       rows.filter((r) => r.key !== idKey),
       jobId,
     );
   }
-  if (patch.status === "cancelled" || patch.status === "failed") {
+  if (resolvedStatus === "cancelled" || resolvedStatus === "failed") {
     return pruneFinishedBatch(
       rows.filter((r) => r.key !== idKey),
       jobId,
@@ -178,7 +225,8 @@ export function applySlotStatusToRows(
       ? {
           ...row,
           m4aJobId: patch.m4aJobId ?? row.m4aJobId,
-          status: patch.status,
+          status: resolvedStatus,
+          state: patch.state !== undefined ? patch.state : row.state,
           error: patch.error,
         }
       : row,
@@ -281,7 +329,7 @@ export function reconcileToolJobsIntoSlotRows(
         continue;
       }
       if (res?.error) continue;
-      const status: ToolGenerationSlotStatus = slot?.status ?? "running";
+      const status = resolveSlotStatus(slot?.status ?? "running", slot?.state);
       if (!isWaitingOrReviewStatus(status)) continue;
       batchRows.push({
         key: idKey,
@@ -292,6 +340,7 @@ export function reconcileToolJobsIntoSlotRows(
         m4aJobId: slot?.m4a_job_id ?? prev?.m4aJobId ?? null,
         museName: slot?.muse_name || prev?.museName || "",
         status,
+        state: slot?.state ?? prev?.state ?? status,
         error: slot?.error ?? null,
         pendingAction: prev?.pendingAction ?? null,
         resultRef: null,
@@ -354,4 +403,45 @@ export function buildNodeGridItems(
   });
 
   return items;
+}
+
+export interface ProjectChatSlotEntry {
+  key: string;
+  job: ToolGenerationJob;
+  slot: ToolGenerationJobSlot;
+  status: ToolGenerationSlotStatus;
+  state: string | null;
+  isTyping: boolean;
+  agentName: string;
+  sortMs: number;
+}
+
+export function buildProjectChatSlotEntries(
+  activeJobs: ToolGenerationJob[],
+): ProjectChatSlotEntry[] {
+  const entries: ProjectChatSlotEntry[] = [];
+  for (const job of activeJobs) {
+    if (job.status !== "running") continue;
+    const resultByIndex = new Map(job.results.map((r) => [r.index, r]));
+    const baseMs = Date.parse(job.created_at) || Date.now();
+    for (const slot of job.jobs) {
+      if (slot.local_cancelled) continue;
+      const res = resultByIndex.get(slot.index);
+      const hasFile = Boolean(res?.file_paths.some((p) => p.trim().length > 0));
+      if (hasFile || res?.error) continue;
+      const status = resolveSlotStatus(slot.status ?? "queued", slot.state);
+      if (!isWaitingOrReviewStatus(status)) continue;
+      entries.push({
+        key: slotIdentityKey(job.id, slot.index),
+        job,
+        slot,
+        status,
+        state: slot.state ?? null,
+        isTyping: status === "queued" || status === "running",
+        agentName: slot.muse_name || slot.recipient,
+        sortMs: baseMs + slot.index + 1,
+      });
+    }
+  }
+  return entries;
 }

@@ -386,6 +386,15 @@ export function LockIcon({ size = 15, className, style }: IconProps) {
   );
 }
 
+export function UnlockIcon({ size = 15, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <rect x="4" y="10" width="16" height="11" rx="2" />
+      <path d="M8 10V7a4 4 0 0 1 7.6-1.8" />
+    </svg>
+  );
+}
+
 export function ActivityIcon({ size = 15, className, style }: IconProps) {
   return (
     <svg {...baseProps(size, className, style)}>

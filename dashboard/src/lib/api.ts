@@ -2592,15 +2592,41 @@ function parseToolProjectState(raw: unknown): Record<string, unknown> | CinemaFl
   return null;
 }
 
-function parseSlotStatus(raw: unknown): ToolGenerationSlotStatus | undefined {
-  return raw === "queued" ||
+function parseSlotStatus(raw: unknown, rawState?: unknown): ToolGenerationSlotStatus | undefined {
+  if (
+    raw === "queued" ||
     raw === "running" ||
     raw === "needs_review" ||
     raw === "succeeded" ||
     raw === "failed" ||
     raw === "cancelled"
-    ? raw
-    : undefined;
+  ) {
+    return raw;
+  }
+  switch (rawState) {
+    case "queued":
+    case "held":
+    case "retry_wait":
+    case "preparing":
+      return "queued";
+    case "submitting":
+    case "submitted":
+    case "generating":
+    case "checking_history":
+    case "downloading":
+    case "download_retry":
+      return "running";
+    case "needs_review":
+      return "needs_review";
+    case "completed":
+      return "succeeded";
+    case "failed":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+    default:
+      return undefined;
+  }
 }
 
 function parseSlotError(raw: unknown): ToolGenerationSlotError | null {
@@ -2634,17 +2660,23 @@ function parseToolGenerationJob(raw: unknown): ToolGenerationJob | null {
   const jobs: ToolGenerationJobSlot[] = rawJobs
     .filter((j): j is Record<string, unknown> => Boolean(j) && typeof j === "object")
     .map((j, idx) => {
+      const messageId = typeof j.message_id === "string" && j.message_id.trim()
+        ? j.message_id.trim()
+        : undefined;
       const m4aJobId = typeof j.m4a_job_id === "string" && j.m4a_job_id.trim()
         ? j.m4a_job_id.trim()
         : undefined;
-      const status = parseSlotStatus(j.status);
+      const state = typeof j.state === "string" && j.state.trim() ? j.state.trim() : undefined;
+      const status = parseSlotStatus(j.status, state);
       const error = parseSlotError(j.error);
       return {
         index: typeof j.index === "number" && Number.isFinite(j.index) ? j.index : idx,
         recipient: typeof j.recipient === "string" ? j.recipient : "",
         muse_name: typeof j.muse_name === "string" ? j.muse_name : "",
+        ...(messageId ? { message_id: messageId } : {}),
         ...(m4aJobId ? { m4a_job_id: m4aJobId } : {}),
         ...(status ? { status } : {}),
+        ...(state ? { state } : {}),
         ...(error ? { error } : {}),
         ...(j.local_cancelled === true ? { local_cancelled: true } : {}),
       };
@@ -3287,6 +3319,7 @@ export function subscribeToolProjectEvents(
   projectId: string,
   callbacks: {
     onUpdate: (event: ToolProjectUpdateEvent) => void;
+    onReconnect?: () => void;
     onError?: (err: unknown) => void;
   },
 ): () => void {
@@ -3300,6 +3333,7 @@ export function subscribeToolProjectEvents(
       ...(typeof obj.updated_at === "string" ? { updated_at: obj.updated_at } : {}),
     }),
     callbacks.onError,
+    callbacks.onReconnect,
   );
 }
 
@@ -3311,14 +3345,18 @@ function subscribeUpdates(
   path: string,
   onUpdate: (data: Record<string, unknown>) => void,
   onError?: (err: unknown) => void,
+  onReconnect?: () => void,
 ): () => void {
   const controller = new AbortController();
   let stopped = false;
   let retryTimer: number | null = null;
   let backoffMs = 1000;
+  let hasAttemptedConnect = false;
 
   const connect = async () => {
     if (stopped || controller.signal.aborted) return;
+    const isReconnect = hasAttemptedConnect;
+    hasAttemptedConnect = true;
     try {
       const res = await fetch(
         path,
@@ -3342,6 +3380,9 @@ function subscribeUpdates(
       }
 
       backoffMs = 1500;
+      if (isReconnect) {
+        onReconnect?.();
+      }
       await readSseJsonStream(res.body, (eventName, parsed) => {
         if (stopped || controller.signal.aborted) return;
         if (eventName !== "update") return;
@@ -3527,6 +3568,7 @@ export interface ToolStreamSlotStatus {
   index: number;
   m4a_job_id?: string;
   status: ToolGenerationSlotStatus;
+  state?: string | null;
   error: ToolGenerationSlotError | null;
 }
 
@@ -3783,7 +3825,8 @@ export async function generateToolMediaStream(
       if (eventName === "slot_status" && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         const obj = parsed as Record<string, unknown>;
         const index = typeof obj.index === "number" && Number.isFinite(obj.index) ? obj.index : -1;
-        const status = parseSlotStatus(obj.status);
+        const state = typeof obj.state === "string" && obj.state.trim() ? obj.state.trim() : null;
+        const status = parseSlotStatus(obj.status, state);
         if (index >= 0 && status) {
           callbacks?.onSlotStatus?.({
             job_id: typeof obj.job_id === "string" && obj.job_id.trim() ? obj.job_id.trim() : jobId,
@@ -3792,6 +3835,7 @@ export async function generateToolMediaStream(
               ? obj.m4a_job_id.trim()
               : undefined,
             status,
+            state,
             error: parseSlotError(obj.error),
           });
         }

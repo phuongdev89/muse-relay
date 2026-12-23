@@ -8,6 +8,7 @@ import {
   approveCinemaMessage,
   askMessageProgress,
   callOpenAIChatCompletion,
+  cancelToolProjectJobSlot,
   controlCinemaManager,
   listImageJobs,
   fetchImageJob,
@@ -21,6 +22,7 @@ import {
   getToolProject,
   claimPendingOpenAIMessage,
   insertOpenAIMessage,
+  resubmitToolProjectJobSlot,
   sendGroupMessage,
   sendM4aGroupMessage,
   setConversationM4aMembers,
@@ -96,7 +98,15 @@ import type {
   RelayMessageAction,
   ReplyToMeta,
   ThreadItem,
+  ToolGenerationJob,
+  ToolGenerationJobSlot,
+  ToolGenerationSlotStatus,
 } from "../../types";
+import {
+  buildProjectChatSlotEntries,
+  formatSlotErrorReason,
+  formatSlotStateDetail,
+} from "../studio/canvasJobProgress";
 import { Composer } from "../chat/Composer";
 import {
   ConversationRenameInline,
@@ -206,6 +216,13 @@ interface UnifiedItem {
   progress?: ProgressEntry[];
   notifyKind?: MuseNotification["kind"];
   canAskProgress?: boolean;
+  projectSlot?: {
+    projectId: string;
+    job: ToolGenerationJob;
+    slot: ToolGenerationJobSlot;
+    status: ToolGenerationSlotStatus;
+    state: string | null;
+  };
 }
 
 export function ConversationRoom(props: {
@@ -293,6 +310,11 @@ export function ConversationRoom(props: {
   const [sysPromptDraft, setSysPromptDraft] = useState("");
   const [savingSysPrompt, setSavingSysPrompt] = useState(false);
   const [sysPromptErr, setSysPromptErr] = useState("");
+  const [activeProjectJobs, setActiveProjectJobs] = useState<ToolGenerationJob[]>([]);
+  const [slotActionPending, setSlotActionPending] = useState<Record<string, "cancel" | "resubmit">>({});
+  const [slotActionErrors, setSlotActionErrors] = useState<Record<string, string>>({});
+  const activeProdIdRef = useRef<string | null>(conversation.production_project_id ?? null);
+  activeProdIdRef.current = conversation.production_project_id ?? null;
   const [openaiMsgs, setOpenaiMsgs] = useState<OpenAIMessage[]>([]);
   const [optimisticSends, setOptimisticSends] = useState<OptimisticConvSend[]>([]);
   const [inflightOai, setInflightOai] = useState<InflightOpenAI[]>([]);
@@ -696,7 +718,9 @@ export function ConversationRoom(props: {
   }, [
     conversation.id,
     conversation.group_id,
+    activeProjectJobs,
     conversation.mode,
+    conversation.production_project_id,
     deskGroup,
     singleMuseRef,
     usesGroupMuse,
@@ -712,14 +736,31 @@ export function ConversationRoom(props: {
     setManagerStatus(conversation.production_manager_status ?? null);
   }, [conversation.id, conversation.production_manager_status]);
 
+  const refreshProjectState = useCallback(async (prodId: string) => {
+    const res = await getToolProject(prodId);
+    if (!res.project || activeProdIdRef.current !== prodId) return;
+    if (conversation.production_manager_enabled) {
+      setManagerStatus(res.project.manager?.status ?? null);
+    }
+    setActiveProjectJobs(res.project.active_jobs ?? []);
+  }, [conversation.production_manager_enabled]);
+
   useEffect(() => {
     const prodId = conversation.production_project_id;
-    if (!prodId || !conversation.production_manager_enabled) return;
+    setSlotActionPending({});
+    setSlotActionErrors({});
+    if (!prodId) {
+      setActiveProjectJobs([]);
+      return;
+    }
     let alive = true;
     const syncStatus = async () => {
       const res = await getToolProject(prodId);
-      if (!alive || !res.project) return;
-      setManagerStatus(res.project.manager?.status ?? null);
+      if (!alive || !res.project || activeProdIdRef.current !== prodId) return;
+      if (conversation.production_manager_enabled) {
+        setManagerStatus(res.project.manager?.status ?? null);
+      }
+      setActiveProjectJobs(res.project.active_jobs ?? []);
     };
     void syncStatus();
     const unsub = subscribeToolProjectEvents(prodId, {
@@ -737,6 +778,58 @@ export function ConversationRoom(props: {
       window.removeEventListener("cinemaflow:conversation-updated", onUpdated);
     };
   }, [conversation.production_project_id, conversation.production_manager_enabled]);
+
+  const handleProjectSlotResubmit = useCallback(
+    async (projectId: string, jobId: string, index: number) => {
+      const key = `${jobId}:${index}`;
+      if (slotActionPending[key]) return;
+      setSlotActionPending((prev) => ({ ...prev, [key]: "resubmit" }));
+      setSlotActionErrors((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      const res = await resubmitToolProjectJobSlot(projectId, jobId, index);
+      if (activeProdIdRef.current !== projectId) return;
+      setSlotActionPending((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      if (!res.ok || res.error) {
+        setSlotActionErrors((prev) => ({ ...prev, [key]: res.error || t("api.failed") }));
+      }
+      await refreshProjectState(projectId);
+    },
+    [refreshProjectState, slotActionPending, t],
+  );
+
+  const handleProjectSlotCancel = useCallback(
+    async (projectId: string, jobId: string, index: number) => {
+      const key = `${jobId}:${index}`;
+      if (slotActionPending[key]) return;
+      setSlotActionPending((prev) => ({ ...prev, [key]: "cancel" }));
+      setSlotActionErrors((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      const res = await cancelToolProjectJobSlot(projectId, jobId, index);
+      if (activeProdIdRef.current !== projectId) return;
+      setSlotActionPending((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      if (!res.ok || res.error) {
+        setSlotActionErrors((prev) => ({ ...prev, [key]: res.error || t("api.failed") }));
+      }
+      await refreshProjectState(projectId);
+    },
+    [refreshProjectState, slotActionPending, t],
+  );
 
   useEffect(() => {
     roomEpochRef.current += 1;
@@ -893,6 +986,76 @@ export function ConversationRoom(props: {
           retryError: o.status === "failed" ? o.error ?? t("api.failed") : null,
           attachedFileNames: o.files.length > 0 ? o.files.map((f) => f.name) : undefined,
         });
+      }
+      const prodId = conversation.production_project_id;
+      if (prodId && activeProjectJobs.length > 0) {
+        const existingTypingByMsgId = new Map<string, number>();
+        list.forEach((it, idx) => {
+          if (it.isTyping && it.messageId) {
+            existingTypingByMsgId.set(it.messageId, idx);
+          }
+        });
+        for (const entry of buildProjectChatSlotEntries(activeProjectJobs)) {
+          const statusLabel =
+            entry.status === "needs_review"
+              ? t("cf.jobStatusNeedsReview")
+              : entry.status === "running"
+                ? t("cf.jobStatusRunning")
+                : t("cf.jobStatusQueued");
+          const stateDetail = formatSlotStateDetail(entry.status, entry.state);
+          const idTag = `${entry.job.node_type.toUpperCase()} S${entry.job.scene_index + 1} #${entry.slot.index + 1}${entry.slot.m4a_job_id ? ` · ${entry.slot.m4a_job_id.slice(0, 8)}` : ""}`;
+          const statusText = `${statusLabel}${stateDetail ? ` (${stateDetail})` : ""} · ${idTag}`;
+          const agentWho = entry.agentName || entry.slot.recipient || "Muse";
+          const projectSlotMeta = {
+            projectId: prodId,
+            job: entry.job,
+            slot: entry.slot,
+            status: entry.status,
+            state: entry.state,
+          };
+          const existingIdx = entry.slot.message_id
+            ? existingTypingByMsgId.get(entry.slot.message_id)
+            : undefined;
+          if (existingIdx !== undefined) {
+            const existing = list[existingIdx]!;
+            list[existingIdx] = {
+              ...existing,
+              state: entry.status === "needs_review" ? "waiting" : "processing",
+              isTyping: entry.isTyping,
+              typingAria: entry.isTyping
+                ? t("museRoom.typingAria", { name: museDisplayName(agentWho) })
+                : undefined,
+              statusText,
+              errorText: entry.status === "needs_review"
+                ? formatSlotErrorReason(entry.slot.error) || existing.errorText
+                : existing.errorText,
+              projectSlot: projectSlotMeta,
+            };
+            continue;
+          }
+          list.push({
+            id: `proj-slot-${entry.key}`,
+            sortMs: entry.sortMs,
+            side: "muse",
+            who: agentWho,
+            dotColor: participantColorMap.get(agentWho) ?? "var(--color-busy)",
+            timeLabel: "",
+            state: entry.status === "needs_review" ? "waiting" : "processing",
+            isTyping: entry.isTyping,
+            typingAria: entry.isTyping
+              ? t("museRoom.typingAria", { name: museDisplayName(agentWho) })
+              : undefined,
+            statusText,
+            text: "",
+            isMarkdown: false,
+            paths: [],
+            notes: null,
+            errorText: entry.status === "needs_review"
+              ? formatSlotErrorReason(entry.slot.error) || null
+              : null,
+            projectSlot: projectSlotMeta,
+          });
+        }
       }
       return list;
     };
@@ -1571,7 +1734,9 @@ export function ConversationRoom(props: {
 
     return merged;
   }, [
+    activeProjectJobs,
     conversation.mode,
+    conversation.production_project_id,
     deskGroup,
     groupBubbles,
     groupMusesLabel,
@@ -3364,6 +3529,37 @@ export function ConversationRoom(props: {
               )}
               {it.retryError && <div className="statusline err">{it.retryError}</div>}
               {it.extraLine && <div className="statusline">{it.extraLine}</div>}
+              {it.projectSlot && (() => {
+                const ps = it.projectSlot;
+                const actionKey = `${ps.job.id}:${ps.slot.index}`;
+                const busy = Boolean(slotActionPending[actionKey]);
+                const actionErr = slotActionErrors[actionKey];
+                return (
+                  <div className="conv-project-slot-controls" data-slot-status={ps.status} data-slot-state={ps.state ?? ""}>
+                    <div className="conv-project-slot-actions" style={{ display: "flex", gap: "6px", marginTop: "6px" }}>
+                      {ps.status === "needs_review" && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy}
+                          onClick={() => void handleProjectSlotResubmit(ps.projectId, ps.job.id, ps.slot.index)}
+                        >
+                          {t("cf.jobSlotResubmit")}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm danger-text"
+                        disabled={busy}
+                        onClick={() => void handleProjectSlotCancel(ps.projectId, ps.job.id, ps.slot.index)}
+                      >
+                        {t("cf.jobSlotCancelRemote")}
+                      </button>
+                    </div>
+                    {actionErr && <div className="statusline err">{actionErr}</div>}
+                  </div>
+                );
+              })()}
             </MessageBubble>
           ))}
 

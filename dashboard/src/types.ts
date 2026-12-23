@@ -496,6 +496,7 @@ export interface CinemaFlowFrameState {
   selectedImages?: CinemaFlowMediaRef[];
   isGenerating?: boolean;
   isUploading?: boolean;
+  locked?: boolean;
   error?: string | null;
   isExactVisualReuse?: boolean;
 }
@@ -506,6 +507,7 @@ export interface CinemaFlowVideoState {
   muse_recipient?: string;
   muse_name?: string;
   isRendering?: boolean;
+  locked?: boolean;
   error?: string | null;
   lastRenderDuration?: number;
   customVideoPrompt?: string;
@@ -584,6 +586,22 @@ export type ToolGenerationSlotStatus =
   | "failed"
   | "cancelled";
 
+export type ToolGenerationSlotState =
+  | "queued"
+  | "held"
+  | "retry_wait"
+  | "preparing"
+  | "submitting"
+  | "submitted"
+  | "generating"
+  | "checking_history"
+  | "downloading"
+  | "download_retry"
+  | "needs_review"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
 export interface ToolGenerationSlotError {
   code: string;
   message: string;
@@ -593,8 +611,10 @@ export interface ToolGenerationJobSlot {
   index: number;
   recipient: string;
   muse_name: string;
+  message_id?: string;
   m4a_job_id?: string;
   status?: ToolGenerationSlotStatus;
+  state?: ToolGenerationSlotState | string | null;
   error?: ToolGenerationSlotError | null;
   local_cancelled?: boolean;
 }
