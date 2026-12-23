@@ -46,7 +46,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { getOwnerAuth, requireOwnerAuth } from "./auth.js";
 import { db } from "./db.js";
 import { isSubmitFrozen, legacyHelperEnabled } from "./env.js";
-import { cancelMuse4aiJob, downloadMuse4aiAsset, ensureFilenameExtension, getMuse4aiJob, listMuse4aiAccounts, Muse4aiApiError, muse4aiJobMatchesAccount, type Muse4aiAccount, type Muse4aiJob } from "./muse4ai/client.js";
+import { cancelMuse4aiJob, downloadMuse4aiAsset, ensureFilenameExtension, getMuse4aiJob, listMuse4aiAccounts, Muse4aiApiError, muse4aiJobMatchesAccount, resubmitMuse4aiJob, type Muse4aiAccount, type Muse4aiJob } from "./muse4ai/client.js";
 import { M4aTerminalJobError, reserveM4aProduction, reserveM4aProductionWithWait, runM4aProduction, studioAccountIds, type M4aProductionRequest } from "./muse4ai/production.js";
 import { boundedMuse4aiOutput } from "./muse4ai/rooms.js";
 import { syncStudioM4aGroup } from "./muse4ai/nativeRooms.js";
@@ -250,6 +250,8 @@ export interface DeskSubTaskDto {
   errorMessage: string | null;
 }
 
+export type GenerationSlotStatus = "queued" | "running" | "needs_review" | "succeeded" | "failed" | "cancelled";
+
 export interface GenerationJobMeta {
   index: number;
   recipient: string;
@@ -259,6 +261,9 @@ export interface GenerationJobMeta {
   m4a_connection_id?: string;
   m4a_job_id?: string;
   m4a_cancelled?: boolean;
+  local_cancelled?: boolean;
+  status?: GenerationSlotStatus;
+  error?: { code: string; message: string } | null;
   m4a_request?: M4aProductionRequest;
   m4a_tried?: string[];
   reassigned?: boolean;
@@ -313,6 +318,62 @@ export interface ToolGenerationJobDbRow {
 }
 
 const activeJobControllers = new Map<string, AbortController>();
+const activeSlotControllers = new Map<string, AbortController>();
+const locallyCancelledSlotKeys = new Set<string>();
+const needsReviewSlotWaiters = new Map<string, () => void>();
+
+function slotRuntimeKey(jobId: string, index: number): string {
+  return `${jobId}:${index}`;
+}
+
+function wakeNeedsReviewSlot(jobId: string, index: number): void {
+  const key = slotRuntimeKey(jobId, index);
+  const wake = needsReviewSlotWaiters.get(key);
+  if (wake) {
+    needsReviewSlotWaiters.delete(key);
+    wake();
+  }
+}
+
+function abortSlotController(jobId: string, index: number, localCancel = false): void {
+  const key = slotRuntimeKey(jobId, index);
+  if (localCancel) {
+    locallyCancelledSlotKeys.add(key);
+  }
+  wakeNeedsReviewSlot(jobId, index);
+  const ctrl = activeSlotControllers.get(key);
+  if (ctrl && !ctrl.signal.aborted) {
+    ctrl.abort();
+  }
+}
+
+const updateGenerationSlotMetaTx = db.transaction(
+  (
+    jobId: string,
+    projectId: string,
+    ownerId: string,
+    index: number,
+    patch: Partial<GenerationJobMeta>,
+  ): ToolGenerationJobDbRow | undefined => {
+    const row = selectGenJobByIdStmt.get(jobId, projectId, ownerId) as ToolGenerationJobDbRow | undefined;
+    if (!row) return undefined;
+    const metas = parseJobsMetaJson(row.jobs_meta_json);
+    const slotIdx = metas.findIndex((entry) => entry.index === index);
+    if (slotIdx < 0) return undefined;
+    const existing = metas[slotIdx]!;
+    if (existing.local_cancelled && patch.local_cancelled !== false) {
+      return row;
+    }
+    const now = patch.updated_at ?? new Date().toISOString();
+    metas[slotIdx] = { ...existing, ...patch, updated_at: now };
+    db.prepare(
+      `UPDATE relay_tool_generation_jobs
+       SET jobs_meta_json = ?, updated_at = ?
+       WHERE id = ? AND project_id = ? AND owner_id = ?`,
+    ).run(JSON.stringify(metas), now, jobId, projectId, ownerId);
+    return selectGenJobByIdStmt.get(jobId, projectId, ownerId) as ToolGenerationJobDbRow | undefined;
+  },
+);
 
 export type CinemaFlowAssetKind = "product" | "prop" | "background" | "character" | "setting" | "other";
 
@@ -490,6 +551,24 @@ function parseJobsMetaJson(raw: string): GenerationJobMeta[] {
         ...(typeof item.m4a_connection_id === "string" ? { m4a_connection_id: item.m4a_connection_id } : {}),
         ...(typeof item.m4a_job_id === "string" ? { m4a_job_id: item.m4a_job_id } : {}),
         ...(item.m4a_cancelled === true ? { m4a_cancelled: true } : {}),
+        ...(item.local_cancelled === true ? { local_cancelled: true } : {}),
+        ...(item.status === "queued" ||
+          item.status === "running" ||
+          item.status === "needs_review" ||
+          item.status === "succeeded" ||
+          item.status === "failed" ||
+          item.status === "cancelled"
+          ? { status: item.status as GenerationSlotStatus }
+          : {}),
+        ...(isRecord(item.error) &&
+          (typeof item.error.code === "string" || typeof item.error.message === "string")
+          ? {
+              error: {
+                code: typeof item.error.code === "string" ? item.error.code : "",
+                message: typeof item.error.message === "string" ? item.error.message : "",
+              },
+            }
+          : {}),
         ...(isRecord(item.m4a_request) && typeof item.m4a_request.prompt === "string" &&
           typeof item.m4a_request.idempotencyKey === "string" && Array.isArray(item.m4a_request.attachments) &&
           item.m4a_request.attachments.every((id) => typeof id === "string")
@@ -531,6 +610,10 @@ function rowToGenerationJob(row: ToolGenerationJobDbRow): ToolGenerationJob {
     jobs: parseJobsMetaJson(row.jobs_meta_json).map((slot) => ({
       index: slot.index, recipient: slot.recipient, muse_name: slot.muse_name,
       message_id: slot.message_id, image_job_id: slot.image_job_id,
+      m4a_job_id: slot.m4a_job_id,
+      status: slot.status,
+      error: slot.error ?? null,
+      local_cancelled: slot.local_cancelled,
       reassigned: slot.reassigned, updated_at: slot.updated_at,
     })),
     last_state_revision:
@@ -1249,6 +1332,21 @@ const mergeGenerationResultTx = db.transaction(
       | undefined;
     if (!jobRow || jobRow.status !== "running") return null;
 
+    const slotMeta = parseJobsMetaJson(jobRow.jobs_meta_json).find(
+      (entry) => entry.index === result.index,
+    );
+    if (slotMeta?.local_cancelled || slotMeta?.status === "cancelled") {
+      const projRow = selectProjectByIdOwnerStmt.get(projectId, ownerId) as
+        | ToolProjectDbRow
+        | undefined;
+      return projRow
+        ? {
+            updated_at: projRow.updated_at,
+            state_revision: projRow.state_revision,
+          }
+        : null;
+    }
+
     const now = new Date().toISOString();
     const existingResults = parseResultsJson(jobRow.results_json);
     const stampedResult: GenerateJobResult = {
@@ -1450,27 +1548,50 @@ const finalizeGenerationJobTx = db.transaction(
     }
 
     const now = new Date().toISOString();
+    const slotMetas = parseJobsMetaJson(jobRow.jobs_meta_json);
+    const cancelledIndices = new Set(
+      slotMetas
+        .filter((slot) => slot.local_cancelled || slot.status === "cancelled")
+        .map((slot) => slot.index),
+    );
     const existingUpdatedAtByIndex = new Map(
       parseResultsJson(jobRow.results_json)
         .filter((r) => Boolean(r.updated_at))
         .map((r) => [r.index, r.updated_at!]),
     );
-    const stampedResults: GenerateJobResult[] = results.map((r) => ({
-      ...r,
-      updated_at: r.updated_at ?? existingUpdatedAtByIndex.get(r.index) ?? now,
-    }));
+    const stampedResults: GenerateJobResult[] = results.map((r) => {
+      const updatedAt = r.updated_at ?? existingUpdatedAtByIndex.get(r.index) ?? now;
+      if (cancelledIndices.has(r.index)) {
+        return {
+          ...r,
+          file_paths: [],
+          error: null,
+          updated_at: updatedAt,
+        };
+      }
+      return {
+        ...r,
+        updated_at: updatedAt,
+      };
+    });
     const hasAnyOutput = stampedResults.some((r) =>
       r.file_paths.some((p) => typeof p === "string" && p.trim().length > 0),
     );
+    const allSlotsCancelled =
+      slotMetas.length > 0 && slotMetas.every((slot) => cancelledIndices.has(slot.index));
     const firstError =
       stampedResults.find((r) => typeof r.error === "string" && r.error.trim().length > 0)
         ?.error ?? "muse_generation_failed";
-    const finalStatus: GenerationJobStatus = hasAnyOutput ? "done" : "failed";
+    const finalStatus: GenerationJobStatus = hasAnyOutput
+      ? "done"
+      : allSlotsCancelled
+        ? "cancelled"
+        : "failed";
 
     finalizeGenJobRowStmt.run(
       finalStatus,
       JSON.stringify(stampedResults),
-      finalStatus === "done" ? null : firstError,
+      finalStatus === "done" || finalStatus === "cancelled" ? null : firstError,
       now,
       jobId,
       projectId,
@@ -3152,6 +3273,180 @@ function handleCancelProjectJob(req: Request, res: Response): void {
     return;
   }
   res.json({ ok: true, job: rowToGenerationJob(job) });
+}
+
+function resolveOwnedJobSlot(
+  req: Request,
+  res: Response,
+): {
+  ownerId: string;
+  project: ToolProjectDbRow;
+  jobId: string;
+  index: number;
+  jobRow: ToolGenerationJobDbRow;
+  slot: GenerationJobMeta;
+} | null {
+  const auth = getOwnerAuth(req);
+  const project = getOwnedProjectOr404(req, res, auth.userId);
+  if (!project) return null;
+
+  const jobId = String(req.params.jobId ?? "").trim().toLowerCase();
+  if (!UUID_RE.test(jobId)) {
+    res.status(400).json({ error: "invalid_job_id" });
+    return null;
+  }
+
+  const rawIndex = String(req.params.index ?? "").trim();
+  const index = /^\d+$/.test(rawIndex) ? Number(rawIndex) : Number.NaN;
+  if (!Number.isInteger(index) || index < 0) {
+    res.status(400).json({ error: "invalid_slot_index" });
+    return null;
+  }
+
+  const jobRow = getStudioJobRow(project.id, auth.userId, jobId);
+  if (!jobRow) {
+    res.status(404).json({ error: "job_not_found" });
+    return null;
+  }
+
+  const slot = parseJobsMetaJson(jobRow.jobs_meta_json).find(
+    (entry) => entry.index === index,
+  );
+  if (!slot) {
+    res.status(404).json({ error: "slot_not_found" });
+    return null;
+  }
+
+  return { ownerId: auth.userId, project, jobId, index, jobRow, slot };
+}
+
+function resolveNeedsReviewM4aConnection(
+  ctx: NonNullable<ReturnType<typeof resolveOwnedJobSlot>>,
+  res: Response,
+): Muse4aiConnection | null {
+  if (ctx.slot.status !== "needs_review") {
+    res.status(409).json({ error: "slot_not_needs_review" });
+    return null;
+  }
+  if (!ctx.slot.m4a_job_id) {
+    res.status(409).json({ error: "m4a_job_id_missing" });
+    return null;
+  }
+  const connection = getMuse4aiConnection(ctx.ownerId);
+  if (!connection) {
+    res.status(503).json({ error: "muse4ai_unconfigured" });
+    return null;
+  }
+  if (ctx.slot.m4a_connection_id && ctx.slot.m4a_connection_id !== connection.id) {
+    res.status(409).json({ error: "muse4ai_connection_changed" });
+    return null;
+  }
+  try {
+    const roster = checkedDeskM4aRoster(ctx.project);
+    if (ctx.slot.recipient && roster && !roster.has(ctx.slot.recipient)) {
+      res.status(409).json({ error: "m4a_production_account_changed" });
+      return null;
+    }
+  } catch (error) {
+    if (error instanceof StudioError) {
+      res.status(error.status).json({ error: error.code, message: error.message });
+      return null;
+    }
+    throw error;
+  }
+  return connection;
+}
+
+function handleStopTrackingProjectJobSlot(req: Request, res: Response): void {
+  const ctx = resolveOwnedJobSlot(req, res);
+  if (!ctx) return;
+
+  if (ctx.slot.status === "needs_review") {
+    res.status(409).json({ error: "slot_needs_review" });
+    return;
+  }
+  if (ctx.slot.local_cancelled || ctx.slot.status === "cancelled") {
+    res.json({ ok: true, job: rowToGenerationJob(ctx.jobRow) });
+    return;
+  }
+
+  const updated = updateGenerationSlotMetaTx.immediate(
+    ctx.jobId,
+    ctx.project.id,
+    ctx.ownerId,
+    ctx.index,
+    {
+      local_cancelled: true,
+      status: "cancelled",
+      error: null,
+    },
+  );
+  abortSlotController(ctx.jobId, ctx.index, true);
+  relayEvents.emitToolProjectUpdated(ctx.project.id);
+  res.json({ ok: true, job: rowToGenerationJob(updated ?? ctx.jobRow) });
+}
+
+async function handleResubmitProjectJobSlot(req: Request, res: Response): Promise<void> {
+  const ctx = resolveOwnedJobSlot(req, res);
+  if (!ctx) return;
+  const connection = resolveNeedsReviewM4aConnection(ctx, res);
+  if (!connection || !ctx.slot.m4a_job_id) return;
+
+  try {
+    await resubmitMuse4aiJob(ctx.slot.m4a_job_id, connection);
+  } catch (error) {
+    if (error instanceof Muse4aiApiError) {
+      res.status(error.status).json({ error: error.code, message: error.message });
+      return;
+    }
+    throw error;
+  }
+
+  const updated = updateGenerationSlotMetaTx.immediate(
+    ctx.jobId,
+    ctx.project.id,
+    ctx.ownerId,
+    ctx.index,
+    {
+      status: "queued",
+      error: null,
+    },
+  );
+  wakeNeedsReviewSlot(ctx.jobId, ctx.index);
+  relayEvents.emitToolProjectUpdated(ctx.project.id);
+  res.json({ ok: true, job: rowToGenerationJob(updated ?? ctx.jobRow) });
+}
+
+async function handleCancelProjectJobSlot(req: Request, res: Response): Promise<void> {
+  const ctx = resolveOwnedJobSlot(req, res);
+  if (!ctx) return;
+  const connection = resolveNeedsReviewM4aConnection(ctx, res);
+  if (!connection || !ctx.slot.m4a_job_id) return;
+
+  try {
+    await cancelMuse4aiJob(ctx.slot.m4a_job_id, connection);
+  } catch (error) {
+    if (error instanceof Muse4aiApiError) {
+      res.status(error.status).json({ error: error.code, message: error.message });
+      return;
+    }
+    throw error;
+  }
+
+  const updated = updateGenerationSlotMetaTx.immediate(
+    ctx.jobId,
+    ctx.project.id,
+    ctx.ownerId,
+    ctx.index,
+    {
+      status: "cancelled",
+      m4a_cancelled: true,
+      error: null,
+    },
+  );
+  abortSlotController(ctx.jobId, ctx.index, false);
+  relayEvents.emitToolProjectUpdated(ctx.project.id);
+  res.json({ ok: true, job: rowToGenerationJob(updated ?? ctx.jobRow) });
 }
 
 function handleCancelAllProjectJobs(req: Request, res: Response): void {
@@ -6365,6 +6660,8 @@ export async function handleProjectGenerate(
       index: idx,
       recipient: m.recipient,
       muse_name: m.name,
+      status: "queued",
+      error: null,
       updated_at: startedAt,
       ...(native ? { m4a_connection_id: native.connection.id } : {}),
     }));
@@ -6429,6 +6726,7 @@ export async function handleProjectGenerate(
   };
 
   const batchReferenceCache = new Map<string, Promise<string>>();
+  let activeSse: ReturnType<typeof openSseStream> | null = null;
   const startJob = (
     targetMuse: MuseRow,
     jobIndex: number,
@@ -6437,7 +6735,40 @@ export async function handleProjectGenerate(
     native ? (async () => {
       const account = native.selected[jobIndex]!;
       const deadline = AbortSignal.timeout(getProjectJobTimeoutMs(project.id, auth.userId));
-      const jobSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      const slotKey = detachedJobId ? slotRuntimeKey(detachedJobId, jobIndex) : null;
+      const slotController = slotKey ? new AbortController() : null;
+      if (slotKey && slotController) {
+        activeSlotControllers.set(slotKey, slotController);
+      }
+      const signals: AbortSignal[] = [deadline];
+      if (signal) signals.push(signal);
+      if (slotController) signals.push(slotController.signal);
+      const jobSignal = AbortSignal.any(signals);
+      const emitSlotStatus = (
+        patch: Partial<GenerationJobMeta>,
+      ) => {
+        if (!detachedJobId) return;
+        const updated = updateGenerationSlotMetaTx.immediate(
+          detachedJobId,
+          project.id,
+          auth.userId,
+          jobIndex,
+          patch,
+        );
+        if (!updated) return;
+        const currentSlot = parseJobsMetaJson(updated.jobs_meta_json).find(
+          (entry) => entry.index === jobIndex,
+        );
+        if (currentSlot?.local_cancelled) return;
+        relayEvents.emitToolProjectUpdated(project.id);
+        activeSse?.writeEvent("slot_status", {
+          job_id: detachedJobId,
+          index: jobIndex,
+          m4a_job_id: currentSlot?.m4a_job_id ?? patch.m4a_job_id,
+          status: currentSlot?.status ?? patch.status,
+          error: currentSlot?.error ?? patch.error ?? null,
+        });
+      };
       const prepared = kind === "image" && referencePaths.length > MUSE_DIRECT_IMAGE_REF_LIMIT
         ? await prepareMuseImageReferences({
           ownerId: auth.userId, refs: referencePaths, prompt, groups: refGroups,
@@ -6462,6 +6793,7 @@ export async function handleProjectGenerate(
           ownerId: auth.userId, projectId: project.id, connection: native.connection, account, kind, prompt: nativePrompt,
           paths: prepared.refs, idempotencyKey: `relay-${requestBatchToken}-${jobIndex}`, signal: jobSignal,
           referenceCache: batchReferenceCache,
+          cancelRemoteOnAbort: () => !(slotKey && locallyCancelledSlotKeys.has(slotKey)),
           onJobCreated: detachedJobId ? remoteId => {
             const saved = db.prepare(`
               UPDATE relay_tool_generation_jobs
@@ -6470,6 +6802,42 @@ export async function handleProjectGenerate(
             `).run(`$[${jobIndex}].m4a_job_id`, remoteId, detachedJobId, project.id, auth.userId);
             if (!saved.changes) throw new Error("canvas_job_cancelled");
           } : undefined,
+          onStatusChange: detachedJobId ? (m4aJob) => {
+            emitSlotStatus({
+              m4a_job_id: m4aJob.id,
+              status: m4aJob.status,
+              error: m4aJob.error ?? null,
+            });
+          } : undefined,
+          waitWhileNeedsReview: detachedJobId ? (_m4aJob, waitSignal) => new Promise<void>((resolve, reject) => {
+            if (waitSignal.aborted) {
+              reject(waitSignal.reason);
+              return;
+            }
+            const key = slotRuntimeKey(detachedJobId, jobIndex);
+            let timer: NodeJS.Timeout | null = null;
+            const cleanup = () => {
+              if (timer) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              if (needsReviewSlotWaiters.get(key) === onWake) {
+                needsReviewSlotWaiters.delete(key);
+              }
+              waitSignal.removeEventListener("abort", onAbort);
+            };
+            const onWake = () => {
+              cleanup();
+              resolve();
+            };
+            const onAbort = () => {
+              cleanup();
+              reject(waitSignal.reason);
+            };
+            needsReviewSlotWaiters.set(key, onWake);
+            waitSignal.addEventListener("abort", onAbort, { once: true });
+            timer = setTimeout(onWake, 15_000);
+          }) : undefined,
         });
         const paths: string[] = [];
         for (const output of job.outputs) {
@@ -6487,6 +6855,10 @@ export async function handleProjectGenerate(
           }).gwPath);
         }
         if (paths.length === 0) throw new Error("m4a_media_output_missing");
+        if (slotKey && locallyCancelledSlotKeys.has(slotKey)) {
+          throw new Error("canvas_job_cancelled");
+        }
+        emitSlotStatus({ status: "succeeded", error: null });
         recordWorkerSuccess(auth.userId, account.id);
         safeLogManualProduction({
           projectId: project.id, ownerId: auth.userId, role: "agent", name: account.alias,
@@ -6494,13 +6866,28 @@ export async function handleProjectGenerate(
         });
         return { index: jobIndex, recipient: account.id, muse_name: account.alias, file_paths: paths, error: null, duration_ms: Date.now() - started };
       } catch (error) {
-        if (!signal?.aborted) {
+        const isLocalCancel = Boolean(slotKey && locallyCancelledSlotKeys.has(slotKey));
+        if (!isLocalCancel && !signal?.aborted && !slotController?.signal.aborted) {
           if (!(error instanceof StudioError) && (!(error instanceof Muse4aiApiError) || error.status >= 500)) {
             recordWorkerInfraFailure(auth.userId, account.id, Date.now());
           }
           recordProjectAgentFailure(project.id, account.id, manualContentHash);
         }
+        if (!isLocalCancel) {
+          const isCancelled = Boolean(signal?.aborted || slotController?.signal.aborted);
+          const code = error instanceof Muse4aiApiError ? error.code : (error instanceof Error ? error.message : "generation_failed");
+          emitSlotStatus({
+            status: isCancelled ? "cancelled" : "failed",
+            error: isCancelled ? null : { code, message: code },
+          });
+        }
         throw error;
+      } finally {
+        if (slotKey) {
+          activeSlotControllers.delete(slotKey);
+          needsReviewSlotWaiters.delete(slotKey);
+          locallyCancelledSlotKeys.delete(slotKey);
+        }
       }
     })() : runSingleMuseGenerationJob({
       ownerId: auth.userId,
@@ -6536,6 +6923,7 @@ export async function handleProjectGenerate(
         }
       },
     });
+    activeSse = sse;
 
     const jobSignal = detachedController ? detachedController.signal : sseAbort!.signal;
 
@@ -6544,6 +6932,7 @@ export async function handleProjectGenerate(
         index: idx,
         recipient: m.recipient,
         muse_name: m.name,
+        status: "queued",
       }));
       sse.writeEvent(
         "started",
@@ -6555,7 +6944,17 @@ export async function handleProjectGenerate(
         startJob(targetMuse, jobIndex, jobSignal)
           .catch((err: unknown) => toGenerateErrorResult(jobIndex, targetMuse, err))
           .then((result) => {
-            results[jobIndex] = result;
+            const jobRow = detachedJobId
+              ? getStudioJobRow(project.id, auth.userId, detachedJobId)
+              : undefined;
+            const slotMeta = jobRow
+              ? parseJobsMetaJson(jobRow.jobs_meta_json).find((entry) => entry.index === jobIndex)
+              : undefined;
+            const isLocallyCancelled = Boolean(slotMeta?.local_cancelled || slotMeta?.status === "cancelled");
+            const effectiveResult: GenerateJobResult = isLocallyCancelled
+              ? { ...result, file_paths: [], error: null }
+              : result;
+            results[jobIndex] = effectiveResult;
             let mergeMeta: { updated_at: string; state_revision: number } | null = null;
             if (target && detachedJobId) {
               mergeMeta = mergeGenerationResultTx.immediate(
@@ -6563,25 +6962,27 @@ export async function handleProjectGenerate(
                 project.id,
                 auth.userId,
                 target,
-                result,
+                effectiveResult,
               );
-              if (mergeMeta) {
+              if (mergeMeta && !isLocallyCancelled) {
                 relayEvents.emitToolProjectUpdated(project.id, {
                   state_revision: mergeMeta.state_revision,
                   updated_at: mergeMeta.updated_at,
                 });
               }
             }
-            sse.writeEvent(
-              "result",
-              mergeMeta
-                ? {
-                    ...result,
-                    updated_at: mergeMeta.updated_at,
-                    state_revision: mergeMeta.state_revision,
-                  }
-                : result,
-            );
+            if (!isLocallyCancelled) {
+              sse.writeEvent(
+                "result",
+                mergeMeta
+                  ? {
+                      ...effectiveResult,
+                      updated_at: mergeMeta.updated_at,
+                      state_revision: mergeMeta.state_revision,
+                    }
+                  : effectiveResult,
+              );
+            }
           }),
       );
 
@@ -11404,6 +11805,21 @@ export function mountTools(app: Express): void {
     "/api/tools/projects/:id/jobs/:jobId/cancel",
     requireOwnerAuth,
     handleCancelProjectJob,
+  );
+  app.post(
+    "/api/tools/projects/:id/jobs/:jobId/slots/:index/stop-tracking",
+    requireOwnerAuth,
+    handleStopTrackingProjectJobSlot,
+  );
+  app.post(
+    "/api/tools/projects/:id/jobs/:jobId/slots/:index/resubmit",
+    requireOwnerAuth,
+    handleResubmitProjectJobSlot,
+  );
+  app.post(
+    "/api/tools/projects/:id/jobs/:jobId/slots/:index/cancel",
+    requireOwnerAuth,
+    handleCancelProjectJobSlot,
   );
   app.patch(
     "/api/tools/projects/:id",

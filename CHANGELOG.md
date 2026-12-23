@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Hiển thị tiến độ từng job ảnh/video trong Canvas và xử lý needs_review
+
+- Bổ sung `resubmitMuse4aiJob` trong `server/src/muse4ai/client.ts` và các tùy chọn `onStatusChange`, `waitWhileNeedsReview`, `cancelRemoteOnAbort` trong `runM4aProduction` (`server/src/muse4ai/production.ts`) để theo dõi trạng thái từng slot M4A (`queued`, `running`, `needs_review`, `succeeded`, `failed`, `cancelled`) và dừng tạm ở `needs_review` mà không hủy job M4A khi người dùng hủy theo dõi cục bộ.
+- Mở rộng `GenerationJobMeta` và `handleProjectGenerate` trong `server/src/tools.ts`, bổ sung các endpoint `POST /api/tools/projects/:id/jobs/:jobId/slots/:index/stop-tracking` (hủy theo dõi cục bộ, bỏ qua kết quả đến muộn ở `mergeGenerationResultTx` / `finalizeGenerationJobTx` và giữ các slot còn lại tiếp tục), `/resubmit` (gọi `POST /v1/jobs/{id}/resubmit` trên cùng job ID, đưa về `queued`), và `/cancel` (gọi `POST /v1/jobs/{id}/cancel` khi ở `needs_review`), kèm kiểm tra quyền sở hữu project/job/account và giữ nguyên trạng thái khi M4A báo lỗi.
+- Thêm `dashboard/src/components/studio/canvasJobProgress.ts`, `CanvasJobProgressList.tsx`, cập nhật `dashboard/src/types.ts`, `dashboard/src/lib/api.ts`, `dashboard/src/lib/i18n.ts` và `CinemaFlowCanvas.tsx` (+ `CinemaFlowCanvas.css`) để hiển thị ngay từng dòng tiến độ (kể cả gen x3) phía trên kết quả, nút Cancel cục bộ trước `needs_review` và hai nút Resubmit/Cancel kèm lý do lỗi khi ở `needs_review`.
+- Bổ sung kiểm thử `server/tests/canvas-job-progress.test.mts`.
+
 ## [Unreleased] - Hỗ trợ Desk Asset Node độc lập trên Studio/Gateway
 
 - Bổ sung `supports_asset_nodes: true` trong `GET /api/desk/v1/capabilities` (`server/src/deskAuth.ts`) và mở rộng `ASSET_KINDS` / `CinemaFlowAssetKind` hỗ trợ thêm `background` và `character` bên cạnh `prop`, `product`, `setting`, `other`.

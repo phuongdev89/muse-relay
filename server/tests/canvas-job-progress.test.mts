@@ -1,0 +1,483 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import express from "express";
+
+import {
+  applySlotStatusToRows,
+  bindStartedJobToRows,
+  createPendingSlotRows,
+  formatSlotErrorReason,
+  pendingSlotIdentityKey,
+  reconcileToolJobsIntoSlotRows,
+  slotIdentityKey,
+} from "../../dashboard/src/components/studio/canvasJobProgress.ts";
+
+test("canvasJobProgress pure helpers: gen x3 immediate rows, pre-ID cancel, needs_review, and reconciliation", () => {
+  const pending = createPendingSlotRows("start_0", 7, 3);
+  assert.equal(pending.length, 3);
+  assert.deepEqual(pending.map((r) => [r.index, r.status, r.jobId]), [
+    [0, "queued", null],
+    [1, "queued", null],
+    [2, "queued", null],
+  ]);
+
+  const preCancelled = new Set<string>([pendingSlotIdentityKey("start_0", 7, 1)]);
+  const bound = bindStartedJobToRows(
+    pending,
+    "start_0",
+    7,
+    "job-1",
+    [
+      { index: 0, recipient: "a", muse_name: "Muse A" },
+      { index: 1, recipient: "b", muse_name: "Muse B" },
+      { index: 2, recipient: "c", muse_name: "Muse C" },
+    ],
+    preCancelled,
+  );
+  assert.deepEqual(bound.cancelledIndicesToNotify, [1]);
+  assert.deepEqual(bound.rows.map((r) => [r.index, r.jobId]), [
+    [0, "job-1"],
+    [2, "job-1"],
+  ]);
+
+  const withReview = applySlotStatusToRows(
+    bound.rows,
+    "job-1",
+    2,
+    {
+      m4aJobId: "m4a-2",
+      status: "needs_review",
+      error: { code: "REVIEW_GATE", message: "Check prompt" },
+    },
+    new Set(),
+  );
+  const reviewRow = withReview.find((r) => r.index === 2);
+  assert.ok(reviewRow);
+  assert.equal(reviewRow.status, "needs_review");
+  assert.equal(reviewRow.m4aJobId, "m4a-2");
+  assert.equal(formatSlotErrorReason(reviewRow.error), "REVIEW_GATE: Check prompt");
+
+  const afterSuccess = applySlotStatusToRows(
+    withReview,
+    "job-1",
+    0,
+    { m4aJobId: "m4a-0", status: "succeeded", error: null },
+    new Set(),
+  );
+  assert.deepEqual(afterSuccess.map((r) => r.index), [2]);
+
+  const reconciled = reconcileToolJobsIntoSlotRows(
+    [],
+    [
+      {
+        id: "job-1",
+        project_id: "p1",
+        scene_index: 0,
+        node_type: "video",
+        kind: "video",
+        status: "running",
+        expected_count: 3,
+        jobs: [
+          { index: 0, recipient: "a", muse_name: "Muse A", m4a_job_id: "m4a-0", status: "succeeded" },
+          { index: 1, recipient: "b", muse_name: "Muse B", m4a_job_id: "m4a-1", local_cancelled: true, status: "cancelled" },
+          { index: 2, recipient: "c", muse_name: "Muse C", m4a_job_id: "m4a-2", status: "needs_review", error: { code: "E1", message: "Verify" } },
+        ],
+        results: [{ index: 0, recipient: "a", muse_name: "Muse A", file_paths: ["gw://1/v.mp4"], error: null }],
+        error: null,
+        created_at: "",
+        updated_at: "",
+      },
+    ],
+    new Set([slotIdentityKey("job-1", 1)]),
+  );
+  assert.equal(reconciled.length, 1);
+  assert.equal(reconciled[0]?.index, 2);
+  assert.equal(reconciled[0]?.status, "needs_review");
+});
+
+test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs_review resubmit/cancel, 409 error, and isolation", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "canvas-job-progress-"));
+  const ownerId = "11111111-1111-4111-8111-111111111111";
+  const otherOwnerId = "22222222-2222-4222-8222-222222222222";
+  const upstreamKey = "test-canvas-progress-key";
+  const accountIds = ["m4a-1", "m4a-2", "m4a-3"];
+  const aliasFor = (id: string) => `${id}@example.test`;
+
+  interface MockJob {
+    id: string;
+    kind: "image" | "video";
+    account: string;
+    status: "queued" | "running" | "needs_review" | "succeeded" | "failed" | "cancelled";
+    error: { code: string; message: string } | null;
+    outputs: Array<{ asset_id: string; available: boolean; filename: string; bytes: number; mime: string }>;
+  }
+
+  const m4aJobs = new Map<string, MockJob>();
+  const m4aCancelCalls: string[] = [];
+  const m4aResubmitCalls: string[] = [];
+  let nextJobSeq = 0;
+  let forceResubmitStatus: number | null = null;
+  let forceCancelStatus: number | null = null;
+
+  const upstream = createServer(async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.headers.authorization !== `Bearer ${upstreamKey}`) {
+      res.writeHead(401).end("{}");
+      return;
+    }
+    const url = req.url ?? "";
+    if (url === "/v1/status") {
+      res.end(JSON.stringify({
+        service: "muse4ai",
+        version: "4.0.0",
+        key: { scope: "staff" },
+        capabilities: { image_from_text: true, image_edit: true, video_from_text: true, video_from_image: true, chat: true },
+        accounts: {
+          items: accountIds.map((id) => ({
+            alias: aliasFor(id),
+            group: "ready",
+            quota: { weekly_used_percent: 10, stale: false, tier: "ok" },
+          })),
+        },
+      }));
+      return;
+    }
+    if (url === "/v1/accounts") {
+      res.end(JSON.stringify({
+        accounts: accountIds.map((id) => ({
+          id,
+          alias: aliasFor(id),
+          group: "ready",
+          media_rotation: true,
+          max_concurrent: 3,
+        })),
+      }));
+      return;
+    }
+    if (url === "/v1/jobs" && req.method === "POST") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const input = JSON.parse(Buffer.concat(chunks).toString()) as { kind: "image" | "video"; account: string };
+      nextJobSeq += 1;
+      const id = `m4a-job-${nextJobSeq}`;
+      const job: MockJob = {
+        id,
+        kind: input.kind,
+        account: input.account,
+        status: "running",
+        error: null,
+        outputs: [{
+          asset_id: `asset-${id}`,
+          available: true,
+          filename: input.kind === "image" ? `${id}.png` : `${id}.mp4`,
+          bytes: 4,
+          mime: input.kind === "image" ? "image/png" : "video/mp4",
+        }],
+      };
+      m4aJobs.set(id, job);
+      res.end(JSON.stringify({ jobs: [job] }));
+      return;
+    }
+    const jobMatch = /^\/v1\/jobs\/([^/]+)$/.exec(url);
+    if (jobMatch && req.method === "GET") {
+      const job = m4aJobs.get(decodeURIComponent(jobMatch[1]!));
+      if (!job) {
+        res.writeHead(404).end(JSON.stringify({ code: "not_found" }));
+        return;
+      }
+      res.end(JSON.stringify({ ...job, conversation_id: null, result: null, note: null }));
+      return;
+    }
+    const resubmitMatch = /^\/v1\/jobs\/([^/]+)\/resubmit$/.exec(url);
+    if (resubmitMatch && req.method === "POST") {
+      const id = decodeURIComponent(resubmitMatch[1]!);
+      m4aResubmitCalls.push(id);
+      if (forceResubmitStatus) {
+        res.writeHead(forceResubmitStatus).end(JSON.stringify({ code: "job_not_resubmittable" }));
+        return;
+      }
+      const job = m4aJobs.get(id);
+      if (!job || job.status !== "needs_review") {
+        res.writeHead(409).end(JSON.stringify({ code: "job_not_resubmittable" }));
+        return;
+      }
+      job.status = "queued";
+      job.error = null;
+      res.end(JSON.stringify({ ...job, conversation_id: null, result: null, note: null }));
+      return;
+    }
+    const cancelMatch = /^\/v1\/jobs\/([^/]+)\/cancel$/.exec(url);
+    if (cancelMatch && req.method === "POST") {
+      const id = decodeURIComponent(cancelMatch[1]!);
+      m4aCancelCalls.push(id);
+      if (forceCancelStatus) {
+        res.writeHead(forceCancelStatus).end(JSON.stringify({ code: "job_not_cancellable" }));
+        return;
+      }
+      const job = m4aJobs.get(id);
+      if (!job || job.status === "succeeded" || job.status === "failed" || job.status === "cancelled") {
+        res.writeHead(409).end(JSON.stringify({ code: "job_not_cancellable" }));
+        return;
+      }
+      job.status = "cancelled";
+      job.error = null;
+      res.end(JSON.stringify({ ...job, conversation_id: null, result: null, note: null }));
+      return;
+    }
+    if (/^\/v1\/assets\/[^/]+\/content$/.exec(url)) {
+      res.end("test");
+      return;
+    }
+    res.writeHead(404).end("{}");
+  });
+
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const upstreamAddress = upstream.address();
+  assert.ok(upstreamAddress && typeof upstreamAddress !== "string");
+
+  Object.assign(process.env, {
+    RELAY_DB_PATH: join(temp, "relay.db"),
+    RELAY_SIGNING_SECRET: "isolated-canvas-progress-secret",
+    RELAY_OWNER_ID: ownerId,
+    RELAY_ENABLE_LEGACY_HELPER: "false",
+    OWNER_EMAIL: "canvas-progress@example.test",
+    OWNER_PASSWORD: "test-password",
+    OWNER_PASSWORD_HASH: "",
+    MUSE4AI_API_KEY: upstreamKey,
+    MUSE4AI_BASE_URL: `http://127.0.0.1:${upstreamAddress.port}`,
+  });
+
+  const { db, closeDb } = await import("../src/db.js");
+  const { bootstrapOwnerUser, mountAuth } = await import("../src/auth.js");
+  const { mountMuse4aiSettings } = await import("../src/muse4ai/settings.js");
+  const { mountTools } = await import("../src/tools.js");
+
+  let appServer: ReturnType<express.Express["listen"]> | undefined;
+  try {
+    await bootstrapOwnerUser();
+    const now = new Date().toISOString();
+    const projectId = "33333333-3333-4333-8333-333333333333";
+    const otherProjectId = "44444444-4444-4444-8444-444444444444";
+    const initialState = {
+      scenes: [{
+        id: "scene-1",
+        plan: { id: "S01", title: "Scene 1", startPrompt: "p1", endPrompt: "p2", videoPrompt: "vp1" },
+        startFrame: { selected: null, candidates: [], isGenerating: false, error: null },
+        endFrame: { selected: null, candidates: [], isGenerating: false, error: null },
+        video: { file_path: null, candidates: [], isRendering: false, error: null },
+      }],
+    };
+    db.prepare(
+      `INSERT INTO relay_tool_projects (id, owner_id, tool_id, name, description, openai_agent_id, muse_recipients_json, m4a_account_ids_json, state_json, orchestrator, created_at, updated_at)
+       VALUES (?, ?, 'cinemaflow', 'Canvas Progress', '', '', '[]', ?, ?, 'desk', ?, ?)`,
+    ).run(projectId, ownerId, JSON.stringify(accountIds), JSON.stringify(initialState), now, now);
+    db.prepare(
+      `INSERT INTO relay_tool_projects (id, owner_id, tool_id, name, description, openai_agent_id, muse_recipients_json, m4a_account_ids_json, state_json, orchestrator, created_at, updated_at)
+       VALUES (?, ?, 'cinemaflow', 'Other Project', '', '', '[]', ?, ?, 'desk', ?, ?)`,
+    ).run(otherProjectId, otherOwnerId, JSON.stringify(accountIds), JSON.stringify(initialState), now, now);
+
+    const app = express();
+    app.use(express.json());
+    mountAuth(app);
+    mountMuse4aiSettings(app);
+    mountTools(app);
+    appServer = app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => appServer!.once("listening", resolve));
+    const appAddress = appServer.address();
+    assert.ok(appAddress && typeof appAddress !== "string");
+    const baseUrl = `http://127.0.0.1:${appAddress.port}`;
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "canvas-progress@example.test", password: "test-password" }),
+    });
+    assert.equal(loginRes.status, 200);
+    const { token: ownerToken } = await loginRes.json() as { token: string };
+
+    // 1) Start gen x3 image job (SSE stream)
+    const sseController = new AbortController();
+    const genRes = await fetch(`${baseUrl}/api/tools/projects/${projectId}/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        kind: "image",
+        prompt: "A warm lantern",
+        aspect_ratio: "9:16",
+        count: 3,
+        target: { scene_index: 0, node_type: "start" },
+        stream: true,
+      }),
+      signal: sseController.signal,
+    });
+    assert.equal(genRes.status, 200);
+
+    // Wait until all 3 M4A jobs are created
+    const waitFor = async (fn: () => boolean, label = "waitFor", timeoutMs = 6_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!fn()) {
+        if (Date.now() > deadline) throw new Error(`${label} timeout`);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    };
+
+    await waitFor(() => m4aJobs.size === 3);
+    await waitFor(() => {
+      const row = db.prepare("SELECT jobs_meta_json FROM relay_tool_generation_jobs WHERE project_id = ?").get(projectId) as { jobs_meta_json: string } | undefined;
+      if (!row) return false;
+      const metas = JSON.parse(row.jobs_meta_json) as Array<{ m4a_job_id?: string }>;
+      return metas.length === 3 && metas.every((m) => Boolean(m.m4a_job_id));
+    });
+    const jobsRes1 = await fetch(`${baseUrl}/api/tools/projects/${projectId}/jobs`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }).then((r) => r.json()) as { jobs: Array<{ id: string; status: string; jobs: Array<{ index: number; m4a_job_id?: string; status?: string; error?: { code: string; message: string } | null }> }> };
+    assert.equal(jobsRes1.jobs.length, 1);
+    const relayJobId = jobsRes1.jobs[0]!.id;
+    assert.equal(jobsRes1.jobs[0]!.jobs.length, 3);
+
+    // 2) Isolation check: other owner's project cannot be accessed, and invalid/missing slot returns 404
+    const crossProjRes = await fetch(`${baseUrl}/api/tools/projects/${otherProjectId}/jobs/${relayJobId}/slots/0/stop-tracking`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(crossProjRes.status, 404);
+    const crossResubmitRes = await fetch(`${baseUrl}/api/tools/projects/${otherProjectId}/jobs/${relayJobId}/slots/0/resubmit`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(crossResubmitRes.status, 404);
+
+    // 3) Local Cancel (stop-tracking) on slot 1 BEFORE needs_review -> must NOT cancel M4A!
+    const stopRes = await fetch(`${baseUrl}/api/tools/projects/${projectId}/jobs/${relayJobId}/slots/1/stop-tracking`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(stopRes.status, 200);
+    assert.equal(m4aCancelCalls.length, 0, "local stop-tracking must not call M4A cancel");
+
+    // Simulate M4A returning a late result for slot 1 -> Relay must ignore it
+    const slot1M4aId = jobsRes1.jobs[0]!.jobs.find((s) => s.index === 1)?.m4a_job_id!;
+    const slot0M4aId = jobsRes1.jobs[0]!.jobs.find((s) => s.index === 0)?.m4a_job_id!;
+    const slot2M4aId = jobsRes1.jobs[0]!.jobs.find((s) => s.index === 2)?.m4a_job_id!;
+    m4aJobs.get(slot1M4aId)!.status = "succeeded";
+
+    // 4) Put slot 0 into needs_review and complete slot 2
+    m4aJobs.get(slot0M4aId)!.status = "needs_review";
+    m4aJobs.get(slot0M4aId)!.error = { code: "HUMAN_REVIEW", message: "Verify lantern prompt" };
+    m4aJobs.get(slot2M4aId)!.status = "succeeded";
+
+    await waitFor(() => {
+      const row = db.prepare("SELECT jobs_meta_json, results_json FROM relay_tool_generation_jobs WHERE id = ?").get(relayJobId) as { jobs_meta_json: string; results_json: string } | undefined;
+      if (!row) return false;
+      const metas = JSON.parse(row.jobs_meta_json) as Array<{ index: number; status?: string }>;
+      const results = JSON.parse(row.results_json) as Array<{ index: number; file_paths: string[]; error?: string | null }>;
+      return metas.find((m) => m.index === 0)?.status === "needs_review" &&
+        results.some((r) => r.index === 2 && (r.file_paths.length > 0 || Boolean(r.error)));
+    }, "slot0_needs_review_and_slot2_result").catch((err) => {
+      const row = db.prepare("SELECT status, jobs_meta_json, results_json FROM relay_tool_generation_jobs WHERE id = ?").get(relayJobId);
+      throw new Error(`${(err as Error).message} row=${JSON.stringify(row)}`);
+    });
+
+    // Verify slot 0 exposes error & slot 1 late result was ignored
+    const jobsRes2 = await fetch(`${baseUrl}/api/tools/projects/${projectId}/jobs`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }).then((r) => r.json()) as { jobs: Array<{ status: string; jobs: Array<{ index: number; status?: string; error?: { code: string; message: string } | null }>; results: Array<{ index: number }> }> };
+    const slot0Meta = jobsRes2.jobs[0]!.jobs.find((s) => s.index === 0);
+    assert.equal(slot0Meta?.status, "needs_review");
+    assert.deepEqual(slot0Meta?.error, { code: "HUMAN_REVIEW", message: "Verify lantern prompt" });
+    assert.equal(jobsRes2.jobs[0]!.results.some((r) => r.index === 1), false, "late result from locally cancelled slot 1 must be ignored");
+
+    // 5) Resubmit failure (409) keeps needs_review so user can retry
+    forceResubmitStatus = 409;
+    const failedResubmit = await fetch(`${baseUrl}/api/tools/projects/${projectId}/jobs/${relayJobId}/slots/0/resubmit`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(failedResubmit.status, 409);
+    forceResubmitStatus = null;
+
+    // 6) Resubmit success on same M4A job ID -> transitions to queued and then succeeded
+    const okResubmit = await fetch(`${baseUrl}/api/tools/projects/${projectId}/jobs/${relayJobId}/slots/0/resubmit`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(okResubmit.status, 200);
+    assert.deepEqual(m4aResubmitCalls, [slot0M4aId, slot0M4aId]);
+
+    // Complete slot 0 on M4A
+    m4aJobs.get(slot0M4aId)!.status = "succeeded";
+
+    await waitFor(() => {
+      const row = db.prepare("SELECT status, results_json FROM relay_tool_generation_jobs WHERE id = ?").get(relayJobId) as { status: string; results_json: string } | undefined;
+      return row?.status === "done";
+    });
+
+    const finalJob = db.prepare("SELECT status, results_json FROM relay_tool_generation_jobs WHERE id = ?").get(relayJobId) as { status: string; results_json: string };
+    const finalResults = JSON.parse(finalJob.results_json) as Array<{ index: number; file_paths: string[] }>;
+    assert.equal(finalResults.find((r) => r.index === 0)?.file_paths.length, 1);
+    assert.equal(finalResults.find((r) => r.index === 1)?.file_paths.length ?? 0, 0);
+    assert.equal(finalResults.find((r) => r.index === 2)?.file_paths.length, 1);
+    assert.equal(m4aCancelCalls.length, 0);
+
+    // 7) Video job: needs_review -> remote Cancel calls POST /v1/jobs/{id}/cancel
+    const videoRes = await fetch(`${baseUrl}/api/tools/projects/${projectId}/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        kind: "video",
+        prompt: "Lantern swaying",
+        aspect_ratio: "9:16",
+        count: 1,
+        duration_seconds: 8,
+        target: { scene_index: 0, node_type: "video" },
+        stream: true,
+      }),
+    });
+    assert.equal(videoRes.status, 200);
+    await waitFor(() => m4aJobs.size === 4);
+    const vidM4aId = `m4a-job-4`;
+    m4aJobs.get(vidM4aId)!.status = "needs_review";
+    m4aJobs.get(vidM4aId)!.error = { code: "VIDEO_CHECK", message: "Review video" };
+
+    await waitFor(() => {
+      const jobs = db.prepare("SELECT id, jobs_meta_json FROM relay_tool_generation_jobs WHERE kind = 'video' AND status = 'running'").all() as Array<{ id: string; jobs_meta_json: string }>;
+      return jobs.some((j) => (JSON.parse(j.jobs_meta_json) as Array<{ status?: string }>)[0]?.status === "needs_review");
+    });
+    const vidJobRow = db.prepare("SELECT id FROM relay_tool_generation_jobs WHERE kind = 'video' AND status = 'running'").get() as { id: string };
+
+    // Cancel failure (409) keeps needs_review
+    forceCancelStatus = 409;
+    const failedCancel = await fetch(`${baseUrl}/api/tools/projects/${projectId}/jobs/${vidJobRow.id}/slots/0/cancel`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(failedCancel.status, 409);
+    forceCancelStatus = null;
+
+    // Cancel success calls M4A /cancel
+    const okCancel = await fetch(`${baseUrl}/api/tools/projects/${projectId}/jobs/${vidJobRow.id}/slots/0/cancel`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(okCancel.status, 200);
+    assert.deepEqual(m4aCancelCalls, [vidM4aId, vidM4aId]);
+
+    await waitFor(() => {
+      const row = db.prepare("SELECT status FROM relay_tool_generation_jobs WHERE id = ?").get(vidJobRow.id) as { status: string } | undefined;
+      return row?.status === "cancelled";
+    });
+    sseController.abort();
+    await genRes.body?.cancel().catch(() => {});
+    await videoRes.body?.cancel().catch(() => {});
+  } finally {
+    appServer?.closeAllConnections?.();
+    upstream.closeAllConnections?.();
+    await new Promise<void>((resolve) => (appServer ? appServer.close(() => resolve()) : resolve()));
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    closeDb();
+    rmSync(temp, { recursive: true, force: true });
+  }
+});

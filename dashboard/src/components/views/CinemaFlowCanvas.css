@@ -1338,6 +1338,111 @@
   font: 600 0.64rem var(--font-mono);
 }
 
+.cf-job-progress-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.35rem 0.4rem;
+  background: var(--color-surface-2, rgba(0, 0, 0, 0.16));
+  border-bottom: 1px solid var(--color-rule, rgba(255, 255, 255, 0.08));
+}
+
+.cf-job-progress-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.22rem 0.35rem;
+  border-radius: 5px;
+  border: 1px solid var(--color-rule, rgba(255, 255, 255, 0.08));
+  background: var(--color-surface-1, rgba(255, 255, 255, 0.03));
+  font: 500 0.66rem var(--font-mono);
+}
+
+.cf-job-progress-row.is-needs-review {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.cf-job-progress-main {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.cf-job-review-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex: none;
+}
+
+.cf-job-progress-index {
+  flex: none;
+  opacity: 0.78;
+}
+
+.cf-job-progress-status {
+  flex: none;
+  font-weight: 600;
+}
+
+.cf-job-progress-muse {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.72;
+}
+
+.cf-job-progress-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  margin-left: auto;
+  flex: none;
+}
+
+.cf-job-action-btn {
+  display: grid;
+  place-items: center;
+  width: 1.35rem;
+  height: 1.35rem;
+  border-radius: 4px;
+  border: 1px solid var(--color-rule-strong, rgba(255, 255, 255, 0.16));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.cf-job-action-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.cf-job-action-btn.resubmit:hover:not(:disabled) {
+  border-color: rgba(59, 130, 246, 0.6);
+  color: #60a5fa;
+}
+
+.cf-job-action-btn.cancel:hover:not(:disabled) {
+  border-color: rgba(239, 68, 68, 0.6);
+  color: #f87171;
+}
+
+.cf-job-action-btn:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+
+.cf-job-progress-error {
+  font-size: 0.62rem;
+  color: #fbbf24;
+  word-break: break-word;
+  line-height: 1.25;
+}
+
 .cf-cand-pagination {
   flex: none;
   margin-left: auto;
