@@ -292,7 +292,9 @@ function sanitizeEdges(
   const adj = new Map<string, string[]>();
   const out: CinemaFlowEdge[] = [];
   const inBounds = (key: string): boolean => {
-    if (isReleaseNodeKey(key) || isTimelineNodeKey(key)) return true;
+    if (key === "root" || isReleaseNodeKey(key) || isTimelineNodeKey(key)) return true;
+    const b = parseBranchNodeKey(key);
+    if (b) return b.index >= 0 && b.index < numScenes;
     const a = parseAssetNodeKey(key);
     if (a) return a.index >= 0 && a.index < numAssets;
     const f = parseFrameNodeKey(key);
@@ -695,7 +697,9 @@ function hydrateState(
   }));
 
   const isToFrameKey = (key: string): boolean =>
-    isIngredients ? parseFrameNodeKey(key)?.type === "start" : isFrameNodeKey(key);
+    key === "root" ||
+    isBranchNodeKey(key) ||
+    (isIngredients ? parseFrameNodeKey(key)?.type === "start" : isFrameNodeKey(key));
   const isFromKey = (key: string): boolean =>
     isAssetNodeKey(key) || isToFrameKey(key);
 
