@@ -3977,46 +3977,57 @@ export async function cancelToolProjectJob(
   return { ok: payload?.ok !== false, error: null };
 }
 
+export interface ToolJobSlotActionResult {
+  ok: boolean;
+  job: ToolGenerationJob | null;
+  error: string | null;
+  code: string | null;
+}
+
+function parseToolJobSlotActionResponse(
+  payload: Record<string, unknown> | null,
+  error: string | null,
+): ToolJobSlotActionResult {
+  const job = payload?.job ? parseToolGenerationJob(payload.job) : null;
+  const code = typeof payload?.error === "string" && payload.error.trim() ? payload.error.trim() : null;
+  if (error) return { ok: false, job, error, code };
+  return { ok: payload?.ok !== false, job, error: null, code };
+}
+
 export async function stopTrackingToolProjectJobSlot(
   projectId: string,
   jobId: string,
   index: number,
-): Promise<{ ok: boolean; job: ToolGenerationJob | null; error: string | null }> {
+): Promise<ToolJobSlotActionResult> {
   const { payload, error } = await gatewayRequest(
     `/api/tools/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/slots/${index}/stop-tracking`,
     { method: "POST" },
   );
-  if (error) return { ok: false, job: null, error };
-  const job = payload?.job ? parseToolGenerationJob(payload.job) : null;
-  return { ok: payload?.ok !== false, job, error: null };
+  return parseToolJobSlotActionResponse(payload, error);
 }
 
 export async function resubmitToolProjectJobSlot(
   projectId: string,
   jobId: string,
   index: number,
-): Promise<{ ok: boolean; job: ToolGenerationJob | null; error: string | null }> {
+): Promise<ToolJobSlotActionResult> {
   const { payload, error } = await gatewayRequest(
     `/api/tools/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/slots/${index}/resubmit`,
     { method: "POST" },
   );
-  if (error) return { ok: false, job: null, error };
-  const job = payload?.job ? parseToolGenerationJob(payload.job) : null;
-  return { ok: payload?.ok !== false, job, error: null };
+  return parseToolJobSlotActionResponse(payload, error);
 }
 
 export async function cancelToolProjectJobSlot(
   projectId: string,
   jobId: string,
   index: number,
-): Promise<{ ok: boolean; job: ToolGenerationJob | null; error: string | null }> {
+): Promise<ToolJobSlotActionResult> {
   const { payload, error } = await gatewayRequest(
     `/api/tools/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/slots/${index}/cancel`,
     { method: "POST" },
   );
-  if (error) return { ok: false, job: null, error };
-  const job = payload?.job ? parseToolGenerationJob(payload.job) : null;
-  return { ok: payload?.ok !== false, job, error: null };
+  return parseToolJobSlotActionResponse(payload, error);
 }
 
 export async function cancelAllToolProjectJobs(

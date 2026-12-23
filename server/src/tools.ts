@@ -3325,7 +3325,7 @@ function resolveNeedsReviewM4aConnection(
   res: Response,
 ): Muse4aiConnection | null {
   if (ctx.slot.status !== "needs_review") {
-    res.status(409).json({ error: "slot_not_needs_review" });
+    res.status(409).json({ error: "slot_not_needs_review", job: rowToGenerationJob(ctx.jobRow) });
     return null;
   }
   if (!ctx.slot.m4a_job_id) {
@@ -3362,7 +3362,7 @@ function handleStopTrackingProjectJobSlot(req: Request, res: Response): void {
   if (!ctx) return;
 
   if (ctx.slot.status === "needs_review") {
-    res.status(409).json({ error: "slot_needs_review" });
+    res.status(409).json({ error: "slot_needs_review", job: rowToGenerationJob(ctx.jobRow) });
     return;
   }
   if (ctx.slot.local_cancelled || ctx.slot.status === "cancelled") {
@@ -3396,7 +3396,7 @@ async function handleResubmitProjectJobSlot(req: Request, res: Response): Promis
     await resubmitMuse4aiJob(ctx.slot.m4a_job_id, connection);
   } catch (error) {
     if (error instanceof Muse4aiApiError) {
-      res.status(error.status).json({ error: error.code, message: error.message });
+      res.status(error.status).json({ error: error.code, message: error.message, job: rowToGenerationJob(ctx.jobRow) });
       return;
     }
     throw error;
@@ -3427,7 +3427,7 @@ async function handleCancelProjectJobSlot(req: Request, res: Response): Promise<
     await cancelMuse4aiJob(ctx.slot.m4a_job_id, connection);
   } catch (error) {
     if (error instanceof Muse4aiApiError) {
-      res.status(error.status).json({ error: error.code, message: error.message });
+      res.status(error.status).json({ error: error.code, message: error.message, job: rowToGenerationJob(ctx.jobRow) });
       return;
     }
     throw error;

@@ -101,10 +101,12 @@ import {
   updateToolProject,
   uploadGatewayFile,
 } from "../../lib/api";
-import { CanvasJobProgressList } from "../studio/CanvasJobProgressList";
+import { CanvasJobPlaceholderCard } from "../studio/CanvasJobProgressList";
 import {
+  applySlotResultToRows,
   applySlotStatusToRows,
   bindStartedJobToRows,
+  buildNodeGridItems,
   createPendingSlotRows,
   pendingSlotIdentityKey,
   reconcileToolJobsIntoSlotRows,
@@ -3235,8 +3237,7 @@ export function CinemaFlowCanvas(props: {
     [syncTrackedJobs],
   );
 
-  const clearNodeBusyStateIfEmpty = useCallback((nodeKey: string, remainingRows: CanvasJobSlotRow[]) => {
-    if (remainingRows.some((r) => r.nodeKey === nodeKey)) return;
+  const setNodeBusyState = useCallback((nodeKey: string, busy: boolean) => {
     const match = /^(start|end|video)_(\d+)$/.exec(nodeKey);
     if (!match) return;
     const kind = match[1]!;
@@ -3245,42 +3246,90 @@ export function CinemaFlowCanvas(props: {
       prev.map((s, idx) => {
         if (idx !== sceneIdx) return s;
         if (kind === "video") {
-          return s.video.isRendering ? { ...s, video: { ...s.video, isRendering: false } } : s;
+          return s.video.isRendering !== busy ? { ...s, video: { ...s.video, isRendering: busy } } : s;
         }
         if (kind === "start") {
-          return s.startFrame.isGenerating
-            ? { ...s, startFrame: { ...s.startFrame, isGenerating: false } }
+          return s.startFrame.isGenerating !== busy
+            ? { ...s, startFrame: { ...s.startFrame, isGenerating: busy } }
             : s;
         }
-        return s.endFrame.isGenerating
-          ? { ...s, endFrame: { ...s.endFrame, isGenerating: false } }
+        return s.endFrame.isGenerating !== busy
+          ? { ...s, endFrame: { ...s.endFrame, isGenerating: busy } }
           : s;
       }),
     );
   }, []);
 
+  const clearNodeBusyStateIfEmpty = useCallback((nodeKey: string, remainingRows: CanvasJobSlotRow[]) => {
+    if (remainingRows.some((r) => r.nodeKey === nodeKey)) return;
+    setNodeBusyState(nodeKey, false);
+  }, [setNodeBusyState]);
+
+  const stopTrackingAndSyncRace = useCallback(
+    async (
+      targetProjectId: string,
+      jobId: string,
+      index: number,
+      nodeKey: string,
+      pendingKeyToClear?: string,
+    ) => {
+      const res = await stopTrackingToolProjectJobSlot(targetProjectId, jobId, index);
+      if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+      if (res.ok) return;
+
+      const idKey = slotIdentityKey(jobId, index);
+      if (res.code === "slot_needs_review") {
+        locallyCancelledSlotKeysRef.current.delete(idKey);
+        if (pendingKeyToClear) locallyCancelledSlotKeysRef.current.delete(pendingKeyToClear);
+        const syncedJob = res.job ?? (await fetchToolProjectJobs(targetProjectId, [jobId])).jobs[0] ?? null;
+        if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
+        if (syncedJob) {
+          setSlotRows((prev) =>
+            reconcileToolJobsIntoSlotRows(prev, [syncedJob], locallyCancelledSlotKeysRef.current),
+          );
+          if (!sseOwnedJobIdsRef.current.has(jobId) && !trackedJobIdsRef.current.has(jobId)) {
+            trackedJobIdsRef.current.add(jobId);
+            syncTrackedJobs();
+          }
+          setNodeBusyState(nodeKey, true);
+        }
+        toast(res.error || tNow("cf.jobStatusNeedsReview"));
+        return;
+      }
+
+      if (res.job) {
+        setSlotRows((prev) =>
+          reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current),
+        );
+      }
+      if (res.error) toast(res.error);
+    },
+    [setNodeBusyState, syncTrackedJobs, toast],
+  );
+
   const handleStopTrackingSlot = useCallback(
     (row: CanvasJobSlotRow) => {
+      const pendingKey = pendingSlotIdentityKey(row.nodeKey, row.runToken, row.index);
       if (row.jobId) {
         locallyCancelledSlotKeysRef.current.add(slotIdentityKey(row.jobId, row.index));
       } else {
-        locallyCancelledSlotKeysRef.current.add(
-          pendingSlotIdentityKey(row.nodeKey, row.runToken, row.index),
-        );
+        locallyCancelledSlotKeysRef.current.add(pendingKey);
       }
       const nextRows = slotRowsRef.current.filter((r) => r.key !== row.key);
       slotRowsRef.current = nextRows;
       setSlotRows(nextRows);
       clearNodeBusyStateIfEmpty(row.nodeKey, nextRows);
       if (row.jobId) {
-        void stopTrackingToolProjectJobSlot(
+        void stopTrackingAndSyncRace(
           activeProjectIdRef.current,
           row.jobId,
           row.index,
+          row.nodeKey,
+          pendingKey,
         );
       }
     },
-    [clearNodeBusyStateIfEmpty],
+    [clearNodeBusyStateIfEmpty, stopTrackingAndSyncRace],
   );
 
   const handleResubmitSlot = useCallback(
@@ -3293,9 +3342,17 @@ export function CinemaFlowCanvas(props: {
       const res = await resubmitToolProjectJobSlot(targetProjectId, row.jobId, row.index);
       if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
       if (!res.ok || res.error) {
-        setSlotRows((prev) =>
-          prev.map((r) => (r.key === row.key ? { ...r, pendingAction: null } : r)),
-        );
+        if (res.job) {
+          setSlotRows((prev) =>
+            reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current).map((r) =>
+              r.key === row.key ? { ...r, pendingAction: null } : r,
+            ),
+          );
+        } else {
+          setSlotRows((prev) =>
+            prev.map((r) => (r.key === row.key ? { ...r, pendingAction: null } : r)),
+          );
+        }
         toast(res.error || tNow("api.failed"));
         return;
       }
@@ -3324,9 +3381,17 @@ export function CinemaFlowCanvas(props: {
       const res = await cancelToolProjectJobSlot(targetProjectId, row.jobId, row.index);
       if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
       if (!res.ok || res.error) {
-        setSlotRows((prev) =>
-          prev.map((r) => (r.key === row.key ? { ...r, pendingAction: null } : r)),
-        );
+        if (res.job) {
+          setSlotRows((prev) =>
+            reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current).map((r) =>
+              r.key === row.key ? { ...r, pendingAction: null } : r,
+            ),
+          );
+        } else {
+          setSlotRows((prev) =>
+            prev.map((r) => (r.key === row.key ? { ...r, pendingAction: null } : r)),
+          );
+        }
         toast(res.error || tNow("api.failed"));
         return;
       }
@@ -4285,7 +4350,13 @@ export function CinemaFlowCanvas(props: {
                 );
                 for (const idx of bound.cancelledIndicesToNotify) {
                   locallyCancelledSlotKeysRef.current.add(slotIdentityKey(jobId, idx));
-                  void stopTrackingToolProjectJobSlot(targetProjectId, jobId, idx);
+                  void stopTrackingAndSyncRace(
+                    targetProjectId,
+                    jobId,
+                    idx,
+                    nodeKey,
+                    pendingSlotIdentityKey(nodeKey, runToken, idx),
+                  );
                 }
                 return bound.rows;
               });
@@ -4333,15 +4404,9 @@ export function CinemaFlowCanvas(props: {
             ) {
               return;
             }
-            if (startedJobId) {
-              const doneKey = slotIdentityKey(startedJobId, item.index);
-              setSlotRows((prev) => prev.filter((r) => r.key !== doneKey));
-            }
             syncProjectCursor(item.updated_at, item.state_revision);
             completedAgents += 1;
             setFrameCompletedMap((prev) => ({ ...prev, [nodeKey]: completedAgents }));
-            if (item.file_paths.length === 0) return;
-
             const nowIso = new Date().toISOString();
             const newlyArrived: CinemaFlowMediaRef[] = [];
             for (const p of item.file_paths) {
@@ -4357,6 +4422,17 @@ export function CinemaFlowCanvas(props: {
               };
               streamedRefs.push(ref);
               newlyArrived.push(ref);
+            }
+            if (startedJobId) {
+              setSlotRows((prev) =>
+                applySlotResultToRows(
+                  prev,
+                  startedJobId!,
+                  item.index,
+                  newlyArrived[0] ?? null,
+                  locallyCancelledSlotKeysRef.current,
+                ),
+              );
             }
             if (newlyArrived.length === 0) return;
 
@@ -5542,7 +5618,13 @@ export function CinemaFlowCanvas(props: {
                   );
                   for (const idx of bound.cancelledIndicesToNotify) {
                     locallyCancelledSlotKeysRef.current.add(slotIdentityKey(jobId, idx));
-                    void stopTrackingToolProjectJobSlot(targetProjectId, jobId, idx);
+                    void stopTrackingAndSyncRace(
+                      targetProjectId,
+                      jobId,
+                      idx,
+                      vidKey,
+                      pendingSlotIdentityKey(vidKey, runToken, idx),
+                    );
                   }
                   return bound.rows;
                 });
@@ -5590,17 +5672,11 @@ export function CinemaFlowCanvas(props: {
               ) {
                 return;
               }
-              if (startedJobId) {
-                const doneKey = slotIdentityKey(startedJobId, item.index);
-                setSlotRows((prev) => prev.filter((r) => r.key !== doneKey));
-              }
               syncProjectCursor(item.updated_at, item.state_revision);
               setVideoCompletedMap((prev) => ({
                 ...prev,
                 [vidKey]: (prev[vidKey] ?? 0) + 1,
               }));
-              if (item.file_paths.length === 0) return;
-
               const nowIso = new Date().toISOString();
               const newlyArrived: CinemaFlowMediaRef[] = [];
               for (const p of item.file_paths) {
@@ -5616,6 +5692,17 @@ export function CinemaFlowCanvas(props: {
                 };
                 streamedRefs.push(ref);
                 newlyArrived.push(ref);
+              }
+              if (startedJobId) {
+                setSlotRows((prev) =>
+                  applySlotResultToRows(
+                    prev,
+                    startedJobId!,
+                    item.index,
+                    newlyArrived[0] ?? null,
+                    locallyCancelledSlotKeysRef.current,
+                  ),
+                );
               }
               if (newlyArrived.length === 0) return;
 
@@ -8214,6 +8301,10 @@ export function CinemaFlowCanvas(props: {
                 completedCount: frameCompletedMap[nodeKey],
               });
               const totalExpected = frameProgress.total;
+              const frameGridItems = buildNodeGridItems(
+                slotRowsByNodeKey[nodeKey] ?? [],
+                frame.candidates,
+              );
               return (
                 <div
                   className={`cf-node cf-node-frame frame-${frameType}`}
@@ -8322,16 +8413,10 @@ export function CinemaFlowCanvas(props: {
                     })()}
 
                     <div className="cf-frame-stage">
-                      <CanvasJobProgressList
-                        rows={slotRowsByNodeKey[nodeKey] ?? []}
-                        onStopTracking={handleStopTrackingSlot}
-                        onResubmit={handleResubmitSlot}
-                        onCancelRemote={handleCancelRemoteSlot}
-                      />
                       {isIngNode ? (
-                        ingredientCount > 0 || frame.candidates.length > 0 ? (
+                        ingredientCount > 0 || frameGridItems.length > 0 ? (
                           <IngredientsMediaGallery
-                            key={frame.candidates.length > 0 ? "review" : "approved"}
+                            key={frameGridItems.length > 0 ? "review" : "approved"}
                             approved={ingredientCount > 0 && (
                               <div
                                 className={`cf-ingredients-grid count-${Math.min(3, ingredientCount)}`}
@@ -8410,10 +8495,23 @@ export function CinemaFlowCanvas(props: {
                                 ))}
                               </div>
                             )}
-                            candidates={frame.candidates.length > 0 && (
+                            candidates={frameGridItems.length > 0 && (
                               <CanvasCandidateGrid
-                                items={frame.candidates}
-                                renderItem={(cand, cIdx) => {
+                                items={frameGridItems}
+                                renderItem={(item, gridIdx) => {
+                                  if (item.kind === "placeholder") {
+                                    return (
+                                      <CanvasJobPlaceholderCard
+                                        key={item.key}
+                                        row={item.slotRow}
+                                        onStopTracking={handleStopTrackingSlot}
+                                        onResubmit={handleResubmitSlot}
+                                        onCancelRemote={handleCancelRemoteSlot}
+                                      />
+                                    );
+                                  }
+                                  const cand = item.candidate;
+                                  const cIdx = item.candidateIndex >= 0 ? item.candidateIndex : gridIdx;
                                   const openCand = () =>
                                     setCandidateModal({
                                       kind: "frame",
@@ -8445,7 +8543,7 @@ export function CinemaFlowCanvas(props: {
                                         <span className="cf-muse-pill sm">{cand.muse_name}</span>
                                       )}
                                       <span className="cf-cand-idx">#{cIdx + 1}</span>
-                                      {!managerRunning && (
+                                      {!managerRunning && item.candidateIndex >= 0 && (
                                         <button
                                           type="button"
                                           className="cf-cand-del"
@@ -8553,10 +8651,23 @@ export function CinemaFlowCanvas(props: {
                             </button>
                           </div>
                         </div>
-                      ) : frame.candidates.length > 0 ? (
+                      ) : frameGridItems.length > 0 ? (
                         <CanvasCandidateGrid
-                          items={frame.candidates}
-                          renderItem={(cand, cIdx) => {
+                          items={frameGridItems}
+                          renderItem={(item, gridIdx) => {
+                            if (item.kind === "placeholder") {
+                              return (
+                                <CanvasJobPlaceholderCard
+                                  key={item.key}
+                                  row={item.slotRow}
+                                  onStopTracking={handleStopTrackingSlot}
+                                  onResubmit={handleResubmitSlot}
+                                  onCancelRemote={handleCancelRemoteSlot}
+                                />
+                              );
+                            }
+                            const cand = item.candidate;
+                            const cIdx = item.candidateIndex >= 0 ? item.candidateIndex : gridIdx;
                             const openCand = () =>
                               setCandidateModal({
                                 kind: "frame",
@@ -8588,7 +8699,7 @@ export function CinemaFlowCanvas(props: {
                                   <span className="cf-muse-pill sm">{cand.muse_name}</span>
                                 )}
                                 <span className="cf-cand-idx">#{cIdx + 1}</span>
-                                {!managerRunning && (
+                                {!managerRunning && item.candidateIndex >= 0 && (
                                   <button
                                     type="button"
                                     className="cf-cand-del"
@@ -8813,6 +8924,10 @@ export function CinemaFlowCanvas(props: {
                     completedCount: videoCompletedMap[`video_${idx}`],
                   });
                   const vidTotalExpected = vidProgress.total;
+                  const vidGridItems = buildNodeGridItems(
+                    slotRowsByNodeKey[`video_${idx}`] ?? [],
+                    vidCandidates,
+                  );
                   return (
                     <div
                       className={`cf-node cf-node-video${vidStatus.canRender ? " ready" : ""}`}
@@ -8877,12 +8992,6 @@ export function CinemaFlowCanvas(props: {
                         )}
 
                         <div className="cf-video-stage">
-                          <CanvasJobProgressList
-                            rows={slotRowsByNodeKey[`video_${idx}`] ?? []}
-                            onStopTracking={handleStopTrackingSlot}
-                            onResubmit={handleResubmitSlot}
-                            onCancelRemote={handleCancelRemoteSlot}
-                          />
                           {scene.video.file_path ? (
                             <div className="cf-selected-media">
                               <ResourceVideoPlayer path={scene.video.file_path} />
@@ -8927,10 +9036,23 @@ export function CinemaFlowCanvas(props: {
                                 </button>
                               </div>
                             </div>
-                          ) : vidCandidates.length > 0 ? (
+                          ) : vidGridItems.length > 0 ? (
                             <CanvasCandidateGrid
-                              items={vidCandidates}
-                              renderItem={(cand, cIdx) => {
+                              items={vidGridItems}
+                              renderItem={(item, gridIdx) => {
+                                if (item.kind === "placeholder") {
+                                  return (
+                                    <CanvasJobPlaceholderCard
+                                      key={item.key}
+                                      row={item.slotRow}
+                                      onStopTracking={handleStopTrackingSlot}
+                                      onResubmit={handleResubmitSlot}
+                                      onCancelRemote={handleCancelRemoteSlot}
+                                    />
+                                  );
+                                }
+                                const cand = item.candidate;
+                                const cIdx = item.candidateIndex >= 0 ? item.candidateIndex : gridIdx;
                                 const openVid = () =>
                                   setCandidateModal({
                                     kind: "video",
@@ -8958,7 +9080,7 @@ export function CinemaFlowCanvas(props: {
                                       <span className="cf-muse-pill sm">{cand.muse_name}</span>
                                     )}
                                     <span className="cf-cand-idx">#{cIdx + 1}</span>
-                                    {!manager?.enabled && (
+                                    {!manager?.enabled && item.candidateIndex >= 0 && (
                                       <button
                                         type="button"
                                         className="cf-cand-del"

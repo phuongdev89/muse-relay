@@ -7,8 +7,10 @@ import test from "node:test";
 import express from "express";
 
 import {
+  applySlotResultToRows,
   applySlotStatusToRows,
   bindStartedJobToRows,
+  buildNodeGridItems,
   createPendingSlotRows,
   formatSlotErrorReason,
   pendingSlotIdentityKey,
@@ -68,7 +70,47 @@ test("canvasJobProgress pure helpers: gen x3 immediate rows, pre-ID cancel, need
     { m4aJobId: "m4a-0", status: "succeeded", error: null },
     new Set(),
   );
-  assert.deepEqual(afterSuccess.map((r) => r.index), [2]);
+  assert.deepEqual(afterSuccess.map((r) => r.index), [0, 2]);
+
+  // Out-of-order result replacement (3 -> 1 -> 2): slot 2 replaced in-place, new batch sits above old candidates
+  const batch3 = createPendingSlotRows("start_0", 9, 3);
+  const bound3 = bindStartedJobToRows(
+    batch3,
+    "start_0",
+    9,
+    "job-3",
+    [
+      { index: 0, recipient: "a", muse_name: "A" },
+      { index: 1, recipient: "b", muse_name: "B" },
+      { index: 2, recipient: "c", muse_name: "C" },
+    ],
+    new Set(),
+  ).rows;
+  const after3 = applySlotResultToRows(
+    bound3,
+    "job-3",
+    2,
+    { id: "r2", file_path: "gw://x/2.png", created_at: "" },
+    new Set(),
+  );
+  const oldCand = { id: "old-0", file_path: "gw://x/old.png", created_at: "" };
+  const gridAfter3 = buildNodeGridItems(after3, [oldCand]);
+  assert.deepEqual(
+    gridAfter3.map((g) => (g.kind === "placeholder" ? `ph:${g.slotRow.index}` : `cand:${g.candidate.file_path}`)),
+    ["ph:0", "ph:1", "cand:gw://x/2.png", "cand:gw://x/old.png"],
+  );
+  const after1 = applySlotResultToRows(
+    after3,
+    "job-3",
+    0,
+    { id: "r0", file_path: "gw://x/0.png", created_at: "" },
+    new Set(),
+  );
+  const gridAfter1 = buildNodeGridItems(after1, [oldCand]);
+  assert.deepEqual(
+    gridAfter1.map((g) => (g.kind === "placeholder" ? `ph:${g.slotRow.index}` : `cand:${g.candidate.file_path}`)),
+    ["cand:gw://x/0.png", "ph:1", "cand:gw://x/2.png", "cand:gw://x/old.png"],
+  );
 
   const reconciled = reconcileToolJobsIntoSlotRows(
     [],
@@ -94,9 +136,11 @@ test("canvasJobProgress pure helpers: gen x3 immediate rows, pre-ID cancel, need
     ],
     new Set([slotIdentityKey("job-1", 1)]),
   );
-  assert.equal(reconciled.length, 1);
-  assert.equal(reconciled[0]?.index, 2);
-  assert.equal(reconciled[0]?.status, "needs_review");
+  assert.equal(reconciled.length, 2);
+  assert.equal(reconciled[0]?.index, 0);
+  assert.equal(reconciled[0]?.resultRef?.file_path, "gw://1/v.mp4");
+  assert.equal(reconciled[1]?.index, 2);
+  assert.equal(reconciled[1]?.status, "needs_review");
 });
 
 test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs_review resubmit/cancel, 409 error, and isolation", async () => {
@@ -390,7 +434,17 @@ test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs
     assert.deepEqual(slot0Meta?.error, { code: "HUMAN_REVIEW", message: "Verify lantern prompt" });
     assert.equal(jobsRes2.jobs[0]!.results.some((r) => r.index === 1), false, "late result from locally cancelled slot 1 must be ignored");
 
-    // 5) Resubmit failure (409) keeps needs_review so user can retry
+    // 5) Race: stop-tracking on slot 0 while already in needs_review returns 409 + fresh job to restore UI card
+    const raceStopRes = await fetch(`${baseUrl}/api/tools/projects/${projectId}/jobs/${relayJobId}/slots/0/stop-tracking`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(raceStopRes.status, 409);
+    const raceStopBody = await raceStopRes.json() as { error: string; job?: { jobs: Array<{ index: number; status?: string }> } };
+    assert.equal(raceStopBody.error, "slot_needs_review");
+    assert.equal(raceStopBody.job?.jobs.find((s) => s.index === 0)?.status, "needs_review");
+
+    // Resubmit failure (409) keeps needs_review so user can retry
     forceResubmitStatus = 409;
     const failedResubmit = await fetch(`${baseUrl}/api/tools/projects/${projectId}/jobs/${relayJobId}/slots/0/resubmit`, {
       method: "POST",
