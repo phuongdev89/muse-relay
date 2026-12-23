@@ -695,13 +695,15 @@ export interface ResourcePreviewBodyProps {
   pdfActionsRef: MutableRefObject<PdfActions | null>;
   /** Known file size from the temp-link response, for the 5 MB text guard. */
   sizeHint?: number | null;
+  /** Optional MIME type from temp-link metadata for extensionless files. */
+  mimeType?: string | null;
   /** Fires once the body's content is actually displayed (or terminally failed). */
   onReady?: () => void;
 }
 
 export function ResourcePreviewBody(p: ResourcePreviewBodyProps) {
   const { t } = useLang();
-  const kind = previewKindOf(p.path);
+  const kind = previewKindOf(p.path, p.mimeType);
   const onReadyRef = useRef(p.onReady);
   useEffect(() => {
     onReadyRef.current = p.onReady;
@@ -718,7 +720,7 @@ export function ResourcePreviewBody(p: ResourcePreviewBodyProps) {
     return (
       <div className="res-state">
         <span className="res-state-icon" aria-hidden="true">
-          <ResourceKindIcon path={p.path} size={26} />
+          <ResourceKindIcon path={p.path} mimeType={p.mimeType} size={26} />
         </span>
         <span className="res-state-text">{t("res.notConfiguredHint")}</span>
       </div>

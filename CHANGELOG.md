@@ -6,6 +6,12 @@
 - Thêm CRUD `GET/POST /api/desk/v1/projects/:id/asset-nodes` và `PATCH/DELETE /api/desk/v1/projects/:id/asset-nodes/:nodeId` (`server/src/deskStudio.ts`, `server/src/tools.ts`): hỗ trợ tạo node từ `asset_id` hoặc `prompt`, gắn vào `scene_ids` (đồng bộ `referenceAssetIds` và `imageEdges`, kiểm tra `max_reference_assets`, `scene_not_found`, `asset_not_found`), idempotency khi retry, đổi ảnh, xóa node kèm re-index, và trả về cùng snapshot `asset_nodes`, `scene_references`, `state_revision`.
 - Bổ sung kiểm thử `server/tests/desk-asset-nodes.test.mts`.
 
+## [Unreleased] - Sửa đuôi tệp đầu ra Muse4AI và preview đính kèm không đuôi trong chat
+
+- Thêm helper `ensureFilenameExtension` trong `server/src/muse4ai/client.ts`: tự động gắn đuôi tệp từ MIME (`image/webp`, `video/mp4`, v.v.) khi lưu đầu ra Muse4AI thiếu `output.filename` (như `saveDeskM4aOutputs`, `server/src/tools.ts`, `privateChat.ts`, `rooms.ts`) và khi tải tệp tham chiếu lên `POST /v1/references` trong `server/src/muse4ai/production.ts`.
+- Trả thêm `mime_type` trong `POST /api/resources/temp-link` (`server/src/resources.ts`, `dashboard/src/lib/api.ts`) và dùng `mimeType` làm fallback phân loại trong `resourceKind`, `resourceLabel`, `previewKindOf`, `ResourceKindIcon`, `ResourceCard`, `MediaLightbox`, `ResourcePreviewBody` để các tệp `gw://` cũ không có đuôi tệp (như project `155821ba` node S05) vẫn hiển thị đúng định dạng và mở được xem trước trong khung chat.
+- Bổ sung kiểm thử `server/tests/m4a-extensionless-ref-preview.test.mts`.
+
 ## [Unreleased] - Studio: gen tất cả mục tiêu, đồng bộ SHA-1 prompt, WebP & badge mention
 
 - Thêm nút “Gen tất cả mục tiêu” trong nhóm thao tác node gia phả (`dashboard/src/components/views/CinemaFlowCanvas.tsx` + `collectEligibleObjectiveTargets` trong `canvasAssets.ts`) để tạo mục tiêu cho toàn bộ node ảnh/video đủ điều kiện có prompt, chặn phát trùng và giữ giới hạn production.

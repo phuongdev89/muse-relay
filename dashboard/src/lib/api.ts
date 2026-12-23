@@ -507,6 +507,7 @@ export interface ResourceTempLinkResult {
   link: string | null;
   name?: string;
   size?: number | null;
+  mime_type?: string;
   path?: string;
   notConfigured?: boolean;
   error?: string;
@@ -643,6 +644,7 @@ export function getResourceTempLink(path: string): Promise<ResourceTempLinkResul
         link: proxied ?? payload.link,
         name: typeof payload.name === "string" ? payload.name : undefined,
         size: typeof payload.size === "number" ? payload.size : null,
+        mime_type: typeof payload.mime_type === "string" ? payload.mime_type : undefined,
         path: typeof payload.path === "string" ? payload.path : key,
       };
       tempLinkCache.set(key, { res, expiresAt: Date.now() + TEMP_LINK_TTL_MS });
