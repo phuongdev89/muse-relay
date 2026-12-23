@@ -3,6 +3,7 @@ import type {
   CinemaFlowAssetState,
   CinemaFlowCharacterState,
   CinemaFlowEdge,
+  CinemaFlowFrameState,
   CinemaFlowMediaRef,
   CinemaFlowNodePosition,
   CinemaFlowProjectState,
@@ -436,6 +437,60 @@ export function buildNodeDependencyBadges(opts: {
     push("asset", asset.nameVi);
   }
   return badges;
+}
+
+export function removeImageFromAsset(
+  asset: CinemaFlowAssetState,
+  targetPath: string,
+): { nextAsset: CinemaFlowAssetState; removedIds: string[] } {
+  const cleanPath = targetPath.trim();
+  const removedIds: string[] = [];
+  if (asset.selected?.file_path?.trim() === cleanPath) {
+    removedIds.push(asset.selected.id);
+  }
+  const nextCandidates = asset.candidates.filter((c) => {
+    if (c.file_path?.trim() === cleanPath) {
+      removedIds.push(c.id);
+      return false;
+    }
+    return true;
+  });
+  return {
+    nextAsset: {
+      ...asset,
+      selected: asset.selected?.file_path?.trim() === cleanPath ? null : asset.selected,
+      candidates: nextCandidates,
+    },
+    removedIds,
+  };
+}
+
+export function removeImageFromFrame(
+  frame: CinemaFlowFrameState,
+  targetPath: string,
+): { nextFrame: CinemaFlowFrameState; removedIds: string[] } {
+  const cleanPath = targetPath.trim();
+  const removedIds: string[] = [];
+  const selectedMatches = frame.selected?.file_path?.trim() === cleanPath;
+  if (selectedMatches && frame.selected) {
+    removedIds.push(frame.selected.id);
+  }
+  const nextCandidates = frame.candidates.filter((c) => {
+    if (c.file_path?.trim() === cleanPath) {
+      removedIds.push(c.id);
+      return false;
+    }
+    return true;
+  });
+  return {
+    nextFrame: {
+      ...frame,
+      selected: selectedMatches ? null : frame.selected,
+      candidates: nextCandidates,
+      ...(selectedMatches ? { isExactVisualReuse: false } : {}),
+    },
+    removedIds,
+  };
 }
 
 export interface CanvasExtraProjectSettings {

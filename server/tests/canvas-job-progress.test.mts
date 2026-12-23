@@ -8,6 +8,8 @@ import express from "express";
 
 import {
   buildNodeDependencyBadges,
+  removeImageFromAsset,
+  removeImageFromFrame,
   resolveScopedAssetsForTarget,
 } from "../../dashboard/src/components/studio/canvasAssets.ts";
 import {
@@ -223,6 +225,67 @@ test("canvasJobProgress pure helpers: gen x3 immediate rows, pre-ID cancel, need
       ["asset", "Đèn lồng"],
     ],
   );
+
+  // Regression: asset delete from modal removes from both selected and candidates while keeping others
+  const assetWithDup = {
+    id: "a1",
+    nameVi: "Đèn",
+    kind: "prop" as const,
+    prompt: "",
+    selected: { id: "sel-1", file_path: "gw://a/1.png", created_at: "" },
+    candidates: [
+      { id: "cand-1", file_path: "gw://a/1.png", created_at: "" },
+      { id: "cand-2", file_path: "gw://a/2.png", created_at: "" },
+    ],
+  };
+  const assetRes = removeImageFromAsset(assetWithDup, "gw://a/1.png");
+  assert.equal(assetRes.nextAsset.selected, null);
+  assert.deepEqual(assetRes.nextAsset.candidates.map((c) => c.file_path), ["gw://a/2.png"]);
+  assert.deepEqual(assetRes.removedIds, ["sel-1", "cand-1"]);
+
+  // Regression: Start/End delete from modal only removes viewed image, preserves other candidates & isGenerating
+  const frameRunning = {
+    prompt: "p",
+    selected: { id: "f-sel", file_path: "gw://f/1.png", created_at: "" },
+    candidates: [
+      { id: "f-c1", file_path: "gw://f/1.png", created_at: "" },
+      { id: "f-c2", file_path: "gw://f/2.png", created_at: "" },
+    ],
+    isGenerating: true,
+    error: null,
+  };
+  const frameRes = removeImageFromFrame(frameRunning, "gw://f/1.png");
+  assert.equal(frameRes.nextFrame.selected, null);
+  assert.equal(frameRes.nextFrame.isGenerating, true);
+  assert.deepEqual(frameRes.nextFrame.candidates.map((c) => c.file_path), ["gw://f/2.png"]);
+  assert.deepEqual(frameRes.removedIds, ["f-sel", "f-c1"]);
+
+  // Deleted frame image does not reappear when job batch finishes
+  const doneReconciled = reconcileToolJobsIntoSlotRows(
+    [],
+    [
+      {
+        id: "job-done-sync",
+        project_id: "p1",
+        scene_index: 0,
+        node_type: "start",
+        kind: "image",
+        status: "running",
+        expected_count: 2,
+        jobs: [
+          { index: 0, recipient: "a", muse_name: "A", status: "succeeded" },
+          { index: 1, recipient: "b", muse_name: "B", status: "running" },
+        ],
+        results: [{ index: 0, recipient: "a", muse_name: "A", file_paths: ["gw://f/1.png"], error: null }],
+        error: null,
+        created_at: "",
+        updated_at: "",
+      },
+    ],
+    new Set(),
+    new Set(["gw://f/1.png"]),
+  );
+  assert.deepEqual(doneReconciled.map((r) => r.index), [1]);
 });
 
 test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs_review resubmit/cancel, 409 error, and isolation", async () => {

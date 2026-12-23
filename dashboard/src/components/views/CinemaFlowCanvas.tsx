@@ -43,6 +43,8 @@ import {
   isRenderableImageEdge,
   isRenderableVideoEdge,
   remapAssetKeysAfterDelete,
+  removeImageFromAsset,
+  removeImageFromFrame,
   resolveAssetImagePath,
   resolveAssetRefPathsForTarget,
   resolveScopedAssetsForTarget,
@@ -6689,12 +6691,14 @@ export function CinemaFlowCanvas(props: {
     const assetIdx = parseAssetNodeKey(nk);
     if (assetIdx !== null) {
       const targetAsset = assetsRef.current[assetIdx];
-      if (targetAsset?.selected?.file_path === targetPath) {
-        deletedCandidateIdsRef.current.add(targetAsset.selected.id);
-        deletedCandidatePathsRef.current.add(targetPath);
-        setAssets((prev) =>
-          prev.map((a, i) => (i === assetIdx ? { ...a, selected: null } : a)),
-        );
+      if (targetAsset) {
+        const { nextAsset, removedIds } = removeImageFromAsset(targetAsset, targetPath);
+        for (const id of removedIds) deletedCandidateIdsRef.current.add(id);
+        if (removedIds.length > 0 || targetAsset.selected?.file_path === targetPath) {
+          deletedCandidatePathsRef.current.add(targetPath);
+          setSlotRows((prev) => prev.filter((r) => !r.resultRef || r.resultRef.file_path !== targetPath));
+          setAssets((prev) => prev.map((a, i) => (i === assetIdx ? nextAsset : a)));
+        }
       }
       setPreviewMedia(null);
       return;
@@ -6736,7 +6740,25 @@ export function CinemaFlowCanvas(props: {
             : null,
         );
       } else {
-        handleClearSelectedFrame(sceneIdx, frameType);
+        const targetFrame =
+          frameType === "start"
+            ? scenesRef.current[sceneIdx]?.startFrame
+            : scenesRef.current[sceneIdx]?.endFrame;
+        if (targetFrame) {
+          const { nextFrame, removedIds } = removeImageFromFrame(targetFrame, targetPath);
+          for (const id of removedIds) deletedCandidateIdsRef.current.add(id);
+          deletedCandidatePathsRef.current.add(targetPath);
+          setSlotRows((prev) => prev.filter((r) => !r.resultRef || r.resultRef.file_path !== targetPath));
+          setScenes((prev) =>
+            prev.map((s, idx) =>
+              idx === sceneIdx
+                ? frameType === "start"
+                  ? { ...s, startFrame: nextFrame }
+                  : { ...s, endFrame: nextFrame }
+                : s,
+            ),
+          );
+        }
         setPreviewMedia(null);
       }
     }
