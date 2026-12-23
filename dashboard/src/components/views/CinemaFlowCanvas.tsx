@@ -180,6 +180,7 @@ import {
   ImageIcon,
   LayersIcon,
   LockIcon,
+  UnlockIcon,
   PlayIcon,
   ReplyIcon,
   SlidersIcon,
@@ -569,6 +570,7 @@ function hydrateState(
           ? { selectedImages: hydratedSelectedImages }
           : {}),
         isExactVisualReuse: Boolean(rawStart.isExactVisualReuse),
+        locked: Boolean(rawStart.locked),
         isGenerating: false,
         isUploading: false,
         error: null,
@@ -581,6 +583,7 @@ function hydrateState(
               .filter((c): c is CinemaFlowMediaRef => c !== null)
           : [],
         selected: sanitizeMediaRef(rawEnd.selected),
+        locked: Boolean(rawEnd.locked),
         isGenerating: false,
         isUploading: false,
         error: null,
@@ -608,6 +611,7 @@ function hydrateState(
           typeof rawVid.customVideoPrompt === "string"
             ? rawVid.customVideoPrompt
             : plan.videoPrompt,
+        locked: Boolean(rawVid.locked),
         isRendering: false,
         error: null,
       },
@@ -1027,6 +1031,7 @@ function toPersistedFrame(frame: CinemaFlowFrameState): CinemaFlowFrameState {
     ...(frame.isExactVisualReuse !== undefined
       ? { isExactVisualReuse: Boolean(frame.isExactVisualReuse) }
       : {}),
+    ...(frame.locked ? { locked: true } : {}),
   };
 }
 
@@ -1042,6 +1047,7 @@ function toPersistedVideo(
     ...(video.lastRenderDuration != null
       ? { lastRenderDuration: video.lastRenderDuration }
       : {}),
+    ...(video.locked ? { locked: true } : {}),
     customVideoPrompt: video.customVideoPrompt ?? fallbackPrompt,
   };
 }
@@ -2585,6 +2591,21 @@ export function CinemaFlowCanvas(props: {
   };
 
   const handleGenerateLlmImageForNode = async (nodeKey: string) => {
+    const lockedFrameMatch = /^(start|end)_(\d+)$/.exec(nodeKey);
+    if (lockedFrameMatch) {
+      const fKey = lockedFrameMatch[1] === "start" ? "startFrame" : "endFrame";
+      if (scenesRef.current[Number(lockedFrameMatch[2])]?.[fKey]?.locked) {
+        toast(t("cf.nodeLockedHint"));
+        return;
+      }
+    }
+    if (nodeKey.startsWith("video_")) {
+      const vIdx = Number(nodeKey.slice(6));
+      if (scenesRef.current[vIdx]?.video?.locked) {
+        toast(t("cf.nodeLockedHint"));
+        return;
+      }
+    }
     if (llmImageBusy) return;
     const agentId = selectedLlmImageAgentId || defaultImageAgentId;
     if (!agentId) {
@@ -4316,6 +4337,14 @@ export function CinemaFlowCanvas(props: {
 
       const frameKey = `${sceneIdx}_${frameType}`;
       const nodeKey = `${frameType}_${sceneIdx}`;
+      if (
+        scenesRef.current[sceneIdx]?.[
+          frameType === "start" ? "startFrame" : "endFrame"
+        ]?.locked
+      ) {
+        toast(tNow("cf.nodeLockedHint"));
+        return [];
+      }
 
       const preRefs: string[] = [];
       for (const charPath of resolveCharacterRefPathsForTarget(
@@ -4706,6 +4735,18 @@ export function CinemaFlowCanvas(props: {
           prev.filter((r) => !(r.nodeKey === nodeKey && r.runToken === runToken)),
         );
       }
+      setFrameTotalMap((prev) => {
+        if (!(nodeKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[nodeKey];
+        return next;
+      });
+      setFrameCompletedMap((prev) => {
+        if (!(nodeKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[nodeKey];
+        return next;
+      });
 
       // Reconcile any items returned via non-streaming JSON fallback
       const nowIso = new Date().toISOString();
@@ -5233,7 +5274,7 @@ export function CinemaFlowCanvas(props: {
     const {sceneIndex, frameType, candidate} = target;
     const frameKey = frameType === "start" ? "startFrame" : "endFrame";
     const targetFrame = scenesRef.current[sceneIndex]?.[frameKey];
-    if (!targetFrame || (!(isIngredients && frameType === "start") && targetFrame.selected)) return;
+    if (!targetFrame || targetFrame.locked || (!(isIngredients && frameType === "start") && targetFrame.selected)) return;
     const deletedIndex = targetFrame.candidates.findIndex(item =>
       item.id === candidate.id && item.file_path === candidate.file_path);
     if (deletedIndex < 0) return;
@@ -5578,6 +5619,10 @@ export function CinemaFlowCanvas(props: {
       }
       const scene = scenesRef.current[sceneIdx];
       if (!scene || videoUploadsRef.current.has(JSON.stringify([project.id, scene.plan.id]))) return null;
+      if (scene.video.locked) {
+        toast(tNow("cf.nodeLockedHint"));
+        return null;
+      }
       const vidStatus = getVideoDependencyStatus(
         sceneIdx,
         scenesRef.current,
@@ -5970,6 +6015,18 @@ export function CinemaFlowCanvas(props: {
           prev.filter((r) => !(r.nodeKey === vidKey && r.runToken === runToken)),
         );
       }
+      setVideoTotalMap((prev) => {
+        if (!(vidKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[vidKey];
+        return next;
+      });
+      setVideoCompletedMap((prev) => {
+        if (!(vidKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[vidKey];
+        return next;
+      });
 
       // Reconcile any items returned via non-streaming JSON fallback
       const nowIso = new Date().toISOString();
@@ -6218,7 +6275,7 @@ export function CinemaFlowCanvas(props: {
   const handleDeleteVideoCandidate = (sceneIdx: number, candIdx: number) => {
     if (manager?.enabled) return;
     const targetVideo = scenesRef.current[sceneIdx]?.video;
-    if (!targetVideo || targetVideo.file_path) return;
+    if (!targetVideo || targetVideo.locked || targetVideo.file_path) return;
     const removed = targetVideo.candidates?.[candIdx];
     if (!removed) return;
     deletedCandidateIdsRef.current.add(removed.id);
@@ -6836,8 +6893,17 @@ export function CinemaFlowCanvas(props: {
     !candidateApprovalBusy &&
     !llmImageBusy &&
     !candidateApprovedManaged;
+  const isCandidateTargetLocked = Boolean(
+    candidateModal &&
+      (candidateModal.kind === "video"
+        ? scenes[candidateModal.sceneIndex]?.video?.locked
+        : scenes[candidateModal.sceneIndex]?.[
+            candidateModal.frameType === "start" ? "startFrame" : "endFrame"
+          ]?.locked),
+  );
   const canDeleteCandidate =
     Boolean(candidateModal) &&
+    !isCandidateTargetLocked &&
     !candidateApprovalBusy &&
     !llmImageBusy &&
     !candidateApprovedManaged &&
@@ -6867,13 +6933,83 @@ export function CinemaFlowCanvas(props: {
     }
   };
 
+  const isPreviewTargetLocked = Boolean(
+    previewMedia?.nodeKey &&
+      (() => {
+        const fm = /^(start|end)_(\d+)$/.exec(previewMedia.nodeKey);
+        if (fm) {
+          const fKey = fm[1] === "start" ? "startFrame" : "endFrame";
+          return scenes[Number(fm[2])]?.[fKey]?.locked;
+        }
+        if (previewMedia.nodeKey.startsWith("video_")) {
+          return scenes[Number(previewMedia.nodeKey.slice(6))]?.video?.locked;
+        }
+        return false;
+      })(),
+  );
   const canDeletePreviewMedia = Boolean(
     previewMedia &&
       previewMedia.type === "image" &&
+      !isPreviewTargetLocked &&
       !managerRunning &&
       !candidateApprovalBusy &&
       !llmImageBusy,
   );
+
+  const toggleFrameLock = useCallback((sceneIdx: number, frameType: "start" | "end") => {
+    const fKey = frameType === "start" ? "startFrame" : "endFrame";
+    setScenes((prev) =>
+      prev.map((s, idx) =>
+        idx === sceneIdx
+          ? { ...s, [fKey]: { ...s[fKey], locked: !s[fKey].locked } }
+          : s,
+      ),
+    );
+  }, []);
+
+  const toggleVideoLock = useCallback((sceneIdx: number) => {
+    setScenes((prev) =>
+      prev.map((s, idx) =>
+        idx === sceneIdx
+          ? { ...s, video: { ...s.video, locked: !s.video.locked } }
+          : s,
+      ),
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!activePreview) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Delete" || ev.repeat) return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (candidateModal) {
+        if (!canDeleteCandidate) return;
+        ev.preventDefault();
+        handleDeleteCurrentCandidate();
+      } else if (previewMedia?.type === "image") {
+        if (!canDeletePreviewMedia) return;
+        ev.preventDefault();
+        handleDeletePreviewMedia();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    activePreview,
+    candidateModal,
+    canDeleteCandidate,
+    previewMedia,
+    canDeletePreviewMedia,
+  ]);
 
   const handleDeletePreviewMedia = () => {
     if (!previewMedia || previewMedia.type !== "image" || !canDeletePreviewMedia) return;
@@ -8334,8 +8470,21 @@ export function CinemaFlowCanvas(props: {
                   aria-label={t("cf.portOutTitle")}
                 />
                 <div className="cf-node-head" data-drag-node={nodeKey}>
-                  <span className="cf-node-title" title={asset.nameVi}>
-                    <span className="cf-asset-title-text">{asset.nameVi}</span>
+                  <span className="cf-node-title" style={{ flex: 1, minWidth: 0 }} title={asset.nameVi}>
+                    <input
+                      type="text"
+                      className="cf-char-title-input nodrag"
+                      value={asset.nameVi}
+                      disabled={managerRunning}
+                      aria-label={t("cf.assetTitle")}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setAssets((prev) =>
+                          prev.map((a, aIdx) => (aIdx === idx ? { ...a, nameVi: val } : a)),
+                        );
+                      }}
+                    />
                   </span>
                   <div className="cf-row-actions">
                     {asset.selected ? (
@@ -8578,7 +8727,7 @@ export function CinemaFlowCanvas(props: {
                 ? `${scene.plan.id}_IMAGES`
                 : `${scene.plan.id}_${frameType.toUpperCase()}`;
               const frameProgress = computeNodeCandidateProgress({
-                readyCount: frame.candidates.length,
+                readyCount: isIngNode ? ingredientImages.length : frame.candidates.length,
                 expectedTotal: frameTotalMap[nodeKey] ?? imageCount,
                 completedCount: frameCompletedMap[nodeKey],
               });
@@ -8599,6 +8748,19 @@ export function CinemaFlowCanvas(props: {
                       <ImageIcon size={13} />
                       <span>{label}</span>
                     </span>
+                    <button
+                      type="button"
+                      className={`btn-ghost btn-icon-only cf-node-lock-btn${frame.locked ? " is-locked" : ""}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleFrameLock(idx, frameType);
+                      }}
+                      title={frame.locked ? t("cf.unlockNodeBtn") : t("cf.lockNodeBtn")}
+                      aria-label={frame.locked ? t("cf.unlockNodeBtn") : t("cf.lockNodeBtn")}
+                      aria-pressed={Boolean(frame.locked)}
+                    >
+                      {frame.locked ? <LockIcon size={12} /> : <UnlockIcon size={12} />}
+                    </button>
                     {isIngNode ? (
                       <div className="cf-row-actions">
                         {frame.isGenerating && (
@@ -8652,6 +8814,7 @@ export function CinemaFlowCanvas(props: {
                         type="button"
                         className="btn-ghost btn-sm cf-full-btn"
                         disabled={
+                          Boolean(frame.locked) ||
                           Boolean(isUploading) ||
                           isManagedUploading
                         }
@@ -8669,7 +8832,7 @@ export function CinemaFlowCanvas(props: {
                     ) : (
                       <CanvasImageUploadButton
                         busy={Boolean(isUploading)}
-                        disabled={isManagedUploading}
+                        disabled={Boolean(frame.locked) || isManagedUploading}
                         onClick={() => handleTriggerFrameUpload(idx, frameType)}
                       />
                     )}
@@ -8760,7 +8923,7 @@ export function CinemaFlowCanvas(props: {
                                     <span className="cf-muse-pill sm">{cand.muse_name}</span>
                                   )}
                                   <span className="cf-cand-idx">#{cIdx + 1}</span>
-                                  {!managerRunning && (
+                                  {!managerRunning && !frame.locked && (
                                     <button
                                       type="button"
                                       className="cf-cand-del"
@@ -8796,7 +8959,7 @@ export function CinemaFlowCanvas(props: {
                           <div className="cf-media-placeholder">
                             <span className="cf-spinner" aria-hidden="true" />
                             <span>
-                              {t("cf.generatingProgress", { ready: 0, total: totalExpected })}
+                              {t("cf.generatingProgress", { ready: frameProgress.ready, total: totalExpected })}
                             </span>
                           </div>
                         ) : frame.isGenerating ? null : isUploading ? (
@@ -8908,7 +9071,7 @@ export function CinemaFlowCanvas(props: {
                                   <span className="cf-muse-pill sm">{cand.muse_name}</span>
                                 )}
                                 <span className="cf-cand-idx">#{cIdx + 1}</span>
-                                {!managerRunning && item.candidateIndex >= 0 && (
+                                {!managerRunning && !frame.locked && item.candidateIndex >= 0 && (
                                   <button
                                     type="button"
                                     className="cf-cand-del"
@@ -8946,7 +9109,7 @@ export function CinemaFlowCanvas(props: {
                         <div className="cf-media-placeholder">
                           <span className="cf-spinner" aria-hidden="true" />
                           <span>
-                            {t("cf.generatingProgress", { ready: 0, total: totalExpected })}
+                            {t("cf.generatingProgress", { ready: frameProgress.ready, total: totalExpected })}
                           </span>
                         </div>
                       ) : frame.isGenerating ? null : isUploading ? (
@@ -8979,6 +9142,7 @@ export function CinemaFlowCanvas(props: {
                         type="button"
                         className="btn btn-sm cf-flex-1"
                         disabled={
+                          Boolean(frame.locked) ||
                           !status.canGenerate ||
                           Boolean(frame.isGenerating) ||
                           isAutoGenerating ||
@@ -9153,6 +9317,19 @@ export function CinemaFlowCanvas(props: {
                           <VideoIcon size={13} />
                           <span>{scene.plan.id}_VIDEO</span>
                         </span>
+                        <button
+                          type="button"
+                          className={`btn-ghost btn-icon-only cf-node-lock-btn${scene.video.locked ? " is-locked" : ""}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleVideoLock(idx);
+                          }}
+                          title={scene.video.locked ? t("cf.unlockNodeBtn") : t("cf.lockNodeBtn")}
+                          aria-label={scene.video.locked ? t("cf.unlockNodeBtn") : t("cf.lockNodeBtn")}
+                          aria-pressed={Boolean(scene.video.locked)}
+                        >
+                          {scene.video.locked ? <LockIcon size={12} /> : <UnlockIcon size={12} />}
+                        </button>
                         <div className="cf-row-actions">
                           {scene.video.isRendering && vidTotalExpected > 1 ? (
                             <span className="cf-node-badge cyan">
@@ -9243,7 +9420,11 @@ export function CinemaFlowCanvas(props: {
                                 <button
                                   type="button"
                                   className="danger"
-                                  onClick={() => handleDeleteVideo(idx)}
+                                  disabled={Boolean(scene.video.locked)}
+                                  onClick={() => {
+                                    if (scene.video.locked) return;
+                                    handleDeleteVideo(idx);
+                                  }}
                                   title="Delete"
                                 >
                                   <TrashIcon size={13} />
@@ -9457,6 +9638,7 @@ export function CinemaFlowCanvas(props: {
                           type="button"
                           className="btn btn-sm cf-full-btn"
                           disabled={
+                            Boolean(scene.video.locked) ||
                             isUploadingVideo ||
                             !vidStatus.canRender ||
                             Boolean(scene.video.isRendering) ||

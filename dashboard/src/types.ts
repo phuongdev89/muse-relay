@@ -496,6 +496,7 @@ export interface CinemaFlowFrameState {
   selectedImages?: CinemaFlowMediaRef[];
   isGenerating?: boolean;
   isUploading?: boolean;
+  locked?: boolean;
   error?: string | null;
   isExactVisualReuse?: boolean;
 }
@@ -506,6 +507,7 @@ export interface CinemaFlowVideoState {
   muse_recipient?: string;
   muse_name?: string;
   isRendering?: boolean;
+  locked?: boolean;
   error?: string | null;
   lastRenderDuration?: number;
   customVideoPrompt?: string;

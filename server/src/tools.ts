@@ -6623,6 +6623,27 @@ export async function handleProjectGenerate(
   const targetCheck = parseGenerationTarget(req.body.target, kind, res);
   if (!targetCheck.ok) return;
   const target = targetCheck.target;
+  if (target && target.node_type !== "asset") {
+    const projectStateObj = parseJsonObject(project.state_json);
+    const scenes = Array.isArray(projectStateObj.scenes) ? projectStateObj.scenes : [];
+    const scene = scenes[target.scene_index];
+    const nodeKey =
+      target.node_type === "start"
+        ? "startFrame"
+        : target.node_type === "end"
+          ? "endFrame"
+          : target.node_type === "video"
+            ? "video"
+            : null;
+    const targetNode = isRecord(scene) && nodeKey ? scene[nodeKey] : null;
+    if (isRecord(targetNode) && targetNode.locked === true) {
+      res.status(409).json({
+        error: "node_locked",
+        message: "Target node is locked",
+      });
+      return;
+    }
+  }
 
   const prompt = typeof req.body.prompt === "string" ? req.body.prompt.trim() : "";
   if (prompt.length < 1 || prompt.length > MAX_PROMPT_CHARS) {
@@ -11669,6 +11690,10 @@ async function generateWebLlmNodeImage(
       : { prompt: scopedCharPrompt };
   if (!targetNode) {
     res.status(404).json({ error: "node_not_found" });
+    return;
+  }
+  if (isRecord(targetNode) && targetNode.locked === true) {
+    res.status(409).json({ error: "node_locked" });
     return;
   }
 

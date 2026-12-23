@@ -6,7 +6,12 @@
 - Cập nhật `GenerationJobMeta` và `handleProjectGenerate` trong `server/src/tools.ts` để lưu và phát SSE `slot_status` kèm `state` và phát `emitToolProjectUpdated` ngay khi khởi tạo job; mở rộng `POST /api/tools/projects/:id/jobs/:jobId/slots/:index/cancel` cho phép hủy cả slot `queued` và `running` bên cạnh `needs_review` (trả `409 slot_not_cancelable` nếu đã kết thúc).
 - Cập nhật `dashboard/src/types.ts`, `dashboard/src/lib/api.ts`, `dashboard/src/lib/i18n.ts`, `canvasJobProgress.ts`, `CanvasJobPlaceholderCard` (`CanvasJobProgressList.tsx`) và `CinemaFlowCanvas.tsx` để ánh xạ đủ 14 `state` về 6 `status`, hiển thị chi tiết `state`, và cho phép hủy job trên Muse4AI khi đang `queued`, `running` hoặc `needs_review`.
 - Nối `active_jobs` và `subscribeToolProjectEvents` vào `ConversationRoom.tsx` cho mọi cuộc hội thoại gắn `production_project_id`: hiển thị typing của đúng agent nhận job khi `queued`/`running`, dừng typing khi `needs_review` hoặc kết thúc, cập nhật trạng thái theo bảng ánh xạ, và hỗ trợ nút Hủy (`queued`/`running`/`needs_review`) hoặc Gửi lại (`needs_review`).
-- Bổ sung kiểm thử trong `server/tests/canvas-job-progress.test.mts`.
+- Bổ sung kiểm thử trong `server/tests/canvas-job-progress.test.mts` và `server/tests/studio-job-progress.test.mts`.
+- Hoàn thiện nghiệm thu Studio và các bổ sung:
+  - Sửa `ConversationRoom.tsx` để giữ trạng thái và nút Hủy/Gửi lại ngay cả khi đã có typing bubble cùng `message_id`, đồng thời kiểm tra `activeProdIdRef` tránh race khi chuyển project.
+  - Bổ sung phím `Delete` xóa nhanh phương án đang preview trong `CinemaFlowCanvas.tsx` (bỏ qua khi đang gõ trong input/textarea/select/contentEditable hoặc khi node bị khóa), và cho phép đổi tên trực tiếp node tài sản (`asset_i`) bên cạnh node nhân vật.
+  - Sửa treo progress ảnh x4 (`0/1 xong…`) bằng cách xóa `frameTotalMap`/`frameCompletedMap` và `videoTotalMap`/`videoCompletedMap` khi SSE `onDone` kết thúc và tính `readyCount` đúng cho node Ingredients (`ingredientImages.length`).
+  - Thêm nút khóa/mở khóa node ảnh và video (`locked` trên `CinemaFlowFrameState`/`CinemaFlowVideoState`, `UnlockIcon` trong `Icons.tsx`), chặn xóa/tạo thêm trên UI và trả `409 node_locked` trên server (`handleProjectGenerate`, `handleGenerateLlmNodeImage`) trong khi vẫn cho phép preview, làm tham chiếu và nhận kết quả từ job đã phát trước khi khóa.
 
 ## [Unreleased] - Modal preview luôn có nút Xóa, xóa ảnh giữa batch và badge phụ thuộc một hàng
 

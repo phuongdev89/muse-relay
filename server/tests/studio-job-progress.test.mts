@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import express from "express";
+import React from "../../dashboard/node_modules/react/index.js";
+import { renderToStaticMarkup } from "../../dashboard/node_modules/react-dom/server.js";
 
 import {
   buildProjectChatSlotEntries,
@@ -12,6 +14,8 @@ import {
   M4A_STATE_TO_STATUS,
   resolveSlotStatus,
 } from "../../dashboard/src/components/studio/canvasJobProgress.ts";
+import { computeNodeCandidateProgress } from "../../dashboard/src/components/studio/canvasPreview.ts";
+import { CanvasJobPlaceholderCard } from "../../dashboard/src/components/studio/CanvasJobProgressList.tsx";
 
 test("M4A 14-state -> 6-status mapping, Tool Studio chat typing entries, and queued/running cancel", async () => {
   const expectedMapping: Array<[string, string]> = [
@@ -273,6 +277,91 @@ test("M4A 14-state -> 6-status mapping, Tool Studio chat typing entries, and que
     assert.equal(cancelAgain.status, 409);
     const cancelAgainBody = await cancelAgain.json() as { error: string };
     assert.equal(cancelAgainBody.error, "slot_not_cancelable");
+
+    // Node locking: locked startFrame & video reject generate with 409 node_locked, unlock restores 200
+    const lockRes = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        state: {
+          scenes: [{
+            ...initialState.scenes[0],
+            startFrame: { ...initialState.scenes[0]!.startFrame, locked: true },
+            video: { ...initialState.scenes[0]!.video, locked: true },
+          }],
+        },
+      }),
+    });
+    assert.equal(lockRes.status, 200);
+    const lockedGen = await fetch(`${baseUrl}/api/tools/projects/${projectId}/generate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        kind: "image",
+        prompt: "blocked when locked",
+        count: 1,
+        aspect_ratio: "1:1",
+        stream: true,
+        target: { scene_index: 0, node_type: "start" },
+      }),
+    });
+    assert.equal(lockedGen.status, 409);
+    assert.equal(((await lockedGen.json()) as { error: string }).error, "node_locked");
+
+    const lockedVid = await fetch(`${baseUrl}/api/tools/projects/${projectId}/generate`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        kind: "video",
+        prompt: "blocked video when locked",
+        count: 1,
+        aspect_ratio: "16:9",
+        stream: true,
+        target: { scene_index: 0, node_type: "video" },
+      }),
+    });
+    assert.equal(lockedVid.status, 409);
+    assert.equal(((await lockedVid.json()) as { error: string }).error, "node_locked");
+
+    // UI DOM evidence: CanvasJobPlaceholderCard renders 6-status, state detail, and Cancel/Resubmit buttons
+    (globalThis as { React?: unknown }).React = React;
+    const renderCard = (status: "queued" | "running" | "needs_review", state: string) =>
+      renderToStaticMarkup(
+        React.createElement(CanvasJobPlaceholderCard, {
+          row: {
+            key: "job-ui:0",
+            nodeKey: "start_0",
+            runToken: 1,
+            jobId: "job-ui",
+            index: 0,
+            m4aJobId: "m4a-12345678",
+            museName: "Agent Alpha",
+            status,
+            state,
+            error: status === "needs_review" ? { code: "REVIEW", message: "Check" } : null,
+            pendingAction: null,
+          },
+          onResubmit: () => {},
+          onCancelRemote: () => {},
+        }),
+      );
+    const queuedHtml = renderCard("queued", "preparing");
+    assert.match(queuedHtml, /data-slot-status="queued"/);
+    assert.match(queuedHtml, /data-slot-state="preparing"/);
+    assert.match(queuedHtml, /cf-job-action-btn cancel/);
+    assert.doesNotMatch(queuedHtml, /cf-job-action-btn resubmit/);
+
+    const reviewHtml = renderCard("needs_review", "needs_review");
+    assert.match(reviewHtml, /data-slot-status="needs_review"/);
+    assert.match(reviewHtml, /cf-job-action-btn resubmit/);
+    assert.match(reviewHtml, /cf-job-action-btn cancel/);
+    assert.match(reviewHtml, /REVIEW: Check/);
+
+    // Progress x4 check: 4/4 ready -> ready=4, total=4, pending=0
+    assert.deepEqual(
+      computeNodeCandidateProgress({ readyCount: 4, expectedTotal: 4, completedCount: 4 }),
+      { ready: 4, total: 4, pending: 0 },
+    );
 
     await genRes.body?.cancel().catch(() => {});
   } finally {

@@ -313,6 +313,8 @@ export function ConversationRoom(props: {
   const [activeProjectJobs, setActiveProjectJobs] = useState<ToolGenerationJob[]>([]);
   const [slotActionPending, setSlotActionPending] = useState<Record<string, "cancel" | "resubmit">>({});
   const [slotActionErrors, setSlotActionErrors] = useState<Record<string, string>>({});
+  const activeProdIdRef = useRef<string | null>(conversation.production_project_id ?? null);
+  activeProdIdRef.current = conversation.production_project_id ?? null;
   const [openaiMsgs, setOpenaiMsgs] = useState<OpenAIMessage[]>([]);
   const [optimisticSends, setOptimisticSends] = useState<OptimisticConvSend[]>([]);
   const [inflightOai, setInflightOai] = useState<InflightOpenAI[]>([]);
@@ -736,7 +738,7 @@ export function ConversationRoom(props: {
 
   const refreshProjectState = useCallback(async (prodId: string) => {
     const res = await getToolProject(prodId);
-    if (!res.project) return;
+    if (!res.project || activeProdIdRef.current !== prodId) return;
     if (conversation.production_manager_enabled) {
       setManagerStatus(res.project.manager?.status ?? null);
     }
@@ -745,6 +747,8 @@ export function ConversationRoom(props: {
 
   useEffect(() => {
     const prodId = conversation.production_project_id;
+    setSlotActionPending({});
+    setSlotActionErrors({});
     if (!prodId) {
       setActiveProjectJobs([]);
       return;
@@ -752,7 +756,7 @@ export function ConversationRoom(props: {
     let alive = true;
     const syncStatus = async () => {
       const res = await getToolProject(prodId);
-      if (!alive || !res.project) return;
+      if (!alive || !res.project || activeProdIdRef.current !== prodId) return;
       if (conversation.production_manager_enabled) {
         setManagerStatus(res.project.manager?.status ?? null);
       }
@@ -787,6 +791,7 @@ export function ConversationRoom(props: {
         return next;
       });
       const res = await resubmitToolProjectJobSlot(projectId, jobId, index);
+      if (activeProdIdRef.current !== projectId) return;
       setSlotActionPending((prev) => {
         const next = { ...prev };
         delete next[key];
@@ -812,6 +817,7 @@ export function ConversationRoom(props: {
         return next;
       });
       const res = await cancelToolProjectJobSlot(projectId, jobId, index);
+      if (activeProdIdRef.current !== projectId) return;
       setSlotActionPending((prev) => {
         const next = { ...prev };
         delete next[key];
@@ -983,11 +989,13 @@ export function ConversationRoom(props: {
       }
       const prodId = conversation.production_project_id;
       if (prodId && activeProjectJobs.length > 0) {
-        const existingTypingMsgIds = new Set(
-          list.filter((it) => it.isTyping && it.messageId).map((it) => it.messageId!),
-        );
+        const existingTypingByMsgId = new Map<string, number>();
+        list.forEach((it, idx) => {
+          if (it.isTyping && it.messageId) {
+            existingTypingByMsgId.set(it.messageId, idx);
+          }
+        });
         for (const entry of buildProjectChatSlotEntries(activeProjectJobs)) {
-          if (entry.slot.message_id && existingTypingMsgIds.has(entry.slot.message_id)) continue;
           const statusLabel =
             entry.status === "needs_review"
               ? t("cf.jobStatusNeedsReview")
@@ -998,6 +1006,33 @@ export function ConversationRoom(props: {
           const idTag = `${entry.job.node_type.toUpperCase()} S${entry.job.scene_index + 1} #${entry.slot.index + 1}${entry.slot.m4a_job_id ? ` · ${entry.slot.m4a_job_id.slice(0, 8)}` : ""}`;
           const statusText = `${statusLabel}${stateDetail ? ` (${stateDetail})` : ""} · ${idTag}`;
           const agentWho = entry.agentName || entry.slot.recipient || "Muse";
+          const projectSlotMeta = {
+            projectId: prodId,
+            job: entry.job,
+            slot: entry.slot,
+            status: entry.status,
+            state: entry.state,
+          };
+          const existingIdx = entry.slot.message_id
+            ? existingTypingByMsgId.get(entry.slot.message_id)
+            : undefined;
+          if (existingIdx !== undefined) {
+            const existing = list[existingIdx]!;
+            list[existingIdx] = {
+              ...existing,
+              state: entry.status === "needs_review" ? "waiting" : "processing",
+              isTyping: entry.isTyping,
+              typingAria: entry.isTyping
+                ? t("museRoom.typingAria", { name: museDisplayName(agentWho) })
+                : undefined,
+              statusText,
+              errorText: entry.status === "needs_review"
+                ? formatSlotErrorReason(entry.slot.error) || existing.errorText
+                : existing.errorText,
+              projectSlot: projectSlotMeta,
+            };
+            continue;
+          }
           list.push({
             id: `proj-slot-${entry.key}`,
             sortMs: entry.sortMs,
@@ -1018,13 +1053,7 @@ export function ConversationRoom(props: {
             errorText: entry.status === "needs_review"
               ? formatSlotErrorReason(entry.slot.error) || null
               : null,
-            projectSlot: {
-              projectId: prodId,
-              job: entry.job,
-              slot: entry.slot,
-              status: entry.status,
-              state: entry.state,
-            },
+            projectSlot: projectSlotMeta,
           });
         }
       }
