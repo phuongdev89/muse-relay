@@ -3757,6 +3757,39 @@ export const updateProjectTx = db.transaction(
     if (opts.incomingState !== undefined) {
       pruneStaleMediaObjectivesForStateChange(opts.projectId, latest.state_json, nextStateJson);
     }
+    if (opts.deletedCandidatePaths && opts.deletedCandidatePaths.size > 0) {
+      const deletedSet = opts.deletedCandidatePaths;
+      const jobRows = db.prepare(
+        "SELECT id, results_json FROM relay_tool_generation_jobs WHERE project_id = ? AND owner_id = ?",
+      ).all(opts.projectId, opts.ownerId) as Array<{ id: string; results_json: string }>;
+      const updateJobResults = db.prepare(
+        "UPDATE relay_tool_generation_jobs SET results_json = ? WHERE id = ? AND project_id = ? AND owner_id = ?",
+      );
+      for (const jobRow of jobRows) {
+        let results: unknown;
+        try {
+          results = JSON.parse(jobRow.results_json);
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(results)) continue;
+        let mutated = false;
+        const nextResults = results.map((entry) => {
+          if (!isRecord(entry) || !Array.isArray(entry.file_paths)) return entry;
+          const filtered = entry.file_paths.filter(
+            (fp) => typeof fp !== "string" || !deletedSet.has(fp.trim()),
+          );
+          if (filtered.length !== entry.file_paths.length) {
+            mutated = true;
+            return { ...entry, file_paths: filtered };
+          }
+          return entry;
+        });
+        if (mutated) {
+          updateJobResults.run(JSON.stringify(nextResults), jobRow.id, opts.projectId, opts.ownerId);
+        }
+      }
+    }
 
     if (
       opts.orchestrator === "desk" ||

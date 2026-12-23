@@ -258,7 +258,9 @@ function sanitizeEdges(
   const seen = new Set<string>();
   const out: CinemaFlowEdge[] = [];
   const inBounds = (key: string): boolean => {
-    if (isAssetNodeKey(key) || isReleaseNodeKey(key) || isTimelineNodeKey(key)) return true;
+    if (key === "root" || isAssetNodeKey(key) || isReleaseNodeKey(key) || isTimelineNodeKey(key)) return true;
+    const b = parseBranchNodeKey(key);
+    if (b) return maxScenes === undefined || (b.index >= 0 && b.index < maxScenes);
     if (maxScenes === undefined) return true;
     const f = parseFrameNodeKey(key);
     if (f) return f.index >= 0 && f.index < maxScenes;
@@ -271,12 +273,14 @@ function sanitizeEdges(
     const obj = item as Record<string, unknown>;
     const from = typeof obj.from === "string" ? obj.from.trim() : "";
     const to = typeof obj.to === "string" ? obj.to.trim() : "";
+    const validAssetTarget =
+      isAssetNodeKey(from) && (to === "root" || isBranchNodeKey(to) || validator(to));
     if (
       !from ||
       !to ||
       from === to ||
       (!validator(from) && !isAssetNodeKey(from)) ||
-      !validator(to) ||
+      (!validator(to) && !validAssetTarget) ||
       !inBounds(from) ||
       !inBounds(to)
     ) {
@@ -3087,6 +3091,8 @@ export function CinemaFlowCanvas(props: {
       const nextVideoCompleted: Record<string, number> = {};
       const applicableJobs: ToolGenerationJob[] = [];
 
+      const clearFrameProgress: string[] = [];
+      const clearVideoProgress: string[] = [];
       for (const job of jobs) {
         if (
           sseOwnedJobIdsRef.current.has(job.id) ||
@@ -3097,9 +3103,17 @@ export function CinemaFlowCanvas(props: {
         if (job.scene_index < 0 || job.scene_index >= scenesRef.current.length) {
           continue;
         }
+        const frameKey = `${job.scene_index}_${job.node_type}`;
+        const vidKey = `video_${job.scene_index}`;
+        const nodeKey = `${job.node_type}_${job.scene_index}`;
         if (job.status !== "running" && processedTerminalJobIdsRef.current.has(job.id)) {
           if (trackedJobIdsRef.current.delete(job.id)) {
             trackedMutated = true;
+          }
+          if (job.node_type === "video") {
+            if (!vidJobIdRef.current[vidKey]) clearVideoProgress.push(vidKey);
+          } else if (!frameJobIdRef.current[frameKey]) {
+            clearFrameProgress.push(nodeKey);
           }
           continue;
         }
@@ -3113,8 +3127,6 @@ export function CinemaFlowCanvas(props: {
         const completed = job.results.filter(
           (r) => r.file_paths.some((p) => p.trim().length > 0) || Boolean(r.error),
         ).length;
-        const frameKey = `${job.scene_index}_${job.node_type}`;
-        const vidKey = `video_${job.scene_index}`;
 
         if (job.status === "running") {
           if (!trackedJobIdsRef.current.has(job.id)) {
@@ -3127,7 +3139,6 @@ export function CinemaFlowCanvas(props: {
             nextVideoCompleted[vidKey] = completed;
           } else {
             frameJobIdRef.current[frameKey] = job.id;
-            const nodeKey = `${job.node_type}_${job.scene_index}`;
             nextFrameTotals[nodeKey] = total;
             nextFrameCompleted[nodeKey] = completed;
           }
@@ -3140,24 +3151,52 @@ export function CinemaFlowCanvas(props: {
             if (vidJobIdRef.current[vidKey] === job.id) {
               delete vidJobIdRef.current[vidKey];
             }
-          } else if (frameJobIdRef.current[frameKey] === job.id) {
-            delete frameJobIdRef.current[frameKey];
+            if (!vidJobIdRef.current[vidKey]) clearVideoProgress.push(vidKey);
+          } else {
+            if (frameJobIdRef.current[frameKey] === job.id) {
+              delete frameJobIdRef.current[frameKey];
+            }
+            if (!frameJobIdRef.current[frameKey]) clearFrameProgress.push(nodeKey);
           }
         }
         applicableJobs.push(job);
       }
 
-      if (Object.keys(nextFrameTotals).length > 0) {
-        setFrameTotalMap((prev) => ({ ...prev, ...nextFrameTotals }));
+      if (Object.keys(nextFrameTotals).length > 0 || clearFrameProgress.length > 0) {
+        setFrameTotalMap((prev) => {
+          const next = { ...prev, ...nextFrameTotals };
+          for (const k of clearFrameProgress) {
+            if (!(k in nextFrameTotals)) delete next[k];
+          }
+          return next;
+        });
       }
-      if (Object.keys(nextFrameCompleted).length > 0) {
-        setFrameCompletedMap((prev) => ({ ...prev, ...nextFrameCompleted }));
+      if (Object.keys(nextFrameCompleted).length > 0 || clearFrameProgress.length > 0) {
+        setFrameCompletedMap((prev) => {
+          const next = { ...prev, ...nextFrameCompleted };
+          for (const k of clearFrameProgress) {
+            if (!(k in nextFrameCompleted)) delete next[k];
+          }
+          return next;
+        });
       }
-      if (Object.keys(nextVideoTotals).length > 0) {
-        setVideoTotalMap((prev) => ({ ...prev, ...nextVideoTotals }));
+      if (Object.keys(nextVideoTotals).length > 0 || clearVideoProgress.length > 0) {
+        setVideoTotalMap((prev) => {
+          const next = { ...prev, ...nextVideoTotals };
+          for (const k of clearVideoProgress) {
+            if (!(k in nextVideoTotals)) delete next[k];
+          }
+          return next;
+        });
       }
-      if (Object.keys(nextVideoCompleted).length > 0) {
-        setVideoCompletedMap((prev) => ({ ...prev, ...nextVideoCompleted }));
+      if (Object.keys(nextVideoCompleted).length > 0 || clearVideoProgress.length > 0) {
+        setVideoCompletedMap((prev) => {
+          const next = { ...prev, ...nextVideoCompleted };
+          for (const k of clearVideoProgress) {
+            if (!(k in nextVideoCompleted)) delete next[k];
+          }
+          return next;
+        });
       }
       if (trackedMutated) {
         syncTrackedJobs();
@@ -4833,9 +4872,35 @@ export function CinemaFlowCanvas(props: {
     const removeCandidate = (items: CinemaFlowMediaRef[]) => items.filter(item =>
       item.id !== candidate.id || item.file_path !== candidate.file_path);
     const remaining = removeCandidate(targetFrame.candidates);
-    setScenes(prev => prev.map((scene, index) => index === sceneIndex
-      ? {...scene, [frameKey]: {...scene[frameKey], candidates: removeCandidate(scene[frameKey].candidates)}}
-      : scene));
+    const localJobKey = `${sceneIndex}_${frameType}`;
+    const nodeKey = `${frameType}_${sceneIndex}`;
+    const isNodeJobRunning = Boolean(frameJobIdRef.current[localJobKey] || genAbortRef.current[localJobKey]);
+    if (remaining.length === 0 && !isNodeJobRunning) {
+      setFrameTotalMap((prev) => {
+        if (!(nodeKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[nodeKey];
+        return next;
+      });
+      setFrameCompletedMap((prev) => {
+        if (!(nodeKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[nodeKey];
+        return next;
+      });
+    }
+    setScenes(prev => prev.map((scene, index) => {
+      if (index !== sceneIndex) return scene;
+      const nextCands = removeCandidate(scene[frameKey].candidates);
+      return {
+        ...scene,
+        [frameKey]: {
+          ...scene[frameKey],
+          candidates: nextCands,
+          ...(nextCands.length === 0 && !isNodeJobRunning ? { isGenerating: false } : {}),
+        },
+      };
+    }));
 
     setCandidateModal((current) => {
       if (!current || current.kind !== "frame") return current;
@@ -5697,6 +5762,22 @@ export function CinemaFlowCanvas(props: {
     const remaining = (targetVideo.candidates ?? []).filter(
       (item, i) => i !== candIdx && (item.id !== removed.id || item.file_path !== removed.file_path),
     );
+    const vidKey = `video_${sceneIdx}`;
+    const isVideoJobRunning = Boolean(vidJobIdRef.current[vidKey] || vidAbortRef.current[vidKey]);
+    if (remaining.length === 0 && !isVideoJobRunning) {
+      setVideoTotalMap((prev) => {
+        if (!(vidKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[vidKey];
+        return next;
+      });
+      setVideoCompletedMap((prev) => {
+        if (!(vidKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[vidKey];
+        return next;
+      });
+    }
     setScenes((prev) =>
       prev.map((s, idx) => {
         if (idx !== sceneIdx || s.video.file_path) return s;
@@ -5705,7 +5786,11 @@ export function CinemaFlowCanvas(props: {
         );
         return {
           ...s,
-          video: { ...s.video, candidates: curRemaining },
+          video: {
+            ...s.video,
+            candidates: curRemaining,
+            ...(curRemaining.length === 0 && !isVideoJobRunning ? { isRendering: false } : {}),
+          },
         };
       }),
     );

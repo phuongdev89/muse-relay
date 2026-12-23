@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Sửa tiến độ ảo khi xóa phương án, hồi sinh phương án đã xóa và nối Asset Node vào kịch bản Canvas
+
+- Sửa xóa phương án ảnh/video trên Canvas (`CinemaFlowCanvas.tsx` `handleDeleteCandidate`, `handleDeleteVideoCandidate`, `pollActiveJobs`): khi xóa hết phương án trong lúc không có job chạy thì reset `isGenerating`/`isRendering` về `false` và xóa `frameTotalMap`/`frameCompletedMap`/`videoTotalMap`/`videoCompletedMap`, tránh hiện `0/1 xong` hoặc spinner giả.
+- Sửa lỗi phương án đã xóa hồi sinh sau reload/poll (`server/src/tools.ts` `updateProjectTx`): khi nhận `deleted_candidate_paths`, lọc bỏ các đường dẫn đã xóa khỏi `relay_tool_generation_jobs.results_json` bên cạnh `state_json`.
+- Khôi phục kéo nối `asset_k -> branch_i` (node kịch bản) và `asset_k -> root` trên Canvas (`CinemaFlowCanvas.tsx`, `CinemaFlowLlmCanvas.tsx` `sanitizeEdges`): giữ cạnh qua lưu/tải lại để mọi node ảnh/video thuộc scene được nối (`start_i`, `end_i`, `video_i`) đều nhận ảnh tài sản làm tham chiếu.
+- Bổ sung kiểm thử `server/tests/canvas-candidates-asset-edges.test.mts`.
+
 ## [Unreleased] - Hỗ trợ Desk Asset Node độc lập trên Studio/Gateway
 
 - Bổ sung `supports_asset_nodes: true` trong `GET /api/desk/v1/capabilities` (`server/src/deskAuth.ts`) và mở rộng `ASSET_KINDS` / `CinemaFlowAssetKind` hỗ trợ thêm `background` và `character` bên cạnh `prop`, `product`, `setting`, `other`.
