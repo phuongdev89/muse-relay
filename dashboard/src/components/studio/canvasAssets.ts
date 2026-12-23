@@ -394,6 +394,50 @@ export function resolveAssetRefPathsForTarget(
   return paths;
 }
 
+export type DependencyBadgeKind = "start" | "end" | "video" | "char" | "asset" | "neutral";
+
+export interface DependencyBadgeItem {
+  key: string;
+  kind: DependencyBadgeKind;
+  label: string;
+}
+
+export function inferPredecessorBadgeKind(label: string): DependencyBadgeKind {
+  const clean = label.trim();
+  if (/_(START|IMAGES)$/i.test(clean)) return "start";
+  if (/_END$/i.test(clean)) return "end";
+  if (/_VIDEO$/i.test(clean)) return "video";
+  return "neutral";
+}
+
+export function buildNodeDependencyBadges(opts: {
+  predecessorLabels?: ReadonlyArray<string>;
+  scopedCharacters?: ReadonlyArray<{ id: string; nameVi: string }>;
+  scopedAssets?: ReadonlyArray<{ index: number; asset: { id: string; nameVi: string } }>;
+}): DependencyBadgeItem[] {
+  const badges: DependencyBadgeItem[] = [];
+  const seen = new Set<string>();
+  const push = (kind: DependencyBadgeKind, rawLabel: string) => {
+    const label = rawLabel.trim();
+    if (!label) return;
+    const dedupeKey = `${kind}:${label.toLowerCase()}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    badges.push({ key: dedupeKey, kind, label });
+  };
+
+  for (const label of opts.predecessorLabels ?? []) {
+    push(inferPredecessorBadgeKind(label), label);
+  }
+  for (const ch of opts.scopedCharacters ?? []) {
+    push("char", ch.nameVi);
+  }
+  for (const { asset } of opts.scopedAssets ?? []) {
+    push("asset", asset.nameVi);
+  }
+  return badges;
+}
+
 export interface CanvasExtraProjectSettings {
   managerTimeoutSeconds?: number;
   qaPassScore?: number;

@@ -7,6 +7,10 @@ import test from "node:test";
 import express from "express";
 
 import {
+  buildNodeDependencyBadges,
+  resolveScopedAssetsForTarget,
+} from "../../dashboard/src/components/studio/canvasAssets.ts";
+import {
   MAX_INGREDIENTS_IMAGES,
   resolveIngredientImages,
 } from "../../dashboard/src/lib/studioTools.ts";
@@ -162,6 +166,62 @@ test("canvasJobProgress pure helpers: gen x3 immediate rows, pre-ID cancel, need
   assert.deepEqual(
     mergedGallery.map((m) => m.file_path),
     tenImages.map((m) => m.file_path),
+  );
+
+  // Mid-batch deletion: deleted image disappears from slotRows/grid immediately and stays excluded on sync
+  const deletedSet = new Set(["gw://x/2.png"]);
+  const gridAfterDelete = buildNodeGridItems(after1, [oldCand], deletedSet);
+  assert.deepEqual(
+    gridAfterDelete.map((g) => (g.kind === "placeholder" ? `ph:${g.slotRow.index}` : `cand:${g.candidate.file_path}`)),
+    ["cand:gw://x/0.png", "ph:1", "cand:gw://x/old.png"],
+  );
+  const reconciledWithDeleted = reconcileToolJobsIntoSlotRows(
+    [],
+    [
+      {
+        id: "job-del",
+        project_id: "p1",
+        scene_index: 0,
+        node_type: "start",
+        kind: "image",
+        status: "running",
+        expected_count: 2,
+        jobs: [
+          { index: 0, recipient: "a", muse_name: "A", status: "succeeded" },
+          { index: 1, recipient: "b", muse_name: "B", status: "running" },
+        ],
+        results: [{ index: 0, recipient: "a", muse_name: "A", file_paths: ["gw://x/2.png"], error: null }],
+        error: null,
+        created_at: "",
+        updated_at: "",
+      },
+    ],
+    new Set(),
+    deletedSet,
+  );
+  assert.deepEqual(reconciledWithDeleted.map((r) => [r.index, r.status]), [[1, "running"]]);
+
+  // Dependency badges: branch asset inheritance to start/end/video, source node colors, and dedupe
+  const assets = [{ id: "a0", nameVi: "Đèn lồng", kind: "prop" as const, prompt: "", candidates: [], selected: null }];
+  const edges = [{ id: "e1", from: "asset_0", to: "branch_0" }];
+  const inheritedStart = resolveScopedAssetsForTarget(assets, edges, [], "start_0");
+  const inheritedVideo = resolveScopedAssetsForTarget(assets, edges, [], "video_0");
+  assert.equal(inheritedStart.length, 1);
+  assert.equal(inheritedVideo.length, 1);
+  const badges = buildNodeDependencyBadges({
+    predecessorLabels: ["S9_IMAGES", "S01_END", "S01_VIDEO"],
+    scopedCharacters: [{ id: "c1", nameVi: "Tiểu Hồ" }],
+    scopedAssets: [...inheritedStart, ...inheritedVideo],
+  });
+  assert.deepEqual(
+    badges.map((b) => [b.kind, b.label]),
+    [
+      ["start", "S9_IMAGES"],
+      ["end", "S01_END"],
+      ["video", "S01_VIDEO"],
+      ["char", "Tiểu Hồ"],
+      ["asset", "Đèn lồng"],
+    ],
   );
 });
 

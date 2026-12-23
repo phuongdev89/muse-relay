@@ -224,6 +224,7 @@ export function reconcileToolJobsIntoSlotRows(
   prevRows: CanvasJobSlotRow[],
   jobs: ToolGenerationJob[],
   locallyCancelledSlotKeys: ReadonlySet<string>,
+  deletedPaths?: ReadonlySet<string>,
   nowIso = new Date().toISOString(),
 ): CanvasJobSlotRow[] {
   if (jobs.length === 0) return prevRows;
@@ -250,6 +251,9 @@ export function reconcileToolJobsIntoSlotRows(
       const prev = existingByKey.get(idKey);
       const res = resultByIndex.get(index);
       const firstPath = res?.file_paths.find((p) => p.trim().length > 0)?.trim();
+      if (firstPath && deletedPaths?.has(firstPath)) {
+        continue;
+      }
       if (firstPath) {
         batchRows.push({
           key: idKey,
@@ -304,11 +308,12 @@ export function reconcileToolJobsIntoSlotRows(
 export function buildNodeGridItems(
   nodeSlotRows: CanvasJobSlotRow[],
   existingCandidates: CinemaFlowMediaRef[],
+  deletedPaths?: ReadonlySet<string>,
 ): CanvasNodeGridItem[] {
   const orderedSlots = [...nodeSlotRows].sort((a, b) => a.index - b.index);
   const candidateIndexByPath = new Map<string, number>();
   existingCandidates.forEach((cand, idx) => {
-    if (cand.file_path && !candidateIndexByPath.has(cand.file_path)) {
+    if (cand.file_path && !deletedPaths?.has(cand.file_path) && !candidateIndexByPath.has(cand.file_path)) {
       candidateIndexByPath.set(cand.file_path, idx);
     }
   });
@@ -317,7 +322,7 @@ export function buildNodeGridItems(
   const items: CanvasNodeGridItem[] = [];
 
   for (const row of orderedSlots) {
-    if (row.resultRef && row.resultRef.file_path) {
+    if (row.resultRef && row.resultRef.file_path && !deletedPaths?.has(row.resultRef.file_path)) {
       usedPaths.add(row.resultRef.file_path);
       const matchedIdx = candidateIndexByPath.get(row.resultRef.file_path);
       const candidate =
@@ -328,7 +333,7 @@ export function buildNodeGridItems(
         candidate,
         candidateIndex: matchedIdx ?? -1,
       });
-    } else {
+    } else if (!row.resultRef) {
       items.push({
         kind: "placeholder",
         key: `slot_ph_${row.key}`,
@@ -338,7 +343,7 @@ export function buildNodeGridItems(
   }
 
   existingCandidates.forEach((cand, idx) => {
-    if (cand.file_path && usedPaths.has(cand.file_path)) return;
+    if (cand.file_path && (usedPaths.has(cand.file_path) || deletedPaths?.has(cand.file_path))) return;
     items.push({
       kind: "candidate",
       key: `cand_${cand.id}`,

@@ -35,6 +35,7 @@ import { MediaObjective } from "../studio/MediaObjective";
 import {
   MAX_VIDEO_REF_PATHS,
   buildCanvasExportPayload,
+  buildNodeDependencyBadges,
   getSampleCanvasJsonData,
   isAssetNodeKey,
   parseAssetNodeKey,
@@ -3210,6 +3211,7 @@ export function CinemaFlowCanvas(props: {
           prev,
           applicableJobs,
           locallyCancelledSlotKeysRef.current,
+          deletedCandidatePathsRef.current,
         ),
       );
 
@@ -3286,7 +3288,7 @@ export function CinemaFlowCanvas(props: {
         if (!isMountedRef.current || activeProjectIdRef.current !== targetProjectId) return;
         if (syncedJob) {
           setSlotRows((prev) =>
-            reconcileToolJobsIntoSlotRows(prev, [syncedJob], locallyCancelledSlotKeysRef.current),
+            reconcileToolJobsIntoSlotRows(prev, [syncedJob], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current),
           );
           if (!sseOwnedJobIdsRef.current.has(jobId) && !trackedJobIdsRef.current.has(jobId)) {
             trackedJobIdsRef.current.add(jobId);
@@ -3300,7 +3302,7 @@ export function CinemaFlowCanvas(props: {
 
       if (res.job) {
         setSlotRows((prev) =>
-          reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current),
+          reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current),
         );
       }
       if (res.error) toast(res.error);
@@ -3345,7 +3347,7 @@ export function CinemaFlowCanvas(props: {
       if (!res.ok || res.error) {
         if (res.job) {
           setSlotRows((prev) =>
-            reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current).map((r) =>
+            reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current).map((r) =>
               r.key === row.key ? { ...r, pendingAction: null } : r,
             ),
           );
@@ -3384,7 +3386,7 @@ export function CinemaFlowCanvas(props: {
       if (!res.ok || res.error) {
         if (res.job) {
           setSlotRows((prev) =>
-            reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current).map((r) =>
+            reconcileToolJobsIntoSlotRows(prev, [res.job!], locallyCancelledSlotKeysRef.current, deletedCandidatePathsRef.current).map((r) =>
               r.key === row.key ? { ...r, pendingAction: null } : r,
             ),
           );
@@ -5098,7 +5100,10 @@ export function CinemaFlowCanvas(props: {
     if (deletedIndex < 0) return;
 
     deletedCandidateIdsRef.current.add(candidate.id);
-    if (candidate.file_path) deletedCandidatePathsRef.current.add(candidate.file_path);
+    if (candidate.file_path) {
+      deletedCandidatePathsRef.current.add(candidate.file_path);
+      setSlotRows((prev) => prev.filter((r) => !r.resultRef || r.resultRef.file_path !== candidate.file_path));
+    }
 
     const removeCandidate = (items: CinemaFlowMediaRef[]) => items.filter(item =>
       item.id !== candidate.id || item.file_path !== candidate.file_path);
@@ -5182,6 +5187,9 @@ export function CinemaFlowCanvas(props: {
       }
     }
     const removedPath = removed?.file_path?.trim();
+    if (removedPath) {
+      setSlotRows((prev) => prev.filter((r) => !r.resultRef || r.resultRef.file_path !== removedPath));
+    }
     const nextImgs = current.filter((item, i) =>
       removedPath ? item.file_path.trim() !== removedPath : i !== imgIdx,
     );
@@ -6043,6 +6051,7 @@ export function CinemaFlowCanvas(props: {
     deletedCandidateIdsRef.current.add(removed.id);
     if (removed.file_path) {
       deletedCandidatePathsRef.current.add(removed.file_path);
+      setSlotRows((prev) => prev.filter((r) => !r.resultRef || r.resultRef.file_path !== removed.file_path));
     }
     const remaining = (targetVideo.candidates ?? []).filter(
       (item, i) => i !== candIdx && (item.id !== removed.id || item.file_path !== removed.file_path),
@@ -6661,6 +6670,75 @@ export function CinemaFlowCanvas(props: {
       handleDeleteVideoCandidate(candidateModal.sceneIndex, candidateModal.candidateIndex);
     } else {
       handleDeleteCandidate(candidateModal);
+    }
+  };
+
+  const canDeletePreviewMedia = Boolean(
+    previewMedia &&
+      previewMedia.type === "image" &&
+      !managerRunning &&
+      !candidateApprovalBusy &&
+      !llmImageBusy,
+  );
+
+  const handleDeletePreviewMedia = () => {
+    if (!previewMedia || previewMedia.type !== "image" || !canDeletePreviewMedia) return;
+    const nk = previewMedia.nodeKey ?? "";
+    const targetPath = previewMedia.file_path;
+
+    const assetIdx = parseAssetNodeKey(nk);
+    if (assetIdx !== null) {
+      const targetAsset = assetsRef.current[assetIdx];
+      if (targetAsset?.selected?.file_path === targetPath) {
+        deletedCandidateIdsRef.current.add(targetAsset.selected.id);
+        deletedCandidatePathsRef.current.add(targetPath);
+        setAssets((prev) =>
+          prev.map((a, i) => (i === assetIdx ? { ...a, selected: null } : a)),
+        );
+      }
+      setPreviewMedia(null);
+      return;
+    }
+
+    if (isCharacterNodeKey(nk)) {
+      const charId = normalizeCharacterNodeKey(nk);
+      setCharacters((prev) =>
+        prev.map((c) =>
+          c.id === charId
+            ? { ...c, images: c.images.filter((img) => img.file_path !== targetPath) }
+            : c,
+        ),
+      );
+      setPreviewMedia(null);
+      return;
+    }
+
+    const frameMatch = /^(start|end)_(\d+)$/.exec(nk);
+    if (frameMatch) {
+      const frameType = frameMatch[1] as "start" | "end";
+      const sceneIdx = Number(frameMatch[2]);
+      if (isIngredients && frameType === "start") {
+        const targetFrame = scenesRef.current[sceneIdx]?.startFrame;
+        const currentImgs = resolveIngredientImages(targetFrame);
+        const matchIdx = currentImgs.findIndex((img) => img.file_path === targetPath);
+        const matched = matchIdx >= 0 ? currentImgs[matchIdx] : { id: "", file_path: targetPath, created_at: "" };
+        handleRemoveIngredientImage(sceneIdx, matchIdx, matched);
+        const remaining = currentImgs.filter((img) => img.file_path !== targetPath);
+        const nextIdx = candidateIndexAfterDeletion(remaining, Math.max(0, matchIdx));
+        const nextImg = remaining[nextIdx];
+        setPreviewMedia(
+          nextImg
+            ? {
+                ...previewMedia,
+                file_path: nextImg.file_path,
+                museName: nextImg.muse_name,
+              }
+            : null,
+        );
+      } else {
+        handleClearSelectedFrame(sceneIdx, frameType);
+        setPreviewMedia(null);
+      }
     }
   };
 
@@ -8074,12 +8152,20 @@ export function CinemaFlowCanvas(props: {
                   </div>
                 </div>
                 <div className="cf-node-body nodrag">
-                  {scopedChars.length > 0 && (
-                    <div className="cf-dep-bar cf-dep-bar-char" title={scopedChars.map((c) => c.nameVi).join(", ")}>
-                      <span>{t("cf.charScopedRef")}</span>
-                      <strong>{scopedChars.map((c) => c.nameVi).join(", ")}</strong>
-                    </div>
-                  )}
+                  {(() => {
+                    const assetDeps = buildNodeDependencyBadges({ scopedCharacters: scopedChars });
+                    if (assetDeps.length === 0) return null;
+                    const title = assetDeps.map((d) => d.label).join(", ");
+                    return (
+                      <div className="cf-dep-row" title={title}>
+                        {assetDeps.map((dep) => (
+                          <span key={dep.key} className={`cf-dep-badge kind-${dep.kind}`} title={dep.label}>
+                            {dep.label}
+                          </span>
+                        ))}
+                      </div>
+                    );
+                  })()}
                   {asset.selected ? (
                     <div
                       className="cf-selected-media"
@@ -8285,6 +8371,7 @@ export function CinemaFlowCanvas(props: {
               const frameGridItems = buildNodeGridItems(
                 slotRowsByNodeKey[nodeKey] ?? [],
                 isIngNode ? ingredientImages : frame.candidates,
+                deletedCandidatePathsRef.current,
               );
               return (
                 <div
@@ -8371,10 +8458,6 @@ export function CinemaFlowCanvas(props: {
                         onClick={() => handleTriggerFrameUpload(idx, frameType)}
                       />
                     )}
-                    <div className="cf-dep-bar" title={status.predecessorLabel}>
-                      <span>{t("cf.dependsOn")}</span>
-                      <strong>{status.predecessorLabel}</strong>
-                    </div>
                     {(() => {
                       const scopedChars = resolveScopedCharactersForTarget(
                         characters,
@@ -8382,12 +8465,26 @@ export function CinemaFlowCanvas(props: {
                         nodeKey,
                         assets,
                       );
-                      if (scopedChars.length === 0) return null;
-                      const names = scopedChars.map((c) => c.nameVi).join(", ");
+                      const scopedAssets = resolveScopedAssetsForTarget(
+                        assets,
+                        imageEdges,
+                        videoEdges,
+                        nodeKey,
+                      );
+                      const frameDeps = buildNodeDependencyBadges({
+                        predecessorLabels: [status.predecessorLabel],
+                        scopedCharacters: scopedChars,
+                        scopedAssets,
+                      });
+                      if (frameDeps.length === 0) return null;
+                      const title = frameDeps.map((d) => d.label).join(", ");
                       return (
-                        <div className="cf-dep-bar cf-dep-bar-char" title={names}>
-                          <span>{t("cf.charScopedRef")}</span>
-                          <strong>{names}</strong>
+                        <div className="cf-dep-row" title={title}>
+                          {frameDeps.map((dep) => (
+                            <span key={dep.key} className={`cf-dep-badge kind-${dep.kind}`} title={dep.label}>
+                              {dep.label}
+                            </span>
+                          ))}
                         </div>
                       );
                     })()}
@@ -8750,24 +8847,23 @@ export function CinemaFlowCanvas(props: {
                         <h4 className="cf-branch-title" title={scene.plan.nameVi}>
                           {scene.plan.nameVi}
                         </h4>
-                        {branchChars.length > 0 && (
-                          <div
-                            className="cf-dep-bar cf-dep-bar-char"
-                            title={branchChars.map((c) => c.nameVi).join(", ")}
-                          >
-                            <span>{t("cf.charScopedRef")}</span>
-                            <strong>{branchChars.map((c) => c.nameVi).join(", ")}</strong>
-                          </div>
-                        )}
-                        {branchAssets.length > 0 && (
-                          <div
-                            className="cf-dep-bar cf-dep-bar-asset"
-                            title={branchAssets.map((a) => a.asset.nameVi).join(", ")}
-                          >
-                            <span>{lang === "vi" ? "Tài sản:" : "Assets:"}</span>
-                            <strong>{branchAssets.map((a) => a.asset.nameVi).join(", ")}</strong>
-                          </div>
-                        )}
+                        {(() => {
+                          const branchDeps = buildNodeDependencyBadges({
+                            scopedCharacters: branchChars,
+                            scopedAssets: branchAssets,
+                          });
+                          if (branchDeps.length === 0) return null;
+                          const title = branchDeps.map((d) => d.label).join(", ");
+                          return (
+                            <div className="cf-dep-row" title={title}>
+                              {branchDeps.map((dep) => (
+                                <span key={dep.key} className={`cf-dep-badge kind-${dep.kind}`} title={dep.label}>
+                                  {dep.label}
+                                </span>
+                              ))}
+                            </div>
+                          );
+                        })()}
                         <div className="cf-branch-meta nowheel">
                           <p title={scene.plan.stateChange}>
                             <strong>{t("cf.stateChangeLabel")}</strong> {scene.plan.stateChange}
@@ -8824,6 +8920,7 @@ export function CinemaFlowCanvas(props: {
                   const vidGridItems = buildNodeGridItems(
                     slotRowsByNodeKey[`video_${idx}`] ?? [],
                     vidCandidates,
+                    deletedCandidatePathsRef.current,
                   );
                   return (
                     <div
@@ -8862,31 +8959,36 @@ export function CinemaFlowCanvas(props: {
 
                       <div className="cf-node-body nodrag">
                         {(() => {
+                          const vidNodeKey = `video_${idx}`;
                           const vidChars = resolveScopedCharactersForTarget(
                             characters,
                             characterEdges,
-                            `video_${idx}`,
+                            vidNodeKey,
                             assets,
                           );
-                          if (vidChars.length === 0) return null;
-                          const names = vidChars.map((c) => c.nameVi).join(", ");
+                          const vidAssets = resolveScopedAssetsForTarget(
+                            assets,
+                            imageEdges,
+                            videoEdges,
+                            vidNodeKey,
+                          );
+                          const vidDeps = buildNodeDependencyBadges({
+                            predecessorLabels: vidStatus.refLabels,
+                            scopedCharacters: vidChars,
+                            scopedAssets: vidAssets,
+                          });
+                          if (vidDeps.length === 0) return null;
+                          const title = vidDeps.map((d) => d.label).join(", ");
                           return (
-                            <div className="cf-dep-bar cf-dep-bar-char" title={names}>
-                              <span>{t("cf.charScopedRef")}</span>
-                              <strong>{names}</strong>
+                            <div className="cf-dep-row" title={title}>
+                              {vidDeps.map((dep) => (
+                                <span key={dep.key} className={`cf-dep-badge kind-${dep.kind}`} title={dep.label}>
+                                  {dep.label}
+                                </span>
+                              ))}
                             </div>
                           );
                         })()}
-                        {vidStatus.refLabels.length > 0 && (
-                          <div
-                            className="cf-dep-bar cf-dep-bar-video"
-                            title={vidStatus.refLabels.join(", ")}
-                          >
-                            <span>
-                              {t("cf.videoRefBadge", { refs: vidStatus.refLabels.join(", ") })}
-                            </span>
-                          </div>
-                        )}
 
                         <div className="cf-video-stage">
                           {scene.video.file_path ? (
@@ -9219,6 +9321,17 @@ export function CinemaFlowCanvas(props: {
             candidateModal ? (
               <div className="actions cf-preview-actions">
                 <div className="cf-preview-actions-group">
+                  {previewMedia?.type === "image" && (
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      disabled={!canDeletePreviewMedia}
+                      onClick={handleDeletePreviewMedia}
+                    >
+                      <TrashIcon size={14} />
+                      <span>{t("common.delete")}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn"
@@ -9279,6 +9392,17 @@ export function CinemaFlowCanvas(props: {
                   />
                 </div>
                 <div className="cf-preview-actions-group">
+                  {previewMedia?.type === "image" && (
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      disabled={!canDeletePreviewMedia}
+                      onClick={handleDeletePreviewMedia}
+                    >
+                      <TrashIcon size={14} />
+                      <span>{t("common.delete")}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn"

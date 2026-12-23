@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Modal preview luôn có nút Xóa, xóa ảnh giữa batch và badge phụ thuộc một hàng
+
+- Bổ sung nút Xóa (`handleDeletePreviewMedia`) cho `previewMedia` ảnh trong `CinemaFlowCanvas.tsx` (hỗ trợ ảnh đã chọn trên node frame, Ingredients, tài sản và nhân vật), đồng thời lọc `deletedCandidatePathsRef` khỏi `reconcileToolJobsIntoSlotRows` / `buildNodeGridItems` và `slotRows` để ảnh xóa giữa lượt tạo biến mất ngay và không xuất hiện lại khi đồng bộ hoặc hoàn tất.
+- Nối `resolveScopedAssetsForTarget` vào node ảnh (`start_i`/`end_i`) và `video_i` để hiển thị tài sản kế thừa từ `branch_i`/`root`, gộp phụ thuộc (node trước, nhân vật, tài sản) thành một hàng badge (`buildNodeDependencyBadges` trong `canvasAssets.ts`, `.cf-dep-row` / `.cf-dep-badge` trong `CinemaFlowCanvas.css`) theo màu node nguồn (`S*_IMAGES` xanh dương, `S*_END` tím, `S*_VIDEO` vàng cam, nhân vật hồng, tài sản xanh ngọc) có khử trùng, và tăng độ đậm viền node.
+
 ## [Unreleased] - Gộp một lưới ảnh cho node Ingredients và giữ thứ tự slot khi hoàn tất
 
 - Gộp hai tab Phương án và Ảnh đã chọn trong node Ingredients (`dashboard/src/components/views/CinemaFlowCanvas.tsx`, `dashboard/src/lib/studioTools.ts`) thành một lưới `CanvasCandidateGrid` duy nhất: hợp nhất và khử trùng `candidates`, `selectedImages` và `selected` khi mở project cũ, cho phép giữ tạm trên 5 ảnh (như gen x10) để người dùng tự xóa trong khi vẫn giữ giới hạn tối đa 5 ảnh khi tạo video và hiển thị cảnh báo vượt mức.
