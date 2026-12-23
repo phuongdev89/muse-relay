@@ -43,6 +43,7 @@ import {
   isRenderableImageEdge,
   isRenderableVideoEdge,
   remapAssetKeysAfterDelete,
+  remapDeletedNodePathsAfterAssetDelete,
   removeImageFromAsset,
   removeImageFromFrame,
   resolveAssetImagePath,
@@ -2433,6 +2434,10 @@ export function CinemaFlowCanvas(props: {
 
   const handleDeleteAsset = useCallback((idx: number) => {
     setAssets((prev) => prev.filter((_, i) => i !== idx));
+    deletedNodePathsRef.current = remapDeletedNodePathsAfterAssetDelete(
+      idx,
+      deletedNodePathsRef.current,
+    );
     const remappedImg = remapAssetKeysAfterDelete(idx, imageEdgesRef.current, nodePositions);
     const remappedVid = remapAssetKeysAfterDelete(idx, videoEdgesRef.current, {});
     setImageEdges(remappedImg.edges);

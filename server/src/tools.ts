@@ -3539,18 +3539,43 @@ function preserveStaleAssetsAndCharacters(
       setNext({ assets: srvAssets });
     } else {
       const mergedAssets: unknown[] = [];
+      const srvAssetByUid = new Map<string, Record<string, unknown>>();
+      const srvAssetById = new Map<string, Record<string, unknown>>();
+      for (const raw of srvAssets) {
+        if (!isRecord(raw)) continue;
+        if (typeof raw.uid === "string" && raw.uid.trim()) srvAssetByUid.set(raw.uid.trim(), raw);
+        if (typeof raw.id === "string" && raw.id.trim()) srvAssetById.set(raw.id.trim(), raw);
+      }
       const maxLen = Math.max(srvAssets.length, cliAssets.length);
       for (let i = 0; i < maxLen; i++) {
-        const srvAsset = srvAssets[i];
         const cliAsset = cliAssets[i];
+        const rawSrvAtIdx = srvAssets[i];
         if (!isRecord(cliAsset)) {
-          if (srvAsset !== undefined) mergedAssets.push(srvAsset);
+          if (i >= cliAssets.length && rawSrvAtIdx !== undefined) {
+            const srvUid = isRecord(rawSrvAtIdx) && typeof rawSrvAtIdx.uid === "string" ? rawSrvAtIdx.uid.trim() : "";
+            const srvId = isRecord(rawSrvAtIdx) && typeof rawSrvAtIdx.id === "string" ? rawSrvAtIdx.id.trim() : "";
+            const matchedInCli = cliAssets.some(
+              (c) => isRecord(c) && ((srvUid && c.uid === srvUid) || (srvId && c.id === srvId)),
+            );
+            if (!matchedInCli) mergedAssets.push(rawSrvAtIdx);
+          }
           continue;
         }
-        if (!isRecord(srvAsset)) {
+        const cliUid = typeof cliAsset.uid === "string" ? cliAsset.uid.trim() : "";
+        const cliId = typeof cliAsset.id === "string" ? cliAsset.id.trim() : "";
+        const matchedSrv =
+          (cliUid ? srvAssetByUid.get(cliUid) : undefined) ??
+          (cliId ? srvAssetById.get(cliId) : undefined) ??
+          (isRecord(rawSrvAtIdx) &&
+          !(typeof rawSrvAtIdx.uid === "string" && cliUid && rawSrvAtIdx.uid.trim() !== cliUid) &&
+          !(typeof rawSrvAtIdx.id === "string" && cliId && rawSrvAtIdx.id.trim() !== cliId)
+            ? rawSrvAtIdx
+            : undefined);
+        if (!matchedSrv) {
           mergedAssets.push(cliAsset);
           continue;
         }
+        const srvAsset = matchedSrv;
         const nextAsset: Record<string, unknown> = { ...cliAsset };
         const assetKey = `asset_${i}`;
         const srvSelPath = extractSelectedFilePath(srvAsset);

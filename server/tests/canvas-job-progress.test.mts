@@ -8,6 +8,7 @@ import express from "express";
 
 import {
   buildNodeDependencyBadges,
+  remapDeletedNodePathsAfterAssetDelete,
   removeImageFromAsset,
   removeImageFromFrame,
   resolveScopedAssetsForTarget,
@@ -342,14 +343,22 @@ test("canvasJobProgress pure helpers: gen x3 immediate rows, pre-ID cancel, need
     undefined,
     nodeDeleted,
   );
-  assert.deepEqual(
-    scopedReconciled.map((r) => [r.nodeKey, r.index, r.resultRef?.file_path ?? null]),
-    [
-      ["start_0", 1, null],
-      ["start_1", 0, sharedPath],
-      ["start_1", 1, null],
-    ],
-  );
+  assert.deepEqual(scopedReconciled.map((r) => [r.nodeKey, r.index, r.resultRef?.file_path ?? null]), [
+    ["start_0", 1, null],
+    ["start_1", 0, sharedPath],
+    ["start_1", 1, null],
+  ]);
+
+  // Remap deletedNodePaths when asset_0 is deleted: asset_0 mark dropped, asset_2 -> asset_1, start_0 kept
+  const beforeRemap = new Map<string, Set<string>>([
+    ["asset_0", new Set([sharedPath])],
+    ["asset_2", new Set(["gw://other/keep-mark.png"])],
+    ["start_0", new Set(["gw://s/0.png"])],
+  ]);
+  const afterRemap = remapDeletedNodePathsAfterAssetDelete(0, beforeRemap);
+  assert.equal(afterRemap.has("asset_0"), false);
+  assert.deepEqual(Array.from(afterRemap.get("asset_1") ?? []), ["gw://other/keep-mark.png"]);
+  assert.deepEqual(Array.from(afterRemap.get("start_0") ?? []), ["gw://s/0.png"]);
 });
 
 test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs_review resubmit/cancel, 409 error, and isolation", async () => {
@@ -790,6 +799,51 @@ test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs
     }).then((r) => r.json()) as { project: { state: { scenes: Array<{ startFrame: { selected: { file_path: string } | null }; endFrame: { selected: { file_path: string } | null } }> } } };
     assert.equal(reloaded.project.state.scenes[0]!.startFrame.selected, null);
     assert.equal(reloaded.project.state.scenes[0]!.endFrame.selected?.file_path, sharedFile);
+
+    // 9) Asset delete + index shift (asset_1 -> asset_0) preserves sharedFile on surviving asset across stale autosave + reload
+    const assetSeedState = {
+      ...reloaded.project.state,
+      assets: [
+        { id: "asset-a0", uid: "uid-a0", nameVi: "Asset 0", kind: "prop", prompt: "", candidates: [], selected: { id: "as0", file_path: sharedFile } },
+        { id: "asset-a1", uid: "uid-a1", nameVi: "Asset 1", kind: "prop", prompt: "", candidates: [], selected: { id: "as1", file_path: sharedFile } },
+      ],
+    };
+    const assetSeedRes = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({ state: assetSeedState }),
+    }).then((r) => r.json()) as { project: { state_revision: number } };
+
+    // Delete sharedFile on asset_0, then delete asset_0 node -> asset_1 shifts to asset_0, remapped marks drop asset_0
+    const remappedAfterAsset0Delete = remapDeletedNodePathsAfterAssetDelete(
+      0,
+      new Map([["asset_0", new Set([sharedFile])]]),
+    );
+    const serializedRemapped: Record<string, string[]> = {};
+    for (const [k, s] of remappedAfterAsset0Delete.entries()) {
+      if (s.size > 0) serializedRemapped[k] = Array.from(s);
+    }
+    const afterAsset0DeleteState = {
+      ...assetSeedState,
+      assets: [assetSeedState.assets[1]],
+    };
+    const patchAssetRes = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        state: afterAsset0DeleteState,
+        deleted_node_paths: serializedRemapped,
+        base_state_revision: Math.max(0, assetSeedRes.project.state_revision - 1),
+      }),
+    });
+    assert.equal(patchAssetRes.status, 200);
+
+    const reloadedAfterAssetDelete = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }).then((r) => r.json()) as { project: { state: { assets: Array<{ id: string; selected: { file_path: string } | null }> } } };
+    const survivingA1 = reloadedAfterAssetDelete.project.state.assets.find((a) => a.id === "asset-a1");
+    assert.ok(survivingA1);
+    assert.equal(survivingA1.selected?.file_path, sharedFile);
 
     sseController.abort();
     await genRes.body?.cancel().catch(() => {});

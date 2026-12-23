@@ -133,6 +133,25 @@ export function remapAssetKeysAfterDelete(
   return { edges: nextEdges, nodePositions: nextPositions };
 }
 
+export function remapDeletedNodePathsAfterAssetDelete(
+  deletedIdx: number,
+  deletedNodePaths: ReadonlyMap<string, Set<string>>,
+): Map<string, Set<string>> {
+  const next = new Map<string, Set<string>>();
+  for (const [key, set] of deletedNodePaths.entries()) {
+    if (set.size === 0) continue;
+    const mapped = remapAssetKey(key, deletedIdx);
+    if (!mapped) continue;
+    const existing = next.get(mapped);
+    if (existing) {
+      for (const path of set) existing.add(path);
+    } else {
+      next.set(mapped, new Set(set));
+    }
+  }
+  return next;
+}
+
 function toPersistedAsset(asset: CinemaFlowAssetState, deletedPaths: ReadonlySet<string>): CinemaFlowAssetState {
   return {
     ...(asset.uid ? { uid: asset.uid } : {}),
