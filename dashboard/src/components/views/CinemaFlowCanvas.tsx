@@ -890,11 +890,13 @@ function buildPersistableSnapshot(params: {
           ? { selectedImages: s.startFrame.selectedImages }
           : {}),
         isExactVisualReuse: Boolean(s.startFrame.isExactVisualReuse),
+        ...(s.startFrame.locked ? { locked: true } : {}),
       },
       endFrame: {
         prompt: s.endFrame.prompt,
         candidates: s.endFrame.candidates,
         selected: s.endFrame.selected,
+        ...(s.endFrame.locked ? { locked: true } : {}),
       },
       video: {
         file_path: s.video.file_path,
@@ -904,6 +906,7 @@ function buildPersistableSnapshot(params: {
         ...(s.video.lastRenderDuration != null
           ? { lastRenderDuration: s.video.lastRenderDuration }
           : {}),
+        ...(s.video.locked ? { locked: true } : {}),
         customVideoPrompt: s.video.customVideoPrompt ?? s.plan.videoPrompt,
       },
     })),
@@ -5439,16 +5442,16 @@ export function CinemaFlowCanvas(props: {
   };
 
   const handleClearSelectedFrame = (sceneIdx: number, frameType: "start" | "end") => {
+    const targetFrame =
+      frameType === "start"
+        ? scenesRef.current[sceneIdx]?.startFrame
+        : scenesRef.current[sceneIdx]?.endFrame;
+    if (targetFrame?.locked) return;
     const frameKey = `${sceneIdx}_${frameType}`;
     genTokenRef.current[frameKey] = (genTokenRef.current[frameKey] ?? 0) + 1;
     genAbortRef.current[frameKey]?.abort();
     delete genAbortRef.current[frameKey];
     cancelNodeJob("frame", frameKey);
-
-    const targetFrame =
-      frameType === "start"
-        ? scenesRef.current[sceneIdx]?.startFrame
-        : scenesRef.current[sceneIdx]?.endFrame;
     const targetNodeKey = `${frameType}_${sceneIdx}`;
     if (targetFrame?.selected) {
       deletedCandidateIdsRef.current.add(targetFrame.selected.id);
@@ -6438,13 +6441,14 @@ export function CinemaFlowCanvas(props: {
   };
 
   const handleDeleteVideo = (sceneIdx: number) => {
+    const targetVideo = scenesRef.current[sceneIdx]?.video;
+    if (targetVideo?.locked) return;
     const vidKey = `video_${sceneIdx}`;
     vidTokenRef.current[vidKey] = (vidTokenRef.current[vidKey] ?? 0) + 1;
     vidAbortRef.current[vidKey]?.abort();
     delete vidAbortRef.current[vidKey];
     cancelNodeJob("video", vidKey);
 
-    const targetVideo = scenesRef.current[sceneIdx]?.video;
     if (targetVideo?.file_path) {
       markDeletedForNode(`video_${sceneIdx}`, targetVideo.file_path);
     }
@@ -9119,7 +9123,11 @@ export function CinemaFlowCanvas(props: {
                             <button
                               type="button"
                               className="danger"
-                              onClick={() => handleClearSelectedFrame(idx, frameType)}
+                              disabled={Boolean(frame.locked)}
+                              onClick={() => {
+                                if (frame.locked) return;
+                                handleClearSelectedFrame(idx, frameType);
+                              }}
                               title="Clear"
                             >
                               <TrashIcon size={13} />
