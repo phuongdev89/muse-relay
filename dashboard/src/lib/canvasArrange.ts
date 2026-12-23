@@ -497,9 +497,7 @@ export function mergeRefreshedProjectMedia(params: {
       const localSelectionDirty = localSelPath !== savedSelPath;
 
       let nextSelected = localFrame.selected;
-      if (!localSelectionDirty && srvSel && srvSel.file_path !== localSelPath) {
-        nextSelected = srvSel;
-      } else if (!localFrame.selected && srvSel) {
+      if (!localSelectionDirty && (srvSel?.file_path ?? null) !== localSelPath) {
         nextSelected = srvSel;
       }
 
@@ -566,7 +564,7 @@ export function mergeRefreshedProjectMedia(params: {
     let nextMuseRecipient = localVideo.muse_recipient;
     let nextMuseName = localVideo.muse_name;
 
-    if (srvVidPath && (!localVidPath || (!localVideoDirty && srvVidPath !== localVidPath))) {
+    if (!localVideoDirty && srvVidPath !== localVidPath) {
       nextVideoPath = srvVidPath;
       nextMuseRecipient = srvVideo.muse_recipient ?? localVideo.muse_recipient;
       nextMuseName = srvVideo.muse_name ?? localVideo.muse_name;
@@ -697,9 +695,9 @@ export function mergeRefreshedProjectMedia(params: {
     const savedSelPath = savedAsset?.selected?.file_path ?? null;
     const localDirty = localSelPath !== savedSelPath;
     const nextSelected =
-      !localDirty && srvSel?.file_path !== localSelPath
+      !localDirty && (srvSel?.file_path ?? null) !== localSelPath
         ? srvSel
-        : (!localAsset.selected && srvSel ? srvSel : localAsset.selected);
+        : localAsset.selected;
     const nextNameVi =
       savedAsset && localAsset.nameVi === savedAsset.nameVi && srvAsset.nameVi !== localAsset.nameVi
         ? srvAsset.nameVi

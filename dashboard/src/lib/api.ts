@@ -3351,10 +3351,12 @@ function subscribeUpdates(
   let stopped = false;
   let retryTimer: number | null = null;
   let backoffMs = 1000;
-  let hasConnectedOnce = false;
+  let hasAttemptedConnect = false;
 
   const connect = async () => {
     if (stopped || controller.signal.aborted) return;
+    const isReconnect = hasAttemptedConnect;
+    hasAttemptedConnect = true;
     try {
       const res = await fetch(
         path,
@@ -3378,10 +3380,9 @@ function subscribeUpdates(
       }
 
       backoffMs = 1500;
-      if (hasConnectedOnce) {
+      if (isReconnect) {
         onReconnect?.();
       }
-      hasConnectedOnce = true;
       await readSseJsonStream(res.body, (eventName, parsed) => {
         if (stopped || controller.signal.aborted) return;
         if (eventName !== "update") return;

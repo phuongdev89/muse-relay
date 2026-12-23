@@ -96,6 +96,49 @@ test("mergeRefreshedProjectMedia: syncs Desk asset add/update/delete while prese
   );
 });
 
+test("mergeRefreshedProjectMedia: keeps locally deselected frame/asset/video null on Desk refresh", () => {
+  const savedScene = mkScene("S01");
+  savedScene.startFrame.selected = { id: "sf-1", file_path: "gw://sf/1.png", created_at: "" };
+  savedScene.video.file_path = "gw://vid/1.mp4";
+
+  const localScene = mkScene("S01");
+  localScene.startFrame.selected = null; // user deselected locally, not yet saved
+  localScene.video.file_path = null; // user cleared video locally, not yet saved
+
+  const serverScene = mkScene("S01");
+  serverScene.startFrame.selected = { id: "sf-1", file_path: "gw://sf/1.png", created_at: "" };
+  serverScene.video.file_path = "gw://vid/1.mp4";
+
+  const savedSnapshot: CinemaFlowProjectState = {
+    topicInput: "",
+    sceneCount: 1,
+    aspectRatio: "9:16",
+    genCountPerNode: 1,
+    videoAspectRatio: "9:16",
+    videoGenCountPerNode: 1,
+    defaultVideoDuration: 8,
+    autoSequential: false,
+    autoReuseImages: false,
+    scenes: [savedScene],
+    assets: [mkAsset("a0", "Asset 0", "gw://a0/1.png")],
+  };
+
+  const localDeselectedAsset = mkAsset("a0", "Asset 0"); // selected: null locally
+
+  const merged = mergeRefreshedProjectMedia({
+    prevScenes: [localScene],
+    prevAssets: [localDeselectedAsset],
+    serverScenes: [serverScene],
+    serverAssets: [mkAsset("a0", "Asset 0", "gw://a0/1.png")],
+    lastSavedSnapshotObj: savedSnapshot,
+    deletedPaths: new Set(),
+  });
+
+  assert.equal(merged.scenes[0]!.startFrame.selected, null);
+  assert.equal(merged.scenes[0]!.video.file_path, null);
+  assert.equal(merged.assets[0]!.selected, null);
+});
+
 test("Desk API asset-node write emits project SSE update and isolates other projects", async () => {
   const temp = mkdtempSync(join(tmpdir(), "relay-desk-rt-"));
   const ownerId = "11111111-1111-4111-8111-111111111111";
