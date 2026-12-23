@@ -1824,6 +1824,7 @@ export function CinemaFlowCanvas(props: {
   const deletedCandidateIdsRef = useRef<Set<string>>(new Set());
   const deletedCandidatePathsRef = useRef<Set<string>>(new Set());
   const deletedNodePathsRef = useRef<Map<string, Set<string>>>(new Map());
+  const deletedAssetIdsRef = useRef<Set<string>>(new Set());
 
   const markDeletedForNode = useCallback((nodeKey: string, filePath?: string | null) => {
     const clean = filePath?.trim();
@@ -2433,6 +2434,9 @@ export function CinemaFlowCanvas(props: {
   }, [isDownloadingReleaseZip, project.name]);
 
   const handleDeleteAsset = useCallback((idx: number) => {
+    const target = assetsRef.current[idx];
+    if (target?.uid?.trim()) deletedAssetIdsRef.current.add(target.uid.trim());
+    if (target?.id?.trim()) deletedAssetIdsRef.current.add(target.id.trim());
     setAssets((prev) => prev.filter((_, i) => i !== idx));
     deletedNodePathsRef.current = remapDeletedNodePathsAfterAssetDelete(
       idx,
@@ -2961,6 +2965,7 @@ export function CinemaFlowCanvas(props: {
     deletedCandidateIdsRef.current.clear();
     deletedCandidatePathsRef.current.clear();
     deletedNodePathsRef.current.clear();
+    deletedAssetIdsRef.current.clear();
     setFrameTotalMap({});
     setFrameCompletedMap({});
     setVideoTotalMap({});
@@ -3136,6 +3141,9 @@ export function CinemaFlowCanvas(props: {
             ? { deleted_candidate_paths: Array.from(deletedCandidatePathsRef.current) }
             : {}),
           ...(serializedNodeDeletes ? { deleted_node_paths: serializedNodeDeletes } : {}),
+          ...(deletedAssetIdsRef.current.size > 0
+            ? { deleted_asset_ids: Array.from(deletedAssetIdsRef.current) }
+            : {}),
           ...(projectUpdatedAtRef.current ? { base_updated_at: projectUpdatedAtRef.current } : {}),
           ...(typeof stateRevisionRef.current === "number"
             ? { base_state_revision: stateRevisionRef.current }

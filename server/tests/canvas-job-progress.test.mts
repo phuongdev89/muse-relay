@@ -833,6 +833,7 @@ test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs
       body: JSON.stringify({
         state: afterAsset0DeleteState,
         deleted_node_paths: serializedRemapped,
+        deleted_asset_ids: ["uid-a0", "asset-a0"],
         base_state_revision: Math.max(0, assetSeedRes.project.state_revision - 1),
       }),
     });
@@ -844,6 +845,84 @@ test("Canvas job progress: gen x3, local stop-tracking without M4A cancel, needs
     const survivingA1 = reloadedAfterAssetDelete.project.state.assets.find((a) => a.id === "asset-a1");
     assert.ok(survivingA1);
     assert.equal(survivingA1.selected?.file_path, sharedFile);
+    assert.equal(reloadedAfterAssetDelete.project.state.assets.some((a) => a.id === "asset-a0"), false);
+
+    // 10) Stale autosave + reload for deleting first, middle, last, sole asset, and preserving concurrent add
+    const mkAsset = (id: string, fp = sharedFile) => ({
+      id,
+      uid: `uid-${id}`,
+      nameVi: id,
+      kind: "prop",
+      prompt: "",
+      candidates: [],
+      selected: { id: `sel-${id}`, file_path: fp },
+    });
+    const seedThree = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        state: { ...reloaded.project.state, assets: [mkAsset("A"), mkAsset("B"), mkAsset("C")] },
+      }),
+    }).then((r) => r.json()) as { project: { state_revision: number } };
+    const staleRev = Math.max(0, seedThree.project.state_revision - 1);
+
+    // Delete middle (B) with stale rev
+    const delMid = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        state: { ...reloaded.project.state, assets: [mkAsset("A"), mkAsset("C")] },
+        deleted_asset_ids: ["uid-B", "B"],
+        base_state_revision: staleRev,
+      }),
+    }).then((r) => r.json()) as { project: { state_revision: number; state: { assets: Array<{ id: string }> } } };
+    assert.deepEqual(delMid.project.state.assets.map((a) => a.id), ["A", "C"]);
+
+    // Concurrent add D on server while client deletes last (C) with stale rev -> [A, D]
+    const withD = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        state: { ...reloaded.project.state, assets: [mkAsset("A"), mkAsset("C"), mkAsset("D")] },
+      }),
+    }).then((r) => r.json()) as { project: { state_revision: number } };
+    const delLastWithConcurrentD = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        state: { ...reloaded.project.state, assets: [mkAsset("A")] },
+        deleted_asset_ids: ["uid-C", "C"],
+        base_state_revision: Math.max(0, withD.project.state_revision - 1),
+      }),
+    }).then((r) => r.json()) as { project: { state_revision: number; state: { assets: Array<{ id: string }> } } };
+    assert.deepEqual(delLastWithConcurrentD.project.state.assets.map((a) => a.id), ["A", "D"]);
+
+    // Delete first (A) -> [D], then delete sole (D) -> []
+    const delFirst = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        state: { ...reloaded.project.state, assets: [mkAsset("D")] },
+        deleted_asset_ids: ["uid-A", "A"],
+        base_state_revision: Math.max(0, delLastWithConcurrentD.project.state_revision - 1),
+      }),
+    }).then((r) => r.json()) as { project: { state_revision: number; state: { assets: Array<{ id: string }> } } };
+    assert.deepEqual(delFirst.project.state.assets.map((a) => a.id), ["D"]);
+
+    const delSole = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({
+        state: { ...reloaded.project.state, assets: [] },
+        deleted_asset_ids: ["uid-D", "D"],
+        base_state_revision: Math.max(0, delFirst.project.state_revision - 1),
+      }),
+    });
+    assert.equal(delSole.status, 200);
+    const reloadedFinalAssets = await fetch(`${baseUrl}/api/tools/projects/${projectId}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    }).then((r) => r.json()) as { project: { state: { assets: Array<{ id: string }> } } };
+    assert.deepEqual(reloadedFinalAssets.project.state.assets, []);
 
     sseController.abort();
     await genRes.body?.cancel().catch(() => {});

@@ -3526,6 +3526,7 @@ function preserveStaleAssetsAndCharacters(
   incomingState: Record<string, unknown>,
   deletedCandidatePaths: ReadonlySet<string>,
   deletedNodePaths?: ReadonlyMap<string, ReadonlySet<string>>,
+  deletedAssetIds?: ReadonlySet<string>,
 ): Record<string, unknown> {
   let next: Record<string, unknown> = incomingState;
   const setNext = (patch: Record<string, unknown>) => {
@@ -3554,10 +3555,14 @@ function preserveStaleAssetsAndCharacters(
           if (i >= cliAssets.length && rawSrvAtIdx !== undefined) {
             const srvUid = isRecord(rawSrvAtIdx) && typeof rawSrvAtIdx.uid === "string" ? rawSrvAtIdx.uid.trim() : "";
             const srvId = isRecord(rawSrvAtIdx) && typeof rawSrvAtIdx.id === "string" ? rawSrvAtIdx.id.trim() : "";
+            const isExplicitlyDeleted = Boolean(
+              (srvUid && deletedAssetIds?.has(srvUid)) ||
+              (srvId && deletedAssetIds?.has(srvId)),
+            );
             const matchedInCli = cliAssets.some(
               (c) => isRecord(c) && ((srvUid && c.uid === srvUid) || (srvId && c.id === srvId)),
             );
-            if (!matchedInCli) mergedAssets.push(rawSrvAtIdx);
+            if (!isExplicitlyDeleted && !matchedInCli) mergedAssets.push(rawSrvAtIdx);
           }
           continue;
         }
@@ -3669,6 +3674,7 @@ export function mergeIncomingProjectState(
   deletedCandidatePaths: ReadonlySet<string> = new Set(),
   latestStateRevision?: number,
   deletedNodePaths: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
+  deletedAssetIds: ReadonlySet<string> = new Set(),
 ): Record<string, unknown> {
   const jobTargets = (
     baseStateRevision !== undefined
@@ -3713,7 +3719,7 @@ export function mergeIncomingProjectState(
     latestStateRevision !== undefined &&
     baseStateRevision < latestStateRevision;
   const baseMerged = isStaleRevision
-    ? preserveStaleAssetsAndCharacters(existingState, incomingWithCharacters, deletedCandidatePaths, deletedNodePaths)
+    ? preserveStaleAssetsAndCharacters(existingState, incomingWithCharacters, deletedCandidatePaths, deletedNodePaths, deletedAssetIds)
     : incomingWithCharacters;
 
   if (jobTargets.length === 0) {
@@ -4059,6 +4065,7 @@ export const updateProjectTx = db.transaction(
     incomingState?: Record<string, unknown>;
     deletedCandidatePaths?: ReadonlySet<string>;
     deletedNodePaths?: ReadonlyMap<string, ReadonlySet<string>>;
+    deletedAssetIds?: ReadonlySet<string>;
     productionSettings?: Record<string, unknown>;
     baseStateRevision?: number;
     baseUpdatedAt?: string;
@@ -4088,6 +4095,7 @@ export const updateProjectTx = db.transaction(
         opts.deletedCandidatePaths ?? new Set(),
         latest.state_revision,
         opts.deletedNodePaths ?? new Map(),
+        opts.deletedAssetIds ?? new Set(),
       );
       const stored = parseJsonObject(latest.state_json);
       for (const key of PROTECTED_PROJECT_STATE_KEYS) {
@@ -4526,6 +4534,14 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
       if (set.size > 0) deletedNodePaths.set(nodeKey, set);
     }
   }
+  const deletedAssetIds = new Set<string>();
+  if (Array.isArray(req.body.deleted_asset_ids)) {
+    for (const rawId of req.body.deleted_asset_ids) {
+      if (typeof rawId === "string" && rawId.trim()) {
+        deletedAssetIds.add(rawId.trim());
+      }
+    }
+  }
   const primaryControllerInput = legacyHelperEnabled ? req.body.controller_recipient : undefined;
   const secondaryControllerInput = legacyHelperEnabled ? req.body.secondary_controller_recipient : undefined;
   const existingMgr = cinemaManagerInfo(existing.id);
@@ -4632,6 +4648,7 @@ export async function handleUpdateProject(req: Request, res: Response): Promise<
     incomingState,
     deletedCandidatePaths,
     deletedNodePaths,
+    deletedAssetIds,
     productionSettings,
     baseStateRevision,
     baseUpdatedAt,
