@@ -54,7 +54,7 @@ Tạo key trong màn **API Keys** của Relay và dùng nó trong header `Author
 
 ### Ví dụ API tương thích OpenAI (Muse4AI)
 
-Chat hai lượt trên cùng hội thoại (lượt 1 trả về `conversation_id` ở JSON hoặc chunk SSE; lượt 2 gửi lại `conversation_id` cùng `model` ban đầu):
+Xem tài liệu chi tiết tại [docs/openai-api.md](docs/openai-api.md). Chat hai lượt trên cùng hội thoại (lượt 1 trả về `conversation_id` ở JSON hoặc chunk SSE; lượt 2 gửi lại `conversation_id` cùng `model` ban đầu):
 
 ```bash
 # Lượt 1

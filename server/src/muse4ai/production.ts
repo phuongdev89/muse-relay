@@ -33,6 +33,7 @@ export async function reserveM4aProduction(
   options?: {
     preferred?: string;
     excluded?: ReadonlySet<string>;
+    usedInJob?: ReadonlySet<string>;
   },
 ) {
   const connection = getMuse4aiConnection(ownerId);
@@ -92,10 +93,10 @@ export async function reserveM4aProduction(
     }];
   });
   const selected: Muse4aiAccount[] = [];
-  const used = new Set(slot?.usedInJob());
+  const used = new Set(slot?.usedInJob() ?? options?.usedInJob);
   while (selected.length < count) {
     const available = candidates.filter(candidate => candidate.activeLoad < candidate.cap);
-    const fresh = count > 1 || slot ? available.filter(candidate => !used.has(candidate.item.id.toLowerCase())) : [];
+    const fresh = count > 1 || slot || options?.usedInJob ? available.filter(candidate => !used.has(candidate.item.id.toLowerCase())) : [];
     const first = sortByDispatchPolicy(fresh.length ? fresh : available)[0];
     if (!first) {
       throw new Muse4aiApiError(409, "no_m4a_production_slot", {

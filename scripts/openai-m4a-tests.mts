@@ -51,6 +51,9 @@ const idempotencySeen = new Map<string, { body: string; jobId: string }>();
 let holdChatGate: (() => void) | null = null;
 let holdChatPromise: Promise<void> | null = null;
 let failAccountOnce: string | null = null;
+let forceWrongImageMimeOnce = false;
+let forceWrongVideoMimeOnce = false;
+let failVideoPollTransientOnce = false;
 let videoMode: "lifecycle" | "fail_once_then_succeed" | "always_fail" = "lifecycle";
 const videoPollCounts = new Map<string, number>();
 
@@ -176,6 +179,15 @@ const fakeM4a = createServer(async (req, res) => {
       status = "queued";
     }
 
+    let customMime = body.kind === "image" ? "image/png" : body.kind === "video" ? "video/mp4" : undefined;
+    if (body.kind === "image" && forceWrongImageMimeOnce) {
+      forceWrongImageMimeOnce = false;
+      customMime = "text/plain";
+    } else if (body.kind === "video" && forceWrongVideoMimeOnce) {
+      forceWrongVideoMimeOnce = false;
+      customMime = "image/png";
+    }
+
     const job: UpstreamJob = {
       id: jobId,
       kind: body.kind,
@@ -188,7 +200,7 @@ const fakeM4a = createServer(async (req, res) => {
         : null,
       error,
       assetBytes: body.kind === "image" ? pngBytes : body.kind === "video" ? mp4Bytes : undefined,
-      mime: body.kind === "image" ? "image/png" : body.kind === "video" ? "video/mp4" : undefined,
+      mime: customMime,
     };
     jobs.set(jobId, job);
     submissions.push(job);
@@ -200,6 +212,11 @@ const fakeM4a = createServer(async (req, res) => {
   }
 
   if (pathname.startsWith("/v1/jobs/") && req.method === "GET") {
+    if (failVideoPollTransientOnce) {
+      failVideoPollTransientOnce = false;
+      json(502, { code: "upstream_transient" });
+      return;
+    }
     const jobId = decodeURIComponent(pathname.slice("/v1/jobs/".length));
     const job = jobs.get(jobId);
     if (!job) {
@@ -613,7 +630,54 @@ try {
     afStatus = (p.body as { status: string }).status;
   }
   assert.equal(afStatus, "failed");
-  console.log("PASS Video generation (dispatch policy, queued/in_progress/completed/failed, Range download, 409 before ready, failover, key isolation)");
+  videoMode = "lifecycle";
+
+  // Regression 1: Transient poll error must NOT spawn a replacement video job
+  const subBeforeTransient = submissions.length;
+  const tvCreate = await httpJson(`${base}/v1/videos`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key1}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "Transient poll video" }),
+  });
+  assert.equal(tvCreate.status, 202);
+  const tvId = (tvCreate.body as { id: string }).id;
+  failVideoPollTransientOnce = true;
+  const tvTransientPoll = await httpJson(`${base}/v1/videos/${tvId}`, { headers: { Authorization: `Bearer ${key1}` } });
+  assert.equal(tvTransientPoll.status, 502);
+  assert.equal(submissions.length, subBeforeTransient + 1, "Transient poll error must not spawn a replacement M4A job");
+
+  // Regression 2: Concurrent polls on completing video must coalesce cleanly without duplicate assets
+  const [cp1, cp2] = await Promise.all([
+    httpJson(`${base}/v1/videos/${tvId}`, { headers: { Authorization: `Bearer ${key1}` } }),
+    httpJson(`${base}/v1/videos/${tvId}`, { headers: { Authorization: `Bearer ${key1}` } }),
+  ]);
+  assert.equal(cp1.status, 200);
+  assert.equal(cp2.status, 200);
+
+  // Regression 3: Wrong upstream MIME must be rejected (not accepted as valid image/video)
+  forceWrongImageMimeOnce = true;
+  const wrongImgRes = await httpJson(`${base}/v1/images/generations`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key1}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "Wrong mime image" }),
+  });
+  assert.equal(wrongImgRes.status, 502, wrongImgRes.raw);
+  assert.equal((wrongImgRes.body as { error: { code: string } }).error.code, "m4a_invalid_output_mime");
+
+  forceWrongVideoMimeOnce = true;
+  const wrongVidCreate = await httpJson(`${base}/v1/videos`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key1}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: "Wrong mime video" }),
+  });
+  assert.equal(wrongVidCreate.status, 202);
+  const wvId = (wrongVidCreate.body as { id: string }).id;
+  await httpJson(`${base}/v1/videos/${wvId}`, { headers: { Authorization: `Bearer ${key1}` } }); // in_progress
+  const wvDone = await httpJson(`${base}/v1/videos/${wvId}`, { headers: { Authorization: `Bearer ${key1}` } });
+  assert.equal((wvDone.body as { status: string }).status, "failed");
+  assert.equal((wvDone.body as { error: { code: string } }).error.code, "m4a_invalid_output_mime");
+
+  console.log("PASS Video generation & regression tests (dispatch policy, lifecycle, Range download, 409 before ready, transient poll, concurrent polls, MIME checks, key isolation)");
 } finally {
   await stopRelayServer();
   fakeM4a.close();

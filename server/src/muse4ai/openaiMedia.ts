@@ -125,6 +125,7 @@ function buildMediaPrompt(prompt: string, aspectRatio: string, seconds?: number)
 
 function isRetryableM4aError(error: unknown): boolean {
   if (error instanceof Muse4aiGatewayError) {
+    if (error.code === "m4a_invalid_output_mime" || error.code === "m4a_job_mismatch") return false;
     return error.status === 429 || error.status >= 500 || error.code === "m4a_job_failed" || error.code === "m4a_account_mismatch";
   }
   if (error instanceof Muse4aiApiError) {
@@ -164,6 +165,7 @@ function insertOpenAiAsset(input: {
 
 async function pollM4aMediaJob(
   jobId: string,
+  expectedKind: "image" | "video",
   accountAlias: string,
   connection: Muse4aiConnection,
   signal: AbortSignal,
@@ -172,6 +174,9 @@ async function pollM4aMediaJob(
   let job = await getMuse4aiJob(jobId, connection);
   for (;;) {
     signal.throwIfAborted();
+    if (job.kind !== expectedKind) {
+      throw new Muse4aiGatewayError(502, "m4a_job_mismatch", "Muse4AI returned an unexpected job kind.", "api_error");
+    }
     if (!muse4aiJobMatchesAccount(job, accountAlias)) {
       throw new Muse4aiGatewayError(502, "m4a_account_mismatch", "Muse4AI did not keep the selected account.", "api_error");
     }
@@ -278,69 +283,66 @@ export async function generateMuse4aiOpenAIImages(input: {
   const usedInJob = new Set(initialReservation.selected.map((a) => a.id.toLowerCase()));
   const runCandidate = async (initialAccount: Muse4aiAccount, index: number): Promise<Muse4aiOutput> => {
     let currentAccount = initialAccount;
-    let releaseCurrent = () => initialReservation.inFlight.releaseRecipient(currentAccount.id);
+    let releaseCurrent = () => initialReservation.inFlight.releaseRecipient(initialAccount.id);
     const excluded = new Set<string>();
     let lastError: unknown;
 
-    for (let attempt = 0; attempt <= MAX_MEDIA_RETRIES; attempt++) {
-      try {
-        signal.throwIfAborted();
-        const idem = createHash("sha256")
-          .update(JSON.stringify([keyId, requestKey ?? randomUUID(), index, attempt]))
-          .digest("hex");
-        const createdJob = await createMuse4aiJob(
-          {
-            kind: "image",
-            prompt: m4aPrompt,
-            account: currentAccount.alias,
-            idempotencyKey: `relay-oai-img-${idem}`,
-          },
-          connection,
-        );
-        const done = await pollM4aMediaJob(createdJob.id, currentAccount.alias, connection, signal);
-        const output = done.outputs.find((o) => o.available && o.mime.startsWith("image/")) ?? done.outputs.find((o) => o.available);
-        if (!output) {
-          throw new Muse4aiGatewayError(502, "m4a_no_output", "Muse4AI did not return an available image output.", "api_error");
-        }
-        return output;
-      } catch (err) {
-        lastError = err;
-        releaseCurrent();
-        releaseCurrent = () => {};
-        if (attempt >= MAX_MEDIA_RETRIES || !isRetryableM4aError(err)) {
-          throw err;
-        }
-        excluded.add(currentAccount.id.toLowerCase());
-        let nextAccount: Muse4aiAccount | null = null;
-        const retryRes = await reserveM4aProduction(
-          ownerId,
-          null,
-          "image",
-          1,
-          false,
-          undefined,
-          {
-            excluded,
-            preferred: preferredAccountId,
-            usedInJob: () => usedInJob,
-            onSelected: (acc) => {
-              nextAccount = acc;
-              usedInJob.add(acc.id.toLowerCase());
+    try {
+      for (let attempt = 0; attempt <= MAX_MEDIA_RETRIES; attempt++) {
+        try {
+          signal.throwIfAborted();
+          const idem = createHash("sha256")
+            .update(JSON.stringify([keyId, requestKey ?? randomUUID(), index, attempt]))
+            .digest("hex");
+          const createdJob = await createMuse4aiJob(
+            {
+              kind: "image",
+              prompt: m4aPrompt,
+              account: currentAccount.alias,
+              idempotencyKey: `relay-oai-img-${idem}`,
             },
-          },
-        );
-        // Track in-flight for the retry candidate until its job is created/finished
-        const retryInFlight = retryRes.selected[0]!;
-        currentAccount = nextAccount ?? retryInFlight;
-        const { reserveInFlightDispatchSlots } = await import("../productionQuota.js");
-        const slotGuard = reserveInFlightDispatchSlots(ownerId, [currentAccount.id]);
-        releaseCurrent = () => slotGuard.releaseAll();
-      } finally {
-        releaseCurrent();
-        releaseCurrent = () => {};
+            connection,
+          );
+          const done = await pollM4aMediaJob(createdJob.id, "image", currentAccount.alias, connection, signal);
+          const output = done.outputs.find(
+            (o) => o.available && typeof o.mime === "string" && o.mime.toLowerCase().startsWith("image/"),
+          );
+          if (!output) {
+            throw new Muse4aiGatewayError(502, "m4a_invalid_output_mime", "Muse4AI did not return a valid image output.", "api_error");
+          }
+          return output;
+        } catch (err) {
+          lastError = err;
+          releaseCurrent();
+          releaseCurrent = () => {};
+          if (attempt >= MAX_MEDIA_RETRIES || !isRetryableM4aError(err)) {
+            throw err;
+          }
+          excluded.add(currentAccount.id.toLowerCase());
+          const retryRes = await reserveM4aProduction(
+            ownerId,
+            null,
+            "image",
+            1,
+            false,
+            undefined,
+            undefined,
+            {
+              excluded,
+              preferred: preferredAccountId,
+              usedInJob,
+            },
+          );
+          currentAccount = retryRes.selected[0]!;
+          usedInJob.add(currentAccount.id.toLowerCase());
+          releaseCurrent = () => retryRes.inFlight.releaseAll();
+        }
       }
+      throw lastError;
+    } finally {
+      releaseCurrent();
+      releaseCurrent = () => {};
     }
-    throw lastError;
   };
 
   let outputs: Muse4aiOutput[];
@@ -511,6 +513,9 @@ export async function createMuse4aiOpenAIVideo(input: {
       },
       connection,
     );
+    if (m4aJob.kind !== "video" || !muse4aiJobMatchesAccount(m4aJob, account.alias)) {
+      throw new Muse4aiGatewayError(502, "m4a_account_mismatch", "Muse4AI did not keep the selected account.", "api_error");
+    }
     const status = m4aJob.status === "running" ? "in_progress" : "queued";
     db.prepare(
       `INSERT INTO relay_openai_media_jobs
@@ -543,6 +548,16 @@ export async function createMuse4aiOpenAIVideo(input: {
   }
 }
 
+const inFlightVideoPolls = new Map<string, Promise<ReturnType<typeof formatOpenAiVideo>>>();
+
+function readVideoRow(videoId: string, ownerId: string, keyId: string, connectionId: string): StoredMediaJobRow | undefined {
+  return db
+    .prepare(
+      "SELECT * FROM relay_openai_media_jobs WHERE id = ? AND owner_id = ? AND key_id = ? AND connection_id = ? LIMIT 1",
+    )
+    .get(videoId, ownerId, keyId, connectionId) as StoredMediaJobRow | undefined;
+}
+
 export async function getMuse4aiOpenAIVideo(input: {
   connection: Muse4aiConnection;
   ownerId: string;
@@ -550,11 +565,7 @@ export async function getMuse4aiOpenAIVideo(input: {
   videoId: string;
 }) {
   const { connection, ownerId, keyId, videoId } = input;
-  const row = db
-    .prepare(
-      "SELECT * FROM relay_openai_media_jobs WHERE id = ? AND owner_id = ? AND key_id = ? AND connection_id = ? LIMIT 1",
-    )
-    .get(videoId, ownerId, keyId, connection.id) as StoredMediaJobRow | undefined;
+  const row = readVideoRow(videoId, ownerId, keyId, connection.id);
   if (!row) {
     throw new Muse4aiGatewayError(404, "video_not_found", "Unknown video job id.");
   }
@@ -563,69 +574,109 @@ export async function getMuse4aiOpenAIVideo(input: {
     return formatOpenAiVideo(row);
   }
 
-  let m4aJob: Muse4aiJob;
-  try {
-    m4aJob = await getMuse4aiJob(row.m4a_job_id, connection);
-  } catch (err) {
-    if (isRetryableM4aError(err) && row.attempt < MAX_MEDIA_RETRIES) {
-      return await retryVideoOnAnotherAccount(row, connection, "upstream_error", "Upstream poll failed.");
-    }
-    throw err;
+  const existingPoll = inFlightVideoPolls.get(row.id);
+  if (existingPoll) {
+    return existingPoll;
   }
 
-  const nowIso = new Date().toISOString();
-  if (m4aJob.status === "queued") {
-    if (row.status !== "queued") {
-      db.prepare("UPDATE relay_openai_media_jobs SET status = 'queued', updated_at = ? WHERE id = ?").run(nowIso, row.id);
-      row.status = "queued";
-    }
+  const pollPromise = pollVideoOnce({ connection, ownerId, keyId, videoId });
+  inFlightVideoPolls.set(row.id, pollPromise);
+  try {
+    return await pollPromise;
+  } finally {
+    inFlightVideoPolls.delete(row.id);
+  }
+}
+
+async function pollVideoOnce(input: {
+  connection: Muse4aiConnection;
+  ownerId: string;
+  keyId: string;
+  videoId: string;
+}) {
+  const { connection, ownerId, keyId, videoId } = input;
+  const row = readVideoRow(videoId, ownerId, keyId, connection.id);
+  if (!row) {
+    throw new Muse4aiGatewayError(404, "video_not_found", "Unknown video job id.");
+  }
+  if (row.status === "completed" || row.status === "failed" || !row.m4a_job_id) {
     return formatOpenAiVideo(row);
+  }
+
+  // Transient upstream errors (network/5xx/429) must NOT trigger a replacement job;
+  // let the caller retry polling the original job.
+  const m4aJob = await getMuse4aiJob(row.m4a_job_id, connection);
+  const nowIso = new Date().toISOString();
+
+  if (m4aJob.kind !== "video" || (row.account_alias && !muse4aiJobMatchesAccount(m4aJob, row.account_alias))) {
+    db.prepare(
+      `UPDATE relay_openai_media_jobs
+       SET status = 'failed', error_code = 'm4a_job_mismatch', error_message = 'Muse4AI returned a mismatched job.', updated_at = ?
+       WHERE id = ? AND status IN ('queued', 'in_progress') AND m4a_job_id = ? AND attempt = ?`,
+    ).run(nowIso, row.id, row.m4a_job_id, row.attempt);
+    return formatOpenAiVideo(readVideoRow(videoId, ownerId, keyId, connection.id) ?? row);
+  }
+
+  if (m4aJob.status === "queued") {
+    db.prepare(
+      `UPDATE relay_openai_media_jobs SET status = 'queued', updated_at = ?
+       WHERE id = ? AND status IN ('queued', 'in_progress') AND m4a_job_id = ? AND attempt = ?`,
+    ).run(nowIso, row.id, row.m4a_job_id, row.attempt);
+    return formatOpenAiVideo(readVideoRow(videoId, ownerId, keyId, connection.id) ?? row);
   }
 
   if (m4aJob.status === "running") {
-    if (row.status !== "in_progress") {
-      db.prepare("UPDATE relay_openai_media_jobs SET status = 'in_progress', updated_at = ? WHERE id = ?").run(nowIso, row.id);
-      row.status = "in_progress";
-    }
-    return formatOpenAiVideo(row);
+    db.prepare(
+      `UPDATE relay_openai_media_jobs SET status = 'in_progress', updated_at = ?
+       WHERE id = ? AND status IN ('queued', 'in_progress') AND m4a_job_id = ? AND attempt = ?`,
+    ).run(nowIso, row.id, row.m4a_job_id, row.attempt);
+    return formatOpenAiVideo(readVideoRow(videoId, ownerId, keyId, connection.id) ?? row);
   }
 
   if (m4aJob.status === "succeeded") {
-    const output = m4aJob.outputs.find((o) => o.available && o.mime.startsWith("video/")) ?? m4aJob.outputs.find((o) => o.available);
+    const output = m4aJob.outputs.find(
+      (o) => o.available && typeof o.mime === "string" && o.mime.toLowerCase().startsWith("video/"),
+    );
     if (!output) {
       db.prepare(
-        "UPDATE relay_openai_media_jobs SET status = 'failed', error_code = 'm4a_no_output', error_message = 'Muse4AI did not return a video output.', updated_at = ? WHERE id = ?",
-      ).run(nowIso, row.id);
-      row.status = "failed";
-      row.error_code = "m4a_no_output";
-      row.error_message = "Muse4AI did not return a video output.";
-      return formatOpenAiVideo(row);
+        `UPDATE relay_openai_media_jobs
+         SET status = 'failed', error_code = 'm4a_invalid_output_mime', error_message = 'Muse4AI did not return a valid video output.', updated_at = ?
+         WHERE id = ? AND status IN ('queued', 'in_progress') AND m4a_job_id = ? AND attempt = ?`,
+      ).run(nowIso, row.id, row.m4a_job_id, row.attempt);
+      return formatOpenAiVideo(readVideoRow(videoId, ownerId, keyId, connection.id) ?? row);
     }
-    insertOpenAiAsset({
-      ownerId,
-      keyId,
-      connectionId: connection.id,
-      mediaJobId: row.id,
-      output,
-      kind: "video",
-    });
     const completedAt = Math.floor(Date.now() / 1000);
-    db.prepare(
-      "UPDATE relay_openai_media_jobs SET status = 'completed', completed_at = ?, updated_at = ? WHERE id = ?",
-    ).run(completedAt, nowIso, row.id);
-    row.status = "completed";
-    row.completed_at = completedAt;
-    return formatOpenAiVideo(row);
+    db.transaction(() => {
+      const upd = db.prepare(
+        `UPDATE relay_openai_media_jobs
+         SET status = 'completed', completed_at = ?, updated_at = ?
+         WHERE id = ? AND status IN ('queued', 'in_progress') AND m4a_job_id = ? AND attempt = ?`,
+      ).run(completedAt, nowIso, row.id, row.m4a_job_id, row.attempt);
+      if (Number(upd.changes) !== 1) return;
+      const existingAsset = db
+        .prepare("SELECT id FROM relay_openai_assets WHERE media_job_id = ? LIMIT 1")
+        .get(row.id) as { id: string } | undefined;
+      if (!existingAsset) {
+        insertOpenAiAsset({
+          ownerId,
+          keyId,
+          connectionId: connection.id,
+          mediaJobId: row.id,
+          output,
+          kind: "video",
+        });
+      }
+    })();
+    return formatOpenAiVideo(readVideoRow(videoId, ownerId, keyId, connection.id) ?? row);
   }
 
   if (m4aJob.status === "needs_review") {
     db.prepare(
-      "UPDATE relay_openai_media_jobs SET status = 'failed', error_code = 'm4a_review_required', error_message = 'This job requires review in Muse4AI.', updated_at = ? WHERE id = ?",
-    ).run(nowIso, row.id);
-    row.status = "failed";
-    row.error_code = "m4a_review_required";
-    row.error_message = "This job requires review in Muse4AI.";
-    return formatOpenAiVideo(row);
+      `UPDATE relay_openai_media_jobs
+       SET status = 'failed', error_code = 'm4a_review_required', error_message = 'This job requires review in Muse4AI.', updated_at = ?
+       WHERE id = ? AND status IN ('queued', 'in_progress') AND m4a_job_id = ? AND attempt = ?`,
+    ).run(nowIso, row.id, row.m4a_job_id, row.attempt);
+    return formatOpenAiVideo(readVideoRow(videoId, ownerId, keyId, connection.id) ?? row);
   }
 
   // failed or cancelled: attempt failover to another eligible account per dispatch policy
@@ -641,12 +692,11 @@ export async function getMuse4aiOpenAIVideo(input: {
   const errCode = m4aJob.error?.code ?? "m4a_job_failed";
   const errMsg = m4aJob.error?.message ?? "The Muse4AI video job failed.";
   db.prepare(
-    "UPDATE relay_openai_media_jobs SET status = 'failed', error_code = ?, error_message = ?, updated_at = ? WHERE id = ?",
-  ).run(errCode, errMsg, nowIso, row.id);
-  row.status = "failed";
-  row.error_code = errCode;
-  row.error_message = errMsg;
-  return formatOpenAiVideo(row);
+    `UPDATE relay_openai_media_jobs
+     SET status = 'failed', error_code = ?, error_message = ?, updated_at = ?
+     WHERE id = ? AND status IN ('queued', 'in_progress') AND m4a_job_id = ? AND attempt = ?`,
+  ).run(errCode, errMsg, nowIso, row.id, row.m4a_job_id, row.attempt);
+  return formatOpenAiVideo(readVideoRow(videoId, ownerId, keyId, connection.id) ?? row);
 }
 
 async function retryVideoOnAnotherAccount(
@@ -676,12 +726,11 @@ async function retryVideoOnAnotherAccount(
   } catch {
     const nowIso = new Date().toISOString();
     db.prepare(
-      "UPDATE relay_openai_media_jobs SET status = 'failed', error_code = ?, error_message = ?, updated_at = ? WHERE id = ?",
-    ).run(errCode, errMsg, nowIso, row.id);
-    row.status = "failed";
-    row.error_code = errCode;
-    row.error_message = errMsg;
-    return formatOpenAiVideo(row);
+      `UPDATE relay_openai_media_jobs
+       SET status = 'failed', error_code = ?, error_message = ?, updated_at = ?
+       WHERE id = ? AND status IN ('queued', 'in_progress') AND m4a_job_id = ? AND attempt = ?`,
+    ).run(errCode, errMsg, nowIso, row.id, row.m4a_job_id, row.attempt);
+    return formatOpenAiVideo(readVideoRow(row.id, row.owner_id, row.key_id, connection.id) ?? row);
   }
 
   const nextAccount = reservation.selected[0]!;
@@ -700,12 +749,15 @@ async function retryVideoOnAnotherAccount(
       },
       connection,
     );
+    if (m4aJob.kind !== "video" || !muse4aiJobMatchesAccount(m4aJob, nextAccount.alias)) {
+      throw new Muse4aiGatewayError(502, "m4a_account_mismatch", "Muse4AI did not keep the selected account.", "api_error");
+    }
     const nextStatus = m4aJob.status === "running" ? "in_progress" : "queued";
     const nowIso = new Date().toISOString();
     db.prepare(
       `UPDATE relay_openai_media_jobs
        SET status = ?, account_id = ?, account_alias = ?, m4a_job_id = ?, excluded_accounts_json = ?, attempt = ?, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ? AND status IN ('queued', 'in_progress') AND m4a_job_id = ? AND attempt = ?`,
     ).run(
       nextStatus,
       nextAccount.id,
@@ -715,13 +767,10 @@ async function retryVideoOnAnotherAccount(
       nextAttempt,
       nowIso,
       row.id,
+      row.m4a_job_id,
+      row.attempt,
     );
-    row.status = nextStatus;
-    row.account_id = nextAccount.id;
-    row.account_alias = nextAccount.alias;
-    row.m4a_job_id = m4aJob.id;
-    row.attempt = nextAttempt;
-    return formatOpenAiVideo(row);
+    return formatOpenAiVideo(readVideoRow(row.id, row.owner_id, row.key_id, connection.id) ?? row);
   } finally {
     reservation.inFlight.releaseAll();
   }
