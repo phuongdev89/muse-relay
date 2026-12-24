@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Hiển thị hạn mức tuần còn lại trên màn Agent
+
+- Cập nhật cột hạn mức tuần trên màn Agent (`dashboard/src/components/views/Muse4aiViews.tsx`): tính phần trăm còn lại (`100 - weekly_used_percent`, giữ `null` khi thiếu hoặc `NaN`), đồng bộ thanh `<progress>`, nhãn hiển thị và `aria-label` sang `Quota tuần còn lại` (vi) / `Weekly quota remaining` (en) cho thống nhất với hạn mức bổ sung.
+
 ## [Unreleased] - Nâng cấp REST API tương thích OpenAI (hội thoại nhiều lượt, ảnh và video qua Muse4AI)
 
 - Bổ sung bảng `relay_openai_conversations`, `relay_openai_media_jobs`, `relay_openai_assets`, `relay_openai_idempotency` trong `server/src/db/schema.ts`, dọn lock hội thoại treo khi khởi động trong `server/src/db.ts`, và cộng dồn tải job video OpenAI đang chạy vào `getActiveProductionLoadMap` (`server/src/productionQuota.ts`).

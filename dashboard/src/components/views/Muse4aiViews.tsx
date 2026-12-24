@@ -1906,7 +1906,7 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
   const labels = {
     name: vi ? "Tài khoản" : "Account",
     status: vi ? "Trạng thái" : "Status",
-    quota: vi ? "Quota tuần đã dùng" : "Weekly quota used",
+    quota: vi ? "Quota tuần còn lại" : "Weekly quota remaining",
     jobs: vi ? "Tác vụ" : "Jobs",
     chat: t("agents.openDirectRoom"),
   };
@@ -1917,7 +1917,9 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
 
   function quota(account: Muse4aiAccount) {
     const used = account.quota?.weekly_used_percent;
-    const percent = typeof used === "number" ? Math.min(100, Math.max(0, used)) : null;
+    const percent = typeof used === "number" && Number.isFinite(used)
+      ? Math.min(100, Math.max(0, 100 - used))
+      : null;
     const extraUsed = account.quota?.additional_used_percent;
     const extraLeft = typeof extraUsed === "number" && Number.isFinite(extraUsed)
       ? Math.min(100, Math.max(0, 100 - extraUsed))
