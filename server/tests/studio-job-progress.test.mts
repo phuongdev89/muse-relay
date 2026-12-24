@@ -323,9 +323,9 @@ test("M4A 14-state -> 6-status mapping, Tool Studio chat typing entries, and que
     assert.equal(lockedVid.status, 409);
     assert.equal(((await lockedVid.json()) as { error: string }).error, "node_locked");
 
-    // UI DOM evidence: CanvasJobPlaceholderCard renders 6-status, state detail, and Cancel/Resubmit buttons
+    // UI DOM evidence: CanvasJobPlaceholderCard renders M4A status directly without generic "Đang chạy"
     (globalThis as { React?: unknown }).React = React;
-    const renderCard = (status: "queued" | "running" | "needs_review", state: string) =>
+    const renderCard = (status: "queued" | "running" | "needs_review" | "succeeded" | "failed", state: string, m4aJobId: string | null = "m4a-12345678") =>
       renderToStaticMarkup(
         React.createElement(CanvasJobPlaceholderCard, {
           row: {
@@ -334,7 +334,7 @@ test("M4A 14-state -> 6-status mapping, Tool Studio chat typing entries, and que
             runToken: 1,
             jobId: "job-ui",
             index: 0,
-            m4aJobId: "m4a-12345678",
+            m4aJobId,
             museName: "Agent Alpha",
             status,
             state,
@@ -345,11 +345,31 @@ test("M4A 14-state -> 6-status mapping, Tool Studio chat typing entries, and que
           onCancelRemote: () => {},
         }),
       );
+    const pendingHtml = renderCard("queued", "queued", null);
+    assert.match(pendingHtml, />Đang chờ</);
+    assert.doesNotMatch(pendingHtml, /Đang chạy/);
+
     const queuedHtml = renderCard("queued", "preparing");
     assert.match(queuedHtml, /data-slot-status="queued"/);
     assert.match(queuedHtml, /data-slot-state="preparing"/);
+    assert.match(queuedHtml, />preparing</);
+    assert.doesNotMatch(queuedHtml, /Đang chạy/);
     assert.match(queuedHtml, /cf-job-action-btn cancel/);
     assert.doesNotMatch(queuedHtml, /cf-job-action-btn resubmit/);
+
+    const generatingHtml = renderCard("running", "generating");
+    assert.match(generatingHtml, />generating</);
+    assert.doesNotMatch(generatingHtml, /Đang chạy/);
+
+    const runningNoStateHtml = renderCard("running", "");
+    assert.match(runningNoStateHtml, />running</);
+    assert.doesNotMatch(runningNoStateHtml, /Đang chạy/);
+
+    const succeededHtml = renderCard("succeeded", "completed");
+    assert.match(succeededHtml, />Hoàn thành</);
+
+    const failedHtml = renderCard("failed", "failed");
+    assert.match(failedHtml, />Thất bại</);
 
     const reviewHtml = renderCard("needs_review", "needs_review");
     assert.match(reviewHtml, /data-slot-status="needs_review"/);

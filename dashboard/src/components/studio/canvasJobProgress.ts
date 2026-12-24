@@ -43,6 +43,32 @@ export function formatSlotStateDetail(
   return clean;
 }
 
+export function resolveCanvasJobStatusText(
+  row: Pick<CanvasJobSlotRow, "m4aJobId" | "status" | "state">,
+  t: (
+    key:
+      | "cf.jobStatusNeedsReview"
+      | "cf.jobStatusSucceeded"
+      | "cf.jobStatusFailed"
+      | "cf.jobStatusCancelled"
+      | "cf.jobStatusQueued",
+  ) => string,
+): string {
+  if (row.status === "needs_review") return t("cf.jobStatusNeedsReview");
+  if (row.status === "succeeded") return t("cf.jobStatusSucceeded");
+  if (row.status === "failed") return t("cf.jobStatusFailed");
+  if (row.status === "cancelled") return t("cf.jobStatusCancelled");
+
+  const cleanState = row.state?.trim() ?? "";
+  if (row.m4aJobId) {
+    return cleanState || row.status;
+  }
+  if (cleanState && cleanState !== "queued") {
+    return cleanState;
+  }
+  return t("cf.jobStatusQueued");
+}
+
 export interface CanvasJobSlotRow {
   key: string;
   nodeKey: string;

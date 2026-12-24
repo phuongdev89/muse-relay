@@ -2,7 +2,7 @@ import { useLang } from "../../lib/i18n";
 import { RefreshIcon, XIcon } from "../common/Icons";
 import {
   formatSlotErrorReason,
-  formatSlotStateDetail,
+  resolveCanvasJobStatusText,
   type CanvasJobSlotRow,
 } from "./canvasJobProgress";
 
@@ -24,19 +24,7 @@ export function CanvasJobPlaceholderCard({
     ? `#${row.index + 1} · ${row.m4aJobId.slice(0, 8)}`
     : `#${row.index + 1}`;
 
-  const statusLabel =
-    row.status === "needs_review"
-      ? t("cf.jobStatusNeedsReview")
-      : row.status === "running"
-        ? t("cf.jobStatusRunning")
-        : row.status === "succeeded"
-          ? t("cf.jobStatusSucceeded")
-          : row.status === "failed"
-            ? t("cf.jobStatusFailed")
-            : row.status === "cancelled"
-              ? t("cf.jobStatusCancelled")
-              : t("cf.jobStatusQueued");
-  const stateDetail = formatSlotStateDetail(row.status, row.state);
+  const statusText = resolveCanvasJobStatusText(row, t);
 
   return (
     <div
@@ -88,7 +76,7 @@ export function CanvasJobPlaceholderCard({
           <span className="cf-job-review-dot" aria-hidden="true" />
         )}
         <span className="cf-job-progress-status">
-          {stateDetail ? `${statusLabel} (${stateDetail})` : statusLabel}
+          {statusText}
         </span>
         {row.museName && (
           <span className="cf-job-progress-muse" title={row.museName}>

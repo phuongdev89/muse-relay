@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Hiển thị trực tiếp trạng thái Muse4AI trên Canvas
+
+- Bổ sung `resolveCanvasJobStatusText` trong `dashboard/src/components/studio/canvasJobProgress.ts` và cập nhật `CanvasJobPlaceholderCard` (`dashboard/src/components/studio/CanvasJobProgressList.tsx`): hiển thị trực tiếp trạng thái Muse4AI (`preparing`, `generating`, `downloading`, …) làm nhãn tiến độ duy nhất khi có phản hồi M4A, dùng trạng thái hàng đợi Relay (`Đang chờ`) trước khi có `m4a_job_id`, và bỏ nhãn chung `Đang chạy` khỏi thẻ tiến độ Canvas.
+- Cập nhật kiểm thử DOM trong `server/tests/studio-job-progress.test.mts`.
+
 ## [Unreleased] - Cập nhật 6 status/14 state M4A trên Canvas và typing/cancel/resubmit trong chat Tool Studio
 
 - Mở rộng `Muse4aiJob` (`server/src/muse4ai/client.ts`) với đủ 14 `state` M4A và hàm `resolveMuse4aiJobStatus` ánh xạ về 6 `status` (`queued`, `running`, `needs_review`, `succeeded`, `failed`, `cancelled`); cập nhật `runM4aProduction` (`server/src/muse4ai/production.ts`) để phát `onStatusChange` mỗi khi `state` hoặc `status` đổi.
