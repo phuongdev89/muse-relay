@@ -44,8 +44,52 @@ Tạo key trong màn **API Keys** của Relay và dùng nó trong header `Author
 | Endpoint | Công dụng |
 |---|---|
 | `GET /v1/models` | Lấy danh sách model tương ứng với tài khoản M4A |
-| `POST /v1/chat/completions` | Chat văn bản theo định dạng tương thích OpenAI, có hỗ trợ truyền phản hồi dạng luồng |
+| `POST /v1/chat/completions` | Chat văn bản theo định dạng tương thích OpenAI (JSON và SSE), hỗ trợ `conversation_id` để nối tiếp hội thoại Muse4AI |
+| `POST /v1/images/generations` | Sinh 1–4 ảnh từ prompt qua Muse4AI theo chính sách phân bổ production (`url` ký HMAC 60 phút hoặc `b64_json`) |
+| `POST /v1/videos` | Tạo job sinh video bất đồng bộ từ prompt (`seconds` 5–30, `size` `720x1280` / `1280x720` / `1024x1792` / `1792x1024`) |
+| `GET /v1/videos/{id}` | Kiểm tra trạng thái video (`queued`, `in_progress`, `completed`, `failed`) |
+| `GET /v1/videos/{id}/content` | Tải tệp MP4 khi video đã `completed` (hỗ trợ `Range`) |
+| `GET /v1/assets/{id}/content` | Tải tệp ảnh từ `url` đã ký (`exp`/`sig`) hoặc Bearer key chủ sở hữu |
 | `GET /v1/openapi.json` | Đọc hợp đồng API của Relay |
+
+### Ví dụ API tương thích OpenAI (Muse4AI)
+
+Xem tài liệu chi tiết tại [docs/openai-api.md](docs/openai-api.md). Chat hai lượt trên cùng hội thoại (lượt 1 trả về `conversation_id` ở JSON hoặc chunk SSE; lượt 2 gửi lại `conversation_id` cùng `model` ban đầu):
+
+```bash
+# Lượt 1
+curl -sS -X POST http://127.0.0.1:3000/v1/chat/completions \
+  -H "Authorization: Bearer sk-relay-..." -H "Content-Type: application/json" \
+  -d '{"model":"<account-id>","messages":[{"role":"user","content":"Chào bạn, hãy nhớ mã A12."}]}'
+
+# Lượt 2 (tiếp nối)
+curl -sS -X POST http://127.0.0.1:3000/v1/chat/completions \
+  -H "Authorization: Bearer sk-relay-..." -H "Content-Type: application/json" \
+  -d '{"model":"<account-id>","conversation_id":"conv_...","messages":[{"role":"user","content":"Mã vừa rồi là gì?"}]}'
+```
+
+Sinh ảnh từ prompt (`n` 1–4, `size`: `1024x1024`, `1024x1792`, `1792x1024`, `1024x1536`, `response_format`: `url` hoặc `b64_json`):
+
+```bash
+curl -sS -X POST http://127.0.0.1:3000/v1/images/generations \
+  -H "Authorization: Bearer sk-relay-..." -H "Content-Type: application/json" \
+  -d '{"prompt":"A minimalist ceramic vase on oak wood","n":2,"size":"1024x1024","response_format":"url"}'
+```
+
+Tạo, theo dõi và tải video (`seconds`: 5–30, `size`: `720x1280`, `1280x720`, `1024x1792`, `1792x1024`):
+
+```bash
+# 1. Tạo job (202)
+curl -sS -X POST http://127.0.0.1:3000/v1/videos \
+  -H "Authorization: Bearer sk-relay-..." -H "Content-Type: application/json" \
+  -d '{"prompt":"Ocean waves at golden hour","seconds":8,"size":"720x1280"}'
+
+# 2. Poll trạng thái
+curl -sS http://127.0.0.1:3000/v1/videos/vid_... -H "Authorization: Bearer sk-relay-..."
+
+# 3. Tải MP4 khi status = completed
+curl -L http://127.0.0.1:3000/v1/videos/vid_.../content -H "Authorization: Bearer sk-relay-..." -o out.mp4
+```
 
 ## Muse Desk
 

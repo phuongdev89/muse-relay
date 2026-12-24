@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Nâng cấp REST API tương thích OpenAI (hội thoại nhiều lượt, ảnh và video qua Muse4AI)
+
+- Bổ sung bảng `relay_openai_conversations`, `relay_openai_media_jobs`, `relay_openai_assets`, `relay_openai_idempotency` trong `server/src/db/schema.ts`, dọn lock hội thoại treo khi khởi động trong `server/src/db.ts`, và cộng dồn tải job video OpenAI đang chạy vào `getActiveProductionLoadMap` (`server/src/productionQuota.ts`).
+- Nâng cấp `POST /v1/chat/completions` (`server/src/muse4ai/openaiCompat.ts`, `server/src/gateway.ts`): trả về handle `conversation_id` mờ trong cả JSON và SSE, cho phép gửi lại `conversation_id` để nối tiếp đúng hội thoại/account trên Muse4AI (chỉ gửi lượt user mới), giữ khóa chống đụng độ lượt đang chạy (`409 conversation_busy`), kiểm tra khớp `model` (`400 conversation_model_mismatch`), cách ly theo Relay API key (`404 conversation_not_found`), và phân biệt `conversation_id` trong fingerprint `Idempotency-Key`.
+- Bổ sung `POST /v1/images/generations`, `POST /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, và `GET /v1/assets/{id}/content` (`server/src/muse4ai/openaiMedia.ts`, `server/src/gateway.ts`): áp dụng chính sách phân bổ production (`reserveM4aProduction` trong `server/src/muse4ai/production.ts`) cho media kể cả `n > 1` (rải candidate), giới hạn tải, retry/failover khi lỗi upstream (giữ reservation trong suốt lượt retry, không tạo job mới khi poll video lỗi tạm thời, gộp poll đồng thời và kiểm tra chặt `account`/`kind`/MIME), URL tải ảnh ký HMAC hết hạn sau 60 phút, và kiểm tra quyền sở hữu theo API key.
+- Bổ sung tài liệu API chi tiết tại `docs/openai-api.md`, cập nhật `MUSE4AI_OPENAPI_DOCUMENT` (`server/src/muse4ai/openaiCompat.ts`), liên kết và ví dụ trong `README.md`; bổ sung bộ kiểm thử HTTP `scripts/openai-m4a-tests.mts`.
+
 ## [Unreleased] - Hiển thị trực tiếp trạng thái Muse4AI trên Canvas
 
 - Bổ sung `resolveCanvasJobStatusText` trong `dashboard/src/components/studio/canvasJobProgress.ts` và cập nhật `CanvasJobPlaceholderCard` (`dashboard/src/components/studio/CanvasJobProgressList.tsx`): hiển thị trực tiếp trạng thái Muse4AI (`preparing`, `generating`, `downloading`, …) làm nhãn tiến độ duy nhất khi có phản hồi M4A, dùng trạng thái hàng đợi Relay (`Đang chờ`) trước khi có `m4a_job_id`, và bỏ nhãn chung `Đang chạy` khỏi thẻ tiến độ Canvas.

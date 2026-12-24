@@ -849,6 +849,77 @@ export function initSchema(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_relay_project_dispatch_logs_oai_msg
       ON relay_project_dispatch_logs(openai_message_id);
+
+    CREATE TABLE IF NOT EXISTS relay_openai_conversations (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      key_id TEXT NOT NULL,
+      connection_id TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      account_alias TEXT NOT NULL,
+      m4a_conversation_id TEXT NOT NULL,
+      active_job_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_oai_conv_key
+      ON relay_openai_conversations(owner_id, key_id, id);
+
+    CREATE TABLE IF NOT EXISTS relay_openai_media_jobs (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      key_id TEXT NOT NULL,
+      connection_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('video')),
+      status TEXT NOT NULL CHECK (status IN ('queued', 'in_progress', 'completed', 'failed')),
+      model TEXT,
+      prompt TEXT NOT NULL,
+      seconds INTEGER NOT NULL,
+      size TEXT NOT NULL,
+      account_id TEXT,
+      account_alias TEXT,
+      m4a_job_id TEXT,
+      excluded_accounts_json TEXT NOT NULL DEFAULT '[]',
+      attempt INTEGER NOT NULL DEFAULT 0,
+      error_code TEXT,
+      error_message TEXT,
+      created_at INTEGER NOT NULL,
+      completed_at INTEGER,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_oai_media_key
+      ON relay_openai_media_jobs(owner_id, key_id, id);
+    CREATE INDEX IF NOT EXISTS idx_relay_oai_media_active
+      ON relay_openai_media_jobs(owner_id, status);
+
+    CREATE TABLE IF NOT EXISTS relay_openai_assets (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      key_id TEXT NOT NULL,
+      connection_id TEXT NOT NULL,
+      media_job_id TEXT,
+      m4a_asset_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('image', 'video')),
+      mime TEXT NOT NULL,
+      filename TEXT,
+      bytes INTEGER,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_relay_oai_assets_key
+      ON relay_openai_assets(owner_id, key_id, id);
+    CREATE INDEX IF NOT EXISTS idx_relay_oai_assets_job
+      ON relay_openai_assets(media_job_id);
+
+    CREATE TABLE IF NOT EXISTS relay_openai_idempotency (
+      key_id TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      status INTEGER NOT NULL,
+      response_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (key_id, endpoint, idempotency_key)
+    );
   `);
   migrateGenerationAttemptsTable(db);
   db.exec(`

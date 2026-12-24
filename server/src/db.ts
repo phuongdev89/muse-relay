@@ -68,6 +68,17 @@ if (staleGenerationJobs > 0) {
   );
 }
 
+const staleOpenaiConvLocks = db
+  .prepare(
+    "UPDATE relay_openai_conversations SET active_job_id = NULL, updated_at = ? WHERE active_job_id IS NOT NULL",
+  )
+  .run(new Date().toISOString());
+if (Number(staleOpenaiConvLocks.changes) > 0) {
+  console.warn(
+    `[db] cleared ${staleOpenaiConvLocks.changes} interrupted OpenAI conversation lock(s)`,
+  );
+}
+
 // ---- usage insert (gateway metering, replaces the relay_api_usage POST) -----
 
 export interface UsageInsert {

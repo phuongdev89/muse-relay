@@ -274,6 +274,16 @@ const selectUnlinkedGenerationJobLoadStmt = db.prepare(`
   GROUP BY LOWER(json_extract(slot.value, '$.recipient'))
 `);
 
+const selectActiveOpenAiMediaLoadStmt = db.prepare(`
+  SELECT LOWER(account_id) AS recipient, COUNT(*) AS active_count
+  FROM relay_openai_media_jobs
+  WHERE owner_id = ?
+    AND status IN ('queued', 'in_progress')
+    AND account_id IS NOT NULL
+    AND length(trim(account_id)) > 0
+  GROUP BY LOWER(account_id)
+`);
+
 const inFlightDispatchReservations = new Map<string, { ownerId: string; counts: Map<string, number> }>();
 
 export interface InFlightDispatchReservation {
@@ -340,6 +350,12 @@ export function getActiveProductionLoadMap(
     active_count: number;
   }>;
   for (const row of jobRows) addCount(row.recipient, row.active_count);
+
+  const openAiRows = selectActiveOpenAiMediaLoadStmt.all(ownerId) as Array<{
+    recipient: string;
+    active_count: number;
+  }>;
+  for (const row of openAiRows) addCount(row.recipient, row.active_count);
 
   for (const reservation of inFlightDispatchReservations.values()) {
     if (reservation.ownerId !== ownerId) continue;
