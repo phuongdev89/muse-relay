@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Nâng cấp REST API tương thích OpenAI (hội thoại nhiều lượt, ảnh và video qua Muse4AI)
+
+- Bổ sung bảng `relay_openai_conversations`, `relay_openai_media_jobs`, `relay_openai_assets`, `relay_openai_idempotency` trong `server/src/db/schema.ts`, dọn lock hội thoại treo khi khởi động trong `server/src/db.ts`, và cộng dồn tải job video OpenAI đang chạy vào `getActiveProductionLoadMap` (`server/src/productionQuota.ts`).
+- Nâng cấp `POST /v1/chat/completions` (`server/src/muse4ai/openaiCompat.ts`, `server/src/gateway.ts`): trả về handle `conversation_id` mờ trong cả JSON và SSE, cho phép gửi lại `conversation_id` để nối tiếp đúng hội thoại/account trên Muse4AI (chỉ gửi lượt user mới), giữ khóa chống đụng độ lượt đang chạy (`409 conversation_busy`), kiểm tra khớp `model` (`400 conversation_model_mismatch`), cách ly theo Relay API key (`404 conversation_not_found`), và phân biệt `conversation_id` trong fingerprint `Idempotency-Key`.
+- Bổ sung `POST /v1/images/generations`, `POST /v1/videos`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, và `GET /v1/assets/{id}/content` (`server/src/muse4ai/openaiMedia.ts`, `server/src/gateway.ts`): áp dụng chính sách phân bổ production (`reserveM4aProduction` trong `server/src/muse4ai/production.ts`) cho media kể cả `n > 1` (rải candidate), giới hạn tải, retry/failover khi lỗi upstream, URL tải ảnh ký HMAC hết hạn sau 60 phút, và kiểm tra quyền sở hữu theo API key.
+- Cập nhật `MUSE4AI_OPENAPI_DOCUMENT` (`server/src/muse4ai/openaiCompat.ts`) và ví dụ/tài liệu trong `README.md`; bổ sung bộ kiểm thử HTTP `scripts/openai-m4a-tests.mts`.
+
 ## [Unreleased] - Cập nhật 6 status/14 state M4A trên Canvas và typing/cancel/resubmit trong chat Tool Studio
 
 - Mở rộng `Muse4aiJob` (`server/src/muse4ai/client.ts`) với đủ 14 `state` M4A và hàm `resolveMuse4aiJobStatus` ánh xạ về 6 `status` (`queued`, `running`, `needs_review`, `succeeded`, `failed`, `cancelled`); cập nhật `runM4aProduction` (`server/src/muse4ai/production.ts`) để phát `onStatusChange` mỗi khi `state` hoặc `status` đổi.

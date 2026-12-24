@@ -30,6 +30,10 @@ export async function reserveM4aProduction(
     usedInJob: () => ReadonlySet<string>;
     onSelected: (account: Muse4aiAccount, connection: Muse4aiConnection) => void;
   },
+  options?: {
+    preferred?: string;
+    excluded?: ReadonlySet<string>;
+  },
 ) {
   const connection = getMuse4aiConnection(ownerId);
   if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
@@ -40,7 +44,9 @@ export async function reserveM4aProduction(
   const accounts = await listMuse4aiAccounts(connection, status);
   assertM4aConnection(ownerId, connection);
   if (assigned?.size === 0) throw new Muse4aiApiError(409, "m4a_roster_required");
-  if (slot?.preferred && !accounts.some(account => account.id === slot.preferred && (!assigned || assigned.has(account.id)))) {
+  const preferredId = slot?.preferred ?? options?.preferred;
+  const excludedSet = slot?.excluded ?? options?.excluded;
+  if (preferredId && !accounts.some(account => account.id === preferredId && (!assigned || assigned.has(account.id)))) {
     throw new Muse4aiApiError(400, "invalid_preferred_agent");
   }
   const loads = getActiveProductionLoadMap(ownerId);
@@ -64,7 +70,7 @@ export async function reserveM4aProduction(
   `).all(ownerId) as { recipient: string; score: number }[]).map(row => [row.recipient, row.score]));
   const candidates = eligible.flatMap(account => {
     const { id, alias, quota, execution } = account;
-    if ((assigned && !assigned.has(id)) || slot?.excluded.has(id.toLowerCase()) ||
+    if ((assigned && !assigned.has(id)) || excludedSet?.has(id.toLowerCase()) ||
         alias.toLowerCase() === "auto" || !["ready", "busy"].includes(account.group) ||
         (kind !== "chat" && !account.media_rotation) ||
         !getEffectiveMuse4aiModes(ownerId, connection, account)[kind] || isWorkerInCooldown(ownerId, id)) return [];
@@ -80,7 +86,7 @@ export async function reserveM4aProduction(
       latestSpeedMs: recentSpeeds.get(id.toLowerCase()) ?? speeds.get(id.toLowerCase()) ?? Infinity,
       latestQaScore: scores.get(id.toLowerCase()) ?? -1,
       activeLoad: Math.max(loads.get(id.toLowerCase()) ?? 0, (execution?.running_http ?? 0) + (execution?.running_ui ?? 0)),
-      preferred: slot?.preferred?.toLowerCase() === id.toLowerCase(),
+      preferred: preferredId?.toLowerCase() === id.toLowerCase(),
       cap: Math.min(MAX_ACTIVE_TASKS_PER_AGENT, account.max_concurrent || MAX_ACTIVE_TASKS_PER_AGENT),
       randomOrder: Math.random(),
     }];

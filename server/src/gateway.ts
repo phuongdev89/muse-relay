@@ -47,6 +47,14 @@ import {
   MUSE4AI_OPENAPI_DOCUMENT,
   toMuse4aiGatewayError,
 } from "./muse4ai/openaiCompat.js";
+import {
+  createMuse4aiOpenAIVideo,
+  fetchOpenAiAssetContent,
+  fetchOpenAiVideoContent,
+  generateMuse4aiOpenAIImages,
+  getMuse4aiOpenAIVideo,
+  verifyOpenAiAssetSignature,
+} from "./muse4ai/openaiMedia.js";
 import { relayEvents } from "./events.js";
 import {
   linkGatewayFilesToConversation,
@@ -984,6 +992,7 @@ async function handleChatCompletions(
   const body = (req.body ?? {}) as {
     model?: unknown;
     messages?: unknown;
+    conversation_id?: unknown;
     stream?: unknown;
     n?: unknown;
     tools?: unknown;
@@ -1014,30 +1023,51 @@ async function handleChatCompletions(
       sendOpenAIError(res, entry, 400, "unsupported_parameter", "Muse4AI chat supports one text response without tools or custom response formats.");
       return;
     }
+    if (body.conversation_id !== undefined && typeof body.conversation_id !== "string") {
+      sendOpenAIError(res, entry, 400, "invalid_conversation_id", "'conversation_id' must be a string.");
+      return;
+    }
     const abort = new AbortController();
     const onClose = () => abort.abort();
     res.once("close", onClose);
     const requestKey = req.get("Idempotency-Key");
     try {
       const result = await completeMuse4aiGatewayChat({
-        connection: m4a, keyId: key.id, requestKey, model: modelName,
-        messages: body.messages, signal: abort.signal,
+        connection: m4a,
+        ownerId: key.owner_id,
+        keyId: key.id,
+        requestKey,
+        model: modelName,
+        messages: body.messages,
+        conversationId: body.conversation_id,
+        stream,
+        signal: abort.signal,
       });
       if (abort.signal.aborted) return;
-      const { id, text: content, prompt } = result;
+      const { id, text: content, prompt, conversation_id: conversationId } = result;
       const created = Math.floor(Date.now() / 1000);
       const model = modelName;
       entry.prompt_tokens = estimateTokens(prompt);
       entry.completion_tokens = estimateTokens(content);
       if (stream) {
         sendSseHeaders(res);
-        const chunk = { id, object: "chat.completion.chunk", created, model };
+        const chunk = {
+          id,
+          object: "chat.completion.chunk",
+          created,
+          model,
+          ...(conversationId ? { conversation_id: conversationId } : {}),
+        };
         res.write(`data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] })}\n\n`);
         res.write(`data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
         res.end("data: [DONE]\n\n");
       } else {
         res.json({
-          id, object: "chat.completion", created, model,
+          id,
+          object: "chat.completion",
+          created,
+          model,
+          ...(conversationId ? { conversation_id: conversationId } : {}),
           choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
           usage: {
             prompt_tokens: entry.prompt_tokens,
@@ -1109,6 +1139,44 @@ async function handleImagesGenerations(
     size?: unknown;
     response_format?: unknown;
   };
+
+  const m4a = getMuse4aiConnection(key.owner_id);
+  if (m4a) {
+    if (!ensureRelayAcceptingSubmissions(res, entry)) {
+      return;
+    }
+    if (typeof body.model === "string" && body.model.trim()) {
+      entry.model = body.model.trim();
+    } else {
+      entry.model = "auto";
+    }
+    const abort = new AbortController();
+    const onClose = () => abort.abort();
+    res.once("close", onClose);
+    const requestKey = req.get("Idempotency-Key");
+    try {
+      const result = await generateMuse4aiOpenAIImages({
+        connection: m4a,
+        ownerId: key.owner_id,
+        keyId: key.id,
+        requestKey,
+        body: (req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>,
+        baseUrl: resolveRequestBaseUrl(req),
+        signal: abort.signal,
+      });
+      if (abort.signal.aborted) return;
+      entry.prompt_tokens = result.promptTokens;
+      res.json({
+        created: result.created,
+        data: result.data,
+      });
+    } catch (error) {
+      if (!abort.signal.aborted) sendMuse4aiGatewayError(res, entry, error);
+    } finally {
+      res.off("close", onClose);
+    }
+    return;
+  }
 
   const modelName = typeof body.model === "string" ? body.model.trim() : "";
   if (!modelName) {
@@ -3957,11 +4025,147 @@ function handleV1Error(
  * public, secret-free document (no usage row either: there is no key to
  * attribute the request to). Everything after requireApiKey is keyed.
  */
+async function streamUpstreamAssetResponse(
+  res: Response,
+  upstream: globalThis.Response,
+  fallbackMime: string,
+  fallbackFilename?: string | null,
+): Promise<void> {
+  res.status(upstream.status === 206 ? 206 : 200);
+  const contentType = upstream.headers.get("content-type") || fallbackMime || "application/octet-stream";
+  res.setHeader("Content-Type", contentType);
+  const contentLength = upstream.headers.get("content-length");
+  if (contentLength) res.setHeader("Content-Length", contentLength);
+  const contentRange = upstream.headers.get("content-range");
+  if (contentRange) res.setHeader("Content-Range", contentRange);
+  const acceptRanges = upstream.headers.get("accept-ranges") || "bytes";
+  res.setHeader("Accept-Ranges", acceptRanges);
+  if (fallbackFilename) {
+    const safeName = fallbackFilename.replace(/[^a-zA-Z0-9._-]/g, "_");
+    res.setHeader("Content-Disposition", `inline; filename="${safeName}"`);
+  }
+  const buf = Buffer.from(await upstream.arrayBuffer());
+  res.end(buf);
+}
+
+async function handleM4aCreateVideo(req: Request, res: Response): Promise<void> {
+  const key = req.apiKey as ApiKeyContext;
+  const entry = attachUsageLogger(res, key, "/v1/videos");
+  const m4a = getMuse4aiConnection(key.owner_id);
+  if (!m4a) {
+    sendMuse4aiNotConfigured(res, entry);
+    return;
+  }
+  if (!ensureRelayAcceptingSubmissions(res, entry)) return;
+  const body = (req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>;
+  entry.model = typeof body.model === "string" && body.model.trim() ? body.model.trim() : "auto";
+  try {
+    const result = await createMuse4aiOpenAIVideo({
+      connection: m4a,
+      ownerId: key.owner_id,
+      keyId: key.id,
+      requestKey: req.get("Idempotency-Key"),
+      body,
+    });
+    entry.prompt_tokens = result.promptTokens;
+    res.status(202).json(result.video);
+  } catch (error) {
+    sendMuse4aiGatewayError(res, entry, error);
+  }
+}
+
+async function handleM4aGetVideo(req: Request, res: Response): Promise<void> {
+  const key = req.apiKey as ApiKeyContext;
+  const entry = attachUsageLogger(res, key, "/v1/videos/:id");
+  const m4a = getMuse4aiConnection(key.owner_id);
+  if (!m4a) {
+    sendMuse4aiNotConfigured(res, entry);
+    return;
+  }
+  const rawId = req.params.id;
+  const videoId = Array.isArray(rawId) ? rawId[0] ?? "" : rawId ?? "";
+  try {
+    const video = await getMuse4aiOpenAIVideo({
+      connection: m4a,
+      ownerId: key.owner_id,
+      keyId: key.id,
+      videoId,
+    });
+    res.json(video);
+  } catch (error) {
+    sendMuse4aiGatewayError(res, entry, error);
+  }
+}
+
+async function handleM4aGetVideoContent(req: Request, res: Response): Promise<void> {
+  const key = req.apiKey as ApiKeyContext;
+  const entry = attachUsageLogger(res, key, "/v1/videos/:id/content");
+  const m4a = getMuse4aiConnection(key.owner_id);
+  if (!m4a) {
+    sendMuse4aiNotConfigured(res, entry);
+    return;
+  }
+  const rawId = req.params.id;
+  const videoId = Array.isArray(rawId) ? rawId[0] ?? "" : rawId ?? "";
+  try {
+    const { asset, upstream } = await fetchOpenAiVideoContent({
+      connection: m4a,
+      ownerId: key.owner_id,
+      keyId: key.id,
+      videoId,
+      range: req.get("range"),
+    });
+    await streamUpstreamAssetResponse(res, upstream, asset.mime || "video/mp4", asset.filename ?? `${videoId}.mp4`);
+  } catch (error) {
+    sendMuse4aiGatewayError(res, entry, error);
+  }
+}
+
+async function handleM4aGetAssetContent(req: Request, res: Response): Promise<void> {
+  const key = req.apiKey as ApiKeyContext;
+  const entry = attachUsageLogger(res, key, "/v1/assets/:id/content");
+  const rawId = req.params.id;
+  const assetId = Array.isArray(rawId) ? rawId[0] ?? "" : rawId ?? "";
+  try {
+    const { asset, upstream } = await fetchOpenAiAssetContent({
+      assetId,
+      ownerId: key.owner_id,
+      keyId: key.id,
+      range: req.get("range"),
+    });
+    await streamUpstreamAssetResponse(res, upstream, asset.mime, asset.filename);
+  } catch (error) {
+    sendMuse4aiGatewayError(res, entry, error);
+  }
+}
+
 function buildGatewayRouter(): Router {
   const v1 = express.Router();
   v1.get("/openapi.json", (req, res) => {
     const legacy = legacyHelperEnabled && req.query.transport !== "m4a";
     res.json(legacy ? OPENAPI_DOCUMENT : MUSE4AI_OPENAPI_DOCUMENT);
+  });
+
+  v1.get("/assets/:id/content", async (req, res, next) => {
+    const expRaw = typeof req.query.exp === "string" ? req.query.exp : undefined;
+    const sigRaw = typeof req.query.sig === "string" ? req.query.sig : undefined;
+    if (expRaw === undefined && sigRaw === undefined) {
+      next();
+      return;
+    }
+    const rawId = req.params.id;
+    const assetId = Array.isArray(rawId) ? rawId[0] ?? "" : rawId ?? "";
+    if (!expRaw || !sigRaw || !verifyOpenAiAssetSignature(assetId, expRaw, sigRaw)) {
+      res.status(403).json(buildOpenAIError("Invalid or expired asset link.", "invalid_request_error", "invalid_signature"));
+      return;
+    }
+    try {
+      const { asset, upstream } = await fetchOpenAiAssetContent({ assetId, range: req.get("range") });
+      await streamUpstreamAssetResponse(res, upstream, asset.mime, asset.filename);
+    } catch (error) {
+      const mapped = toMuse4aiGatewayError(error);
+      res.status(mapped.status).json(buildOpenAIError(mapped.message, mapped.type, mapped.code));
+    }
   });
 
   v1.use(requireApiKey);
@@ -3970,6 +4174,7 @@ function buildGatewayRouter(): Router {
   const jsonParser = express.json({ limit: "2mb" });
   v1.get("/models", handleModels);
   v1.post("/chat/completions", jsonParser, handleChatCompletions);
+  v1.get("/assets/:id/content", handleM4aGetAssetContent);
   v1.use((req, res, next) => {
     const feature = req.path.toLowerCase().split("/")[1] ?? "";
     if (!req.apiKey || !["images", "videos", "conversations", "projects"].includes(feature)) {
@@ -3977,18 +4182,30 @@ function buildGatewayRouter(): Router {
       return;
     }
     const configured = getMuse4aiConnection(req.apiKey.owner_id) !== null;
-    if (legacyHelperEnabled && !configured) {
+    if (configured) {
+      const p = req.path.toLowerCase();
+      const allowedM4a =
+        (req.method === "POST" && (p === "/images/generations" || p === "/videos")) ||
+        (req.method === "GET" && /^\/videos\/[^/]+(\/content)?$/.test(p));
+      if (allowedM4a) {
+        next();
+        return;
+      }
+      const entry = attachUsageLogger(res, req.apiKey, `/v1/${feature}`);
+      sendOpenAIError(res, entry, 501, "m4a_operation_unavailable", "This operation is unavailable through Relay's Muse4AI connection.");
+      return;
+    }
+    if (legacyHelperEnabled) {
       next();
       return;
     }
     const entry = attachUsageLogger(res, req.apiKey, `/v1/${feature}`);
-    if (configured) {
-      sendOpenAIError(res, entry, 501, "m4a_operation_unavailable", "This operation is unavailable through Relay's Muse4AI connection.");
-    } else {
-      sendMuse4aiNotConfigured(res, entry);
-    }
+    sendMuse4aiNotConfigured(res, entry);
   });
   v1.post("/images/generations", jsonParser, handleImagesGenerations);
+  v1.post("/videos", jsonParser, handleM4aCreateVideo);
+  v1.get("/videos/:id", handleM4aGetVideo);
+  v1.get("/videos/:id/content", handleM4aGetVideoContent);
   v1.post(
     "/images/edits",
     imageEditUpload.fields([
