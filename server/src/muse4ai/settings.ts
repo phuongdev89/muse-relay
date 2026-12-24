@@ -88,15 +88,24 @@ export function mountMuse4aiSettings(app: Express): void {
       const connection = getMuse4aiConnection(ownerId);
       if (!connection) throw new Muse4aiApiError(503, "muse4ai_unconfigured");
       const status = await getMuse4aiStatus(connection);
-      const [accounts, desktopDetails] = await Promise.all([
+      const [accounts, desktopDetails, employees] = await Promise.all([
         listMuse4aiAccounts(connection, status),
         isMuseApiWorkspace(ownerId) ? getDesktopAccountDetails() : null,
+        listMuse4aiEmployees(connection).catch(() => []),
       ]);
+      const employeeAvatarById = new Map(employees.map((e) => [e.id, e.avatar]));
       res.json({
         accounts: accounts.map((account) => {
           const details = desktopDetails?.get(account.id);
           const record = accountWithModes(ownerId, connection, account);
-          return details?.alias === account.alias ? { ...record, ...details } : record;
+          const merged = details?.alias === account.alias ? { ...record, ...details } : record;
+          if (merged.avatar === undefined && account.employee?.id) {
+            const empAvatar = employeeAvatarById.get(account.employee.id);
+            if (typeof empAvatar === "number" && Number.isSafeInteger(empAvatar) && empAvatar >= 0) {
+              return { ...merged, avatar: empAvatar };
+            }
+          }
+          return merged;
         }),
         version: status.version,
         capabilities: status.capabilities,

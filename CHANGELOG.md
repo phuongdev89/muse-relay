@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Hiển thị avatar Muse4AI trên màn Agent và khung chat
+
+- Bổ sung fallback `avatar` từ `listMuse4aiEmployees` trong `GET /api/muse4ai/accounts` (`server/src/muse4ai/settings.ts`) khi Desktop Mirror không có hoặc chưa trả về `avatar` cho tài khoản đã gắn nhân viên.
+- Tách component dùng chung `Muse4aiAvatar` và `resolveM4aAvatarUrl` (`dashboard/src/components/common/Muse4aiAvatar.tsx`), hỗ trợ đầy đủ `avatar` từ `0` đến `7` (`/m4a-avatars/a{0..7}.png`) và fallback chữ cái đầu/icon khi thiếu dữ liệu.
+- Sửa `Muse4aiAccountsView` (`dashboard/src/components/views/Muse4aiViews.tsx`) truyền `avatar={emp.avatar}` cho danh sách nhân viên và fallback `employeeAvatarById` cho tài khoản; thêm `Muse4aiAvatar` vào tiêu đề và bong bóng trả lời của `Muse4aiDirectView`, `MessageBubble` (`dashboard/src/components/chat/MessageBubble.tsx`) và `ConversationRoom` (`dashboard/src/components/views/ConversationRoom.tsx`).
+- Bổ sung kiểm thử `server/tests/avatar-agent-chat.test.mts`.
+
 ## [Unreleased] - Hiển thị hạn mức tuần còn lại trên màn Agent
 
 - Cập nhật cột hạn mức tuần trên màn Agent (`dashboard/src/components/views/Muse4aiViews.tsx`): tính phần trăm còn lại (`100 - weekly_used_percent`, giữ `null` khi thiếu hoặc `NaN`), đồng bộ thanh `<progress>`, nhãn hiển thị và `aria-label` sang `Quota tuần còn lại` (vi) / `Weekly quota remaining` (en) cho thống nhất với hạn mức bổ sung.

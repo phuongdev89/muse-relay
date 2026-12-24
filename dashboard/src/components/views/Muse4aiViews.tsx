@@ -32,7 +32,8 @@ import {
   type Muse4aiProxy,
   type Muse4aiTurn,
 } from "../../lib/muse4ai";
-import { ActivityIcon, ArrowDownIcon, BotIcon, EditIcon, LinkIcon, LockIcon, MessageIcon, PaperclipIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon, TrashIcon, UsersIcon, XIcon } from "../common/Icons";
+import { ActivityIcon, ArrowDownIcon, EditIcon, LinkIcon, LockIcon, MessageIcon, PaperclipIcon, PlusIcon, RefreshIcon, SearchIcon, SlidersIcon, TrashIcon, UsersIcon, XIcon } from "../common/Icons";
+import { Muse4aiAvatar } from "../common/Muse4aiAvatar";
 import { Composer } from "../chat/Composer";
 import { MarkdownBody } from "../chat/MarkdownBody";
 import { MessageBubble, ResourceCards, UrlPreviews } from "../chat/MessageBubble";
@@ -49,12 +50,8 @@ const ACCOUNT_LABELS: Record<string, [string, string]> = {
   paused: ["Tạm dừng", "Paused"],
 };
 
-function AccountAvatar({ alias, avatar }: { alias: string; avatar?: number }) {
-  if (typeof avatar === "number" && Number.isSafeInteger(avatar) && avatar >= 0) {
-    return <img className="m4a-avatar" src={`/m4a-avatars/a${avatar % 8}.png`} width={42} height={42} loading="lazy" alt="" />;
-  }
-  const initials = alias.trim().split(/[\s._-]+/u).slice(0, 2).map((part) => Array.from(part)[0]).join("");
-  return <span className="m4a-avatar" aria-hidden="true">{initials || <BotIcon />}</span>;
+function AccountAvatar({ alias, avatar }: { alias: string; avatar?: number | null }) {
+  return <Muse4aiAvatar alias={alias} avatar={avatar} />;
 }
 
 function AccountRoute({ account, now, vi }: { account: Muse4aiAccount; now: number; vi: boolean }) {
@@ -1901,6 +1898,9 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
 
   const view = viewMode ?? localView;
   const search = query.trim().toLowerCase();
+  const employeeAvatarById = new Map(employees.map((emp) => [emp.id, emp.avatar]));
+  const accountAvatarOf = (account: Muse4aiAccount) =>
+    account.avatar ?? (account.employee ? employeeAvatarById.get(account.employee.id) : undefined);
   const visibleAccounts = accounts.filter((account) =>
     [account.alias, account.id, account.employee?.name].some((value) => value?.toLowerCase().includes(search)));
   const labels = {
@@ -2103,7 +2103,7 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
               }`}>
                 <div className="agent-card-head">
                   <div className="fleet-identity">
-                    <AccountAvatar alias={museDisplayName(account.alias)} avatar={account.avatar} />
+                    <AccountAvatar alias={museDisplayName(account.alias)} avatar={accountAvatarOf(account)} />
                     <div className="fleet-name-wrap">
                       <h4 className="fleet-name">{museDisplayName(account.alias)}</h4>
                       {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
@@ -2130,7 +2130,7 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
                 <tr key={account.id}>
                   <th scope="row">
                     <div className="fleet-identity">
-                      <AccountAvatar alias={museDisplayName(account.alias)} avatar={account.avatar} />
+                      <AccountAvatar alias={museDisplayName(account.alias)} avatar={accountAvatarOf(account)} />
                       <div className="fleet-name-wrap">
                         <strong>{museDisplayName(account.alias)}</strong>
                         {agentDetails(account) && <span className="agent-table-secondary">{agentDetails(account)}</span>}
@@ -2182,7 +2182,7 @@ export function Muse4aiAccountsView({ accounts, error, loading, onOpen, onRefres
               }`}>
                 <div className="agent-card-head">
                   <div className="fleet-identity">
-                    <AccountAvatar alias={emp.name} />
+                    <AccountAvatar alias={emp.name} avatar={emp.avatar} />
                     <div className="fleet-name-wrap">
                       <h4 className="fleet-name">{emp.name}</h4>
                       <span className="agent-table-secondary">
@@ -2456,6 +2456,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
       <header className="pane-head">
         <div className="pane-title-group">
           <div className="pane-title-row">
+            <Muse4aiAvatar alias={museDisplayName(account.alias)} avatar={account.avatar} size={32} />
             <h2 title={museDisplayName(account.alias)}><MarqueeText text={museDisplayName(account.alias)} /></h2>
             <AccountStatus account={account} vi={vi} />
           </div>
@@ -2504,6 +2505,7 @@ export function Muse4aiDirectView({ account }: { account: Muse4aiAccount }) {
                   </MessageBubble>
                   {(turn.text || files.length > 0 || turn.error || processing) && (
                     <MessageBubble side="muse" who={museDisplayName(account.alias)}
+                      avatar={account.avatar}
                       state={failed ? "failed" : processing ? "processing" : "done"}
                       failed={failed} copyValue={turn.text || undefined}>
                       {turn.text && <><MarkdownBody text={turn.text} /><UrlPreviews text={turn.text} /></>}

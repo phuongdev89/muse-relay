@@ -43,6 +43,7 @@ import {
   XIcon,
 } from "../common/Icons";
 import { copyText, toast } from "../common/ui";
+import { Muse4aiAvatar, resolveM4aAvatarUrl } from "../common/Muse4aiAvatar";
 import { previewKindOf, type PdfActions } from "./previewKind";
 
 // video.js + react-markdown are heavy: load the preview renderers only when a
@@ -118,6 +119,8 @@ export interface BubbleProps {
   side: "owner" | "muse";
   /** sender dot color (group rooms); muse 1:1 rooms omit it */
   dotColor?: string;
+  /** optional Muse4AI avatar index (0-7) shown instead of dotColor */
+  avatar?: number | null;
   who?: string;
   /** optional badge rendered inline in the bubble header (e.g. notify kind) */
   headerBadge?: ReactNode;
@@ -261,10 +264,14 @@ export function MessageBubble(p: BubbleProps) {
         <div className="meta">
           {p.who !== undefined && (
             <>
-              <i
-                className="who-dot"
-                style={{ background: p.dotColor ?? "var(--color-accent)" }}
-              />
+              {resolveM4aAvatarUrl(p.avatar) ? (
+                <Muse4aiAvatar alias={p.who} avatar={p.avatar} size={20} className="m4a-bubble-avatar" />
+              ) : (
+                <i
+                  className="who-dot"
+                  style={{ background: p.dotColor ?? "var(--color-accent)" }}
+                />
+              )}
               <span className="who">{p.who}</span>
             </>
           )}

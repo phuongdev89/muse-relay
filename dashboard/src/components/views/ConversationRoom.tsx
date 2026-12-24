@@ -1,5 +1,6 @@
 import { museDisplayName } from "../../lib/museDisplayName";
 import type { Muse4aiAccount } from "../../lib/muse4ai";
+import { Muse4aiAvatar, resolveM4aAvatarUrl } from "../common/Muse4aiAvatar";
 import { fmtRelativeAge } from "../../lib/format";
 import { useDashboardClock } from "../../lib/useDashboardClock";
 import { useHideMuseEmail } from "../../lib/useMuseEmailPreference";
@@ -380,6 +381,21 @@ export function ConversationRoom(props: {
     return props.m4aAccounts.filter(({ id }) => assigned.has(id));
   }, [props.m4aAccounts, props.projectAgents]);
   const m4aByRef = useMemo(() => new Map(projectM4aAccounts?.map((account) => [account.id, account])), [projectM4aAccounts]);
+  const m4aAvatarBySender = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const account of projectM4aAccounts ?? []) {
+      if (typeof account.avatar === "number" && Number.isSafeInteger(account.avatar) && account.avatar >= 0) {
+        map.set(account.id.toLowerCase(), account.avatar);
+        map.set(account.alias.trim().toLowerCase(), account.avatar);
+        map.set(museDisplayName(account.alias).trim().toLowerCase(), account.avatar);
+      }
+    }
+    return map;
+  }, [projectM4aAccounts]);
+  const m4aAvatarFor = (who?: string | null): number | undefined => {
+    if (!nativeRoom || !who) return undefined;
+    return m4aAvatarBySender.get(who.trim().toLowerCase());
+  };
   const museByRef = useMemo(() => new Map(muses.map((m) => [m.recipient, m])), [muses]);
   const oaiByRef = useMemo(() => new Map(openaiAgents.map((a) => [a.id, a])), [openaiAgents]);
 
@@ -3211,7 +3227,11 @@ export function ConversationRoom(props: {
                 className={`member-chip${deleted ? " deleted" : ""}`}
                 title={deleted ? t("convRoom.deletedFromAdmin") : subtitle ?? undefined}
               >
-                <i style={{ background: memberDotColor(idx) }} />
+                {m4aMember && resolveM4aAvatarUrl(m4aAccount?.avatar) ? (
+                  <Muse4aiAvatar alias={liveName} avatar={m4aAccount?.avatar} size={18} />
+                ) : (
+                  <i style={{ background: memberDotColor(idx) }} />
+                )}
                 <span className="member-chip-main">
                   <span className="member-chip-top">
                     <span className="member-chip-name">{liveName}</span>
@@ -3427,6 +3447,7 @@ export function ConversationRoom(props: {
               key={it.id}
               side={it.side}
               who={it.side === "muse" && it.who ? museDisplayName(it.who) : it.who}
+              avatar={it.side === "muse" ? m4aAvatarFor(it.who) : undefined}
               headerBadge={it.notifyKind ? <NotifyKindBadge kind={it.notifyKind} /> : undefined}
               dotColor={it.dotColor}
               state={it.state}
