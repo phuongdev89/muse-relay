@@ -1,4 +1,5 @@
 import { museDisplayName } from "../../lib/museDisplayName";
+import { reconcileLateOpenAiReply } from "../studio/openaiChatReconcile";
 import type { Muse4aiAccount } from "../../lib/muse4ai";
 import { Muse4aiAvatar, resolveM4aAvatarUrl } from "../common/Muse4aiAvatar";
 import { fmtRelativeAge } from "../../lib/format";
@@ -17,6 +18,7 @@ import {
   distributeGatewayFiles,
   fetchGroupThread,
   fetchMuseThread,
+  fetchOpenAIMessageById,
   fetchOpenAIMessages,
   fetchMessageVerbose,
   fetchUsageReports,
@@ -2107,6 +2109,16 @@ export function ConversationRoom(props: {
             return;
           }
 
+          const pendingReply = await insertOpenAIMessage({
+            conversation_id: conversation.id,
+            role: "agent",
+            agent_ref: target.agent.id,
+            agent_name: target.agent.name,
+            content: "",
+            status: "pending",
+          });
+          const replyMessageId = pendingReply.data?.id;
+
           const res = await callOpenAIChatCompletion(
             target.agent,
             historyTurns,
@@ -2115,6 +2127,7 @@ export function ConversationRoom(props: {
               conversationId: conversation.id,
               attachmentFilePaths: attachmentPaths,
               messageId: ownerMessageId,
+              replyMessageId,
               onDelta: conversation.group_id ? (delta) => {
                 setInflightOai((cur) => cur.map((item) => item.reqId === target.reqId
                   ? { ...item, streamedText: (item.streamedText ?? "") + delta }
@@ -2124,33 +2137,73 @@ export function ConversationRoom(props: {
           );
 
           if (res.error || !res.content) {
-            await insertOpenAIMessage({
-              conversation_id: conversation.id,
-              role: "agent",
-              agent_ref: target.agent.id,
-              agent_name: target.agent.name,
-              content: "",
-              status: "failed",
-              error: res.error ?? t("convRoom.noResponse"),
-              verbose_exchange_id: res.verboseExchangeId,
-            });
+            if (replyMessageId && res.isTransportError) {
+              const reconciled = await reconcileLateOpenAiReply({
+                messageId: replyMessageId,
+                fetchById: fetchOpenAIMessageById,
+                isCancelled: () => convIdRef.current !== conversation.id,
+                onResolved: async ({ outcome, message }) => {
+                  if (convIdRef.current !== conversation.id) return;
+                  await refreshOpenaiMsgs();
+                  if (outcome === "done" && message.content && message.content.trim() && target.agent) {
+                    await fanoutOpenaiReplyToMuse(target.agent.id, target.agent.name, message.content);
+                  }
+                },
+              });
+              if (
+                reconciled.outcome === "done" ||
+                reconciled.outcome === "failed" ||
+                reconciled.outcome === "cancelled"
+              ) {
+                return;
+              }
+            }
+            if (replyMessageId) {
+              await updateOpenAIMessage(replyMessageId, {
+                status: "failed",
+                error: res.error ?? t("convRoom.noResponse"),
+                verbose_exchange_id: res.verboseExchangeId,
+              });
+            } else {
+              await insertOpenAIMessage({
+                conversation_id: conversation.id,
+                role: "agent",
+                agent_ref: target.agent.id,
+                agent_name: target.agent.name,
+                content: "",
+                status: "failed",
+                error: res.error ?? t("convRoom.noResponse"),
+                verbose_exchange_id: res.verboseExchangeId,
+              });
+            }
           } else if (isNonProdGroup && res.messages && res.messages.length > 0) {
             let savedAny = false;
             let saveError = false;
             for (let idx = 0; idx < res.messages.length; idx++) {
               const msg = res.messages[idx];
-              const saved = await insertOpenAIMessage({
-                conversation_id: conversation.id,
-                role: "agent",
-                agent_ref: target.agent.id,
-                agent_name: target.agent.name,
-                content: msg.content,
-                status: "done",
-                error: null,
-                verbose_exchange_id: idx === 0 ? res.verboseExchangeId : undefined,
-              });
-              if (saved.error || !saved.data) saveError = true;
-              else savedAny = true;
+              if (idx === 0 && replyMessageId) {
+                const err = await updateOpenAIMessage(replyMessageId, {
+                  status: "done",
+                  content: msg.content,
+                  error: null,
+                  verbose_exchange_id: res.verboseExchangeId,
+                });
+                if (err) saveError = true;
+                else savedAny = true;
+              } else {
+                const saved = await insertOpenAIMessage({
+                  conversation_id: conversation.id,
+                  role: "agent",
+                  agent_ref: target.agent.id,
+                  agent_name: target.agent.name,
+                  content: msg.content,
+                  status: "done",
+                  error: null,
+                  verbose_exchange_id: idx === 0 ? res.verboseExchangeId : undefined,
+                });
+                if (saved.error || !saved.data) saveError = true;
+                else savedAny = true;
+              }
             }
             if (savedAny && !saveError) {
               await dispatchStructuredGroupReply({
@@ -2163,20 +2216,32 @@ export function ConversationRoom(props: {
               });
             }
           } else {
-            const saved = await insertOpenAIMessage({
-              conversation_id: conversation.id,
-              role: "agent",
-              agent_ref: target.agent.id,
-              agent_name: target.agent.name,
-              content: res.content,
-              status: "done",
-              error: null,
-              verbose_exchange_id: res.verboseExchangeId,
-            });
+            let savedOk = false;
+            if (replyMessageId) {
+              const err = await updateOpenAIMessage(replyMessageId, {
+                status: "done",
+                content: res.content,
+                error: null,
+                verbose_exchange_id: res.verboseExchangeId,
+              });
+              savedOk = !err;
+            } else {
+              const saved = await insertOpenAIMessage({
+                conversation_id: conversation.id,
+                role: "agent",
+                agent_ref: target.agent.id,
+                agent_name: target.agent.name,
+                content: res.content,
+                status: "done",
+                error: null,
+                verbose_exchange_id: res.verboseExchangeId,
+              });
+              savedOk = Boolean(saved.data && !saved.error);
+            }
             // v10 cross-tag: the collaborator's reply may hand work to exactly
             // ONE tagged live muse. The edge re-validates the speaker identity
             // and re-parses mentions authoritatively — this is the transport.
-            if (saved.data && !saved.error) {
+            if (savedOk) {
               await fanoutOpenaiReplyToMuse(target.agent.id, target.agent.name, res.content);
             }
           }
@@ -2356,6 +2421,7 @@ export function ConversationRoom(props: {
     const res = await callOpenAIChatCompletion(liveAgent, historyTurns, row.content, {
       conversationId: conversation.id,
       messageId: row.id,
+      replyMessageId: row.id,
       attachmentFilePaths: row.file_paths,
       onDelta: (delta) => {
         if (convIdRef.current !== conversation.id) return;
@@ -2366,11 +2432,34 @@ export function ConversationRoom(props: {
 
     const isNonProdGroup = Boolean(conversation.group_id) && !conversation.is_production;
     if (res.error || !res.content) {
-      await updateOpenAIMessage(row.id, {
-        status: "failed",
-        error: res.error ?? t("convRoom.noResponse"),
-        verbose_exchange_id: res.verboseExchangeId,
-      });
+      let reconciledHandled = false;
+      if (res.isTransportError) {
+        // Upstream may still be running or already persisted the late reply on the server.
+        // Reconcile by exact message ID until terminal status instead of overwriting with a fake failed status.
+        const reconciled = await reconcileLateOpenAiReply({
+          messageId: row.id,
+          fetchById: fetchOpenAIMessageById,
+          isCancelled: () => convIdRef.current !== conversation.id,
+          onResolved: async ({ outcome, message }) => {
+            if (convIdRef.current !== conversation.id) return;
+            await refreshOpenaiMsgs();
+            if (outcome === "done" && message.content && message.content.trim()) {
+              await fanoutOpenaiReplyToMuse(liveAgent.id, liveAgent.name, message.content, row.id);
+            }
+          },
+        });
+        reconciledHandled =
+          reconciled.outcome === "done" ||
+          reconciled.outcome === "failed" ||
+          reconciled.outcome === "cancelled";
+      }
+      if (!reconciledHandled) {
+        await updateOpenAIMessage(row.id, {
+          status: "failed",
+          error: res.error ?? t("convRoom.noResponse"),
+          verbose_exchange_id: res.verboseExchangeId,
+        });
+      }
     } else if (isNonProdGroup && res.messages && res.messages.length > 0) {
       const saveError = await updateOpenAIMessage(row.id, {
         status: "done",

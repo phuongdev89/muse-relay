@@ -1669,7 +1669,7 @@ export async function testOpenAIAgentConnection(
 export interface OpenAIChatHistoryTurn {
   role: "owner" | "agent" | "user" | "assistant";
   content: string;
-  status?: "done" | "failed";
+  status?: "pending" | "done" | "failed";
 }
 
 export interface OpenAIChatOptions {
@@ -1677,6 +1677,7 @@ export interface OpenAIChatOptions {
   conversationId?: string;
   attachmentFilePaths?: string[];
   messageId?: string;
+  replyMessageId?: string;
   onDelta?: (text: string) => void;
 }
 
@@ -1697,6 +1698,7 @@ export async function callOpenAIChatCompletion(
   chatType?: "single" | "multiple";
   messages?: OpenAIStructuredMessageItem[];
   error?: string;
+  isTransportError?: boolean;
   verboseExchangeId?: string;
 }> {
   const opts: OpenAIChatOptions =
@@ -1739,6 +1741,7 @@ export async function callOpenAIChatCompletion(
         messages,
         ...(opts.conversationId ? { conversation_id: opts.conversationId } : {}),
         ...(opts.messageId ? { message_id: opts.messageId } : {}),
+        ...(opts.replyMessageId ? { reply_message_id: opts.replyMessageId } : {}),
         ...(opts.attachmentFilePaths && opts.attachmentFilePaths.length > 0
           ? { attachment_file_paths: opts.attachmentFilePaths }
           : {}),
@@ -1763,7 +1766,10 @@ export async function callOpenAIChatCompletion(
       payload = await readJsonPayload(res);
     }
     if (!payload) {
-      return { error: res.ok ? tNow("api.invalidJson") : `HTTP ${res.status}` };
+      return {
+        error: res.ok ? tNow("api.invalidJson") : `HTTP ${res.status}`,
+        isTransportError: res.ok || res.status >= 502,
+      };
     }
 
     const rawErr = typeof payload.error === "string" && payload.error ? payload.error : "";
@@ -1815,9 +1821,9 @@ export async function callOpenAIChatCompletion(
     };
   } catch (err) {
     if (isAbortError(err)) {
-      return { error: tNow("api.timeoutChat") };
+      return { error: tNow("api.timeoutChat"), isTransportError: true };
     }
-    return { error: err instanceof Error ? err.message : String(err) };
+    return { error: err instanceof Error ? err.message : String(err), isTransportError: true };
   } finally {
     clearTimeout(timeout);
     signal?.removeEventListener("abort", onExternalAbort);
@@ -2121,6 +2127,22 @@ export async function fetchOpenAIMessages(
   };
 }
 
+export async function fetchOpenAIMessageById(
+  messageId: string,
+): Promise<{ data?: OpenAIMessage; error: string | null; status?: number }> {
+  const { payload, error, status } = await gatewayRequest(
+    `/api/openai-messages/${encodeURIComponent(messageId)}`,
+  );
+  if (error || !payload?.data || typeof payload.data !== "object") {
+    return { error: error ?? "missing_message", status };
+  }
+  return {
+    data: normalizeOpenAIMessage(payload.data as Record<string, unknown>),
+    error: null,
+    status,
+  };
+}
+
 export async function insertOpenAIMessage(input: {
   conversation_id: string;
   role: "owner" | "agent";
@@ -2129,7 +2151,7 @@ export async function insertOpenAIMessage(input: {
   content: string;
   file_paths?: string[];
   reply_to?: ReplyToMeta | null;
-  status?: "done" | "failed";
+  status?: "pending" | "done" | "failed";
   error?: string | null;
   verbose_exchange_id?: string;
 }): Promise<{ data?: OpenAIMessage; error: string | null }> {
@@ -2253,7 +2275,7 @@ export interface RelayUsageSummary {
 export async function gatewayRequest(
   url: string,
   init?: RequestInit,
-): Promise<{ payload: Record<string, unknown> | null; error: string | null }> {
+): Promise<{ payload: Record<string, unknown> | null; error: string | null; status?: number }> {
   try {
     const extraHeaders =
       init?.headers && !Array.isArray(init.headers) && !(init.headers instanceof Headers)
@@ -2272,7 +2294,7 @@ export async function gatewayRequest(
       if (res.status === 401) {
         setAuthToken(null);
         window.dispatchEvent(new Event("mr:session-expired"));
-        return { payload, error: tNow("api.sessionExpired") };
+        return { payload, error: tNow("api.sessionExpired"), status: res.status };
       }
       const errMsg =
         typeof payload?.message === "string" && payload.message.trim()
@@ -2282,11 +2304,11 @@ export async function gatewayRequest(
         typeof payload?.error === "string" && payload.error.trim()
           ? payload.error.trim()
           : "";
-      return { payload, error: errMsg || errCode || `HTTP ${res.status}` };
+      return { payload, error: errMsg || errCode || `HTTP ${res.status}`, status: res.status };
     }
-    return { payload, error: null };
+    return { payload, error: null, status: res.status };
   } catch (err) {
-    return { payload: null, error: err instanceof Error ? err.message : String(err) };
+    return { payload: null, error: err instanceof Error ? err.message : String(err), status: 0 };
   }
 }
 
@@ -3700,6 +3722,56 @@ function parseToolGeneratePayload(payload: Record<string, unknown> | null): Tool
     notes,
     error: items.length === 0 ? jobErrors[0] ?? tNow("api.invalidJson") : null,
   };
+}
+
+export async function startToolMediaAsync(
+  projectId: string,
+  input: ToolGenerateMediaInput,
+  opts?: { signal?: AbortSignal; waitForQuota?: boolean },
+): Promise<{
+  job_id?: string;
+  jobs?: Array<{ index: number; recipient: string; muse_name: string; m4a_job_id?: string; status?: ToolGenerationSlotStatus; state?: string | null }>;
+  error?: string;
+}> {
+  const quotaDeadline = Date.now() + 5 * 60_000;
+  try {
+    while (true) {
+      opts?.signal?.throwIfAborted();
+      const res = await fetch(
+        `/api/tools/projects/${encodeURIComponent(projectId)}/generate`,
+        {
+          method: "POST",
+          credentials: "same-origin",
+          headers: buildAuthHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ ...input, async: true }),
+          signal: opts?.signal,
+        },
+      );
+      if (res.status === 401) {
+        return { error: tNow("api.sessionExpired") };
+      }
+      const payload = await readJsonPayload(res);
+      if (res.ok && payload && typeof payload.job_id === "string") {
+        const jobs = Array.isArray(payload.jobs)
+          ? (payload.jobs as Array<{ index: number; recipient: string; muse_name: string; m4a_job_id?: string; status?: ToolGenerationSlotStatus; state?: string | null }>)
+          : [];
+        return { job_id: payload.job_id, jobs };
+      }
+      if (opts?.waitForQuota && res.status === 409 && payload?.error === "quota_check_pending") {
+        const remaining = quotaDeadline - Date.now();
+        if (remaining <= 0) {
+          return { error: tNow("cf.quotaCheckTimeout") };
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, Math.min(3_000, remaining)));
+        continue;
+      }
+      return { error: extractGatewayError(payload, res.status) };
+    }
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : tNow("api.failed"),
+    };
+  }
 }
 
 export async function generateToolMedia(

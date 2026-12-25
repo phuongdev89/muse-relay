@@ -7233,6 +7233,37 @@ export async function handleProjectGenerate(
   }
 
   if (target && detachedJobId && detachedController) {
+    if (req.body.async === true) {
+      const jobsMeta: GenerationJobMeta[] = assignedMuses.map((m, idx) => ({
+        index: idx,
+        recipient: m.recipient,
+        muse_name: m.name,
+        status: "queued",
+      }));
+      res.status(202).json({ job_id: detachedJobId, jobs: jobsMeta });
+      void runDetachedGeneration({
+        ownerId: auth.userId,
+        projectId: project.id,
+        target,
+        jobId: detachedJobId,
+        assignedMuses,
+        startJob: (agent, index) => startJob(agent, index, detachedController.signal),
+        snapshotConversationId: companion.conversation_id,
+      })
+        .then(() => {
+          captureSnapshot();
+        })
+        .catch(() => {
+          // Errors are persisted per-slot and on the detached job row.
+        })
+        .finally(() => {
+          assignment.inFlight.releaseAll();
+          if (detachedJobId) {
+            activeJobControllers.delete(detachedJobId);
+          }
+        });
+      return;
+    }
     try {
       const { results, finalize } = await runDetachedGeneration({
         ownerId: auth.userId,

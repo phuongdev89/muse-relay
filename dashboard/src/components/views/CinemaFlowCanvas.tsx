@@ -102,15 +102,16 @@ import {
   generateToolMediaStream,
   generateToolStoryboard,
   resubmitToolProjectJobSlot,
+  startToolMediaAsync,
   stopTrackingToolProjectJobSlot,
   subscribeToolProjectEvents,
   updateToolProject,
   uploadGatewayFile,
+  type ToolGenerateMediaInput,
+  type ToolGenerateMediaResult,
 } from "../../lib/api";
 import { CanvasJobPlaceholderCard } from "../studio/CanvasJobProgressList";
 import {
-  applySlotResultToRows,
-  applySlotStatusToRows,
   bindStartedJobToRows,
   buildNodeGridItems,
   createPendingSlotRows,
@@ -1897,6 +1898,7 @@ export function CinemaFlowCanvas(props: {
   const cancelledJobIdsRef = useRef<Set<string>>(new Set());
   const remoteCancelPendingKeysRef = useRef<Set<string>>(new Set());
   const processedTerminalJobIdsRef = useRef<Set<string>>(new Set());
+  const jobWaitersRef = useRef<Map<string, (job: ToolGenerationJob) => void>>(new Map());
   const [hasTrackedJobs, setHasTrackedJobs] = useState<boolean>(false);
 
   const syncTrackedJobs = useCallback(() => {
@@ -3350,6 +3352,15 @@ export function CinemaFlowCanvas(props: {
       if (trackedMutated) {
         syncTrackedJobs();
       }
+      for (const job of applicableJobs) {
+        if (job.status !== "running") {
+          const waiter = jobWaitersRef.current.get(job.id);
+          if (waiter) {
+            jobWaitersRef.current.delete(job.id);
+            waiter(job);
+          }
+        }
+      }
       if (applicableJobs.length === 0) return;
 
       setSlotRows((prev) =>
@@ -3415,6 +3426,81 @@ export function CinemaFlowCanvas(props: {
     if (remainingRows.some((r) => r.nodeKey === nodeKey)) return;
     setNodeBusyState(nodeKey, false);
   }, [setNodeBusyState]);
+
+  const runAsyncTrackedGeneration = useCallback(
+    async (
+      targetProjectId: string,
+      input: ToolGenerateMediaInput,
+      opts: {
+        signal?: AbortSignal;
+        waitForQuota?: boolean;
+        onStarted?: (
+          jobs: Array<{
+            index: number;
+            recipient: string;
+            muse_name: string;
+            m4a_job_id?: string;
+            status?: "queued" | "running" | "needs_review" | "succeeded" | "failed" | "cancelled";
+            state?: string | null;
+          }>,
+          jobId: string,
+        ) => void;
+      },
+    ): Promise<ToolGenerateMediaResult> => {
+      const started = await startToolMediaAsync(targetProjectId, input, {
+        signal: opts.signal,
+        waitForQuota: opts.waitForQuota,
+      });
+      if (!started.job_id) {
+        return { items: [], file_paths: [], error: started.error ?? tNow("api.failed") };
+      }
+      const jobId = started.job_id;
+      opts.onStarted?.(started.jobs ?? [], jobId);
+
+      const finishedJob = await new Promise<ToolGenerationJob | null>((resolve) => {
+        if (opts.signal?.aborted) {
+          resolve(null);
+          return;
+        }
+        const onAbort = () => {
+          jobWaitersRef.current.delete(jobId);
+          resolve(null);
+        };
+        opts.signal?.addEventListener("abort", onAbort, { once: true });
+        jobWaitersRef.current.set(jobId, (job) => {
+          opts.signal?.removeEventListener("abort", onAbort);
+          resolve(job);
+        });
+      });
+
+      if (!finishedJob) {
+        return {
+          job_id: jobId,
+          items: [],
+          file_paths: [],
+          stream_incomplete: !opts.signal?.aborted,
+          error: null,
+        };
+      }
+      const results = finishedJob.results ?? [];
+      const items = results.flatMap((r) =>
+        r.file_paths.map((file_path) => ({
+          file_path,
+          muse_recipient: r.recipient || undefined,
+          muse_name: r.muse_name || undefined,
+        })),
+      );
+      const file_paths = items.map((i) => i.file_path);
+      const errors = results.map((r) => r.error).filter((e): e is string => Boolean(e));
+      return {
+        job_id: jobId,
+        items,
+        file_paths,
+        error: file_paths.length === 0 ? (errors[0] ?? finishedJob.error ?? null) : null,
+      };
+    },
+    [],
+  );
 
   const stopTrackingAndSyncRace = useCallback(
     async (
@@ -4584,10 +4670,9 @@ export function CinemaFlowCanvas(props: {
       const streamedRefs: CinemaFlowMediaRef[] = [];
       const seenPaths = new Set<string>();
       const batchSlotByPath = new Map<string, number>();
-      let completedAgents = 0;
       let startedJobId: string | undefined;
 
-      const res = await generateToolMediaStream(
+      const res = await runAsyncTrackedGeneration(
         targetProjectId,
         {
           kind: "image",
@@ -4616,10 +4701,8 @@ export function CinemaFlowCanvas(props: {
                 scene_index: sceneIdx,
                 node_type: frameType,
               };
-              sseOwnedJobIdsRef.current.add(jobId);
-              if (trackedJobIdsRef.current.delete(jobId)) {
-                syncTrackedJobs();
-              }
+              trackedJobIdsRef.current.add(jobId);
+              syncTrackedJobs();
               setSlotRows((prev) => {
                 const bound = bindStartedJobToRows(
                   prev,
@@ -4651,140 +4734,6 @@ export function CinemaFlowCanvas(props: {
             if (jobs.length > 0) {
               setFrameTotalMap((prev) => ({ ...prev, [nodeKey]: jobs.length }));
             }
-          },
-          onSlotStatus: (ev) => {
-            if (
-              !isMountedRef.current ||
-              activeProjectIdRef.current !== targetProjectId ||
-              genTokenRef.current[frameKey] !== runToken
-            ) {
-              return;
-            }
-            const effectiveJobId = ev.job_id ?? startedJobId;
-            if (!effectiveJobId) return;
-            setSlotRows((prev) =>
-              applySlotStatusToRows(
-                prev,
-                effectiveJobId,
-                ev.index,
-                {
-                  m4aJobId: ev.m4a_job_id,
-                  status: ev.status,
-                  state: ev.state,
-                  error: ev.error,
-                },
-                locallyCancelledSlotKeysRef.current,
-              ),
-            );
-          },
-          onResult: (item) => {
-            if (
-              !isMountedRef.current ||
-              activeProjectIdRef.current !== targetProjectId ||
-              genTokenRef.current[frameKey] !== runToken
-            ) {
-              return;
-            }
-            if (
-              startedJobId &&
-              locallyCancelledSlotKeysRef.current.has(slotIdentityKey(startedJobId, item.index))
-            ) {
-              return;
-            }
-            syncProjectCursor(item.updated_at, item.state_revision);
-            completedAgents += 1;
-            setFrameCompletedMap((prev) => ({ ...prev, [nodeKey]: completedAgents }));
-            const nowIso = new Date().toISOString();
-            const newlyArrived: CinemaFlowMediaRef[] = [];
-            for (const p of item.file_paths) {
-              if (seenPaths.has(p)) continue;
-              seenPaths.add(p);
-              if (isDeletedForNode(nodeKey, p)) continue;
-              const ref: CinemaFlowMediaRef = {
-                id: newUuid(),
-                file_path: p,
-                muse_recipient: item.recipient || undefined,
-                muse_name: item.muse_name || undefined,
-                created_at: nowIso,
-              };
-              streamedRefs.push(ref);
-              newlyArrived.push(ref);
-              batchSlotByPath.set(p, item.index);
-            }
-            if (startedJobId) {
-              setSlotRows((prev) =>
-                applySlotResultToRows(
-                  prev,
-                  startedJobId!,
-                  item.index,
-                  newlyArrived[0] ?? null,
-                  locallyCancelledSlotKeysRef.current,
-                ),
-              );
-            }
-            if (newlyArrived.length === 0) return;
-
-            setScenes((prev) =>
-              prev.map((s, idx) => {
-                if (idx !== sceneIdx) return s;
-                const baseFrame = frameType === "start" ? s.startFrame : s.endFrame;
-                if (isIngStart) {
-                  const existingImgs = resolveIngredientImages(baseFrame);
-                  const existingPaths = new Set(existingImgs.map((img) => img.file_path));
-                  const freshCands = newlyArrived.filter((c) => !existingPaths.has(c.file_path));
-                  const nextImgs = mergeRefsInBatchSlotOrder(
-                    existingImgs,
-                    freshCands,
-                    batchSlotByPath,
-                  );
-                  return {
-                    ...s,
-                    startFrame: {
-                      ...baseFrame,
-                      selectedImages: nextImgs,
-                      selected: nextImgs[0] ?? null,
-                      candidates: [],
-                      isExactVisualReuse: false,
-                      error: null,
-                    },
-                  };
-                }
-                // User already committed a milestone early — never overwrite selected
-                if (baseFrame.selected) return s;
-
-                const nextFrame =
-                  count === 1
-                    ? {
-                        ...baseFrame,
-                        selected: newlyArrived[0]!,
-                        candidates: [],
-                        isExactVisualReuse: false,
-                        error: null,
-                      }
-                    : {
-                        ...baseFrame,
-                        candidates: mergeRefsInBatchSlotOrder(
-                          baseFrame.candidates,
-                          newlyArrived,
-                          batchSlotByPath,
-                        ),
-                        error: null,
-                      };
-                return frameType === "start"
-                  ? { ...s, startFrame: nextFrame }
-                  : { ...s, endFrame: nextFrame };
-              }),
-            );
-          },
-          onDone: (meta) => {
-            if (
-              !isMountedRef.current ||
-              activeProjectIdRef.current !== targetProjectId ||
-              genTokenRef.current[frameKey] !== runToken
-            ) {
-              return;
-            }
-            syncProjectCursor(meta.updated_at, meta.state_revision);
           },
         },
       );
@@ -5878,11 +5827,10 @@ export function CinemaFlowCanvas(props: {
 
       const streamedRefs: CinemaFlowMediaRef[] = [];
       const seenPaths = new Set<string>();
-      const batchSlotByPath = new Map<string, number>();
       let startedJobId: string | undefined;
       let res: Awaited<ReturnType<typeof generateToolMediaStream>>;
       try {
-        res = await generateToolMediaStream(
+        res = await runAsyncTrackedGeneration(
           targetProjectId,
           {
             kind: "video",
@@ -5911,10 +5859,8 @@ export function CinemaFlowCanvas(props: {
                   scene_index: sceneIdx,
                   node_type: "video",
                 };
-                sseOwnedJobIdsRef.current.add(jobId);
-                if (trackedJobIdsRef.current.delete(jobId)) {
-                  syncTrackedJobs();
-                }
+                trackedJobIdsRef.current.add(jobId);
+                syncTrackedJobs();
                 setSlotRows((prev) => {
                   const bound = bindStartedJobToRows(
                     prev,
@@ -5946,119 +5892,6 @@ export function CinemaFlowCanvas(props: {
                 setVideoTotalMap((prev) => ({ ...prev, [vidKey]: jobs.length }));
               }
               setVideoCompletedMap((prev) => ({ ...prev, [vidKey]: 0 }));
-            },
-            onSlotStatus: (ev) => {
-              if (
-                !isMountedRef.current ||
-                activeProjectIdRef.current !== targetProjectId ||
-                vidTokenRef.current[vidKey] !== runToken
-              ) {
-                return;
-              }
-              const effectiveJobId = ev.job_id ?? startedJobId;
-              if (!effectiveJobId) return;
-              setSlotRows((prev) =>
-                applySlotStatusToRows(
-                  prev,
-                  effectiveJobId,
-                  ev.index,
-                  {
-                    m4aJobId: ev.m4a_job_id,
-                    status: ev.status,
-                    error: ev.error,
-                  },
-                  locallyCancelledSlotKeysRef.current,
-                ),
-              );
-            },
-            onResult: (item) => {
-              if (
-                !isMountedRef.current ||
-                activeProjectIdRef.current !== targetProjectId ||
-                vidTokenRef.current[vidKey] !== runToken
-              ) {
-                return;
-              }
-              if (
-                startedJobId &&
-                locallyCancelledSlotKeysRef.current.has(slotIdentityKey(startedJobId, item.index))
-              ) {
-                return;
-              }
-              syncProjectCursor(item.updated_at, item.state_revision);
-              setVideoCompletedMap((prev) => ({
-                ...prev,
-                [vidKey]: (prev[vidKey] ?? 0) + 1,
-              }));
-              const nowIso = new Date().toISOString();
-              const newlyArrived: CinemaFlowMediaRef[] = [];
-              for (const p of item.file_paths) {
-                if (seenPaths.has(p)) continue;
-                seenPaths.add(p);
-                if (isDeletedForNode(vidKey, p)) continue;
-                const ref: CinemaFlowMediaRef = {
-                  id: newUuid(),
-                  file_path: p,
-                  muse_recipient: item.recipient || undefined,
-                  muse_name: item.muse_name || undefined,
-                  created_at: nowIso,
-                };
-                streamedRefs.push(ref);
-                newlyArrived.push(ref);
-                batchSlotByPath.set(p, item.index);
-              }
-              if (startedJobId) {
-                setSlotRows((prev) =>
-                  applySlotResultToRows(
-                    prev,
-                    startedJobId!,
-                    item.index,
-                    newlyArrived[0] ?? null,
-                    locallyCancelledSlotKeysRef.current,
-                  ),
-                );
-              }
-              if (newlyArrived.length === 0) return;
-
-              setScenes((prev) =>
-                prev.map((s, idx) => {
-                  if (idx !== sceneIdx) return s;
-                  // User already committed a milestone early — never overwrite file_path
-                  if (s.video.file_path) return s;
-                  const first = newlyArrived[0]!;
-                  const nextVideo =
-                    count === 1
-                      ? {
-                          ...s.video,
-                          file_path: first.file_path,
-                          muse_recipient: first.muse_recipient,
-                          muse_name: first.muse_name,
-                          candidates: [],
-                          lastRenderDuration: duration,
-                          error: null,
-                        }
-                      : {
-                          ...s.video,
-                          candidates: mergeRefsInBatchSlotOrder(
-                            s.video.candidates ?? [],
-                            newlyArrived,
-                            batchSlotByPath,
-                          ),
-                          error: null,
-                        };
-                  return { ...s, video: nextVideo };
-                }),
-              );
-            },
-            onDone: (meta) => {
-              if (
-                !isMountedRef.current ||
-                activeProjectIdRef.current !== targetProjectId ||
-                vidTokenRef.current[vidKey] !== runToken
-              ) {
-                return;
-              }
-              syncProjectCursor(meta.updated_at, meta.state_revision);
             },
           },
         );
