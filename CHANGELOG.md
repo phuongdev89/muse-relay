@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased] - Hiển thị đúng mô tả (description) trên thẻ dự án Tool Studio
+
+- Cập nhật `StudioView` (`dashboard/src/components/views/StudioView.tsx`): hiển thị `proj.description` cho `snippetText` trên thẻ dự án ở trang Tool Studio thay vì ưu tiên `summary.topic` (kịch bản).
+
 ## [Unreleased] - Sửa nghẽn polling khi Gen Canvas và đối soát kết quả chat GPT đến muộn
 
 - Bổ sung chế độ `async: true` trả `202 Accepted` ngay kèm `job_id` trong `POST /api/tools/projects/:id/generate` (`server/src/tools.ts`), thêm `startToolMediaAsync` (`dashboard/src/lib/api.ts`) và `runAsyncTrackedGeneration` (`dashboard/src/components/views/CinemaFlowCanvas.tsx`) cho gen ảnh và video trên Canvas để không giữ kết nối SSE dài khi upload tham chiếu lớn sang Muse4AI và không làm nghẽn vòng poll `fetchToolProjectJobs`.

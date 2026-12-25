@@ -848,7 +848,7 @@ export function StudioView(props: {
                 return caps ? `${nm} (${caps})` : nm;
               });
               const fleetTooltip = fleetNames.length > 0 ? fleetNames.join(", ") : t("studio.noMusesAssigned");
-              const snippetText = summary.topic || proj.description?.trim() || "";
+              const snippetText = proj.description?.trim() || "";
 
               return (
                 <article
