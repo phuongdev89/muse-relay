@@ -3898,14 +3898,7 @@ export function CinemaFlowCanvas(props: {
     }
     nodePositionsRef.current = nextPositions;
     setNodePositions(nextPositions);
-    if (!managerRunning) {
-      const nextSnapshot: CinemaFlowProjectState = {
-        ...persistableSnapshotRef.current,
-        nodePositions: nextPositions,
-      };
-      void saveSnapshotNow(nextSnapshot, JSON.stringify(nextSnapshot));
-    }
-  }, [isIngredients, managerRunning, saveSnapshotNow]);
+  }, [isIngredients]);
 
   // Fit View
   const fitView = useCallback(() => {

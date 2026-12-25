@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -98,24 +99,10 @@ test("Canvas autosave scheduler: 60s cadence, no-op when clean, non-overlapping 
   assert.equal(saveCalls, 4);
 });
 
-test("POST /api/resources/thumb returns compressed <=480px WebP with owner isolation, while original reference bytes stay intact", async () => {
+test("POST /api/resources/thumb and /api/m4a/direct/...?thumb=card return compressed <=480px WebP with owner isolation, while original reference bytes stay intact", async () => {
   const temp = mkdtempSync(join(tmpdir(), "relay-thumb-test-"));
-  process.env.RELAY_DB_PATH = join(temp, "relay.db");
-  process.env.RELAY_SIGNING_SECRET = "thumb-test-secret";
-
-  const { db } = await import("../src/db.ts");
-  const { saveGatewayFile, readGatewayFileBuffer } = await import("../src/files.ts");
-  const { handleResourceThumb } = await import("../src/resources.ts");
-
   const ownerA = "11111111-1111-4111-8111-111111111111";
   const ownerB = "22222222-2222-4222-8222-222222222222";
-  const nowIso = new Date().toISOString();
-  db.prepare(
-    "INSERT OR IGNORE INTO owner_users (id, email, password_hash, role, created_at, updated_at) VALUES (?, ?, 'hash', 'admin', ?, ?)",
-  ).run(ownerA, "a@thumb.test", nowIso, nowIso);
-  db.prepare(
-    "INSERT OR IGNORE INTO owner_users (id, email, password_hash, role, created_at, updated_at) VALUES (?, ?, 'hash', 'admin', ?, ?)",
-  ).run(ownerB, "b@thumb.test", nowIso, nowIso);
 
   const originalPng = await sharp({
     create: {
@@ -127,6 +114,54 @@ test("POST /api/resources/thumb returns compressed <=480px WebP with owner isola
   })
     .png()
     .toBuffer();
+
+  let uploadedRefBytes: Buffer | null = null;
+  const mockM4a = createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    if (url.pathname === "/v1/references" && req.method === "POST") {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      uploadedRefBytes = Buffer.concat(chunks);
+      res.writeHead(201, { "Content-Type": "application/json" }).end(JSON.stringify({ reference_id: "ref-1" }));
+      return;
+    }
+    if (url.pathname === "/v1/assets/m4a-asset-1/content" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "image/png", "Content-Length": String(originalPng.length) }).end(originalPng);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  mockM4a.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => mockM4a.once("listening", resolve));
+  const m4aOrigin = `http://127.0.0.1:${(mockM4a.address() as AddressInfo).port}`;
+
+  process.env.RELAY_DB_PATH = join(temp, "relay.db");
+  process.env.RELAY_SIGNING_SECRET = "thumb-test-secret";
+  process.env.MUSE4AI_BASE_URL = m4aOrigin;
+  process.env.MUSE4AI_API_KEY = "m4a-test-key";
+  process.env.RELAY_OWNER_ID = ownerA;
+
+  try {
+  const { db } = await import("../src/db.ts");
+  const { saveGatewayFile, readGatewayFileBuffer } = await import("../src/files.ts");
+  const { handleResourceThumb } = await import("../src/resources.ts");
+  const { getMuse4aiConnection } = await import("../src/muse4ai/settingsStore.ts");
+  const { mountMuse4aiDirect } = await import("../src/muse4ai/direct.ts");
+  const { uploadMuse4aiReference } = await import("../src/muse4ai/client.ts");
+
+  const nowIso = new Date().toISOString();
+  const futureIso = new Date(Date.now() + 3_600_000).toISOString();
+  const tokenA = "test-owner-a-session-token";
+  const tokenAHash = createHash("sha256").update(tokenA).digest("hex");
+  db.prepare(
+    "INSERT OR IGNORE INTO owner_users (id, email, password_hash, role, created_at, updated_at) VALUES (?, ?, 'hash', 'admin', ?, ?)",
+  ).run(ownerA, "a@thumb.test", nowIso, nowIso);
+  db.prepare(
+    "INSERT OR IGNORE INTO owner_users (id, email, password_hash, role, created_at, updated_at) VALUES (?, ?, 'hash', 'admin', ?, ?)",
+  ).run(ownerB, "b@thumb.test", nowIso, nowIso);
+  db.prepare(
+    "INSERT OR REPLACE INTO owner_sessions (id, user_id, token_hash, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)",
+  ).run("sess-a", ownerA, tokenAHash, nowIso, futureIso, nowIso);
 
   const saved = saveGatewayFile({
     ownerId: ownerA,
@@ -147,6 +182,7 @@ test("POST /api/resources/thumb returns compressed <=480px WebP with owner isola
     };
     void handleResourceThumb(req, res).catch(next);
   });
+  mountMuse4aiDirect(app, express.json());
 
   const srv = createServer(app);
   srv.listen(0, "127.0.0.1");
@@ -193,8 +229,82 @@ test("POST /api/resources/thumb returns compressed <=480px WebP with owner isola
     // Original reference file bytes remain 100% intact for reference dispatch
     const refFile = readGatewayFileBuffer(gwPath);
     assert.ok(refFile.buffer.equals(originalPng));
+
+    // Also verify newly generated image preview returns <=480px WebP
+    const generatedPng = await sharp({
+      create: { width: 1024, height: 1024, channels: 3, background: { r: 200, g: 80, b: 40 } },
+    })
+      .png()
+      .toBuffer();
+    const savedNew = saveGatewayFile({
+      ownerId: ownerA,
+      uploaderKind: "muse",
+      filename: "generated.png",
+      mimeType: "image/png",
+      buffer: generatedPng,
+    });
+    const newGwPath = `gw://${savedNew.id}/${savedNew.filename}`;
+    const newThumbRes = await fetch(`${baseUrl}/api/resources/thumb`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: newGwPath, variant: "card" }),
+    });
+    assert.equal(newThumbRes.status, 200);
+    const newMeta = await sharp(Buffer.from(await newThumbRes.arrayBuffer())).metadata();
+    assert.equal(newMeta.format, "webp");
+    assert.equal(newMeta.width, 480);
+    assert.equal(newMeta.height, 480);
+
+    // Direct M4A asset (?preview=1&thumb=card) returns compressed <=480px WebP, while without thumb returns original PNG
+    const conn = getMuse4aiConnection(ownerA);
+    assert.ok(conn, "M4A connection must be configured");
+    db.prepare("INSERT OR REPLACE INTO relay_m4a_direct_channels (owner_id, agent_id, connection_id, conversation_id) VALUES (?, ?, ?, NULL)")
+      .run(ownerA, "agent-1", conn.id);
+    db.prepare(
+      "INSERT OR REPLACE INTO relay_m4a_direct_turns (id, owner_id, agent_id, request_id, prompt, kind, attachments, account, state, result, created_at) VALUES (?, ?, ?, ?, 'p', 'image', '[]', 'acc1', 'done', ?, ?)",
+    ).run(
+      "turn-1",
+      ownerA,
+      "agent-1",
+      "req-1",
+      JSON.stringify({ files: [{ id: "m4a-asset-1", name: "m4a.png", mime: "image/png" }] }),
+      nowIso,
+    );
+
+    const directThumbRes = await fetch(`${baseUrl}/api/m4a/direct/agent-1/assets/m4a-asset-1?preview=1&thumb=card`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(directThumbRes.status, 200);
+    assert.equal(directThumbRes.headers.get("content-type"), "image/webp");
+    const directMeta = await sharp(Buffer.from(await directThumbRes.arrayBuffer())).metadata();
+    assert.equal(directMeta.format, "webp");
+    assert.equal(directMeta.width, 480);
+
+    const directOrigRes = await fetch(`${baseUrl}/api/m4a/direct/agent-1/assets/m4a-asset-1?preview=1`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(directOrigRes.status, 200);
+    assert.equal(directOrigRes.headers.get("content-type"), "image/png");
+    assert.ok(Buffer.from(await directOrigRes.arrayBuffer()).equals(originalPng));
+
+    // Reference upload sends original PNG bytes (not compressed thumb)
+    const refId = await uploadMuse4aiReference(readGatewayFileBuffer(gwPath).buffer, "hero.png", conn);
+    assert.equal(refId, "ref-1");
+    assert.ok(uploadedRefBytes && uploadedRefBytes.equals(originalPng));
+  } catch (err) {
+    console.error("TEST_ERR:", err);
+    throw err;
   } finally {
-    srv.close();
+    mockM4a.closeAllConnections?.();
+    await new Promise<void>((resolve) => mockM4a.close(() => resolve()));
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
     rmSync(temp, { recursive: true, force: true });
+  }
+  } catch (outerErr) {
+    mockM4a.closeAllConnections?.();
+    mockM4a.close();
+    console.error("OUTER_ERR:", outerErr);
+    throw outerErr;
   }
 });
