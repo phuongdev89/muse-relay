@@ -1699,6 +1699,15 @@ function extractLastUserMessageText(messages: ChatMessage[]): string {
  * agent, combining its `system_prompt` with optional conversation context and
  * hydrated Gateway attachments.
  */
+const inFlightOpenAiReplies = new Map<
+  string,
+  Promise<{
+    ok: boolean;
+    status: number;
+    payload: Record<string, unknown>;
+  }>
+>();
+
 export async function handleOpenAIChat(
   req: Request,
   res: Response,
@@ -1774,21 +1783,32 @@ export async function handleOpenAIChat(
     }
   }
   let replyMessageId: string | undefined;
+  let existingReplyRow:
+    | { id: string; status: string; content: string; error: string | null }
+    | undefined;
   if (body.reply_message_id !== undefined && body.reply_message_id !== null) {
     const rawReplyId = nonEmptyString(body.reply_message_id);
     const replyRow =
       rawReplyId && UUID_RE.test(rawReplyId) && conversationId
         ? (db
             .prepare(
-              "SELECT id FROM relay_openai_messages WHERE id = ? AND conversation_id = ? AND owner_id = ? AND role = 'agent' AND execution_kind = 'chat' LIMIT 1",
+              `SELECT id, status, content, error
+               FROM relay_openai_messages
+               WHERE id = ? AND conversation_id = ? AND owner_id = ?
+                 AND role = 'agent' AND execution_kind = 'chat'
+                 AND LOWER(COALESCE(agent_ref, '')) = LOWER(?)
+               LIMIT 1`,
             )
-            .get(rawReplyId, conversationId, auth.userId) as { id: string } | undefined)
+            .get(rawReplyId, conversationId, auth.userId, agentId) as
+            | { id: string; status: string; content: string; error: string | null }
+            | undefined)
         : undefined;
     if (!replyRow) {
       res.status(400).json({ error: "invalid_reply_message_id" });
       return;
     }
     replyMessageId = replyRow.id;
+    existingReplyRow = replyRow;
   }
 
   const lookup = await fetchOpenAIAgentById(agentId, auth.userId);
@@ -1955,14 +1975,18 @@ export async function handleOpenAIChat(
     });
   }
   const streaming = body.stream === true;
-  const disconnected = new AbortController();
-  // When a persisted reply_message_id is attached, keep the upstream call running
-  // even if the browser SSE connection drops so the late reply can be saved.
-  const onClose = () => {
-    if (!replyMessageId) disconnected.abort();
-  };
   const writeEvent = (event: string, data: unknown) => {
     if (!res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  const sendReplyPayload = (statusCode: number, payload: Record<string, unknown>, emitDelta?: string) => {
+    if (res.destroyed) return;
+    if (streaming) {
+      if (emitDelta) writeEvent("delta", { text: emitDelta });
+      writeEvent("done", payload);
+      res.end();
+    } else {
+      res.status(statusCode).json(payload);
+    }
   };
   if (streaming) {
     res.set({
@@ -1970,155 +1994,167 @@ export async function handleOpenAIChat(
       "Cache-Control": "no-cache, no-transform",
       "X-Accel-Buffering": "no",
     });
-    res.on("close", onClose);
     res.flushHeaders();
   }
-  const result = await fetchOpenAIChatStreamed({
-    targetUrl,
-    apiKey,
-    model,
-    wireApi,
-    messages: finalMessages,
-    idleTimeoutMs: 300_000,
-    responseFormatJson: structuredGroupJson,
-    requireStreamCompletion: structuredGroupJson,
-    ...(streaming ? {
-      signal: disconnected.signal,
-      ...(structuredGroupJson ? {} : { onTextDelta: (text: string) => writeEvent("delta", { text }) }),
-      onProgress: () => writeEvent("progress", {}),
-    } : {}),
-  }).finally(() => res.off("close", onClose));
-  if (conversationId) {
-    const project = findCinemaProjectByConversation(conversationId, auth.userId);
-    if (project) {
-      appendProductionVerbose(project.project_id, {
-        ts: new Date().toISOString(), type: "chat_exchange", conversationId, exchangeId: verboseExchangeId,
-        request: { targetUrl, wireApi, model, messages: finalMessages }, response: result,
-      });
-    }
-  }
 
-  const persistReplyOutcome = (
-    status: "done" | "failed",
-    content: string | null,
-    errorText: string | null,
-  ) => {
-    if (!replyMessageId || !conversationId) return;
-    if (status === "done" && content) {
-      db.prepare(
-        `UPDATE relay_openai_messages
-         SET status = 'done', content = ?, error = NULL
-         WHERE id = ? AND conversation_id = ? AND owner_id = ? AND status != 'done'`,
-      ).run(content, replyMessageId, conversationId, auth.userId);
-    } else {
-      db.prepare(
-        `UPDATE relay_openai_messages
-         SET status = 'failed', error = ?
-         WHERE id = ? AND conversation_id = ? AND owner_id = ? AND status != 'done'`,
-      ).run(errorText ?? "upstream_error", replyMessageId, conversationId, auth.userId);
-    }
-  };
-
-  if (!result.ok) {
-    if (result.isTimeout) {
-      console.error(
-        `openai chat timeout after 300s: host=${new URL(targetUrl).host} model=${model}`,
-      );
-    }
-    const errMsg = result.isTimeout
-      ? "timeout_300s"
-      : result.error === "empty_openai_reply"
-        ? "empty_reply"
-        : result.message;
-    persistReplyOutcome("failed", null, errMsg);
-    if (res.destroyed) return;
-    const payload = {
-      content: null,
-      verbose_exchange_id: verboseExchangeId,
-      error: errMsg,
-    };
-    if (streaming) {
-      writeEvent("done", payload);
-      res.end();
-    } else {
-      res.status(502).json(payload);
-    }
+  if (existingReplyRow?.status === "done" && existingReplyRow.content.trim()) {
+    sendReplyPayload(200, { content: existingReplyRow.content, error: null, verbose_exchange_id: null });
     return;
   }
-
-  if (structuredGroupJson && convGroupId) {
-    const roster = loadGroupRoster({
-      groupId: convGroupId,
-      ownerId: auth.userId,
-      conversationId,
-    });
-    const validation = validateStructuredGroupPayload({
-      raw: result.content,
-      roster,
-      selfId: agentId,
-      selfName: nonEmptyString(lookup.row.name),
-      forbiddenOwnerNames: [env.ownerDisplayName],
-    });
-    if (!validation.ok) {
-      persistReplyOutcome("failed", null, validation.error);
-      if (res.destroyed) return;
-      const payload = {
-        content: null,
-        error: validation.error,
-        verbose_exchange_id: verboseExchangeId,
-      };
-      if (streaming) {
-        writeEvent("done", payload);
-        res.end();
-      } else {
-        res.status(502).json(payload);
-      }
+  if (replyMessageId) {
+    const existingInFlight = inFlightOpenAiReplies.get(replyMessageId);
+    if (existingInFlight) {
+      const outcome = await existingInFlight;
+      sendReplyPayload(outcome.status, outcome.payload);
       return;
     }
-
-    persistReplyOutcome("done", validation.combinedContent, null);
-    if (res.destroyed) return;
-    const payload = {
-      content: validation.combinedContent,
-      chat_type: validation.chat_type,
-      messages: validation.messages,
-      error: null,
-      verbose_exchange_id: verboseExchangeId,
-    };
-    if (streaming) {
-      writeEvent("delta", { text: validation.combinedContent });
-      writeEvent("done", payload);
-      res.end();
-    } else {
-      res.json(payload);
-    }
-    return;
   }
 
-  if (convGroupId && CINEMAFLOW_BAN_RE.test(result.content)) {
-    persistReplyOutcome("failed", null, "cinemaflow_forbidden_in_group");
-    if (res.destroyed) return;
-    const payload = {
-      content: null,
-      error: "cinemaflow_forbidden_in_group",
-      verbose_exchange_id: verboseExchangeId,
-    };
-    if (streaming) {
-      writeEvent("done", payload);
-      res.end();
-    } else {
-      res.status(502).json(payload);
-    }
-    return;
-  }
-
-  persistReplyOutcome("done", result.content, null);
-  if (res.destroyed) return;
-  const payload = { content: result.content, error: null, verbose_exchange_id: verboseExchangeId };
+  const disconnected = new AbortController();
+  // When a persisted reply_message_id is attached, keep the upstream call running
+  // even if the browser SSE connection drops so the late reply can be saved.
+  const onClose = () => {
+    if (!replyMessageId) disconnected.abort();
+  };
   if (streaming) {
-    writeEvent("done", payload);
-    res.end();
-  } else {
-    res.json(payload);
+    res.on("close", onClose);
+  }
+
+  const runChat = async (): Promise<{ ok: boolean; status: number; payload: Record<string, unknown>; delta?: string }> => {
+    const result = await fetchOpenAIChatStreamed({
+      targetUrl,
+      apiKey,
+      model,
+      wireApi,
+      messages: finalMessages,
+      idleTimeoutMs: 300_000,
+      responseFormatJson: structuredGroupJson,
+      requireStreamCompletion: structuredGroupJson,
+      ...(streaming ? {
+        signal: disconnected.signal,
+        ...(structuredGroupJson ? {} : { onTextDelta: (text: string) => writeEvent("delta", { text }) }),
+        onProgress: () => writeEvent("progress", {}),
+      } : {}),
+    }).finally(() => res.off("close", onClose));
+
+    if (conversationId) {
+      const project = findCinemaProjectByConversation(conversationId, auth.userId);
+      if (project) {
+        appendProductionVerbose(project.project_id, {
+          ts: new Date().toISOString(), type: "chat_exchange", conversationId, exchangeId: verboseExchangeId,
+          request: { targetUrl, wireApi, model, messages: finalMessages }, response: result,
+        });
+      }
+    }
+
+    const persistReplyOutcome = (
+      status: "done" | "failed",
+      content: string | null,
+      errorText: string | null,
+    ) => {
+      if (!replyMessageId || !conversationId) return;
+      if (status === "done" && content) {
+        db.prepare(
+          `UPDATE relay_openai_messages
+           SET status = 'done', content = ?, error = NULL
+           WHERE id = ? AND conversation_id = ? AND owner_id = ? AND status != 'done'`,
+        ).run(content, replyMessageId, conversationId, auth.userId);
+      } else {
+        db.prepare(
+          `UPDATE relay_openai_messages
+           SET status = 'failed', error = ?
+           WHERE id = ? AND conversation_id = ? AND owner_id = ? AND status != 'done'`,
+        ).run(errorText ?? "upstream_error", replyMessageId, conversationId, auth.userId);
+      }
+    };
+
+    if (!result.ok) {
+      if (result.isTimeout) {
+        console.error(
+          `openai chat timeout after 300s: host=${new URL(targetUrl).host} model=${model}`,
+        );
+      }
+      const errMsg = result.isTimeout
+        ? "timeout_300s"
+        : result.error === "empty_openai_reply"
+          ? "empty_reply"
+          : result.message;
+      persistReplyOutcome("failed", null, errMsg);
+      return {
+        ok: false,
+        status: 502,
+        payload: { content: null, verbose_exchange_id: verboseExchangeId, error: errMsg },
+      };
+    }
+
+    if (structuredGroupJson && convGroupId) {
+      const roster = loadGroupRoster({
+        groupId: convGroupId,
+        ownerId: auth.userId,
+        conversationId,
+      });
+      const validation = validateStructuredGroupPayload({
+        raw: result.content,
+        roster,
+        selfId: agentId,
+        selfName: nonEmptyString(lookup.row?.name),
+        forbiddenOwnerNames: [env.ownerDisplayName],
+      });
+      if (!validation.ok) {
+        persistReplyOutcome("failed", null, validation.error);
+        return {
+          ok: false,
+          status: 502,
+          payload: { content: null, error: validation.error, verbose_exchange_id: verboseExchangeId },
+        };
+      }
+
+      persistReplyOutcome("done", validation.combinedContent, null);
+      return {
+        ok: true,
+        status: 200,
+        delta: validation.combinedContent,
+        payload: {
+          content: validation.combinedContent,
+          chat_type: validation.chat_type,
+          messages: validation.messages,
+          error: null,
+          verbose_exchange_id: verboseExchangeId,
+        },
+      };
+    }
+
+    if (convGroupId && CINEMAFLOW_BAN_RE.test(result.content)) {
+      persistReplyOutcome("failed", null, "cinemaflow_forbidden_in_group");
+      return {
+        ok: false,
+        status: 502,
+        payload: {
+          content: null,
+          error: "cinemaflow_forbidden_in_group",
+          verbose_exchange_id: verboseExchangeId,
+        },
+      };
+    }
+
+    persistReplyOutcome("done", result.content, null);
+    return {
+      ok: true,
+      status: 200,
+      payload: { content: result.content, error: null, verbose_exchange_id: verboseExchangeId },
+    };
+  };
+
+  const promise = runChat();
+  if (replyMessageId) {
+    inFlightOpenAiReplies.set(replyMessageId, promise);
+  }
+  try {
+    const outcome = await promise;
+    sendReplyPayload(outcome.status, outcome.payload, outcome.delta);
+  } finally {
+    if (replyMessageId && inFlightOpenAiReplies.get(replyMessageId) === promise) {
+      inFlightOpenAiReplies.delete(replyMessageId);
+    }
   }
 }

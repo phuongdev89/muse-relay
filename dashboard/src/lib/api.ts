@@ -2127,6 +2127,22 @@ export async function fetchOpenAIMessages(
   };
 }
 
+export async function fetchOpenAIMessageById(
+  messageId: string,
+): Promise<{ data?: OpenAIMessage; error: string | null; status?: number }> {
+  const { payload, error, status } = await gatewayRequest(
+    `/api/openai-messages/${encodeURIComponent(messageId)}`,
+  );
+  if (error || !payload?.data || typeof payload.data !== "object") {
+    return { error: error ?? "missing_message", status };
+  }
+  return {
+    data: normalizeOpenAIMessage(payload.data as Record<string, unknown>),
+    error: null,
+    status,
+  };
+}
+
 export async function insertOpenAIMessage(input: {
   conversation_id: string;
   role: "owner" | "agent";
@@ -2259,7 +2275,7 @@ export interface RelayUsageSummary {
 export async function gatewayRequest(
   url: string,
   init?: RequestInit,
-): Promise<{ payload: Record<string, unknown> | null; error: string | null }> {
+): Promise<{ payload: Record<string, unknown> | null; error: string | null; status?: number }> {
   try {
     const extraHeaders =
       init?.headers && !Array.isArray(init.headers) && !(init.headers instanceof Headers)
@@ -2278,7 +2294,7 @@ export async function gatewayRequest(
       if (res.status === 401) {
         setAuthToken(null);
         window.dispatchEvent(new Event("mr:session-expired"));
-        return { payload, error: tNow("api.sessionExpired") };
+        return { payload, error: tNow("api.sessionExpired"), status: res.status };
       }
       const errMsg =
         typeof payload?.message === "string" && payload.message.trim()
@@ -2288,11 +2304,11 @@ export async function gatewayRequest(
         typeof payload?.error === "string" && payload.error.trim()
           ? payload.error.trim()
           : "";
-      return { payload, error: errMsg || errCode || `HTTP ${res.status}` };
+      return { payload, error: errMsg || errCode || `HTTP ${res.status}`, status: res.status };
     }
-    return { payload, error: null };
+    return { payload, error: null, status: res.status };
   } catch (err) {
-    return { payload: null, error: err instanceof Error ? err.message : String(err) };
+    return { payload: null, error: err instanceof Error ? err.message : String(err), status: 0 };
   }
 }
 

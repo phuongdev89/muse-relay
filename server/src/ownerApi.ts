@@ -2334,6 +2334,36 @@ export function mountOwnerApi(app: Express): void {
     },
   );
 
+  app.get(
+    "/api/openai-messages/:id",
+    requireOwnerAuth,
+    (req: Request, res: Response) => {
+      const auth = getOwnerAuth(req);
+      const id = paramStr(req.params.id).trim();
+      if (!UUID_RE.test(id)) {
+        res.status(400).json({ error: "invalid_message_id" });
+        return;
+      }
+      const row = db
+        .prepare(
+          `SELECT id, conversation_id, role, agent_ref, agent_name, content,
+                  file_paths, reply_to, status, error, turn, claimed_at, execution_kind, image_job_id, created_at
+           FROM relay_openai_messages
+           WHERE id = ? AND owner_id = ?
+           LIMIT 1`,
+        )
+        .get(id, auth.userId) as OpenAIMessageDbRow | undefined;
+      if (!row) {
+        res.status(404).json({ error: "message_not_found" });
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      res.json({
+        data: mapOpenAIMessageRow(row),
+      });
+    },
+  );
+
   app.patch(
     "/api/openai-messages/:id",
     requireOwnerAuth,

@@ -1,4 +1,5 @@
 import { museDisplayName } from "../../lib/museDisplayName";
+import { reconcileLateOpenAiReply } from "../studio/openaiChatReconcile";
 import type { Muse4aiAccount } from "../../lib/muse4ai";
 import { Muse4aiAvatar, resolveM4aAvatarUrl } from "../common/Muse4aiAvatar";
 import { fmtRelativeAge } from "../../lib/format";
@@ -17,6 +18,7 @@ import {
   distributeGatewayFiles,
   fetchGroupThread,
   fetchMuseThread,
+  fetchOpenAIMessageById,
   fetchOpenAIMessages,
   fetchMessageVerbose,
   fetchUsageReports,
@@ -2136,9 +2138,23 @@ export function ConversationRoom(props: {
 
           if (res.error || !res.content) {
             if (replyMessageId && res.isTransportError) {
-              const latest = await fetchOpenAIMessages(conversation.id, { limit: 20 });
-              const serverRow = latest.data.find((m) => m.id === replyMessageId);
-              if (serverRow && (serverRow.status === "done" || serverRow.status === "pending")) {
+              const reconciled = await reconcileLateOpenAiReply({
+                messageId: replyMessageId,
+                fetchById: fetchOpenAIMessageById,
+                isCancelled: () => convIdRef.current !== conversation.id,
+                onResolved: async ({ outcome, message }) => {
+                  if (convIdRef.current !== conversation.id) return;
+                  await refreshOpenaiMsgs();
+                  if (outcome === "done" && message.content && message.content.trim() && target.agent) {
+                    await fanoutOpenaiReplyToMuse(target.agent.id, target.agent.name, message.content);
+                  }
+                },
+              });
+              if (
+                reconciled.outcome === "done" ||
+                reconciled.outcome === "failed" ||
+                reconciled.outcome === "cancelled"
+              ) {
                 return;
               }
             }
@@ -2416,21 +2432,34 @@ export function ConversationRoom(props: {
 
     const isNonProdGroup = Boolean(conversation.group_id) && !conversation.is_production;
     if (res.error || !res.content) {
+      let reconciledHandled = false;
       if (res.isTransportError) {
         // Upstream may still be running or already persisted the late reply on the server.
-        // Reconcile from server instead of overwriting with a fake failed status.
-        const latest = await fetchOpenAIMessages(conversation.id, { limit: 20 });
-        const serverRow = latest.data.find((m) => m.id === row.id);
-        if (serverRow && (serverRow.status === "done" || serverRow.status === "pending")) {
-          if (convIdRef.current === conversation.id) void refreshOpenaiMsgs();
-          return;
-        }
+        // Reconcile by exact message ID until terminal status instead of overwriting with a fake failed status.
+        const reconciled = await reconcileLateOpenAiReply({
+          messageId: row.id,
+          fetchById: fetchOpenAIMessageById,
+          isCancelled: () => convIdRef.current !== conversation.id,
+          onResolved: async ({ outcome, message }) => {
+            if (convIdRef.current !== conversation.id) return;
+            await refreshOpenaiMsgs();
+            if (outcome === "done" && message.content && message.content.trim()) {
+              await fanoutOpenaiReplyToMuse(liveAgent.id, liveAgent.name, message.content, row.id);
+            }
+          },
+        });
+        reconciledHandled =
+          reconciled.outcome === "done" ||
+          reconciled.outcome === "failed" ||
+          reconciled.outcome === "cancelled";
       }
-      await updateOpenAIMessage(row.id, {
-        status: "failed",
-        error: res.error ?? t("convRoom.noResponse"),
-        verbose_exchange_id: res.verboseExchangeId,
-      });
+      if (!reconciledHandled) {
+        await updateOpenAIMessage(row.id, {
+          status: "failed",
+          error: res.error ?? t("convRoom.noResponse"),
+          verbose_exchange_id: res.verboseExchangeId,
+        });
+      }
     } else if (isNonProdGroup && res.messages && res.messages.length > 0) {
       const saveError = await updateOpenAIMessage(row.id, {
         status: "done",

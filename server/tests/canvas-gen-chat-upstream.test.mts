@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import express from "express";
+import { reconcileLateOpenAiReply } from "../../dashboard/src/components/studio/openaiChatReconcile.ts";
 
 test("Canvas async generate returns 202 immediately while M4A reference upload is slow, keeping polling unblocked, and GPT chat persists late reply after client disconnect", async () => {
   const temp = mkdtempSync(join(tmpdir(), "relay-gen-chat-upstream-"));
@@ -172,6 +173,7 @@ test("Canvas async generate returns 202 immediately while M4A reference upload i
   const { db } = await import("../src/db.ts");
   const { saveGatewayFile } = await import("../src/files.ts");
   const { mountTools } = await import("../src/tools.ts");
+  const { mountOwnerApi } = await import("../src/ownerApi.ts");
   const { handleOpenAIChat } = await import("../src/openai.ts");
   const { requireOwnerAuth } = await import("../src/auth.ts");
 
@@ -185,6 +187,7 @@ test("Canvas async generate returns 202 immediately while M4A reference upload i
   const projectId = "33333333-3333-4333-8333-333333333333";
   const convId = "44444444-4444-4444-8444-444444444444";
   const agentId = "55555555-5555-4555-8555-555555555555";
+  const otherAgentId = "88888888-8888-4888-8888-888888888888";
   const replyMsgId = "66666666-6666-4666-8666-666666666666";
   const replyFailId = "77777777-7777-4777-8777-777777777777";
 
@@ -192,6 +195,10 @@ test("Canvas async generate returns 202 immediately while M4A reference upload i
     `INSERT INTO relay_agents_openai (id, owner_id, name, base_url, model, api_key, wire_api, system_prompt, modality, created_at)
      VALUES (?, ?, 'GPT Test', ?, 'gpt-4o', 'sk-test', 'chat_completions', '', 'chat', ?)`,
   ).run(agentId, ownerId, `${gptOrigin}/v1`, nowIso);
+  db.prepare(
+    `INSERT INTO relay_agents_openai (id, owner_id, name, base_url, model, api_key, wire_api, system_prompt, modality, created_at)
+     VALUES (?, ?, 'GPT Other', ?, 'gpt-4o', 'sk-test', 'chat_completions', '', 'chat', ?)`,
+  ).run(otherAgentId, ownerId, `${gptOrigin}/v1`, nowIso);
   db.prepare(
     `INSERT INTO relay_projects (id, owner_id, name, description, created_at)
      VALUES (?, ?, 'Proj', '', ?)`,
@@ -241,6 +248,7 @@ test("Canvas async generate returns 202 immediately while M4A reference upload i
   const app = express();
   const jsonParser = express.json({ limit: "2mb" });
   app.post("/api/openai/chat", requireOwnerAuth, jsonParser, handleOpenAIChat);
+  mountOwnerApi(app, jsonParser);
   mountTools(app, jsonParser);
 
   const srv = createServer(app);
@@ -318,19 +326,87 @@ test("Canvas async generate returns 202 immediately while M4A reference upload i
     clientAbort.abort();
     await chatFetch.catch(() => null);
 
+    // 2a. Wrong agent_id for reply_message_id must be rejected with 400
+    const wrongAgentRes = await fetch(`${base}/api/openai/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        agent_id: otherAgentId,
+        conversation_id: convId,
+        reply_message_id: replyMsgId,
+        stream: false,
+        messages: [{ role: "user", content: "Hello GPT" }],
+      }),
+    });
+    assert.equal(wrongAgentRes.status, 400);
+    const wrongAgentBody = (await wrongAgentRes.json()) as { error?: string };
+    assert.equal(wrongAgentBody.error, "invalid_reply_message_id");
+    assert.equal(chatCalls, 1, "Wrong agent_id must not invoke upstream");
+
+    // 2b. Single-message lookup reports pending before upstream finishes
+    const pendingLookupRes = await fetch(`${base}/api/openai-messages/${replyMsgId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(pendingLookupRes.status, 200);
+    const pendingLookupBody = (await pendingLookupRes.json()) as {
+      data?: { id?: string; status?: string; content?: string };
+    };
+    assert.equal(pendingLookupBody.data?.id, replyMsgId);
+    assert.equal(pendingLookupBody.data?.status, "pending");
+
+    // 2c. Coalesced retry with same reply_message_id while in-flight must not call upstream twice
+    const inflightRetryFetch = fetch(`${base}/api/openai/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        agent_id: agentId,
+        conversation_id: convId,
+        reply_message_id: replyMsgId,
+        stream: false,
+        messages: [{ role: "user", content: "Hello GPT" }],
+      }),
+    });
+
     // Release upstream GPT response after client disconnected
     releaseChatGate!();
-    let msgRow: { status: string; content: string } | undefined;
-    for (let i = 0; i < 30; i++) {
-      await new Promise((r) => setTimeout(r, 30));
-      msgRow = db
-        .prepare("SELECT status, content FROM relay_openai_messages WHERE id = ?")
-        .get(replyMsgId) as { status: string; content: string } | undefined;
-      if (msgRow?.status === "done") break;
-    }
+    const inflightRetryRes = await inflightRetryFetch;
+    assert.equal(inflightRetryRes.status, 200);
+    const inflightRetryBody = (await inflightRetryRes.json()) as {
+      content?: string;
+    };
+    assert.equal(inflightRetryBody.content, "Late GPT answer");
+
+    // 2d. Single-message lookup returns done with late reply content
+    const doneLookupRes = await fetch(`${base}/api/openai-messages/${replyMsgId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(doneLookupRes.status, 200);
+    const doneLookupBody = (await doneLookupRes.json()) as {
+      data?: { id?: string; status?: string; content?: string };
+    };
+    assert.equal(doneLookupBody.data?.id, replyMsgId);
+    assert.equal(doneLookupBody.data?.status, "done");
+    assert.equal(doneLookupBody.data?.content, "Late GPT answer");
+
+    // 2e. Retry after done returns persisted reply without calling upstream again
+    const afterDoneRetryRes = await fetch(`${base}/api/openai/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        agent_id: agentId,
+        conversation_id: convId,
+        reply_message_id: replyMsgId,
+        stream: false,
+        messages: [{ role: "user", content: "Hello GPT" }],
+      }),
+    });
+    assert.equal(afterDoneRetryRes.status, 200);
+    const afterDoneRetryBody = (await afterDoneRetryRes.json()) as {
+      content?: string;
+    };
+    assert.equal(afterDoneRetryBody.content, "Late GPT answer");
+
     assert.equal(chatCalls, 1, "Must not send duplicate upstream GPT call");
-    assert.equal(msgRow?.status, "done");
-    assert.equal(msgRow?.content, "Late GPT answer");
 
     // 3. Real upstream failure still marks reply_message_id as failed
     chatFailMode = true;
@@ -369,4 +445,54 @@ test("Canvas async generate returns 202 immediately while M4A reference upload i
     console.error("OUTER_ERR:", outerErr);
     throw outerErr;
   }
+});
+
+test("reconcileLateOpenAiReply polls by message ID across multiple pending responses until late done result arrives", async () => {
+  const polls: string[] = [];
+  const resolved: Array<{ outcome: string; id: string; content: string | null }> = [];
+  let attempt = 0;
+
+  const result = await reconcileLateOpenAiReply({
+    messageId: "msg-late-1",
+    pollIntervalMs: 1,
+    timeoutMs: 1000,
+    delayFn: async () => {},
+    fetchById: async (id) => {
+      polls.push(id);
+      attempt += 1;
+      if (attempt < 3) {
+        return {
+          error: null,
+          status: 200,
+          data: {
+            id,
+            conversation_id: "conv-1",
+            role: "agent",
+            content: "",
+            status: "pending",
+          },
+        };
+      }
+      return {
+        error: null,
+        status: 200,
+        data: {
+          id,
+          conversation_id: "conv-1",
+          role: "agent",
+          content: "Late reconciled content",
+          status: "done",
+        },
+      };
+    },
+    onResolved: ({ outcome, message }) => {
+      resolved.push({ outcome, id: message.id, content: message.content });
+    },
+  });
+
+  assert.equal(result.outcome, "done");
+  assert.deepEqual(polls, ["msg-late-1", "msg-late-1", "msg-late-1"]);
+  assert.deepEqual(resolved, [
+    { outcome: "done", id: "msg-late-1", content: "Late reconciled content" },
+  ]);
 });
