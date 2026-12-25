@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Tự lưu Canvas mỗi 60 giây và dùng thumbnail nén cho preview
+
+- Bổ sung `createCanvasAutosaveScheduler` (`dashboard/src/components/studio/canvasAutosave.ts`, chu kỳ `60_000` ms) và nối vào `CinemaFlowCanvas.tsx`: chỉ tự lưu khi có thay đổi chưa lưu (`dirty`), không reset nhịp 60 giây khi chỉnh sửa liên tục, không gửi chồng request khi lần lưu trước còn chạy, giữ trạng thái `dirty` nếu phát sinh chỉnh sửa trong lúc đang lưu, bỏ lưu ngay ở `handleAutoArrange` để gộp vào nhịp 60 giây, giữ đúng `project.id` khi đổi Canvas và giữ nguyên lưu thủ công.
+- Cập nhật `TimelinePreviewNodeCard.tsx` dùng `getResourceThumbUrl(activeImagePath, "card")`; cập nhật `getResourceThumbUrl` (`dashboard/src/lib/api.ts`) và `GET /api/m4a/direct/:agent/assets/:asset` (`server/src/muse4ai/direct.ts`) hỗ trợ `?thumb=card|preview` (WebP nén `<= 480 px` cho `card`, giữ `Cache-Control` 7 ngày) cho cả `gw://` và `m4a://`, trong khi tải xuống và gửi ảnh tham chiếu vẫn dùng tệp gốc.
+- Bổ sung kiểm thử `server/tests/canvas-autosave-thumbnail.test.mts`.
+
 ## [Unreleased] - Hiển thị avatar Muse4AI trên màn Agent và khung chat
 
 - Bổ sung fallback `avatar` từ `listMuse4aiEmployees` trong `GET /api/muse4ai/accounts` (`server/src/muse4ai/settings.ts`) khi Desktop Mirror không có hoặc chưa trả về `avatar` cho tài khoản đã gắn nhân viên.

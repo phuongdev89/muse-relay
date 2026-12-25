@@ -3,6 +3,7 @@ import type { Express, Request, RequestHandler, Response } from "express";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import multer from "multer";
+import sharp from "sharp";
 import { getOwnerAuth, requireOwnerAuth } from "../auth.js";
 import { db } from "../db.js";
 import { isSubmitFrozen } from "../env.js";
@@ -207,12 +208,30 @@ export function mountMuse4aiDirect(app: Express, jsonParser: RequestHandler): vo
     }
     try {
       const preview = req.query.preview === "1";
-      const remote = await downloadMuse4aiAsset(asset, connection, preview ? req.get("Range") : undefined);
+      const thumbVariant = req.query.thumb === "card" || req.query.thumb === "preview" ? req.query.thumb : null;
+      const remote = await downloadMuse4aiAsset(asset, connection, preview && !thumbVariant ? req.get("Range") : undefined);
       if (!remote.body) throw new Error("missing_asset_body");
       const metadata = JSON.parse(file.value) as OutputFile;
       const upstreamMime = remote.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() ?? "";
       const storedMime = metadata.mime?.split(";")[0]?.trim().toLowerCase() ?? "";
       const mime = inlineMediaTypes.has(upstreamMime) ? upstreamMime : storedMime;
+      if (thumbVariant && mime.startsWith("image/") && inlineMediaTypes.has(mime)) {
+        const rawBuf = Buffer.from(await remote.arrayBuffer());
+        const maxDim = thumbVariant === "preview" ? 1400 : 480;
+        const quality = thumbVariant === "preview" ? 85 : 78;
+        const webpBuf = await sharp(rawBuf, { failOn: "none" })
+          .rotate()
+          .resize({ width: maxDim, height: maxDim, fit: "inside", withoutEnlargement: true })
+          .webp({ quality })
+          .toBuffer();
+        res.status(200);
+        res.setHeader("Content-Type", "image/webp");
+        res.setHeader("Content-Length", String(webpBuf.length));
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Cache-Control", "private, max-age=604800, immutable");
+        res.end(webpBuf);
+        return;
+      }
       const inline = preview && inlineMediaTypes.has(mime);
       if (!inline) res.attachment(metadata.name);
       res.setHeader("Content-Type", inline ? mime : "application/octet-stream");
