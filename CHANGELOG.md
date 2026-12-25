@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Sửa nghẽn polling khi Gen Canvas và đối soát kết quả chat GPT đến muộn
+
+- Bổ sung chế độ `async: true` trả `202 Accepted` ngay kèm `job_id` trong `POST /api/tools/projects/:id/generate` (`server/src/tools.ts`), thêm `startToolMediaAsync` (`dashboard/src/lib/api.ts`) và `runAsyncTrackedGeneration` (`dashboard/src/components/views/CinemaFlowCanvas.tsx`) cho gen ảnh và video trên Canvas để không giữ kết nối SSE dài khi upload tham chiếu lớn sang Muse4AI và không làm nghẽn vòng poll `fetchToolProjectJobs`.
+- Bổ sung `reply_message_id` trong `POST /api/openai/chat` (`server/src/openai.ts`): không hủy request upstream khi kết nối SSE phía trình duyệt rớt giữa chừng nếu đã gắn `reply_message_id`, tự lưu kết quả hoàn tất hoặc lỗi cuối cùng vào `relay_openai_messages`; cập nhật `callOpenAIChatCompletion` (`dashboard/src/lib/api.ts`) và `ConversationRoom.tsx` để đối soát trạng thái trên server khi gặp lỗi truyền tải tạm thời, tránh ghi nhãn `failed` giả hoặc gửi trùng.
+- Bổ sung kiểm thử hồi quy `server/tests/canvas-gen-chat-upstream.test.mts`.
+
 ## [Unreleased] - Tự lưu Canvas mỗi 60 giây và dùng thumbnail nén cho preview
 
 - Bổ sung `createCanvasAutosaveScheduler` (`dashboard/src/components/studio/canvasAutosave.ts`, chu kỳ `60_000` ms) và nối vào `CinemaFlowCanvas.tsx`: chỉ tự lưu khi có thay đổi chưa lưu (`dirty`), không reset nhịp 60 giây khi chỉnh sửa liên tục, không gửi chồng request khi lần lưu trước còn chạy, giữ trạng thái `dirty` nếu phát sinh chỉnh sửa trong lúc đang lưu, bỏ lưu ngay ở `handleAutoArrange` để gộp vào nhịp 60 giây, giữ đúng `project.id` khi đổi Canvas và giữ nguyên lưu thủ công.
