@@ -18,6 +18,7 @@ import {
 } from "../studio/canvasPreview";
 import { CalendarTransferModal } from "../studio/CalendarTransferModal";
 import { downloadGatewayFile, ResourceThumbImage, ResourceVideoPlayer } from "../studio/canvasMedia";
+import { createCanvasAutosaveScheduler } from "../studio/canvasAutosave";
 import { downloadReleaseZipArchive, ReleaseNodeCard } from "../studio/ReleaseNodeCard";
 import { TimelinePreviewNodeCard } from "../studio/TimelinePreviewNodeCard";
 import { CinemaFlowPreviewModal } from "../studio/CinemaFlowPreviewModal";
@@ -3212,7 +3213,7 @@ export function CinemaFlowCanvas(props: {
 
         lastSavedSnapshotObjRef.current = nextSavedObj;
         lastSavedSnapshotRef.current = nextSavedJson;
-        setSaveStatus("saved");
+        setSaveStatus(serializedSnapshotRef.current === nextSavedJson ? "saved" : "dirty");
         onProjectUpdatedRef.current(res.project);
         return { project: res.project, error: null };
       };
@@ -3634,13 +3635,24 @@ export function CinemaFlowCanvas(props: {
   useEffect(() => {
     if (managerRunning) return;
     if (serializedSnapshot === lastSavedSnapshotRef.current) return;
-    setSaveStatus("dirty");
-    const timer = window.setTimeout(() => {
-      if (serializedSnapshotRef.current === lastSavedSnapshotRef.current) return;
-      void saveSnapshotNow(persistableSnapshotRef.current, serializedSnapshotRef.current);
-    }, 1200);
-    return () => window.clearTimeout(timer);
-  }, [serializedSnapshot, saveSnapshotNow, managerRunning]);
+    setSaveStatus((prev) => (prev === "saving" ? prev : "dirty"));
+  }, [serializedSnapshot, managerRunning]);
+
+  useEffect(() => {
+    if (managerRunning) return;
+    const targetProjectId = project.id;
+    const scheduler = createCanvasAutosaveScheduler({
+      isPaused: () => managerRunning,
+      isDirty: () =>
+        isMountedRef.current &&
+        activeProjectIdRef.current === targetProjectId &&
+        serializedSnapshotRef.current !== lastSavedSnapshotRef.current,
+      onSave: () =>
+        saveSnapshotNow(persistableSnapshotRef.current, serializedSnapshotRef.current),
+    });
+    scheduler.start();
+    return () => scheduler.dispose();
+  }, [project.id, saveSnapshotNow, managerRunning]);
 
   useEffect(() => {
     if (!project.manager?.enabled) return;

@@ -11,7 +11,7 @@ import {
 } from "react";
 import { createTimelineEmbed, createTimelineShareFromClips } from "../../lib/timelineEmbed";
 import { copyTextToClipboard } from "../../lib/clipboard";
-import { getResourceTempLink } from "../../lib/api";
+import { getResourceTempLink, getResourceThumbUrl } from "../../lib/api";
 import { computeBufferPriorityOrder, TimelineBlobCache } from "../../lib/timelineBuffer";
 import {
   buildTimelineSegments,
@@ -223,12 +223,12 @@ export function TimelinePlayer({ connectedVideos, node, renderTrackDetails, wrap
   useEffect(() => {
     if (!activeImagePath || urlByPath[activeImagePath] || errByPath[activeImagePath]) return;
     let cancelled = false;
-    void getResourceTempLink(activeImagePath).then(({ link, error }) => {
+    void getResourceThumbUrl(activeImagePath, "card").then((thumbUrl) => {
       if (cancelled) return;
-      if (link) {
-        setUrlByPath((prev) => ({ ...prev, [activeImagePath]: link }));
+      if (thumbUrl) {
+        setUrlByPath((prev) => ({ ...prev, [activeImagePath]: thumbUrl }));
       } else {
-        setErrByPath((prev) => ({ ...prev, [activeImagePath]: error || "Không lấy được link ảnh" }));
+        setErrByPath((prev) => ({ ...prev, [activeImagePath]: "Không lấy được thumbnail ảnh" }));
       }
     });
     return () => { cancelled = true; };
